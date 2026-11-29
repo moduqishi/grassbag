@@ -354,17 +354,43 @@ function collectSessionLogFiles(rootDir, maxDepth = 3) {
   return found;
 }
 
+const LEGACY_REPAIR_STAMP_NAME = '.gbridge-legacy-image-repair-v1.json';
+
+export function legacyInlineImageRepairStampPath(dshHome) {
+  return dshHome ? join(dshHome, LEGACY_REPAIR_STAMP_NAME) : '';
+}
+
+export function hasLegacyInlineImageRepairCompleted(dshHome) {
+  if (!dshHome || process.env.GBRIDGE_FORCE_LEGACY_IMAGE_SCAN === '1') return false;
+  try {
+    return existsSync(legacyInlineImageRepairStampPath(dshHome));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Idempotently scans `<dshHome>/sessions` and repairs any historical sessions containing
  * legacy inline `{ type: 'image', data, mimeType }` tool results (e.g. from older `phone_screenshot`).
+ * Persists a one-time completion marker in `<dshHome>` so subsequent DSH startups skip the
+ * full multi-frame Zstd decompression sweep in O(1) (< 0.1ms).
  */
-export async function repairLegacyInlineImageSessions({ dshHome, attachments, logger } = {}) {
+export async function repairLegacyInlineImageSessions({ dshHome, attachments, logger, force = false } = {}) {
+  if (!force && hasLegacyInlineImageRepairCompleted(dshHome)) {
+    return { scannedFiles: 0, filesRepaired: 0, repairedBlocks: 0, fallbackBlocks: 0, skipped: true };
+  }
   const sessionsRoot = dshHome ? join(dshHome, 'sessions') : '';
   const files = collectSessionLogFiles(sessionsRoot, 3);
   let filesRepaired = 0;
   let repairedBlocks = 0;
   let fallbackBlocks = 0;
-  for (const filePath of files) {
+  let failedFiles = 0;
+  for (let i = 0; i < files.length; i++) {
+    const filePath = files[i];
+    // Yield between session files so a large historical archive never starves Node's UDS/HTTP boot!
+    if (i > 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
     try {
       const res = await repairSessionFile(filePath, { attachments, logger });
       if (res.changed) {
@@ -373,8 +399,26 @@ export async function repairLegacyInlineImageSessions({ dshHome, attachments, lo
         fallbackBlocks += res.fallbackBlocks;
       }
     } catch (err) {
+      failedFiles++;
       logger?.warn?.(`[gbridge] legacy image repair failed for ${filePath}:`, err?.message || err);
     }
   }
-  return { scannedFiles: files.length, filesRepaired, repairedBlocks, fallbackBlocks };
+  if (dshHome && failedFiles === 0) {
+    try {
+      const stamp = legacyInlineImageRepairStampPath(dshHome);
+      writeFileSync(
+        stamp,
+        JSON.stringify({
+          version: 1,
+          completedAt: Date.now(),
+          scannedFiles: files.length,
+          filesRepaired,
+        }),
+        'utf8',
+      );
+    } catch (err) {
+      ignoreCleanupError(err);
+    }
+  }
+  return { scannedFiles: files.length, filesRepaired, repairedBlocks, fallbackBlocks, skipped: false };
 }

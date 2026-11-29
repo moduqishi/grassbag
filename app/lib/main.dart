@@ -28,12 +28,37 @@ SystemUiOverlayStyle _systemOverlayStyleFor(bool isDark) {
   );
 }
 
+bool _liquidGlassInitialized = false;
+
+void _ensureLiquidGlassInitialized({Duration delay = Duration.zero}) {
+  if (_liquidGlassInitialized) return;
+  if (WidgetsBinding.instance is! WidgetsFlutterBinding) return;
+  _liquidGlassInitialized = true;
+  if (delay <= Duration.zero) {
+    unawaited(
+      LiquidGlassWidgets.initialize(
+        warmUpMode: GlassWarmUpMode.auto,
+        enablePerformanceMonitor: false,
+      ).catchError((_) {}),
+    );
+  } else {
+    unawaited(
+      Future<void>.delayed(delay, () {
+        return LiquidGlassWidgets.initialize(
+          warmUpMode: GlassWarmUpMode.auto,
+          enablePerformanceMonitor: false,
+        ).catchError((_) {});
+      }),
+    );
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-  // Preload ONLY fast SharedPreferences (~2-4ms) before Frame 0 so the OS splash lifts
-  // immediately onto our pure-Canvas kinetic logo with exact saved theme/onboarding polarity,
-  // while GLSL shader compilation warms up off the critical Frame-0 path!
+  // Preload ONLY tiny SharedPreferences (~1-3ms) before Frame 0 so the OS splash lifts
+  // directly into GrassBagShell (for returning users) with exact saved theme/host polarity,
+  // while GLSL shader compilation warms up AFTER Frame 0 is already visible!
   final results = await Future.wait<Object?>([
     GrassBagStorage.instance.loadPrefs(),
     GrassBagStorage.instance.loadSavedHosts(),
@@ -42,6 +67,7 @@ Future<void> main() async {
       ui.PlatformDispatcher.instance.platformBrightness == Brightness.dark;
   final preloaded = results[0];
   final bool initialDark;
+  GrassBagGlassTier initialGlassTier = GrassBagGlassTier.liquid;
   if (preloaded is Map<String, dynamic>) {
     GrassBagController.preloadedInitialPrefs = preloaded;
     final hasExplicitDark = preloaded['isDark'] is bool;
@@ -51,6 +77,13 @@ Future<void> main() async {
       (a) => a.name == accentName,
       orElse: () => GrassBagAccent.teal,
     );
+    final tierName = preloaded['glassTier']?.toString();
+    if (tierName != null) {
+      initialGlassTier = GrassBagGlassTier.values.firstWhere(
+        (g) => g.name == tierName,
+        orElse: () => GrassBagGlassTier.liquid,
+      );
+    }
     final resolved = GrassBagTokens.resolve(
       savedAccent,
       initialDark ? Brightness.dark : Brightness.light,
@@ -62,6 +95,7 @@ Future<void> main() async {
         accentHi: resolved.primaryHi.toARGB32(),
         bgSolid: resolved.bgSolid.toARGB32(),
         followSystemTheme: !hasExplicitDark,
+        activeHostId: preloaded['activeHostId']?.toString(),
       ),
     );
   } else {
@@ -86,16 +120,13 @@ Future<void> main() async {
     GrassBagController.preloadedInitialHosts = preloadedHosts;
   }
 
-  // Defer Impeller GLSL shader warm-up slightly past Frame 0 so the pure-Canvas kinetic logo
-  // assembly plays at locked 120fps with zero GPU compilation hitch on cold launch!
-  unawaited(
-    Future<void>.delayed(const Duration(milliseconds: 240), () {
-      return LiquidGlassWidgets.initialize(
-        warmUpMode: GlassWarmUpMode.auto,
-        enablePerformanceMonitor: false,
-      );
-    }),
-  );
+  // Only warm up Liquid Glass GLSL shaders when glass is enabled, and ALWAYS wait until
+  // AFTER Frame 0 finishes painting so OS splash release (`onFlutterUiDisplayed`) has zero GPU stall!
+  if (initialGlassTier != GrassBagGlassTier.solid) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _ensureLiquidGlassInitialized(delay: const Duration(milliseconds: 120));
+    });
+  }
 
   runApp(
     const ProviderScope(
@@ -130,6 +161,11 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp> {
     final glassOpticalStrength =
         ref.watch(appProvider.select((s) => s.glassOpticalStrength));
     _syncSystemOverlay(isDark);
+    if (glassTier != GrassBagGlassTier.solid && !_liquidGlassInitialized) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _ensureLiquidGlassInitialized();
+      });
+    }
 
     final lightTokens = GrassBagTokens.resolve(accent, Brightness.light);
     final darkTokens = GrassBagTokens.resolve(accent, Brightness.dark);

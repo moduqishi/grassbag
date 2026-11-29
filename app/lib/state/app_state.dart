@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show WidgetsBinding, WidgetsFlutterBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gbridge_client/gbridge_client.dart';
 import 'package:xterm/xterm.dart';
@@ -2025,8 +2026,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   static const int _maxAttachmentCacheBytes = 24 * 1024 * 1024;
   final Map<String, Future<void>> _inFlightBundleSyncs = {};
   final Map<String, Map<String, dynamic>> _offlineHistoryByHost = {};
+  final Map<String, Map<String, dynamic>> _startupSnapshotByHost = {};
   final List<Map<String, dynamic>> _pendingOutbox = [];
   Timer? _offlineHistorySaveTimer;
+  Timer? _startupSnapshotSaveTimer;
   final Map<String, int> _sessionStreamRetryCount = {};
   final Map<String, Timer> _sessionStreamRetryTimers = {};
   final Map<String, int> _jobStreamRetryCount = {};
@@ -3150,30 +3153,319 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // ---------------------------------------------------------------------------
   // Persistence & Native Runtime Hydration (App-Only Prefs; DSH Owns All Core Config)
   // ---------------------------------------------------------------------------
-  Future<void> _hydrateFromStorageAndNative() async {
-    final initialGen = _hostConnectGen;
-    if (GrassBagNativeBridge.instance.isAndroidNative) {
-      // Kick off lightweight read-only native status hydration immediately in parallel with
-      // SharedPreferences so `nativeStatusHydrated` and `nativeRuntimeStatus.initialized` land
-      // within ~20ms (and resolve immediately in headless tests without SharedPreferences mocks).
-      unawaited(refreshNativeStatus(skipAutoConnect: true));
+  static const int _maxStartupSnapshotHosts = 4;
+  static const int _maxStartupSnapshotSessions = 20;
+
+  void _scheduleSaveStartupSnapshot({
+    required String hostId,
+    required String hostOrigin,
+    required List<ChatSessionItem> sessions,
+    required List<WorkspaceItem> workspaces,
+    required String activeWorkspace,
+  }) {
+    if (hostId.isEmpty) return;
+    final trimmedSessions = sessions
+        .where((s) => s.id.isNotEmpty && !s.id.startsWith('pending-session-'))
+        .take(_maxStartupSnapshotSessions)
+        .map(
+          (s) => <String, dynamic>{
+            'id': s.id,
+            'title': s.title,
+            'workspaceId': s.workspaceId,
+            'workspaceName': s.workspaceName,
+            'cwd': s.cwd,
+            if (s.updatedAt != null) 'updatedAt': s.updatedAt,
+            if (s.agentPreset != null) 'agentPreset': s.agentPreset,
+            if (s.lastModelId != null) 'lastModelId': s.lastModelId,
+            if (s.pinned) 'pinned': true,
+            if (s.archived) 'archived': true,
+          },
+        )
+        .toList(growable: false);
+    final trimmedWs = workspaces
+        .take(12)
+        .map(
+          (w) => <String, dynamic>{
+            'id': w.id,
+            'name': w.name,
+            'path': w.path,
+            if (w.branch.isNotEmpty) 'branch': w.branch,
+            if (w.explicit) 'explicit': true,
+            'sessionCount': w.sessionCount,
+          },
+        )
+        .toList(growable: false);
+    _startupSnapshotByHost.remove(hostId);
+    _startupSnapshotByHost[hostId] = <String, dynamic>{
+      'origin': hostOrigin,
+      'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
+      'activeWorkspace': activeWorkspace,
+      'sessions': trimmedSessions,
+      'workspaces': trimmedWs,
+    };
+    while (_startupSnapshotByHost.length > _maxStartupSnapshotHosts) {
+      _startupSnapshotByHost.remove(_startupSnapshotByHost.keys.first);
     }
+    _startupSnapshotSaveTimer?.cancel();
+    _startupSnapshotSaveTimer = Timer(const Duration(milliseconds: 500), () {
+      _startupSnapshotSaveTimer = null;
+      if (!mounted) return;
+      unawaited(
+        GrassBagStorage.instance.saveStartupSnapshot(
+          Map<String, dynamic>.from(_startupSnapshotByHost),
+        ),
+      );
+    });
+  }
+
+  ({List<ChatSessionItem> sessions, List<WorkspaceItem> workspaces, String activeWorkspace})?
+      _readStartupSnapshotForHost(String hostId) {
+    final raw = _startupSnapshotByHost[hostId];
+    if (raw == null || raw.isEmpty) return null;
+    final savedOrigin = raw['origin']?.toString().trim().toLowerCase() ?? '';
+    final curOrigin = _hostOriginKey(hostId);
+    if (savedOrigin.isNotEmpty && curOrigin.isNotEmpty && savedOrigin != curOrigin) {
+      return null;
+    }
+    final sessions = <ChatSessionItem>[];
+    final rawSessions = raw['sessions'];
+    if (rawSessions is List) {
+      for (final item in rawSessions) {
+        if (item is! Map) continue;
+        final id = item['id']?.toString() ?? '';
+        if (id.isEmpty) continue;
+        final updatedAt = (item['updatedAt'] as num?)?.toInt();
+        sessions.add(
+          ChatSessionItem(
+            id: id,
+            title: item['title']?.toString() ?? '新对话',
+            group: _sessionDateGroup(updatedAt),
+            workspaceId: item['workspaceId']?.toString() ?? '',
+            workspaceName: item['workspaceName']?.toString() ?? '',
+            cwd: item['cwd']?.toString() ?? '',
+            updatedAt: updatedAt,
+            agentPreset: item['agentPreset']?.toString(),
+            lastModelId: item['lastModelId']?.toString(),
+            pinned: item['pinned'] == true,
+            archived: item['archived'] == true,
+          ),
+        );
+      }
+    }
+    final workspaces = <WorkspaceItem>[];
+    final rawWs = raw['workspaces'];
+    if (rawWs is List) {
+      for (final item in rawWs) {
+        if (item is! Map) continue;
+        final id = item['id']?.toString() ?? '';
+        final path = item['path']?.toString() ?? '';
+        if (id.isEmpty && path.isEmpty) continue;
+        workspaces.add(
+          WorkspaceItem(
+            id: id.isEmpty ? path : id,
+            name: item['name']?.toString() ?? _basenamePath(path),
+            path: path,
+            branch: item['branch']?.toString() ?? '',
+            explicit: item['explicit'] == true,
+            sessionCount: (item['sessionCount'] as num?)?.toInt() ?? 0,
+          ),
+        );
+      }
+    }
+    final activeWs = raw['activeWorkspace']?.toString() ?? '';
+    if (sessions.isEmpty && workspaces.isEmpty) return null;
+    return (sessions: sessions, workspaces: workspaces, activeWorkspace: activeWs);
+  }
+
+  void _attachAndroidNativeEventStream() {
+    if (_nativeSub != null) return;
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isAndroidNative) return;
+    // Skip attaching unmocked EventChannel in headless widget tests unless the native plugin
+    // was explicitly verified; on real Android `WidgetsBinding.instance` is always `WidgetsFlutterBinding`.
+    var isRealFlutterBinding = false;
+    try {
+      isRealFlutterBinding = WidgetsBinding.instance is WidgetsFlutterBinding;
+    } catch (_) {}
+    if (!native.isPluginVerified && !isRealFlutterBinding) {
+      return;
+    }
+    try {
+      _nativeSub = native.events.listen((evt) {
+        if (!mounted) return;
+        if (evt.type == 'runtime_progress') {
+          final nextPct = (evt.data['percent'] as num?)?.toInt() ?? 0;
+          final nextMsg = evt.data['message']?.toString() ?? '';
+          final nextStage = evt.data['stage']?.toString() ?? '';
+          final nextCanCancel =
+              nextPct > 0 && nextPct < 100 && evt.data['canCancel'] == true;
+          if (nextPct != state.runtimeProgressPct ||
+              nextMsg != state.runtimeProgressMsg ||
+              nextStage != state.runtimeProgressStage ||
+              nextCanCancel != state.runtimeProgressCanCancel) {
+            state = state.copyWith(
+              runtimeProgressPct: nextPct,
+              runtimeProgressMsg: nextMsg,
+              runtimeProgressStage: nextPct <= 0 || nextPct >= 100 ? '' : nextStage,
+              runtimeProgressCanCancel: nextCanCancel,
+            );
+          }
+        } else if (evt.type == 'engine_log') {
+          // Strictly scope local Android container logs to the local host so remote hosts never bleed local logs.
+          if (!state.activeHost.isLocal) return;
+          final batchLines = evt.data['lines'];
+          final addedLines = <String>[];
+          if (batchLines is List && batchLines.isNotEmpty) {
+            for (final item in batchLines) {
+              final s = item?.toString() ?? '';
+              if (s.isNotEmpty) addedLines.add(s);
+            }
+          } else {
+            final line = evt.data['line']?.toString() ?? '';
+            if (line.isNotEmpty) addedLines.add(line);
+          }
+          if (addedLines.isNotEmpty) {
+            _pendingEngineLogs.addAll(addedLines);
+            _engineLogFlushTimer ??= Timer(const Duration(milliseconds: 200), () {
+              _engineLogFlushTimer = null;
+              if (!mounted || !state.activeHost.isLocal || _pendingEngineLogs.isEmpty) {
+                _pendingEngineLogs.clear();
+                return;
+              }
+              final next = [...state.engineLogs, ..._pendingEngineLogs];
+              _pendingEngineLogs.clear();
+              state = state.copyWith(
+                engineLogs: next.length > 240 ? next.sublist(next.length - 240) : next,
+              );
+            });
+          }
+        } else if (evt.type == 'engine_state') {
+          unawaited(refreshNativeStatus(connectGen: _hostConnectGen));
+        } else if (evt.type == 'accessibility_state') {
+          unawaited(refreshPermissionsOnly());
+        } else if (evt.type == 'network_changed') {
+          unawaited(_refreshDeviceLocalIps());
+          final live = _liveClient;
+          if (!state.activeHost.isLocal) {
+            if (live != null) {
+              live.resetConnectionPool();
+              if (!state.activeHost.needsAuth) {
+                if (live.stream.phase == ConnectionPhase.connected) {
+                  unawaited(live.stream.checkLiveness(force: true));
+                } else {
+                  live.stream.reconnectNow();
+                }
+              }
+            } else if (!state.activeHost.needsAuth &&
+                state.connectionPhase != ConnectionPhase.connecting &&
+                state.connectionPhase != ConnectionPhase.needsAuth) {
+              // Network just returned while an offline remote host is active — auto-reconnect!
+              final gen = ++_hostConnectGen;
+              state = state.copyWith(
+                connectionPhase: ConnectionPhase.connecting,
+                loadingSessions: true,
+              );
+              unawaited(_tryConnectLiveHost(state.activeHost, gen: gen, restoreLastSession: false));
+            }
+          }
+        } else if (evt.type == 'engine_web_url') {
+          unawaited(refreshNativeStatus(skipAutoConnect: true, forceFresh: true));
+        } else if (evt.type == 'engine_ready') {
+          final sock = evt.data['bridgeSocketPath']?.toString() ?? '';
+          final httpUrl = evt.data['bridgeHttpUrl']?.toString() ?? 'http://127.0.0.1:13080';
+          final token = evt.data['bridgeToken']?.toString() ?? '';
+          unawaited(refreshNativeStatus(skipAutoConnect: true, forceFresh: true));
+          if (state.activeHost.isLocal && token.isNotEmpty) {
+            unawaited(_connectLocalAndroidEngine(sock, httpUrl, token, gen: _hostConnectGen));
+          }
+        } else if (evt.type == 'phone_handoff') {
+          final reason = (evt.data['message']?.toString() ?? '').trim();
+          final displayReason = reason.isNotEmpty ? reason : '需要你在屏幕上完成当前步骤，完成后点击继续';
+          state = state.copyWith(
+            phoneLiveActive: true,
+            phoneLivePaused: true,
+            phoneHandoffReason: displayReason,
+          );
+          showToast(displayReason, tone: ToastTone.warn);
+        } else if (evt.type == 'phone_step_event') {
+          final stepSid = evt.data['sessionId']?.toString().trim() ?? '';
+          if (stepSid.isNotEmpty) _activePhoneSessionId = stepSid;
+          final isPaused = evt.data['paused'] == true;
+          state = state.copyWith(
+            phoneLiveActive: evt.data['active'] != false,
+            phoneLivePaused: isPaused,
+            phoneHandoffReason: isPaused ? state.phoneHandoffReason : '',
+            phoneLiveAction: evt.data['action']?.toString() ?? state.phoneLiveAction,
+            phoneLiveApp: evt.data['appLabel']?.toString() ?? state.phoneLiveApp,
+            phoneLiveSteps: (evt.data['stepCount'] as num?)?.toInt() ?? state.phoneLiveSteps,
+          );
+        } else if (evt.type == 'phone_pause_changed') {
+          final isPaused = evt.data['paused'] == true;
+          state = state.copyWith(
+            phoneLivePaused: isPaused,
+            phoneHandoffReason: isPaused ? state.phoneHandoffReason : '',
+          );
+        } else if (evt.type == 'phone_turn_end') {
+          final endedSid = evt.data['sessionId']?.toString().trim() ?? '';
+          if (endedSid.isEmpty || endedSid == _activePhoneSessionId) {
+            _activePhoneSessionId = null;
+          }
+          final steps = (evt.data['stepsCount'] as num?)?.toInt() ?? state.phoneLiveSteps;
+          final autoReturned = evt.data['autoReturn'] == true;
+          state = state.copyWith(
+            phoneLiveActive: false,
+            phoneLivePaused: false,
+            phoneHandoffReason: '',
+            phoneLiveAction: '',
+            phoneLiveApp: '',
+            phoneLiveSteps: 0,
+          );
+          unawaited(refreshPermissionsOnly());
+          if (steps > 0 && evt.data['reason']?.toString() != 'stopped') {
+            showToast(
+              autoReturned
+                  ? '手机操控已完成（共 $steps 步），已自动返回 GrassBag'
+                  : '手机操控已完成（共 $steps 步）',
+              tone: ToastTone.ok,
+            );
+          }
+        } else if (evt.type == 'phone_emergency_stop') {
+          final targetSids = _extractEmergencyStopSessionIds(evt.data);
+          _activePhoneSessionId = null;
+          state = state.copyWith(
+            emergencyStopped: true,
+            phoneLiveActive: false,
+            phoneLivePaused: false,
+            phoneHandoffReason: '',
+          );
+          _cancelSpecificLocalSessions(targetSids, announce: false);
+          unawaited(refreshNativeStatus(skipAutoConnect: true));
+          showToast('已急停手机操控并终止对应操控任务', tone: ToastTone.warn);
+        } else if (evt.type == 'notification.opened') {
+          unawaited(handleNotificationOpened(evt.data));
+        } else if (evt.type == 'pairing.deeplink') {
+          final uri = evt.data['uri']?.toString().trim() ?? '';
+          if (uri.isNotEmpty) {
+            enqueuePairDeepLink(uri);
+          }
+        } else if (evt.type == 'network.changed') {
+          clearDiscoveredLanHosts();
+        }
+      });
+    } catch (_) {
+      // Headless unit test without initialized ServicesBinding
+    }
+  }
+
+  Future<void> _hydrateBackgroundCachesAsync() async {
     final storage = GrassBagStorage.instance;
-    final loaded = await Future.wait<Object?>([
-      preloadedInitialPrefs != null ? Future.value(preloadedInitialPrefs) : storage.loadPrefs(),
-      preloadedInitialHosts != null
-          ? Future.value(preloadedInitialHosts)
-          : storage.loadSavedHosts(),
-      storage.loadHostContexts(),
+    final bgLoaded = await Future.wait<Object?>([
       storage.loadOfflineHistory(),
       storage.loadPendingOutbox(),
     ]);
-    final prefs = loaded[0] as Map<String, dynamic>?;
-    final savedHosts = loaded[1] as List<Map<String, dynamic>>?;
-    final savedContexts = loaded[2] as Map<String, Map<String, dynamic>>?;
-    final savedOfflineHistory = loaded[3] as Map<String, dynamic>?;
-    final savedOutbox = loaded[4] as List<Map<String, dynamic>>?;
     if (!mounted) return;
+    final savedOfflineHistory = bgLoaded[0] as Map<String, dynamic>?;
+    final savedOutbox = bgLoaded[1] as List<Map<String, dynamic>>?;
     if (savedOfflineHistory != null && savedOfflineHistory.isNotEmpty) {
       for (final entry in savedOfflineHistory.entries) {
         if (entry.value is Map) {
@@ -3181,6 +3473,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             entry.key,
             () => Map<String, dynamic>.from(entry.value as Map),
           );
+        }
+      }
+      if (_liveClient == null && state.sessions.isEmpty) {
+        final cached = _hydrateOfflineCacheForHost(state.activeHostId);
+        if (cached.isNotEmpty && mounted && _liveClient == null && state.sessions.isEmpty) {
+          state = state.copyWith(sessions: cached);
         }
       }
     }
@@ -3193,6 +3491,101 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       }
       _syncOutboxState();
+    }
+  }
+
+  Future<void> _hydrateInactiveHostSecretsAsync(List<String> hostIds) async {
+    if (hostIds.isEmpty) return;
+    final keys = <String>[
+      for (final id in hostIds) ...['host_token_$id', 'host_cookie_$id'],
+    ];
+    final batch = await GrassBagNativeBridge.instance.getSecretsBatch(keys);
+    if (!mounted || batch.isEmpty) return;
+    var changed = false;
+    final nextHosts = <ManagedHost>[];
+    for (final h in state.hosts) {
+      if (h.isLocal || !hostIds.contains(h.id)) {
+        nextHosts.add(h);
+        continue;
+      }
+      final tok = batch['host_token_${h.id}'];
+      final ck = batch['host_cookie_${h.id}'];
+      final nextTok = (h.token != null && h.token!.isNotEmpty) ? h.token : tok;
+      final nextCk = (h.sessionCookie != null && h.sessionCookie!.isNotEmpty) ? h.sessionCookie : ck;
+      if (nextTok != h.token || nextCk != h.sessionCookie) {
+        changed = true;
+        nextHosts.add(h.copyWith(token: nextTok, sessionCookie: nextCk));
+      } else {
+        nextHosts.add(h);
+      }
+    }
+    if (changed) {
+      state = state.copyWith(hosts: nextHosts);
+    }
+  }
+
+  Future<void> _hydrateFromStorageAndNative() async {
+    final initialGen = _hostConnectGen;
+    final native = GrassBagNativeBridge.instance;
+    final isAndroid = native.isAndroidNative;
+
+    // 1. Subscribe to native events IMMEDIATELY at t=0ms so early `engine_ready` / `engine_state`
+    //    events from `GrassBagApplication.onCreate` are NEVER missed!
+    Future<void>? earlyNativeStatusFuture;
+    bool earlyNativeIncludedAutoConnect = false;
+    if (isAndroid) {
+      _attachAndroidNativeEventStream();
+      // If `main()` already preloaded `activeHostId == 'local'`, kick off ONE single
+      // `refreshNativeStatus(connectGen: initialGen)` at t=0ms (eliminating duplicate startup IPC!).
+      if (preloadedInitialPrefs != null && state.activeHost.isLocal) {
+        earlyNativeIncludedAutoConnect = true;
+        earlyNativeStatusFuture = refreshNativeStatus(connectGen: initialGen);
+      } else {
+        earlyNativeStatusFuture = refreshNativeStatus(skipAutoConnect: true);
+      }
+    }
+
+    // 2. Load heavy offline history, pending outbox, and device LAN IPs off the critical connect path!
+    unawaited(_hydrateBackgroundCachesAsync());
+    if (isAndroid) {
+      unawaited(_refreshDeviceLocalIps());
+      unawaited(_loadInstalledAppVersion());
+      unawaited(() async {
+        final launchPayload = await native.takePendingNotification();
+        if (launchPayload != null && launchPayload.isNotEmpty && mounted) {
+          await handleNotificationOpened(launchPayload);
+        }
+        final launchPairLink = await native.takePendingPairLink();
+        if (launchPairLink != null && launchPairLink.isNotEmpty && mounted) {
+          enqueuePairDeepLink(launchPairLink);
+        }
+      }());
+    }
+
+    // 3. Await ONLY tiny critical metadata (prefs & hosts are zero-wait when preloaded in `main()`!).
+    final storage = GrassBagStorage.instance;
+    final loaded = await Future.wait<Object?>([
+      preloadedInitialPrefs != null ? Future.value(preloadedInitialPrefs) : storage.loadPrefs(),
+      preloadedInitialHosts != null
+          ? Future.value(preloadedInitialHosts)
+          : storage.loadSavedHosts(),
+      storage.loadHostContexts(),
+      storage.loadStartupSnapshot(),
+    ]);
+    final prefs = loaded[0] as Map<String, dynamic>?;
+    final savedHosts = loaded[1] as List<Map<String, dynamic>>?;
+    final savedContexts = loaded[2] as Map<String, Map<String, dynamic>>?;
+    final savedSnapshot = loaded[3] as Map<String, dynamic>?;
+    if (!mounted) return;
+    if (savedSnapshot != null && savedSnapshot.isNotEmpty) {
+      for (final entry in savedSnapshot.entries) {
+        if (entry.value is Map) {
+          _startupSnapshotByHost.putIfAbsent(
+            entry.key,
+            () => Map<String, dynamic>.from(entry.value as Map),
+          );
+        }
+      }
     }
     if (savedContexts != null && savedContexts.isNotEmpty) {
       for (final entry in savedContexts.entries) {
@@ -3223,19 +3616,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     List<ManagedHost>? restoredHosts;
     String? restoredActiveHostId;
-    final hasRemoteSavedHosts = savedHosts != null && savedHosts.any((raw) => raw['isLocal'] != true);
-    if (GrassBagNativeBridge.instance.isAndroidNative) {
-      if (hasRemoteSavedHosts) {
-        await _refreshDeviceLocalIps();
-      } else {
-        // Never block local cold-start connection behind enumerating Android network interfaces!
-        unawaited(_refreshDeviceLocalIps());
-      }
-    }
+    final inactiveRemoteHostIdsToHydrate = <String>[];
     if (savedHosts != null && savedHosts.isNotEmpty) {
       const legacyDemoAddresses = {'https://dsh.myhost.dev', 'http://192.168.1.24:3080'};
       final localUri = Uri.tryParse(state.localHost.address);
-      final isAndroid = GrassBagNativeBridge.instance.isAndroidNative;
       final candidates = <ManagedHost>[];
       for (final raw in savedHosts) {
         final h = ManagedHost.fromJson(raw);
@@ -3258,26 +3642,46 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         candidates.add(h);
       }
-      // Hydrate Keystore secrets in parallel across all hosts instead of serial IPC roundtrips!
-      final parsed = await Future.wait<ManagedHost>(
-        candidates.map((h) async {
-          if (identical(h, state.localHost)) return h;
-          final secrets = await Future.wait<String?>([
-            GrassBagNativeBridge.instance.getSecret('host_token_${h.id}'),
-            GrassBagNativeBridge.instance.getSecret('host_cookie_${h.id}'),
-          ]);
-          final tok = secrets[0];
-          final ck = secrets[1];
-          return (tok != null || ck != null)
-              ? h.copyWith(token: tok, sessionCookie: ck)
-              : h;
-        }),
-      );
+
+      // Active-host-first Keystore hydration: ONLY read the active host's secret on the critical
+      // path (in ONE `vault.getBatch` IPC), deferring inactive hosts to the background!
+      final savedActiveCandidateId = prefs?['activeHostId']?.toString();
+      final effectiveActiveId = (savedActiveCandidateId != null &&
+              candidates.any((h) => h.id == savedActiveCandidateId))
+          ? savedActiveCandidateId
+          : state.activeHostId;
+      final activeRemoteCandidate = candidates
+          .where((h) => !h.isLocal && h.id == effectiveActiveId && !identical(h, state.localHost))
+          .firstOrNull;
+      Map<String, String?> activeSecrets = const {};
+      if (activeRemoteCandidate != null) {
+        activeSecrets = await native.getSecretsBatch([
+          'host_token_${activeRemoteCandidate.id}',
+          'host_cookie_${activeRemoteCandidate.id}',
+        ]);
+      }
+      if (!mounted) return;
+      final parsed = <ManagedHost>[];
+      for (final h in candidates) {
+        if (identical(h, state.localHost) || h.isLocal) {
+          parsed.add(h);
+          continue;
+        }
+        if (activeRemoteCandidate != null && h.id == activeRemoteCandidate.id) {
+          final tok = activeSecrets['host_token_${h.id}'];
+          final ck = activeSecrets['host_cookie_${h.id}'];
+          parsed.add(
+            (tok != null || ck != null) ? h.copyWith(token: tok, sessionCookie: ck) : h,
+          );
+        } else {
+          inactiveRemoteHostIdsToHydrate.add(h.id);
+          parsed.add(h);
+        }
+      }
       if (parsed.any((h) => h.isLocal)) {
         restoredHosts = parsed;
-        final savedActiveHostId = prefs?['activeHostId']?.toString();
-        if (savedActiveHostId != null && parsed.any((h) => h.id == savedActiveHostId)) {
-          restoredActiveHostId = savedActiveHostId;
+        if (savedActiveCandidateId != null && parsed.any((h) => h.id == savedActiveCandidateId)) {
+          restoredActiveHostId = savedActiveCandidateId;
         }
       }
     }
@@ -3388,203 +3792,49 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
 
-    if (!mounted) return;
-    // Listen to Android Kotlin native runtime events (progress, engine_ready, logs, a11y, phone handoff).
-    final native = GrassBagNativeBridge.instance;
-    if (native.isAndroidNative) {
-      unawaited(_loadInstalledAppVersion());
-      unawaited(native.setSystemProxy(state.useSystemProxy));
-      _syncNativeThemePalette();
-      try {
-        _nativeSub = native.events.listen((evt) {
-          if (!mounted) return;
-          if (evt.type == 'runtime_progress') {
-            final nextPct = (evt.data['percent'] as num?)?.toInt() ?? 0;
-            final nextMsg = evt.data['message']?.toString() ?? '';
-            final nextStage = evt.data['stage']?.toString() ?? '';
-            final nextCanCancel =
-                nextPct > 0 && nextPct < 100 && evt.data['canCancel'] == true;
-            if (nextPct != state.runtimeProgressPct ||
-                nextMsg != state.runtimeProgressMsg ||
-                nextStage != state.runtimeProgressStage ||
-                nextCanCancel != state.runtimeProgressCanCancel) {
-              state = state.copyWith(
-                runtimeProgressPct: nextPct,
-                runtimeProgressMsg: nextMsg,
-                runtimeProgressStage: nextPct <= 0 || nextPct >= 100 ? '' : nextStage,
-                runtimeProgressCanCancel: nextCanCancel,
-              );
-            }
-          } else if (evt.type == 'engine_log') {
-            // Strictly scope local Android container logs to the local host so remote hosts never bleed local logs.
-            if (!state.activeHost.isLocal) return;
-            final batchLines = evt.data['lines'];
-            final addedLines = <String>[];
-            if (batchLines is List && batchLines.isNotEmpty) {
-              for (final item in batchLines) {
-                final s = item?.toString() ?? '';
-                if (s.isNotEmpty) addedLines.add(s);
-              }
-            } else {
-              final line = evt.data['line']?.toString() ?? '';
-              if (line.isNotEmpty) addedLines.add(line);
-            }
-            if (addedLines.isNotEmpty) {
-              _pendingEngineLogs.addAll(addedLines);
-              _engineLogFlushTimer ??= Timer(const Duration(milliseconds: 200), () {
-                _engineLogFlushTimer = null;
-                if (!mounted || !state.activeHost.isLocal || _pendingEngineLogs.isEmpty) {
-                  _pendingEngineLogs.clear();
-                  return;
-                }
-                final next = [...state.engineLogs, ..._pendingEngineLogs];
-                _pendingEngineLogs.clear();
-                state = state.copyWith(
-                  engineLogs: next.length > 240 ? next.sublist(next.length - 240) : next,
-                );
-              });
-            }
-          } else if (evt.type == 'engine_state') {
-            unawaited(refreshNativeStatus(connectGen: _hostConnectGen));
-          } else if (evt.type == 'accessibility_state') {
-            unawaited(refreshPermissionsOnly());
-          } else if (evt.type == 'network_changed') {
-            unawaited(_refreshDeviceLocalIps());
-            final live = _liveClient;
-            if (!state.activeHost.isLocal) {
-              if (live != null) {
-                live.resetConnectionPool();
-                if (!state.activeHost.needsAuth) {
-                  if (live.stream.phase == ConnectionPhase.connected) {
-                    unawaited(live.stream.checkLiveness(force: true));
-                  } else {
-                    live.stream.reconnectNow();
-                  }
-                }
-              } else if (!state.activeHost.needsAuth &&
-                  state.connectionPhase != ConnectionPhase.connecting &&
-                  state.connectionPhase != ConnectionPhase.needsAuth) {
-                // Network just returned while an offline remote host is active — auto-reconnect!
-                final gen = ++_hostConnectGen;
-                state = state.copyWith(
-                  connectionPhase: ConnectionPhase.connecting,
-                  loadingSessions: true,
-                );
-                unawaited(_tryConnectLiveHost(state.activeHost, gen: gen, restoreLastSession: false));
-              }
-            }
-          } else if (evt.type == 'engine_web_url') {
-            unawaited(refreshNativeStatus(skipAutoConnect: true, forceFresh: true));
-          } else if (evt.type == 'engine_ready') {
-            final sock = evt.data['bridgeSocketPath']?.toString() ?? '';
-            final httpUrl = evt.data['bridgeHttpUrl']?.toString() ?? 'http://127.0.0.1:13080';
-            final token = evt.data['bridgeToken']?.toString() ?? '';
-            unawaited(refreshNativeStatus(skipAutoConnect: true, forceFresh: true));
-            if (state.activeHost.isLocal && token.isNotEmpty) {
-              unawaited(_connectLocalAndroidEngine(sock, httpUrl, token, gen: _hostConnectGen));
-            }
-          } else if (evt.type == 'phone_handoff') {
-            final reason = (evt.data['message']?.toString() ?? '').trim();
-            final displayReason = reason.isNotEmpty ? reason : '需要你在屏幕上完成当前步骤，完成后点击继续';
-            state = state.copyWith(
-              phoneLiveActive: true,
-              phoneLivePaused: true,
-              phoneHandoffReason: displayReason,
-            );
-            showToast(displayReason, tone: ToastTone.warn);
-          } else if (evt.type == 'phone_step_event') {
-            final stepSid = evt.data['sessionId']?.toString().trim() ?? '';
-            if (stepSid.isNotEmpty) _activePhoneSessionId = stepSid;
-            final isPaused = evt.data['paused'] == true;
-            state = state.copyWith(
-              phoneLiveActive: evt.data['active'] != false,
-              phoneLivePaused: isPaused,
-              phoneHandoffReason: isPaused ? state.phoneHandoffReason : '',
-              phoneLiveAction: evt.data['action']?.toString() ?? state.phoneLiveAction,
-              phoneLiveApp: evt.data['appLabel']?.toString() ?? state.phoneLiveApp,
-              phoneLiveSteps: (evt.data['stepCount'] as num?)?.toInt() ?? state.phoneLiveSteps,
-            );
-          } else if (evt.type == 'phone_pause_changed') {
-            final isPaused = evt.data['paused'] == true;
-            state = state.copyWith(
-              phoneLivePaused: isPaused,
-              phoneHandoffReason: isPaused ? state.phoneHandoffReason : '',
-            );
-          } else if (evt.type == 'phone_turn_end') {
-            final endedSid = evt.data['sessionId']?.toString().trim() ?? '';
-            if (endedSid.isEmpty || endedSid == _activePhoneSessionId) {
-              _activePhoneSessionId = null;
-            }
-            final steps = (evt.data['stepsCount'] as num?)?.toInt() ?? state.phoneLiveSteps;
-            final autoReturned = evt.data['autoReturn'] == true;
-            state = state.copyWith(
-              phoneLiveActive: false,
-              phoneLivePaused: false,
-              phoneHandoffReason: '',
-              phoneLiveAction: '',
-              phoneLiveApp: '',
-              phoneLiveSteps: 0,
-            );
-            unawaited(refreshPermissionsOnly());
-            if (steps > 0 && evt.data['reason']?.toString() != 'stopped') {
-              showToast(
-                autoReturned
-                    ? '手机操控已完成（共 $steps 步），已自动返回 GrassBag'
-                    : '手机操控已完成（共 $steps 步）',
-                tone: ToastTone.ok,
-              );
-            }
-          } else if (evt.type == 'phone_emergency_stop') {
-            final targetSids = _extractEmergencyStopSessionIds(evt.data);
-            _activePhoneSessionId = null;
-            state = state.copyWith(
-              emergencyStopped: true,
-              phoneLiveActive: false,
-              phoneLivePaused: false,
-              phoneHandoffReason: '',
-            );
-            _cancelSpecificLocalSessions(targetSids, announce: false);
-            unawaited(refreshNativeStatus(skipAutoConnect: true));
-            showToast('已急停手机操控并终止对应操控任务', tone: ToastTone.warn);
-          } else if (evt.type == 'notification.opened') {
-            unawaited(handleNotificationOpened(evt.data));
-          } else if (evt.type == 'pairing.deeplink') {
-            final uri = evt.data['uri']?.toString().trim() ?? '';
-            if (uri.isNotEmpty) {
-              enqueuePairDeepLink(uri);
-            }
-          } else if (evt.type == 'network.changed') {
-            clearDiscoveredLanHosts();
-          }
-        });
-        unawaited(() async {
-          final launchPayload = await GrassBagNativeBridge.instance.takePendingNotification();
-          if (launchPayload != null && launchPayload.isNotEmpty && mounted) {
-            await handleNotificationOpened(launchPayload);
-          }
-          final launchPairLink = await GrassBagNativeBridge.instance.takePendingPairLink();
-          if (launchPairLink != null && launchPairLink.isNotEmpty && mounted) {
-            enqueuePairDeepLink(launchPairLink);
-          }
-        }());
-      } catch (_) {
-        // Headless unit test without initialized ServicesBinding
+    // Hydrate warm UI preview (cached recent sessions & workspaces) immediately on Frame 1
+    // while live DSH boots/connects in the background!
+    if (!userSwitchedDuringHydrate && _liveClient == null && state.sessions.isEmpty) {
+      final snap = _readStartupSnapshotForHost(state.activeHostId);
+      if (snap != null) {
+        state = state.copyWith(
+          sessions: snap.sessions,
+          workspaces: snap.workspaces.isNotEmpty ? snap.workspaces : state.workspaces,
+          activeWorkspace: snap.activeWorkspace.isNotEmpty
+              ? snap.activeWorkspace
+              : state.activeWorkspace,
+        );
       }
+    }
+
+    // Hydrate inactive remote hosts' Keystore secrets in ONE background batch IPC!
+    if (inactiveRemoteHostIdsToHydrate.isNotEmpty) {
+      unawaited(_hydrateInactiveHostSecretsAsync(inactiveRemoteHostIdsToHydrate));
+    }
+
+    if (!mounted) return;
+    if (isAndroid) {
+      _syncNativeThemePalette();
       if (userSwitchedDuringHydrate) {
-        unawaited(refreshNativeStatus(skipAutoConnect: true));
+        if (earlyNativeStatusFuture == null) {
+          unawaited(refreshNativeStatus(skipAutoConnect: true));
+        }
         return;
       }
       final bootGen = _hostConnectGen;
-      if (state.activeHost.isLocal &&
-          (_liveClient == null || state.connectionPhase != ConnectionPhase.connected)) {
-        state = state.copyWith(loadingSessions: true);
-      }
-      await refreshNativeStatus(connectGen: bootGen);
-      if (!mounted) return;
-      if (!state.activeHost.isLocal && bootGen == _hostConnectGen) {
+      if (state.activeHost.isLocal) {
+        if (_liveClient == null || state.connectionPhase != ConnectionPhase.connected) {
+          state = state.copyWith(loadingSessions: state.sessions.isEmpty);
+        }
+        if (earlyNativeIncludedAutoConnect && earlyNativeStatusFuture != null) {
+          await earlyNativeStatusFuture;
+        } else {
+          await refreshNativeStatus(connectGen: bootGen);
+        }
+      } else if (bootGen == _hostConnectGen) {
         state = state.copyWith(
           connectionPhase: ConnectionPhase.connecting,
-          loadingSessions: true,
+          loadingSessions: state.sessions.isEmpty,
         );
         unawaited(_tryConnectLiveHost(state.activeHost, gen: bootGen));
       }
@@ -3596,7 +3846,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!state.activeHost.isLocal) {
         state = state.copyWith(
           connectionPhase: ConnectionPhase.connecting,
-          loadingSessions: true,
+          loadingSessions: state.sessions.isEmpty,
         );
         unawaited(_tryConnectLiveHost(state.activeHost, gen: bootGen));
       } else {
@@ -3609,7 +3859,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         state = state.copyWith(
           hosts: [for (final h in state.hosts) h.isLocal ? updatedLocal : h],
           connectionPhase: ConnectionPhase.connecting,
-          loadingSessions: true,
+          loadingSessions: state.sessions.isEmpty,
         );
         unawaited(_tryConnectLiveHost(updatedLocal, gen: bootGen));
       }
@@ -3905,6 +4155,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             'lastAppUpdateCheckedAtMs': state.lastAppUpdateCheckedAt!.millisecondsSinceEpoch,
         }),
       );
+      unawaited(GrassBagNativeBridge.instance.syncActiveHost(state.activeHostId));
     }
     if (immediate) {
       flush();
@@ -4021,6 +4272,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     var nextHosts = state.hosts;
     var nextToolkits = state.containerToolkits;
     if (rt != null) {
+      _attachAndroidNativeEventStream();
+      if (rt.useSystemProxy != state.useSystemProxy) {
+        unawaited(native.setSystemProxy(state.useSystemProxy));
+      }
       final installedSet = rt.installedToolkits.toSet();
       nextToolkits = [
         for (final tk in state.containerToolkits)
@@ -4727,6 +4982,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         accentPrimary: tokens.primary.toARGB32(),
         accentHi: tokens.primaryHi.toARGB32(),
         bgSolid: tokens.bgSolid.toARGB32(),
+        activeHostId: state.activeHostId,
       ),
     );
   }
@@ -14887,26 +15143,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _domainRetryTimer?.cancel();
     _domainRetryTimer = null;
     try {
-      // Launch Stage 0 (sessions + workspaces) AND Stage 1 (models, schema, presets, permissions, account)
-      // CONCURRENTLY so startup cuts a full serial round-trip while Stage 0 still commits first!
+      // Stage 0a (Sessions + Workspaces) AND Stage 0b (Models + Account) launch in parallel
+      // (ONLY 4 lightweight calls total — zero contention from giant settings schema payloads!),
+      // and Stage 0a commits IMMEDIATELY so the sidebar updates before slower model/account endpoints!
       var sessionsFailed = false;
       var workspacesFailed = false;
       final hydrateModelGen = _modelSelectionGen;
       final hydratePresetGen = _presetSelectionGen;
       final hydratePermissionGen = _permissionSelectionGen;
       var modelsFailed = false;
-      final stage1Future = Future.wait([
-        client.getSettingsSchema().catchError((_) => const <String, dynamic>{}),
-        client.getSettingsManifest().catchError((_) => const <String, dynamic>{}),
-        client.listPresets().catchError((_) => const <String, dynamic>{}),
+      final stage0bFuture = Future.wait<Map<String, dynamic>>([
         client.getModels().catchError((_) {
           modelsFailed = true;
           return const <String, dynamic>{};
         }),
-        client.getPermissionsCatalog().catchError((_) => const <String, dynamic>{}),
         client.getAccount().catchError((_) => const <String, dynamic>{}),
       ]);
-      final fastResults = await Future.wait([
+      final fastResults = await Future.wait<Object?>([
         client.listSessions(includeArchived: true).catchError((_) {
           sessionsFailed = true;
           return const <SessionSummary>[];
@@ -14976,6 +15229,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       }
 
+      // Commit Stage 0a IMMEDIATELY so sidebar & sessions render before slower endpoints settle!
       state = state.copyWith(
         sessions: effectiveSessions,
         workspaces: mappedWs,
@@ -14985,6 +15239,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         loadingSessions: false,
       );
       _recomputeVisibleInteractions();
+
+      if (!sessionsFailed) {
+        _scheduleSaveStartupSnapshot(
+          hostId: state.activeHostId,
+          hostOrigin: currentOrigin,
+          sessions: effectiveSessions,
+          workspaces: mappedWs,
+          activeWorkspace: resolvedWorkspace,
+        );
+      }
 
       // Restore this host's last open session ONLY on initial host bind when:
       // 1. User hasn't tapped New Chat / switched session / typed a draft during connect;
@@ -15017,46 +15281,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         });
       }
 
-      // Stage 1 (Core engine config, models, presets, permissions, account — already running in parallel!)
-      final coreResults = await stage1Future;
+      // Stage 0b (Models + Account — already running in parallel with Stage 0a!)
+      final stage0bResults = await stage0bFuture;
       if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
 
-      final schemaResp = coreResults[0];
-      final manifestResp = coreResults[1];
-      final presetsResp = coreResults[2];
-      final modelsResp = coreResults[3];
-      final permsResp = coreResults[4];
-      final accountResp = coreResults[5];
+      final modelsResp = stage0bResults[0];
+      final accountResp = stage0bResults[1];
 
-      var next = state;
+      // Kick off Wave 1 (Settings schema, manifest, presets, permissions) AFTER Stage 0 settles
+      // so heavy schemastery payloads never starve sessions or models on single-threaded Node!
+      final wave1Future = Future.wait<Map<String, dynamic>>([
+        client.getSettingsSchema().catchError((_) => const <String, dynamic>{}),
+        client.getSettingsManifest().catchError((_) => const <String, dynamic>{}),
+        client.listPresets().catchError((_) => const <String, dynamic>{}),
+        client.getPermissionsCatalog().catchError((_) => const <String, dynamic>{}),
+      ]);
 
-      // 0. Dynamic Settings Manifest directly from connected DSH host!
-      final rawManifestSections = manifestResp['sections'];
-      if (rawManifestSections is List && rawManifestSections.isNotEmpty) {
-        final parsedSections = rawManifestSections
-            .whereType<Map<dynamic, dynamic>>()
-            .map((e) => DshSettingsSectionManifest.fromJson(Map<String, dynamic>.from(e)))
-            .where((s) => s.id.isNotEmpty)
-            .toList(growable: false)
-          ..sort((a, b) => a.order.compareTo(b.order));
-        final rawDynOpts = manifestResp['dynamicOptions'];
-        final parsedDynOpts = <String, List<DshDynamicOption>>{};
-        if (rawDynOpts is Map) {
-          for (final entry in rawDynOpts.entries) {
-            if (entry.value is List) {
-              parsedDynOpts[entry.key.toString()] = (entry.value as List)
-                  .whereType<Map<dynamic, dynamic>>()
-                  .map((e) => DshDynamicOption.fromJson(Map<String, dynamic>.from(e)))
-                  .where((o) => o.value.isNotEmpty)
-                  .toList(growable: false);
-            }
-          }
-        }
-        next = next.copyWith(
-          dshSettingsSections: parsedSections,
-          dshDynamicOptions: parsedDynOpts,
-        );
-      }
+      var wave0Next = state;
 
       // 3. REAL Model Catalog (`catalog.groups`, `catalog.default`, `catalog.routableProviders`)
       ModelCatalogEntry? autoFallbackModel;
@@ -15132,9 +15373,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
         }
         final preserveWarmupModels =
-            !allowEmptyModels && groups.isEmpty && attempt == 0 && state.modelGroups.isNotEmpty;
+            !allowEmptyModels && groups.isEmpty && attempt == 0 && wave0Next.modelGroups.isNotEmpty;
         if (!preserveWarmupModels) {
-          next = next.copyWith(
+          wave0Next = wave0Next.copyWith(
             modelGroups: groups,
             routableProviders: routable,
           );
@@ -15148,7 +15389,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (groups.isEmpty) {
           if (!preserveWarmupModels) {
             // Model list is genuinely empty -> model selector MUST be empty (never display stale phantom default).
-            next = next.copyWith(
+            wave0Next = wave0Next.copyWith(
               activeModelProvider: '',
               activeModelId: '',
               modelName: '未配置模型',
@@ -15213,7 +15454,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
           }
 
-          next = next.copyWith(
+          wave0Next = wave0Next.copyWith(
             activeModelProvider: matched.providerId,
             activeModelId: matched.id,
             modelName: matched.name,
@@ -15231,6 +15472,61 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             autoFallbackEffort = resolvedEff;
           }
         }
+      }
+
+      // 12. REAL DeepSeek Account State
+      if (accountResp.isNotEmpty) {
+        wave0Next = wave0Next.copyWith(accountSnapshot: accountResp);
+      }
+
+      final needsModelWarmupRetry = attempt == 0 &&
+          (modelsFailed || (!allowEmptyModels && wave0Next.modelGroups.isEmpty)) &&
+          identical(_liveClient, client);
+      final keepHydratingUntilRetry = needsModelWarmupRetry && !skipAutoDefaultSync;
+
+      // Commit Stage 0b IMMEDIATELY: models & DeepSeek account are 100% live!
+      state = wave0Next.copyWith(
+        hydratingDomains: keepHydratingUntilRetry,
+        initialDomainsHydrated: !keepHydratingUntilRetry,
+      );
+
+      // Wave 1 (Settings schema, manifest, presets, permissions — zero contention with Wave 0!)
+      final coreResults = await wave1Future;
+      if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
+
+      final schemaResp = coreResults[0];
+      final manifestResp = coreResults[1];
+      final presetsResp = coreResults[2];
+      final permsResp = coreResults[3];
+
+      var next = state;
+
+      // 0. Dynamic Settings Manifest directly from connected DSH host!
+      final rawManifestSections = manifestResp['sections'];
+      if (rawManifestSections is List && rawManifestSections.isNotEmpty) {
+        final parsedSections = rawManifestSections
+            .whereType<Map<dynamic, dynamic>>()
+            .map((e) => DshSettingsSectionManifest.fromJson(Map<String, dynamic>.from(e)))
+            .where((s) => s.id.isNotEmpty)
+            .toList(growable: false)
+          ..sort((a, b) => a.order.compareTo(b.order));
+        final rawDynOpts = manifestResp['dynamicOptions'];
+        final parsedDynOpts = <String, List<DshDynamicOption>>{};
+        if (rawDynOpts is Map) {
+          for (final entry in rawDynOpts.entries) {
+            if (entry.value is List) {
+              parsedDynOpts[entry.key.toString()] = (entry.value as List)
+                  .whereType<Map<dynamic, dynamic>>()
+                  .map((e) => DshDynamicOption.fromJson(Map<String, dynamic>.from(e)))
+                  .where((o) => o.value.isNotEmpty)
+                  .toList(growable: false);
+            }
+          }
+        }
+        next = next.copyWith(
+          dshSettingsSections: parsedSections,
+          dshDynamicOptions: parsedDynOpts,
+        );
       }
 
       // 4. REAL Permissions Catalog
@@ -15320,26 +15616,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       }
 
-      // 12. REAL DeepSeek Account State
-      if (accountResp.isNotEmpty) {
-        next = next.copyWith(accountSnapshot: accountResp);
-      }
-
-      // Hold `hydratingDomains: true` across the brief warmup retry when `getModels()` failed
-      // (e.g. mid-Cordis-reload) OR returned empty during first boot while providers are still
-      // mounting, so the UI NEVER flashes "尚未配置可用模型渠道" / "配置模型" prematurely!
-      final needsModelWarmupRetry = attempt == 0 &&
-          (modelsFailed || (!allowEmptyModels && next.modelGroups.isEmpty)) &&
-          identical(_liveClient, client);
       final needsManifestWarmupRetry =
           attempt == 0 && next.dshSettingsSections.isEmpty && identical(_liveClient, client);
-      final keepHydratingUntilRetry = needsModelWarmupRetry && !skipAutoDefaultSync;
 
-      // Commit Stage 1 immediately (models, permissions, namespaces, account ready!)
-      state = next.copyWith(
-        hydratingDomains: keepHydratingUntilRetry,
-        initialDomainsHydrated: !keepHydratingUntilRetry,
-      );
+      // Commit Wave 1 (settings schema, manifest, presets, permissions)
+      state = next;
 
       // Stage 2 (extensions, plugins, providers, automation, speech)
       final stage2InteractionSeq = _interactionMutationSeq;
@@ -18131,6 +18412,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _persistHostsTimer?.cancel();
     _persistHostContextsTimer?.cancel();
     _offlineHistorySaveTimer?.cancel();
+    _startupSnapshotSaveTimer?.cancel();
     for (final t in _sessionStreamRetryTimers.values) {
       t.cancel();
     }

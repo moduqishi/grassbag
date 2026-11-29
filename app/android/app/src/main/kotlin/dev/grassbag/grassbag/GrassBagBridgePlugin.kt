@@ -103,6 +103,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         sendEvent("accessibility_state", mapOf("connected" to connected))
     }
 
+    private fun sanitizeCacheFileName(raw: String?): String? {
+        val clean = raw?.trim() ?: return null
+        if (clean.isEmpty() || clean.length > 64) return null
+        if (!SAFE_CACHE_NAME_REGEX.matches(clean)) return null
+        return clean
+    }
+
     private fun replySafe(result: MethodChannel.Result?, block: (MethodChannel.Result) -> Unit) {
         if (result == null || detached) return
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -199,16 +206,6 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         registerNetworkChangeCallback()
         bgPool.execute {
             try {
-                SafetyGate.init(activity.applicationContext)
-                // Clean up any orphaned camera/share temp files from previous interrupted sessions.
-                runCatching {
-                    val cutoff = System.currentTimeMillis() - 6 * 3600 * 1000L
-                    listOf(File(activity.cacheDir, "camera"), File(activity.cacheDir, "share")).forEach { dir ->
-                        dir.listFiles()?.forEach { f ->
-                            if (f.isFile && f.lastModified() < cutoff) runCatching { f.delete() }
-                        }
-                    }
-                }
                 val rt = RuntimeController.getInstance(activity.applicationContext, vault)
                 val shouldReplay = synchronized(lifecycleLock) {
                     runtime = rt
@@ -226,6 +223,17 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 runtimeInitError = t.message ?: t.javaClass.simpleName
             } finally {
                 runtimeReadyLatch.countDown()
+            }
+            // Defer non-critical init & orphaned temp-file sweep until AFTER `runtimeReadyLatch`
+            // unblocks Flutter's first `runtime.status` IPC!
+            runCatching { SafetyGate.init(activity.applicationContext) }
+            runCatching {
+                val cutoff = System.currentTimeMillis() - 6 * 3600 * 1000L
+                listOf(File(activity.cacheDir, "camera"), File(activity.cacheDir, "share")).forEach { dir ->
+                    dir.listFiles()?.forEach { f ->
+                        if (f.isFile && f.lastModified() < cutoff) runCatching { f.delete() }
+                    }
+                }
             }
         }
         methodChannel = MethodChannel(engine.dartExecutor.binaryMessenger, METHOD_CHANNEL).also {
@@ -583,10 +591,65 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     replySafe(result) { it.success(v) }
                 }
             }
+            "vault.getBatch" -> {
+                val rawKeys = call.argument<List<*>>("keys") ?: emptyList<Any>()
+                val keys = rawKeys.mapNotNull { it?.toString()?.trim() }.filter { it.isNotEmpty() }
+                runBg(result) {
+                    val batch = runCatching { vault.getSecretsBatch(keys) }.getOrDefault(emptyMap())
+                    replySafe(result) { it.success(batch) }
+                }
+            }
             "vault.delete" -> {
                 val k = call.argument<String>("key") ?: ""
                 runBg(result) {
                     if (k.isNotEmpty()) runCatching { vault.deleteSecret(k) }
+                    replySafe(result) { it.success(true) }
+                }
+            }
+
+            // Dedicated fast JSON file storage outside `FlutterSharedPreferences.xml` so large caches
+            // (offline history, startup UI snapshot) never bloat cold-start XML parsing!
+            "storage.readJson" -> {
+                val name = sanitizeCacheFileName(call.argument<String>("name"))
+                runBg(result) {
+                    val content = if (name == null) {
+                        null
+                    } else {
+                        val f = File(File(activity.applicationContext.filesDir, "gb_cache"), name)
+                        runCatching { if (f.isFile) f.readText(Charsets.UTF_8) else null }.getOrNull()
+                    }
+                    replySafe(result) { it.success(content) }
+                }
+            }
+            "storage.writeJson" -> {
+                val name = sanitizeCacheFileName(call.argument<String>("name"))
+                val data = call.argument<String>("data")
+                runBg(result) {
+                    val ok = if (name == null || data == null) {
+                        false
+                    } else {
+                        runCatching {
+                            val dir = File(activity.applicationContext.filesDir, "gb_cache").apply { mkdirs() }
+                            val target = File(dir, name)
+                            val tmp = File(dir, "$name.tmp")
+                            tmp.writeText(data, Charsets.UTF_8)
+                            if (!tmp.renameTo(target)) {
+                                target.writeText(data, Charsets.UTF_8)
+                                runCatching { tmp.delete() }
+                            }
+                            true
+                        }.getOrDefault(false)
+                    }
+                    replySafe(result) { it.success(ok) }
+                }
+            }
+            "storage.deleteJson" -> {
+                val name = sanitizeCacheFileName(call.argument<String>("name"))
+                runBg(result) {
+                    if (name != null) {
+                        val f = File(File(activity.applicationContext.filesDir, "gb_cache"), name)
+                        runCatching { if (f.exists()) f.delete() }
+                    }
                     replySafe(result) { it.success(true) }
                 }
             }
@@ -729,6 +792,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val accentPrimary = call.argument<Number>("accentPrimary")?.toLong()?.toInt()
                 val accentHi = call.argument<Number>("accentHi")?.toLong()?.toInt()
                 val bgSolid = call.argument<Number>("bgSolid")?.toLong()?.toInt()
+                val activeHostId = call.argument<String>("activeHostId")?.trim()
                 val editor = activity.applicationContext
                     .getSharedPreferences("gb_native_ui_v1", Context.MODE_PRIVATE)
                     .edit()
@@ -737,6 +801,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 if (accentPrimary != null) editor.putInt("accentPrimary", accentPrimary)
                 if (accentHi != null) editor.putInt("accentHi", accentHi)
                 if (bgSolid != null) editor.putInt("bgSolid", bgSolid)
+                if (!activeHostId.isNullOrEmpty()) editor.putString("activeHostId", activeHostId)
                 editor.apply()
                 val resolvedBg = bgSolid ?: if (isDark) 0xFF192130.toInt() else 0xFFEDF4FB.toInt()
                 mainHandler.post {
@@ -751,6 +816,17 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     }
                 }
                 PhoneOverlayController.getInstance(activity.applicationContext).refreshVisualPreferences()
+                replySafe(result) { it.success(true) }
+            }
+            "app.syncActiveHost" -> {
+                val activeHostId = call.argument<String>("activeHostId")?.trim().orEmpty()
+                if (activeHostId.isNotEmpty()) {
+                    activity.applicationContext
+                        .getSharedPreferences("gb_native_ui_v1", Context.MODE_PRIVATE)
+                        .edit()
+                        .putString("activeHostId", activeHostId)
+                        .apply()
+                }
                 replySafe(result) { it.success(true) }
             }
 
@@ -2322,6 +2398,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     companion object {
         const val METHOD_CHANNEL = "dev.grassbag/native"
         const val EVENT_CHANNEL = "dev.grassbag/native_events"
+        private val SAFE_CACHE_NAME_REGEX = Regex("""^[A-Za-z0-9._-]+\.json$""")
         private const val REQ_PICK_FILE = 4101
         private const val REQ_CAMERA = 4102
         private const val REQ_RUNTIME_PERM = 4103

@@ -89,6 +89,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   DateTime? _lastBackPressedAt;
 
   late final AnimationController _drawerCtrl;
+  bool _phoneDrawerMounted = false;
+  Timer? _phoneDrawerPrewarmTimer;
   final ValueNotifier<double> _topBannerStackHeight = ValueNotifier<double>(0.0);
   final ValueNotifier<bool> _drawerOpenForBackNotifier = ValueNotifier<bool>(false);
   late final Listenable _backScopeListenable;
@@ -147,6 +149,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      // Pre-warm the offstage phone sidebar shortly AFTER Frame 0 paints so cold launch
+      // avoids building the full drawer widget tree on Frame 0 while keeping first swipe 120fps!
+      _phoneDrawerPrewarmTimer = Timer(const Duration(milliseconds: 350), () {
+        if (mounted && !_phoneDrawerMounted) {
+          setState(() => _phoneDrawerMounted = true);
+        }
+      });
       final pendingUri = ref.read(appProvider.notifier).consumePendingPairDeepLink();
       if (pendingUri != null && pendingUri.isNotEmpty) {
         _dismissKeyboardAndPopovers();
@@ -184,6 +193,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _phoneDrawerPrewarmTimer?.cancel();
     _highlightClearTimer?.cancel();
     _inChatSearchCtrl.dispose();
     _inChatSearchFocus.dispose();
@@ -336,6 +346,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   void _openPhoneDrawer() {
+    if (!_phoneDrawerMounted) {
+      _phoneDrawerPrewarmTimer?.cancel();
+      setState(() => _phoneDrawerMounted = true);
+    }
     _dismissKeyboardAndPopovers();
     _animateDrawerTo(1.0);
   }
@@ -1876,6 +1890,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                   (_RightOnlyHorizontalDragGestureRecognizer instance) {
                     instance
                       ..onStart = (_) {
+                        if (!_phoneDrawerMounted) {
+                          _phoneDrawerPrewarmTimer?.cancel();
+                          setState(() => _phoneDrawerMounted = true);
+                        }
                         _drawerCtrl.stop();
                         _drawerEdgeDragDismissed = false;
                       }
@@ -3031,39 +3049,41 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         : Builder(
             builder: (context) {
               final effectiveDrawerW = math.min(_phoneDrawerWidth, math.max(220.0, screenSize.width - 48.0));
-              // Hoist the floating drawer subtree outside AnimatedBuilder so sliding the drawer
-              // triggers ZERO widget rebuilds & ZERO layout passes on every 120fps animation tick!
-              final cachedDrawer = RepaintBoundary(
-                child: GestureDetector(
-                  onHorizontalDragStart: (_) => _drawerCtrl.stop(),
-                  onHorizontalDragUpdate: (d) {
-                    _drawerCtrl.value =
-                        (_drawerCtrl.value + d.delta.dx / effectiveDrawerW).clamp(0.0, 1.0);
-                  },
-                  onHorizontalDragEnd: (d) {
-                    final vel = d.velocity.pixelsPerSecond.dx / effectiveDrawerW;
-                    if (vel > 0.5) {
-                      _animateDrawerTo(1.0, velocity: vel);
-                    } else if (vel < -0.5 || _drawerCtrl.value < 0.65) {
-                      _animateDrawerTo(0.0, velocity: vel);
-                    } else {
-                      _animateDrawerTo(1.0, velocity: vel);
-                    }
-                  },
-                  onHorizontalDragCancel: () =>
-                      _animateDrawerTo(_drawerCtrl.value > 0.5 ? 1.0 : 0.0),
-                  child: SessionsSidebar(
-                    isTabletDocked: false,
-                    onCloseDrawer: _closePhoneDrawer,
-                    backHandlerNotifier: _drawerBackHandler,
-                    onOpenTerminal: _openTerminal,
-                    onOpenFeatures: _openAllFeatures,
-                    onOpenSettings: () => _openSettings(),
-                    onOpenHostsSettings: () =>
-                        _openSettings(initialSection: SettingsSection.hosts),
-                  ),
-                ),
-              );
+              // Lazily mount the floating phone drawer AFTER Frame 0 (or on first swipe/tap),
+              // then keep it hoisted outside AnimatedBuilder for 120fps slide animations!
+              final cachedDrawer = _phoneDrawerMounted
+                  ? RepaintBoundary(
+                      child: GestureDetector(
+                        onHorizontalDragStart: (_) => _drawerCtrl.stop(),
+                        onHorizontalDragUpdate: (d) {
+                          _drawerCtrl.value =
+                              (_drawerCtrl.value + d.delta.dx / effectiveDrawerW).clamp(0.0, 1.0);
+                        },
+                        onHorizontalDragEnd: (d) {
+                          final vel = d.velocity.pixelsPerSecond.dx / effectiveDrawerW;
+                          if (vel > 0.5) {
+                            _animateDrawerTo(1.0, velocity: vel);
+                          } else if (vel < -0.5 || _drawerCtrl.value < 0.65) {
+                            _animateDrawerTo(0.0, velocity: vel);
+                          } else {
+                            _animateDrawerTo(1.0, velocity: vel);
+                          }
+                        },
+                        onHorizontalDragCancel: () =>
+                            _animateDrawerTo(_drawerCtrl.value > 0.5 ? 1.0 : 0.0),
+                        child: SessionsSidebar(
+                          isTabletDocked: false,
+                          onCloseDrawer: _closePhoneDrawer,
+                          backHandlerNotifier: _drawerBackHandler,
+                          onOpenTerminal: _openTerminal,
+                          onOpenFeatures: _openAllFeatures,
+                          onOpenSettings: () => _openSettings(),
+                          onOpenHostsSettings: () =>
+                              _openSettings(initialSection: SettingsSection.hosts),
+                        ),
+                      ),
+                    )
+                  : const SizedBox.shrink();
 
               return AnimatedBuilder(
                 animation: _drawerCtrl,

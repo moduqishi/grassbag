@@ -344,6 +344,8 @@ class RuntimeController private constructor(
     private var activeStartupEpoch: Int = -1
 
     private val homeSizeRefreshing = AtomicBoolean(false)
+    private val toolkitsRefreshing = AtomicBoolean(false)
+    private val createdAtElapsedMs = SystemClock.elapsedRealtime()
     private val prewarmTriggered = AtomicBoolean(false)
     private val autoRecoverPending = AtomicBoolean(false)
     private val stopEpoch = AtomicInteger(0)
@@ -540,12 +542,7 @@ class RuntimeController private constructor(
     }
 
     init {
-        SafetyGate.init(ctx)
-        SafetyGate.addEmergencyStopListener { sessionIds ->
-            cancelLocalSessionsAsync(sessionIds)
-        }
-        prepareLayout()
-        registerNetworkDnsWatcher()
+        prepareLayoutFast()
         bridgeToken = vault.getSecret("local_bridge_token")
             ?: vault.generateRandomToken(32).also { vault.putSecret("local_bridge_token", it) }
         val pTok = vault.getSecret("local_phone_token")
@@ -554,8 +551,19 @@ class RuntimeController private constructor(
             ?: vault.generateRandomToken(24).also { vault.putSecret("local_droid_token", it) }
         phoneDaemon = PhoneControlDaemon(ctx, phoneSocket, pTok, ::emit)
         droidDaemon = DroidBridgeDaemon(ctx, droidSocket, dTok)
-        phoneDaemon.start()
-        droidDaemon.start()
+        // Start local sockets, SafetyGate, and ConnectivityManager callback concurrently off the
+        // `synchronized(RuntimeController)` constructor lock so `getInstance()` returns ASAP!
+        worker.execute {
+            runCatching {
+                SafetyGate.init(ctx)
+                SafetyGate.addEmergencyStopListener { sessionIds ->
+                    cancelLocalSessionsAsync(sessionIds)
+                }
+            }
+            runCatching { registerNetworkDnsWatcher() }
+            runCatching { phoneDaemon.start() }
+            runCatching { droidDaemon.start() }
+        }
     }
 
     private fun registerNetworkDnsWatcher() {
@@ -589,6 +597,27 @@ class RuntimeController private constructor(
         }.onFailure {
             networkCallbackRegistered.set(false)
         }
+    }
+
+    private fun prepareLayoutFast() {
+        val alreadyPrepared = homeDir.isDirectory &&
+            runRoot.isDirectory &&
+            slotsRoot.isDirectory &&
+            shimsRoot.isDirectory &&
+            aptFile.isFile
+        if (alreadyPrepared) {
+            // Defer DNS refresh off constructor lock if `/etc` was already configured.
+            if (ubuntuRoot.isDirectory && File(ubuntuRoot, "etc/.grassbag-etc-v2").isFile) {
+                etcPrepared = true
+                worker.execute { runCatching { refreshContainerDns() } }
+                return
+            }
+            if (ubuntuRoot.exists()) {
+                ensureContainerEtcFiles()
+            }
+            return
+        }
+        prepareLayout()
     }
 
     private fun prepareLayout() {
@@ -1774,9 +1803,40 @@ class RuntimeController private constructor(
         error("下载 $displayName 失败（已自动尝试全部下载源：${errors.joinToString("；")}）。请检查网络或前往「本机设置 -> 下载源」配置可用镜像后重试")
     }
 
+    private fun isColdBootWindow(): Boolean =
+        engineState == "starting" || (SystemClock.elapsedRealtime() - createdAtElapsedMs) < 5_000L
+
+    private fun refreshToolkitsAsyncIfMissing() {
+        if (cachedInstalledToolkits != null) return
+        if (!toolkitsRefreshing.compareAndSet(false, true)) return
+        worker.execute {
+            try {
+                detectInstalledToolkits(forceRefresh = true)
+            } catch (_: Throwable) {
+            } finally {
+                toolkitsRefreshing.set(false)
+            }
+        }
+    }
+
+    private fun isCompileCacheEmpty(cacheDir: File): Boolean {
+        if (!cacheDir.isDirectory) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return runCatching {
+                java.nio.file.Files.newDirectoryStream(cacheDir.toPath()).use { ds ->
+                    !ds.iterator().hasNext()
+                }
+            }.getOrDefault(true)
+        }
+        return cacheDir.list()?.isEmpty() != false
+    }
+
     fun getStatus(): Map<String, Any?> {
         val m = readMeta()
-        refreshHomeSizeAsyncIfStale()
+        val inColdBoot = isColdBootWindow()
+        if (!inColdBoot) {
+            refreshHomeSizeAsyncIfStale()
+        }
         val activeSlot = m.optString("activeSlot", "slot-a")
         val lkgSlot = m.optString("lkgSlot", "slot-a")
         val containerOk = isContainerExtracted()
@@ -1790,6 +1850,14 @@ class RuntimeController private constructor(
         val manifest = bundled.loadManifest()
         val hasPayloads = bundled.hasBundledRuntimePayloads()
         val dlEstimate = estimatePendingRemoteDownload(manifest, m, activeSlot, containerOk, slotOk)
+        val toolkits = cachedInstalledToolkits ?: if (inColdBoot) {
+            // Avoid synchronously listing all of `/usr/bin` during cold boot; return fast baseline
+            // and refresh off the critical path once DSH finishes starting.
+            if (containerOk) listOf("core-node") else emptyList()
+        } else {
+            refreshToolkitsAsyncIfMissing()
+            if (containerOk) listOf("core-node") else emptyList()
+        }
         return mapOf(
             "initialized" to (m.optBoolean("initialized", false) && extracted),
             "containerExtracted" to containerOk,
@@ -1808,7 +1876,7 @@ class RuntimeController private constructor(
             "configuredExecutorMode" to configuredExec,
             "sdcardMounted" to m.optBoolean("sdcardMounted", false),
             "useSystemProxy" to m.optBoolean("useSystemProxy", false),
-            "installedToolkits" to detectInstalledToolkits(),
+            "installedToolkits" to toolkits,
             "hasTawcroot" to hasTawcrootBin,
             "hasProot" to hasProotBin,
             "hasBundledAssets" to bundled.hasBundledAssets(),
@@ -3058,7 +3126,7 @@ class RuntimeController private constructor(
             updateRelativeSymlink(File(containersRoot, "current"), ubuntuRoot.name)
             updateRelativeSymlink(File(slotsRoot, "current"), activeSlot)
             if (!etcPrepared) {
-                ensureContainerEtcFiles(force = true)
+                ensureContainerEtcFiles(force = false)
             } else {
                 refreshContainerDns()
             }
@@ -3365,7 +3433,7 @@ class RuntimeController private constructor(
 
         // Executor-aware monotonic startup budget: allow 75s on cold V8 compile-cache miss for tawcroot,
         // 60s on warm tawcroot, and 120s for slower PRoot on older phones.
-        val compileCacheEmpty = (File(homeDir, ".cache/node-compile-cache").listFiles()?.isEmpty() != false)
+        val compileCacheEmpty = isCompileCacheEmpty(File(homeDir, ".cache/node-compile-cache"))
         val timeoutMs = when {
             forceProot -> 120_000L
             compileCacheEmpty -> 75_000L
@@ -3407,7 +3475,7 @@ class RuntimeController private constructor(
                     readyViaUds = true
                 }
             }
-            if (probe.first == null && (dshWebUrl != null || (elapsed >= 2000L && nowMs - lastBlindTcpProbeAt >= 500L))) {
+            if (probe.first == null && (dshWebUrl != null || (elapsed >= 3000L && nowMs - lastBlindTcpProbeAt >= 500L))) {
                 lastBlindTcpProbeAt = nowMs
                 probe = probeLocalCapabilitiesWithStatus()
             }
@@ -3420,10 +3488,10 @@ class RuntimeController private constructor(
             }
             if (caps != null) {
                 if (!readyViaUds && !bridgeSocket.exists()) {
-                    // Brief grace (up to 250ms) only if TCP responded before bridge.sock appeared.
+                    // Brief grace (up to 150ms) only if TCP responded before bridge.sock appeared.
                     for (i in 0 until 5) {
                         if (bridgeSocket.exists()) break
-                        runCatching { Thread.sleep(50) }
+                        runCatching { Thread.sleep(30) }
                     }
                 }
                 if (bridgeSocket.exists()) {
@@ -3466,7 +3534,7 @@ class RuntimeController private constructor(
                 )
                 return mapOf("ok" to true, "bootMs" to bootMs, "executorMode" to executorTag, "capabilities" to caps.toString(), "status" to getStatus())
             }
-            val waitMs = if (dshWebUrl != null || udsExists) 60L else if (elapsed < 8_000L) 120L else 220L
+            val waitMs = if (dshWebUrl != null || udsExists) 30L else if (elapsed < 8_000L) 80L else 180L
             synchronized(readinessSignal) {
                 runCatching { readinessSignal.wait(waitMs) }
             }
@@ -4832,14 +4900,21 @@ class RuntimeController private constructor(
             val appCtx = appContext.applicationContext
             Thread({
                 runCatching {
-                    // Skip booting the local Ubuntu/DSH container on cold launch if the user's
-                    // active host is a remote desktop/server!
-                    val savedPrefsRaw = appCtx
-                        .getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-                        .getString("flutter.grassbag_app_prefs_v2", null)
-                    val savedHostId = savedPrefsRaw?.let {
-                        runCatching { JSONObject(it).optString("activeHostId", "local") }.getOrNull()
-                    } ?: "local"
+                    // Read tiny `gb_native_ui_v1` (< 200B) first so cold prewarm avoids parsing
+                    // `FlutterSharedPreferences.xml`; fall back only on first upgrade before sync.
+                    val fastHostId = appCtx
+                        .getSharedPreferences("gb_native_ui_v1", Context.MODE_PRIVATE)
+                        .getString("activeHostId", null)
+                    val savedHostId = if (!fastHostId.isNullOrBlank()) {
+                        fastHostId
+                    } else {
+                        val savedPrefsRaw = appCtx
+                            .getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                            .getString("flutter.grassbag_app_prefs_v2", null)
+                        savedPrefsRaw?.let {
+                            runCatching { JSONObject(it).optString("activeHostId", "local") }.getOrNull()
+                        } ?: "local"
+                    }
                     val vault = KeystoreVault.getInstance(appCtx)
                     val controller = getInstance(appCtx, vault)
                     if (savedHostId == "local" || savedHostId.isBlank()) {

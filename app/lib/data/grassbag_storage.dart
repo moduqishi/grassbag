@@ -1,9 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Persistent local store backed by `SharedPreferences` for instant cold-start
-/// theme hydration, saved hosts, user preferences, and offline session/domain cache.
+import '../services/native_bridge.dart';
+
+/// Persistent local store backed by `SharedPreferences` for tiny cold-start prefs/hosts
+/// and dedicated Android file storage (`filesDir/gb_cache/*.json`) for large caches
+/// (offline history & startup UI snapshot) so `FlutterSharedPreferences.xml` stays < 3 KB!
 /// All calls are guarded so headless widget tests without platform channels never throw.
 class GrassBagStorage {
   GrassBagStorage._();
@@ -15,7 +19,11 @@ class GrassBagStorage {
   static const _kHostContextsKey = 'grassbag_host_contexts_v1';
   static const _kWebSecretsKey = 'grassbag_web_secrets_v1';
   static const _kOfflineHistoryKey = 'grassbag_offline_history_v1';
+  static const _kStartupSnapshotKey = 'grassbag_startup_snapshot_v1';
   static const _kPendingOutboxKey = 'grassbag_pending_outbox_v1';
+
+  static const _kOfflineHistoryFile = 'offline_history_v1.json';
+  static const _kStartupSnapshotFile = 'startup_snapshot_v1.json';
 
   SharedPreferences? _cachedPrefs;
 
@@ -144,6 +152,12 @@ class GrassBagStorage {
     return map[key];
   }
 
+  Future<Map<String, String?>> loadWebSecretsBatch(List<String> keys) async {
+    if (keys.isEmpty) return const {};
+    final map = await _loadWebSecretsMap();
+    return <String, String?>{for (final k in keys) k: map[k]};
+  }
+
   Future<void> saveWebSecret(String key, String value) async {
     final p = await _prefs();
     if (p == null) return;
@@ -170,6 +184,37 @@ class GrassBagStorage {
   }
 
   Future<Map<String, dynamic>> loadOfflineHistory() async {
+    final native = GrassBagNativeBridge.instance;
+    if (native.isAndroidNative) {
+      final fileRaw = await native.readCacheJson(_kOfflineHistoryFile);
+      if (fileRaw != null && fileRaw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(fileRaw);
+          if (decoded is Map<String, dynamic>) return decoded;
+        } catch (_) {}
+      }
+      // One-time transparent migration out of `FlutterSharedPreferences.xml` so future cold starts
+      // never XML-parse megabytes of cached turns before Frame 0!
+      final p = await _prefs();
+      final legacyRaw = p?.getString(_kOfflineHistoryKey);
+      if (p != null && p.containsKey(_kDomainKey)) {
+        unawaited(p.remove(_kDomainKey));
+      }
+      if (legacyRaw == null || legacyRaw.isEmpty) return <String, dynamic>{};
+      try {
+        final decoded = jsonDecode(legacyRaw);
+        if (decoded is Map<String, dynamic>) {
+          unawaited(() async {
+            final moved = await native.writeCacheJson(_kOfflineHistoryFile, legacyRaw);
+            if (moved) {
+              await p?.remove(_kOfflineHistoryKey);
+            }
+          }());
+          return decoded;
+        }
+      } catch (_) {}
+      return <String, dynamic>{};
+    }
     final p = await _prefs();
     final raw = p?.getString(_kOfflineHistoryKey);
     if (raw == null || raw.isEmpty) return <String, dynamic>{};
@@ -182,10 +227,58 @@ class GrassBagStorage {
   }
 
   Future<void> saveOfflineHistory(Map<String, dynamic> history) async {
+    final encoded = jsonEncode(history);
+    final native = GrassBagNativeBridge.instance;
+    if (native.isAndroidNative) {
+      final ok = await native.writeCacheJson(_kOfflineHistoryFile, encoded);
+      if (ok) {
+        final p = await _prefs();
+        if (p != null && p.containsKey(_kOfflineHistoryKey)) {
+          await p.remove(_kOfflineHistoryKey);
+        }
+        return;
+      }
+    }
     final p = await _prefs();
     if (p == null) return;
     try {
-      await p.setString(_kOfflineHistoryKey, jsonEncode(history));
+      await p.setString(_kOfflineHistoryKey, encoded);
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>> loadStartupSnapshot() async {
+    final native = GrassBagNativeBridge.instance;
+    if (native.isAndroidNative) {
+      final raw = await native.readCacheJson(_kStartupSnapshotFile);
+      if (raw != null && raw.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map<String, dynamic>) return decoded;
+        } catch (_) {}
+      }
+    }
+    final p = await _prefs();
+    final raw = p?.getString(_kStartupSnapshotKey);
+    if (raw == null || raw.isEmpty) return <String, dynamic>{};
+    try {
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
+
+  Future<void> saveStartupSnapshot(Map<String, dynamic> snapshot) async {
+    final encoded = jsonEncode(snapshot);
+    final native = GrassBagNativeBridge.instance;
+    if (native.isAndroidNative) {
+      final ok = await native.writeCacheJson(_kStartupSnapshotFile, encoded);
+      if (ok) return;
+    }
+    final p = await _prefs();
+    if (p == null) return;
+    try {
+      await p.setString(_kStartupSnapshotKey, encoded);
     } catch (_) {}
   }
 

@@ -22,7 +22,10 @@ import { SessionNormalizer } from './normalizer.js';
 import { StreamHub } from './stream-hub.js';
 import { SduiRegistry } from './sdui.js';
 import { mountPhoneTools } from './phone-tools.js';
-import { repairLegacyInlineImageSessions } from './session-image-repair.js';
+import {
+  hasLegacyInlineImageRepairCompleted,
+  repairLegacyInlineImageSessions,
+} from './session-image-repair.js';
 import { buildQrPathData, encodeQrMatrix } from './qr-svg.js';
 import { renderPairingDashboardHtml } from './pairing-ui.js';
 import { startMdnsAdvertiser } from './mdns.js';
@@ -1486,11 +1489,15 @@ export function apply(ctx, config = {}) {
     ctx.inject(['attachments'], (attCtx) => {
       if (legacyImageRepairTriggered) return;
       legacyImageRepairTriggered = true;
-      const attachments = attCtx.attachments ?? attCtx.get?.('attachments');
       const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
-      const repairPromise = repairLegacyInlineImageSessions({ dshHome, attachments, logger }).catch((err) => {
-        logger?.warn?.('[gbridge] legacy inline image session scan failed:', err?.message || err);
-      });
+      // Fast-path O(1) skip once historical sessions have been migrated cleanly.
+      if (hasLegacyInlineImageRepairCompleted(dshHome)) return;
+      const attachments = attCtx.attachments ?? attCtx.get?.('attachments');
+      const repairPromise = new Promise((resolve) => setImmediate(resolve))
+        .then(() => repairLegacyInlineImageSessions({ dshHome, attachments, logger }))
+        .catch((err) => {
+          logger?.warn?.('[gbridge] legacy inline image session scan failed:', err?.message || err);
+        });
       core.setLegacyImageRepairPromise(repairPromise);
     });
 

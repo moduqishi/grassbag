@@ -186,6 +186,20 @@ class KeystoreVault(ctx: Context) {
         store.edit().remove(k).apply()
     }
 
+    /**
+     * Batch-reads multiple secrets in a single MethodChannel hop, amortizing AndroidKeyStore
+     * master-key resolution across all requested keys.
+     */
+    fun getSecretsBatch(keys: List<String>): Map<String, String?> {
+        if (keys.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String?>(keys.size)
+        for (k in keys) {
+            if (k.isBlank()) continue
+            out[k] = runCatching { getSecret(k) }.getOrNull()
+        }
+        return out
+    }
+
     fun generateRandomToken(len: Int = 24): String {
         val b = ByteArray(len)
         rng.nextBytes(b)

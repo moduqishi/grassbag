@@ -747,12 +747,51 @@ class GrassBagNativeBridge {
     return _safeInvoke<String>('vault.get', {'key': key});
   }
 
+  /// Batch-reads multiple secrets in a single platform IPC round-trip.
+  Future<Map<String, String?>> getSecretsBatch(List<String> keys) async {
+    final cleanKeys = keys.where((k) => k.isNotEmpty).toSet().toList(growable: false);
+    if (cleanKeys.isEmpty) return const {};
+    if (_useWebSecretStorage) {
+      return GrassBagStorage.instance.loadWebSecretsBatch(cleanKeys);
+    }
+    if (!isAndroidNative) {
+      return const {};
+    }
+    final res = await _safeInvoke<Map<Object?, Object?>>('vault.getBatch', {'keys': cleanKeys});
+    if (res != null) {
+      return <String, String?>{
+        for (final k in cleanKeys) k: res[k]?.toString(),
+      };
+    }
+    // Graceful fallback for older mocks that only implement `vault.get`.
+    final values = await Future.wait<String?>(cleanKeys.map(getSecret));
+    return <String, String?>{
+      for (var i = 0; i < cleanKeys.length; i++) cleanKeys[i]: values[i],
+    };
+  }
+
   Future<void> deleteSecret(String key) async {
     if (_useWebSecretStorage) {
       await GrassBagStorage.instance.deleteWebSecret(key);
       return;
     }
     await _safeInvoke<bool>('vault.delete', {'key': key});
+  }
+
+  // Dedicated off-SharedPreferences JSON file cache on Android so large blobs never bloat cold start.
+  Future<String?> readCacheJson(String name) async {
+    if (!isAndroidNative) return null;
+    return _safeInvoke<String>('storage.readJson', {'name': name});
+  }
+
+  Future<bool> writeCacheJson(String name, String data) async {
+    if (!isAndroidNative) return false;
+    return (await _safeInvoke<bool>('storage.writeJson', {'name': name, 'data': data})) == true;
+  }
+
+  Future<void> deleteCacheJson(String name) async {
+    if (!isAndroidNative) return;
+    await _safeInvoke<bool>('storage.deleteJson', {'name': name});
   }
 
   // SafetyGate & Phone Control
@@ -836,6 +875,7 @@ class GrassBagNativeBridge {
     int? accentHi,
     int? bgSolid,
     bool followSystemTheme = false,
+    String? activeHostId,
   }) async {
     await _safeInvoke<bool>('app.syncThemeMode', {
       'isDark': isDark,
@@ -843,7 +883,13 @@ class GrassBagNativeBridge {
       if (accentPrimary != null) 'accentPrimary': accentPrimary,
       if (accentHi != null) 'accentHi': accentHi,
       if (bgSolid != null) 'bgSolid': bgSolid,
+      if (activeHostId != null && activeHostId.isNotEmpty) 'activeHostId': activeHostId,
     });
+  }
+
+  Future<void> syncActiveHost(String activeHostId) async {
+    if (!isAndroidNative || activeHostId.isEmpty) return;
+    await _safeInvoke<bool>('app.syncActiveHost', {'activeHostId': activeHostId});
   }
 
   // Background Keepalive Service & Alert Notifications

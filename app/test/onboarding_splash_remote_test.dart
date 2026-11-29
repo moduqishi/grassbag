@@ -4,11 +4,14 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:grassbag/data/grassbag_storage.dart';
+import 'package:grassbag/services/native_bridge.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/onboarding/launch_splash_overlay.dart';
 import 'package:grassbag/ui/onboarding/onboarding_page.dart';
 import 'package:grassbag/ui/shell/grassbag_shell.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   testWidgets('GrassBagAnimatedLogo assembles cleanly through full timeline without errors',
@@ -90,9 +93,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('GrassBagAppGate shows onboarding on first launch and kinetic logo splash on returning launch',
+  testWidgets('GrassBagAppGate shows brisk onboarding beat on first launch and enters GrassBagShell immediately on returning launch',
       (tester) async {
-    // 1) First-launch state -> brief logo emblem beat, then transitions to OnboardingPage(isFirstLaunch: true)
+    // 1) First-launch state -> brisk 520ms opening logo beat, then transitions to OnboardingPage(isFirstLaunch: true)
     final firstContainer = ProviderContainer();
     addTearDown(firstContainer.dispose);
     firstContainer.read(appProvider.notifier).setGlassTier(GrassBagGlassTier.solid);
@@ -108,12 +111,12 @@ void main() {
         ),
       ),
     );
-    // Advance past post-frame start + logo assembly (1280ms) + brief hold (260ms) + dissolve (400ms)
+    // Advance past post-frame start + crisp 520ms logo assembly + 80ms hold + 220ms dissolve
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 1400));
-    await tester.pump(const Duration(milliseconds: 320));
-    await tester.pump(const Duration(milliseconds: 460));
-    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(milliseconds: 580));
+    await tester.pump(const Duration(milliseconds: 120));
+    await tester.pump(const Duration(milliseconds: 260));
+    await tester.pump(const Duration(milliseconds: 80));
     expect(find.byType(OnboardingPage), findsOneWidget);
     expect(find.text('欢迎使用 GrassBag'), findsOneWidget);
 
@@ -127,7 +130,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 100));
 
-    // 2) Subsequent-launch state -> shows kinetic splash overlay (NOT OnboardingPage), then dissolves
+    // 2) Returning-launch state -> enters GrassBagShell IMMEDIATELY on Frame 0 (zero forced splash hold!)
     final returnContainer = ProviderContainer();
     addTearDown(returnContainer.dispose);
     returnContainer.read(appProvider.notifier).setGlassTier(GrassBagGlassTier.solid);
@@ -143,20 +146,12 @@ void main() {
       ),
     );
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 450));
     expect(find.byType(OnboardingPage), findsNothing);
-    expect(find.byType(GrassBagAnimatedLogo), findsOneWidget);
-    // GrassBagShell stays deferred while kinetic logo assembles at 120fps
-    expect(find.byType(GrassBagShell), findsNothing);
-
-    // Once logo finishes assembling, GrassBagShell mounts underneath, then splash dissolves
-    await tester.pump(const Duration(milliseconds: 1100));
-    expect(find.byType(GrassBagShell), findsOneWidget);
-    await tester.pump(const Duration(milliseconds: 2600));
-    await tester.pump(const Duration(milliseconds: 600));
     expect(find.byType(GrassBagAnimatedLogo), findsNothing);
     expect(find.byType(GrassBagShell), findsOneWidget);
 
+    // Flush post-frame lazy drawer pre-warm timer cleanly before tearing down
+    await tester.pump(const Duration(milliseconds: 400));
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 100));
     expect(tester.takeException(), isNull);
@@ -321,5 +316,68 @@ void main() {
     );
     expect(bridgeHost.isDesktopLanBridge, isTrue);
     expect(updated.isDesktopLanBridge, isFalse);
+  });
+
+  test('Cold-start fast path: getSecretsBatch & startup UI snapshot hydrate cached sessions immediately',
+      () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    SharedPreferences.setMockInitialValues({});
+    GrassBagStorage.instance.resetCacheForTest();
+    final prevWebSecret = GrassBagNativeBridge.useWebSecretFallbackForTest;
+    GrassBagNativeBridge.useWebSecretFallbackForTest = true;
+    addTearDown(() {
+      GrassBagNativeBridge.useWebSecretFallbackForTest = prevWebSecret;
+      GrassBagStorage.instance.resetCacheForTest();
+    });
+
+    await GrassBagNativeBridge.instance.putSecret('host_token_h1', 'tok_alpha');
+    await GrassBagNativeBridge.instance.putSecret('host_cookie_h1', 'ck_alpha');
+    await GrassBagNativeBridge.instance.putSecret('host_token_h2', 'tok_beta');
+
+    final batch = await GrassBagNativeBridge.instance.getSecretsBatch([
+      'host_token_h1',
+      'host_cookie_h1',
+      'host_token_h2',
+      'host_cookie_missing',
+    ]);
+    expect(batch['host_token_h1'], 'tok_alpha');
+    expect(batch['host_cookie_h1'], 'ck_alpha');
+    expect(batch['host_token_h2'], 'tok_beta');
+    expect(batch['host_cookie_missing'], isNull);
+
+    await GrassBagStorage.instance.saveStartupSnapshot({
+      'local': {
+        'origin': '',
+        'activeWorkspace': 'ws-main',
+        'sessions': [
+          {
+            'id': 'sess-warm-1',
+            'title': '上次分析启动速度',
+            'workspaceId': 'ws-main',
+            'workspaceName': 'workspace',
+            'cwd': '/root/workspace',
+            'updatedAt': DateTime.now().millisecondsSinceEpoch,
+          },
+        ],
+        'workspaces': [
+          {
+            'id': 'ws-main',
+            'name': 'workspace',
+            'path': '/root/workspace',
+            'sessionCount': 1,
+          },
+        ],
+      },
+    });
+
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    // Instantiate appProvider so GrassBagController kicks off cold-start hydration
+    container.read(appProvider);
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+    final hydrated = container.read(appProvider);
+    expect(hydrated.sessions.any((s) => s.id == 'sess-warm-1'), isTrue);
+    expect(hydrated.workspaces.any((w) => w.id == 'ws-main'), isTrue);
+    expect(hydrated.activeWorkspace, 'ws-main');
   });
 }

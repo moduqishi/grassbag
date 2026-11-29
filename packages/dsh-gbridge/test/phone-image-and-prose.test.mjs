@@ -222,7 +222,19 @@ test('repairLegacyInlineImageSessions repairs poisoned zstd session files and is
     assert.equal(repairedBlock.attachment.attachmentId, 'att_repaired_1');
     assert.equal(decoded[2].data.message.content[0].attachment.attachmentId, 'att_existing_ok');
 
-    // Second pass must be a clean no-op
+    // Second pass via repairLegacyInlineImageSessions skips O(1) via persisted completion stamp
+    const resSkipped = await repairLegacyInlineImageSessions({ dshHome, attachments });
+    assert.equal(resSkipped.skipped, true);
+    assert.equal(resSkipped.scannedFiles, 0);
+    assert.equal(savedCount, 1);
+
+    // Explicit force=true still performs a full idempotent scan
+    const resForced = await repairLegacyInlineImageSessions({ dshHome, attachments, force: true });
+    assert.equal(resForced.skipped, false);
+    assert.equal(resForced.scannedFiles, 1);
+    assert.equal(resForced.filesRepaired, 0);
+
+    // Direct repairSessionFile second pass must also be a clean no-op
     const res2 = await repairSessionFile(zstdPath, { attachments });
     assert.equal(res2.changed, false);
     assert.equal(savedCount, 1);

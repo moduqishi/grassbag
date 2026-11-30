@@ -1997,6 +1997,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _wsDirSeq = 0;
   int _wsDiffSeq = 0;
   int _autoStartRequestedGen = -1;
+  int? _localAutoStartInFlightGen;
   bool _userStoppedLocalEngine = false;
   bool _pendingAutoConnectRequested = false;
   final Set<String> _inFlightSendKeys = <String>{};
@@ -3545,6 +3546,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
 
+    // 1b. If `main()` already preloaded a remote active host, enter `connecting` synchronously
+    //     BEFORE awaiting storage/Keystore IPC so the UI never flashes an offline banner on Frame 0!
+    if (!state.activeHost.isLocal && state.connectionPhase == ConnectionPhase.disconnected) {
+      state = state.copyWith(
+        connectionPhase: ConnectionPhase.connecting,
+        loadingSessions: state.sessions.isEmpty,
+      );
+    }
+
     // 2. Load heavy offline history, pending outbox, and device LAN IPs off the critical connect path!
     unawaited(_hydrateBackgroundCachesAsync());
     if (isAndroid) {
@@ -3735,6 +3745,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               for (final cur in state.hosts)
                 if (!restoredHosts.any((r) => r.id == cur.id)) cur,
             ];
+      final nextActiveHostId = userSwitchedDuringHydrate
+          ? state.activeHostId
+          : (restoredActiveHostId ?? state.activeHostId);
+      final nextActiveIsRemote = mergedHosts.any((h) => h.id == nextActiveHostId && !h.isLocal);
+      final markRemoteConnecting = !userSwitchedDuringHydrate &&
+          nextActiveIsRemote &&
+          _liveClient == null &&
+          state.connectionPhase == ConnectionPhase.disconnected;
       state = state.copyWith(
         isDark: prefs?['isDark'] is bool ? prefs!['isDark'] as bool : state.isDark,
         accent: accentName != null
@@ -3784,9 +3802,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           orElse: () => state.sessionGroupMode,
         ),
         hosts: mergedHosts,
-        activeHostId: userSwitchedDuringHydrate
-            ? state.activeHostId
-            : (restoredActiveHostId ?? state.activeHostId),
+        activeHostId: nextActiveHostId,
+        connectionPhase: markRemoteConnecting ? ConnectionPhase.connecting : state.connectionPhase,
         draftHydratedSignal:
             hasSavedContexts ? state.draftHydratedSignal + 1 : state.draftHydratedSignal,
       );
@@ -4316,10 +4333,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         Iterable<int>.generate(nextToolkits.length).any(
           (i) => nextToolkits[i].installed != state.containerToolkits[i].installed,
         );
+    final gen = connectGen ?? _hostConnectGen;
+    final willConnectLocalAtomically = shouldAutoConnect &&
+        state.activeHost.isLocal &&
+        !kIsWeb &&
+        rt != null &&
+        ((rt.engineRunning && _liveClient == null && rt.bridgeToken.isNotEmpty) ||
+            rt.engineState == 'starting' ||
+            (rt.initialized &&
+                !rt.engineRunning &&
+                rt.engineState == 'stopped' &&
+                !_userStoppedLocalEngine &&
+                (_autoStartRequestedGen != gen || _localAutoStartInFlightGen == gen)));
     final nativeChanged = !state.nativeStatusHydrated ||
         hostsChanged ||
         toolkitsChanged ||
-        nextRt != state.nativeRuntimeStatus;
+        nextRt != state.nativeRuntimeStatus ||
+        (willConnectLocalAtomically && state.connectionPhase != ConnectionPhase.connecting);
 
     if (nativeChanged) {
       state = state.copyWith(
@@ -4327,6 +4357,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         hosts: hostsChanged ? nextHosts : state.hosts,
         containerToolkits: toolkitsChanged ? nextToolkits : state.containerToolkits,
         nativeRuntimeStatus: nextRt,
+        connectionPhase:
+            willConnectLocalAtomically ? ConnectionPhase.connecting : state.connectionPhase,
+        loadingSessions: willConnectLocalAtomically ? true : state.loadingSessions,
       );
     }
 
@@ -4346,7 +4379,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         return;
       }
-      final gen = connectGen ?? _hostConnectGen;
       if (rt.engineRunning && _liveClient == null) {
         if (rt.bridgeToken.isEmpty) {
           state = state.copyWith(
@@ -4380,6 +4412,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         if (_autoStartRequestedGen != gen && !_userStoppedLocalEngine) {
           _autoStartRequestedGen = gen;
+          _localAutoStartInFlightGen = gen;
           state = state.copyWith(
             connectionPhase: ConnectionPhase.connecting,
             loadingSessions: true,
@@ -4407,8 +4440,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   connectionPhase: ConnectionPhase.error,
                 );
               }
+            } finally {
+              if (_localAutoStartInFlightGen == gen) {
+                _localAutoStartInFlightGen = null;
+              }
             }
           }());
+        } else if (_localAutoStartInFlightGen == gen && !_userStoppedLocalEngine) {
+          // `startLocalEngine()` is still transitioning `stopped -> starting` on Android;
+          // stay cleanly in `connecting` so banners and splash never flicker back to `stopped`!
+          if (state.connectionPhase != ConnectionPhase.connecting || !state.loadingSessions) {
+            state = state.copyWith(
+              connectionPhase: ConnectionPhase.connecting,
+              loadingSessions: true,
+            );
+          }
         } else if (state.loadingSessions ||
             state.hydratingDomains ||
             state.connectionPhase != ConnectionPhase.disconnected) {
@@ -4612,6 +4658,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     _userStoppedLocalEngine = true;
+    _localAutoStartInFlightGen = null;
     final isLocalActive = state.activeHost.isLocal;
     if (isLocalActive) {
       final gen = ++_hostConnectGen;

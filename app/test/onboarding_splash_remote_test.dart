@@ -93,9 +93,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('GrassBagAppGate shows brisk onboarding beat on first launch and enters GrassBagShell immediately on returning launch',
+  testWidgets('GrassBagAppGate plays kinetic logo splash on both first launch and returning launch without flashes',
       (tester) async {
-    // 1) First-launch state -> brisk 520ms opening logo beat, then transitions to OnboardingPage(isFirstLaunch: true)
+    // 1) First-launch state -> plays kinetic opening logo beat (860ms), then cross-dissolves into OnboardingPage
     final firstContainer = ProviderContainer();
     addTearDown(firstContainer.dispose);
     firstContainer.read(appProvider.notifier).setGlassTier(GrassBagGlassTier.solid);
@@ -111,11 +111,11 @@ void main() {
         ),
       ),
     );
-    // Advance past post-frame start + crisp 520ms logo assembly + 80ms hold + 220ms dissolve
+    // Advance past post-frame start + 860ms logo assembly + 160ms hold + 260ms dissolve
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 580));
-    await tester.pump(const Duration(milliseconds: 120));
-    await tester.pump(const Duration(milliseconds: 260));
+    await tester.pump(const Duration(milliseconds: 920));
+    await tester.pump(const Duration(milliseconds: 220));
+    await tester.pump(const Duration(milliseconds: 320));
     await tester.pump(const Duration(milliseconds: 80));
     expect(find.byType(OnboardingPage), findsOneWidget);
     expect(find.text('欢迎使用 GrassBag'), findsOneWidget);
@@ -130,11 +130,22 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(milliseconds: 100));
 
-    // 2) Returning-launch state -> enters GrassBagShell IMMEDIATELY on Frame 0 (zero forced splash hold!)
+    // 2) Returning-launch state -> plays kinetic splash overlay (NOT OnboardingPage), holds while
+    //    boot/hydration is in flight so zero error banners flash, then dissolves cleanly into GrassBagShell
     final returnContainer = ProviderContainer();
     addTearDown(returnContainer.dispose);
     returnContainer.read(appProvider.notifier).setGlassTier(GrassBagGlassTier.solid);
     returnContainer.read(appProvider.notifier).completeOnboarding();
+    returnContainer.read(appProvider.notifier).state = returnContainer.read(appProvider).copyWith(
+      nativeStatusHydrated: true,
+      nativeRuntimeStatus: const NativeRuntimeStatus(
+        initialized: true,
+        engineRunning: false,
+        engineState: 'starting',
+      ),
+      connectionPhase: ConnectionPhase.connecting,
+      loadingSessions: true,
+    );
 
     await tester.pumpWidget(
       UncontrolledProviderScope(
@@ -146,7 +157,35 @@ void main() {
       ),
     );
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 420));
     expect(find.byType(OnboardingPage), findsNothing);
+    expect(find.byType(GrassBagAnimatedLogo), findsOneWidget);
+    // GrassBagShell stays deferred while kinetic logo assembles at 120fps
+    expect(find.byType(GrassBagShell), findsNothing);
+
+    // Once logo finishes assembling, GrassBagShell mounts invisibly underneath while splash
+    // stays up until startup hydration settles (preventing raw half-booted error flashes!).
+    await tester.pump(const Duration(milliseconds: 540));
+    expect(find.byType(GrassBagShell), findsOneWidget);
+    expect(find.byType(GrassBagAnimatedLogo), findsOneWidget);
+
+    // Mark local engine & startup hydration settled -> splash dissolves cleanly into live Home!
+    returnContainer.read(appProvider.notifier).state = returnContainer.read(appProvider).copyWith(
+      nativeStatusHydrated: true,
+      nativeRuntimeStatus: const NativeRuntimeStatus(
+        initialized: true,
+        engineRunning: true,
+        engineState: 'running',
+      ),
+      connectionPhase: ConnectionPhase.connected,
+      loadingSessions: false,
+      hydratingDomains: false,
+      initialDomainsHydrated: true,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    await tester.pump(const Duration(milliseconds: 340));
+    await tester.pump(const Duration(milliseconds: 60));
     expect(find.byType(GrassBagAnimatedLogo), findsNothing);
     expect(find.byType(GrassBagShell), findsOneWidget);
 

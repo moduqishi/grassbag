@@ -908,8 +908,8 @@ class _AtmosphericSilkPainter extends CustomPainter {
     // 2. Sculpted aurora depth — derive ALL orb & ribbon hues strictly from each palette's
     //    calibrated `glowTopRight` & `glowBottomLeft` tokens so Graphite stays 100% pure
     //    monochrome and Amber/Moss stay warm/botanical with zero dark-grey or purple blotches!
-    final topGlowAlpha = (glowTopRight.a * (isDark ? 1.08 : 1.56)).clamp(0.0, 0.80);
-    final topSecondaryAlpha = (glowTopRight.a * (isDark ? 0.48 : 0.70)).clamp(0.0, 0.36);
+    final topGlowAlpha = (glowTopRight.a * (isDark ? 1.02 : 1.18)).clamp(0.0, isDark ? 0.42 : 0.56);
+    final topSecondaryAlpha = (glowTopRight.a * (isDark ? 0.44 : 0.54)).clamp(0.0, 0.28);
     final midGlowAlpha = (glowTopRight.a * (isDark ? 0.36 : 0.54)).clamp(0.0, 0.28);
     final botGlowAlpha = (glowBottomLeft.a * (isDark ? 1.06 : 1.54)).clamp(0.0, 0.74);
     final botSecondaryAlpha = (glowBottomLeft.a * (isDark ? 0.44 : 0.64)).clamp(0.0, 0.30);

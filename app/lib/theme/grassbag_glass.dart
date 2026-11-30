@@ -222,6 +222,152 @@ abstract final class GrassBagGlassConfig {
     );
   }
 
+  /// Apple HIG iOS 26/27 `.regular` Liquid Glass calibration specifically for floating top
+  /// navigation bars, circular action buttons, and title capsules:
+  /// - Uses true `.regular` optical legibility diffusion (`blur: 5.0–5.5dp`), luminous Light-mode
+  ///   body cushion (`glassColor @ 0.44` + `whitenStrength: 0.22` BEFORE rim/Fresnel lighting) and
+  ///   Dark-mode adaptive shading (`glassColor @ 0.16` + `bodyShade: 0.30`) so foreground icons
+  ///   and titles remain crisp over both empty gradient canvases and scrolling chat text/code!
+  /// - Preserves live spherical edge refraction, user-tunable chromatic dispersion ([opticalStrength]),
+  ///   iOS 27 `rimShade` meniscus outline + specular `rimLight`, and dual-layer Apple contact shadow.
+  static LiquidGlassSettings navBarSettings(
+    GrassBagTokens t,
+    GrassBagGlassTier tier, {
+    double opticalStrength = defaultOpticalStrength,
+  }) {
+    if (tier == GrassBagGlassTier.solid) {
+      return surfaceSettings(t, tier, opticalStrength: opticalStrength);
+    }
+    if (tier == GrassBagGlassTier.frosted || kIsWeb) {
+      const blurSigma = 12.0;
+      if (t.isDark) {
+        return LiquidGlassSettings(
+          glassColor: Colors.white.withValues(alpha: 0.22),
+          blur: blurSigma,
+          frost: 0.0,
+          frostOpacity: 0.0,
+          thickness: 1.0,
+          refractiveIndex: 1.01,
+          lensModel: GlassLensModel.spherical,
+          chromaticAberration: 0.0,
+          saturation: 1.10,
+          lightAngle: -math.pi / 2,
+          lightIntensity: 0.0,
+          ambientStrength: 0.06,
+          ambientRim: 0.0,
+          fresnelStrength: 0.16,
+          edgeAbsorption: 0.025,
+          rimShade: 0.0,
+          rimLight: 0.44,
+          bodyShade: 0.24,
+          specularSharpness: GlassSpecularSharpness.medium,
+          shadow: const [],
+        );
+      }
+      return LiquidGlassSettings(
+        glassColor: Colors.white.withValues(alpha: 0.76),
+        blur: blurSigma,
+        frost: 0.0,
+        frostOpacity: 0.0,
+        thickness: 1.0,
+        refractiveIndex: 1.01,
+        lensModel: GlassLensModel.spherical,
+        chromaticAberration: 0.0,
+        saturation: 1.08,
+        lightAngle: math.pi / 2,
+        lightIntensity: 0.0,
+        ambientStrength: 0.04,
+        ambientRim: 0.0,
+        fresnelStrength: 0.14,
+        whitenStrength: 0.16,
+        whitenGated: false,
+        edgeAbsorption: 0.02,
+        rimShade: 0.0,
+        rimLight: 0.48,
+        bodyShade: 0.0,
+        specularSharpness: GlassSpecularSharpness.medium,
+        shadow: const [
+          BoxShadow(
+            color: Color(0x0E0E1F33),
+            blurRadius: 3,
+            offset: Offset(0, 1),
+          ),
+          BoxShadow(
+            color: Color(0x160E1F33),
+            blurRadius: 16,
+            offset: Offset(0, 5),
+          ),
+        ],
+      );
+    }
+
+    final s = opticalStrength.clamp(0.0, 1.0);
+    final thickness = 22.0 + 16.0 * s;
+
+    if (t.isDark) {
+      return LiquidGlassSettings(
+        glassColor: Colors.white.withValues(alpha: 0.16),
+        blur: 5.2,
+        frost: 0.0,
+        frostOpacity: 0.0,
+        thickness: thickness,
+        refractiveIndex: 1.22 + 0.22 * s,
+        lensModel: GlassLensModel.spherical,
+        chromaticAberration: scaleChromatic(s, 0.12, 0.62),
+        saturation: 1.48,
+        lightAngle: 0.75 * math.pi,
+        lightIntensity: 0.62,
+        ambientStrength: 0.14,
+        ambientRim: 0.0,
+        fresnelStrength: 0.96,
+        edgeAbsorption: 0.040,
+        rimShade: 0.52,
+        rimShadeEnds: 0.0,
+        rimLight: 1.08,
+        bodyShade: 0.30,
+        specularSharpness: GlassSpecularSharpness.sharp,
+        shadow: const [],
+      );
+    }
+
+    return LiquidGlassSettings(
+      glassColor: Colors.white.withValues(alpha: 0.44),
+      blur: 5.5,
+      frost: 0.0,
+      frostOpacity: 0.0,
+      thickness: thickness,
+      refractiveIndex: 1.20 + 0.22 * s,
+      lensModel: GlassLensModel.spherical,
+      chromaticAberration: scaleChromatic(s, 0.10, 0.56),
+      saturation: 1.65,
+      lightAngle: 0.75 * math.pi,
+      lightIntensity: 0.64,
+      ambientStrength: 0.12,
+      ambientRim: 0.0,
+      fresnelStrength: 0.94,
+      whitenStrength: 0.22,
+      whitenGated: false,
+      edgeAbsorption: 0.032,
+      rimShade: 0.44,
+      rimShadeEnds: 0.20,
+      rimLight: 0.96,
+      bodyShade: 0.0,
+      specularSharpness: GlassSpecularSharpness.sharp,
+      shadow: const [
+        BoxShadow(
+          color: Color(0x0E0E1F33),
+          blurRadius: 3,
+          offset: Offset(0, 1),
+        ),
+        BoxShadow(
+          color: Color(0x180E1F33),
+          blurRadius: 16,
+          offset: Offset(0, 5),
+        ),
+      ],
+    );
+  }
+
   /// Crystal-clear Apple iOS 27 modal sheet, '+' deck, alert platter, context menu & drawer glass:
   /// silky optical bokeh (`7.2dp` sheets / `9.5dp` centered dialogs, zero milky opaque frost wall!)
   /// + spherical curved edge refraction + chromatic dispersion scaled by [opticalStrength].
@@ -1241,7 +1387,7 @@ class GrassBagGlassBarLayer extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
     return AdaptiveLiquidGlassLayer(
-      settings: GrassBagGlassConfig.surfaceSettings(
+      settings: GrassBagGlassConfig.navBarSettings(
         t,
         effectiveTier,
         opticalStrength: opticalStrength,
@@ -1720,7 +1866,7 @@ class GrassBagGlassCircleButton extends StatelessWidget {
         platformViewBackdrop: platformViewBackdrop,
         settings: !effectiveOwnLayer
             ? null
-            : GrassBagGlassConfig.surfaceSettings(
+            : GrassBagGlassConfig.navBarSettings(
                 t,
                 effectiveTier,
                 opticalStrength: opticalStrength,
@@ -1820,7 +1966,7 @@ class GrassBagGlassPillButton extends StatelessWidget {
 
     final effectiveOwnLayer = useOwnLayer || platformViewBackdrop || prominent || tintColor != null;
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
-    final baseSettings = GrassBagGlassConfig.surfaceSettings(
+    final baseSettings = GrassBagGlassConfig.navBarSettings(
       t,
       effectiveTier,
       opticalStrength: opticalStrength,
@@ -4062,15 +4208,21 @@ class GrassBagScrollEdgeMist extends StatelessWidget {
     final hasStatusBar = topPad > 4.0;
     final baseTop = hasStatusBar ? topPad : 0.0;
     final extra = extraHeight.clamp(0.0, 140.0);
-    // Keep the narrow OS status-bar band cleanly shaded so system clock/5G glyphs NEVER
-    // collide with scrolled cards, then dissolve rapidly to 0.0 right above the floating
-    // crystal nav pills so scrolled content refracts unobstructed through the glass!
-    final capH = baseTop + (isSolid ? 64.0 : 28.0) + extra * 0.65;
-    final s1 = (baseTop * 0.85 / capH).clamp(0.18, 0.58);
-    final s2 = ((baseTop + 10.0) / capH).clamp(s1 + 0.10, 0.82);
+    // Apple HIG `.scrollEdgeEffectStyle(.soft)` top legibility curtain:
+    // Covers safe-area status bar + the full 44dp floating navigation button band + a feathered
+    // 24dp buffer tail below the buttons so scrolled chat text and code blocks soften cleanly
+    // before gliding beneath the floating `.regular` Liquid Glass buttons (zero horizontal seam!).
+    final capH = baseTop + (isSolid ? 76.0 : 80.0) + extra * 0.85;
+    final sStatus = ((baseTop + 4.0) / capH).clamp(0.14, 0.44);
+    final sMidBar = ((baseTop + 36.0 + extra * 0.35) / capH).clamp(sStatus + 0.14, 0.70);
+    final sBelowBar = ((baseTop + 58.0 + extra * 0.65) / capH).clamp(sMidBar + 0.10, 0.88);
     final topAlphas = isSolid
-        ? (t.isDark ? const [0.94, 0.78, 0.34, 0.0] : const [0.96, 0.80, 0.36, 0.0])
-        : (t.isDark ? const [0.90, 0.70, 0.22, 0.0] : const [0.90, 0.68, 0.18, 0.0]);
+        ? (t.isDark
+            ? const [0.96, 0.88, 0.64, 0.24, 0.0]
+            : const [0.97, 0.90, 0.66, 0.26, 0.0])
+        : (t.isDark
+            ? const [0.95, 0.84, 0.56, 0.20, 0.0]
+            : const [0.95, 0.82, 0.52, 0.18, 0.0]);
 
     return IgnorePointer(
       child: SizedBox(
@@ -4086,8 +4238,9 @@ class GrassBagScrollEdgeMist extends StatelessWidget {
                 t.bgTop.withValues(alpha: topAlphas[1]),
                 t.bgTop.withValues(alpha: topAlphas[2]),
                 t.bgTop.withValues(alpha: topAlphas[3]),
+                t.bgTop.withValues(alpha: topAlphas[4]),
               ],
-              stops: [0.0, s1, s2, 1.0],
+              stops: [0.0, sStatus, sMidBar, sBelowBar, 1.0],
             ),
           ),
         ),
@@ -4166,7 +4319,12 @@ class GrassBagUnifiedHeader extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
               textAlign: TextAlign.center,
               textScaler: clampedTitleScaler,
-              style: TextStyle(fontSize: 10.5, height: 1.15, color: t.text3),
+              style: TextStyle(
+                fontSize: 11.0,
+                fontWeight: FontWeight.w500,
+                height: 1.15,
+                color: t.text2,
+              ),
             ),
         ],
       ),
@@ -4197,7 +4355,7 @@ class GrassBagUnifiedHeader extends StatelessWidget {
                       icon: CupertinoIcons.chevron_back,
                       tooltip: '返回',
                       tier: tier,
-                      iconSize: 19,
+                      iconSize: 20.5,
                       useOwnLayer: false,
                       platformViewBackdrop: platformViewBackdrop,
                       onTap: onBack,

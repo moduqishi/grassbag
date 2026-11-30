@@ -121,10 +121,11 @@ Future<void> main() async {
   }
 
   // Only warm up Liquid Glass GLSL shaders when glass is enabled, and ALWAYS wait until
-  // AFTER Frame 0 finishes painting so OS splash release (`onFlutterUiDisplayed`) has zero GPU stall!
+  // AFTER Frame 0 finishes painting so the pure-Canvas kinetic logo opens at locked 120fps
+  // while Impeller shaders finish warming BEFORE GrassBagShell mounts behind the splash!
   if (initialGlassTier != GrassBagGlassTier.solid) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _ensureLiquidGlassInitialized(delay: const Duration(milliseconds: 120));
+      _ensureLiquidGlassInitialized(delay: const Duration(milliseconds: 200));
     });
   }
 

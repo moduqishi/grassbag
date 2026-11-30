@@ -367,6 +367,7 @@ class ChatEmptyState extends ConsumerWidget {
                 progressPct: state.runtimeProgressPct,
                 progressMsg: state.runtimeProgressMsg,
                 canCancel: state.runtimeProgressCanCancel,
+                isConnecting: isHostTransientConnecting,
                 hasConnectionError: state.connectionPhase == ConnectionPhase.error,
                 tier: state.glassTier,
                 onBootstrap: () => triggerLocalRuntimeBootstrapWithGuard(context, ref),
@@ -1038,6 +1039,7 @@ class _LocalRuntimeBanner extends StatelessWidget {
     required this.progressPct,
     required this.progressMsg,
     this.canCancel = false,
+    this.isConnecting = false,
     this.hasConnectionError = false,
     required this.tier,
     required this.onBootstrap,
@@ -1050,6 +1052,7 @@ class _LocalRuntimeBanner extends StatelessWidget {
   final int progressPct;
   final String progressMsg;
   final bool canCancel;
+  final bool isConnecting;
   final bool hasConnectionError;
   final GrassBagGlassTier tier;
   final VoidCallback onBootstrap;
@@ -1061,8 +1064,9 @@ class _LocalRuntimeBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final deploying = progressPct > 0 && progressPct < 100;
-    final starting = rt.engineState == 'starting';
-    final hasErr = rt.engineState == 'error' || hasConnectionError;
+    final starting =
+        rt.engineState == 'starting' || (rt.initialized && !rt.engineRunning && isConnecting);
+    final hasErr = !starting && (rt.engineState == 'error' || hasConnectionError);
     final isRemoteThin = !rt.hasBundledRuntimePayloads;
     final sizeLabel = rt.formattedDownloadSize;
 

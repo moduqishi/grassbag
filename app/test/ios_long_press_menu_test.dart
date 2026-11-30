@@ -769,6 +769,38 @@ void main() {
         );
         expect(zeroSheet.chromaticAberration, 0.0);
         expect(maxSheet.chromaticAberration, greaterThan(0.40));
+
+        // Apple HIG iOS 26/27 `.regular` navBarSettings: strong legibility cushion across Light & Dark
+        // while preserving live optical refraction, rimShade meniscus, and chromatic dispersion slider!
+        final navZero = GrassBagGlassConfig.navBarSettings(
+          tok,
+          GrassBagGlassTier.liquid,
+          opticalStrength: 0.0,
+        );
+        final navMid = GrassBagGlassConfig.navBarSettings(
+          tok,
+          GrassBagGlassTier.liquid,
+          opticalStrength: GrassBagGlassConfig.defaultOpticalStrength,
+        );
+        final navMax = GrassBagGlassConfig.navBarSettings(
+          tok,
+          GrassBagGlassTier.liquid,
+          opticalStrength: 1.0,
+        );
+        expect(navMid.blur, greaterThanOrEqualTo(5.0));
+        expect(navMid.frost, 0.0); // Keeps spherical RGB chromatic dispersion pass active on Impeller
+        expect(navMid.rimShade, greaterThanOrEqualTo(0.40));
+        expect(navZero.chromaticAberration, 0.0);
+        expect(navMid.chromaticAberration, greaterThanOrEqualTo(0.09));
+        expect(navMax.chromaticAberration, greaterThanOrEqualTo(0.54));
+        if (tok.isDark) {
+          expect(navMid.glassColor.a, greaterThanOrEqualTo(0.14));
+          expect(navMid.bodyShade, greaterThanOrEqualTo(0.26));
+        } else {
+          expect(navMid.glassColor.a, greaterThanOrEqualTo(0.40));
+          expect(navMid.whitenStrength, greaterThanOrEqualTo(0.20));
+          expect(navMid.shadow, isNotEmpty);
+        }
       }
 
       // 2. End-to-end Settings UI -> global GrassBagGlassTierScope -> SharedPreferences persistence

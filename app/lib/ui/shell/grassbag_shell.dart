@@ -2010,7 +2010,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 : 0.0;
                             final showInChatSearchBtn =
                                 !shellSlice.isEmptyChat && shellSlice.hasActiveSession;
-                            final rightChromeW = (showInChatSearchBtn ? 50.0 : 0.0) +
+                            final rightChromeW = (showInChatSearchBtn ? 52.0 : 0.0) +
                                 (showTopRightBtn ? 54.0 : 0.0);
                             final showStackedHeader = !shellSlice.isEmptyChat &&
                                 (shellSlice.activeWorkspaceName.isNotEmpty ||
@@ -2032,7 +2032,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                           icon: isTab
                                               ? CupertinoIcons.sidebar_left
                                               : CupertinoIcons.line_horizontal_3,
-                                          iconSize: 19,
+                                          iconSize: 20.5,
                                           useOwnLayer: false,
                                           tooltip: isTab ? '展开侧边栏' : '打开侧边栏',
                                           tier: shellSlice.glassTier,
@@ -2070,7 +2070,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                         menuBuilder: _buildNewChatLongPressMenu,
                                         liftedBuilder: (_) => GrassBagGlassCircleButton(
                                           icon: CupertinoIcons.square_pencil,
-                                          iconSize: 18,
+                                          iconSize: 19.5,
                                           useOwnLayer: true,
                                           tier: shellSlice.glassTier,
                                           onTap: () {},
@@ -2078,7 +2078,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                         child: GrassBagGlassCircleButton(
                                           key: const ValueKey('top-left-tab-new-chat'),
                                           icon: CupertinoIcons.square_pencil,
-                                          iconSize: 18,
+                                          iconSize: 19.5,
                                           useOwnLayer: false,
                                           tooltip: '新对话 · 长按更多方式',
                                           tier: shellSlice.glassTier,
@@ -2154,19 +2154,19 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                               ),
                                                               if (isTab &&
                                                                   shellSlice.hasActiveSession) ...[
-                                                                const SizedBox(width: 3),
+                                                                const SizedBox(width: 4),
                                                                 Icon(
                                                                   CupertinoIcons.chevron_down,
-                                                                  size: 10,
-                                                                  color: t.text3,
+                                                                  size: 11.0,
+                                                                  color: t.text2,
                                                                 ),
                                                               ] else if (!isTab &&
                                                                   shellSlice.hasActiveSession) ...[
-                                                                const SizedBox(width: 3),
+                                                                const SizedBox(width: 4),
                                                                 Icon(
                                                                   CupertinoIcons.chevron_right,
-                                                                  size: 10,
-                                                                  color: t.text3,
+                                                                  size: 11.0,
+                                                                  color: t.text2,
                                                                 ),
                                                               ],
                                                             ],
@@ -2197,7 +2197,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                         mainAxisSize: MainAxisSize.min,
                                                         children: [
                                                           GrassBagStatusDot(
-                                                            size: 7,
+                                                            size: 7.5,
                                                             color: hostDotColor,
                                                             pulsing: !hostHealthy &&
                                                                 !hostHasErr &&
@@ -2213,7 +2213,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                               overflow: TextOverflow.ellipsis,
                                                               textScaler: clampedTitleScaler,
                                                               style: TextStyle(
-                                                                fontSize: 14.5,
+                                                                fontSize: 15.0,
                                                                 fontWeight: FontWeight.w600,
                                                                 letterSpacing: -0.25,
                                                                 color: t.text,
@@ -2229,16 +2229,16 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                             const SizedBox(width: 5),
                                                             Icon(
                                                               CupertinoIcons.chevron_down,
-                                                              size: 11,
-                                                              color: t.text3,
+                                                              size: 12.0,
+                                                              color: t.text2,
                                                             ),
                                                           ] else if (!isTab &&
                                                               shellSlice.hasActiveSession) ...[
                                                             const SizedBox(width: 4),
                                                             Icon(
                                                               CupertinoIcons.chevron_right,
-                                                              size: 10.5,
-                                                              color: t.text3,
+                                                              size: 11.5,
+                                                              color: t.text2,
                                                             ),
                                                           ],
                                                         ],
@@ -2297,14 +2297,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 if (showInChatSearchBtn) ...[
                                   const SizedBox(width: 8),
                                   SizedBox(
-                                    width: 42,
+                                    width: 44,
                                     height: 44,
                                     child: Center(
                                       child: GrassBagGlassCircleButton(
                                         key: const ValueKey('top-inchat-search-btn'),
                                         icon: CupertinoIcons.search,
-                                        iconSize: 18,
-                                        size: 42,
+                                        iconSize: 19.5,
+                                        size: 44,
                                         useOwnLayer: false,
                                         tooltip: '搜索本对话',
                                         tier: shellSlice.glassTier,
@@ -2328,7 +2328,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                       menuBuilder: _buildNewChatLongPressMenu,
                                       liftedBuilder: (_) => GrassBagGlassCircleButton(
                                         icon: CupertinoIcons.square_pencil,
-                                        iconSize: 19,
+                                        iconSize: 20.0,
                                         useOwnLayer: true,
                                         tier: shellSlice.glassTier,
                                         onTap: () {},
@@ -2338,7 +2338,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                         icon: isTab
                                             ? CupertinoIcons.sidebar_right
                                             : CupertinoIcons.square_pencil,
-                                        iconSize: 19,
+                                        iconSize: 20.0,
                                         useOwnLayer: false,
                                         tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
                                         tier: shellSlice.glassTier,
@@ -2510,12 +2510,16 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 interactiveGlow: false,
                                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                                 child: () {
-                            final isBooting = shellSlice.nativeEngineState == 'starting';
+                            final isBooting = shellSlice.nativeEngineState == 'starting' ||
+                                (shellSlice.nativeInitialized &&
+                                    shellSlice.nativeEngineState != 'running' &&
+                                    isHostTransientConnecting);
                             final isExtracting = shellSlice.runtimeProgressPct > 0 &&
                                 shellSlice.runtimeProgressPct < 100;
                             final isRemoteThin = !shellSlice.nativeHasBundledPayloads;
-                            final isErr = shellSlice.nativeEngineState == 'error' ||
-                                shellSlice.connectionPhase == ConnectionPhase.error;
+                            final isErr = !isBooting &&
+                                (shellSlice.nativeEngineState == 'error' ||
+                                    shellSlice.connectionPhase == ConnectionPhase.error);
                             final isStopped = shellSlice.nativeInitialized &&
                                 shellSlice.nativeEngineState == 'stopped' &&
                                 !isErr;
@@ -5114,13 +5118,13 @@ class _HeaderLiveSubtitle extends ConsumerWidget {
       color = t.warn;
     } else if (slice.isStopping) {
       label = '$baseLabel · 停止中…';
-      color = t.text3;
+      color = t.text2;
     } else if (slice.isStreaming) {
       label = '$baseLabel · 生成中…';
       color = t.primary;
     } else {
       label = baseLabel;
-      color = hostIsLocal ? t.text3 : t.primary;
+      color = hostIsLocal ? t.text2 : t.primary;
     }
     return AnimatedSwitcher(
       duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
@@ -5133,8 +5137,8 @@ class _HeaderLiveSubtitle extends ConsumerWidget {
         overflow: TextOverflow.ellipsis,
         textScaler: textScaler,
         style: TextStyle(
-          fontSize: 10.5,
-          fontWeight: FontWeight.w500,
+          fontSize: 11.0,
+          fontWeight: FontWeight.w600,
           height: 1.1,
           color: color,
         ),

@@ -22,13 +22,7 @@ import { SessionNormalizer } from './normalizer.js';
 import { StreamHub } from './stream-hub.js';
 import { SduiRegistry } from './sdui.js';
 import { mountPhoneTools } from './phone-tools.js';
-import {
-  hasLegacyInlineImageRepairCompleted,
-  repairLegacyInlineImageSessions,
-} from './session-image-repair.js';
 import { buildQrPathData, encodeQrMatrix } from './qr-svg.js';
-import { renderPairingDashboardHtml } from './pairing-ui.js';
-import { startMdnsAdvertiser } from './mdns.js';
 import { detectDshVersion, registerMetaDomain } from './domains/meta.js';
 import {
   registerChatAndInteractionsDomain,
@@ -36,13 +30,35 @@ import {
 } from './domains/chat.js';
 import { registerWorkspaceDomain } from './domains/workspace.js';
 import { registerSystemDomain } from './domains/system.js';
+import {
+  disposeAllLiveLocalPresets,
+  ensureLiveLocalPresetsSynced,
+  exportAllPresetsZip,
+  exportPresetYaml,
+  exportPresetZip,
+  importPresetPackage,
+  listPresetsEnriched,
+} from './preset-manager.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
+
+let pairingUiModulePromise = null;
+function loadPairingUi() {
+  if (!pairingUiModulePromise) pairingUiModulePromise = import('./pairing-ui.js');
+  return pairingUiModulePromise;
+}
+
+let mdnsModulePromise = null;
+function loadMdnsModule() {
+  if (!mdnsModulePromise) mdnsModulePromise = import('./mdns.js');
+  return mdnsModulePromise;
+}
 
 export const name = 'gbridge';
 export const PREFIX = '/gbridge/v1';
 export const STREAM_PATH = `${PREFIX}/stream`;
 export const UI_PATH = '/gbridge/ui';
 export const PAIRING_API_PATH = '/api/gbridge/pairing';
+export const PRESETS_API_PATH = '/api/gbridge/presets';
 
 const PKG_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
@@ -475,11 +491,21 @@ export function startLanBridgeListener(core, {
       });
       if (auth.ok) {
         if (rawPath === UI_PATH && typeof entry.getPairingSnapshot === 'function') {
-          res.writeHead(200, {
-            'content-type': 'text/html; charset=utf-8',
-            'cache-control': 'no-store',
-          });
-          res.end(renderPairingDashboardHtml(entry.getPairingSnapshot(), { apiPath: `${PREFIX}/pairing` }));
+          loadPairingUi()
+            .then(({ renderPairingDashboardHtml }) => {
+              if (res.writableEnded || res.destroyed) return;
+              res.writeHead(200, {
+                'content-type': 'text/html; charset=utf-8',
+                'cache-control': 'no-store',
+              });
+              res.end(renderPairingDashboardHtml(entry.getPairingSnapshot(), {
+                apiPath: `${PREFIX}/pairing`,
+                presetsApiPath: `${PREFIX}/presets`,
+              }));
+            })
+            .catch((err) => {
+              sendError(res, new GbridgeError(500, 'gbridge/ui_render_failed', err?.message || String(err)));
+            });
           return;
         }
         sendJson(res, 200, {
@@ -1001,12 +1027,20 @@ export function createPairingController(ctx, core, config = {}) {
   const lanHost = typeof config.lanHost === 'string' && config.lanHost.trim()
     ? config.lanHost.trim()
     : (process.env.GBRIDGE_LAN_HOST || '0.0.0.0');
-  let lanToken = resolveOrCreateLanToken(config.lanToken ?? process.env.GBRIDGE_LAN_TOKEN);
+  // Lazy-resolve LAN token so Android UDS mode avoids synchronous token file I/O on cold boot.
+  let lanToken = null;
+  const getLanToken = () => {
+    if (!lanToken) {
+      lanToken = resolveOrCreateLanToken(config.lanToken ?? process.env.GBRIDGE_LAN_TOKEN);
+    }
+    return lanToken;
+  };
   let lanHandle = null;
   let lanWanted = false;
   let lanOpChain = Promise.resolve();
   let disposed = false;
   let mdnsHandle = null;
+  let mdnsStarting = false;
   const mdnsEnabled = config.mdns !== false && process.env.GBRIDGE_MDNS !== '0' && !udsPath;
 
   const PAIRING_CODE_TTL_MS = Number.isFinite(Number(config.pairingCodeTtlMs)) && Number(config.pairingCodeTtlMs) >= 1000
@@ -1117,13 +1151,23 @@ export function createPairingController(ctx, core, config = {}) {
       bridgeVersion: core.version,
       requiresAuth: true,
     };
-    if (!mdnsHandle) {
-      mdnsHandle = startMdnsAdvertiser({
-        ...mdnsPayload,
-        getIpv4List: () => listReachableNetworkInterfaces().map((item) => item.ip),
-        logger,
-      });
-    } else {
+    if (!mdnsHandle && !mdnsStarting) {
+      mdnsStarting = true;
+      loadMdnsModule()
+        .then(({ startMdnsAdvertiser }) => {
+          mdnsStarting = false;
+          if (disposed || mdnsHandle) return;
+          mdnsHandle = startMdnsAdvertiser({
+            ...mdnsPayload,
+            getIpv4List: () => listReachableNetworkInterfaces().map((item) => item.ip),
+            logger,
+          });
+        })
+        .catch((err) => {
+          mdnsStarting = false;
+          logSuppressed(logger, 'mdns', err, { level: 'debug', detail: 'lazy mDNS module load failed' });
+        });
+    } else if (mdnsHandle) {
       mdnsHandle.update(mdnsPayload);
     }
   };
@@ -1210,7 +1254,7 @@ export function createPairingController(ctx, core, config = {}) {
       host: lanHost,
       port: preferredPort,
       avoidPorts,
-      token: lanToken,
+      token: getLanToken(),
       surface,
       logger,
       getPairingSnapshot: () => getSnapshot(),
@@ -1513,20 +1557,31 @@ export function apply(ctx, config = {}) {
         }, 4000);
         sweepTimer.unref?.();
       }
-      // Fast-path O(1) skip once historical sessions have been migrated cleanly.
-      if (hasLegacyInlineImageRepairCompleted(dshHome)) return;
+      // Fast-path O(1) skip once historical sessions have been migrated cleanly (avoids loading zlib & repair module).
+      const legacyRepairMarker = join(dshHome, '.gbridge-legacy-image-repair-v1.json');
+      if (process.env.GBRIDGE_FORCE_LEGACY_IMAGE_SCAN !== '1' && existsSync(legacyRepairMarker)) return;
       const attachments = attCtx.attachments ?? attCtx.get?.('attachments');
       const repairPromise = new Promise((resolve) => setImmediate(resolve))
-        .then(() => repairLegacyInlineImageSessions({ dshHome, attachments, logger }))
+        .then(() => import('./session-image-repair.js'))
+        .then(({ hasLegacyInlineImageRepairCompleted, repairLegacyInlineImageSessions }) => {
+          if (hasLegacyInlineImageRepairCompleted(dshHome)) return null;
+          return repairLegacyInlineImageSessions({ dshHome, attachments, logger });
+        })
         .catch((err) => {
           logger?.warn?.('[gbridge] legacy inline image session scan failed:', err?.message || err);
         });
       core.setLegacyImageRepairPromise(repairPromise);
     });
 
-    // Start host event pump once typertGateway is mounted.
-    ctx.inject(['typertGateway'], () => {
+    // Start host event pump as soon as BOTH `typertGateway` & `connection` are mounted
+    // (avoiding premature `resolvePeer() === undefined` 500ms-1500ms retry sleep on cold start).
+    ctx.inject(['typertGateway', 'connection'], () => {
       core.hub.startHostEventPump();
+    });
+    ctx.inject(['typertGateway'], () => {
+      if (core.gateway.resolvePeer()) {
+        core.hub.startHostEventPump();
+      }
     });
 
     // Register `/api/gbridge/pairing` on DSH's `connection.fetch` so BOTH Electron Desktop (IPC)
@@ -1567,6 +1622,92 @@ export function apply(ctx, config = {}) {
             }
           },
         }), 'gbridge: /api/gbridge/pairing');
+
+        // Register `/api/gbridge/presets` on DSH's `connection.fetch` so BOTH Desktop Electron (IPC)
+        // and `dsh web` can list, export (`.zip` / YAML / batch `.zip`), and import presets inside
+        // the `dsh-gbridge` plugin UI without extra auth setup!
+        connCtx.effect(() => connCtx.connection.fetch.register({
+          path: PRESETS_API_PATH,
+          methods: ['GET', 'POST'],
+          requestBody: 'buffered',
+          fetch: async (request) => {
+            try {
+              const reqUrl = new URL(request.url, 'http://gbridge.local');
+              if (request.method === 'POST') {
+                const text = await request.text();
+                let body = {};
+                if (text) {
+                  try { body = JSON.parse(text); } catch {
+                    throw new GbridgeError(400, 'gbridge/invalid_json', 'invalid JSON payload');
+                  }
+                }
+                const imported = await importPresetPackage({
+                  ctx,
+                  gateway: core.gateway,
+                  hub: core.hub,
+                  peer: null,
+                  body,
+                });
+                return new Response(JSON.stringify({ v: 1, ...imported }), {
+                  status: 201,
+                  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+                });
+              }
+
+              const exportAll = reqUrl.searchParams.get('exportAll');
+              if (exportAll === '1' || exportAll === 'true') {
+                const allZip = await exportAllPresetsZip({ ctx, gateway: core.gateway, peer: null });
+                const safeName = allZip.filename.replace(/["\\\r\n]/g, '_');
+                return new Response(allZip.buffer, {
+                  status: 200,
+                  headers: {
+                    'content-type': 'application/zip',
+                    'content-disposition': `attachment; filename="${safeName}"`,
+                    'cache-control': 'no-store',
+                  },
+                });
+              }
+
+              const exportId = (reqUrl.searchParams.get('export') || '').trim();
+              if (exportId) {
+                const format = (reqUrl.searchParams.get('format') || 'zip').trim().toLowerCase();
+                if (format === 'yaml') {
+                  const yamlPayload = await exportPresetYaml({ ctx, gateway: core.gateway, peer: null, presetId: exportId });
+                  return new Response(JSON.stringify({ v: 1, ...yamlPayload }), {
+                    status: 200,
+                    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+                  });
+                }
+                const exported = await exportPresetZip({ ctx, gateway: core.gateway, peer: null, presetId: exportId });
+                const safeName = exported.filename.replace(/["\\\r\n]/g, '_');
+                return new Response(exported.buffer, {
+                  status: 200,
+                  headers: {
+                    'content-type': 'application/zip',
+                    'content-disposition': `attachment; filename="${safeName}"`,
+                    'cache-control': 'no-store',
+                  },
+                });
+              }
+
+              await ensureLiveLocalPresetsSynced(ctx, logger).catch((err) => {
+                logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'ensureLiveLocalPresetsSynced failed on /api/gbridge/presets' });
+              });
+              const enriched = await listPresetsEnriched({ ctx, gateway: core.gateway, peer: null });
+              return new Response(JSON.stringify({ v: 1, presets: enriched.presets, selectedDefault: enriched.selectedDefault }), {
+                status: 200,
+                headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+              });
+            } catch (err) {
+              const status = err instanceof GbridgeError ? err.status : 500;
+              const code = err instanceof GbridgeError ? err.code : 'gbridge/internal_error';
+              return new Response(JSON.stringify({ error: { code, message: err?.message || String(err) } }), {
+                status,
+                headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+              });
+            }
+          },
+        }), 'gbridge: /api/gbridge/presets');
       }
     });
 
@@ -1592,13 +1733,40 @@ export function apply(ctx, config = {}) {
             sendError(res, new GbridgeError(auth.status, auth.code, auth.message));
             return;
           }
-          res.writeHead(200, {
-            'content-type': 'text/html; charset=utf-8',
-            'cache-control': 'no-store',
-          });
-          res.end(renderPairingDashboardHtml(pairing.getSnapshot(), { apiPath: PAIRING_API_PATH }));
+          loadPairingUi()
+            .then(({ renderPairingDashboardHtml }) => {
+              if (res.writableEnded || res.destroyed) return;
+              res.writeHead(200, {
+                'content-type': 'text/html; charset=utf-8',
+                'cache-control': 'no-store',
+              });
+              res.end(renderPairingDashboardHtml(pairing.getSnapshot(), {
+                apiPath: PAIRING_API_PATH,
+                presetsApiPath: PRESETS_API_PATH,
+              }));
+            })
+            .catch((err) => {
+              sendError(res, new GbridgeError(500, 'gbridge/ui_render_failed', err?.message || String(err)));
+            });
         },
       }), 'gbridge: HTML /gbridge/ui');
+    });
+
+    // Defer live registration of GrassBag local presets (`<dshHome>/grassbag-presets/*`) off the
+    // cold-boot critical path (so mounting local preset Cordis subtrees never stalls `bridge.sock`
+    // or `GET /bootstrap`). Any `/presets` or custom-preset `POST /sessions` request triggers
+    // `ensureLiveLocalPresetsSynced()` immediately on demand if it arrives earlier!
+    ctx.inject(['agentPresets'], (apCtx) => {
+      const presetSyncTimer = setTimeout(() => {
+        void ensureLiveLocalPresetsSynced(apCtx, logger).catch((err) => {
+          logSuppressed(logger, 'preset-manager', err, { detail: 'deferred syncLiveLocalPresets failed' });
+        });
+      }, 2500);
+      presetSyncTimer.unref?.();
+      apCtx.effect(() => () => {
+        clearTimeout(presetSyncTimer);
+        void disposeAllLiveLocalPresets();
+      }, 'gbridge: live local presets');
     });
 
     // Optional `/grassbag` slash command so users can inspect their QR/pairing URL from any chat!

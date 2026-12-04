@@ -156,3 +156,64 @@ test('GET /account?fast=1 returns local account/getState without remote profile/
   assert.equal(calls.includes('account/getProfile'), true);
   assert.equal(calls.includes('account/getBalance'), true);
 });
+
+test('GET /bootstrap never stalls on slow public-internet session/modelCatalog and publishes models.changed after warmup', async () => {
+  const prevBudget = process.env.GBRIDGE_BOOTSTRAP_MODELS_BUDGET_MS;
+  process.env.GBRIDGE_BOOTSTRAP_MODELS_BUDGET_MS = '40';
+  try {
+    const router = createMiniRouter();
+    let resolveSlowModels = null;
+    const published = [];
+    const gateway = {
+      has: (ep) => ['session/list', 'session/modelCatalog', 'account/getState'].includes(ep),
+      listEndpoints: () => ['session/list', 'session/modelCatalog', 'account/getState'],
+      call: async (ep) => {
+        if (ep === 'session/list') return [{ sessionId: 's1', title: 'Fast', cwd: '/root/workspace' }];
+        if (ep === 'account/getState') return { phase: 'signed-in' };
+        if (ep === 'session/modelCatalog') {
+          return new Promise((resolve) => { resolveSlowModels = resolve; });
+        }
+        return null;
+      },
+    };
+    const ctx = { get: () => undefined, logger: { debug() {}, warn() {} } };
+    const hub = {
+      clients: new Set(),
+      pendingInteractions: new Map(),
+      upstreamStreams: new Map(),
+      publish(ch, ev, data) { published.push({ ch, ev, data }); },
+    };
+    const sdui = { register() {}, listSurfaces: () => [] };
+    registerMetaDomain(router, {
+      ctx,
+      gateway,
+      hub,
+      sdui,
+      bridgeVersion: '0.2.0',
+      bootId: 'boot-slow-models',
+      phoneState: { active: true },
+      isLocalAndroid: false,
+    });
+
+    const route = router.find('GET', '/bootstrap');
+    const t0 = Date.now();
+    const res = createFakeRes();
+    await route.handler({}, res, { searchParams: new URLSearchParams(), peer: null, mode: 'uds' });
+    const elapsed = Date.now() - t0;
+
+    assert.equal(res.statusCode, 200);
+    assert.ok(elapsed < 400, `expected /bootstrap to return briskly without waiting on slow models, took ${elapsed}ms`);
+    const body = JSON.parse(res.body);
+    assert.equal(body.sessionsOk, true);
+    assert.equal(body.sessions.length, 1);
+    assert.equal(body.modelsDeferred, true);
+
+    // Once background HTTPS finishes, hub publishes `models.changed` and cache is populated for subsequent calls!
+    resolveSlowModels({ groups: [{ id: 'deepseek', models: [{ id: 'deepseek-chat' }] }] });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(published.some((p) => p.ev === 'models.changed'));
+  } finally {
+    if (prevBudget === undefined) delete process.env.GBRIDGE_BOOTSTRAP_MODELS_BUDGET_MS;
+    else process.env.GBRIDGE_BOOTSTRAP_MODELS_BUDGET_MS = prevBudget;
+  }
+});

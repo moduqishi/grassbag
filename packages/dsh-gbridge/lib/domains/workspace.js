@@ -6,9 +6,16 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
-import { listArchiveFile, readArchiveEntry } from '../archive-inspector.js';
 import { GbridgeError, readJsonBody, sendBinary, sendJson } from '../http-util.js';
 import { logSuppressed } from '../diagnostics.js';
+
+let archiveInspectorModulePromise = null;
+function loadArchiveInspector() {
+  if (!archiveInspectorModulePromise) {
+    archiveInspectorModulePromise = import('../archive-inspector.js');
+  }
+  return archiveInspectorModulePromise;
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -103,7 +110,7 @@ function normalizeExplicitWorkspace(w) {
  * falling back to `workspace/follow` baseline frame (`frame.value.items`).
  */
 export async function readWorkspaceRegistrySnapshot(ctx, gateway, peer) {
-  const reg = ctx?.get?.('workspaceRegistry') ?? ctx?.workspaceRegistry;
+  const reg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
   if (reg && typeof reg.list === 'function') {
     const items = reg.list()
       .map((ws) => normalizeExplicitWorkspace({
@@ -148,7 +155,7 @@ export async function ensureExplicitWorkspaceForPath(ctx, gateway, dirPath, { ti
   const existing = snap.workspaces.find((w) => safeRealpath(w.path) === canonical || w.path === clean);
   if (existing) return existing;
 
-  const reg = ctx?.get?.('workspaceRegistry') ?? ctx?.workspaceRegistry;
+  const reg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
   if (reg && typeof reg.create === 'function') {
     try {
       const created = await reg.create(canonical, title ? { title } : undefined);
@@ -501,9 +508,21 @@ function resolveScheduleTarget(body) {
 export function buildWorkspacesListData({ wsSnap = null, rawSessions = [] } = {}) {
   const safeSnap = wsSnap ?? { workspaces: [], archivedSessionIds: [], pinnedSessionIds: [] };
   const explicit = safeSnap.workspaces ?? [];
+  // Deduplicate `safeRealpath` calls per unique path so 50 sessions sharing `/root/workspace`
+  // trigger ONE `realpathSync` instead of 50 redundant container syscalls during `/bootstrap`!
+  const realpathMemo = new Map();
+  const cachedSafeRealpath = (p) => {
+    if (typeof p !== 'string' || !p) return '';
+    let hit = realpathMemo.get(p);
+    if (hit === undefined) {
+      hit = safeRealpath(p);
+      realpathMemo.set(p, hit);
+    }
+    return hit;
+  };
   const seenPaths = new Set(
     explicit
-      .map((w) => safeRealpath(w.rootPath ?? w.path))
+      .map((w) => cachedSafeRealpath(w.rootPath ?? w.path))
       .filter(Boolean),
   );
 
@@ -513,7 +532,7 @@ export function buildWorkspacesListData({ wsSnap = null, rawSessions = [] } = {}
     for (const s of rawSessions) {
       const cwd = s?.cwd ?? s?.projections?.values?.workingDirectory;
       if (typeof cwd !== 'string' || !cwd.trim()) continue;
-      const canon = safeRealpath(cwd);
+      const canon = cachedSafeRealpath(cwd);
       if (seenPaths.has(canon)) continue;
       const ts = Number(s?.updatedAt ?? 0);
       const sid = s?.sessionId ?? s?.id ?? null;
@@ -625,7 +644,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
 
     // Optionally attach matching ungrouped sessions so they immediately appear grouped in Official WebUI!
     let attachedCount = 0;
-    const reg = ctx?.get?.('workspaceRegistry') ?? ctx?.workspaceRegistry;
+    const reg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
     if (norm?.workspaceId && body.attachMatchingSessions !== false && reg && typeof reg.get === 'function' && gateway.has('session/list')) {
       const entity = reg.get(norm.workspaceId);
       if (entity && typeof entity.attachSession === 'function') {
@@ -655,7 +674,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
       ? await gateway.call('session/list', {}, { peer }).catch(() => [])
       : [];
     const sessions = Array.isArray(rawSessions) ? rawSessions : (rawSessions?.items ?? rawSessions?.sessions ?? []);
-    const reg = ctx?.get?.('workspaceRegistry') ?? ctx?.workspaceRegistry;
+    const reg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
     const createdWorkspaces = [];
     let attachedCount = 0;
 
@@ -696,7 +715,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
     const body = await readJsonBody(req);
     const sessionId = String(body.sessionId || '');
     if (!sessionId) throw new GbridgeError(400, 'gbridge/validation_error', 'sessionId is required');
-    const reg = ctx?.get?.('workspaceRegistry') ?? ctx?.workspaceRegistry;
+    const reg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
     const entity = reg?.get?.(params.id);
     if (entity && typeof entity.attachSession === 'function') {
       await entity.attachSession(sessionId);
@@ -1086,6 +1105,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
     }
     if (!st.isFile()) throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'requested path is not a regular file');
     try {
+      const { listArchiveFile } = await loadArchiveInspector();
       const archive = await listArchiveFile(fullPath, { maxEntries });
       sendJson(res, 200, {
         v: 1,
@@ -1110,6 +1130,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
     }
     const { fullPath } = assertContainedWorkspacePath(dirPath, path);
     try {
+      const { readArchiveEntry } = await loadArchiveInspector();
       const extracted = await readArchiveEntry(fullPath, entry, { maxBytes: 8 * 1024 * 1024 });
       sendBinary(res, 200, extracted.bytes, 'application/octet-stream');
     } catch (err) {

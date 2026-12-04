@@ -1981,7 +1981,19 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       if (!appSnapshot.nativeStatusHydrated ||
           appSnapshot.nativeRuntimeStatus.engineState == 'starting' ||
           (appSnapshot.runtimeProgressPct > 0 && appSnapshot.runtimeProgressPct < 100)) {
-        ctrl.showToast('本机 DSH 引擎正在启动中，已保留输入内容…', tone: ToastTone.info);
+        if (widget.editingContextNotifier?.value == null && text.isNotEmpty) {
+          ctrl.queueBootDeferredPrompt(text, mode: mode);
+          ctrl.setComposerDraftForScope(appSnapshot.activeHostId, appSnapshot.activeSessionId, '');
+          _suppressDraftSync = true;
+          widget.controller.clear();
+          _suppressDraftSync = false;
+          setState(() {
+            _hasText = false;
+            _activeQuote = null;
+          });
+        } else {
+          ctrl.showToast('本机 DSH 引擎正在启动中，已保留输入内容…', tone: ToastTone.info);
+        }
         return;
       }
       if (!appSnapshot.nativeRuntimeStatus.initialized) {
@@ -2006,7 +2018,21 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         (appSnapshot.connectionPhase == ConnectionPhase.connecting ||
             appSnapshot.connectionPhase == ConnectionPhase.reconnecting ||
             appSnapshot.connectionPhase == ConnectionPhase.bootstrapping)) {
-      ctrl.showToast('正在连接主机，连接成功后可立即发送（已保留输入内容）', tone: ToastTone.info);
+      if (appSnapshot.activeHost.isLocal &&
+          widget.editingContextNotifier?.value == null &&
+          text.isNotEmpty) {
+        ctrl.queueBootDeferredPrompt(text, mode: mode);
+        ctrl.setComposerDraftForScope(appSnapshot.activeHostId, appSnapshot.activeSessionId, '');
+        _suppressDraftSync = true;
+        widget.controller.clear();
+        _suppressDraftSync = false;
+        setState(() {
+          _hasText = false;
+          _activeQuote = null;
+        });
+      } else {
+        ctrl.showToast('正在连接主机，连接成功后可立即发送（已保留输入内容）', tone: ToastTone.info);
+      }
       return;
     }
     if (!appSnapshot.activeHost.isLocal &&

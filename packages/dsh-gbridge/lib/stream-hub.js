@@ -181,9 +181,15 @@ export class StreamHub {
   startHostEventPump() {
     if (this._disposed || this._eventsAbort) return;
     if (!this.gateway?.ready) return;
+    const nextHostEventRetryDelay = () => {
+      const steps = [80, 200, 500, 1500];
+      const idx = Math.min(this._eventsRetryAttempt || 0, steps.length - 1);
+      this._eventsRetryAttempt = (this._eventsRetryAttempt || 0) + 1;
+      return steps[idx];
+    };
     const peer = this.gateway.resolvePeer();
     if (!peer) {
-      this._scheduleHostEventReconnect(500);
+      this._scheduleHostEventReconnect(nextHostEventRetryDelay());
       return;
     }
     this._eventsPeer = peer;
@@ -196,13 +202,13 @@ export class StreamHub {
       this.logger?.warn?.('[gbridge] openRemoteEvents failed:', err?.message || err);
       this._eventsAbort = null;
       this._eventsPeer = null;
-      this._scheduleHostEventReconnect(1500);
+      this._scheduleHostEventReconnect(nextHostEventRetryDelay());
       return;
     }
     if (!stream) {
       this._eventsAbort = null;
       this._eventsPeer = null;
-      this._scheduleHostEventReconnect(1500);
+      this._scheduleHostEventReconnect(nextHostEventRetryDelay());
       return;
     }
     const signal = abort.signal;
@@ -229,7 +235,7 @@ export class StreamHub {
             }
           }
         }
-        this._scheduleHostEventReconnect(1500);
+        this._scheduleHostEventReconnect(nextHostEventRetryDelay());
       }
     })();
   }
@@ -237,6 +243,7 @@ export class StreamHub {
   _handleHostEventFrame(frame) {
     if (!frame || typeof frame !== 'object') return;
     if (frame.type === 'ready') {
+      this._eventsRetryAttempt = 0;
       this._eventsClientId = frame.clientId || null;
       this.publish('host', 'host.ready', { home: frame.host?.home ?? null });
       return;

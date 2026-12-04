@@ -25,6 +25,7 @@ import {
   readLiveSessionQueue,
 } from '../inbox-queue.js';
 import { logSuppressed } from '../diagnostics.js';
+import { ensureLiveLocalPresetsSynced } from '../preset-manager.js';
 
 function isAttachmentWriteFailedError(err) {
   if (!err || typeof err !== 'object') return false;
@@ -381,7 +382,14 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     }
     if (typeof body.sessionId === 'string' && body.sessionId) createArgs.sessionId = body.sessionId;
     const preset = body.agentPreset ?? body.presetId;
-    if (typeof preset === 'string' && preset) createArgs.agentPreset = preset;
+    if (typeof preset === 'string' && preset) {
+      createArgs.agentPreset = preset;
+      if (!['standard', 'minimal', 'ptc', 'cordis'].includes(preset)) {
+        await ensureLiveLocalPresetsSynced(ctx, ctx?.logger).catch((err) => {
+          logSuppressed(ctx?.logger, 'chat', err, { level: 'debug', detail: 'on-demand ensureLiveLocalPresetsSynced before session/create failed' });
+        });
+      }
+    }
 
     const created = await gateway.call('session/create', createArgs, { peer });
     const createdId = created?.sessionId ?? created?.id;
@@ -1168,7 +1176,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       await lookupSessionRef();
     }
     const readNonImageFromAttachmentsStore = async (ref) => {
-      const attSvc = typeof ctx?.get === 'function' ? (ctx.get('attachments') ?? ctx.attachments) : ctx?.attachments;
+      const attSvc = typeof ctx?.get === 'function' ? ctx.get('attachments') : ctx?.attachments;
       if (!attSvc || typeof attSvc.readFileStream !== 'function' || !ref) return null;
       const MAX_PREVIEW_BYTES = 16 * 1024 * 1024;
       const chunks = [];

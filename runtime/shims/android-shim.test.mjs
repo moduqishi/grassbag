@@ -123,3 +123,140 @@ test('android-shim boot cache uninstalls cleanly on stderr dsh web ready line', 
   assert.equal(res.wrappedDuringBoot, true);
   assert.equal(res.restoredAfterBoot, true);
 });
+
+test('android-shim deduplicates nested zod imports to single root zod instance via registerHooks', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'gb-zod-dedupe-'));
+  try {
+    mkdirSync(join(root, 'node_modules/zod'), { recursive: true });
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({ name: 'slot-root', type: 'module' }),
+    );
+    writeFileSync(
+      join(root, 'node_modules/zod/package.json'),
+      JSON.stringify({ name: 'zod', version: '4.6.7', type: 'module', exports: { '.': './index.js', './v4': './v4.js' } }),
+    );
+    writeFileSync(join(root, 'node_modules/zod/index.js'), 'export const tag = "ROOT_ZOD"; export const token = {};\n');
+    writeFileSync(join(root, 'node_modules/zod/v4.js'), 'export const v4Tag = "ROOT_ZOD_V4";\n');
+
+    // Two separate nested @deepseek-ai plugins each carrying their own private nested zod copy
+    for (const pkg of ['pkg-a', 'pkg-b']) {
+      mkdirSync(join(root, `node_modules/@deepseek-ai/${pkg}/node_modules/zod`), { recursive: true });
+      writeFileSync(
+        join(root, `node_modules/@deepseek-ai/${pkg}/package.json`),
+        JSON.stringify({ name: `@deepseek-ai/${pkg}`, type: 'module' }),
+      );
+      writeFileSync(
+        join(root, `node_modules/@deepseek-ai/${pkg}/node_modules/zod/package.json`),
+        JSON.stringify({ name: 'zod', version: '4.6.6', type: 'module', exports: { '.': './index.js', './v4': './v4.js' } }),
+      );
+      writeFileSync(
+        join(root, `node_modules/@deepseek-ai/${pkg}/node_modules/zod/index.js`),
+        `export const tag = "NESTED_${pkg}"; export const token = {};\n`,
+      );
+      writeFileSync(
+        join(root, `node_modules/@deepseek-ai/${pkg}/node_modules/zod/v4.js`),
+        `export const v4Tag = "NESTED_${pkg}_V4";\n`,
+      );
+      writeFileSync(
+        join(root, `node_modules/@deepseek-ai/${pkg}/index.js`),
+        'import { tag, token } from "zod"; import { v4Tag } from "zod/v4"; export { tag, token, v4Tag };\n',
+      );
+    }
+
+    const runner = `
+      await import(${JSON.stringify(SHIM_PATH)});
+      const a = await import(${JSON.stringify(join(root, 'node_modules/@deepseek-ai/pkg-a/index.js'))});
+      const b = await import(${JSON.stringify(join(root, 'node_modules/@deepseek-ai/pkg-b/index.js'))});
+      console.log(JSON.stringify({
+        tagA: a.tag,
+        tagB: b.tag,
+        v4A: a.v4Tag,
+        v4B: b.v4Tag,
+        sameInstance: a.token === b.token,
+      }));
+    `;
+    const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', runner], {
+      timeout: 15000,
+      env: { ...process.env, GBRIDGE_LOCAL_ANDROID: '1', GBRIDGE_ZOD_DEDUPE_ROOT: root },
+    });
+    const res = JSON.parse(stdout.trim());
+    assert.equal(res.tagA, 'ROOT_ZOD');
+    assert.equal(res.tagB, 'ROOT_ZOD');
+    assert.equal(res.v4A, 'ROOT_ZOD_V4');
+    assert.equal(res.v4B, 'ROOT_ZOD_V4');
+    assert.equal(res.sameInstance, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('android-shim Unified Binary Boot Snapshot (GBSNAP01) records, replays modules/manifests, invalidates on mtime, and recovers from corruption', async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, utimesSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'gb-snap-test-'));
+  const snapFile = join(root, 'boot-snapshot.bin');
+  try {
+    mkdirSync(join(root, 'node_modules/demo-pkg'), { recursive: true });
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'slot-root', type: 'module' }));
+    writeFileSync(
+      join(root, 'node_modules/demo-pkg/package.json'),
+      JSON.stringify({ name: 'demo-pkg', version: '1.0.0', type: 'module', exports: { '.': './index.js' } }),
+    );
+    writeFileSync(join(root, 'node_modules/demo-pkg/index.js'), 'export const val = "SNAP_V1";\n');
+    writeFileSync(join(root, 'entry.mjs'), 'import { val } from "demo-pkg"; export { val };\n');
+
+    const runBoot = async (extraEnv = {}) => {
+      const runner = `
+        import fs from 'node:fs';
+        await import(${JSON.stringify(SHIM_PATH)});
+        const mod = await import(${JSON.stringify(join(root, 'entry.mjs'))});
+        const pkgTxt = fs.readFileSync(${JSON.stringify(join(root, 'node_modules/demo-pkg/package.json'))}, 'utf8');
+        process.stderr.write('dsh web: http://127.0.0.1:13080/?token=snap\\n');
+        console.log(JSON.stringify({ val: mod.val, pkgName: JSON.parse(pkgTxt).name }));
+      `;
+      const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', runner], {
+        timeout: 15000,
+        env: {
+          ...process.env,
+          GBRIDGE_LOCAL_ANDROID: '1',
+          GBRIDGE_DSH_BOOT: '1',
+          GBRIDGE_ZOD_DEDUPE_ROOT: root,
+          GBRIDGE_BOOT_SNAPSHOT_FILE: snapFile,
+          GBRIDGE_BOOT_SNAPSHOT_SYNC_FLUSH: '1',
+          ...extraEnv,
+        },
+      });
+      return JSON.parse(stdout.trim());
+    };
+
+    // Pass 1: records binary snapshot (`GBSNAP01`)
+    const r1 = await runBoot();
+    assert.equal(r1.val, 'SNAP_V1');
+    assert.equal(r1.pkgName, 'demo-pkg');
+    assert.equal(existsSync(snapFile), true);
+    const snapBytes = readFileSync(snapFile);
+    assert.equal(snapBytes.subarray(0, 8).toString('ascii'), 'GBSNAP01');
+
+    // Pass 2: replay directly from snapshot (verify zero-disk replay by mutating file WITHOUT changing root package.json mtime)
+    writeFileSync(join(root, 'node_modules/demo-pkg/index.js'), 'export const val = "DISK_SHOULD_BE_BYPASSED";\n');
+    const r2 = await runBoot();
+    assert.equal(r2.val, 'SNAP_V1', 'expected Boot #2 to serve module directly from GBSNAP01 snapshot');
+
+    // Pass 3: bump root package.json mtime -> snapshot MUST auto-invalidate and read live disk!
+    const future = new Date(Date.now() + 10_000);
+    utimesSync(join(root, 'package.json'), future, future);
+    const r3 = await runBoot();
+    assert.equal(r3.val, 'DISK_SHOULD_BE_BYPASSED', 'expected snapshot to invalidate cleanly on mtime change');
+
+    // Pass 4: corrupt snapshot file -> must recover silently without crashing!
+    writeFileSync(snapFile, Buffer.from('CORRUPT_GARBAGE'));
+    const r4 = await runBoot();
+    assert.equal(r4.val, 'DISK_SHOULD_BE_BYPASSED');
+    assert.equal(readFileSync(snapFile).subarray(0, 8).toString('ascii'), 'GBSNAP01');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

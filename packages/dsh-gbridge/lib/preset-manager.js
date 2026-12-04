@@ -16,6 +16,7 @@
 
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, extname, join, posix } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
@@ -241,11 +242,219 @@ const DEFAULT_STANDARD_PLUGINS_TAIL = `          - id: time-context
 
 // ---------------- Path & ID Helpers ----------------
 
+function safeGetCtxService(ctx, name) {
+  if (!ctx || typeof ctx !== 'object') return undefined;
+  if (typeof ctx.get === 'function') {
+    try {
+      return ctx.get(name);
+    } catch (err) {
+      ignoreCleanupError(err);
+      return undefined;
+    }
+  }
+  return ctx[name];
+}
+
 export function getPresetsRoot(ctx) {
-  const override = ctx?.gbridgePresetsRoot || process.env.GB_PRESETS_ROOT;
+  const fromCtx = safeGetCtxService(ctx, 'gbridgePresetsRoot');
+  const override = (typeof fromCtx === 'string' && fromCtx.trim())
+    ? fromCtx.trim()
+    : process.env.GB_PRESETS_ROOT;
   if (override && typeof override === 'string') return override;
   const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
   return join(dshHome, 'grassbag-presets');
+}
+
+// ---------------- Live Cordis `agentPresets` Registration ----------------
+
+let cachedJsYaml = undefined;
+
+function loadJsYaml(ctx) {
+  if (cachedJsYaml !== undefined) return cachedJsYaml;
+  const bases = [];
+  const ownerBase = safeGetCtxService(ctx, 'agentPresets')?.owner?.baseUrl;
+  if (typeof ownerBase === 'string' && ownerBase) bases.push(ownerBase);
+  bases.push(import.meta.url);
+  bases.push(join(process.cwd(), 'package.json'));
+  const dshSlotPkg = '/opt/dsh-slots/current/package.json';
+  if (existsSync(dshSlotPkg)) bases.push(dshSlotPkg);
+  for (const base of bases) {
+    try {
+      const req = createRequire(base);
+      const mod = req('js-yaml');
+      if (mod && typeof mod.load === 'function' && typeof mod.Type === 'function') {
+        cachedJsYaml = mod;
+        return mod;
+      }
+    } catch (err) {
+      ignoreCleanupError(err);
+    }
+  }
+  cachedJsYaml = null;
+  return null;
+}
+
+/**
+ * Safely evaluate standard Cordis `!!js` platform expressions without ever invoking `eval()`.
+ */
+function evaluateSafeCordisJsExpr(rawExpr) {
+  const expr = String(rawExpr || '').trim();
+  if (expr === 'true') return true;
+  if (expr === 'false') return false;
+  const platEq = /^process\.platform\s*(===|==|!==|!=)\s*['"]([a-z0-9_-]+)['"]$/.exec(expr);
+  if (platEq) {
+    const op = platEq[1];
+    const target = platEq[2];
+    return (op === '===' || op === '==')
+      ? process.platform === target
+      : process.platform !== target;
+  }
+  return false;
+}
+
+/**
+ * Parse a `cordis.patch.yml` (preserving `!!js` safely) into a live DSH `agentPresets.register(def)` payload.
+ */
+export function parsePresetDefinitionForLiveRegister(patchYaml, ctx = null) {
+  const jsYaml = loadJsYaml(ctx);
+  if (!jsYaml) return null;
+  try {
+    const jsTagType = new jsYaml.Type('tag:yaml.org,2002:js', {
+      kind: 'scalar',
+      construct: (data) => evaluateSafeCordisJsExpr(data),
+    });
+    const schema = jsYaml.DEFAULT_SCHEMA.extend([jsTagType]);
+    const doc = jsYaml.load(String(patchYaml || ''), { schema });
+
+    const findPresetConfig = (node) => {
+      if (!node || typeof node !== 'object') return null;
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findPresetConfig(item);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      if (Array.isArray(node.insert)) {
+        const hit = findPresetConfig(node.insert);
+        if (hit) return hit;
+      }
+      if (node.name === '@deepseek-ai/dsh-agent-preset' && node.config && typeof node.config === 'object') {
+        return node.config;
+      }
+      if (typeof node.id === 'string' && Array.isArray(node.plugins)) {
+        return node;
+      }
+      return null;
+    };
+
+    const cfg = findPresetConfig(doc);
+    if (!cfg || typeof cfg.id !== 'string' || !cfg.id.trim() || !Array.isArray(cfg.plugins)) {
+      return null;
+    }
+    return {
+      id: cfg.id.trim(),
+      name: typeof cfg.name === 'string' && cfg.name.trim() ? cfg.name.trim() : cfg.id.trim(),
+      description: typeof cfg.description === 'string' ? cfg.description : '',
+      order: Number.isFinite(Number(cfg.order)) ? Number(cfg.order) : 50,
+      plugins: cfg.plugins,
+    };
+  } catch (err) {
+    logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'js-yaml parse for live preset registration failed' });
+    return null;
+  }
+}
+
+export async function unregisterLocalPresetLive(presetId) {
+  const disposer = livePresetDisposers.get(presetId);
+  if (typeof disposer !== 'function') return false;
+  livePresetDisposers.delete(presetId);
+  try {
+    await Promise.resolve(disposer());
+    return true;
+  } catch (err) {
+    ignoreCleanupError(err);
+    return false;
+  }
+}
+
+let liveLocalPresetsSynced = false;
+let liveLocalPresetsSyncPromise = null;
+
+export async function disposeAllLiveLocalPresets() {
+  const ids = [...livePresetDisposers.keys()];
+  liveLocalPresetsSynced = false;
+  liveLocalPresetsSyncPromise = null;
+  for (const id of ids) {
+    await unregisterLocalPresetLive(id);
+  }
+}
+
+export async function registerLocalPresetLive(ctx, presetId, patchYaml, logger = null) {
+  const agentPresets = safeGetCtxService(ctx, 'agentPresets');
+  if (!agentPresets || typeof agentPresets.register !== 'function') {
+    return { registered: false, reason: 'service-unavailable' };
+  }
+  const definition = parsePresetDefinitionForLiveRegister(patchYaml, ctx);
+  if (!definition) {
+    return { registered: false, reason: 'parse-unavailable' };
+  }
+  definition.id = presetId;
+
+  // Dispose any prior GrassBag-owned live handle for this preset before re-registering
+  await unregisterLocalPresetLive(presetId);
+
+  // If already registered by another DSH bundle, do not collide
+  if (agentPresets.definitions && typeof agentPresets.definitions.has === 'function' && agentPresets.definitions.has(presetId)) {
+    return { registered: true, alreadyRegisteredByBundle: true };
+  }
+
+  try {
+    // Prefer registering via `agentPresets.owner` so `record.context.baseUrl` resolves
+    // `@deepseek-ai/dsh-*` plugins cleanly inside both Android slots & Desktop `app.asar`.
+    const ownerSvc = agentPresets.owner && typeof agentPresets.owner.get === 'function'
+      ? agentPresets.owner.get('agentPresets')
+      : null;
+    const registrar = (ownerSvc && typeof ownerSvc.register === 'function') ? ownerSvc : agentPresets;
+    const unregister = await registrar.register(definition);
+    if (typeof unregister === 'function') {
+      livePresetDisposers.set(presetId, unregister);
+    }
+    return { registered: true };
+  } catch (err) {
+    logSuppressed(logger ?? ctx?.logger, 'preset-manager', err, { level: 'warn', detail: `live agentPresets.register(${presetId}) failed` });
+    return { registered: false, reason: String(err?.message || err) };
+  }
+}
+
+/**
+ * Boot-time sync: register all GrassBag local presets on disk into live `ctx.agentPresets`
+ * so locally imported presets work immediately on every start (even offline / without pnpm).
+ */
+export async function syncLiveLocalPresets(ctx, logger = null) {
+  const localBundles = await scanLocalPresetBundles(getPresetsRoot(ctx), logger ?? ctx?.logger);
+  let count = 0;
+  for (const local of localBundles) {
+    if (!local.rawPatchYaml) continue;
+    const res = await registerLocalPresetLive(ctx, local.id, local.rawPatchYaml, logger ?? ctx?.logger);
+    if (res.registered) count++;
+  }
+  liveLocalPresetsSynced = true;
+  return count;
+}
+
+/**
+ * Idempotent, coalesced ensure helper so deferred boot registration never races with
+ * on-demand `/presets` or `POST /sessions` calls that need local presets immediately.
+ */
+export async function ensureLiveLocalPresetsSynced(ctx, logger = null) {
+  if (liveLocalPresetsSynced) return 0;
+  if (liveLocalPresetsSyncPromise) return liveLocalPresetsSyncPromise;
+  liveLocalPresetsSyncPromise = syncLiveLocalPresets(ctx, logger)
+    .finally(() => {
+      liveLocalPresetsSyncPromise = null;
+    });
+  return liveLocalPresetsSyncPromise;
 }
 
 export function sanitizePresetId(raw, fallback = 'custom-preset') {
@@ -385,9 +594,28 @@ function readYamlScalarOrBlock(lines, lineIdx, rawValue) {
 }
 
 /**
+ * Detect whether YAML text is a raw child plugin entry list (the exact format returned by
+ * upstream DSH `agentPresets/read`, i.e. `dump(plugins, { schema: entryListSchema })`):
+ * top-level sequence items (`- id: ...` / `- name: ...`) without `- insert:` or `plugins:` wrapper.
+ */
+function isRawPluginEntryListYaml(yamlText) {
+  const text = String(yamlText || '').replace(/\r\n/g, '\n');
+  if (/^\s*-\s+insert:\s*$/m.test(text)) return false;
+  if (/name:\s*['"]?@deepseek-ai\/dsh-agent-preset['"]?/.test(text)) return false;
+  if (/^\s*plugins:\s*$/m.test(text)) return false;
+  const firstContentLine = text
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l && !l.startsWith('#'));
+  if (!firstContentLine || !firstContentLine.startsWith('- ')) return false;
+  return /^\s*(?:-\s+)?name:\s*\S+/m.test(text);
+}
+
+/**
  * Tolerantly extracts preset metadata (`id`, `name`, `description`, `order`, `personaPrefix`,
- * `personaSuffix`, `plugins`, `hasAgentPresetRow`, `isCordisInsert`) from any Cordis patch YAML
- * or raw preset YAML, WITHOUT choking on Cordis `!!js` tags!
+ * `personaSuffix`, `plugins`, `hasAgentPresetRow`, `isCordisInsert`) from any Cordis patch YAML,
+ * raw preset YAML, or upstream `agentPresets/read` child plugin entry-list YAML, WITHOUT choking
+ * on Cordis `!!js` tags!
  */
 export function parsePresetYamlMeta(yamlText) {
   const text = String(yamlText || '').replace(/\r\n/g, '\n');
@@ -395,6 +623,7 @@ export function parsePresetYamlMeta(yamlText) {
   const hasJsTags = /!!js\b/.test(text);
   const hasAgentPresetRow = /name:\s*['"]?@deepseek-ai\/dsh-agent-preset['"]?/.test(text);
   const isCordisInsert = /^\s*-\s+insert:\s*$/m.test(text);
+  const rawEntryList = isRawPluginEntryListYaml(text);
 
   let presetConfigIndent = -1;
   let presetRowFound = false;
@@ -430,6 +659,7 @@ export function parsePresetYamlMeta(yamlText) {
   }
 
   let fieldIndent = -1;
+  let inPluginsMode = rawEntryList;
   let inPluginsIndent = -1;
 
   for (let i = scanStart; i < lines.length; i++) {
@@ -439,11 +669,12 @@ export function parsePresetYamlMeta(yamlText) {
     const ind = countLeadingSpaces(line);
     if (presetConfigIndent >= 0 && ind <= presetConfigIndent) break;
 
-    if (inPluginsIndent >= 0 && ind <= inPluginsIndent && !trimmed.startsWith('-')) {
+    if (inPluginsMode && inPluginsIndent >= 0 && ind <= inPluginsIndent && !trimmed.startsWith('-')) {
+      inPluginsMode = false;
       inPluginsIndent = -1;
     }
 
-    if (inPluginsIndent < 0) {
+    if (!inPluginsMode) {
       if (fieldIndent < 0) fieldIndent = ind;
       if (ind === fieldIndent) {
         const kv = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(trimmed);
@@ -451,6 +682,7 @@ export function parsePresetYamlMeta(yamlText) {
           const key = kv[1];
           const val = kv[2];
           if (key === 'plugins') {
+            inPluginsMode = true;
             inPluginsIndent = ind;
             continue;
           }
@@ -570,17 +802,18 @@ function extractNonPersonaPluginsFromBaseYaml(baseYaml) {
       break;
     }
   }
-  if (pluginsIdx < 0) return DEFAULT_STANDARD_PLUGINS_TAIL;
+  const startLine = pluginsIdx >= 0 ? pluginsIdx + 1 : (isRawPluginEntryListYaml(baseYaml) ? 0 : -1);
+  if (startLine < 0) return DEFAULT_STANDARD_PLUGINS_TAIL;
 
   // Collect all items under `plugins:` at itemIndent, dropping any `id: persona` / `@deepseek-ai/dsh-persona` item
   let itemIndent = -1;
   const blocks = [];
   let curBlock = null;
-  for (let i = pluginsIdx + 1; i < lines.length; i++) {
+  for (let i = startLine; i < lines.length; i++) {
     const line = lines[i];
     const trim = line.trim();
     const ind = countLeadingSpaces(line);
-    if (trim && !trim.startsWith('#') && ind <= pluginsIndent) break;
+    if (pluginsIndent >= 0 && trim && !trim.startsWith('#') && ind <= pluginsIndent) break;
     if (trim.startsWith('- ')) {
       if (itemIndent < 0) itemIndent = ind;
       if (ind === itemIndent) {
@@ -696,7 +929,7 @@ export function normalizeToCordisPatchYaml(rawYaml, overrides = {}) {
     return applyMetadataOverridesToPatchYaml(wrapped, overrides);
   }
 
-  // Raw preset config (`id`, `name`, `plugins:` — e.g. exported from `agentPresets/read`)
+  // Raw preset config (`id`, `name`, `plugins:`)
   if (/^\s*plugins:\s*$/m.test(text)) {
     const wrapped = [
       '- insert:',
@@ -714,6 +947,39 @@ export function normalizeToCordisPatchYaml(rawYaml, overrides = {}) {
       ...(overrides.personaPrefix !== undefined ? { personaPrefix: overrides.personaPrefix } : {}),
       ...(overrides.personaSuffix !== undefined ? { personaSuffix: overrides.personaSuffix } : {}),
     });
+  }
+
+  // Raw child plugin entry-list YAML (exact format returned by upstream DSH `agentPresets/read`
+  // with all child plugins & `!!js` expressions preserved verbatim!)
+  if (isRawPluginEntryListYaml(text)) {
+    const displayName = String(overrides.name || meta.name || targetId).trim() || targetId;
+    const desc = String(overrides.description ?? meta.description ?? '').trim();
+    const numOrder = Number.isFinite(Number(overrides.order ?? meta.order))
+      ? Math.round(Number(overrides.order ?? meta.order))
+      : 50;
+    const headerLines = [
+      '- insert:',
+      `    - id: preset-${targetId}`,
+      `      name: '@deepseek-ai/dsh-agent-preset'`,
+      '      config:',
+      `        id: ${yamlInlineString(targetId)}`,
+      `        name: ${yamlInlineString(displayName)}`,
+    ];
+    if (desc) {
+      headerLines.push(`        description: ${yamlInlineString(desc)}`);
+    }
+    headerLines.push(`        order: ${numOrder}`);
+    headerLines.push('        plugins:');
+    headerLines.push(indentBlock(text, 10));
+    headerLines.push('');
+    const wrapped = headerLines.join('\n');
+    if (overrides.personaPrefix !== undefined || overrides.personaSuffix !== undefined) {
+      return applyMetadataOverridesToPatchYaml(wrapped, {
+        ...(overrides.personaPrefix !== undefined ? { personaPrefix: overrides.personaPrefix } : {}),
+        ...(overrides.personaSuffix !== undefined ? { personaSuffix: overrides.personaSuffix } : {}),
+      });
+    }
+    return wrapped;
   }
 
   // Simplified YAML containing only metadata + prompt/prefix -> wrap with standard plugin template
@@ -923,7 +1189,7 @@ export function applyMetadataOverridesToPatchYaml(patchYaml, overrides = {}) {
 async function readBasePresetYaml(gateway, peer, basePresetId = 'standard', logger = null) {
   if (!gateway?.has?.('agentPresets/read')) return null;
   try {
-    const res = await gateway.call('agentPresets/read', { agentPreset: basePresetId, id: basePresetId }, { peer });
+    const res = await gateway.call('agentPresets/read', { agentPreset: basePresetId }, { peer });
     if (typeof res?.content === 'string' && res.content.trim()) return res.content;
   } catch (err) {
     logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: `agentPresets/read(${basePresetId}) fallback to default template` });
@@ -979,7 +1245,15 @@ function buildBundlePackageJson({ presetId, bundleName, name, description, patch
     name: bundleName || bundleNameForPresetId(presetId),
     version: '1.0.0',
     description: description || `${name || presetId} agent preset (managed by GrassBag)`,
-    private: true,
+    exports: {
+      './package.json': './package.json',
+      './cordis.patch.yml': './cordis.patch.yml',
+    },
+    files: [
+      'cordis.patch.yml',
+      'prompt-inject.md',
+      'README.md',
+    ],
     dsh: {
       bundle: {
         patch: patchRel,
@@ -1068,14 +1342,15 @@ async function materializeAndInstallPreset({
     await rm(stagingDir, { recursive: true, force: true }).catch(ignoreCleanupError);
   }
 
-  // Install / re-install bundle via DSH pluginManager
+  // 1) Fast, offline, zero-restart live registration via Cordis `agentPresets.register`
+  const effectiveBundleName = bundleName || bundleNameForPresetId(presetId);
+  const liveReg = await registerLocalPresetLive(ctx, presetId, patchYaml, logger);
+
+  // 2) Fallback: install bundle via DSH `pluginManager/installBundle` when live registration is unavailable
   let installResult = null;
   let installError = null;
-  const effectiveBundleName = bundleName || bundleNameForPresetId(presetId);
-
-  if (gateway?.has?.('pluginManager/installBundle')) {
+  if (!liveReg.registered && gateway?.has?.('pluginManager/installBundle')) {
     try {
-      // If bundle already installed, ensure enabled & reinstall cleanly from targetDir
       const bundles = gateway.has('pluginManager/listBundles')
         ? await gateway.call('pluginManager/listBundles', {}, { peer }).catch(() => [])
         : [];
@@ -1098,8 +1373,8 @@ async function materializeAndInstallPreset({
   }
 
   // Check whether the preset is immediately visible in live `agentPresets/list`
-  let liveVisible = false;
-  if (gateway?.has?.('agentPresets/list')) {
+  let liveVisible = Boolean(liveReg.registered);
+  if (!liveVisible && gateway?.has?.('agentPresets/list')) {
     try {
       const listRes = await gateway.call('agentPresets/list', {}, { peer });
       const items = Array.isArray(listRes) ? listRes : (listRes?.presets ?? []);
@@ -1109,7 +1384,7 @@ async function materializeAndInstallPreset({
     }
   }
 
-  const application = String(installResult?.application || '');
+  const application = liveReg.registered ? 'applied' : String(installResult?.application || '');
   const restartRequired = !liveVisible && (application === 'restart-required' || Boolean(installResult));
 
   // Optional: set as global default preset
@@ -1645,7 +1920,7 @@ export async function readPresetEnriched({ ctx, gateway, peer, presetId }) {
   let liveRead = null;
   if (gateway?.has?.('agentPresets/read')) {
     try {
-      liveRead = await gateway.call('agentPresets/read', { agentPreset: cleanId, id: cleanId }, { peer });
+      liveRead = await gateway.call('agentPresets/read', { agentPreset: cleanId }, { peer });
     } catch (err) {
       if (!local) throw err;
       logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: `agentPresets/read(${cleanId}) falling back to local disk` });
@@ -1815,24 +2090,16 @@ export async function deleteLocalPreset({ ctx, gateway, hub, peer, presetId }) {
     throw new GbridgeError(403, 'gbridge/preset_protected', `预设 "${cleanId}" 不支持删除`);
   }
 
+  // Dispose live in-process handle first so removal takes effect immediately
+  const hadLiveHandle = await unregisterLocalPresetLive(cleanId);
+
   const bundleName = local?.bundleName || target?.bundleName || null;
   let removeResult = null;
-  if (bundleName && gateway?.has?.('pluginManager/removeBundle')) {
+  if (!hadLiveHandle && bundleName && gateway?.has?.('pluginManager/removeBundle')) {
     try {
       removeResult = await gateway.call('pluginManager/removeBundle', { name: bundleName }, { peer });
     } catch (err) {
       logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `removeBundle(${bundleName}) failed during preset delete` });
-    }
-  }
-
-  // Dispose any live handle
-  const disposer = livePresetDisposers.get(cleanId);
-  if (typeof disposer === 'function') {
-    livePresetDisposers.delete(cleanId);
-    try {
-      disposer();
-    } catch (err) {
-      ignoreCleanupError(err);
     }
   }
 
@@ -1862,8 +2129,7 @@ export async function deleteLocalPreset({ ctx, gateway, hub, peer, presetId }) {
   };
 }
 
-export async function exportPresetZip({ ctx, gateway, peer, presetId }) {
-  const detail = await readPresetEnriched({ ctx, gateway, peer, presetId });
+function buildSinglePresetExportEntries(detail) {
   const safeId = sanitizePresetId(detail.id);
   const patchYaml = detail.rawPatchYaml
     ? detail.rawPatchYaml
@@ -1913,12 +2179,74 @@ export async function exportPresetZip({ ctx, gateway, peer, presetId }) {
   if (detail.personaPrefix && detail.personaPrefix.trim()) {
     entries.push({ path: 'prompt-inject.md', content: detail.personaPrefix });
   }
+  return { safeId, patchYaml, entries };
+}
 
+export async function exportPresetYaml({ ctx, gateway, peer, presetId }) {
+  const detail = await readPresetEnriched({ ctx, gateway, peer, presetId });
+  const { safeId, patchYaml } = buildSinglePresetExportEntries(detail);
+  return {
+    id: safeId,
+    name: detail.name,
+    description: detail.description,
+    filename: `preset-${safeId}.insert.yml`,
+    yaml: patchYaml,
+    personaPrefix: detail.personaPrefix || '',
+  };
+}
+
+export async function exportPresetZip({ ctx, gateway, peer, presetId }) {
+  const detail = await readPresetEnriched({ ctx, gateway, peer, presetId });
+  const { safeId, entries } = buildSinglePresetExportEntries(detail);
   const buffer = buildZipBuffer(entries);
   return {
     filename: `preset-${safeId}-export.zip`,
     buffer,
     size: buffer.length,
     presetId: safeId,
+  };
+}
+
+export async function exportAllPresetsZip({ ctx, gateway, peer }) {
+  const listData = await listPresetsEnriched({ ctx, gateway, peer });
+  const items = Array.isArray(listData.presets) ? listData.presets : [];
+  if (items.length === 0) {
+    throw new GbridgeError(404, 'gbridge/preset_not_found', '当前宿主机没有可导出的预设');
+  }
+  const allEntries = [];
+  const exportedIds = [];
+  for (const item of items) {
+    try {
+      const detail = await readPresetEnriched({ ctx, gateway, peer, presetId: item.id });
+      const { safeId, entries } = buildSinglePresetExportEntries(detail);
+      exportedIds.push(`${detail.name} (${safeId})`);
+      for (const e of entries) {
+        allEntries.push({ path: `${safeId}/${e.path}`, content: e.content });
+      }
+    } catch (err) {
+      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'warn', detail: `exportAll skipped preset ${item.id}` });
+    }
+  }
+  if (allEntries.length === 0) {
+    throw new GbridgeError(404, 'gbridge/preset_not_found', '未能导出任何有效预设');
+  }
+  const summaryReadme = [
+    '# DSH 预设批量导出包（GrassBag）',
+    '',
+    `共导出 ${exportedIds.length} 个预设：`,
+    '',
+    ...exportedIds.map((label) => `- ${label}`),
+    '',
+    '每个子目录均包含 `preset-<id>.insert.yml`、`cordis.patch.yml`、`package.json` 及人设原文 `prompt-inject.md`（如有），可直接压缩单目录或直接导入其中的 `.insert.yml` 文件到 GrassBag。',
+    '',
+  ].join('\n');
+  allEntries.unshift({ path: 'README.md', content: summaryReadme });
+
+  const buffer = buildZipBuffer(allEntries);
+  return {
+    filename: 'dsh-presets-all-export.zip',
+    buffer,
+    size: buffer.length,
+    count: exportedIds.length,
   };
 }

@@ -6,7 +6,7 @@ import { GbridgeError, readJsonBody, sendJson } from '../http-util.js';
 import { logSuppressed } from '../diagnostics.js';
 import { buildSessionsListData } from './chat.js';
 import { buildWorkspacesListData, readWorkspaceRegistrySnapshot } from './workspace.js';
-import { fetchAccountPayload, fetchModelsPayload } from './system.js';
+import { fetchAccountPayload, fetchModelsPayload, readCachedModelsPayload } from './system.js';
 
 const TICKET_TTL_MS = 60_000;
 let cachedDiscoveredDshVersion = null;
@@ -195,14 +195,50 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
   router.get('/bootstrap', async (_req, res, { searchParams, peer, mode } = {}) => {
     const includeArchived = searchParams?.get('includeArchived') !== 'false';
     const capabilities = buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneState, isLocalAndroid, mode });
+
+    // `session/modelCatalog` on cold boot may trigger an outbound public-internet HTTPS `GET /models`
+    // (up to 5,000ms timeout in `dsh-llm-deepseek`). Race it against a brisk budget (180ms) and fall back
+    // immediately to cached models (or deferred empty shell) while finishing refresh in background + WS emit!
+    const rawBudget = Number(process.env.GBRIDGE_BOOTSTRAP_MODELS_BUDGET_MS);
+    const modelsBudgetMs = Number.isFinite(rawBudget) && rawBudget >= 20 ? Math.min(rawBudget, 5000) : 180;
+    const MODELS_TIMEOUT = Symbol('models_timeout');
+    const cachedModels = readCachedModelsPayload({ gateway, isLocalAndroid });
+    let modelsDeferred = false;
+    const resolveBootstrapModels = async () => {
+      if (!gateway.has('session/modelCatalog')) return null;
+      const livePromise = fetchModelsPayload({ gateway, peer, isLocalAndroid });
+      let timerId = null;
+      const winner = await Promise.race([
+        livePromise,
+        new Promise((resolveTimeout) => {
+          timerId = setTimeout(() => resolveTimeout(MODELS_TIMEOUT), modelsBudgetMs);
+          timerId.unref?.();
+        }),
+      ]).catch((err) => {
+        if (timerId) clearTimeout(timerId);
+        throw err;
+      });
+      if (timerId) clearTimeout(timerId);
+      if (winner !== MODELS_TIMEOUT) return winner;
+      modelsDeferred = true;
+      livePromise
+        .then(() => {
+          if (hub && typeof hub.publish === 'function') {
+            hub.publish('host', 'models.changed', { reason: 'bootstrap_warmup' });
+          }
+        })
+        .catch((err) => {
+          logSuppressed(ctx?.logger, 'meta', err, { level: 'debug', detail: 'background bootstrap models warmup failed' });
+        });
+      return cachedModels ?? null;
+    };
+
     const [sessionsRes, wsSnapRes, modelsRes, accountRes] = await Promise.allSettled([
       gateway.has('session/list')
         ? gateway.call('session/list', includeArchived ? { includeArchived: true } : {}, { peer })
         : [],
       readWorkspaceRegistrySnapshot(ctx, gateway, peer),
-      gateway.has('session/modelCatalog')
-        ? fetchModelsPayload({ gateway, peer })
-        : null,
+      resolveBootstrapModels(),
       fetchAccountPayload({ gateway, peer, fast: true }),
     ]);
 
@@ -234,6 +270,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
       pinnedSessionIds: workspacesData.pinnedSessionIds,
       models: modelsOk ? modelsRes.value : null,
       modelsOk,
+      ...(modelsDeferred ? { modelsDeferred: true } : {}),
       account,
     });
   });

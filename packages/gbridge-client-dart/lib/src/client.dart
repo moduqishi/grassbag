@@ -1361,7 +1361,7 @@ class GbridgeClient {
 
   Future<Map<String, dynamic>> getAccount({bool fast = false}) {
     final v = _vanilla;
-    if (v != null) return v.getAccount();
+    if (v != null) return v.getAccount(fast: fast);
     return _transport.requestJson(
       'GET',
       '$prefix/account',

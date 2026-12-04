@@ -225,6 +225,17 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
+    @Volatile
+    private var lastEmittedA11yConnected: Boolean? = null
+
+    private fun emitAccessibilityStateIfChanged(force: Boolean = false) {
+        if (detached || eventSink == null) return
+        val running = GrassBagAccessibilityService.isRunning()
+        if (!force && lastEmittedA11yConnected == running) return
+        lastEmittedA11yConnected = running
+        sendEvent("accessibility_state", mapOf("connected" to running))
+    }
+
     fun attach(engine: FlutterEngine) {
         synchronized(lifecycleLock) {
             detached = false
@@ -232,7 +243,6 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         GrassBagAccessibilityService.addStateListener(a11yStateListener)
         SafetyGate.addEmergencyStopListener(emergencyStopListener)
         SafetyGate.addPauseListener(pauseStateListener)
-        registerNetworkChangeCallback()
         bgPool.execute {
             try {
                 val rt = RuntimeController.getInstance(activity.applicationContext, vault)
@@ -253,8 +263,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             } finally {
                 runtimeReadyLatch.countDown()
             }
-            // Defer non-critical init & orphaned temp-file sweep until AFTER `runtimeReadyLatch`
-            // unblocks Flutter's first `runtime.status` IPC!
+            // Defer ConnectivityManager callback & non-critical init off the Android UI thread
+            // and AFTER `runtimeReadyLatch` unblocks Flutter's first `runtime.status` IPC!
+            runCatching { registerNetworkChangeCallback() }
             runCatching { SafetyGate.init(activity.applicationContext) }
             runCatching {
                 val cutoff = System.currentTimeMillis() - 6 * 3600 * 1000L
@@ -313,7 +324,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         eventSink = events
-        sendEvent("accessibility_state", mapOf("connected" to GrassBagAccessibilityService.isRunning()))
+        lastEmittedA11yConnected = null
+        emitAccessibilityStateIfChanged(force = true)
         runtime?.let { rt ->
             runBg { replayCurrentRuntimeSnapshot(rt) }
         }
@@ -321,12 +333,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     fun notifyForegroundResumed() {
         if (detached) return
-        sendEvent("accessibility_state", mapOf("connected" to GrassBagAccessibilityService.isRunning()))
+        emitAccessibilityStateIfChanged(force = false)
         // Re-check slightly after resume because OEM AccessibilityManagerService may finish
         // `onServiceConnected()` 150-350ms after the user navigates back from System Settings.
         mainHandler.postDelayed({
             if (!detached) {
-                sendEvent("accessibility_state", mapOf("connected" to GrassBagAccessibilityService.isRunning()))
+                emitAccessibilityStateIfChanged(force = false)
             }
         }, 400L)
     }

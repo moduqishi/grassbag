@@ -27,6 +27,7 @@ window.__ModuleLoader__.load({
     var PANEL_ID = 'gbridge';
     var BUNDLE_NAME = 'dsh-gbridge';
     var PAIRING_ROUTE = 'api/gbridge/pairing';
+    var PRESETS_ROUTE = 'api/gbridge/presets';
 
     function isZhLocale() {
       try {
@@ -850,6 +851,504 @@ window.__ModuleLoader__.load({
       );
     }
 
+    async function fetchHostPresets() {
+      var res = await transportFetch(PRESETS_ROUTE, { method: 'GET' });
+      var data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+      }
+      var list = Array.isArray(data && data.presets) ? data.presets : [];
+      return { presets: list, selectedDefault: (data && data.selectedDefault) || 'standard' };
+    }
+
+    async function downloadPresetArchive(queryString, fallbackFilename) {
+      var res = await transportFetch(PRESETS_ROUTE + '?' + queryString, { method: 'GET' });
+      if (!res.ok) {
+        var errData = await parseJsonSafe(res);
+        throw new Error((errData && errData.error && errData.error.message) || ('HTTP ' + res.status));
+      }
+      var blob = await res.blob();
+      var disp = res.headers && typeof res.headers.get === 'function' ? (res.headers.get('content-disposition') || '') : '';
+      var m = /filename="([^"]+)"/i.exec(disp);
+      var filename = (m && m[1]) ? m[1] : fallbackFilename;
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        var objUrl = URL.createObjectURL(blob);
+        // Desktop DSH Electron exposes `window.dshDesktop.fileActions.save` for native Save As dialog.
+        var desktopSave = typeof window !== 'undefined' &&
+          window.dshDesktop &&
+          window.dshDesktop.fileActions &&
+          typeof window.dshDesktop.fileActions.save === 'function'
+          ? window.dshDesktop.fileActions.save
+          : null;
+        if (desktopSave) {
+          try {
+            var saveResult = await desktopSave({
+              url: objUrl,
+              name: filename,
+              mediaType: 'application/zip',
+              mode: 'saveAs',
+            });
+            if (saveResult && saveResult.status === 'cancelled') {
+              return { filename: filename, size: blob.size, cancelled: true };
+            }
+            return {
+              filename: filename,
+              size: blob.size,
+              path: saveResult && saveResult.path ? saveResult.path : '',
+              cancelled: false,
+            };
+          } catch (_desktopErr) {
+            // Fall through to standard anchor download if Electron IPC save declines.
+          } finally {
+            setTimeout(function () { URL.revokeObjectURL(objUrl); }, 2500);
+          }
+          objUrl = URL.createObjectURL(blob);
+        }
+        if (typeof document !== 'undefined') {
+          try {
+            var a = document.createElement('a');
+            a.href = objUrl;
+            a.download = filename;
+            a.style.display = 'none';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+          } finally {
+            setTimeout(function () { URL.revokeObjectURL(objUrl); }, 2500);
+          }
+        } else {
+          URL.revokeObjectURL(objUrl);
+        }
+      }
+      return { filename: filename, size: blob.size, cancelled: false };
+    }
+
+    async function fetchPresetYamlPayload(presetId) {
+      var res = await transportFetch(
+        PRESETS_ROUTE + '?export=' + encodeURIComponent(presetId) + '&format=yaml',
+        { method: 'GET' }
+      );
+      var data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    async function importPresetFromFile(file) {
+      var buf = await file.arrayBuffer();
+      var bytes = new Uint8Array(buf);
+      var bin = '';
+      var chunk = 0x8000;
+      for (var i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      var b64 = btoa(bin);
+      var res = await transportFetch(PRESETS_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          filename: file.name || 'preset.zip',
+          dataBase64: b64,
+          overwrite: true,
+        }),
+      });
+      var data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function PresetExportSection() {
+      var zh = isZhLocale();
+      var presetsTuple = useState([]);
+      var presets = presetsTuple[0];
+      var setPresets = presetsTuple[1];
+      var loadingTuple = useState(true);
+      var loading = loadingTuple[0];
+      var setLoading = loadingTuple[1];
+      var busyIdTuple = useState('');
+      var busyId = busyIdTuple[0];
+      var setBusyId = busyIdTuple[1];
+      var errTuple = useState('');
+      var errMsg = errTuple[0];
+      var setErrMsg = errTuple[1];
+      var noteTuple = useState('');
+      var noteMsg = noteTuple[0];
+      var setNoteMsg = noteTuple[1];
+      var mountedRef = React.useRef(true);
+      var noteTimerRef = React.useRef(null);
+      var fileInputRef = React.useRef(null);
+
+      var showNote = useCallback(function (msg) {
+        if (!mountedRef.current) return;
+        setNoteMsg(msg);
+        if (noteTimerRef.current) clearTimeout(noteTimerRef.current);
+        noteTimerRef.current = setTimeout(function () {
+          if (!mountedRef.current) return;
+          setNoteMsg(function (cur) { return cur === msg ? '' : cur; });
+        }, 3200);
+      }, []);
+
+      var loadPresets = useCallback(async function () {
+        if (mountedRef.current) {
+          setLoading(true);
+          setErrMsg('');
+        }
+        try {
+          var res = await fetchHostPresets();
+          if (!mountedRef.current) return;
+          setPresets(res.presets);
+        } catch (err) {
+          if (!mountedRef.current) return;
+          setErrMsg(err && err.message ? err.message : String(err));
+        } finally {
+          if (mountedRef.current) setLoading(false);
+        }
+      }, []);
+
+      useEffect(function () {
+        mountedRef.current = true;
+        loadPresets();
+        return function () {
+          mountedRef.current = false;
+          if (noteTimerRef.current) clearTimeout(noteTimerRef.current);
+        };
+      }, [loadPresets]);
+
+      var smallBtnStyle = function (primary) {
+        return {
+          padding: '6px 11px',
+          borderRadius: '9px',
+          border: primary ? 'none' : '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.24))',
+          background: primary ? '#0f766e' : 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.06))',
+          color: primary ? '#ffffff' : 'var(--dsw-alias-label-primary, inherit)',
+          fontSize: '12px',
+          fontWeight: 600,
+          cursor: 'pointer',
+          whiteSpace: 'nowrap',
+        };
+      };
+
+      var handleExportOne = async function (p) {
+        setBusyId('zip:' + p.id);
+        setErrMsg('');
+        try {
+          var out = await downloadPresetArchive('export=' + encodeURIComponent(p.id), 'preset-' + p.id + '-export.zip');
+          if (!out.cancelled) {
+            var loc = out.path ? ('（' + out.path + '）') : '';
+            showNote(zh ? ('已导出 ' + out.filename + loc + '，可直接导入手机 GrassBag') : ('Exported ' + out.filename));
+          }
+        } catch (err) {
+          setErrMsg(err && err.message ? err.message : String(err));
+        } finally {
+          if (mountedRef.current) setBusyId('');
+        }
+      };
+
+      var handleCopyYaml = async function (p) {
+        setBusyId('yaml:' + p.id);
+        setErrMsg('');
+        try {
+          var payload = await fetchPresetYamlPayload(p.id);
+          await copyTextSafe((payload && payload.yaml) || '');
+          showNote(zh ? ('已复制「' + (p.name || p.id) + '」的预设 YAML') : ('Copied YAML for ' + (p.name || p.id)));
+        } catch (err) {
+          setErrMsg(err && err.message ? err.message : String(err));
+        } finally {
+          if (mountedRef.current) setBusyId('');
+        }
+      };
+
+      var handleExportAll = async function () {
+        setBusyId('all');
+        setErrMsg('');
+        try {
+          var out = await downloadPresetArchive('exportAll=1', 'dsh-presets-all-export.zip');
+          if (!out.cancelled) {
+            var loc = out.path ? ('（' + out.path + '）') : '';
+            showNote(zh ? ('已批量导出全部预设：' + out.filename + loc) : ('Exported all presets: ' + out.filename));
+          }
+        } catch (err) {
+          setErrMsg(err && err.message ? err.message : String(err));
+        } finally {
+          if (mountedRef.current) setBusyId('');
+        }
+      };
+
+      var handleFilePicked = async function (ev) {
+        var file = ev && ev.target && ev.target.files && ev.target.files[0];
+        if (!file) return;
+        if (ev.target) ev.target.value = '';
+        setBusyId('import');
+        setErrMsg('');
+        try {
+          var res = await importPresetFromFile(file);
+          var pname = (res && res.preset && (res.preset.name || res.preset.id)) || file.name;
+          showNote(zh ? ('已导入预设「' + pname + '」') : ('Imported preset "' + pname + '"'));
+          await loadPresets();
+        } catch (err) {
+          setErrMsg(err && err.message ? err.message : String(err));
+        } finally {
+          if (mountedRef.current) setBusyId('');
+        }
+      };
+
+      return h(
+        'div',
+        {
+          style: {
+            marginTop: '16px',
+            borderRadius: '18px',
+            border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.18))',
+            background: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,0.03))',
+            padding: '18px 20px',
+          },
+        },
+        h('input', {
+          ref: fileInputRef,
+          type: 'file',
+          accept: '.zip,.tgz,.gz,.yml,.yaml,.json,.md,.txt',
+          style: { display: 'none' },
+          onChange: handleFilePicked,
+        }),
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              gap: '12px',
+              flexWrap: 'wrap',
+              marginBottom: '12px',
+            },
+          },
+          h(
+            'div',
+            null,
+            h(
+              'div',
+              { style: { fontSize: '15px', fontWeight: 700, color: 'var(--dsw-alias-label-primary, inherit)' } },
+              zh ? ('预设导出与同步（' + presets.length + '）') : ('Agent Preset Export (' + presets.length + ')')
+            ),
+            h(
+              'div',
+              { style: { fontSize: '12px', color: 'var(--dsw-alias-label-tertiary, #64748b)', marginTop: '3px', lineHeight: 1.45 } },
+              zh
+                ? '一键导出为标准 .zip 预设包（含 preset-*.insert.yml 与 prompt-inject.md），可在手机 GrassBag「预设管理 → 导入本地预设」直接导入。'
+                : 'Export any preset as a portable .zip bundle (with preset-*.insert.yml & prompt-inject.md) for GrassBag mobile.'
+            )
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: Boolean(busyId),
+                style: smallBtnStyle(false),
+                onClick: function () {
+                  if (fileInputRef.current) fileInputRef.current.click();
+                },
+              },
+              busyId === 'import' ? (zh ? '导入中…' : 'Importing…') : (zh ? '导入预设' : 'Import')
+            ),
+            presets.length > 0
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: Boolean(busyId),
+                    style: smallBtnStyle(true),
+                    onClick: handleExportAll,
+                  },
+                  busyId === 'all' ? (zh ? '打包中…' : 'Exporting…') : (zh ? '导出全部 .zip' : 'Export All .zip')
+                )
+              : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: loading,
+                style: smallBtnStyle(false),
+                onClick: loadPresets,
+              },
+              zh ? '刷新' : 'Refresh'
+            )
+          )
+        ),
+        errMsg
+          ? h(
+              'div',
+              {
+                style: {
+                  marginBottom: '10px',
+                  padding: '8px 11px',
+                  borderRadius: '10px',
+                  fontSize: '12px',
+                  color: '#dc2626',
+                  background: 'rgba(239,68,68,0.08)',
+                  border: '1px solid rgba(239,68,68,0.22)',
+                },
+              },
+              errMsg
+            )
+          : null,
+        noteMsg
+          ? h(
+              'div',
+              {
+                style: {
+                  marginBottom: '10px',
+                  padding: '8px 11px',
+                  borderRadius: '10px',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  color: '#0f766e',
+                  background: 'rgba(15,118,110,0.09)',
+                  border: '1px solid rgba(15,118,110,0.22)',
+                },
+              },
+              noteMsg
+            )
+          : null,
+        loading && presets.length === 0
+          ? h(
+              'div',
+              { style: { padding: '14px 0', fontSize: '12.5px', color: 'var(--dsw-alias-label-tertiary, #64748b)' } },
+              zh ? '正在读取本机 DSH 预设列表…' : 'Loading presets…'
+            )
+          : presets.length === 0
+            ? h(
+                'div',
+                { style: { padding: '14px 0', fontSize: '12.5px', color: 'var(--dsw-alias-label-tertiary, #64748b)' } },
+                zh ? '当前宿主机暂未发现可导出的智能体预设。' : 'No agent presets found on this host.'
+              )
+            : h(
+                'div',
+                { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                presets.map(function (p) {
+                  var isZipBusy = busyId === 'zip:' + p.id;
+                  var isYamlBusy = busyId === 'yaml:' + p.id;
+                  return h(
+                    'div',
+                    {
+                      key: p.id,
+                      style: {
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '12px',
+                        flexWrap: 'wrap',
+                        padding: '10px 12px',
+                        borderRadius: '12px',
+                        border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.16))',
+                        background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.04))',
+                      },
+                    },
+                    h(
+                      'div',
+                      { style: { minWidth: '180px', flex: '1 1 220px' } },
+                      h(
+                        'div',
+                        { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                        h(
+                          'span',
+                          { style: { fontSize: '13.5px', fontWeight: 700, color: 'var(--dsw-alias-label-primary, inherit)' } },
+                          p.name || p.id
+                        ),
+                        h(
+                          'span',
+                          {
+                            style: {
+                              fontSize: '11px',
+                              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                              color: 'var(--dsw-alias-label-tertiary, #64748b)',
+                            },
+                          },
+                          p.id
+                        ),
+                        p.isDefault
+                          ? h(
+                              'span',
+                              {
+                                style: {
+                                  fontSize: '10.5px',
+                                  fontWeight: 600,
+                                  padding: '1px 6px',
+                                  borderRadius: '6px',
+                                  background: 'rgba(15,118,110,0.14)',
+                                  color: '#0f766e',
+                                },
+                              },
+                              zh ? '默认' : 'Default'
+                            )
+                          : null,
+                        p.source === 'local'
+                          ? h(
+                              'span',
+                              {
+                                style: {
+                                  fontSize: '10.5px',
+                                  fontWeight: 600,
+                                  padding: '1px 6px',
+                                  borderRadius: '6px',
+                                  background: 'rgba(59,130,246,0.14)',
+                                  color: '#2563eb',
+                                },
+                              },
+                              zh ? '本地' : 'Local'
+                            )
+                          : null
+                      ),
+                      p.description
+                        ? h(
+                            'div',
+                            {
+                              style: {
+                                fontSize: '12px',
+                                color: 'var(--dsw-alias-label-secondary, #64748b)',
+                                marginTop: '2px',
+                                lineHeight: 1.4,
+                              },
+                            },
+                            p.description
+                          )
+                        : null
+                    ),
+                    h(
+                      'div',
+                      { style: { display: 'flex', gap: '6px', flexShrink: 0 } },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          disabled: Boolean(busyId),
+                          style: smallBtnStyle(true),
+                          onClick: function () { handleExportOne(p); },
+                        },
+                        isZipBusy ? (zh ? '导出中…' : 'Exporting…') : (zh ? '导出 .zip' : 'Export .zip')
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          disabled: Boolean(busyId),
+                          style: smallBtnStyle(false),
+                          onClick: function () { handleCopyYaml(p); },
+                        },
+                        isYamlBusy ? (zh ? '复制中…' : 'Copying…') : (zh ? '复制 YAML' : 'Copy YAML')
+                      )
+                    )
+                  );
+                })
+              )
+      );
+    }
+
     function MainPairingPage() {
       return h(
         'div',
@@ -862,7 +1361,8 @@ window.__ModuleLoader__.load({
             boxSizing: 'border-box',
           },
         },
-        h(PairingDashboard, { compact: false })
+        h(PairingDashboard, { compact: false }),
+        h(PresetExportSection, null)
       );
     }
 
@@ -924,11 +1424,21 @@ window.__ModuleLoader__.load({
     }
 
     function BundleConfigView() {
-      return h('div', { style: { marginTop: '8px' } }, h(PairingDashboard, { compact: false }));
+      return h(
+        'div',
+        { style: { marginTop: '8px' } },
+        h(PairingDashboard, { compact: false }),
+        h(PresetExportSection, null)
+      );
     }
 
     function SettingsSectionView() {
-      return h('div', { style: { padding: '4px 0 16px' } }, h(PairingDashboard, { compact: false }));
+      return h(
+        'div',
+        { style: { padding: '4px 0 16px' } },
+        h(PairingDashboard, { compact: false }),
+        h(PresetExportSection, null)
+      );
     }
 
     exports.inject = ['slots'];

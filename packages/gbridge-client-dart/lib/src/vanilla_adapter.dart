@@ -1900,7 +1900,17 @@ class VanillaDshAdapter {
             DateTime.now().timeZoneOffset.inSeconds,
       };
 
-  Future<Map<String, dynamic>> getAccount() async {
+  Future<Map<String, dynamic>> getAccount({bool fast = false}) async {
+    if (fast) {
+      final state = await rpc('account/getState', const {}).catchError((_) => null);
+      return {
+        'v': 1,
+        'fast': true,
+        'state': state,
+        'profile': null,
+        'balance': null,
+      };
+    }
     final meta = _accountClientMeta();
     final results = await Future.wait<dynamic>([
       rpc('account/getState', const {}).catchError((_) => null),

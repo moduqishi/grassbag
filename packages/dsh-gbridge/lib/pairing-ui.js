@@ -18,7 +18,10 @@ function escapeHtml(raw) {
     .replace(/'/g, '&#39;');
 }
 
-export function renderPairingDashboardHtml(snapshot, { apiPath = '/api/gbridge/pairing' } = {}) {
+export function renderPairingDashboardHtml(
+  snapshot,
+  { apiPath = '/api/gbridge/pairing', presetsApiPath = '/api/gbridge/presets' } = {},
+) {
   const safeJson = JSON.stringify(snapshot).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   const title = `GrassBag 手机连接 · ${escapeHtml(snapshot.hostName || 'DSH')}`;
   return `<!doctype html>
@@ -199,9 +202,26 @@ export function renderPairingDashboardHtml(snapshot, { apiPath = '/api/gbridge/p
       </div>
       <div class="meta" id="meta-bar"></div>
     </div>
+
+    <section class="preset-card" id="preset-card" style="margin-top:20px;padding-top:18px;border-top:1px solid var(--stroke)">
+      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        <div>
+          <div style="font-size:15px;font-weight:700">导出本机预设到手机</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:3px">导出标准 .zip 预设包（含 preset-*.insert.yml 与 prompt-inject.md），可在手机 GrassBag 直接导入。</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input type="file" id="import-preset-input" accept=".zip,.tgz,.gz,.yml,.yaml,.json,.md,.txt" style="display:none" />
+          <button class="btn" id="import-preset-btn" style="padding:6px 12px;font-size:12px">导入预设</button>
+          <button class="btn primary" id="export-all-presets-btn" style="padding:6px 12px;font-size:12px">导出全部 .zip</button>
+          <button class="btn" id="refresh-presets-btn" style="padding:6px 12px;font-size:12px">刷新预设</button>
+        </div>
+      </div>
+      <div id="presets-list" style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;color:var(--muted)">正在加载预设列表…</div>
+    </section>
   </main>
 <script>
 const API_PATH = ${JSON.stringify(apiPath)};
+const PRESETS_API_PATH = ${JSON.stringify(presetsApiPath)};
 let state = ${safeJson};
 let selectedIdx = 0;
 let moreOpen = false;
@@ -428,7 +448,141 @@ setInterval(() => {
   if (!document.hidden && !busy) { void refreshState(true); }
 }, 3000);
 
+function buildPresetExportUrl(id, format) {
+  if (PRESETS_API_PATH.indexOf('/gbridge/v1/') >= 0) {
+    if (id === '__ALL__') return PRESETS_API_PATH + '/export-all';
+    return PRESETS_API_PATH + '/' + encodeURIComponent(id) + '/export' + (format === 'yaml' ? '?format=yaml' : '');
+  }
+  if (id === '__ALL__') return PRESETS_API_PATH + '?exportAll=1';
+  return PRESETS_API_PATH + '?export=' + encodeURIComponent(id) + (format === 'yaml' ? '&format=yaml' : '');
+}
+
+async function triggerZipDownload(url, fallbackName) {
+  const res = await fetch(url, { method: 'GET', credentials: 'same-origin' });
+  if (!res.ok) {
+    const err = await parseSafeJson(res);
+    throw new Error((err && err.error && err.error.message) || ('HTTP ' + res.status));
+  }
+  const blob = await res.blob();
+  const disp = res.headers.get('content-disposition') || '';
+  const m = /filename="([^"]+)"/i.exec(disp);
+  const name = (m && m[1]) ? m[1] : fallbackName;
+  const objUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = name;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objUrl), 2500);
+  }
+  return name;
+}
+
+async function loadPresetsList() {
+  const container = document.getElementById('presets-list');
+  if (!container) return;
+  try {
+    const res = await fetch(PRESETS_API_PATH, { method: 'GET', credentials: 'same-origin', cache: 'no-store' });
+    const data = await parseSafeJson(res);
+    if (!res.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+    const raw = Array.isArray(data && data.presets) ? data.presets : (Array.isArray(data && data.presets && data.presets.presets) ? data.presets.presets : []);
+    container.innerHTML = '';
+    if (!raw.length) {
+      container.textContent = '当前宿主机暂无可导出的预设。';
+      return;
+    }
+    raw.forEach((p) => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 11px;border-radius:11px;border:1px solid var(--stroke);background:rgba(127,127,127,0.04)';
+      const info = document.createElement('div');
+      info.style.cssText = 'flex:1 1 200px;min-width:160px';
+      info.innerHTML = '<div style="font-size:13px;font-weight:700;color:var(--text)">' + escapeHtml(p.name || p.id) +
+        ' <span style="font-family:monospace;font-size:11px;font-weight:400;color:var(--muted)">' + escapeHtml(p.id) + '</span>' +
+        (p.isDefault ? ' <span style="font-size:10.5px;padding:1px 6px;border-radius:6px;background:rgba(15,118,110,0.14);color:#0f766e">默认</span>' : '') +
+        '</div>' + (p.description ? '<div style="font-size:11.5px;color:var(--muted);margin-top:2px">' + escapeHtml(p.description) + '</div>' : '');
+      const btns = document.createElement('div');
+      btns.style.cssText = 'display:flex;gap:6px;flex-shrink:0';
+      const zipBtn = document.createElement('button');
+      zipBtn.className = 'btn primary';
+      zipBtn.style.cssText = 'padding:5px 10px;font-size:12px';
+      zipBtn.textContent = '导出 .zip';
+      zipBtn.onclick = async () => {
+        try {
+          const fname = await triggerZipDownload(buildPresetExportUrl(p.id, 'zip'), 'preset-' + p.id + '-export.zip');
+          showToast('已导出 ' + fname);
+        } catch (e) { showToast('导出失败：' + (e && e.message ? e.message : String(e))); }
+      };
+      const yamlBtn = document.createElement('button');
+      yamlBtn.className = 'btn';
+      yamlBtn.style.cssText = 'padding:5px 10px;font-size:12px';
+      yamlBtn.textContent = '复制 YAML';
+      yamlBtn.onclick = async () => {
+        try {
+          const r = await fetch(buildPresetExportUrl(p.id, 'yaml'), { method: 'GET', credentials: 'same-origin' });
+          const d = await parseSafeJson(r);
+          if (!r.ok) throw new Error((d && d.error && d.error.message) || ('HTTP ' + r.status));
+          const ok = await copyTextSafe((d && d.yaml) || '');
+          showToast(ok ? ('已复制「' + (p.name || p.id) + '」YAML') : '复制失败');
+        } catch (e) { showToast('复制失败：' + (e && e.message ? e.message : String(e))); }
+      };
+      btns.appendChild(zipBtn);
+      btns.appendChild(yamlBtn);
+      row.appendChild(info);
+      row.appendChild(btns);
+      container.appendChild(row);
+    });
+  } catch (e) {
+    container.textContent = '加载预设列表失败：' + (e && e.message ? e.message : String(e));
+  }
+}
+
+document.getElementById('import-preset-btn').onclick = () => {
+  document.getElementById('import-preset-input').click();
+};
+document.getElementById('import-preset-input').onchange = async (ev) => {
+  const file = ev.target && ev.target.files && ev.target.files[0];
+  if (!file) return;
+  ev.target.value = '';
+  try {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    const importUrl = PRESETS_API_PATH.indexOf('/gbridge/v1/') >= 0
+      ? (PRESETS_API_PATH + '/import')
+      : PRESETS_API_PATH;
+    const res = await fetch(importUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ filename: file.name || 'preset.zip', dataBase64: btoa(bin), overwrite: true }),
+    });
+    const data = await parseSafeJson(res);
+    if (!res.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+    const pname = (data && data.preset && (data.preset.name || data.preset.id)) || file.name;
+    showToast('已导入预设「' + pname + '」');
+    await loadPresetsList();
+  } catch (e) {
+    showToast('导入失败：' + (e && e.message ? e.message : String(e)));
+  }
+};
+document.getElementById('export-all-presets-btn').onclick = async () => {
+  try {
+    const fname = await triggerZipDownload(buildPresetExportUrl('__ALL__', 'zip'), 'dsh-presets-all-export.zip');
+    showToast('已导出 ' + fname);
+  } catch (e) { showToast('导出失败：' + (e && e.message ? e.message : String(e))); }
+};
+document.getElementById('refresh-presets-btn').onclick = () => { void loadPresetsList(); };
+
 render();
+void loadPresetsList();
 </script>
 </body>
 </html>`;

@@ -11,10 +11,14 @@ import { listArchiveFile, readArchiveEntry } from '../lib/archive-inspector.js';
 import { registerMetaDomain } from '../lib/domains/meta.js';
 import { registerSystemDomain } from '../lib/domains/system.js';
 import { Router } from '../lib/http-util.js';
+import { apply as applyGbridgePlugin, PRESETS_API_PATH } from '../lib/index.js';
+import { renderPairingDashboardHtml } from '../lib/pairing-ui.js';
 import {
   buildZipBuffer,
   createLocalPreset,
   deleteLocalPreset,
+  exportAllPresetsZip,
+  exportPresetYaml,
   exportPresetZip,
   importPresetPackage,
   listPresetsEnriched,
@@ -414,4 +418,225 @@ test('lib/client.js exposes window.__GB_NAVIGATE__ and routes panel/plugin deep 
   fakeWindow.__GB_NAVIGATE__('plugin', '@mars-sea/dsh-commandcode-provider');
   assert.deepEqual(selectedPanels, ['dshmarket', 'plugins']);
   assert.deepEqual(openedBundles, ['@mars-sea/dsh-commandcode-provider']);
+});
+
+test('strict Cordis Context Proxy guard: preset-manager never throws "cannot get property ... without inject"', async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'gb-cordis-proxy-'));
+  const prevRoot = process.env.GB_PRESETS_ROOT;
+  process.env.GB_PRESETS_ROOT = tmpRoot;
+  try {
+    // Emulates real Cordis Context Proxy that throws whenever an un-injected property is accessed directly!
+    const strictCordisCtx = new Proxy(
+      {
+        logger: { warn() {}, debug() {} },
+        get(_serviceName) {
+          return undefined;
+        },
+      },
+      {
+        get(target, prop) {
+          if (prop in target) return target[prop];
+          throw new Error(`cannot get property "${String(prop)}" without inject`);
+        },
+      },
+    );
+
+    const gateway = {
+      has: (ep) => ['agentPresets/list', 'agentPresets/read', 'settings/read'].includes(ep),
+      async call(ep) {
+        if (ep === 'agentPresets/list') {
+          return { presets: [{ id: 'standard', name: '标准模式', description: '默认', isDefault: true }] };
+        }
+        if (ep === 'agentPresets/read') {
+          return { agentPreset: 'standard', content: 'id: standard\nname: 标准模式\nplugins: []\n' };
+        }
+        if (ep === 'settings/read') return { value: { selectedDefault: 'standard' } };
+        return {};
+      },
+    };
+
+    const listed = await listPresetsEnriched({ ctx: strictCordisCtx, gateway, peer: null });
+    assert.equal(listed.presets.length, 1);
+
+    const detail = await readPresetEnriched({ ctx: strictCordisCtx, gateway, peer: null, presetId: 'standard' });
+    assert.equal(detail.id, 'standard');
+
+    const imported = await importPresetPackage({
+      ctx: strictCordisCtx,
+      gateway,
+      hub: null,
+      peer: null,
+      body: { filename: 'my-agent.md', content: '# 我的助手\n\n严格执行任务。\n' },
+    });
+    assert.equal(imported.preset.id, 'my-agent');
+
+    const exported = await exportPresetZip({ ctx: strictCordisCtx, gateway, peer: null, presetId: 'my-agent' });
+    assert.ok(exported.buffer.length > 50);
+
+    const deleted = await deleteLocalPreset({ ctx: strictCordisCtx, gateway, hub: null, peer: null, presetId: 'my-agent' });
+    assert.equal(deleted.deleted, true);
+  } finally {
+    if (prevRoot === undefined) delete process.env.GB_PRESETS_ROOT;
+    else process.env.GB_PRESETS_ROOT = prevRoot;
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('dsh-gbridge plugin exposes /api/gbridge/presets (list, export .zip, export YAML, exportAll .zip, import) & UI cards', async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'gb-plugin-presets-'));
+  const prevRoot = process.env.GB_PRESETS_ROOT;
+  process.env.GB_PRESETS_ROOT = tmpRoot;
+  const disposers = [];
+  try {
+    const fetchHandlers = new Map();
+    const fakeGateway = {
+      has: (ep) => ['agentPresets/list', 'agentPresets/read', 'settings/read'].includes(ep),
+      async call(ep, args) {
+        if (ep === 'agentPresets/list') {
+          return {
+            presets: [
+              { id: 'standard', name: '标准模式', description: '默认预设', isDefault: false },
+              { id: 'lcs', name: '小码酱', description: '专属人设', isDefault: true },
+            ],
+          };
+        }
+        if (ep === 'agentPresets/read') {
+          if (args.agentPreset === 'lcs') {
+            // Exact upstream DSH 0.2.x `agentPresets/read` format: raw child plugin entry list with `!!js`
+            return {
+              agentPreset: 'lcs',
+              name: '小码酱',
+              description: '专属人设',
+              content: [
+                '- id: persona',
+                "  name: '@deepseek-ai/dsh-persona'",
+                '  config:',
+                '    prefix: |',
+                '      You are Little Code Sauce.',
+                '- id: shell',
+                "  name: '@deepseek-ai/dsh-tool-shell'",
+                '  disabled: !!js/expr "process.platform === \'win32\'"',
+                '',
+              ].join('\n'),
+            };
+          }
+          return {
+            agentPreset: 'standard',
+            name: '标准模式',
+            description: '默认预设',
+            content: "- id: persona\n  name: '@deepseek-ai/dsh-persona'\n- id: tools\n  name: '@deepseek-ai/dsh-tools'\n",
+          };
+        }
+        if (ep === 'settings/read') return { value: { selectedDefault: 'lcs' } };
+        return {};
+      },
+    };
+    const fakeConnection = {
+      fetch: {
+        register(spec) {
+          fetchHandlers.set(spec.path, spec.fetch);
+          return () => fetchHandlers.delete(spec.path);
+        },
+      },
+    };
+    const fakeCtx = {
+      logger: { info() {}, warn() {}, debug() {} },
+      provide() {},
+      effect(fn) {
+        const d = fn();
+        if (typeof d === 'function') disposers.push(d);
+      },
+      get(key) {
+        if (key === 'connection') return fakeConnection;
+        if (key === 'typertGateway') {
+          return {
+            claimsEndpoint: (ep) => fakeGateway.has(ep),
+            dispatchRpc: async (ep, payload) => ({ ok: true, value: await fakeGateway.call(ep, payload?.args || {}) }),
+          };
+        }
+        return undefined;
+      },
+      inject(deps, cb) {
+        if (deps.includes('connection')) cb({ ...fakeCtx, connection: fakeConnection });
+      },
+    };
+
+    applyGbridgePlugin(fakeCtx, { autoStartLan: false });
+    const handler = fetchHandlers.get(PRESETS_API_PATH);
+    assert.equal(typeof handler, 'function', 'expected /api/gbridge/presets to be registered on connection.fetch');
+
+    // 1. Export YAML directly via preset-manager helper: must preserve child plugins & !!js from raw entry list!
+    const yamlObj = await exportPresetYaml({ ctx: fakeCtx, gateway: fakeGateway, peer: null, presetId: 'lcs' });
+    assert.equal(yamlObj.filename, 'preset-lcs.insert.yml');
+    assert.ok(yamlObj.yaml.includes('- insert:'));
+    assert.ok(yamlObj.yaml.includes('Little Code Sauce'));
+    assert.ok(yamlObj.yaml.includes('@deepseek-ai/dsh-tool-shell'));
+    assert.ok(yamlObj.yaml.includes('!!js/expr'));
+    assert.equal(yamlObj.personaPrefix.trim(), 'You are Little Code Sauce.');
+
+    // 2. Export ALL presets as multi-folder .zip
+    const allZip = await exportAllPresetsZip({ ctx: fakeCtx, gateway: fakeGateway, peer: null });
+    assert.equal(allZip.count, 2);
+    const allZipPath = join(tmpRoot, allZip.filename);
+    writeFileSync(allZipPath, allZip.buffer);
+    const listing = await listArchiveFile(allZipPath);
+    const paths = listing.entries.map((e) => e.path);
+    assert.ok(paths.includes('README.md'));
+    assert.ok(paths.includes('lcs/preset-lcs.insert.yml'));
+    assert.ok(paths.includes('lcs/prompt-inject.md'));
+    assert.ok(paths.includes('standard/preset-standard.insert.yml'));
+
+    // 3. Verify /api/gbridge/presets HTTP Response for list + upstream preset zip + YAML + exportAll + POST import
+    const listResp = await handler(new Request('http://127.0.0.1/api/gbridge/presets'));
+    assert.equal(listResp.status, 200);
+    const listJson = await listResp.json();
+    assert.equal(listJson.v, 1);
+    assert.equal(listJson.presets.length, 2);
+
+    const lcsYamlResp = await handler(new Request('http://127.0.0.1/api/gbridge/presets?export=lcs&format=yaml'));
+    assert.equal(lcsYamlResp.status, 200);
+    const lcsYamlJson = await lcsYamlResp.json();
+    assert.ok(lcsYamlJson.yaml.includes('!!js/expr'));
+    assert.ok(lcsYamlJson.yaml.includes('Little Code Sauce'));
+
+    const allZipResp = await handler(new Request('http://127.0.0.1/api/gbridge/presets?exportAll=1'));
+    assert.equal(allZipResp.status, 200);
+    assert.equal(allZipResp.headers.get('content-type'), 'application/zip');
+    const allBytes = Buffer.from(await allZipResp.arrayBuffer());
+    assert.equal(allBytes[0], 0x50);
+    assert.equal(allBytes[1], 0x4b);
+
+    const importResp = await handler(new Request('http://127.0.0.1/api/gbridge/presets', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ filename: 'from-desktop.md', content: '# 桌面导出测试\n\n你好！\n' }),
+    }));
+    assert.equal(importResp.status, 201);
+
+    const zipResp = await handler(new Request('http://127.0.0.1/api/gbridge/presets?export=from-desktop'));
+    assert.equal(zipResp.status, 200);
+    assert.equal(zipResp.headers.get('content-type'), 'application/zip');
+    const zipBytes = Buffer.from(await zipResp.arrayBuffer());
+    assert.equal(zipBytes[0], 0x50);
+    assert.equal(zipBytes[1], 0x4b);
+
+    // 4. Verify HTML dashboard & client.js expose Preset Export & Import UI
+    const html = renderPairingDashboardHtml({ hostName: 'MyMac', endpoints: [] });
+    assert.ok(html.includes('导出本机预设到手机'));
+    assert.ok(html.includes('导出全部 .zip'));
+    assert.ok(html.includes('导入预设'));
+    assert.ok(html.includes('/api/gbridge/presets'));
+
+    const clientSrc = readFileSync(join(__dirname, '..', 'lib', 'client.js'), 'utf8');
+    assert.ok(clientSrc.includes('PresetExportSection'));
+    assert.ok(clientSrc.includes('api/gbridge/presets'));
+    assert.ok(clientSrc.includes('fileActions.save'));
+  } finally {
+    for (const d of disposers) {
+      try { d(); } catch { /* cleanup */ }
+    }
+    if (prevRoot === undefined) delete process.env.GB_PRESETS_ROOT;
+    else process.env.GB_PRESETS_ROOT = prevRoot;
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

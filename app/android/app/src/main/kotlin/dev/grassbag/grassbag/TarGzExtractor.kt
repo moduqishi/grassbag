@@ -24,7 +24,7 @@ object TarGzExtractor {
 
     private class CountingDigestInputStream(
         input: InputStream,
-        private val digest: MessageDigest,
+        private val digest: MessageDigest?,
         private val totalBytes: Long,
         private val onProgress: ((Long, Long) -> Unit)?
     ) : FilterInputStream(input) {
@@ -35,7 +35,7 @@ object TarGzExtractor {
         override fun read(): Int {
             val b = super.read()
             if (b >= 0) {
-                digest.update(b.toByte())
+                digest?.update(b.toByte())
                 bytesRead++
                 maybeReport()
             }
@@ -45,7 +45,7 @@ object TarGzExtractor {
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             val n = super.read(b, off, len)
             if (n > 0) {
-                digest.update(b, off, n)
+                digest?.update(b, off, n)
                 bytesRead += n
                 maybeReport()
             }
@@ -71,7 +71,7 @@ object TarGzExtractor {
         destDir.mkdirs()
         val canonicalRoot = destDir.canonicalFile
         val rootPrefix = canonicalRoot.path + File.separator
-        val digest = MessageDigest.getInstance("SHA-256")
+        val digest = if (expectedSha256.isNotBlank()) MessageDigest.getInstance("SHA-256") else null
         val counting = CountingDigestInputStream(
             BufferedInputStream(compressedStream, 131072),
             digest,
@@ -82,6 +82,8 @@ object TarGzExtractor {
         val deferredHardlinks = ArrayList<Pair<File, File>>()
         val verifiedParents = HashSet<String>(512)
         verifiedParents.add(canonicalRoot.path)
+        val createdDirs = HashSet<String>(512)
+        createdDirs.add(canonicalRoot.path)
         val createdSymlinks = HashSet<String>(64)
         val header = ByteArray(512)
         val ioBuf = ByteArray(131072)
@@ -161,7 +163,7 @@ object TarGzExtractor {
                     fun verifyParentContained(file: File, requireDirExists: Boolean = false) {
                         val parent = file.parentFile ?: return
                         val parentRawPath = parent.path
-                        if (verifiedParents.contains(parentRawPath) && (!requireDirExists || parent.isDirectory)) {
+                        if (verifiedParents.contains(parentRawPath) && (!requireDirExists || (freshDir && createdSymlinks.isEmpty()) || parent.isDirectory)) {
                             return
                         }
                         if (requireDirExists && !parent.isDirectory) {
@@ -175,6 +177,7 @@ object TarGzExtractor {
                         }
                         if (parent.isDirectory && parentCanon.path == parentRawPath) {
                             verifiedParents.add(parentRawPath)
+                            createdDirs.add(parentRawPath)
                         }
                     }
                     verifyParentContained(targetFile)
@@ -188,6 +191,7 @@ object TarGzExtractor {
                             }
                             if (targetFile.isDirectory && targetCanon.path == targetFile.path) {
                                 verifiedParents.add(targetFile.path)
+                                createdDirs.add(targetFile.path)
                             }
                             if (!freshDir || (mode and 0xE00) != 0) {
                                 runCatching { Os.chmod(targetFile.absolutePath, (mode and 0xFFF) or 0x1C0) }
@@ -201,13 +205,21 @@ object TarGzExtractor {
                             val symPath = targetFile.path
                             createdSymlinks.add(symPath)
                             val symParentCanon = targetFile.parentFile?.canonicalFile
-                            if (symParentCanon != null) {
-                                createdSymlinks.add(File(symParentCanon, targetFile.name).path)
+                            val symCanonPath = if (symParentCanon != null) File(symParentCanon, targetFile.name).path else null
+                            if (symCanonPath != null) {
+                                createdSymlinks.add(symCanonPath)
                             }
-                            // Clear all cached parent paths (retaining only canonicalRoot) so no symlink
-                            // alias or replacement anywhere in the tree can bypass containment checks.
-                            verifiedParents.clear()
-                            verifiedParents.add(canonicalRoot.path)
+                            // Invalidate only cached parent paths equal to or descending from the new symlink
+                            // instead of clearing the entire verifiedParents map on every leaf symlink!
+                            val symPrefix = symPath + File.separator
+                            val symCanonPrefix = symCanonPath?.let { it + File.separator }
+                            verifiedParents.removeAll { p ->
+                                p != canonicalRoot.path && (
+                                    p == symPath ||
+                                        p.startsWith(symPrefix) ||
+                                        (symCanonPath != null && (p == symCanonPath || p.startsWith(symCanonPrefix!!)))
+                                )
+                            }
                             skipFully(tar, size)
                         }
                         '1' -> {
@@ -237,7 +249,8 @@ object TarGzExtractor {
                             val parentHasSymlinkAlias = targetFile.parentFile?.let { !verifiedParents.contains(it.path) } ?: false
                             val mayCollideWithSymlink = createdSymlinks.isNotEmpty() &&
                                 (parentHasSymlinkAlias || createdSymlinks.contains(targetFile.path))
-                            if (!freshDir || mayCollideWithSymlink || targetFile.isDirectory) {
+                            val mayCollideWithDir = !freshDir || createdDirs.contains(targetFile.path)
+                            if (!freshDir || mayCollideWithSymlink || (mayCollideWithDir && targetFile.isDirectory)) {
                                 val existingStat = runCatching { Os.lstat(targetFile.absolutePath) }.getOrNull()
                                 if (existingStat != null) {
                                     removeEntry(targetFile)
@@ -294,7 +307,7 @@ object TarGzExtractor {
 
             onProgress?.invoke(counting.bytesRead, totalCompressedBytes)
 
-            if (expectedSha256.isNotBlank()) {
+            if (expectedSha256.isNotBlank() && digest != null) {
                 val got = digest.digest().joinToString("") { "%02x".format(it) }
                 if (!got.equals(expectedSha256, ignoreCase = true)) {
                     throw IOException("SHA-256 mismatch: expected=$expectedSha256 got=$got")

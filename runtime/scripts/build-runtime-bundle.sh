@@ -316,6 +316,40 @@ EOF
   find "$ENGINE_STAGE/node_modules" \( -name "*.map" -o -name "*.d.ts" -o -name "*.d.mts" -o -name "*.d.cts" \) -delete
   find "$ENGINE_STAGE/node_modules/@deepseek-ai" -maxdepth 2 -type d \( -name "src" -o -name "docs" \) -exec rm -rf {} +
 
+  # Deduplicate nested `zod` copies (67x `@deepseek-ai/*/node_modules/zod@4.6.6` = 40,256 files / 351 MB!)
+  # when root `node_modules/zod` exists with the same major.minor (4.6.x) and identical exports.
+  if [[ -f "$ENGINE_STAGE/node_modules/zod/package.json" ]]; then
+    node -e '
+      const fs = require("node:fs");
+      const path = require("node:path");
+      const rootDir = path.join(process.argv[1], "node_modules");
+      const rootZod = JSON.parse(fs.readFileSync(path.join(rootDir, "zod", "package.json"), "utf8"));
+      const rootMM = String(rootZod.version || "").split(".").slice(0, 2).join(".");
+      const rootExports = JSON.stringify(rootZod.exports || {});
+      let removed = 0;
+      const scopeDir = path.join(rootDir, "@deepseek-ai");
+      if (fs.existsSync(scopeDir)) {
+        for (const name of fs.readdirSync(scopeDir)) {
+          const nestedZodDir = path.join(scopeDir, name, "node_modules", "zod");
+          const pkgPath = path.join(nestedZodDir, "package.json");
+          if (!fs.existsSync(pkgPath)) continue;
+          try {
+            const nested = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+            const nestedMM = String(nested.version || "").split(".").slice(0, 2).join(".");
+            if (nestedMM === rootMM && JSON.stringify(nested.exports || {}) === rootExports) {
+              fs.rmSync(nestedZodDir, { recursive: true, force: true });
+              removed += 1;
+            }
+          } catch {}
+        }
+      }
+      // Also prune unused zod TypeScript sources (`src/`) in root zod if present.
+      const rootZodSrc = path.join(rootDir, "zod", "src");
+      if (fs.existsSync(rootZodSrc)) fs.rmSync(rootZodSrc, { recursive: true, force: true });
+      console.log(`[GrassBag Runtime] Deduplicated ${removed} nested zod copy(ies) (root zod@${rootZod.version})`);
+    ' "$ENGINE_STAGE"
+  fi
+
   cp -a "$BRIDGE_STAGE" "$ENGINE_STAGE/dsh-gbridge"
 
   ENGINE_TAR="$OUT_DIR/engine-init.gbag"

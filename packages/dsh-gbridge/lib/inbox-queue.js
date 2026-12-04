@@ -131,7 +131,7 @@ export function extractQueueFromInboxProjection(rawInbox) {
 export function readLiveAgentInbox(ctx, sessionId) {
   if (!ctx || !sessionId) return null;
   try {
-    const agents = typeof ctx.get === 'function' ? (ctx.get('agents') ?? ctx.agents) : ctx.agents;
+    const agents = typeof ctx?.get === 'function' ? ctx.get('agents') : ctx?.agents;
     const agent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : null;
     const inbox = agent?.inbox;
     if (!inbox) return null;

@@ -701,7 +701,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   bool _exitingSplash = false;
   bool _logoAssembled = false;
   bool _allowManualSkip = false;
-  bool _extendedHoldForLocalBoot = false;
+  Duration? _armedHoldBudget;
   int _splashElapsedMs = 0;
   Timer? _splashElapsedTimer;
   Timer? _shellMountTimer;
@@ -714,7 +714,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     super.initState();
     _exitCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 220),
+      duration: const Duration(milliseconds: 160),
     )..addStatusListener((status) {
         if (status == AnimationStatus.completed && mounted && _exitingSplash) {
           final target = _pendingExitStage ?? _GateStage.ready;
@@ -759,16 +759,16 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     // transitional error flashes!
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      // Allow impatient returning users to tap through after 1.8s if cold container boot is still
+      // Allow impatient returning users to tap through after 900ms if cold container boot is still
       // running (never unlock manual skip during first-launch onboarding beat).
-      _skipUnlockTimer = Timer(const Duration(milliseconds: 1800), () {
+      _skipUnlockTimer = Timer(const Duration(milliseconds: 900), () {
         if (mounted && !_isOnboardingDecisionPending() && !_shouldShowOnboarding()) {
           setState(() => _allowManualSkip = true);
         }
       });
       // Safety fallback: ensure shell mounts invisibly under splash for returning users once
-      // the 720ms logo animation finishes so Home layout & shaders are pre-warmed before exit!
-      _shellMountTimer = Timer(const Duration(milliseconds: 780), () {
+      // the 460ms logo animation finishes so Home layout & shaders are pre-warmed before exit!
+      _shellMountTimer = Timer(const Duration(milliseconds: 500), () {
         if (mounted &&
             !_shellMounted &&
             !_isOnboardingDecisionPending() &&
@@ -790,13 +790,19 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
 
   void _armMaxHoldTimer(GrassBagAppState s) {
     final ctrl = ref.read(appProvider.notifier);
-    final budget = GrassBagAppGate.computeMaxHoldDuration(
+    var budget = GrassBagAppGate.computeMaxHoldDuration(
       s,
       userStoppedLocalEngine: ctrl.userStoppedLocalEngine,
     );
-    final isExtended = budget.inSeconds >= 10;
-    if (_maxHoldTimer != null && _extendedHoldForLocalBoot == isExtended) return;
-    _extendedHoldForLocalBoot = isExtended;
+    // When a returning local Android user already has a full Startup Snapshot v2 hydrated on
+    // Frame 1 (cached sessions + model catalog), cap the splash hold at 1.5s so even cold/PRoot
+    // launches reveal an immediately usable Home screen in <= 1.5s while DSH finishes seamlessly!
+    final hasFullSnapshot = s.sessions.isNotEmpty && s.modelGroups.isNotEmpty;
+    if (hasFullSnapshot && budget > const Duration(milliseconds: 1500)) {
+      budget = const Duration(milliseconds: 1500);
+    }
+    if (_maxHoldTimer != null && _armedHoldBudget == budget) return;
+    _armedHoldBudget = budget;
     _maxHoldTimer?.cancel();
     final remaining = GrassBagAppGate.computeRemainingHoldDuration(
       budget,
@@ -865,7 +871,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     _armMaxHoldTimer(s);
     if (_isStartupHydrationSettled(s)) {
       _dismissTimer?.cancel();
-      _dismissTimer = Timer(const Duration(milliseconds: 70), _beginSplashExit);
+      _dismissTimer = Timer(const Duration(milliseconds: 16), _beginSplashExit);
     }
   }
 
@@ -935,7 +941,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
             });
           }
           if (_isStartupHydrationSettled(currentState)) {
-            _dismissTimer = Timer(const Duration(milliseconds: 70), _beginSplashExit);
+            _dismissTimer = Timer(const Duration(milliseconds: 16), _beginSplashExit);
           }
         },
       );
@@ -1116,15 +1122,15 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                     children: [
                       GrassBagAnimatedLogo(
                         size: 118,
-                        duration: const Duration(milliseconds: 720),
+                        duration: const Duration(milliseconds: 460),
                         paused: exiting,
                         onAssembled: onLogoAssembled,
                       ),
                       const SizedBox(height: 18),
                       TweenAnimationBuilder<double>(
                         tween: Tween(begin: 0.0, end: 1.0),
-                        duration: const Duration(milliseconds: 540),
-                        curve: const Interval(0.30, 1.0, curve: Curves.easeOutCubic),
+                        duration: const Duration(milliseconds: 380),
+                        curve: const Interval(0.25, 1.0, curve: Curves.easeOutCubic),
                         builder: (context, v, child) => GrassBagControlledOpacity(
                           opacity: v,
                           child: Transform.translate(
@@ -1145,8 +1151,8 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                       const SizedBox(height: 12),
                       TweenAnimationBuilder<double>(
                         tween: Tween(begin: 0.0, end: 1.0),
-                        duration: const Duration(milliseconds: 680),
-                        curve: const Interval(0.42, 1.0, curve: Curves.easeOutCubic),
+                        duration: const Duration(milliseconds: 440),
+                        curve: const Interval(0.35, 1.0, curve: Curves.easeOutCubic),
                         builder: (context, v, child) => GrassBagControlledOpacity(
                           opacity: v,
                           child: Transform.translate(

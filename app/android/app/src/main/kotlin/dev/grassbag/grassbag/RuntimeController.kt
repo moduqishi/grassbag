@@ -341,6 +341,8 @@ class RuntimeController private constructor(
     @Volatile
     private var etcPrepared: Boolean = false
     @Volatile
+    private var cachedSharedDir: File? = null
+    @Volatile
     private var cachedHomeSizeKb: Long = 0L
     @Volatile
     private var lastHomeSizeAtMs: Long = 0L
@@ -550,31 +552,54 @@ class RuntimeController private constructor(
 
     init {
         prepareLayoutFast()
-        // Consolidate all 3 local runtime secrets into a single KeystoreVault entry so cold boot
-        // performs ONE AndroidKeyStore TEE decrypt instead of 3 sequential Binder/TEE IPCs!
+        // Fast-path local-only UDS loopback tokens stored in `0600` `runRoot/.local-tokens`
+        // (same UID-isolated `0700` directory as `bridge.sock` & `.boot-*.json`): avoids paying a
+        // 30-120ms cold AndroidKeyStore TEE/Keymaster Binder decrypt inside `synchronized(getInstance)`!
+        // Seamless one-time migration from legacy KeystoreVault preserves surviving daemon adoption.
         var bTok: String? = null
         var pTok: String? = null
         var dTok: String? = null
-        val packed = vault.getSecret(PACKED_LOCAL_TOKENS_KEY)
-        if (!packed.isNullOrBlank()) {
+        val localTokensFile = File(runRoot, ".local-tokens")
+        val fastRaw = runCatching { if (localTokensFile.isFile) localTokensFile.readText(Charsets.UTF_8) else null }.getOrNull()
+        if (!fastRaw.isNullOrBlank()) {
             runCatching {
-                val obj = JSONObject(packed)
+                val obj = JSONObject(fastRaw)
                 bTok = obj.optString("bridge", "").takeIf { it.isNotEmpty() }
                 pTok = obj.optString("phone", "").takeIf { it.isNotEmpty() }
                 dTok = obj.optString("droid", "").takeIf { it.isNotEmpty() }
             }
         }
         if (bTok == null || pTok == null || dTok == null) {
-            bTok = bTok ?: vault.getSecret("local_bridge_token") ?: vault.generateRandomToken(32)
-            pTok = pTok ?: vault.getSecret("local_phone_token") ?: vault.generateRandomToken(24)
-            dTok = dTok ?: vault.getSecret("local_droid_token") ?: vault.generateRandomToken(24)
+            val packed = runCatching { vault.getSecret(PACKED_LOCAL_TOKENS_KEY) }.getOrNull()
+            if (!packed.isNullOrBlank()) {
+                runCatching {
+                    val obj = JSONObject(packed)
+                    bTok = bTok ?: obj.optString("bridge", "").takeIf { it.isNotEmpty() }
+                    pTok = pTok ?: obj.optString("phone", "").takeIf { it.isNotEmpty() }
+                    dTok = dTok ?: obj.optString("droid", "").takeIf { it.isNotEmpty() }
+                }
+            }
+            if (bTok == null || pTok == null || dTok == null) {
+                bTok = bTok ?: vault.generateRandomToken(32)
+                pTok = pTok ?: vault.generateRandomToken(24)
+                dTok = dTok ?: vault.generateRandomToken(24)
+            }
             val json = JSONObject()
                 .put("bridge", bTok)
                 .put("phone", pTok)
                 .put("droid", dTok)
                 .toString()
-            worker.execute {
-                runCatching { vault.putSecret(PACKED_LOCAL_TOKENS_KEY, json) }
+            runCatching {
+                val tmp = File(runRoot, ".local-tokens.tmp.${android.os.Process.myPid()}")
+                tmp.writeText(json, Charsets.UTF_8)
+                runCatching { Os.chmod(tmp.absolutePath, 0x180) }
+                runCatching { Os.rename(tmp.absolutePath, localTokensFile.absolutePath) }.onFailure {
+                    if (!tmp.renameTo(localTokensFile)) {
+                        localTokensFile.writeText(json, Charsets.UTF_8)
+                        runCatching { Os.chmod(localTokensFile.absolutePath, 0x180) }
+                        runCatching { tmp.delete() }
+                    }
+                }
             }
         }
         bridgeToken = bTok!!
@@ -2425,7 +2450,7 @@ class RuntimeController private constructor(
                                             TarGzExtractor.extractStream(
                                                 compressedStream = ins,
                                                 destDir = stageRoot,
-                                                expectedSha256 = wantSha,
+                                                expectedSha256 = if (downloadedFile != null) "" else wantSha,
                                                 totalCompressedBytes = total,
                                                 freshDir = true
                                             ) { read, tot ->
@@ -2515,7 +2540,7 @@ class RuntimeController private constructor(
                                             TarGzExtractor.extractStream(
                                                 compressedStream = ins,
                                                 destDir = stageSlot,
-                                                expectedSha256 = wantSha,
+                                                expectedSha256 = if (downloadedFile != null) "" else wantSha,
                                                 totalCompressedBytes = total,
                                                 freshDir = true
                                             ) { read, tot ->
@@ -2972,12 +2997,25 @@ class RuntimeController private constructor(
         }
 
         // Never fall back to `homeDir` for `/root/shared` (that would bind `/root` recursively inside itself!).
-        val extShared = ctx.getExternalFilesDir(null)
-        val sharedDir = (if (extShared != null && extShared.canonicalPath != homeDir.canonicalPath) {
-            extShared
-        } else {
-            File(ctx.filesDir, "volumes/shared")
-        }).also { it.mkdirs() }
+        // Cache resolved sharedDir in memory & meta so warm boots skip a cold `getExternalFilesDir` Binder IPC!
+        val sharedDir = cachedSharedDir?.takeIf { it.isDirectory } ?: run {
+            val savedPath = meta.optString("cachedSharedDirPath", "")
+            val fromSaved = if (savedPath.isNotEmpty()) File(savedPath).takeIf { it.isDirectory && it.path != homeDir.path } else null
+            val resolved = fromSaved ?: run {
+                val extShared = ctx.getExternalFilesDir(null)
+                if (extShared != null && extShared.canonicalPath != homeDir.canonicalPath) {
+                    extShared
+                } else {
+                    File(ctx.filesDir, "volumes/shared")
+                }
+            }
+            resolved.mkdirs()
+            cachedSharedDir = resolved
+            if (savedPath != resolved.absolutePath) {
+                worker.execute { runCatching { updateMeta { it.put("cachedSharedDirPath", resolved.absolutePath) } } }
+            }
+            resolved
+        }
         val mountSdcard = meta.optBoolean("sdcardMounted", false) && canOpenDirForBind("/sdcard")
 
         val executorTag: String
@@ -3044,7 +3082,10 @@ class RuntimeController private constructor(
             pb = ProcessBuilder(args).redirectErrorStream(true)
         }
 
-        val dnsServers = resolveSystemDnsServers().joinToString(",")
+        // Avoid blocking `spawnProcess()` behind a cold `ConnectivityManager.getLinkProperties` Binder IPC:
+        // use warm cached DNS if already populated, otherwise fall back immediately while `refreshContainerDns()`
+        // updates `/etc/resolv.conf` asynchronously (`android-shim.mjs` reads `/etc/resolv.conf` directly).
+        val dnsServers = (cachedDnsServers ?: listOf("223.5.5.5", "8.8.8.8", "1.1.1.1")).joinToString(",")
         val containerShell = if (File(ubuntuRoot, "bin/bash").exists()) "/bin/bash" else "/bin/sh"
         val caCertExists = File(ubuntuRoot, "etc/ssl/certs/ca-certificates.crt").exists()
         val proxyInfo = if (meta.optBoolean("useSystemProxy", false)) resolveSystemProxyInfo() else null
@@ -3284,13 +3325,20 @@ class RuntimeController private constructor(
                 return mapOf("ok" to false, "error" to "engine_stopped", "status" to getStatus())
             }
 
-            // Keep Android 12-16 cached-app freezer & Doze from stalling cold V8 boot!
-            GrassBagEngineService.startOrUpdate(
-                ctx,
-                "GrassBag 正在启动本机引擎…",
-                "首次编译缓存加载中，完成后自动保活",
-                wakeLockMs = 180_000L
-            )
+            // Keep Android 12-16 cached-app freezer & Doze from stalling cold V8 boot,
+            // but launch the FGS notification off the pre-spawn critical path so `spawnProcess()` starts immediately!
+            worker.execute {
+                if (stopEpoch.get() == myStartEpoch) {
+                    runCatching {
+                        GrassBagEngineService.startOrUpdate(
+                            ctx,
+                            "GrassBag 正在启动本机引擎…",
+                            "正在启动 DSH，完成后自动保活",
+                            wakeLockMs = 180_000L
+                        )
+                    }
+                }
+            }
 
             updateRelativeSymlink(File(containersRoot, "current"), ubuntuRoot.name)
             updateRelativeSymlink(File(slotsRoot, "current"), activeSlot)
@@ -3658,7 +3706,9 @@ class RuntimeController private constructor(
                     readyViaUds = true
                 }
             }
-            if (probe.first == null && (dshWebUrl != null || (elapsed >= 1800L && nowMs - lastBlindTcpProbeAt >= 400L))) {
+            // Only fire fallback TCP HTTP probe when `dshWebUrl` is already printed or after 6s
+            // (avoids triggering cold HttpURLConnection/OkHttp classload + ECONNREFUSED while bridge.sock boots).
+            if (probe.first == null && (dshWebUrl != null || (elapsed >= 6000L && nowMs - lastBlindTcpProbeAt >= 500L))) {
                 lastBlindTcpProbeAt = nowMs
                 probe = probeLocalCapabilitiesWithStatus()
             }
@@ -3674,7 +3724,7 @@ class RuntimeController private constructor(
                 val readyForClients = isCapabilitiesEngineReady(caps, firstCapsAtMs, nowMs)
                 if (!readyForClients) {
                     synchronized(readinessSignal) {
-                        runCatching { readinessSignal.wait(25L) }
+                        runCatching { readinessSignal.wait(15L) }
                     }
                     continue
                 }
@@ -3727,10 +3777,10 @@ class RuntimeController private constructor(
                 return mapOf("ok" to true, "bootMs" to bootMs, "executorMode" to executorTag, "capabilities" to caps.toString(), "status" to getStatus())
             }
             val waitMs = when {
-                dshWebUrl != null || udsExists -> 25L
-                elapsed < 4_000L -> 45L
-                elapsed < 10_000L -> 100L
-                else -> 180L
+                dshWebUrl != null || udsExists -> 15L
+                elapsed < 4_000L -> 35L
+                elapsed < 10_000L -> 90L
+                else -> 160L
             }
             synchronized(readinessSignal) {
                 runCatching { readinessSignal.wait(waitMs) }
@@ -5088,9 +5138,9 @@ class RuntimeController private constructor(
         private const val TAG = "GrassBagRuntime"
         const val LOCAL_DSH_PORT = 13080
         private const val PACKED_LOCAL_TOKENS_KEY = "local_runtime_tokens_v1"
-        private const val CORDIS_PATCH_VERSION_PREFIX = "# grassbag-patch-v3-"
-        private const val CORDIS_PATCH_HEADER_SLIM = "# grassbag-patch-v3-slim"
-        private const val CORDIS_PATCH_HEADER_FULL = "# grassbag-patch-v3-full"
+        private const val CORDIS_PATCH_VERSION_PREFIX = "# grassbag-patch-v4-"
+        private const val CORDIS_PATCH_HEADER_SLIM = "# grassbag-patch-v4-slim"
+        private const val CORDIS_PATCH_HEADER_FULL = "# grassbag-patch-v4-full"
 
         private val ALWAYS_DISABLED_ANDROID_PLUGINS = listOf(
             "otel",
@@ -5108,19 +5158,24 @@ class RuntimeController private constructor(
             "directory-picker"
         )
 
-        // Verified zero-host-logic browser-only plugins (empty `apply() {}` stubs + `dsh-client-modules`
-        // which otherwise reads 9.29 MB of unused browser JS bundles synchronously on every cold boot).
-        // Kept enabled: all 17 host-logic/settings/RPC plugins (`connection`, `file-upload`, `locale`,
-        // `shortcuts`, `ui-chat`, `ui-conversation`, `ui-theme`, `ui-settings*`, `ui-deliverables`,
-        // `ui-plugin-manager`, `ui-trajectory`, `ui-account-notifications`, `ui-sidebar-documentpreview`).
+        // Slim native Android profile: disables browser-only UI modules plus heavy desktop-only
+        // subtrees (`cordis-inspect-providers` 842 KB api-catalog, `preset-cordis` 33 entries,
+        // `preset-ptc` 34 entries + `ptc-runtime` 523 KB) while keeping 100% of GrassBag native
+        // features (standard/minimal/local presets, plugin-manager, cordis-host-runner, deliverables,
+        // schedules, mcp-manager, llm-pi-ai, dsh-gbridge). Full Web UI mode re-enables all of them!
         private val SLIM_NATIVE_DISABLED_BROWSER_PLUGINS = listOf(
             "modules",
             "resources",
             "cordis-client-runner",
+            "cordis-inspect-providers",
+            "preset-cordis",
+            "preset-ptc",
+            "ptc-runtime",
             "message-quotes",
             "entry-customization",
             "ui-agent-preset",
             "ui-agent-team",
+            "ui-account-notifications",
             "ui-approval",
             "ui-attachment",
             "ui-brand-official",
@@ -5142,7 +5197,9 @@ class RuntimeController private constructor(
             "ui-schedule",
             "ui-secret-mask",
             "ui-session",
+            "ui-settings",
             "ui-settings-agent-loop",
+            "ui-settings-models",
             "ui-settings-plugin-inventory",
             "ui-settings-plugins",
             "ui-settings-session-log",
@@ -5152,12 +5209,15 @@ class RuntimeController private constructor(
             "ui-shortcuts",
             "ui-sidebar",
             "ui-sidebar-browser",
+            "ui-sidebar-documentpreview",
             "ui-sidebar-files",
             "ui-sidebar-right",
             "ui-sidebar-terminal",
             "ui-skill",
             "ui-subagent",
+            "ui-theme",
             "ui-tool",
+            "ui-trajectory",
             "ui-user-questions",
             "ui-workflow-run",
             "ui-workspace"

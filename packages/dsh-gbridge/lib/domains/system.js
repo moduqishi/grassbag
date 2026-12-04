@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,9 @@ import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 import {
   createLocalPreset,
   deleteLocalPreset,
+  ensureLiveLocalPresetsSynced,
+  exportAllPresetsZip,
+  exportPresetYaml,
   exportPresetZip,
   importPresetPackage,
   listPresetsEnriched,
@@ -19,6 +22,64 @@ import {
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const CLIENT_UI_INSPECT_CACHE = new Map();
+const MODELS_PAYLOAD_MEM_CACHE = new WeakMap();
+
+function resolveModelsDiskCachePath(isLocalAndroid) {
+  const explicit = process.env.GBRIDGE_MODELS_CACHE_FILE?.trim();
+  if (explicit) return explicit;
+  if (!isLocalAndroid && process.env.GBRIDGE_LOCAL_ANDROID !== '1') return null;
+  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+  return join(dshHome, '.gbridge-models-cache.json');
+}
+
+export function readCachedModelsPayload({ gateway = null, isLocalAndroid = false } = {}) {
+  if (gateway && MODELS_PAYLOAD_MEM_CACHE.has(gateway)) {
+    return MODELS_PAYLOAD_MEM_CACHE.get(gateway);
+  }
+  const cachePath = resolveModelsDiskCachePath(isLocalAndroid);
+  if (!cachePath || !existsSync(cachePath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
+    if (parsed && parsed.v === 1 && parsed.catalog && typeof parsed.catalog === 'object') {
+      const payload = {
+        v: 1,
+        catalog: parsed.catalog,
+        providers: Array.isArray(parsed.providers) ? parsed.providers : [],
+        configurable: Array.isArray(parsed.configurable) ? parsed.configurable : [],
+        cached: true,
+      };
+      if (gateway) MODELS_PAYLOAD_MEM_CACHE.set(gateway, payload);
+      return payload;
+    }
+  } catch (err) {
+    ignoreCleanupError(err);
+  }
+  return null;
+}
+
+export function writeCachedModelsPayload({ gateway = null, payload = null, isLocalAndroid = false } = {}) {
+  if (!payload || !payload.catalog || typeof payload.catalog !== 'object') return;
+  if (gateway) {
+    MODELS_PAYLOAD_MEM_CACHE.set(gateway, { ...payload, cached: false });
+  }
+  const cachePath = resolveModelsDiskCachePath(isLocalAndroid);
+  if (!cachePath) return;
+  const serialized = JSON.stringify({
+    v: 1,
+    savedAt: Date.now(),
+    catalog: payload.catalog,
+    providers: Array.isArray(payload.providers) ? payload.providers : [],
+    configurable: Array.isArray(payload.configurable) ? payload.configurable : [],
+  });
+  const tmpPath = `${cachePath}.tmp.${process.pid}`;
+  mkdir(dirname(cachePath), { recursive: true })
+    .then(() => writeFile(tmpPath, serialized, 'utf8'))
+    .then(() => rename(tmpPath, cachePath))
+    .catch((err) => {
+      ignoreCleanupError(err);
+      unlink(tmpPath).catch(ignoreCleanupError);
+    });
+}
 
 function collectNodeModulesRoots(ctx) {
   const roots = new Set();
@@ -63,7 +124,7 @@ function resolveBundleDirectory(bundleName, roots) {
   return null;
 }
 
-function scanClientEntrySlots(bundleDir, pkg) {
+async function scanClientEntrySlots(bundleDir, pkg) {
   const clientSlots = new Set();
   const clientPanelIds = new Set();
   const clientSettingsSectionIds = new Set();
@@ -83,7 +144,7 @@ function scanClientEntrySlots(bundleDir, pkg) {
     return { clientSlots: [], clientPanelIds: [], clientSettingsSectionIds: [] };
   }
   try {
-    const text = readFileSync(absClient, 'utf8').slice(0, 120_000);
+    const text = (await readFile(absClient, 'utf8')).slice(0, 120_000);
     const slotRe = /name\s*:\s*['"]([a-z0-9._-]+)['"]/g;
     let m;
     while ((m = slotRe.exec(text)) !== null) {
@@ -140,7 +201,7 @@ function scanClientEntrySlots(bundleDir, pkg) {
   };
 }
 
-function inspectBundleClientUi(bundle, roots, liveGraphByPkg, sduiSurfaces) {
+async function inspectBundleClientUi(bundle, roots, liveGraphByPkg, sduiSurfaces) {
   const pkgName = String(bundle?.name || '');
   const version = String(bundle?.version || '');
   const liveEntries = liveGraphByPkg.get(pkgName) || [];
@@ -162,11 +223,11 @@ function inspectBundleClientUi(bundle, roots, liveGraphByPkg, sduiSurfaces) {
     const bundleDir = resolveBundleDirectory(pkgName, roots);
     if (bundleDir) {
       try {
-        const pkg = JSON.parse(readFileSync(join(bundleDir, 'package.json'), 'utf8'));
+        const pkg = JSON.parse(await readFile(join(bundleDir, 'package.json'), 'utf8'));
         const clientMeta = pkg?.dsh?.client;
         const hasClientExport = Boolean(pkg?.exports?.['./client']);
         if (clientMeta || hasClientExport) {
-          const scanned = scanClientEntrySlots(bundleDir, pkg);
+          const scanned = await scanClientEntrySlots(bundleDir, pkg);
           diskInfo = {
             hasClientUi: true,
             clientPlatform: typeof clientMeta?.platform === 'string' ? clientMeta.platform : 'web',
@@ -194,7 +255,7 @@ function inspectBundleClientUi(bundle, roots, liveGraphByPkg, sduiSurfaces) {
   };
 }
 
-function enrichBundlesWithClientUi(bundles, ctx, sdui) {
+async function enrichBundlesWithClientUi(bundles, ctx, sdui) {
   if (!Array.isArray(bundles)) return [];
   const roots = collectNodeModulesRoots(ctx);
   const liveGraphByPkg = new Map();
@@ -211,7 +272,7 @@ function enrichBundlesWithClientUi(bundles, ctx, sdui) {
     logSuppressed(ctx?.logger, 'system', err, { level: 'debug', detail: 'clientModules.graph() inspection skipped' });
   }
   const sduiSurfaces = typeof sdui?.listSurfaces === 'function' ? sdui.listSurfaces() : [];
-  return bundles.map((b) => inspectBundleClientUi(b, roots, liveGraphByPkg, sduiSurfaces));
+  return Promise.all(bundles.map((b) => inspectBundleClientUi(b, roots, liveGraphByPkg, sduiSurfaces)));
 }
 
 function guessMimeForDetailFile(filePath) {
@@ -310,7 +371,7 @@ export function buildAccountClientMeta(input) {
   };
 }
 
-export async function fetchModelsPayload({ gateway, peer, sessionId = null } = {}) {
+export async function fetchModelsPayload({ gateway, peer, sessionId = null, isLocalAndroid = false } = {}) {
   const args = sessionId ? { sessionId } : {};
   const [catalog, providers, configurable] = await Promise.allSettled([
     gateway.call('session/modelCatalog', args, { peer }),
@@ -318,12 +379,16 @@ export async function fetchModelsPayload({ gateway, peer, sessionId = null } = {
     gateway.has('llm/listConfigurableProviders') ? gateway.call('llm/listConfigurableProviders', {}, { peer }) : [],
   ]);
   if (catalog.status === 'rejected') throw catalog.reason;
-  return {
+  const payload = {
     v: 1,
     catalog: catalog.value,
     providers: providers.status === 'fulfilled' ? providers.value : [],
     configurable: configurable.status === 'fulfilled' ? configurable.value : [],
   };
+  if (!sessionId) {
+    writeCachedModelsPayload({ gateway, payload, isLocalAndroid });
+  }
+  return payload;
 }
 
 export async function fetchAccountPayload({ gateway, peer, fast = false } = {}) {
@@ -354,6 +419,37 @@ export async function fetchAccountPayload({ gateway, peer, fast = false } = {}) 
 }
 
 export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = null, isLocalAndroid = false }) {
+  // Short-TTL (2s) in-flight coalescing cache for heavy synchronous DSH catalog RPCs
+  // (`pluginManager/listBundles`, `settings/describe`, `agentPresets/list`, `permissionPresets/catalog`)
+  // that are otherwise invoked 2x-3x across cold-start Wave 1 + Stage 2!
+  const shortCache = new Map(); // key -> { ts, value, promise }
+  const callCoalesced = (key, fn, ttlMs = 2000) => {
+    const now = Date.now();
+    const cur = shortCache.get(key);
+    if (cur) {
+      if (cur.promise) return cur.promise;
+      if (now - cur.ts < ttlMs) return Promise.resolve(cur.value);
+    }
+    const p = Promise.resolve()
+      .then(fn)
+      .then((val) => {
+        shortCache.set(key, { ts: Date.now(), value: val, promise: null });
+        return val;
+      })
+      .catch((err) => {
+        shortCache.delete(key);
+        throw err;
+      });
+    shortCache.set(key, { ts: now, value: undefined, promise: p });
+    return p;
+  };
+  const invalidateShortCache = (...keys) => {
+    if (keys.length === 0) shortCache.clear();
+    else {
+      for (const k of keys) shortCache.delete(k);
+    }
+  };
+
   // ---------------- Accounts, Models & Providers ----------------
   router.get('/models', async (_req, res, { searchParams, peer }) => {
     const payload = await fetchModelsPayload({
@@ -483,7 +579,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     }
     if (gateway.has('settings/describe')) {
       try {
-        const desc = await gateway.call('settings/describe', {}, { peer });
+        const desc = await callCoalesced('settings/describe', () => gateway.call('settings/describe', {}, { peer }));
         for (const ns of desc?.namespaces ?? []) {
           if (Array.isArray(ns?.secrets)) {
             for (const sec of ns.secrets) {
@@ -675,8 +771,8 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
 
   // ---------------- Plugins, Market & Dynamic Cordis ----------------
   router.get('/plugins/bundles', async (_req, res, { peer }) => {
-    const rawBundles = await gateway.call('pluginManager/listBundles', {}, { peer });
-    const bundles = enrichBundlesWithClientUi(rawBundles, ctx, sdui);
+    const rawBundles = await callCoalesced('pluginManager/listBundles', () => gateway.call('pluginManager/listBundles', {}, { peer }));
+    const bundles = await enrichBundlesWithClientUi(rawBundles, ctx, sdui);
     sendJson(res, 200, { v: 1, bundles });
   }, { domain: 'plugins' });
 
@@ -1038,6 +1134,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       name: params.name,
       enabled: Boolean(body.enabled),
     }, { peer });
+    invalidateShortCache('pluginManager/listBundles', 'settings/describe');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
@@ -1058,6 +1155,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       ...(body.options ? { options: body.options } : {}),
     }, { peer });
     CLIENT_UI_INSPECT_CACHE.clear();
+    invalidateShortCache('pluginManager/listBundles', 'settings/describe');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
@@ -1067,12 +1165,14 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       id: params.id,
       enabled: Boolean(body.enabled),
     }, { peer });
+    invalidateShortCache('pluginManager/listBundles', 'settings/describe');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
   router.delete('/plugins/bundles/:name', async (_req, res, { params, peer }) => {
     const result = await gateway.call('pluginManager/removeBundle', { name: params.name }, { peer });
     CLIENT_UI_INSPECT_CACHE.clear();
+    invalidateShortCache('pluginManager/listBundles', 'settings/describe');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
@@ -1111,17 +1211,25 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
 
   // ---------------- Settings (Schemastery), Dynamic Manifest & Agent Presets ----------------
   router.get('/settings/schema', async (_req, res, { peer }) => {
-    const description = await gateway.call('settings/describe', {}, { peer });
+    const description = await callCoalesced('settings/describe', () => gateway.call('settings/describe', {}, { peer }));
     sendJson(res, 200, { v: 1, description });
   }, { domain: 'settings' });
 
   router.get('/settings/manifest', async (_req, res, { peer }) => {
     const [descRes, webProvRes, presetsRes, permsRes, bundlesRes] = await Promise.allSettled([
-      gateway.has('settings/describe') ? gateway.call('settings/describe', {}, { peer }) : null,
+      gateway.has('settings/describe')
+        ? callCoalesced('settings/describe', () => gateway.call('settings/describe', {}, { peer }))
+        : null,
       gateway.has('web/listProviders') ? gateway.call('web/listProviders', {}, { peer }) : null,
-      gateway.has('agentPresets/list') ? gateway.call('agentPresets/list', {}, { peer }) : null,
-      gateway.has('permissionPresets/catalog') ? gateway.call('permissionPresets/catalog', {}, { peer }) : null,
-      gateway.has('pluginManager/listBundles') ? gateway.call('pluginManager/listBundles', {}, { peer }) : null,
+      gateway.has('agentPresets/list')
+        ? callCoalesced('agentPresets/list', () => gateway.call('agentPresets/list', {}, { peer }))
+        : null,
+      gateway.has('permissionPresets/catalog')
+        ? callCoalesced('permissionPresets/catalog', () => gateway.call('permissionPresets/catalog', {}, { peer }))
+        : null,
+      gateway.has('pluginManager/listBundles')
+        ? callCoalesced('pluginManager/listBundles', () => gateway.call('pluginManager/listBundles', {}, { peer }))
+        : null,
     ]);
 
     const desc = descRes.status === 'fulfilled' ? descRes.value : null;
@@ -1391,6 +1499,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     }
     try {
       const result = await gateway.call(ep, args, { peer });
+      invalidateShortCache('settings/describe', 'agentPresets/list', 'permissionPresets/catalog');
       sendJson(res, 200, { v: 1, result });
     } catch (err) {
       // Path-addressed `settings/mutate` and partial `settings/update` are applied by DSH
@@ -1412,11 +1521,15 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       const retryArgs = { ...args };
       delete retryArgs.expectedRevision;
       const result = await gateway.call(ep, retryArgs, { peer });
+      invalidateShortCache('settings/describe', 'agentPresets/list', 'permissionPresets/catalog');
       sendJson(res, 200, { v: 1, result, conflictRecovered: true });
     }
   }, { domain: 'settings' });
 
   router.get('/presets', async (_req, res, { peer }) => {
+    await ensureLiveLocalPresetsSynced(ctx, ctx?.logger).catch((err) => {
+      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'on-demand ensureLiveLocalPresetsSynced failed' });
+    });
     const enriched = await listPresetsEnriched({ ctx, gateway, peer });
     sendJson(res, 200, { v: 1, presets: enriched, selectedDefault: enriched.selectedDefault });
   }, { domain: 'settings' });
@@ -1424,12 +1537,14 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   router.post('/presets/import', async (req, res, { peer }) => {
     const body = await readJsonBody(req, 24 * 1024 * 1024);
     const result = await importPresetPackage({ ctx, gateway, hub, peer, body });
+    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles');
     sendJson(res, 201, { v: 1, ...result });
   }, { domain: 'settings' });
 
   router.post('/presets', async (req, res, { peer }) => {
     const body = await readJsonBody(req, 4 * 1024 * 1024);
     const result = await createLocalPreset({ ctx, gateway, hub, peer, body });
+    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles');
     sendJson(res, 201, { v: 1, ...result });
   }, { domain: 'settings' });
 
@@ -1472,7 +1587,20 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     throw new GbridgeError(400, 'gbridge/validation_error', 'sessionId is required to select an agent preset');
   }, { domain: 'settings' });
 
-  router.get('/presets/:id/export', async (_req, res, { params, peer }) => {
+  router.get('/presets/export-all', async (_req, res, { peer }) => {
+    const exported = await exportAllPresetsZip({ ctx, gateway, peer });
+    const safeName = exported.filename.replace(/["\\\r\n]/g, '_');
+    sendBinary(res, 200, exported.buffer, 'application/zip', {
+      'content-disposition': `attachment; filename="${safeName}"`,
+    });
+  }, { domain: 'settings' });
+
+  router.get('/presets/:id/export', async (_req, res, { params, searchParams, peer }) => {
+    if (searchParams.get('format') === 'yaml') {
+      const yamlPayload = await exportPresetYaml({ ctx, gateway, peer, presetId: params.id });
+      sendJson(res, 200, { v: 1, ...yamlPayload });
+      return;
+    }
     const exported = await exportPresetZip({ ctx, gateway, peer, presetId: params.id });
     const safeName = exported.filename.replace(/["\\\r\n]/g, '_');
     sendBinary(res, 200, exported.buffer, 'application/zip', {
@@ -1481,6 +1609,9 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.get('/presets/:id', async (_req, res, { params, peer }) => {
+    await ensureLiveLocalPresetsSynced(ctx, ctx?.logger).catch((err) => {
+      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'on-demand ensureLiveLocalPresetsSynced failed' });
+    });
     const preset = await readPresetEnriched({ ctx, gateway, peer, presetId: params.id });
     sendJson(res, 200, { v: 1, preset });
   }, { domain: 'settings' });
@@ -1488,11 +1619,13 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   router.put('/presets/:id', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req, 4 * 1024 * 1024);
     const result = await updateLocalPreset({ ctx, gateway, hub, peer, presetId: params.id, body });
+    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles');
     sendJson(res, 200, { v: 1, ...result });
   }, { domain: 'settings' });
 
   router.delete('/presets/:id', async (_req, res, { params, peer }) => {
     const result = await deleteLocalPreset({ ctx, gateway, hub, peer, presetId: params.id });
+    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles');
     sendJson(res, 200, { v: 1, ...result });
   }, { domain: 'settings' });
 

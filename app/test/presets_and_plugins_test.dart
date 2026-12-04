@@ -99,6 +99,51 @@ void main() {
     expect(find.textContaining('missing dependency'), findsOneWidget);
   });
 
+  testWidgets('PresetsManagerPage surfaces bundled (shipped) presets in the built-in section', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _wrapWithState(
+        (base) => base.copyWith(
+          glassTier: GrassBagGlassTier.solid,
+          connectionPhase: ConnectionPhase.connected,
+          activePresetId: 'standard',
+          presets: const [
+            PresetOption(
+              id: 'lcs',
+              name: '小码酱',
+              desc: '纯提示词人设预设',
+              source: 'local',
+              managedByGrassbag: true,
+              editable: true,
+              removable: true,
+              bundled: true,
+              bundledRev: 1,
+              pluginCount: 22,
+              hasPersona: true,
+            ),
+            PresetOption(
+              id: 'standard',
+              name: '标准模式',
+              desc: '官方默认全能力预设',
+              isDefault: true,
+              source: 'builtin',
+            ),
+          ],
+        ),
+        const PresetsManagerPage(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('小码酱'), findsOneWidget);
+    expect(find.text('内置'), findsOneWidget);
+    expect(find.text('本地'), findsNothing);
+    expect(find.textContaining('1 个内置'), findsOneWidget);
+    // Bundled presets must not be counted as user-imported local presets.
+    expect(find.text('还没有本地预设'), findsOneWidget);
+  });
+
   testWidgets('PluginsCenterPage fixes third-party toggle lock, hides core bundles, and opens PluginDetailPage with UI launcher', (
     tester,
   ) async {

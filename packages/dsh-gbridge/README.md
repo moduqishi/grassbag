@@ -10,6 +10,7 @@
   - Android 本机：配置 `GBRIDGE_UNIX_SOCKET` 与 `GBRIDGE_TOKEN` 后额外启动 `0600` 权限私有 Unix Domain Socket，通过内核 UID 隔离手机上其他应用。
 - **单连接多路复用与断线续传**：`/gbridge/v1/stream` 支持全局递增 `seq`、2000 帧环形缓冲 `resumeFromSeq` 补帧、35ms 流式聚合与引用计数上游流管理。
 - **12 大隔离域适配器 + SDUI v1 + 逃生舱换票**：通过 `ctx.typertGateway` 进程内零网络调用全部官方能力，按 `GET /gbridge/v1/capabilities` 动态发现。
+- **内置智能体预设种子**：`presets/` 下随插件分发的预设（当前为「小码酱」`lcs`）会在每次启动时幂等灌装到 `<dshHome>/grassbag-presets/` 并热注册；内容哈希 + `bundledRev` 让全新安装、旧版本升级、已手工导入同名预设、用户改过的副本、主动删除的设备各自得到正确结果，见 `presets/xiaomajiang/README.md`。
 
 ## 运行与测试
 

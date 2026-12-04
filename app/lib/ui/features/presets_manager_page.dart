@@ -72,8 +72,10 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
             )
             .toList(growable: false);
 
-    final localPresets = filtered.where((p) => p.isLocal).toList(growable: false);
-    final otherPresets = filtered.where((p) => !p.isLocal).toList(growable: false);
+    // Shipped ("内置") presets live in the built-in section even though they are managed locally.
+    final localPresets = filtered.where((p) => p.isLocal && !p.bundled).toList(growable: false);
+    final bundledPresets = filtered.where((p) => p.bundled).toList(growable: false);
+    final otherPresets = filtered.where((p) => !p.isLocal || p.bundled).toList(growable: false);
     final hasPendingRestart = slice.presets.any((p) => p.pendingRestart);
 
     return GrassBagGlassPage(
@@ -257,7 +259,9 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
               right: 0,
               child: GrassBagUnifiedHeader(
                 title: '预设管理',
-                subtitle: '${slice.presets.length} 个预设 · ${localPresets.length} 个本地',
+                subtitle: bundledPresets.isEmpty
+                    ? '${slice.presets.length} 个预设 · ${localPresets.length} 个本地'
+                    : '${slice.presets.length} 个预设 · ${localPresets.length} 个本地 · ${bundledPresets.length} 个内置',
                 tier: slice.glassTier,
                 onBack: () => Navigator.of(context).pop(),
                 trailing: Row(
@@ -331,7 +335,10 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
             const SizedBox(width: 6),
             _PresetTag(label: '默认', color: t.primary, bg: t.primarySoft),
           ],
-          if (p.isLocal) ...[
+          if (p.bundled) ...[
+            const SizedBox(width: 5),
+            _PresetTag(label: '内置', color: t.primary, bg: t.primarySoft),
+          ] else if (p.isLocal) ...[
             const SizedBox(width: 5),
             _PresetTag(label: '本地', color: t.ok, bg: t.okSoft),
           ] else if (p.source == 'plugin') ...[

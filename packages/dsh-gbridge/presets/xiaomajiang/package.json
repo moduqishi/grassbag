@@ -1,0 +1,39 @@
+{
+  "name": "grassbag-preset-lcs",
+  "version": "1.0.0",
+  "description": "小码酱（Little Code Sauce）纯提示词人设预设，随 GrassBag 内置分发",
+  "exports": {
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "prompt-inject.md",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "meta": {
+      "title": {
+        "zh": "小码酱",
+        "en": "Little Code Sauce"
+      },
+      "description": {
+        "zh": "纯提示词：人设作系统提示，无插件注入、无宿主补丁",
+        "en": "Persona-only preset: the prompt is the system prefix, no plugin injection, no host patch"
+      }
+    }
+  },
+  "grassbagPreset": {
+    "id": "lcs",
+    "name": "小码酱",
+    "description": "纯提示词：人设作系统提示，无插件注入、无宿主补丁",
+    "managedBy": "grassbag",
+    "bundled": true,
+    "bundledRev": 1,
+    "bundledFrom": "xiaomajiang-preset.zip",
+    "setAsDefault": false
+  }
+}

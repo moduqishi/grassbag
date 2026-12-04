@@ -141,8 +141,13 @@ cp -R "$ROOT_DIR/packages/dsh-gbridge/package.json" \
       "$ROOT_DIR/packages/dsh-gbridge/lib" \
       "$ROOT_DIR/packages/dsh-gbridge/test" \
       "$ROOT_DIR/packages/dsh-gbridge/locale" \
+      "$ROOT_DIR/packages/dsh-gbridge/presets" \
       "$ROOT_DIR/packages/dsh-gbridge/icon.svg" \
       "$BRIDGE_STAGE/"
+if [[ ! -f "$BRIDGE_STAGE/presets/xiaomajiang/cordis.patch.yml" ]]; then
+  echo "ERROR: bundled preset presets/xiaomajiang/cordis.patch.yml missing from gbridge stage" >&2
+  exit 1
+fi
 if [[ -f "$ROOT_DIR/packages/gbridge-protocol/schema/gbridge-v1.schema.json" ]]; then
   cp "$ROOT_DIR/packages/gbridge-protocol/schema/gbridge-v1.schema.json" "$BRIDGE_STAGE/gbridge-v1.schema.json"
 fi

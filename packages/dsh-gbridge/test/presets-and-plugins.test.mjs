@@ -486,6 +486,10 @@ test('dsh-gbridge plugin exposes /api/gbridge/presets (list, export .zip, export
   const tmpRoot = mkdtempSync(join(tmpdir(), 'gb-plugin-presets-'));
   const prevRoot = process.env.GB_PRESETS_ROOT;
   process.env.GB_PRESETS_ROOT = tmpRoot;
+  // Isolate built-in preset seeding: this test asserts export semantics against the fake live
+  // `agentPresets/read` payload, which a seeded local `lcs` bundle would shadow.
+  const prevBundledDir = process.env.GB_BUNDLED_PRESETS_DIR;
+  process.env.GB_BUNDLED_PRESETS_DIR = mkdtempSync(join(tmpdir(), 'gb-plugin-bundled-empty-'));
   const disposers = [];
   try {
     const fetchHandlers = new Map();
@@ -635,6 +639,8 @@ test('dsh-gbridge plugin exposes /api/gbridge/presets (list, export .zip, export
     for (const d of disposers) {
       try { d(); } catch { /* cleanup */ }
     }
+    if (prevBundledDir === undefined) delete process.env.GB_BUNDLED_PRESETS_DIR;
+    else process.env.GB_BUNDLED_PRESETS_DIR = prevBundledDir;
     if (prevRoot === undefined) delete process.env.GB_PRESETS_ROOT;
     else process.env.GB_PRESETS_ROOT = prevRoot;
     rmSync(tmpRoot, { recursive: true, force: true });

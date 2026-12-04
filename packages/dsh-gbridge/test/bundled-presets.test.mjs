@@ -1,0 +1,271 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, test } from 'node:test';
+
+import {
+  deleteLocalPreset,
+  disposeAllLiveLocalPresets,
+  ensureBundledPresetsSeeded,
+  ensureLiveLocalPresetsSynced,
+  getBundledPresetsDir,
+  listBundledPresets,
+  listPresetsEnriched,
+  readPresetEnriched,
+} from '../lib/preset-manager.js';
+
+const cleanupDirs = [];
+
+function makeRoot() {
+  const dir = mkdtempSync(join(tmpdir(), 'gb-bundled-preset-'));
+  cleanupDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  await disposeAllLiveLocalPresets();
+  delete process.env.GB_BUNDLED_PRESETS_DIR;
+  const { rmSync } = await import('node:fs');
+  for (const dir of cleanupDirs.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* best effort */
+    }
+  }
+});
+
+function makeFakeHost({ withGateway = true } = {}) {
+  const registered = new Map();
+  const installedBundles = new Map();
+  const agentPresets = {
+    definitions: new Map(),
+    async register(def) {
+      registered.set(def.id, def);
+      agentPresets.definitions.set(def.id, def);
+      return () => {
+        registered.delete(def.id);
+        agentPresets.definitions.delete(def.id);
+      };
+    },
+  };
+  const ctx = {
+    agentPresets,
+    logger: { warn() {}, debug() {}, info() {} },
+  };
+  const gateway = withGateway
+    ? {
+        has: (ep) => [
+          'agentPresets/list',
+          'agentPresets/read',
+          'pluginManager/installBundle',
+          'pluginManager/removeBundle',
+          'pluginManager/listBundles',
+          'settings/read',
+          'settings/update',
+        ].includes(ep),
+        async call(ep, args) {
+          if (ep === 'agentPresets/list') {
+            return {
+              presets: [...registered.values()].map((d) => ({
+                id: d.id,
+                name: d.name,
+                description: d.description,
+                isDefault: false,
+              })),
+            };
+          }
+          if (ep === 'agentPresets/read') {
+            const def = registered.get(args.agentPreset);
+            if (!def) throw Object.assign(new Error('not live'), { status: 404 });
+            return { agentPreset: def.id, name: def.name, content: '' };
+          }
+          if (ep === 'pluginManager/installBundle') {
+            const pkg = JSON.parse(readFileSync(join(args.spec, 'package.json'), 'utf8'));
+            installedBundles.set(pkg.name, { name: pkg.name, enabled: true, removable: true, official: false });
+            return { application: 'restart-required', name: pkg.name };
+          }
+          if (ep === 'pluginManager/removeBundle') {
+            installedBundles.delete(args.name);
+            return { application: 'applied' };
+          }
+          if (ep === 'pluginManager/listBundles') return [...installedBundles.values()];
+          if (ep === 'settings/read') return { value: { selectedDefault: 'standard' } };
+          if (ep === 'settings/update') return { ok: true };
+          return {};
+        },
+      }
+    : null;
+  return { ctx, gateway, registered, installedBundles };
+}
+
+test('ships the xiaomajiang preset bundle with the plugin package', async () => {
+  const bundled = await listBundledPresets();
+  assert.equal(bundled.length, 1);
+  const lcs = bundled[0];
+  assert.equal(lcs.id, 'lcs');
+  assert.equal(lcs.name, '小码酱');
+  assert.equal(lcs.revision, 1);
+  assert.equal(lcs.contentHash.length, 64);
+  assert.ok(getBundledPresetsDir().endsWith('/presets/'));
+  const patch = readFileSync(join(getBundledPresetsDir(), 'xiaomajiang', 'cordis.patch.yml'), 'utf8');
+  assert.match(patch, /@deepseek-ai\/dsh-agent-preset/);
+  assert.match(patch, /@deepseek-ai\/dsh-persona/);
+});
+
+test('fresh install seeds, live-registers and exposes the bundled preset', async () => {
+  const root = makeRoot();
+  const { ctx, gateway, registered } = makeFakeHost();
+  ctx.gbridgePresetsRoot = root;
+
+  const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  assert.deepEqual(summary.seeded, ['lcs']);
+  assert.equal(summary.errors.length, 0);
+
+  const dir = join(root, 'lcs');
+  assert.ok(existsSync(join(dir, 'package.json')));
+  assert.ok(existsSync(join(dir, 'cordis.patch.yml')));
+  assert.ok(existsSync(join(dir, 'prompt-inject.md')));
+  const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+  assert.equal(pkg.grassbagPreset.bundled, true);
+  assert.equal(pkg.grassbagPreset.bundledRev, 1);
+  assert.equal(pkg.grassbagPreset.contentHash.length, 64);
+
+  assert.ok(registered.has('lcs'), 'preset should be live-registered immediately');
+  assert.ok(existsSync(join(root, '.grassbag-bundled-state.json')));
+
+  const listed = await listPresetsEnriched({ ctx, gateway, peer: null });
+  const entry = listed.presets.find((p) => p.id === 'lcs');
+  assert.ok(entry, 'bundled preset must appear in /presets');
+  assert.equal(entry.name, '小码酱');
+  assert.equal(entry.bundled, true);
+  assert.equal(entry.pendingRestart, false);
+
+  const detail = await readPresetEnriched({ ctx, gateway, peer: null, presetId: 'lcs' });
+  assert.equal(detail.bundled, true);
+  assert.ok(detail.personaPrefix.includes('Little Code Sauce'));
+  assert.ok(detail.plugins.length > 0);
+});
+
+test('seeding is idempotent and does not rewrite an up-to-date bundled preset', async () => {
+  const root = makeRoot();
+  const { ctx, gateway } = makeFakeHost();
+  ctx.gbridgePresetsRoot = root;
+
+  await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  const patchBefore = readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8');
+
+  await disposeAllLiveLocalPresets();
+  const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  assert.deepEqual(summary.seeded, []);
+  assert.deepEqual(summary.adopted, ['lcs']);
+  // Content must stay byte-identical; only the manifest timestamps may refresh.
+  assert.equal(readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8'), patchBefore);
+
+  await disposeAllLiveLocalPresets();
+  const third = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  assert.deepEqual(third.adopted, ['lcs']);
+  assert.equal(readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8'), patchBefore);
+});
+
+test('boot sync seeds bundled presets before registering local ones (old install upgrade path)', async () => {
+  const root = makeRoot();
+  // Simulate a pre-existing DSH home from an older GrassBag build: an unrelated local preset only.
+  mkdirSync(join(root, 'mine'), { recursive: true });
+  writeFileSync(join(root, 'mine', 'package.json'), JSON.stringify({ name: 'grassbag-preset-mine', version: '1.0.0' }));
+  writeFileSync(
+    join(root, 'mine', 'cordis.patch.yml'),
+    [
+      '- insert:',
+      '    - id: preset-mine',
+      '      name: \'@deepseek-ai/dsh-agent-preset\'',
+      '      config:',
+      '        id: mine',
+      '        name: 我的预设',
+      '        plugins:',
+      '          - id: tool-bash',
+      '            name: \'@deepseek-ai/dsh-tool-bash\'',
+      '',
+    ].join('\n'),
+  );
+
+  const { ctx, gateway, registered } = makeFakeHost();
+  ctx.gbridgePresetsRoot = root;
+
+  const count = await ensureLiveLocalPresetsSynced(ctx, ctx.logger);
+  assert.ok(count >= 2);
+  assert.ok(registered.has('mine'));
+  assert.ok(registered.has('lcs'), 'upgraded install must get the bundled preset without manual import');
+});
+
+test('user-modified copy of a bundled preset is preserved on re-seed', async () => {
+  const root = makeRoot();
+  const { ctx, gateway } = makeFakeHost();
+  ctx.gbridgePresetsRoot = root;
+  await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+
+  const patchPath = join(root, 'lcs', 'cordis.patch.yml');
+  const edited = `${readFileSync(patchPath, 'utf8')}\n# user edit\n`;
+  writeFileSync(patchPath, edited);
+
+  await disposeAllLiveLocalPresets();
+  const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  assert.deepEqual(summary.kept, ['lcs']);
+  assert.equal(readFileSync(patchPath, 'utf8'), edited);
+});
+
+test('deleting a bundled preset is remembered and does not resurrect it', async () => {
+  const root = makeRoot();
+  const { ctx, gateway } = makeFakeHost();
+  ctx.gbridgePresetsRoot = root;
+  await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+
+  await deleteLocalPreset({ ctx, gateway, hub: null, peer: null, presetId: 'lcs' });
+  assert.equal(existsSync(join(root, 'lcs')), false);
+
+  await disposeAllLiveLocalPresets();
+  const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  assert.deepEqual(summary.skipped, ['lcs']);
+  assert.equal(existsSync(join(root, 'lcs')), false);
+});
+
+test('a newer bundled revision upgrades an untouched seeded preset', async () => {
+  const root = makeRoot();
+  const bundledRoot = makeRoot();
+  const { ctx, gateway } = makeFakeHost();
+  ctx.gbridgePresetsRoot = root;
+
+  await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  const originalPatch = readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8');
+
+  // Publish a rev 2 bundle in a private bundled-presets dir.
+  const presetDir = join(bundledRoot, 'xiaomajiang');
+  mkdirSync(presetDir, { recursive: true });
+  writeFileSync(
+    join(presetDir, 'package.json'),
+    JSON.stringify({
+      name: 'grassbag-preset-lcs',
+      version: '1.1.0',
+      dsh: { bundle: { patch: './cordis.patch.yml' } },
+      grassbagPreset: { id: 'lcs', name: '小码酱', bundled: true, bundledRev: 2 },
+    }),
+  );
+  writeFileSync(join(presetDir, 'cordis.patch.yml'), `${originalPatch}\n# rev 2\n`);
+  process.env.GB_BUNDLED_PRESETS_DIR = bundledRoot;
+
+  await disposeAllLiveLocalPresets();
+  const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  assert.deepEqual(summary.upgraded, ['lcs']);
+  assert.match(readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8'), /# rev 2/);
+});
+
+test('falls back to pluginManager/installBundle when live registration is unavailable', async () => {
+  const root = makeRoot();
+  const { gateway, installedBundles } = makeFakeHost();
+  const ctx = { gbridgePresetsRoot: root, logger: { warn() {}, debug() {}, info() {} } };
+
+  const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  assert.deepEqual(summary.seeded, ['lcs']);
+  assert.ok([...installedBundles.values()].some((b) => b.name === 'grassbag-preset-lcs'));
+});

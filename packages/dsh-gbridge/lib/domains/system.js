@@ -10,6 +10,7 @@ import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 import {
   createLocalPreset,
   deleteLocalPreset,
+  ensureBundledPresetsSeeded,
   ensureLiveLocalPresetsSynced,
   exportAllPresetsZip,
   exportPresetYaml,
@@ -1527,6 +1528,11 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.get('/presets', async (_req, res, { peer }) => {
+    // Seed bundled (built-in) presets with a live gateway available, so hosts where the in-process
+    // `agentPresets.register` path is unavailable still install the bundle via `pluginManager`.
+    await ensureBundledPresetsSeeded({ ctx, gateway, hub, peer, logger: ctx?.logger }).catch((err) => {
+      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'on-demand ensureBundledPresetsSeeded failed' });
+    });
     await ensureLiveLocalPresetsSynced(ctx, ctx?.logger).catch((err) => {
       logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'on-demand ensureLiveLocalPresetsSynced failed' });
     });
@@ -1609,6 +1615,9 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.get('/presets/:id', async (_req, res, { params, peer }) => {
+    await ensureBundledPresetsSeeded({ ctx, gateway, hub, peer, logger: ctx?.logger }).catch((err) => {
+      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'on-demand ensureBundledPresetsSeeded failed' });
+    });
     await ensureLiveLocalPresetsSynced(ctx, ctx?.logger).catch((err) => {
       logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'on-demand ensureLiveLocalPresetsSynced failed' });
     });

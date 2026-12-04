@@ -32,6 +32,7 @@ import { registerWorkspaceDomain } from './domains/workspace.js';
 import { registerSystemDomain } from './domains/system.js';
 import {
   disposeAllLiveLocalPresets,
+  ensureBundledPresetsSeeded,
   ensureLiveLocalPresetsSynced,
   exportAllPresetsZip,
   exportPresetYaml,
@@ -1690,6 +1691,9 @@ export function apply(ctx, config = {}) {
                 });
               }
 
+              await ensureBundledPresetsSeeded({ ctx, gateway: core.gateway, peer: null, logger }).catch((err) => {
+                logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'ensureBundledPresetsSeeded failed on /api/gbridge/presets' });
+              });
               await ensureLiveLocalPresetsSynced(ctx, logger).catch((err) => {
                 logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'ensureLiveLocalPresetsSynced failed on /api/gbridge/presets' });
               });

@@ -82,6 +82,8 @@ class PresetOption {
     this.pendingRestart = false,
     this.pluginCount,
     this.hasPersona,
+    this.bundled = false,
+    this.bundledRev,
   });
   final String id;
   final String name;
@@ -97,6 +99,10 @@ class PresetOption {
   final bool pendingRestart;
   final int? pluginCount;
   final bool? hasPersona;
+
+  /// True for presets shipped inside GrassBag and seeded by `dsh-gbridge` (e.g. 小码酱).
+  final bool bundled;
+  final int? bundledRev;
 
   bool get isBroken => broken != null && broken!.trim().isNotEmpty;
   bool get isLocal => source == 'local' || managedByGrassbag;
@@ -115,6 +121,8 @@ class PresetOption {
     bool? pendingRestart,
     int? pluginCount,
     bool? hasPersona,
+    bool? bundled,
+    int? bundledRev,
   }) =>
       PresetOption(
         id: id,
@@ -131,6 +139,8 @@ class PresetOption {
         pendingRestart: pendingRestart ?? this.pendingRestart,
         pluginCount: pluginCount ?? this.pluginCount,
         hasPersona: hasPersona ?? this.hasPersona,
+        bundled: bundled ?? this.bundled,
+        bundledRev: bundledRev ?? this.bundledRev,
       );
 
   @override
@@ -8839,6 +8849,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             pendingRestart: item['pendingRestart'] == true,
             pluginCount: item['pluginCount'] is num ? (item['pluginCount'] as num).toInt() : null,
             hasPersona: item['hasPersona'] is bool ? item['hasPersona'] as bool : null,
+            bundled: item['bundled'] == true,
+            bundledRev: item['bundledRev'] is num ? (item['bundledRev'] as num).toInt() : null,
           ),
         );
       }
@@ -8944,6 +8956,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         content: raw['content']?.toString() ?? '',
         rawPatchYaml: raw['rawPatchYaml']?.toString(),
         plugins: plugins,
+        bundled: raw['bundled'] == true,
+        bundledRev: raw['bundledRev'] is num ? (raw['bundledRev'] as num).toInt() : null,
       );
     } catch (e) {
       _reportPresetOpError(client, '读取预设详情失败', e);

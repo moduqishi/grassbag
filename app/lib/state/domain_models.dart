@@ -845,6 +845,8 @@ class PresetDetail {
     this.content = '',
     this.rawPatchYaml,
     this.plugins = const [],
+    this.bundled = false,
+    this.bundledRev,
   });
 
   final String id;
@@ -865,6 +867,10 @@ class PresetDetail {
   final String content;
   final String? rawPatchYaml;
   final List<PresetPluginRef> plugins;
+
+  /// True for presets shipped inside GrassBag (`dsh-gbridge/presets`).
+  final bool bundled;
+  final int? bundledRev;
 }
 
 /// Plugin Market catalog entry with Desktop-DSH metadata & live install progress logs.

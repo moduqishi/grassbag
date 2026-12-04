@@ -714,7 +714,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     super.initState();
     _exitCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 260),
+      duration: const Duration(milliseconds: 220),
     )..addStatusListener((status) {
         if (status == AnimationStatus.completed && mounted && _exitingSplash) {
           final target = _pendingExitStage ?? _GateStage.ready;
@@ -759,16 +759,16 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     // transitional error flashes!
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      // Allow impatient returning users to tap through after 2.0s if cold container boot is still
+      // Allow impatient returning users to tap through after 1.8s if cold container boot is still
       // running (never unlock manual skip during first-launch onboarding beat).
-      _skipUnlockTimer = Timer(const Duration(milliseconds: 2000), () {
+      _skipUnlockTimer = Timer(const Duration(milliseconds: 1800), () {
         if (mounted && !_isOnboardingDecisionPending() && !_shouldShowOnboarding()) {
           setState(() => _allowManualSkip = true);
         }
       });
       // Safety fallback: ensure shell mounts invisibly under splash for returning users once
-      // the 860ms logo animation finishes so Home layout & shaders are pre-warmed before exit!
-      _shellMountTimer = Timer(const Duration(milliseconds: 940), () {
+      // the 720ms logo animation finishes so Home layout & shaders are pre-warmed before exit!
+      _shellMountTimer = Timer(const Duration(milliseconds: 780), () {
         if (mounted &&
             !_shellMounted &&
             !_isOnboardingDecisionPending() &&
@@ -865,7 +865,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     _armMaxHoldTimer(s);
     if (_isStartupHydrationSettled(s)) {
       _dismissTimer?.cancel();
-      _dismissTimer = Timer(const Duration(milliseconds: 120), _beginSplashExit);
+      _dismissTimer = Timer(const Duration(milliseconds: 70), _beginSplashExit);
     }
   }
 
@@ -935,7 +935,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
             });
           }
           if (_isStartupHydrationSettled(currentState)) {
-            _dismissTimer = Timer(const Duration(milliseconds: 120), _beginSplashExit);
+            _dismissTimer = Timer(const Duration(milliseconds: 70), _beginSplashExit);
           }
         },
       );
@@ -1116,15 +1116,15 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                     children: [
                       GrassBagAnimatedLogo(
                         size: 118,
-                        duration: const Duration(milliseconds: 860),
+                        duration: const Duration(milliseconds: 720),
                         paused: exiting,
                         onAssembled: onLogoAssembled,
                       ),
                       const SizedBox(height: 18),
                       TweenAnimationBuilder<double>(
                         tween: Tween(begin: 0.0, end: 1.0),
-                        duration: const Duration(milliseconds: 640),
-                        curve: const Interval(0.32, 1.0, curve: Curves.easeOutCubic),
+                        duration: const Duration(milliseconds: 540),
+                        curve: const Interval(0.30, 1.0, curve: Curves.easeOutCubic),
                         builder: (context, v, child) => GrassBagControlledOpacity(
                           opacity: v,
                           child: Transform.translate(
@@ -1145,8 +1145,8 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                       const SizedBox(height: 12),
                       TweenAnimationBuilder<double>(
                         tween: Tween(begin: 0.0, end: 1.0),
-                        duration: const Duration(milliseconds: 820),
-                        curve: const Interval(0.46, 1.0, curve: Curves.easeOutCubic),
+                        duration: const Duration(milliseconds: 680),
+                        curve: const Interval(0.42, 1.0, curve: Curves.easeOutCubic),
                         builder: (context, v, child) => GrassBagControlledOpacity(
                           opacity: v,
                           child: Transform.translate(

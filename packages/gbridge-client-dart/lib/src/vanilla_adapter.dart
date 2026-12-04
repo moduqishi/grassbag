@@ -145,7 +145,7 @@ class VanillaDshAdapter {
       ),
       transport: const TransportCapabilities(
         wsPath: '/api/remote.mux',
-        coalesceMs: 35,
+        coalesceMs: 16,
         replayCapacity: 0,
       ),
       domains: {
@@ -255,10 +255,24 @@ class VanillaDshAdapter {
     );
   }
 
-  Future<WebTicket> createWebTicket({String? sessionId}) async {
+  Future<WebTicket> createWebTicket({
+    String? sessionId,
+    String? navKind,
+    String? navTarget,
+  }) async {
     final base = transport.endpoint.baseUri;
     final token = transport.endpoint.token;
     final sid = sessionId?.trim();
+    final nk = navKind?.trim();
+    final nt = navTarget?.trim() ?? '';
+    String? fragment;
+    if (nk != null && nk.isNotEmpty) {
+      fragment = nt.isNotEmpty
+          ? 'gb-nav=${Uri.encodeComponent(nk)}:${Uri.encodeComponent(nt)}'
+          : 'gb-nav=${Uri.encodeComponent(nk)}';
+    } else if (sid != null && sid.isNotEmpty) {
+      fragment = '/sessions/${Uri.encodeComponent(sid)}';
+    }
     final url = base == null
         ? '/'
         : base
@@ -266,9 +280,7 @@ class VanillaDshAdapter {
               queryParameters: (token != null && token.isNotEmpty)
                   ? {'token': token}
                   : null,
-              fragment: (sid != null && sid.isNotEmpty)
-                  ? '/sessions/${Uri.encodeComponent(sid)}'
-                  : null,
+              fragment: fragment,
             )
             .toString();
     return WebTicket(
@@ -512,12 +524,21 @@ class VanillaDshAdapter {
     final cursor = pageMap['cursor']?.toString() ??
         pageMap['nextCursor']?.toString() ??
         (hasMore && oldestSeq != null ? '$oldestSeq' : null);
+    final projValues = projections['values'] is Map ? projections['values'] as Map : projections;
+    var queue = VanillaInboxTracker.extractQueueFromInboxProjection(projValues['inbox']);
+    if (queue == null && rawRecords.isNotEmpty) {
+      final tracker = VanillaInboxTracker()..resetFromEvents(rawRecords);
+      if (tracker.hasObservedInbox) {
+        queue = tracker.getQueue();
+      }
+    }
     return TurnsPage(
       sessionId: sessionId,
       turns: turns,
       hasMore: hasMore,
       nextCursor: cursor,
       projections: projections,
+      queue: queue,
     );
   }
 
@@ -551,6 +572,44 @@ class VanillaDshAdapter {
     return cleaned;
   }
 
+  Future<List<Map<String, dynamic>>?> _fetchAuthoritativeQueue(String sessionId) async {
+    try {
+      final projRaw = await rpc('session/projections', {
+        'request': {'sessionId': sessionId},
+      });
+      final projMap = _asMap(projRaw);
+      final projValues = projMap['values'] is Map ? projMap['values'] as Map : projMap;
+      return VanillaInboxTracker.extractQueueFromInboxProjection(projValues['inbox']);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<({int removedCount, List<Map<String, dynamic>>? queue})> _drainPendingQueue(
+    String sessionId,
+  ) async {
+    final pending = await _fetchAuthoritativeQueue(sessionId);
+    var removedCount = 0;
+    if (pending != null && pending.isNotEmpty) {
+      for (final item in pending) {
+        final itemId = item['id']?.toString() ?? '';
+        if (itemId.isEmpty) continue;
+        try {
+          await rpc('session/updateQueue', {
+            'request': {
+              'sessionId': sessionId,
+              'itemId': itemId,
+              'action': const {'kind': 'remove'},
+            },
+          });
+          removedCount += 1;
+        } catch (_) {}
+      }
+    }
+    final remaining = await _fetchAuthoritativeQueue(sessionId);
+    return (removedCount: removedCount, queue: remaining);
+  }
+
   Future<Map<String, dynamic>> sendMessage(
     String sessionId, {
     required String text,
@@ -558,6 +617,7 @@ class VanillaDshAdapter {
     List<Map<String, dynamic>>? attachments,
     List<Map<String, dynamic>>? references,
     String? clientRequestId,
+    bool? clearQueue,
   }) async {
     final content = <Map<String, dynamic>>[];
     const allowedImageMimes = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'};
@@ -620,30 +680,79 @@ class VanillaDshAdapter {
       content.add({'type': 'text', 'text': combinedText});
     }
     if (mode == 'interrupt') {
+      if (clearQueue != false) {
+        await _drainPendingQueue(sessionId).catchError(
+          (_) => (removedCount: 0, queue: null),
+        );
+      }
       await cancelSession(sessionId).catchError((_) => const <String, dynamic>{});
     }
     final deliveryMode = (mode == 'steer' || mode == 'interrupt') ? 'steer' : 'queue';
+    final requestId = clientRequestId ?? 'gb-${DateTime.now().microsecondsSinceEpoch}';
     final res = await rpc('session/prompt', {
       'request': {
-        'requestId': clientRequestId ?? 'gb-${DateTime.now().microsecondsSinceEpoch}',
+        'requestId': requestId,
         'sessionId': sessionId,
         'mode': deliveryMode,
         'content': content,
       },
     });
-    return {'v': 1, 'ok': true, 'result': res};
+    List<Map<String, dynamic>>? queue;
+    Map<String, dynamic>? matched;
+    if (mode == 'steer' || mode == 'queue' || mode == 'interrupt') {
+      queue = await _fetchAuthoritativeQueue(sessionId);
+      if (queue != null) {
+        for (final q in queue) {
+          if (q['rpcId']?.toString() == requestId) {
+            matched = q;
+            break;
+          }
+        }
+      }
+    }
+    return {
+      'v': 1,
+      'ok': true,
+      'result': res,
+      if (matched != null) 'itemId': matched['id'],
+      if (matched != null) 'placement': matched['mode'],
+      if (queue != null) 'queue': queue,
+    };
   }
 
-  Future<Map<String, dynamic>> cancelSession(String sessionId) async {
+  Future<Map<String, dynamic>> cancelSession(String sessionId, {bool clearQueue = false}) async {
+    List<Map<String, dynamic>>? clearedQueue;
+    if (clearQueue) {
+      final drained = await _drainPendingQueue(sessionId).catchError(
+        (_) => (removedCount: 0, queue: null),
+      );
+      clearedQueue = drained.queue;
+    }
     final res = await rpc('session/cancel', {
       'request': {'sessionId': sessionId},
     });
-    return {'v': 1, 'ok': true, 'result': res};
+    return {
+      'v': 1,
+      'ok': true,
+      'result': res,
+      if (clearedQueue != null) 'queue': clearedQueue,
+    };
   }
 
   Future<Map<String, dynamic>> updateQueue(String sessionId, Map<String, dynamic> body) async {
     final normalized = Map<String, dynamic>.from(body);
     final rawAction = normalized['action'];
+    final rawKind = rawAction is String
+        ? rawAction
+        : (rawAction is Map ? rawAction['kind']?.toString() : null);
+    if (rawKind == 'clear') {
+      final drained = await _drainPendingQueue(sessionId);
+      return {
+        'v': 1,
+        'result': {'accepted': true, 'removedCount': drained.removedCount},
+        if (drained.queue != null) 'queue': drained.queue,
+      };
+    }
     if (rawAction is String) {
       final kind = switch (rawAction) {
         'promote' => 'steer',
@@ -664,7 +773,12 @@ class VanillaDshAdapter {
     final res = await rpc('session/updateQueue', {
       'request': {'sessionId': sessionId, ...normalized},
     });
-    return {'v': 1, 'result': res};
+    final queue = await _fetchAuthoritativeQueue(sessionId);
+    return {
+      'v': 1,
+      'result': res,
+      if (queue != null) 'queue': queue,
+    };
   }
 
   Future<Map<String, dynamic>> forkSession(
@@ -1419,6 +1533,11 @@ class VanillaDshAdapter {
     return {'v': 1, 'presets': res};
   }
 
+  Future<Map<String, dynamic>> readPreset(String id) async {
+    final res = await rpc('agentPresets/read', {'agentPreset': id, 'id': id});
+    return {'v': 1, 'preset': res};
+  }
+
   Future<Map<String, dynamic>> selectPreset(Map<String, dynamic> body) async {
     final presetId = (body['agentPreset'] ?? body['presetId'] ?? body['id'] ?? '').toString().trim();
     final sid = (body['agentId'] ?? body['sessionId'] ?? '').toString().trim();
@@ -1899,7 +2018,11 @@ class VanillaDshAdapter {
     return {'v': 1, 'result': res};
   }
 
-  Future<Map<String, dynamic>> updatePluginBundle(String name, {String version = 'latest'}) async {
+  Future<Map<String, dynamic>> updatePluginBundle(
+    String name, {
+    String version = 'latest',
+    Map<String, dynamic>? options,
+  }) async {
     var targetVersion = version;
     if (targetVersion == 'latest' || targetVersion.isEmpty) {
       try {
@@ -1913,8 +2036,117 @@ class VanillaDshAdapter {
         }
       } catch (_) {}
     }
-    final res = await rpc('pluginManager/updateBundle', {'name': name, 'version': targetVersion});
+    final res = await rpc('pluginManager/updateBundle', {
+      'name': name,
+      'version': targetVersion,
+      if (options != null && options.isNotEmpty) 'options': options,
+    });
     return {'v': 1, 'result': res};
+  }
+
+  Future<Map<String, dynamic>> readPluginBundleDetail(
+    String name, {
+    String language = 'zh-CN',
+    bool refresh = false,
+  }) async {
+    final res = await rpc('pluginManager/readBundleDetail', {
+      'name': name,
+      'language': language,
+      if (refresh) 'options': {'refresh': true},
+    }).catchError((_) => const <String, dynamic>{'status': 'none'});
+    return {'v': 1, 'name': name, 'detail': res};
+  }
+
+  Future<Map<String, dynamic>> listPluginVersions(String name, {String? registry}) async {
+    final res = await rpc('pluginManager/listVersions', {
+      'name': name,
+      if (registry != null && registry.isNotEmpty) 'options': {'registry': registry},
+    }).catchError((_) => const <dynamic>[]);
+    final versions = res is List ? res : _asList(_asMap(res)['versions']);
+    return {'v': 1, 'name': name, 'versions': versions, 'raw': res};
+  }
+
+  Future<Map<String, dynamic>> probeFastestPluginRegistry() async {
+    try {
+      final fastest = await rpc('pluginRegistryProbe/fastest', const {});
+      return {'v': 1, 'fastest': fastest};
+    } catch (_) {
+      final regs = await listPluginRegistries();
+      final list = _asList(regs['registries']);
+      return {'v': 1, 'fastest': list.isNotEmpty ? list.first : null, 'registries': list};
+    }
+  }
+
+  Future<Map<String, dynamic>> listPluginMarketIndexes() async {
+    final res = await rpc('pluginMarket/listIndexes', const {}).catchError((_) => const <dynamic>[]);
+    return {'v': 1, 'indexes': _asList(res)};
+  }
+
+  Future<Map<String, dynamic>> setPluginMarketIndexes(List<String> urls) async {
+    final res = await rpc('pluginMarket/setIndexes', {'urls': urls});
+    return {'v': 1, 'result': res};
+  }
+
+  Future<Map<String, dynamic>> searchPluginMarket(Map<String, dynamic> body) async {
+    var url = (body['url'] ?? '').toString().trim();
+    if (url.isEmpty) {
+      final indexesRes = await listPluginMarketIndexes();
+      final list = _asList(indexesRes['indexes']);
+      if (list.isNotEmpty) {
+        final first = list.first;
+        url = first is Map ? (first['url'] ?? '').toString().trim() : first.toString().trim();
+      }
+    }
+    if (url.isEmpty) {
+      return const {'v': 1, 'result': {'entries': <dynamic>[], 'items': <dynamic>[]}};
+    }
+    final rawQ = body['query'];
+    final Map<String, dynamic> queryObj;
+    if (rawQ is Map) {
+      queryObj = Map<String, dynamic>.from(rawQ);
+    } else {
+      final text = (rawQ ?? body['q'] ?? '').toString().trim();
+      final limit = body['limit'] is num ? (body['limit'] as num).toInt() : 20;
+      final offset = body['offset'] is num ? (body['offset'] as num).toInt() : 0;
+      queryObj = {
+        'sort': body['sort'] ?? {'kind': text.isNotEmpty ? 'relevance' : 'index'},
+        'offset': offset,
+        'limit': limit,
+        if (text.isNotEmpty) 'text': text,
+        if (body['category'] != null && body['category'].toString().trim().isNotEmpty)
+          'category': body['category'].toString().trim(),
+        if (body['labels'] is List && (body['labels'] as List).isNotEmpty)
+          'labels': body['labels'],
+      };
+    }
+    final res = await rpc('pluginMarket/search', {'url': url, 'query': queryObj});
+    return {'v': 1, 'result': res};
+  }
+
+  Future<Map<String, dynamic>> readPluginMarketDetail(Map<String, dynamic> body) async {
+    final name = (body['name'] ?? '').toString().trim();
+    var url = (body['url'] ?? '').toString().trim();
+    if (url.isEmpty) {
+      final indexesRes = await listPluginMarketIndexes();
+      final list = _asList(indexesRes['indexes']);
+      if (list.isNotEmpty) {
+        final first = list.first;
+        url = first is Map ? (first['url'] ?? '').toString().trim() : first.toString().trim();
+      }
+    }
+    if (url.isEmpty || name.isEmpty) {
+      return {'v': 1, 'name': name, 'detail': const {'status': 'none'}};
+    }
+    final entry = await rpc('pluginMarket/entry', {'url': url, 'name': name}).catchError((_) => null);
+    final detail = await rpc('pluginMarket/readEntryDetail', {
+      'url': url,
+      'name': name,
+      if (body['version'] != null && body['version'].toString().trim().isNotEmpty)
+        'version': body['version'].toString().trim(),
+      'language': (body['language'] ?? 'zh-CN').toString(),
+      if (body['refresh'] == true) 'options': {'refresh': true},
+    }).catchError((_) => const <String, dynamic>{'status': 'none'});
+    return {'v': 1, 'url': url, 'name': name, 'entry': entry, 'detail': detail};
   }
 
   Future<Map<String, dynamic>> listMcpServers() async {
@@ -2141,9 +2373,17 @@ class VanillaDshAdapter {
   }
 
   Future<Map<String, dynamic>> dynamicCordisAction(String id, String action, {String? agentId}) async {
-    final ep = action == 'stop'
-        ? 'dynamicCordisRunner/stopFromPanel'
-        : 'dynamicCordisRunner/undefineFromPanel';
+    final normalized = action.trim().toLowerCase();
+    final ep = switch (normalized) {
+      'stop' => 'dynamicCordisRunner/stopFromPanel',
+      'undefine' => 'dynamicCordisRunner/undefineFromPanel',
+      'run' || 'start' => 'dynamicCordisRunner/runHostHalf',
+      _ => throw GbridgeException(
+          status: 400,
+          code: 'gbridge/validation_error',
+          message: 'Unsupported dynamic Cordis action "$action"',
+        ),
+    };
     final res = await rpc(ep, {'pluginId': id, if (agentId != null) 'agentId': agentId});
     return {'v': 1, 'result': res};
   }

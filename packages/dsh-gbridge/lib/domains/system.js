@@ -1,6 +1,235 @@
-import { GbridgeError, readJsonBody, sendJson } from '../http-util.js';
+import { existsSync, readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { GbridgeError, readJsonBody, sendBinary, sendJson } from '../http-util.js';
 import { detectDshVersion } from './meta.js';
-import { logSuppressed } from '../diagnostics.js';
+import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
+import {
+  createLocalPreset,
+  deleteLocalPreset,
+  exportPresetZip,
+  importPresetPackage,
+  listPresetsEnriched,
+  readPresetEnriched,
+  updateLocalPreset,
+} from '../preset-manager.js';
+
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const CLIENT_UI_INSPECT_CACHE = new Map();
+
+function collectNodeModulesRoots(ctx) {
+  const roots = new Set();
+  const profileCtx = ctx?.get?.('profileContext');
+  const profileDir = profileCtx?.dir || profileCtx?.root || profileCtx?.path;
+  if (typeof profileDir === 'string' && profileDir) {
+    roots.add(join(profileDir, 'node_modules'));
+  }
+  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+  const profileName = profileCtx?.name || process.env.DSH_PROFILE;
+  if (profileName) {
+    roots.add(join(dshHome, 'profiles', profileName, 'node_modules'));
+  }
+  for (const cand of ['default', 'web', 'desktop', 'android']) {
+    roots.add(join(dshHome, 'profiles', cand, 'node_modules'));
+  }
+  roots.add(join(process.cwd(), 'node_modules'));
+  let cur = MODULE_DIR;
+  for (let i = 0; i < 6; i++) {
+    const nm = join(cur, 'node_modules');
+    if (existsSync(nm)) roots.add(nm);
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return [...roots].filter((r) => existsSync(r));
+}
+
+function resolveBundleDirectory(bundleName, roots) {
+  if (!bundleName || typeof bundleName !== 'string' || bundleName.includes('..') || bundleName.includes('\\')) {
+    return null;
+  }
+  // Check local GrassBag package self first
+  if (bundleName === 'dsh-gbridge') {
+    const selfDir = resolve(MODULE_DIR, '..', '..');
+    if (existsSync(join(selfDir, 'package.json'))) return selfDir;
+  }
+  for (const root of roots) {
+    const cand = join(root, ...bundleName.split('/'));
+    if (existsSync(join(cand, 'package.json'))) return cand;
+  }
+  return null;
+}
+
+function scanClientEntrySlots(bundleDir, pkg) {
+  const clientSlots = new Set();
+  const clientPanelIds = new Set();
+  const clientSettingsSectionIds = new Set();
+
+  const rawExport = pkg?.exports?.['./client'];
+  let relClient = null;
+  if (typeof rawExport === 'string') {
+    relClient = rawExport;
+  } else if (rawExport && typeof rawExport === 'object') {
+    relClient = rawExport.browser || rawExport.import || rawExport.default || null;
+  }
+  if (!relClient || typeof relClient !== 'string') {
+    return { clientSlots: [], clientPanelIds: [], clientSettingsSectionIds: [] };
+  }
+  const absClient = resolve(bundleDir, relClient);
+  if (!absClient.startsWith(bundleDir) || !existsSync(absClient)) {
+    return { clientSlots: [], clientPanelIds: [], clientSettingsSectionIds: [] };
+  }
+  try {
+    const text = readFileSync(absClient, 'utf8').slice(0, 120_000);
+    const slotRe = /name\s*:\s*['"]([a-z0-9._-]+)['"]/g;
+    let m;
+    while ((m = slotRe.exec(text)) !== null) {
+      const slot = m[1];
+      if (
+        slot === 'main' ||
+        slot.startsWith('sidebar.') ||
+        slot.startsWith('plugins.') ||
+        slot.startsWith('settings.') ||
+        slot.startsWith('chat.') ||
+        slot.startsWith('header.') ||
+        slot.startsWith('topbar.')
+      ) {
+        clientSlots.add(slot);
+      }
+    }
+    const panelIdRe = /name\s*:\s*['"]sidebar\.panellist['"][^}]{0,260}\bid\s*:\s*(?:['"]([a-zA-Z0-9._:-]+)['"]|([A-Z0-9_]+))/g;
+    while ((m = panelIdRe.exec(text)) !== null) {
+      if (m[1]) {
+        clientPanelIds.add(m[1]);
+      } else if (m[2]) {
+        const constRe = new RegExp(`(?:var|const|let)\\s+${m[2]}\\s*=\\s*['"]([^'"]+)['"]`);
+        const cm = constRe.exec(text);
+        if (cm?.[1]) clientPanelIds.add(cm[1]);
+      }
+    }
+    const mainKeyRe = /name\s*:\s*['"]main['"][^}]{0,160}\bkey\s*:\s*(?:['"]([a-zA-Z0-9._:-]+)['"]|([A-Z0-9_]+))/g;
+    while ((m = mainKeyRe.exec(text)) !== null) {
+      if (m[1]) {
+        clientPanelIds.add(m[1]);
+      } else if (m[2]) {
+        const constRe = new RegExp(`(?:var|const|let)\\s+${m[2]}\\s*=\\s*['"]([^'"]+)['"]`);
+        const cm = constRe.exec(text);
+        if (cm?.[1]) clientPanelIds.add(cm[1]);
+      }
+    }
+    const settingsSecRe = /name\s*:\s*['"]settings\.section['"][^}]{0,260}\bid\s*:\s*(?:['"]([a-zA-Z0-9._:-]+)['"]|([A-Z0-9_]+))/g;
+    while ((m = settingsSecRe.exec(text)) !== null) {
+      if (m[1]) {
+        clientSettingsSectionIds.add(m[1]);
+      } else if (m[2]) {
+        const constRe = new RegExp(`(?:var|const|let)\\s+${m[2]}\\s*=\\s*['"]([^'"]+)['"]`);
+        const cm = constRe.exec(text);
+        if (cm?.[1]) clientSettingsSectionIds.add(cm[1]);
+      }
+    }
+  } catch (err) {
+    ignoreCleanupError(err);
+  }
+  return {
+    clientSlots: [...clientSlots],
+    clientPanelIds: [...clientPanelIds],
+    clientSettingsSectionIds: [...clientSettingsSectionIds],
+  };
+}
+
+function inspectBundleClientUi(bundle, roots, liveGraphByPkg, sduiSurfaces) {
+  const pkgName = String(bundle?.name || '');
+  const version = String(bundle?.version || '');
+  const liveEntries = liveGraphByPkg.get(pkgName) || [];
+  const sduiViewIds = sduiSurfaces
+    .filter((s) => String(s?.pluginName || s?.bundleName || s?.owner || '') === pkgName)
+    .map((s) => String(s.viewId || s.id || ''))
+    .filter(Boolean);
+
+  const cacheKey = `${pkgName}@${version}`;
+  let diskInfo = CLIENT_UI_INSPECT_CACHE.get(cacheKey);
+  if (!diskInfo) {
+    diskInfo = {
+      hasClientUi: false,
+      clientPlatform: null,
+      clientSlots: [],
+      clientPanelIds: [],
+      clientSettingsSectionIds: [],
+    };
+    const bundleDir = resolveBundleDirectory(pkgName, roots);
+    if (bundleDir) {
+      try {
+        const pkg = JSON.parse(readFileSync(join(bundleDir, 'package.json'), 'utf8'));
+        const clientMeta = pkg?.dsh?.client;
+        const hasClientExport = Boolean(pkg?.exports?.['./client']);
+        if (clientMeta || hasClientExport) {
+          const scanned = scanClientEntrySlots(bundleDir, pkg);
+          diskInfo = {
+            hasClientUi: true,
+            clientPlatform: typeof clientMeta?.platform === 'string' ? clientMeta.platform : 'web',
+            ...scanned,
+          };
+        }
+      } catch (err) {
+        ignoreCleanupError(err);
+      }
+    }
+    if (CLIENT_UI_INSPECT_CACHE.size > 400) CLIENT_UI_INSPECT_CACHE.clear();
+    CLIENT_UI_INSPECT_CACHE.set(cacheKey, diskInfo);
+  }
+
+  const hasClientUi = Boolean(diskInfo.hasClientUi || liveEntries.length > 0);
+  return {
+    ...bundle,
+    hasClientUi,
+    clientPlatform: diskInfo.clientPlatform || (liveEntries.length > 0 ? 'web' : null),
+    clientSlots: diskInfo.clientSlots,
+    clientPanelIds: diskInfo.clientPanelIds,
+    clientSettingsSectionIds: diskInfo.clientSettingsSectionIds,
+    clientModuleIds: liveEntries.map((e) => String(e?.id || e?.specifier || '')).filter(Boolean),
+    sduiViewIds,
+  };
+}
+
+function enrichBundlesWithClientUi(bundles, ctx, sdui) {
+  if (!Array.isArray(bundles)) return [];
+  const roots = collectNodeModulesRoots(ctx);
+  const liveGraphByPkg = new Map();
+  try {
+    const graph = ctx?.get?.('clientModules')?.graph?.();
+    const entries = Array.isArray(graph?.entries) ? graph.entries : [];
+    for (const entry of entries) {
+      const pkg = String(entry?.packageName || entry?.bundleName || entry?.id || '');
+      if (!pkg) continue;
+      if (!liveGraphByPkg.has(pkg)) liveGraphByPkg.set(pkg, []);
+      liveGraphByPkg.get(pkg).push(entry);
+    }
+  } catch (err) {
+    logSuppressed(ctx?.logger, 'system', err, { level: 'debug', detail: 'clientModules.graph() inspection skipped' });
+  }
+  const sduiSurfaces = typeof sdui?.listSurfaces === 'function' ? sdui.listSurfaces() : [];
+  return bundles.map((b) => inspectBundleClientUi(b, roots, liveGraphByPkg, sduiSurfaces));
+}
+
+function guessMimeForDetailFile(filePath) {
+  const ext = extname(filePath).toLowerCase();
+  const map = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.avif': 'image/avif',
+    '.ico': 'image/x-icon',
+    '.md': 'text/markdown; charset=utf-8',
+    '.txt': 'text/plain; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+  };
+  return map[ext] || 'application/octet-stream';
+}
 
 const DEFAULT_CREDENTIAL_REFS = [
   'DEEPSEEK_API_KEY',
@@ -71,22 +300,68 @@ async function readFirstStreamFrame(gateway, endpoint, args, peer, timeoutMs = 1
   }
 }
 
-export function registerSystemDomain(router, { ctx, gateway }) {
+export function buildAccountClientMeta(input) {
+  return {
+    version: String(input?.version || '0.1.0'),
+    locale: String(input?.locale || 'zh-CN'),
+    timezoneOffsetSeconds: Number.isFinite(Number(input?.timezoneOffsetSeconds))
+      ? Number(input.timezoneOffsetSeconds)
+      : -new Date().getTimezoneOffset() * 60,
+  };
+}
+
+export async function fetchModelsPayload({ gateway, peer, sessionId = null } = {}) {
+  const args = sessionId ? { sessionId } : {};
+  const [catalog, providers, configurable] = await Promise.allSettled([
+    gateway.call('session/modelCatalog', args, { peer }),
+    gateway.has('llm/listProviders') ? gateway.call('llm/listProviders', {}, { peer }) : [],
+    gateway.has('llm/listConfigurableProviders') ? gateway.call('llm/listConfigurableProviders', {}, { peer }) : [],
+  ]);
+  if (catalog.status === 'rejected') throw catalog.reason;
+  return {
+    v: 1,
+    catalog: catalog.value,
+    providers: providers.status === 'fulfilled' ? providers.value : [],
+    configurable: configurable.status === 'fulfilled' ? configurable.value : [],
+  };
+}
+
+export async function fetchAccountPayload({ gateway, peer, fast = false } = {}) {
+  if (fast) {
+    const stateRes = gateway.has('account/getState')
+      ? await gateway.call('account/getState', {}, { peer }).catch(() => null)
+      : null;
+    return {
+      v: 1,
+      fast: true,
+      state: stateRes,
+      profile: null,
+      balance: null,
+    };
+  }
+  const clientMeta = buildAccountClientMeta();
+  const [state, profile, balance] = await Promise.allSettled([
+    gateway.has('account/getState') ? gateway.call('account/getState', {}, { peer }) : null,
+    gateway.has('account/getProfile') ? gateway.call('account/getProfile', { client: clientMeta }, { peer }) : null,
+    gateway.has('account/getBalance') ? gateway.call('account/getBalance', { client: clientMeta }, { peer }) : null,
+  ]);
+  return {
+    v: 1,
+    state: state.status === 'fulfilled' ? state.value : null,
+    profile: profile.status === 'fulfilled' ? profile.value : null,
+    balance: balance.status === 'fulfilled' ? balance.value : null,
+  };
+}
+
+export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = null, isLocalAndroid = false }) {
   // ---------------- Accounts, Models & Providers ----------------
   router.get('/models', async (_req, res, { searchParams, peer }) => {
-    const args = searchParams.get('sessionId') ? { sessionId: searchParams.get('sessionId') } : {};
-    const [catalog, providers, configurable] = await Promise.allSettled([
-      gateway.call('session/modelCatalog', args, { peer }),
-      gateway.has('llm/listProviders') ? gateway.call('llm/listProviders', {}, { peer }) : [],
-      gateway.has('llm/listConfigurableProviders') ? gateway.call('llm/listConfigurableProviders', {}, { peer }) : [],
-    ]);
-    if (catalog.status === 'rejected') throw catalog.reason;
-    sendJson(res, 200, {
-      v: 1,
-      catalog: catalog.value,
-      providers: providers.status === 'fulfilled' ? providers.value : [],
-      configurable: configurable.status === 'fulfilled' ? configurable.value : [],
+    const payload = await fetchModelsPayload({
+      gateway,
+      peer,
+      sessionId: searchParams.get('sessionId') || null,
     });
+    sendJson(res, 200, payload);
   }, { domain: 'settings' });
 
   router.put('/sessions/:id/model', async (req, res, { params, peer }) => {
@@ -272,27 +547,10 @@ export function registerSystemDomain(router, { ctx, gateway }) {
   }, { domain: 'settings' });
 
   // ---------------- DeepSeek Account ----------------
-  const buildAccountClientMeta = (input) => ({
-    version: String(input?.version || '0.1.0'),
-    locale: String(input?.locale || 'zh-CN'),
-    timezoneOffsetSeconds: Number.isFinite(Number(input?.timezoneOffsetSeconds))
-      ? Number(input.timezoneOffsetSeconds)
-      : -new Date().getTimezoneOffset() * 60,
-  });
-
-  router.get('/account', async (_req, res, { peer }) => {
-    const clientMeta = buildAccountClientMeta();
-    const [state, profile, balance] = await Promise.allSettled([
-      gateway.has('account/getState') ? gateway.call('account/getState', {}, { peer }) : null,
-      gateway.has('account/getProfile') ? gateway.call('account/getProfile', { client: clientMeta }, { peer }) : null,
-      gateway.has('account/getBalance') ? gateway.call('account/getBalance', { client: clientMeta }, { peer }) : null,
-    ]);
-    sendJson(res, 200, {
-      v: 1,
-      state: state.status === 'fulfilled' ? state.value : null,
-      profile: profile.status === 'fulfilled' ? profile.value : null,
-      balance: balance.status === 'fulfilled' ? balance.value : null,
-    });
+  router.get('/account', async (_req, res, { searchParams, peer }) => {
+    const fast = searchParams?.get('fast') === '1' || searchParams?.get('fast') === 'true';
+    const payload = await fetchAccountPayload({ gateway, peer, fast });
+    sendJson(res, 200, payload);
   }, { domain: 'settings' });
 
   router.post('/account/:action', async (req, res, { params, peer, mode }) => {
@@ -417,8 +675,125 @@ export function registerSystemDomain(router, { ctx, gateway }) {
 
   // ---------------- Plugins, Market & Dynamic Cordis ----------------
   router.get('/plugins/bundles', async (_req, res, { peer }) => {
-    const bundles = await gateway.call('pluginManager/listBundles', {}, { peer });
+    const rawBundles = await gateway.call('pluginManager/listBundles', {}, { peer });
+    const bundles = enrichBundlesWithClientUi(rawBundles, ctx, sdui);
     sendJson(res, 200, { v: 1, bundles });
+  }, { domain: 'plugins' });
+
+  const handleReadBundleDetail = async (name, searchParams, res, peer) => {
+    const pkgName = String(name || '').trim();
+    if (!pkgName) throw new GbridgeError(400, 'gbridge/validation_error', 'bundle name is required');
+    const language = searchParams.get('lang') || searchParams.get('language') || 'zh-CN';
+    const refresh = searchParams.get('refresh') === '1' || searchParams.get('refresh') === 'true';
+    if (gateway.has('pluginManager/readBundleDetail')) {
+      const detail = await gateway.call('pluginManager/readBundleDetail', {
+        name: pkgName,
+        language,
+        ...(refresh ? { options: { refresh: true } } : {}),
+      }, { peer });
+      sendJson(res, 200, { v: 1, name: pkgName, detail });
+      return;
+    }
+    // Disk README fallback if upstream DSH doesn't expose readBundleDetail
+    const roots = collectNodeModulesRoots(ctx);
+    const dir = resolveBundleDirectory(pkgName, roots);
+    if (dir) {
+      for (const candidate of ['README.zh-CN.md', 'README.zh.md', 'README.md', 'readme.md']) {
+        const fp = join(dir, candidate);
+        if (existsSync(fp)) {
+          const markdown = await readFile(fp, 'utf8');
+          sendJson(res, 200, { v: 1, name: pkgName, detail: { status: 'found', origin: 'disk', path: candidate, markdown } });
+          return;
+        }
+      }
+    }
+    sendJson(res, 200, { v: 1, name: pkgName, detail: { status: 'none' } });
+  };
+
+  router.get('/plugins/bundle-detail', async (_req, res, { searchParams, peer }) => {
+    await handleReadBundleDetail(searchParams.get('name'), searchParams, res, peer);
+  }, { domain: 'plugins' });
+
+  router.get('/plugins/bundles/:name/detail', async (_req, res, { params, searchParams, peer }) => {
+    await handleReadBundleDetail(params.name, searchParams, res, peer);
+  }, { domain: 'plugins' });
+
+  router.get('/plugins/detail-file', async (_req, res, { searchParams }) => {
+    const bundleName = String(searchParams.get('bundle') || '').trim();
+    const docPath = String(searchParams.get('document') || 'README.md').trim();
+    const relPath = String(searchParams.get('path') || '').trim();
+    if (!bundleName || !relPath || relPath.includes('..') || relPath.startsWith('/')) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'valid bundle and relative path are required');
+    }
+    const roots = collectNodeModulesRoots(ctx);
+    const dir = resolveBundleDirectory(bundleName, roots);
+    if (!dir) {
+      throw new GbridgeError(404, 'gbridge/not_found', `bundle "${bundleName}" directory not found`);
+    }
+    const baseDir = dirname(resolve(dir, docPath.replace(/^\/+/, '')));
+    const targetFile = resolve(baseDir, relPath);
+    if (!targetFile.startsWith(dir) || !existsSync(targetFile)) {
+      throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
+    }
+    const bytes = await readFile(targetFile);
+    sendBinary(res, 200, bytes, guessMimeForDetailFile(targetFile), {
+      'content-disposition': 'inline',
+      'cache-control': 'private, max-age=300',
+    });
+  }, { domain: 'plugins' });
+
+  const handleListBundleVersions = async (name, searchParams, res, peer) => {
+    const pkgName = String(name || '').trim();
+    if (!pkgName) throw new GbridgeError(400, 'gbridge/validation_error', 'bundle name is required');
+    const registry = searchParams.get('registry') || undefined;
+    if (!gateway.has('pluginManager/listVersions')) {
+      sendJson(res, 200, { v: 1, name: pkgName, versions: [] });
+      return;
+    }
+    const result = await gateway.call('pluginManager/listVersions', {
+      name: pkgName,
+      ...(registry ? { options: { registry } } : {}),
+    }, { peer });
+    const versions = Array.isArray(result) ? result : (Array.isArray(result?.versions) ? result.versions : []);
+    sendJson(res, 200, { v: 1, name: pkgName, versions, raw: result });
+  };
+
+  router.get('/plugins/bundle-versions', async (_req, res, { searchParams, peer }) => {
+    await handleListBundleVersions(searchParams.get('name'), searchParams, res, peer);
+  }, { domain: 'plugins' });
+
+  router.get('/plugins/bundles/:name/versions', async (_req, res, { params, searchParams, peer }) => {
+    await handleListBundleVersions(params.name, searchParams, res, peer);
+  }, { domain: 'plugins' });
+
+  router.get('/plugins/client-modules', async (_req, res, { peer }) => {
+    const rawBundles = gateway.has('pluginManager/listBundles')
+      ? await gateway.call('pluginManager/listBundles', {}, { peer }).catch(() => [])
+      : [];
+    const enriched = enrichBundlesWithClientUi(rawBundles, ctx, sdui);
+    const uiPlugins = enriched
+      .filter((b) => b.hasClientUi || (Array.isArray(b.sduiViewIds) && b.sduiViewIds.length > 0))
+      .map((b) => ({
+        name: b.name,
+        title: pickLocalizedText(b.meta?.title, b.name),
+        description: pickLocalizedText(b.meta?.description, b.description || ''),
+        icon: b.meta?.icon || null,
+        enabled: b.enabled !== false,
+        official: Boolean(b.official),
+        hasClientUi: Boolean(b.hasClientUi),
+        clientPlatform: b.clientPlatform,
+        clientSlots: b.clientSlots,
+        clientPanelIds: b.clientPanelIds,
+        clientSettingsSectionIds: b.clientSettingsSectionIds,
+        clientModuleIds: b.clientModuleIds,
+        sduiViewIds: b.sduiViewIds,
+      }));
+    sendJson(res, 200, {
+      v: 1,
+      webUiMounted: Boolean(ctx?.get?.('webServer')),
+      isLocalAndroid: Boolean(isLocalAndroid),
+      plugins: uiPlugins,
+    });
   }, { domain: 'plugins' });
 
   router.get('/plugins/entries', async (_req, res, { peer }) => {
@@ -436,11 +811,86 @@ export function registerSystemDomain(router, { ctx, gateway }) {
     sendJson(res, 200, { v: 1, registries });
   }, { domain: 'plugins' });
 
+  router.get('/plugins/registries/fastest', async (_req, res, { peer }) => {
+    if (gateway.has('pluginRegistryProbe/fastest')) {
+      const fastest = await gateway.call('pluginRegistryProbe/fastest', {}, { peer });
+      sendJson(res, 200, { v: 1, fastest });
+      return;
+    }
+    const registries = gateway.has('pluginManager/registries')
+      ? await gateway.call('pluginManager/registries', {}, { peer }).catch(() => [])
+      : [];
+    const list = Array.isArray(registries) ? registries : (registries?.registries ?? []);
+    sendJson(res, 200, { v: 1, fastest: list[0] ?? null, registries: list });
+  }, { domain: 'plugins' });
+
   router.get('/plugins/market/indexes', async (_req, res, { peer }) => {
     const indexes = gateway.has('pluginMarket/listIndexes')
       ? await gateway.call('pluginMarket/listIndexes', {}, { peer })
       : [];
     sendJson(res, 200, { v: 1, indexes });
+  }, { domain: 'plugins' });
+
+  router.put('/plugins/market/indexes', async (req, res, { peer }) => {
+    const body = await readJsonBody(req);
+    const urls = Array.isArray(body.urls)
+      ? body.urls.map((u) => String(u || '').trim()).filter(Boolean)
+      : [];
+    for (const u of urls) {
+      let parsed;
+      try {
+        parsed = new URL(u);
+      } catch {
+        throw new GbridgeError(400, 'gbridge/validation_error', `无效的插件市场索引 URL: ${u}`);
+      }
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new GbridgeError(400, 'gbridge/validation_error', `插件市场索引必须使用 http 或 https: ${u}`);
+      }
+    }
+    if (!gateway.has('pluginMarket/setIndexes')) {
+      throw new GbridgeError(501, 'gbridge/unsupported', '当前 DSH 版本不支持自定义插件市场索引');
+    }
+    const result = await gateway.call('pluginMarket/setIndexes', { urls }, { peer });
+    sendJson(res, 200, { v: 1, result });
+  }, { domain: 'plugins' });
+
+  router.post('/plugins/market/detail', async (req, res, { peer }) => {
+    const body = await readJsonBody(req);
+    const name = String(body.name || '').trim();
+    if (!name) throw new GbridgeError(400, 'gbridge/validation_error', 'plugin name is required');
+    let url = typeof body.url === 'string' && body.url.trim() ? body.url.trim() : null;
+    const version = typeof body.version === 'string' && body.version.trim() ? body.version.trim() : undefined;
+    const language = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : 'zh-CN';
+    const refresh = Boolean(body.refresh);
+
+    if (!url && gateway.has('pluginMarket/listIndexes')) {
+      const indexes = await gateway.call('pluginMarket/listIndexes', {}, { peer }).catch(() => []);
+      if (Array.isArray(indexes) && indexes.length > 0) {
+        url = indexes[0]?.url ?? null;
+      }
+    }
+
+    let entry = null;
+    if (url && gateway.has('pluginMarket/entry')) {
+      entry = await gateway.call('pluginMarket/entry', { url, name }, { peer }).catch((err) => {
+        logSuppressed(ctx?.logger, 'system', err, { level: 'debug', detail: `pluginMarket/entry(${name}) failed` });
+        return null;
+      });
+    }
+    let detail = null;
+    if (url && gateway.has('pluginMarket/readEntryDetail')) {
+      detail = await gateway.call('pluginMarket/readEntryDetail', {
+        url,
+        name,
+        ...(version ? { version } : {}),
+        language,
+        ...(refresh ? { options: { refresh: true } } : {}),
+      }, { peer }).catch((err) => {
+        logSuppressed(ctx?.logger, 'system', err, { level: 'debug', detail: `pluginMarket/readEntryDetail(${name}) failed` });
+        return null;
+      });
+    }
+    sendJson(res, 200, { v: 1, url, name, entry, detail: detail || { status: 'none' } });
   }, { domain: 'plugins' });
 
   router.post('/plugins/market/search', async (req, res, { peer }) => {
@@ -473,21 +923,24 @@ export function registerSystemDomain(router, { ctx, gateway }) {
       }
       if (url) {
         try {
-          const rawOff = Number(typeof body.query === 'object' && body.query !== null ? (body.query.offset ?? 0) : (body.offset ?? 0));
+          const qInput = (typeof body.query === 'object' && body.query !== null) ? body.query : {};
+          const rawOff = Number(qInput.offset ?? body.offset ?? 0);
           const offset = Number.isFinite(rawOff) ? Math.max(0, Math.round(rawOff)) : 0;
-          const queryObj = (typeof body.query === 'object' && body.query !== null)
-            ? {
-                sort: body.query.sort ?? (text ? { kind: 'relevance' } : { kind: 'index' }),
-                offset,
-                limit,
-                ...(text ? { text } : {}),
-              }
-            : {
-                sort: text ? { kind: 'relevance' } : { kind: 'index' },
-                offset,
-                limit,
-                ...(text ? { text } : {}),
-              };
+          const category = typeof (qInput.category ?? body.category) === 'string' && String(qInput.category ?? body.category).trim()
+            ? String(qInput.category ?? body.category).trim()
+            : undefined;
+          const labels = Array.isArray(qInput.labels ?? body.labels)
+            ? (qInput.labels ?? body.labels).map((l) => String(l)).filter(Boolean)
+            : undefined;
+          const sort = qInput.sort ?? body.sort ?? (text ? { kind: 'relevance' } : { kind: 'index' });
+          const queryObj = {
+            sort,
+            offset,
+            limit,
+            ...(text ? { text } : {}),
+            ...(category ? { category } : {}),
+            ...(labels && labels.length > 0 ? { labels } : {}),
+          };
           const result = await gateway.call('pluginMarket/search', {
             url,
             query: queryObj,
@@ -570,6 +1023,7 @@ export function registerSystemDomain(router, { ctx, gateway }) {
   router.post('/plugins/install', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
     const result = await gateway.call('pluginManager/installBundle', body, { peer });
+    CLIENT_UI_INSPECT_CACHE.clear();
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
@@ -603,6 +1057,7 @@ export function registerSystemDomain(router, { ctx, gateway }) {
       version,
       ...(body.options ? { options: body.options } : {}),
     }, { peer });
+    CLIENT_UI_INSPECT_CACHE.clear();
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
@@ -617,6 +1072,7 @@ export function registerSystemDomain(router, { ctx, gateway }) {
 
   router.delete('/plugins/bundles/:name', async (_req, res, { params, peer }) => {
     const result = await gateway.call('pluginManager/removeBundle', { name: params.name }, { peer });
+    CLIENT_UI_INSPECT_CACHE.clear();
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
@@ -626,12 +1082,18 @@ export function registerSystemDomain(router, { ctx, gateway }) {
   }, { domain: 'plugins' });
 
   router.post('/cordis/dynamic/:id/:action', async (req, res, { params, peer }) => {
+    const action = String(params.action || '').trim().toLowerCase();
     const map = {
       stop: 'dynamicCordisRunner/stopFromPanel',
       undefine: 'dynamicCordisRunner/undefineFromPanel',
+      run: 'dynamicCordisRunner/runHostHalf',
+      start: 'dynamicCordisRunner/runHostHalf',
     };
-    const ep = map[params.action];
+    const ep = map[action];
     if (!ep) throw new GbridgeError(400, 'gbridge/validation_error', `unsupported cordis action "${params.action}"`);
+    if (!gateway.has(ep)) {
+      throw new GbridgeError(400, 'gbridge/unsupported', `当前 DSH 宿主机未暴露动态模块操作 "${action}"`);
+    }
     const body = await readJsonBody(req);
     let agentId = body.agentId ? String(body.agentId) : null;
     if (!agentId && gateway.has('dynamicCordisRunner/inventory')) {
@@ -955,13 +1417,20 @@ export function registerSystemDomain(router, { ctx, gateway }) {
   }, { domain: 'settings' });
 
   router.get('/presets', async (_req, res, { peer }) => {
-    const presets = await gateway.call('agentPresets/list', {}, { peer });
-    sendJson(res, 200, { v: 1, presets });
+    const enriched = await listPresetsEnriched({ ctx, gateway, peer });
+    sendJson(res, 200, { v: 1, presets: enriched, selectedDefault: enriched.selectedDefault });
   }, { domain: 'settings' });
 
-  router.get('/presets/:id', async (_req, res, { params, peer }) => {
-    const preset = await gateway.call('agentPresets/read', { agentPreset: params.id, id: params.id }, { peer });
-    sendJson(res, 200, { v: 1, preset });
+  router.post('/presets/import', async (req, res, { peer }) => {
+    const body = await readJsonBody(req, 24 * 1024 * 1024);
+    const result = await importPresetPackage({ ctx, gateway, hub, peer, body });
+    sendJson(res, 201, { v: 1, ...result });
+  }, { domain: 'settings' });
+
+  router.post('/presets', async (req, res, { peer }) => {
+    const body = await readJsonBody(req, 4 * 1024 * 1024);
+    const result = await createLocalPreset({ ctx, gateway, hub, peer, body });
+    sendJson(res, 201, { v: 1, ...result });
   }, { domain: 'settings' });
 
   router.post('/presets/select', async (req, res, { peer }) => {
@@ -1001,6 +1470,30 @@ export function registerSystemDomain(router, { ctx, gateway }) {
       return;
     }
     throw new GbridgeError(400, 'gbridge/validation_error', 'sessionId is required to select an agent preset');
+  }, { domain: 'settings' });
+
+  router.get('/presets/:id/export', async (_req, res, { params, peer }) => {
+    const exported = await exportPresetZip({ ctx, gateway, peer, presetId: params.id });
+    const safeName = exported.filename.replace(/["\\\r\n]/g, '_');
+    sendBinary(res, 200, exported.buffer, 'application/zip', {
+      'content-disposition': `attachment; filename="${safeName}"`,
+    });
+  }, { domain: 'settings' });
+
+  router.get('/presets/:id', async (_req, res, { params, peer }) => {
+    const preset = await readPresetEnriched({ ctx, gateway, peer, presetId: params.id });
+    sendJson(res, 200, { v: 1, preset });
+  }, { domain: 'settings' });
+
+  router.put('/presets/:id', async (req, res, { params, peer }) => {
+    const body = await readJsonBody(req, 4 * 1024 * 1024);
+    const result = await updateLocalPreset({ ctx, gateway, hub, peer, presetId: params.id, body });
+    sendJson(res, 200, { v: 1, ...result });
+  }, { domain: 'settings' });
+
+  router.delete('/presets/:id', async (_req, res, { params, peer }) => {
+    const result = await deleteLocalPreset({ ctx, gateway, hub, peer, presetId: params.id });
+    sendJson(res, 200, { v: 1, ...result });
   }, { domain: 'settings' });
 
   // ---------------- Experimental (CoT Translation & Speech) ----------------

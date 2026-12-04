@@ -104,3 +104,22 @@ test('android-shim never retries fetch(Request) when Request method is POST', as
   assert.equal(res.calls.length, 1);
   assert.equal(res.calls[0].method, 'POST');
 });
+
+test('android-shim boot cache uninstalls cleanly on stderr dsh web ready line', async () => {
+  const runner = `
+    import fs from 'node:fs';
+    const origReaddir = fs.readdirSync;
+    await import(${JSON.stringify(SHIM_PATH)});
+    const wrappedDuringBoot = fs.readdirSync !== origReaddir;
+    process.stderr.write('dsh web: http://127.0.0.1:13080/?token=test\\n');
+    const restoredAfterBoot = fs.readdirSync === origReaddir;
+    console.log(JSON.stringify({ wrappedDuringBoot, restoredAfterBoot }));
+  `;
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', runner], {
+    timeout: 15000,
+    env: { ...process.env, GBRIDGE_LOCAL_ANDROID: '1', GBRIDGE_DSH_BOOT: '1' },
+  });
+  const res = JSON.parse(stdout.trim());
+  assert.equal(res.wrappedDuringBoot, true);
+  assert.equal(res.restoredAfterBoot, true);
+});

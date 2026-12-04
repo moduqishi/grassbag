@@ -6,6 +6,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
+import '../features/presets_manager_page.dart';
 import '../sdui/schemastery_form.dart';
 import 'model_config_view.dart';
 
@@ -480,20 +481,15 @@ class _ConfigSyncSheetBodyState extends ConsumerState<_ConfigSyncSheetBody> {
   }
 }
 
-/// Open live DSH `agent-preset-registry` namespace editor directly (no dead local stub).
+/// Open local preset creation & management sheet.
 void showCreatePresetSheet(BuildContext context, WidgetRef ref) {
   final state = ref.read(appProvider);
-  final ns = state.effectiveDshNamespaces
-      .where((n) => n.ns == 'agent-preset-registry')
-      .firstOrNull;
-  if (ns != null) {
-    showDshNamespaceEditorSheet(context, ref, ns);
+  if (!state.isDshConnected) {
+    ref.read(appProvider.notifier).showToast(
+          '请先连接到运行中的 DSH 主机后再创建或管理角色预设',
+          tone: ToastTone.warn,
+        );
     return;
   }
-  ref.read(appProvider.notifier).showToast(
-        state.isDshConnected
-            ? '当前主机未暴露 agent-preset-registry 配置项'
-            : '请先连接到运行中的 DSH 主机后再管理角色预设',
-        tone: ToastTone.warn,
-      );
+  showEditLocalPresetSheet(context, ref);
 }

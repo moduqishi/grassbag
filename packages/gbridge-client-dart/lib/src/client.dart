@@ -19,7 +19,7 @@ class GbridgeClient {
     Duration? timeout,
     bool allowBadCertificates = false,
     String clientId = 'grassbag-flutter',
-    int coalesceMs = 35,
+    int coalesceMs = 16,
     bool autoReconnect = true,
     void Function(String cookieHeader)? onCookieUpdated,
   })  : _autoReconnect = autoReconnect,
@@ -105,6 +105,23 @@ class GbridgeClient {
     return Capabilities.fromJson(json);
   }
 
+  /// Single-round-trip cold-start payload (`capabilities`, `sessions`, `workspaces`,
+  /// `models`, and fast local `account`) supported by `dsh-gbridge` >= 0.2.0.
+  Future<Map<String, dynamic>> getBootstrap({bool includeArchived = true}) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'Bootstrap aggregate requires dsh-gbridge',
+      ));
+    }
+    return _transport.requestJson(
+      'GET',
+      '$prefix/bootstrap',
+      query: {if (!includeArchived) 'includeArchived': 'false'},
+    );
+  }
+
   Future<OverviewSnapshot> getOverview() async {
     final v = _vanilla;
     if (v != null) return v.getOverview();
@@ -112,13 +129,27 @@ class GbridgeClient {
     return OverviewSnapshot.fromJson(json);
   }
 
-  Future<WebTicket> createWebTicket({String? sessionId}) async {
+  Future<WebTicket> createWebTicket({
+    String? sessionId,
+    String? navKind,
+    String? navTarget,
+  }) async {
     final v = _vanilla;
-    if (v != null) return v.createWebTicket(sessionId: sessionId);
+    if (v != null) {
+      return v.createWebTicket(
+        sessionId: sessionId,
+        navKind: navKind,
+        navTarget: navTarget,
+      );
+    }
     final json = await _transport.requestJson(
       'POST',
       '$prefix/web-ticket',
-      body: {if (sessionId != null) 'sessionId': sessionId},
+      body: {
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+        if (navKind != null && navKind.isNotEmpty) 'navKind': navKind,
+        if (navTarget != null && navTarget.isNotEmpty) 'navTarget': navTarget,
+      },
     );
     return WebTicket.fromJson(json);
   }
@@ -336,6 +367,7 @@ class GbridgeClient {
     List<Map<String, dynamic>>? attachments,
     List<Map<String, dynamic>>? references,
     String? clientRequestId,
+    bool? clearQueue,
   }) {
     final v = _vanilla;
     if (v != null) {
@@ -346,6 +378,7 @@ class GbridgeClient {
         attachments: attachments,
         references: references,
         clientRequestId: clientRequestId,
+        clearQueue: clearQueue,
       );
     }
     return _transport.requestJson(
@@ -357,17 +390,18 @@ class GbridgeClient {
         if (attachments != null) 'attachments': attachments,
         if (references != null) 'references': references,
         if (clientRequestId != null) 'clientRequestId': clientRequestId,
+        if (clearQueue != null) 'clearQueue': clearQueue,
       },
     );
   }
 
-  Future<Map<String, dynamic>> cancelSession(String sessionId) {
+  Future<Map<String, dynamic>> cancelSession(String sessionId, {bool clearQueue = false}) {
     final v = _vanilla;
-    if (v != null) return v.cancelSession(sessionId);
+    if (v != null) return v.cancelSession(sessionId, clearQueue: clearQueue);
     return _transport.requestJson(
       'POST',
       '$prefix/sessions/${Uri.encodeComponent(sessionId)}/cancel',
-      body: const {},
+      body: clearQueue ? const {'clearQueue': true} : const {},
     );
   }
 
@@ -917,6 +951,56 @@ class GbridgeClient {
     );
   }
 
+  Future<Map<String, dynamic>> listWorkspaceArchive(
+    String workspaceId,
+    String path, {
+    String? sessionId,
+    int? maxEntries,
+  }) {
+    final v = _vanilla;
+    if (v != null) {
+      throw const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'archive listing endpoint requires bridge mode',
+      );
+    }
+    return _transport.requestJson(
+      'GET',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/files/archive/list',
+      query: {
+        'path': path,
+        if (sessionId != null) 'sessionId': sessionId,
+        if (maxEntries != null) 'maxEntries': '$maxEntries',
+      },
+    );
+  }
+
+  Future<Uint8List> readWorkspaceArchiveEntry(
+    String workspaceId,
+    String path, {
+    required String entry,
+    String? sessionId,
+  }) {
+    final v = _vanilla;
+    if (v != null) {
+      throw const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'archive entry endpoint requires bridge mode',
+      );
+    }
+    return _transport.requestBytes(
+      'GET',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/files/archive/entry',
+      query: {
+        'path': path,
+        'entry': entry,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
   Future<Map<String, dynamic>> getWorkspaceFileChanges(
     String workspaceId, {
     String? sessionId,
@@ -1051,6 +1135,77 @@ class GbridgeClient {
     final v = _vanilla;
     if (v != null) return v.listPresets();
     return _transport.requestJson('GET', '$prefix/presets');
+  }
+
+  Future<Map<String, dynamic>> readPreset(String id) {
+    final v = _vanilla;
+    if (v != null) return v.readPreset(id);
+    return _transport.requestJson('GET', '$prefix/presets/${Uri.encodeComponent(id)}');
+  }
+
+  Future<Map<String, dynamic>> importPreset(Map<String, dynamic> body) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '本地预设导入需要在宿主机启用 dsh-gbridge 插件',
+      ));
+    }
+    return _transport.requestJson('POST', '$prefix/presets/import', body: body);
+  }
+
+  Future<Map<String, dynamic>> createPreset(Map<String, dynamic> body) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '创建本地预设需要在宿主机启用 dsh-gbridge 插件',
+      ));
+    }
+    return _transport.requestJson('POST', '$prefix/presets', body: body);
+  }
+
+  Future<Map<String, dynamic>> updatePreset(String id, Map<String, dynamic> body) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '编辑本地预设需要在宿主机启用 dsh-gbridge 插件',
+      ));
+    }
+    return _transport.requestJson(
+      'PUT',
+      '$prefix/presets/${Uri.encodeComponent(id)}',
+      body: body,
+    );
+  }
+
+  Future<Map<String, dynamic>> deletePreset(String id) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '删除本地预设需要在宿主机启用 dsh-gbridge 插件',
+      ));
+    }
+    return _transport.requestJson(
+      'DELETE',
+      '$prefix/presets/${Uri.encodeComponent(id)}',
+    );
+  }
+
+  Future<Uint8List> exportPresetZip(String id) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '导出预设压缩包需要在宿主机启用 dsh-gbridge 插件',
+      ));
+    }
+    return _transport.requestBytes(
+      'GET',
+      '$prefix/presets/${Uri.encodeComponent(id)}/export',
+    );
   }
 
   Future<Map<String, dynamic>> selectPreset(Map<String, dynamic> body) {
@@ -1204,10 +1359,14 @@ class GbridgeClient {
     return _transport.requestJson('POST', '$prefix/providers/discover', body: body);
   }
 
-  Future<Map<String, dynamic>> getAccount() {
+  Future<Map<String, dynamic>> getAccount({bool fast = false}) {
     final v = _vanilla;
     if (v != null) return v.getAccount();
-    return _transport.requestJson('GET', '$prefix/account');
+    return _transport.requestJson(
+      'GET',
+      '$prefix/account',
+      query: fast ? const {'fast': '1'} : null,
+    );
   }
 
   Future<Map<String, dynamic>> accountAction(String action, [Map<String, dynamic> body = const {}]) {
@@ -1243,24 +1402,93 @@ class GbridgeClient {
   }
 
   Future<Map<String, dynamic>> listPluginMarketIndexes() {
-    if (_vanilla != null) return Future.value(const {'v': 1, 'indexes': []});
+    final v = _vanilla;
+    if (v != null) return v.listPluginMarketIndexes();
     return _transport.requestJson('GET', '$prefix/plugins/market/indexes');
   }
 
+  Future<Map<String, dynamic>> setPluginMarketIndexes(List<String> urls) {
+    final v = _vanilla;
+    if (v != null) return v.setPluginMarketIndexes(urls);
+    return _transport.requestJson(
+      'PUT',
+      '$prefix/plugins/market/indexes',
+      body: {'urls': urls},
+    );
+  }
+
   Future<Map<String, dynamic>> searchPluginMarket(Map<String, dynamic> body) {
-    if (_vanilla != null) {
-      return Future.value(const {'v': 1, 'result': {'items': []}});
-    }
+    final v = _vanilla;
+    if (v != null) return v.searchPluginMarket(body);
     return _transport.requestJson('POST', '$prefix/plugins/market/search', body: body);
   }
 
-  Future<Map<String, dynamic>> updatePluginBundle(String name, {String version = 'latest'}) {
+  Future<Map<String, dynamic>> readPluginMarketDetail(Map<String, dynamic> body) {
     final v = _vanilla;
-    if (v != null) return v.updatePluginBundle(name, version: version);
+    if (v != null) return v.readPluginMarketDetail(body);
+    return _transport.requestJson('POST', '$prefix/plugins/market/detail', body: body);
+  }
+
+  Future<Map<String, dynamic>> readPluginBundleDetail(
+    String name, {
+    String language = 'zh-CN',
+    bool refresh = false,
+  }) {
+    final v = _vanilla;
+    if (v != null) {
+      return v.readPluginBundleDetail(name, language: language, refresh: refresh);
+    }
+    return _transport.requestJson(
+      'GET',
+      '$prefix/plugins/bundle-detail',
+      query: {
+        'name': name,
+        'lang': language,
+        if (refresh) 'refresh': '1',
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> listPluginVersions(String name, {String? registry}) {
+    final v = _vanilla;
+    if (v != null) return v.listPluginVersions(name, registry: registry);
+    return _transport.requestJson(
+      'GET',
+      '$prefix/plugins/bundle-versions',
+      query: {
+        'name': name,
+        if (registry != null && registry.isNotEmpty) 'registry': registry,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> probeFastestPluginRegistry() {
+    final v = _vanilla;
+    if (v != null) return v.probeFastestPluginRegistry();
+    return _transport.requestJson('GET', '$prefix/plugins/registries/fastest');
+  }
+
+  Future<Map<String, dynamic>> listPluginClientModules() {
+    if (_vanilla != null) {
+      return Future.value(const {'v': 1, 'webUiMounted': true, 'plugins': []});
+    }
+    return _transport.requestJson('GET', '$prefix/plugins/client-modules');
+  }
+
+  Future<Map<String, dynamic>> updatePluginBundle(
+    String name, {
+    String version = 'latest',
+    Map<String, dynamic>? options,
+  }) {
+    final v = _vanilla;
+    if (v != null) return v.updatePluginBundle(name, version: version, options: options);
     return _transport.requestJson(
       'POST',
       '$prefix/plugins/bundles/${Uri.encodeComponent(name)}/update',
-      body: {'version': version},
+      body: {
+        'version': version,
+        if (options != null && options.isNotEmpty) 'options': options,
+      },
     );
   }
 

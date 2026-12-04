@@ -15,6 +15,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../features/presets_manager_page.dart';
 import '../web/deepseek_signin_page.dart';
 import '../web/remote_web_login_page.dart';
 import '../web/web_embed.dart';
@@ -2889,13 +2890,17 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
     title: '角色预设',
     subtitle: '决定助手的工作方式、思考粒度与回复风格',
     icon: CupertinoIcons.sparkles,
-    preferredHeight: 382,
+    preferredHeight: 452,
     morphFrom: morphFrom,
     bodyBuilder: (ctx) => Consumer(
       builder: (ctx, ref, _) {
         final state = ref.watch(
           appProvider.select(
-            (s) => (presets: s.presets, activePresetId: s.activePresetId),
+            (s) => (
+              presets: s.presets,
+              activePresetId: s.activePresetId,
+              glassTier: s.glassTier,
+            ),
           ),
         );
         final ctrl = ref.read(appProvider.notifier);
@@ -2907,24 +2912,68 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
           (CupertinoIcons.person_crop_circle_fill, t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E)),
         ];
         final presets = state.presets;
-        return _SheetSectionCard(
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            for (int i = 0; i < presets.length; i++) ...[
-              _SheetOptionRow(
-                icon: iconSpecs[i % iconSpecs.length].$1,
-                iconColor: iconSpecs[i % iconSpecs.length].$2,
-                title: presets[i].name,
-                badge: presets[i].isDefault ? '默认' : null,
-                subtitle: presets[i].desc,
-                selected: state.activePresetId == presets[i].id,
-                onTap: () {
-                  ctrl.setPreset(presets[i].id);
-                  Navigator.of(ctx).pop();
-                },
-              ),
-              if (i < presets.length - 1)
-                Divider(height: 0.5, indent: 60, endIndent: 14, color: t.sep),
-            ],
+            _SheetSectionCard(
+              children: [
+                for (int i = 0; i < presets.length; i++) ...[
+                  _SheetOptionRow(
+                    icon: presets[i].isLocal ? CupertinoIcons.sparkles : iconSpecs[i % iconSpecs.length].$1,
+                    iconColor: presets[i].isBroken
+                        ? t.err
+                        : (presets[i].isLocal ? t.primary : iconSpecs[i % iconSpecs.length].$2),
+                    title: presets[i].name,
+                    badge: presets[i].isBroken
+                        ? '异常'
+                        : (presets[i].pendingRestart
+                            ? '待重启'
+                            : (presets[i].isDefault ? '默认' : (presets[i].isLocal ? '本地' : null))),
+                    subtitle: presets[i].isBroken ? '异常：${presets[i].broken}' : presets[i].desc,
+                    selected: state.activePresetId == presets[i].id,
+                    onTap: () {
+                      ctrl.setPreset(presets[i].id);
+                      Navigator.of(ctx).pop();
+                    },
+                  ),
+                  if (i < presets.length - 1)
+                    Divider(height: 0.5, indent: 60, endIndent: 14, color: t.sep),
+                ],
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: '导入本地预设',
+                    icon: CupertinoIcons.tray_arrow_down_fill,
+                    height: 38,
+                    tier: state.glassTier,
+                    accentForeground: true,
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      showImportPresetSheet(context, ref);
+                    },
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: '管理全部预设',
+                    icon: CupertinoIcons.slider_horizontal_3,
+                    height: 38,
+                    tier: state.glassTier,
+                    onTap: () {
+                      Navigator.of(ctx).pop();
+                      Navigator.of(context).push(
+                        GrassBagPageRoute<void>(builder: (_) => const PresetsManagerPage()),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
           ],
         );
       },

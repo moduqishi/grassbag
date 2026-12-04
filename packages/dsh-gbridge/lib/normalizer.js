@@ -6,6 +6,7 @@
 
 import { findMalformedContentBlocks } from './content-contract.js';
 import { extractTopStackFrame } from './diagnostics.js';
+import { InboxSpliceTracker } from './inbox-queue.js';
 
 const SECRET_QUICK_TRIGGER = /(?:sk-|gh[pousr]_|github_pat_|AKIA|AIza|-----BEGIN )/;
 
@@ -571,11 +572,12 @@ export class SessionNormalizer {
    * (never prematurely closing a live turn on `user/message` or mid-turn `assistant/message`)
    * and reuse `activeTurnId` so all events in one live turn share the same `turnId`.
    */
-  normalizeEvents(sessionId, rawEvents = [], { incremental = false, activeTurnId = null } = {}) {
+  normalizeEvents(sessionId, rawEvents = [], { incremental = false, activeTurnId = null, isSteer = false } = {}) {
     const turns = [];
     let current = null;
     const toolIndex = new Map();
     const toolStartTimes = new Map();
+    const inboxTracker = incremental ? null : new InboxSpliceTracker();
     const turnDiagnostics = new WeakMap();
     const getTurnDiag = (turn) => {
       let diag = turnDiagnostics.get(turn);
@@ -655,9 +657,18 @@ export class SessionNormalizer {
       const seq = typeof ev.seq === 'number' ? ev.seq : i;
       const data = ev.data ?? ev.payload ?? ev;
 
+      if (type === 'agent/inbox/spliced') {
+        if (inboxTracker) inboxTracker.applyEvent(ev);
+        continue;
+      }
+
       if (type === 'user/message' || type === 'user_message' || (type === 'message' && data?.role === 'user')) {
         const msg = data?.message && typeof data.message === 'object' ? data.message : data;
-        const text = extractText(msg);
+        const rawText = extractText(msg);
+        const { cleanText: text, references: hydratedRefs } = extractReferencesAndCleanText(
+          rawText,
+          Array.isArray(msg?.references) ? msg.references : [],
+        );
         const contentAttachments = Array.isArray(msg?.content)
           ? msg.content
               .filter((b) => b && typeof b === 'object' && (b.type === 'image' || b.type === 'file'))
@@ -683,29 +694,45 @@ export class SessionNormalizer {
         if (!isHumanUserMessage(msg, data, text) && mergedAttachments.length === 0) {
           continue;
         }
-        // In real DSH 0.2.x, `turn/start` precedes `user/message` in the same turn.
-        // Attach the human prompt to that freshly-started turn instead of leaving an empty turn.
+        const msgId = String(msg?.id || ev.id || '');
+        // In real DSH 0.2.x, `turn/start` precedes the opening `user/message` in the same turn.
+        // Attach the opening prompt to that freshly-started turn instead of leaving an empty turn.
+        // When a subsequent human `user/message` arrives INSIDE an already-open turn (mid-turn steer),
+        // split cleanly into a dedicated steer segment with deterministic `steer-<msgId>` identity so
+        // live WS streaming and history reload render identically with zero swallowed steer bubbles!
         const canReuseCurrent = current &&
           !current.userMessage &&
           current.steps.length === 0 &&
           !current.assistantText;
+        const wasOpenStreamingTurn = Boolean(current && current.status === 'streaming');
+        const claimedNextStep = Boolean(!incremental && inboxTracker && msgId && inboxTracker.consumeClaimedNextStep(msgId));
+        const midTurnSteer = incremental
+          ? Boolean(isSteer)
+          : (!canReuseCurrent && (wasOpenStreamingTurn || claimedNextStep));
         if (!canReuseCurrent) {
           if (current && current.status === 'streaming' && !incremental) {
             current.status = 'completed';
+            restoreFallbackNarration(current);
           }
           current = null;
         }
-        const turn = ensureTurn(ev.turnId || ev.id || `turn-${seq}`, seq);
+        const canonicalSeed = midTurnSteer
+          ? (ev.turnId || (msgId ? `steer-${msgId}` : `steer-${seq}`))
+          : (ev.turnId || ev.id || `turn-${seq}`);
+        const turn = ensureTurn(canonicalSeed, seq);
+        if (midTurnSteer) {
+          turn.isSteer = true;
+        }
         turn.userMessage = {
-          id: msg?.id || ev.id || `msg-${seq}`,
+          id: msgId || `msg-${seq}`,
           text,
           attachments: mergedAttachments,
-          references: Array.isArray(msg?.references) ? msg.references : [],
+          references: hydratedRefs,
           maskedRanges: detectSecretRanges(text),
           createdAt: typeof ev.time === 'number' ? ev.time : Date.now(),
         };
         if (!canReuseCurrent && !incremental) {
-          turn.status = 'completed';
+          turn.status = (midTurnSteer && wasOpenStreamingTurn) ? 'streaming' : 'completed';
         }
         continue;
       }
@@ -1144,15 +1171,88 @@ function isHumanUserMessage(msg, data, text) {
   return true;
 }
 
+function extractReferencesAndCleanText(rawText, explicitRefs = []) {
+  const refs = [];
+  const seen = new Set();
+  const addRef = (r) => {
+    if (!r || typeof r !== 'object') return;
+    const kind = String(r.kind || 'file');
+    const path = String(r.path || r.id || r.value || '').trim();
+    if (!path) return;
+    const key = `${kind}:${path}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    refs.push({
+      kind,
+      path,
+      label: String(r.label || path.split('/').pop() || path),
+    });
+  };
+  for (const r of explicitRefs) addRef(r);
+
+  const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
+  let startIdx = 0;
+  while (startIdx < lines.length) {
+    const trimmed = lines[startIdx].trim();
+    if (!trimmed) {
+      if (startIdx > 0) {
+        startIdx++;
+        continue;
+      }
+      break;
+    }
+    const fileMatch = /^\[引用文件:\s*(.+?)\]$/.exec(trimmed);
+    if (fileMatch) {
+      const p = fileMatch[1].trim();
+      addRef({ kind: 'file', path: p, label: p.split('/').pop() || p });
+      startIdx++;
+      continue;
+    }
+    const sessMatch = /^\[引用会话:\s*(.+?)\s*\(([^)]+)\)\]$/.exec(trimmed);
+    if (sessMatch) {
+      addRef({ kind: 'session', path: sessMatch[2].trim(), label: sessMatch[1].trim() });
+      startIdx++;
+      continue;
+    }
+    const vanillaFile = /^@file:(.+)$/.exec(trimmed);
+    if (vanillaFile) {
+      const p = vanillaFile[1].trim();
+      addRef({ kind: 'file', path: p, label: p.split('/').pop() || p });
+      startIdx++;
+      continue;
+    }
+    const vanillaSess = /^@session:(\S+)$/.exec(trimmed);
+    if (vanillaSess) {
+      const sid = vanillaSess[1].trim();
+      addRef({ kind: 'session', path: sid, label: sid });
+      startIdx++;
+      continue;
+    }
+    break;
+  }
+  const cleanText = startIdx > 0 ? lines.slice(startIdx).join('\n').trimStart() : String(rawText || '');
+  return { cleanText, references: refs };
+}
+
 function extractText(data) {
   if (typeof data === 'string') return data;
   if (typeof data?.text === 'string') return data.text;
   if (typeof data?.content === 'string') return data.content;
   if (Array.isArray(data?.content)) {
-    return data.content
+    const parts = data.content
       .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text)
-      .join('');
+      .map((b) => b.text);
+    if (parts.length <= 1) return parts[0] || '';
+    let out = parts[0];
+    for (let i = 1; i < parts.length; i++) {
+      const cur = parts[i];
+      if (!cur) continue;
+      if (out.length > 0 && !out.endsWith('\n') && !cur.startsWith('\n')) {
+        out += '\n';
+      }
+      out += cur;
+    }
+    return out;
   }
   return '';
 }

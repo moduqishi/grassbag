@@ -435,11 +435,14 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
     const origRealpathNative = fs.realpathSync.native;
     const origExists = fs.existsSync;
     const origReadFile = fs.readFileSync;
+    const origReaddir = fs.readdirSync;
     const origStdoutWrite = process.stdout.write;
+    const origStderrWrite = process.stderr.write;
 
     const components = new Map();
     const statsCache = new Map(); // resolved path -> Stats | { code }
     const manifests = new Map();
+    const dirCache = new Map(); // `${mode}\0${resolvedPath}` -> Dirent[] | string[]
 
     // Pre-seed truly immutable absent parent node_modules trees (never negative-cache
     // mutable `/root/.dsh/profiles/web/node_modules` so plugin installs work immediately!).
@@ -453,7 +456,7 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
       }
     }
 
-    // Pre-populate `/opt/dsh-slots/current` symlink + top-level package names via 2 fast `getdents64` calls!
+    // Pre-populate `/opt/dsh-slots/current` symlink + top-level & scoped package names via fast `getdents64` calls!
     try {
       const slotReal = origRealpathNative.call(fs.realpathSync, '/opt/dsh-slots/current');
       if (typeof slotReal === 'string' && slotReal.startsWith('/opt/dsh-slots/')) {
@@ -463,7 +466,8 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
         components.set(slotReal, slotReal);
         const nmDir = `${slotReal}/node_modules`;
         components.set(nmDir, nmDir);
-        const topEntries = fs.readdirSync(nmDir, { withFileTypes: true });
+        const topEntries = origReaddir.call(fs, nmDir, { withFileTypes: true });
+        dirCache.set(`dirent\0${nmDir}`, topEntries);
         const topSet = new Set(topEntries.map((e) => e.name));
         for (const entry of topEntries) {
           const name = entry.name;
@@ -472,7 +476,11 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
           if (name.startsWith('@')) {
             components.set(full, full);
             try {
-              for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+              const subEntries = origReaddir.call(fs, full, { withFileTypes: true });
+              dirCache.set(`dirent\0${full}`, subEntries);
+              const subSet = new Set(subEntries.map((s) => s.name));
+              components.set(`${full}/__indexed__`, { indexedTop: subSet });
+              for (const sub of subEntries) {
                 if (!sub.isSymbolicLink()) {
                   components.set(`${full}/${sub.name}`, `${full}/${sub.name}`);
                 }
@@ -585,13 +593,16 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
       components.clear();
       statsCache.clear();
       manifests.clear();
+      dirCache.clear();
       if (timer) clearTimeout(timer);
       if (fs.realpathSync === cachedRealpathSync) fs.realpathSync = origRealpath;
       if (fs.existsSync === cachedExistsSync) fs.existsSync = origExists;
       if (fs.statSync === cachedStatSync) fs.statSync = origStat;
       if (fs.lstatSync === cachedLstatSync) fs.lstatSync = origLstat;
       if (fs.readFileSync === cachedReadFileSync) fs.readFileSync = origReadFile;
+      if (fs.readdirSync === cachedReaddirSync) fs.readdirSync = origReaddir;
       if (process.stdout.write === watchStdout) process.stdout.write = origStdoutWrite;
+      if (process.stderr.write === watchStderr) process.stderr.write = origStderrWrite;
       try { syncBuiltinESMExports(); } catch {}
     }
 
@@ -673,15 +684,24 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
       return Reflect.apply(origLstat, this, arguments);
     }
 
+    const isImmutableMetadataFile = (ps) =>
+      ps.endsWith('.json') || ps.endsWith('.yml') || ps.endsWith('.yaml');
+
     function cachedReadFileSync(p, options) {
       if (active && isUtf8(options)) {
         const ps = toPathStr(p);
-        if (ps && eligible(ps) && ps.endsWith('/package.json')) {
+        if (ps && eligible(ps) && isImmutableMetadataFile(ps)) {
           let text = manifests.get(ps);
           if (text === undefined) {
             const hit = resolveCached(ps);
             if (typeof hit === 'string') {
+              text = manifests.get(hit);
+              if (text !== undefined) {
+                manifests.set(ps, text);
+                return text;
+              }
               text = Reflect.apply(origReadFile, this, arguments);
+              manifests.set(hit, text);
               manifests.set(ps, text);
               return text;
             }
@@ -696,9 +716,49 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
       return Reflect.apply(origReadFile, this, arguments);
     }
 
-    function watchStdout(chunk, ...rest) {
-      const res = Reflect.apply(origStdoutWrite, this, [chunk, ...rest]);
-      if (!active) return res;
+    function cachedReaddirSync(p, options) {
+      if (active) {
+        const simpleStr = options === undefined || options === 'utf8' || options === 'utf-8';
+        const simpleObj =
+          options !== null &&
+          typeof options === 'object' &&
+          !options.recursive &&
+          (options.encoding === undefined || /^utf-?8$/i.test(options.encoding));
+        if (simpleStr || simpleObj) {
+          const ps = toPathStr(p);
+          if (ps && eligible(ps)) {
+            const hit = resolveCached(ps);
+            if (typeof hit === 'string') {
+              const mode = simpleObj && options.withFileTypes ? 'dirent' : 'names';
+              const key = `${mode}\0${hit}`;
+              let cached = dirCache.get(key);
+              if (cached !== undefined) return cached.slice();
+              if (mode === 'names') {
+                const dirents = dirCache.get(`dirent\0${hit}`);
+                if (dirents !== undefined) {
+                  cached = dirents.map((d) => d.name);
+                  dirCache.set(key, cached);
+                  return cached.slice();
+                }
+              }
+              const list = Reflect.apply(origReaddir, this, arguments);
+              if (Array.isArray(list)) {
+                dirCache.set(key, list);
+                return list.slice();
+              }
+              return list;
+            }
+            if (hit !== PASS && typeof hit === 'object' && hit.code !== undefined) {
+              throw makeMissing(hit.code, 'scandir', ps);
+            }
+          }
+        }
+      }
+      return Reflect.apply(origReaddir, this, arguments);
+    }
+
+    const inspectBootOutput = (chunk) => {
+      if (!active) return;
       const text =
         typeof chunk === 'string'
           ? chunk
@@ -707,10 +767,21 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
             : String(chunk);
       if (text.includes('?token=') || text.includes('dsh web:')) {
         uninstallBootCache();
-        scheduleCompileCacheFlush([1200, 6000, 22000]);
+        scheduleCompileCacheFlush([600, 3500, 12000]);
       } else if (text.includes('UDS listener ready')) {
-        scheduleCompileCacheFlush([1200, 6000, 22000]);
+        scheduleCompileCacheFlush([600, 3500, 12000]);
       }
+    };
+
+    function watchStdout(chunk, ...rest) {
+      const res = Reflect.apply(origStdoutWrite, this, [chunk, ...rest]);
+      inspectBootOutput(chunk);
+      return res;
+    }
+
+    function watchStderr(chunk, ...rest) {
+      const res = Reflect.apply(origStderrWrite, this, [chunk, ...rest]);
+      inspectBootOutput(chunk);
       return res;
     }
 
@@ -719,7 +790,9 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
     fs.statSync = cachedStatSync;
     fs.lstatSync = cachedLstatSync;
     fs.readFileSync = cachedReadFileSync;
+    fs.readdirSync = cachedReaddirSync;
     process.stdout.write = watchStdout;
+    process.stderr.write = watchStderr;
     const rawCacheTtl = Number(process.env.GBRIDGE_BOOT_CACHE_TIMEOUT_MS);
     const bootCacheTtlMs =
       Number.isFinite(rawCacheTtl) && rawCacheTtl >= 15_000

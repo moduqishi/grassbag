@@ -329,6 +329,12 @@ class RuntimeController private constructor(
     @Volatile
     private var dshWebUrl: String? = null
     @Volatile
+    private var localWebUiEnabled: Boolean = false
+    @Volatile
+    private var cachedDnsServers: List<String>? = null
+    @Volatile
+    private var cachedDnsAtMs: Long = 0L
+    @Volatile
     private var ptySupportedCache: Boolean? = null
     @Volatile
     private var activeExecutorUsed: String? = null
@@ -345,6 +351,7 @@ class RuntimeController private constructor(
 
     private val homeSizeRefreshing = AtomicBoolean(false)
     private val toolkitsRefreshing = AtomicBoolean(false)
+    private val attachmentSymlinkSweepScheduled = AtomicBoolean(false)
     private val createdAtElapsedMs = SystemClock.elapsedRealtime()
     private val prewarmTriggered = AtomicBoolean(false)
     private val autoRecoverPending = AtomicBoolean(false)
@@ -543,14 +550,36 @@ class RuntimeController private constructor(
 
     init {
         prepareLayoutFast()
-        bridgeToken = vault.getSecret("local_bridge_token")
-            ?: vault.generateRandomToken(32).also { vault.putSecret("local_bridge_token", it) }
-        val pTok = vault.getSecret("local_phone_token")
-            ?: vault.generateRandomToken(24).also { vault.putSecret("local_phone_token", it) }
-        val dTok = vault.getSecret("local_droid_token")
-            ?: vault.generateRandomToken(24).also { vault.putSecret("local_droid_token", it) }
-        phoneDaemon = PhoneControlDaemon(ctx, phoneSocket, pTok, ::emit)
-        droidDaemon = DroidBridgeDaemon(ctx, droidSocket, dTok)
+        // Consolidate all 3 local runtime secrets into a single KeystoreVault entry so cold boot
+        // performs ONE AndroidKeyStore TEE decrypt instead of 3 sequential Binder/TEE IPCs!
+        var bTok: String? = null
+        var pTok: String? = null
+        var dTok: String? = null
+        val packed = vault.getSecret(PACKED_LOCAL_TOKENS_KEY)
+        if (!packed.isNullOrBlank()) {
+            runCatching {
+                val obj = JSONObject(packed)
+                bTok = obj.optString("bridge", "").takeIf { it.isNotEmpty() }
+                pTok = obj.optString("phone", "").takeIf { it.isNotEmpty() }
+                dTok = obj.optString("droid", "").takeIf { it.isNotEmpty() }
+            }
+        }
+        if (bTok == null || pTok == null || dTok == null) {
+            bTok = bTok ?: vault.getSecret("local_bridge_token") ?: vault.generateRandomToken(32)
+            pTok = pTok ?: vault.getSecret("local_phone_token") ?: vault.generateRandomToken(24)
+            dTok = dTok ?: vault.getSecret("local_droid_token") ?: vault.generateRandomToken(24)
+            val json = JSONObject()
+                .put("bridge", bTok)
+                .put("phone", pTok)
+                .put("droid", dTok)
+                .toString()
+            worker.execute {
+                runCatching { vault.putSecret(PACKED_LOCAL_TOKENS_KEY, json) }
+            }
+        }
+        bridgeToken = bTok!!
+        phoneDaemon = PhoneControlDaemon(ctx, phoneSocket, pTok!!, ::emit)
+        droidDaemon = DroidBridgeDaemon(ctx, droidSocket, dTok!!)
         // Start local sockets, SafetyGate, and ConnectivityManager callback concurrently off the
         // `synchronized(RuntimeController)` constructor lock so `getInstance()` returns ASAP!
         worker.execute {
@@ -580,14 +609,16 @@ class RuntimeController private constructor(
             }
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    cachedDnsAtMs = 0L
                     worker.execute {
-                        refreshContainerDns()
+                        refreshContainerDns(forceFresh = true)
                         notifyNetworkChanged()
                     }
                 }
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    cachedDnsAtMs = 0L
                     worker.execute {
-                        refreshContainerDns()
+                        refreshContainerDns(forceFresh = true)
                         notifyNetworkChanged()
                     }
                 }
@@ -657,7 +688,12 @@ class RuntimeController private constructor(
         }
     }
 
-    private fun resolveSystemDnsServers(): List<String> {
+    private fun resolveSystemDnsServers(forceFresh: Boolean = false): List<String> {
+        val now = SystemClock.elapsedRealtime()
+        val cached = cachedDnsServers
+        if (!forceFresh && cached != null && now - cachedDnsAtMs < 3_000L) {
+            return cached
+        }
         val list = LinkedHashSet<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             runCatching {
@@ -675,7 +711,10 @@ class RuntimeController private constructor(
         list.add("223.5.5.5")
         list.add("8.8.8.8")
         list.add("1.1.1.1")
-        return list.toList()
+        val resolved = list.toList()
+        cachedDnsServers = resolved
+        cachedDnsAtMs = now
+        return resolved
     }
 
     private fun resolveSystemProxyInfo(): Pair<String, String>? {
@@ -700,13 +739,14 @@ class RuntimeController private constructor(
         }.getOrNull()
     }
 
-    private fun refreshContainerDns() {
+    private fun refreshContainerDns(forceFresh: Boolean = false) {
         if (!ubuntuRoot.exists()) return
         synchronized(dnsLock) {
             runCatching {
                 val etcDir = File(ubuntuRoot, "etc")
                 etcDir.mkdirs()
-                val wantResolv = resolveSystemDnsServers().joinToString("\n", postfix = "\n") { "nameserver $it" }
+                val wantResolv = resolveSystemDnsServers(forceFresh = forceFresh)
+                    .joinToString("\n", postfix = "\n") { "nameserver $it" }
                 val resolv = File(etcDir, "resolv.conf")
                 val curResolv = runCatching { if (resolv.isFile) resolv.readText() else null }.getOrNull()
                 if (curResolv != wantResolv) {
@@ -724,37 +764,45 @@ class RuntimeController private constructor(
         }
     }
 
-    private fun writeAndroidCordisPatch(patchFile: File) {
+    private fun currentCordisPatchHeader(includeWebUiBundles: Boolean = localWebUiEnabled): String =
+        if (includeWebUiBundles) CORDIS_PATCH_HEADER_FULL else CORDIS_PATCH_HEADER_SLIM
+
+    private fun writeAndroidCordisPatch(
+        patchFile: File,
+        includeWebUiBundles: Boolean = localWebUiEnabled
+    ) {
         patchFile.parentFile?.mkdirs()
-        // Insert zero-patch dsh-gbridge and disable dead desktop-only/telemetry plugins on Android
-        // (including heavy OpenTelemetry / got SDK) so DSH boots noticeably faster!
-        patchFile.writeText(
-            """
-            # grassbag-patch-v2
-            - insert:
-              - name: /opt/dsh-slots/current/dsh-gbridge/lib/index.js
-            - id: otel
-              disabled: true
-            - id: session-telemetry-otel
-              disabled: true
-            - id: desktop-product-telemetry
-              disabled: true
-            - id: product-analytics
-              disabled: true
-            - id: office-kit
-              disabled: true
-            - id: client-hmr
-              disabled: true
-            - id: open-in-app
-              disabled: true
-            - id: ui-open-in-app
-              disabled: true
-            - id: harness-dev-context
-              disabled: true
-            - id: directory-picker
-              disabled: true
-            """.trimIndent() + "\n"
-        )
+        // Insert zero-patch dsh-gbridge and disable dead desktop-only/telemetry/HMR plugins on Android.
+        // In default slim native mode (`includeWebUiBundles == false`), also disable `modules`
+        // (`dsh-client-modules`, which otherwise synchronously reads & hashes 9.29 MB of unused
+        // browser client bundles on every boot) plus the 46 verified pure no-op browser-only UI
+        // host stubs, while keeping EVERY host service, RPC, and settings-bearing plugin intact!
+        // Opening Official WebUI on local Android automatically switches to full mode on demand.
+        val sb = StringBuilder(2048)
+        sb.append(currentCordisPatchHeader(includeWebUiBundles)).append('\n')
+        sb.append("- insert:\n")
+        sb.append("  - name: /opt/dsh-slots/current/dsh-gbridge/lib/index.js\n")
+        for (id in ALWAYS_DISABLED_ANDROID_PLUGINS) {
+            sb.append("- id: ").append(id).append("\n  disabled: true\n")
+        }
+        if (!includeWebUiBundles) {
+            for (id in SLIM_NATIVE_DISABLED_BROWSER_PLUGINS) {
+                sb.append("- id: ").append(id).append("\n  disabled: true\n")
+            }
+        }
+        patchFile.writeText(sb.toString())
+    }
+
+    private fun ensureAndroidCordisPatchForCurrentMode(activeSlot: String) {
+        val targetSlotDir = if (activeSlot == "slot-b") slotB else slotA
+        val patchFile = File(targetSlotDir, "dsh-gbridge/cordis.patch.yml")
+        val wantHeader = currentCordisPatchHeader(localWebUiEnabled)
+        val firstLine = runCatching {
+            if (patchFile.isFile) patchFile.bufferedReader().use { it.readLine()?.trim() } else null
+        }.getOrNull()
+        if (firstLine != wantHeader) {
+            writeAndroidCordisPatch(patchFile, includeWebUiBundles = localWebUiEnabled)
+        }
     }
 
     private fun ensureContainerEtcFiles(force: Boolean = false): Unit = synchronized(etcLock) {
@@ -918,6 +966,9 @@ class RuntimeController private constructor(
     }
 
     private fun updateRelativeSymlink(linkFile: File, relativeTarget: String) {
+        if (runCatching { Os.readlink(linkFile.absolutePath) }.getOrNull() == relativeTarget) {
+            return
+        }
         val parent = linkFile.parentFile ?: error("Missing parent directory for symlink ${linkFile.path}")
         val tmpLink = File(parent, ".${linkFile.name}.tmp.${System.nanoTime()}")
         runCatching { Os.remove(tmpLink.absolutePath) }
@@ -930,6 +981,78 @@ class RuntimeController private constructor(
             if (linkFile.exists()) linkFile.delete()
             Os.symlink(relativeTarget, linkFile.absolutePath)
         }
+    }
+
+    private fun computeRelativePath(fromDir: File, toFile: File): String? {
+        val fromParts = fromDir.canonicalPath.split('/').filter { it.isNotEmpty() }
+        val toParts = toFile.canonicalPath.split('/').filter { it.isNotEmpty() }
+        var common = 0
+        while (common < fromParts.size && common < toParts.size && fromParts[common] == toParts[common]) {
+            common++
+        }
+        val up = fromParts.size - common
+        val tail = toParts.subList(common, toParts.size)
+        if (tail.isEmpty()) return null
+        val sb = StringBuilder()
+        repeat(up) { sb.append("../") }
+        sb.append(tail.joinToString("/"))
+        return sb.toString()
+    }
+
+    /**
+     * Repairs legacy guest-absolute symlinks (`/root/.dsh/attachments/v1/...`) left inside
+     * `homeDir/.dsh/attachments/v1` by earlier unpatched `tawcroot` hardlink emulation.
+     * Because `/root` is a `-b` bind mount where tawcroot bypasses its guest symlink resolver,
+     * guest-absolute symlinks resolve against host `/` (`ENOENT`) and fail duplicate file
+     * uploads with `ATTACHMENT_WRITE_FAILED`. Converting them to relative symlinks makes them
+     * valid natively inside both host and container views.
+     */
+    private fun repairBrokenAttachmentSymlinks(): Int {
+        val attRoot = File(homeDir, ".dsh/attachments/v1")
+        if (!attRoot.isDirectory) return 0
+        val attRootCanonical = runCatching { attRoot.canonicalPath }.getOrNull() ?: return 0
+        var repaired = 0
+        val stack = ArrayDeque<Pair<File, Int>>()
+        for (sub in listOf("file-objects", "files")) {
+            val dir = File(attRoot, sub)
+            if (dir.isDirectory) stack.add(dir to 0)
+        }
+        while (stack.isNotEmpty()) {
+            val (dir, depth) = stack.removeLast()
+            val children = dir.listFiles() ?: continue
+            for (entry in children) {
+                val st = runCatching { Os.lstat(entry.absolutePath) }.getOrNull() ?: continue
+                if (OsConstants.S_ISDIR(st.st_mode)) {
+                    if (depth < 4) stack.add(entry to depth + 1)
+                    continue
+                }
+                if (!OsConstants.S_ISLNK(st.st_mode)) continue
+                val rawTarget = runCatching { Os.readlink(entry.absolutePath) }.getOrNull() ?: continue
+                if (!rawTarget.startsWith("/root/.dsh/attachments/v1/")) continue
+                val mappedHost = File(homeDir, rawTarget.removePrefix("/root/"))
+                val mappedCanon = runCatching { mappedHost.canonicalPath }.getOrNull()
+                val validTarget = mappedCanon != null &&
+                    (mappedCanon == attRootCanonical || mappedCanon.startsWith("$attRootCanonical/")) &&
+                    runCatching { OsConstants.S_ISREG(Os.lstat(mappedHost.absolutePath).st_mode) }.getOrDefault(false)
+                if (validTarget) {
+                    val parentDir = entry.parentFile ?: continue
+                    val rel = computeRelativePath(parentDir, mappedHost) ?: continue
+                    runCatching {
+                        updateRelativeSymlink(entry, rel)
+                        repaired++
+                    }
+                } else {
+                    runCatching {
+                        Os.remove(entry.absolutePath)
+                        repaired++
+                    }
+                }
+            }
+        }
+        if (repaired > 0) {
+            appendLog("[runtime] repaired $repaired legacy attachment symlink(s)")
+        }
+        return repaired
     }
 
     private fun readMeta(): JSONObject = synchronized(metaLock) {
@@ -1173,7 +1296,15 @@ class RuntimeController private constructor(
             val prevSha = st.optString("gbridgeSha256_$activeSlot", st.optString("gbridgeSha256", ""))
             val targetSlotDir = if (activeSlot == "slot-b") slotB else slotA
             val bridgeDir = File(targetSlotDir, "dsh-gbridge")
-            if (!File(bridgeDir, "lib/index.js").exists() || (wantSha.isNotEmpty() && wantSha != prevSha)) {
+            val patchFile = File(bridgeDir, "cordis.patch.yml")
+            val patchCurrent = runCatching {
+                patchFile.isFile &&
+                    (patchFile.bufferedReader().use { it.readLine()?.trim() }?.startsWith(CORDIS_PATCH_VERSION_PREFIX) == true)
+            }.getOrDefault(false)
+            if (!File(bridgeDir, "lib/index.js").exists() ||
+                !patchCurrent ||
+                (wantSha.isNotEmpty() && wantSha != prevSha)
+            ) {
                 return true
             }
         }
@@ -1181,27 +1312,34 @@ class RuntimeController private constructor(
     }
 
     /**
+     * Synchronous prewarm body executed directly on the `GrassBag-Prewarm` thread from
+     * `GrassBagApplication.onCreate()` (eliminating an extra thread hop before spawning DSH).
+     */
+    fun prewarmIfReadySync() {
+        if (!prewarmTriggered.compareAndSet(false, true)) return
+        runCatching {
+            val st = readMeta()
+            val activeSlot = st.optString("activeSlot", "slot-a")
+            if (!st.optBoolean("initialized", false) || !isContainerExtracted() || !isSlotExtracted(activeSlot)) {
+                return
+            }
+            // Let startEngineSync() check `hasPendingFastOverlayUpdate(activeSlot)` BEFORE syncing
+            // overlays so an APK upgrade reliably restarts an adopted stale DSH instance!
+            if (engineState == "stopped" && !isEngineAlive()) {
+                startEngineSync()
+            }
+        }.onFailure {
+            Log.w(TAG, "prewarmIfReadySync skipped: ${it.message}")
+        }
+    }
+
+    /**
      * Eagerly sync tiny shims/gbridge overlays (if APK updated) and start the local DSH engine
-     * on a background thread from MainActivity.onCreate() so boot overlaps Flutter initialization.
+     * on a background thread so boot overlaps Flutter initialization.
      */
     fun prewarmIfReady() {
-        if (!prewarmTriggered.compareAndSet(false, true)) return
-        worker.execute {
-            runCatching {
-                val st = readMeta()
-                val activeSlot = st.optString("activeSlot", "slot-a")
-                if (!st.optBoolean("initialized", false) || !isContainerExtracted() || !isSlotExtracted(activeSlot)) {
-                    return@execute
-                }
-                // Let startEngineSync() check `hasPendingFastOverlayUpdate(activeSlot)` BEFORE syncing
-                // overlays so an APK upgrade reliably restarts an adopted stale DSH instance!
-                if (engineState == "stopped" && !isEngineAlive()) {
-                    startEngineSync()
-                }
-            }.onFailure {
-                Log.w(TAG, "prewarmIfReady skipped: ${it.message}")
-            }
-        }
+        if (prewarmTriggered.get()) return
+        worker.execute { prewarmIfReadySync() }
     }
 
     /**
@@ -1285,7 +1423,11 @@ class RuntimeController private constructor(
                         }
                     }
                     updated = true
-                } else if (!patchFile.exists() || !runCatching { patchFile.readText().contains("grassbag-patch-v2") }.getOrDefault(false)) {
+                } else if (!patchFile.exists() ||
+                    !runCatching {
+                        patchFile.bufferedReader().use { it.readLine()?.trim() } == currentCordisPatchHeader()
+                    }.getOrDefault(false)
+                ) {
                     writeAndroidCordisPatch(patchFile)
                 }
             }
@@ -2604,6 +2746,31 @@ class RuntimeController private constructor(
         }
     }
 
+    /**
+     * Switches local DSH from fast slim native mode to full browser WebUI mode (`dsh-client-modules`
+     * + browser UI plugins) on demand when the user opens Official WebUI on local Android.
+     */
+    fun enableLocalWebUi(done: (Map<String, Any?>) -> Unit) {
+        worker.execute {
+            val alreadyFull = localWebUiEnabled && isEngineAlive() && engineState == "running" && runCatching {
+                probeLocalCapabilities()
+                    ?.optJSONObject("domains")
+                    ?.optJSONObject("webTicket")
+                    ?.optBoolean("clientModulesMounted", false) == true
+            }.getOrDefault(false)
+            if (alreadyFull) {
+                done(mapOf("ok" to true, "alreadyEnabled" to true, "status" to getStatus()))
+                return@execute
+            }
+            localWebUiEnabled = true
+            val activeSlot = readMeta().optString("activeSlot", "slot-a")
+            runCatching { ensureAndroidCordisPatchForCurrentMode(activeSlot) }
+            stopEngineSync(keepForegroundService = true, emitStoppedEvent = false)
+            val res = startEngineSync()
+            done(res)
+        }
+    }
+
     fun stopEngine(): Map<String, Any?> {
         stopEngineSync()
         return mapOf("ok" to true, "status" to getStatus())
@@ -3078,10 +3245,11 @@ class RuntimeController private constructor(
                             "bridgeToken" to bridgeToken,
                             "dshVersion" to lastCapabilitiesDshVersion,
                             "endpointsCount" to existingCaps.optInt("endpointsCount", 0),
-                            "udsReady" to bridgeSocket.exists()
+                            "udsReady" to bridgeSocket.exists(),
+                            "capabilities" to existingCaps.toString()
                         )
                     )
-                    return mapOf("ok" to true, "alreadyRunning" to true, "status" to getStatus())
+                    return mapOf("ok" to true, "alreadyRunning" to true, "capabilities" to existingCaps.toString(), "status" to getStatus())
                 }
             }
 
@@ -3096,6 +3264,7 @@ class RuntimeController private constructor(
                     appendLog("[runtime] WARN: fast overlay sync failed: ${err.message}")
                 }
             }
+            runCatching { ensureAndroidCordisPatchForCurrentMode(activeSlot) }
 
             val nativeLibDir = File(ctx.applicationInfo.nativeLibraryDir)
             val hasTawc = File(nativeLibDir, "libtawcroot.so").exists()
@@ -3127,7 +3296,7 @@ class RuntimeController private constructor(
             updateRelativeSymlink(File(slotsRoot, "current"), activeSlot)
             if (!etcPrepared) {
                 ensureContainerEtcFiles(force = false)
-            } else {
+            } else if (!File(ubuntuRoot, "etc/resolv.conf").isFile) {
                 refreshContainerDns()
             }
 
@@ -3329,6 +3498,19 @@ class RuntimeController private constructor(
                 return mapOf("ok" to false, "error" to lastEngineError, "status" to getStatus())
             }
             dshProcess = proc
+            // Run one-time legacy attachment symlink repair off the startup critical path
+            // AFTER spawning DSH so cold start spends 0ms walking `~/.dsh/attachments/v1`.
+            if (attachmentSymlinkSweepScheduled.compareAndSet(false, true)) {
+                worker.execute {
+                    runCatching {
+                        val m = readMeta()
+                        if (!m.optBoolean("attachmentSymlinksRepairedV1", false)) {
+                            repairBrokenAttachmentSymlinks()
+                            updateMeta { it.put("attachmentSymlinksRepairedV1", true) }
+                        }
+                    }
+                }
+            }
 
             worker.execute {
                 try {
@@ -3442,6 +3624,7 @@ class RuntimeController private constructor(
         val deadline = t0 + timeoutMs
         var consecutive401AfterWebUrl = 0
         var lastBlindTcpProbeAt = 0L
+        var firstCapsAtMs = 0L
         while (SystemClock.elapsedRealtime() < deadline) {
             if (stopEpoch.get() != startEpoch) {
                 return mapOf("ok" to false, "error" to "engine_stopped", "status" to getStatus())
@@ -3475,7 +3658,7 @@ class RuntimeController private constructor(
                     readyViaUds = true
                 }
             }
-            if (probe.first == null && (dshWebUrl != null || (elapsed >= 3000L && nowMs - lastBlindTcpProbeAt >= 500L))) {
+            if (probe.first == null && (dshWebUrl != null || (elapsed >= 1800L && nowMs - lastBlindTcpProbeAt >= 400L))) {
                 lastBlindTcpProbeAt = nowMs
                 probe = probeLocalCapabilitiesWithStatus()
             }
@@ -3487,6 +3670,14 @@ class RuntimeController private constructor(
                 }
             }
             if (caps != null) {
+                if (firstCapsAtMs == 0L) firstCapsAtMs = nowMs
+                val readyForClients = isCapabilitiesEngineReady(caps, firstCapsAtMs, nowMs)
+                if (!readyForClients) {
+                    synchronized(readinessSignal) {
+                        runCatching { readinessSignal.wait(25L) }
+                    }
+                    continue
+                }
                 if (!readyViaUds && !bridgeSocket.exists()) {
                     // Brief grace (up to 150ms) only if TCP responded before bridge.sock appeared.
                     for (i in 0 until 5) {
@@ -3517,7 +3708,7 @@ class RuntimeController private constructor(
                     "DSH $lastCapabilitiesDshVersion ($executorTag) · 后台保活中",
                     releaseWakeLock = activeToolkitInstalls.get() <= 0 && !GrassBagEngineService.hasNativeActiveWork()
                 )
-                appendLog("[runtime] DSH READY in ${bootMs}ms! executor=$executorTag version=$lastCapabilitiesDshVersion endpoints=${caps.optInt("endpointsCount")} uds=${bridgeSocket.exists()} readyViaUds=$readyViaUds webUrl=${dshWebUrl != null} port=$LOCAL_DSH_PORT")
+                appendLog("[runtime] DSH READY in ${bootMs}ms! executor=$executorTag version=$lastCapabilitiesDshVersion endpoints=${caps.optInt("endpointsCount")} uds=${bridgeSocket.exists()} readyViaUds=$readyViaUds webUrl=${dshWebUrl != null} slim=${!localWebUiEnabled} port=$LOCAL_DSH_PORT")
                 emit(
                     "engine_ready",
                     mapOf(
@@ -3529,12 +3720,18 @@ class RuntimeController private constructor(
                         "executorMode" to executorTag,
                         "bootMs" to bootMs,
                         "endpointsCount" to caps.optInt("endpointsCount", 0),
-                        "udsReady" to bridgeSocket.exists()
+                        "udsReady" to bridgeSocket.exists(),
+                        "capabilities" to caps.toString()
                     )
                 )
                 return mapOf("ok" to true, "bootMs" to bootMs, "executorMode" to executorTag, "capabilities" to caps.toString(), "status" to getStatus())
             }
-            val waitMs = if (dshWebUrl != null || udsExists) 30L else if (elapsed < 8_000L) 80L else 180L
+            val waitMs = when {
+                dshWebUrl != null || udsExists -> 25L
+                elapsed < 4_000L -> 45L
+                elapsed < 10_000L -> 100L
+                else -> 180L
+            }
             synchronized(readinessSignal) {
                 runCatching { readinessSignal.wait(waitMs) }
             }
@@ -3551,6 +3748,30 @@ class RuntimeController private constructor(
             "reachedUserland" to (sawUserlandOutput.get() || dshWebUrl != null),
             "status" to getStatus()
         )
+    }
+
+    private fun isCapabilitiesEngineReady(
+        caps: JSONObject,
+        firstCapsAtMs: Long,
+        nowMs: Long
+    ): Boolean {
+        val domains = caps.optJSONObject("domains")
+        val chatOk = domains?.optJSONObject("chat")?.optBoolean("ok", false) == true
+        val settingsFeatures = domains?.optJSONObject("settings")?.optJSONArray("features")
+        var hasModels = false
+        if (settingsFeatures != null) {
+            for (i in 0 until settingsFeatures.length()) {
+                if (settingsFeatures.optString(i) == "models") {
+                    hasModels = true
+                    break
+                }
+            }
+        }
+        val endpointsCount = caps.optInt("endpointsCount", 0)
+        // Wait briefly for `session-controller` & `llm` endpoints to mount on `typertGateway`
+        // (eliminates Flutter's 950ms cold-warmup retry penalty!), with a 3s cap for custom profiles.
+        if (chatOk && (hasModels || endpointsCount >= 20)) return true
+        return firstCapsAtMs > 0L && (nowMs - firstCapsAtMs) >= 3_000L
     }
 
     private fun probeLocalCapabilities(): JSONObject? {
@@ -4866,6 +5087,82 @@ class RuntimeController private constructor(
     companion object {
         private const val TAG = "GrassBagRuntime"
         const val LOCAL_DSH_PORT = 13080
+        private const val PACKED_LOCAL_TOKENS_KEY = "local_runtime_tokens_v1"
+        private const val CORDIS_PATCH_VERSION_PREFIX = "# grassbag-patch-v3-"
+        private const val CORDIS_PATCH_HEADER_SLIM = "# grassbag-patch-v3-slim"
+        private const val CORDIS_PATCH_HEADER_FULL = "# grassbag-patch-v3-full"
+
+        private val ALWAYS_DISABLED_ANDROID_PLUGINS = listOf(
+            "otel",
+            "session-telemetry-otel",
+            "desktop-product-telemetry",
+            "product-analytics",
+            "office-kit",
+            "skill-office",
+            "client-hmr",
+            "hmr",
+            "pwsh-sandbox",
+            "open-in-app",
+            "ui-open-in-app",
+            "harness-dev-context",
+            "directory-picker"
+        )
+
+        // Verified zero-host-logic browser-only plugins (empty `apply() {}` stubs + `dsh-client-modules`
+        // which otherwise reads 9.29 MB of unused browser JS bundles synchronously on every cold boot).
+        // Kept enabled: all 17 host-logic/settings/RPC plugins (`connection`, `file-upload`, `locale`,
+        // `shortcuts`, `ui-chat`, `ui-conversation`, `ui-theme`, `ui-settings*`, `ui-deliverables`,
+        // `ui-plugin-manager`, `ui-trajectory`, `ui-account-notifications`, `ui-sidebar-documentpreview`).
+        private val SLIM_NATIVE_DISABLED_BROWSER_PLUGINS = listOf(
+            "modules",
+            "resources",
+            "cordis-client-runner",
+            "message-quotes",
+            "entry-customization",
+            "ui-agent-preset",
+            "ui-agent-team",
+            "ui-approval",
+            "ui-attachment",
+            "ui-brand-official",
+            "ui-commands",
+            "ui-context-menu",
+            "ui-cordis",
+            "ui-file-actions",
+            "ui-file-drag",
+            "ui-goal",
+            "ui-input-trigger",
+            "ui-jobs",
+            "ui-layout",
+            "ui-message-feedback",
+            "ui-model-selection",
+            "ui-permission",
+            "ui-plan",
+            "ui-reference",
+            "ui-renderer",
+            "ui-schedule",
+            "ui-secret-mask",
+            "ui-session",
+            "ui-settings-agent-loop",
+            "ui-settings-plugin-inventory",
+            "ui-settings-plugins",
+            "ui-settings-session-log",
+            "ui-settings-shell",
+            "ui-settings-subagent",
+            "ui-settings-web-search",
+            "ui-shortcuts",
+            "ui-sidebar",
+            "ui-sidebar-browser",
+            "ui-sidebar-files",
+            "ui-sidebar-right",
+            "ui-sidebar-terminal",
+            "ui-skill",
+            "ui-subagent",
+            "ui-tool",
+            "ui-user-questions",
+            "ui-workflow-run",
+            "ui-workspace"
+        )
+
         private val DSH_WEB_URL_REGEX = Regex("""https?://127\.0\.0\.1:\d+/\?token=[^\s\u001b"'<>)]+""")
         private val TOKEN_QUERY_REGEX = Regex("""([?&]token=)[^\s&"'#]+""", RegexOption.IGNORE_CASE)
         private val GROUP_GID_REGEX = Regex(""":x:(\d+):""")
@@ -4892,8 +5189,9 @@ class RuntimeController private constructor(
         }
 
         /**
-         * Off-main-thread entrypoint for `MainActivity.onCreate()` so Keystore, SharedPreferences,
-         * socket daemons, and DSH container startup never block the first Flutter frame.
+         * Off-main-thread entrypoint for `GrassBagApplication.onCreate()` / `MainActivity.onCreate()`
+         * so Keystore, SharedPreferences, socket daemons, and DSH container startup never block
+         * the first Flutter frame.
          */
         fun prewarmInBackground(appContext: Context) {
             if (!bgPrewarmStarted.compareAndSet(false, true)) return
@@ -4918,7 +5216,7 @@ class RuntimeController private constructor(
                     val vault = KeystoreVault.getInstance(appCtx)
                     val controller = getInstance(appCtx, vault)
                     if (savedHostId == "local" || savedHostId.isBlank()) {
-                        controller.prewarmIfReady()
+                        controller.prewarmIfReadySync()
                     } else {
                         Log.i(TAG, "prewarmInBackground: activeHostId=$savedHostId (remote), skipping local DSH prewarm")
                     }

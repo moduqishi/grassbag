@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
@@ -24,11 +25,17 @@ class OfficialWebPage extends ConsumerStatefulWidget {
     this.initialUrl,
     this.hostName,
     this.allowBadCertificates,
+    this.customTitle,
+    this.navKind,
+    this.navTarget,
   });
 
   final String? initialUrl;
   final String? hostName;
   final bool? allowBadCertificates;
+  final String? customTitle;
+  final String? navKind;
+  final String? navTarget;
 
   /// Extracts host from a `webview_flutter` `PlatformSslAuthError` / `SslAuthError`
   /// (unwrapping `.platform` first since `url` / `host` live on the platform subclass).
@@ -176,6 +183,9 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                 if (!_pureOriginal) {
                   unawaited(_injectSafeAreaViewportCss());
                 }
+                if (widget.navKind != null && widget.navKind!.isNotEmpty) {
+                  unawaited(_dispatchPluginDeepNav());
+                }
               },
               onWebResourceError: (err) {
                 if (err.isForMainFrame == false) return;
@@ -248,7 +258,10 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
         : null;
     if (urlToOpen == null) {
       try {
-        final ticketUrl = await ref.read(appProvider.notifier).createWebUiTicketUrl();
+        final ticketUrl = await ref.read(appProvider.notifier).createWebUiTicketUrl(
+              navKind: widget.navKind,
+              navTarget: widget.navTarget,
+            );
         if (!mounted || seq != _loadSeq || ref.read(appProvider).activeHostId != targetHostId) {
           return;
         }
@@ -258,7 +271,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
           setState(() {
             _loading = false;
             _resolvedUrl = _fallbackUrl;
-            _loadError = '免登票据签发失败，请确认当前 DSH 主机在线后点击重试。';
+            _loadError = '免登票据签发失败，请确认当前主机已启用 DSH Web 服务（桌面端需运行 dsh web；手机端会自动切换 WebUI 模式）后点击重试。';
           });
           return;
         }
@@ -333,7 +346,10 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
   Future<void> _openInExternalNewTab() async {
     String urlToOpen = _resolvedUrl;
     if (widget.initialUrl == null || widget.initialUrl!.isEmpty) {
-      final fresh = await ref.read(appProvider.notifier).createWebUiTicketUrl();
+      final fresh = await ref.read(appProvider.notifier).createWebUiTicketUrl(
+            navKind: widget.navKind,
+            navTarget: widget.navTarget,
+          );
       if (fresh != null && fresh.isNotEmpty) {
         urlToOpen = fresh;
       }
@@ -348,6 +364,32 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
           opened ? '已在系统浏览器打开 DSH 官方网页版' : '无法调起外部浏览器，请长按地址复制打开',
           tone: opened ? ToastTone.ok : ToastTone.warn,
         );
+  }
+
+  Future<void> _dispatchPluginDeepNav() async {
+    final kind = widget.navKind?.trim() ?? '';
+    if (kind.isEmpty || _webController == null) return;
+    final target = widget.navTarget?.trim() ?? '';
+    final jsKind = jsonEncode(kind);
+    final jsTarget = jsonEncode(target);
+    try {
+      await _webController?.runJavaScript(
+        '''
+        (function() {
+          var k = $jsKind;
+          var t = $jsTarget;
+          if (typeof window.__GB_NAVIGATE__ === 'function') {
+            window.__GB_NAVIGATE__(k, t);
+            return;
+          }
+          var nextHash = '#gb-nav=' + encodeURIComponent(k) + (t ? ':' + encodeURIComponent(t) : '');
+          if (window.location.hash !== nextHash) {
+            window.location.hash = nextHash;
+          }
+        })();
+        ''',
+      );
+    } catch (_) {}
   }
 
   Future<void> _injectSafeAreaViewportCss() async {
@@ -552,7 +594,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
             Column(
               children: [
                 GrassBagUnifiedHeader(
-                  title: '官方网页版',
+                  title: widget.customTitle ?? '官方网页版',
                   subtitle: widget.hostName ?? state.activeHost.name,
                   tier: state.glassTier,
                   floating: false,

@@ -1,0 +1,348 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, request as httpRequest } from 'node:http';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Readable } from 'node:stream';
+import { deflateRawSync, gzipSync } from 'node:zlib';
+
+import { listArchiveFile, readArchiveEntry } from '../lib/archive-inspector.js';
+import { createGbridgeCore, PREFIX } from '../lib/index.js';
+
+// ── Minimal ZIP & TAR builders for self-contained deterministic fixtures ─────
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function buildZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const item of entries) {
+    const nameBuf = Buffer.from(item.name, 'utf8');
+    const raw = Buffer.isBuffer(item.data) ? item.data : Buffer.from(item.data ?? '', 'utf8');
+    const method = item.deflate ? 8 : 0;
+    const comp = method === 8 ? deflateRawSync(raw) : raw;
+    const crc = crc32(raw);
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6); // UTF-8 flag
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(comp.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(local, nameBuf, comp);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(comp.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBuf);
+
+    offset += local.length + nameBuf.length + comp.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+function buildTar(entries) {
+  const blocks = [];
+  for (const item of entries) {
+    const data = Buffer.isBuffer(item.data) ? item.data : Buffer.from(item.data ?? '', 'utf8');
+    const isDir = item.isDir === true || item.name.endsWith('/');
+    const hdr = Buffer.alloc(512, 0);
+    Buffer.from(item.name, 'utf8').copy(hdr, 0, 0, 100);
+    Buffer.from(isDir ? '0000755\0' : '0000644\0', 'ascii').copy(hdr, 100);
+    Buffer.from('0000000\0', 'ascii').copy(hdr, 108);
+    Buffer.from('0000000\0', 'ascii').copy(hdr, 116);
+    Buffer.from(`${(isDir ? 0 : data.length).toString(8).padStart(11, '0')}\0`, 'ascii').copy(hdr, 124);
+    Buffer.from(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`, 'ascii').copy(hdr, 136);
+    hdr.fill(0x20, 148, 156); // checksum placeholder
+    hdr[156] = isDir ? 0x35 : 0x30; // '5' or '0'
+    Buffer.from('ustar\0', 'ascii').copy(hdr, 257);
+    Buffer.from('00', 'ascii').copy(hdr, 263);
+
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i];
+    Buffer.from(`${sum.toString(8).padStart(6, '0')}\0 `, 'ascii').copy(hdr, 148);
+    blocks.push(hdr);
+
+    if (!isDir && data.length > 0) {
+      blocks.push(data);
+      const rem = data.length % 512;
+      if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return Buffer.concat(blocks);
+}
+
+function rawReq(port, path, { method = 'GET', cookie = 'dsh-auth=ok' } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({
+      host: '127.0.0.1',
+      port,
+      path: `${PREFIX}${path}`,
+      method,
+      headers: { cookie },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const body = Buffer.concat(chunks);
+        let json = null;
+        if ((res.headers['content-type'] || '').includes('application/json')) {
+          json = JSON.parse(body.toString('utf8'));
+        }
+        resolve({ status: res.statusCode, headers: res.headers, body, json });
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('archive-inspector lists and extracts ZIP, TAR, TAR.GZ, GZIP and enforces zip-slip & bomb caps', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbridge-arch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 1. ZIP (STORED + DEFLATE + UTF-8 + zip-slip entry)
+  const zipPath = join(dir, 'sample.zip');
+  const zipBuf = buildZip([
+    { name: 'docs/', data: '', deflate: false },
+    { name: 'docs/说明.md', data: '# 你好 GrassBag\n\n支持压缩包内联预览。', deflate: true },
+    { name: 'hello.txt', data: 'plain stored entry', deflate: false },
+    { name: '../evil.txt', data: 'should-be-filtered', deflate: false },
+  ]);
+  writeFileSync(zipPath, zipBuf);
+
+  const zipListing = await listArchiveFile(zipPath);
+  assert.equal(zipListing.format, 'zip');
+  const zipPaths = zipListing.entries.map((e) => e.path);
+  assert.ok(zipPaths.includes('docs/说明.md'));
+  assert.ok(zipPaths.includes('hello.txt'));
+  assert.ok(!zipPaths.some((p) => p.includes('evil.txt')));
+
+  const mdExtracted = await readArchiveEntry(zipPath, 'docs/说明.md');
+  assert.equal(mdExtracted.bytes.toString('utf8'), '# 你好 GrassBag\n\n支持压缩包内联预览。');
+  const storedExtracted = await readArchiveEntry(zipPath, 'hello.txt');
+  assert.equal(storedExtracted.bytes.toString('utf8'), 'plain stored entry');
+
+  // Zip-slip rejection
+  await assert.rejects(
+    () => readArchiveEntry(zipPath, '../evil.txt'),
+    (err) => err && err.status === 400,
+  );
+
+  // Zip-bomb streaming cap
+  const bombZipPath = join(dir, 'bomb.zip');
+  writeFileSync(bombZipPath, buildZip([
+    { name: 'huge.txt', data: Buffer.alloc(64 * 1024, 0x41), deflate: true },
+  ]));
+  await assert.rejects(
+    () => readArchiveEntry(bombZipPath, 'huge.txt', { maxBytes: 4096 }),
+    (err) => err && err.status === 413,
+  );
+
+  // 2. TAR + TAR.GZ
+  const tarBuf = buildTar([
+    { name: 'web/', isDir: true },
+    { name: 'web/index.html', data: '<h1>TAR OK</h1>' },
+  ]);
+  const tarPath = join(dir, 'bundle.tar');
+  const tgzPath = join(dir, 'bundle.tar.gz');
+  writeFileSync(tarPath, tarBuf);
+  writeFileSync(tgzPath, gzipSync(tarBuf));
+
+  const tarList = await listArchiveFile(tarPath);
+  assert.equal(tarList.format, 'tar');
+  assert.ok(tarList.entries.some((e) => e.path === 'web/index.html'));
+  const tarHtml = await readArchiveEntry(tarPath, 'web/index.html');
+  assert.equal(tarHtml.bytes.toString('utf8'), '<h1>TAR OK</h1>');
+
+  const tgzList = await listArchiveFile(tgzPath);
+  assert.equal(tgzList.format, 'tar.gz');
+  assert.ok(tgzList.entries.some((e) => e.path === 'web/index.html'));
+  const tgzHtml = await readArchiveEntry(tgzPath, 'web/index.html');
+  assert.equal(tgzHtml.bytes.toString('utf8'), '<h1>TAR OK</h1>');
+
+  // 3. Standalone GZIP
+  const gzPath = join(dir, 'app.log.gz');
+  writeFileSync(gzPath, gzipSync(Buffer.from('2026-12-04 INFO ready\n', 'utf8')));
+  const gzList = await listArchiveFile(gzPath);
+  assert.equal(gzList.format, 'gzip');
+  assert.equal(gzList.entries.length, 1);
+  assert.equal(gzList.entries[0].path, 'app.log');
+  const gzData = await readArchiveEntry(gzPath, 'app.log');
+  assert.equal(gzData.bytes.toString('utf8'), '2026-12-04 INFO ready\n');
+});
+
+test('workspace endpoints handle UTF-16 BOM text, >2MB streamed pagination, archive list/entry, and non-image chat attachment stream', async (t) => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'gbridge-ws-preview-'));
+  const outsideDir = mkdtempSync(join(tmpdir(), 'gbridge-ws-outside-'));
+  t.after(() => {
+    rmSync(wsDir, { recursive: true, force: true });
+    rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  // UTF-16 LE BOM text file
+  const utf16Le = Buffer.concat([
+    Buffer.from([0xff, 0xfe]),
+    Buffer.from('Hello UTF-16\n第二行测试\n', 'utf16le'),
+  ]);
+  writeFileSync(join(wsDir, 'windows-note.txt'), utf16Le);
+
+  // > 2MB log file to verify streaming pagination without HTTP 413
+  const bigLines = [];
+  for (let i = 1; i <= 26000; i++) {
+    bigLines.push(`2026-12-04T00:00:00Z INFO line=${i} payload=${'x'.repeat(68)}`);
+  }
+  writeFileSync(join(wsDir, 'large.log'), bigLines.join('\n') + '\n', 'utf8');
+
+  // ZIP inside workspace & secret ZIP outside workspace
+  const archiveBytes = buildZip([
+    { name: 'src/index.html', data: '<!doctype html><title>Demo</title><h1>Hi</h1>', deflate: true },
+  ]);
+  writeFileSync(join(wsDir, 'release.zip'), archiveBytes);
+  writeFileSync(join(outsideDir, 'secret.zip'), archiveBytes);
+
+  const gw = {
+    claimsEndpoint: (ep) => ep === 'session/page' || ep === 'session/attachment',
+    collectSrcClaims: () => ['session/page', 'session/attachment'],
+    operatorPeer: () => ({ id: 'op' }),
+    async dispatchRpc(endpoint, payload) {
+      if (endpoint === 'session/attachment') {
+        // Simulate DSH 0.2.2-rc.5 refusing non-image attachment via session/attachment
+        return { ok: false, error: { code: 'session/attachment-not-image', message: 'Not an image' } };
+      }
+      if (endpoint === 'session/page') {
+        return {
+          ok: true,
+          value: {
+            records: [
+              {
+                type: 'event',
+                event: {
+                  type: 'user/message',
+                  data: {
+                    content: [
+                      {
+                        type: 'file',
+                        attachment: {
+                          attachmentId: 'att-zip-1',
+                          filename: 'release.zip',
+                          mediaType: 'application/zip',
+                          bytes: archiveBytes.length,
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        };
+      }
+      return { ok: false, error: { code: 'unsupported', message: endpoint } };
+    },
+  };
+
+  const ctx = {
+    get: (k) => ({
+      typertGateway: gw,
+      typert: { local: { list: () => [] } },
+      connection: { admit: () => ({ peer: { id: 'op' } }) },
+      webServer: { host: '127.0.0.1', port: 3080 },
+      workspaceRegistry: {
+        list: () => [{ id: 'ws-1', path: wsDir, title: 'Preview WS', sessionIds: ['s1'] }],
+      },
+      attachments: {
+        readFileStream(ref) {
+          assert.equal(ref.attachmentId, 'att-zip-1');
+          return Readable.from([archiveBytes]);
+        },
+      },
+    })[k],
+    logger: { warn: () => {} },
+  };
+
+  const core = createGbridgeCore(ctx, { bootId: 'boot-preview-test' });
+  const server = createServer((req, res) => core.handleHttp(req, res, { mode: 'webServer' }));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  t.after(() => { core.dispose(); server.closeAllConnections?.(); server.close(); });
+
+  const encWs = 'ws-1';
+
+  // 1. UTF-16 LE BOM decoded cleanly as text (not binary!)
+  const utf16Res = await rawReq(port, `/workspaces/${encWs}/files/read?path=windows-note.txt`);
+  assert.equal(utf16Res.status, 200);
+  assert.ok(!utf16Res.json.file.binary);
+  assert.ok(utf16Res.json.file.text.includes('Hello UTF-16'));
+  assert.ok(utf16Res.json.file.text.includes('第二行测试'));
+
+  // 2. Large (>2MB) log file streams paginated window without 413
+  const bigRes = await rawReq(port, `/workspaces/${encWs}/files/read?path=large.log&offset=1001&limit=50`);
+  assert.equal(bigRes.status, 200);
+  assert.ok(!bigRes.json.file.binary);
+  assert.equal(bigRes.json.file.eof, false);
+  assert.equal(bigRes.json.file.lines, 50);
+  assert.ok(bigRes.json.file.bytes > 2 * 1024 * 1024);
+  assert.ok(bigRes.json.file.text.includes('line=1001'));
+  assert.ok(bigRes.json.file.text.includes('line=1050'));
+
+  // 3. Archive list & entry extraction
+  const listRes = await rawReq(port, `/workspaces/${encWs}/files/archive/list?path=release.zip`);
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.json.archive.format, 'zip');
+  assert.equal(listRes.json.archive.entries.length, 1);
+  assert.equal(listRes.json.archive.entries[0].path, 'src/index.html');
+
+  const entryRes = await rawReq(
+    port,
+    `/workspaces/${encWs}/files/archive/entry?path=release.zip&entry=${encodeURIComponent('src/index.html')}`,
+  );
+  assert.equal(entryRes.status, 200);
+  assert.equal(entryRes.body.toString('utf8'), '<!doctype html><title>Demo</title><h1>Hi</h1>');
+
+  // 4. Workspace root confinement on archive endpoints
+  const escapeRes = await rawReq(
+    port,
+    `/workspaces/${encWs}/files/archive/list?path=${encodeURIComponent('../' + outsideDir.split('/').pop() + '/secret.zip')}`,
+  );
+  assert.equal(escapeRes.status, 403);
+
+  // 5. Non-image chat attachment streaming fallback via verified session/page ref + ctx.attachments.readFileStream
+  const attRes = await rawReq(port, `/attachments/att-zip-1?sessionId=s1`);
+  assert.equal(attRes.status, 200);
+  assert.equal(attRes.headers['content-type'], 'application/zip');
+  assert.equal(Buffer.compare(attRes.body, archiveBytes), 0);
+});

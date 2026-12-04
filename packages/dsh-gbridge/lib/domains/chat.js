@@ -1,4 +1,15 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  lstatSync,
+  readdirSync,
+  readlinkSync,
+  renameSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import {
   DEFAULT_MAX_UPLOAD_BYTES,
   GbridgeError,
@@ -8,7 +19,180 @@ import {
   sendJson,
 } from '../http-util.js';
 import { ensureExplicitWorkspaceForPath, readWorkspaceRegistrySnapshot } from './workspace.js';
+import {
+  InboxSpliceTracker,
+  extractQueueFromInboxProjection,
+  readLiveSessionQueue,
+} from '../inbox-queue.js';
 import { logSuppressed } from '../diagnostics.js';
+
+function isAttachmentWriteFailedError(err) {
+  if (!err || typeof err !== 'object') return false;
+  const details = err.details && typeof err.details === 'object' ? err.details : null;
+  const upDetails = details?.upstreamDetails && typeof details.upstreamDetails === 'object'
+    ? details.upstreamDetails
+    : null;
+  if (upDetails?.reason === 'ATTACHMENT_WRITE_FAILED' || details?.reason === 'ATTACHMENT_WRITE_FAILED') {
+    return true;
+  }
+  return /Unable to persist attachment/i.test(String(err.message || ''));
+}
+
+function repairSingleAttachmentSymlink(entryPath, dshHome, attRootResolved, logger = null) {
+  let lst;
+  try {
+    lst = lstatSync(entryPath);
+  } catch {
+    return false;
+  }
+  if (!lst.isSymbolicLink()) return false;
+  let rawTarget;
+  try {
+    rawTarget = readlinkSync(entryPath);
+  } catch {
+    return false;
+  }
+  let targetBroken = false;
+  try {
+    statSync(entryPath);
+  } catch {
+    targetBroken = true;
+  }
+  const isLegacyGuestRootLink = rawTarget.startsWith('/root/.dsh/attachments/v1/');
+  if (!targetBroken && !isLegacyGuestRootLink) return false;
+
+  if (isLegacyGuestRootLink) {
+    const suffix = rawTarget.slice('/root/.dsh/'.length);
+    const mapped = resolve(dshHome, suffix);
+    const insideAttRoot = mapped === attRootResolved || mapped.startsWith(`${attRootResolved}${sep}`);
+    if (insideAttRoot) {
+      let targetIsFile = false;
+      try {
+        targetIsFile = lstatSync(mapped).isFile();
+      } catch (err) {
+        logSuppressed(logger, 'attachment-repair', err, { level: 'debug', detail: `stat mapped target ${mapped}` });
+      }
+      if (targetIsFile) {
+        const relTarget = relative(dirname(entryPath), mapped);
+        if (relTarget && !relTarget.startsWith(sep)) {
+          const tmpPath = join(dirname(entryPath), `.repair-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+          try {
+            symlinkSync(relTarget, tmpPath);
+            renameSync(tmpPath, entryPath);
+            return true;
+          } catch (renameErr) {
+            logSuppressed(logger, 'attachment-repair', renameErr, { level: 'debug', detail: 'atomic symlink rename failed, trying unlink+symlink' });
+            try {
+              unlinkSync(tmpPath);
+            } catch (cleanupErr) {
+              logSuppressed(logger, 'attachment-repair', cleanupErr, { level: 'debug', detail: 'cleanup temp symlink failed' });
+            }
+            try {
+              unlinkSync(entryPath);
+              symlinkSync(relTarget, entryPath);
+              return true;
+            } catch (fallbackErr) {
+              logSuppressed(logger, 'attachment-repair', fallbackErr, { level: 'debug', detail: 'fallback symlink rewrite failed' });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (targetBroken) {
+    try {
+      unlinkSync(entryPath);
+      return true;
+    } catch (unlinkErr) {
+      logSuppressed(logger, 'attachment-repair', unlinkErr, { level: 'debug', detail: `unlink dangling attachment symlink ${entryPath}` });
+    }
+  }
+  return false;
+}
+
+export function repairBrokenAttachmentSymlinksForDigest(dshHome, sha256, logger = null) {
+  if (!dshHome || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(sha256)) return 0;
+  const hex = sha256.toLowerCase();
+  const attRoot = resolve(dshHome, 'attachments', 'v1');
+  let repaired = 0;
+
+  const objPath = join(attRoot, 'file-objects', hex.slice(0, 2), hex);
+  if (repairSingleAttachmentSymlink(objPath, dshHome, attRoot, logger)) repaired++;
+
+  const filesDir = join(attRoot, 'files', hex.slice(0, 2), hex);
+  let names = [];
+  try {
+    names = readdirSync(filesDir);
+  } catch (err) {
+    logSuppressed(logger, 'attachment-repair', err, { level: 'debug', detail: `readdir ${filesDir}` });
+  }
+  for (const name of names) {
+    if (repairSingleAttachmentSymlink(join(filesDir, name), dshHome, attRoot, logger)) repaired++;
+  }
+  return repaired;
+}
+
+export function repairAllBrokenAttachmentSymlinks(dshHome, logger = null) {
+  if (!dshHome) return 0;
+  const attRoot = resolve(dshHome, 'attachments', 'v1');
+  let repaired = 0;
+  const stack = [];
+  for (const sub of ['file-objects', 'files']) {
+    const dir = join(attRoot, sub);
+    try {
+      if (lstatSync(dir).isDirectory()) stack.push({ dir, depth: 0 });
+    } catch (err) {
+      logSuppressed(logger, 'attachment-repair', err, { level: 'debug', detail: `lstat ${dir}` });
+    }
+  }
+  while (stack.length > 0) {
+    const { dir, depth } = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      const full = join(dir, name);
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        if (depth < 4) stack.push({ dir: full, depth: depth + 1 });
+        continue;
+      }
+      if (st.isSymbolicLink() && repairSingleAttachmentSymlink(full, dshHome, attRoot, logger)) {
+        repaired++;
+      }
+    }
+  }
+  return repaired;
+}
+
+async function callFileUploadWithRepair(gateway, { agentId, request, rawBytes, peer, logger }) {
+  try {
+    return await gateway.call('fileUploads/upload', { agentId, request }, { peer });
+  } catch (err) {
+    if (!isAttachmentWriteFailedError(err)) throw err;
+    const buf = Buffer.isBuffer(rawBytes)
+      ? rawBytes
+      : (typeof request?.data === 'string' && request.data.length > 0
+        ? Buffer.from(request.data, 'base64')
+        : null);
+    if (!buf) throw err;
+    const sha256 = createHash('sha256').update(buf).digest('hex');
+    const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+    const repaired = repairBrokenAttachmentSymlinksForDigest(dshHome, sha256, logger);
+    if (repaired <= 0) throw err;
+    logger?.warn?.(`[gbridge] repaired ${repaired} broken attachment symlink(s) for ${sha256.slice(0, 12)}, retrying upload`);
+    return await gateway.call('fileUploads/upload', { agentId, request }, { peer });
+  }
+}
 
 function usesAddressEnvelope(gateway, endpoint) {
   try {
@@ -71,6 +255,77 @@ function sanitizeSessionTitle(rawTitle, cwd) {
   return str.length > 72 ? `${str.slice(0, 71)}…` : str;
 }
 
+export function buildSessionsListData({ rawSessions = [], wsSnap = null, workspaceId = null, includeArchived = false } = {}) {
+  const safeSnap = wsSnap ?? { workspaces: [], archivedSessionIds: [], pinnedSessionIds: [] };
+  const sessionToWs = new Map();
+  for (const w of safeSnap.workspaces ?? []) {
+    if (!w.workspaceId) continue;
+    for (const sid of w.sessionIds ?? []) {
+      sessionToWs.set(String(sid), { workspaceId: w.workspaceId, workspaceName: w.name });
+    }
+  }
+  const archivedSet = new Set(safeSnap.archivedSessionIds ?? []);
+  const pinnedSet = new Set(safeSnap.pinnedSessionIds ?? []);
+
+  let sessions = rawSessions.map((s) => {
+    if (!s || typeof s !== 'object') return s;
+    const sid = String(s.sessionId ?? s.id ?? '');
+    const membership = sessionToWs.get(sid);
+    const rawProjTitle = s.projections?.values?.title ?? s.projections?.title ?? s.title ?? s.name;
+    const rawCwd = s.cwd ?? s.projections?.values?.workingDirectory ?? s.projections?.workingDirectory;
+    const cleanTitle = sanitizeSessionTitle(rawProjTitle, rawCwd);
+    return {
+      ...s,
+      ...(cleanTitle ? { title: cleanTitle } : {}),
+      ...(membership ? { workspaceId: membership.workspaceId, workspaceName: membership.workspaceName } : {}),
+      archived: Boolean(s.archived || archivedSet.has(sid)),
+      pinned: Boolean(s.pinned || pinnedSet.has(sid)),
+    };
+  });
+  if (workspaceId) {
+    sessions = sessions.filter((s) => s && (s.workspaceId === workspaceId || s.cwd === workspaceId));
+  }
+  if (!includeArchived) {
+    sessions = sessions.filter((s) => !s?.archived);
+  }
+  return sessions;
+}
+
+async function resolveAuthoritativeQueue(ctx, gateway, sessionId, peer, fallbackProjections = null) {
+  const fast = readLiveSessionQueue(ctx, sessionId, fallbackProjections);
+  if (fast !== null) return fast;
+  if (gateway?.has?.('session/projections')) {
+    const proj = await gateway.call('session/projections', { sessionId }, { peer }).catch(() => null);
+    const extracted = extractQueueFromInboxProjection(proj?.values?.inbox ?? proj?.inbox ?? null);
+    if (extracted !== null) return extracted;
+  }
+  return null;
+}
+
+async function drainPendingUserQueue(ctx, gateway, sessionId, peer) {
+  const pending = await resolveAuthoritativeQueue(ctx, gateway, sessionId, peer);
+  let removedCount = 0;
+  if (Array.isArray(pending) && pending.length > 0 && gateway?.has?.('session/updateQueue')) {
+    for (const item of pending) {
+      if (!item?.id) continue;
+      try {
+        await gateway.call('session/updateQueue', {
+          request: {
+            sessionId,
+            itemId: String(item.id),
+            action: { kind: 'remove' },
+          },
+        }, { peer });
+        removedCount += 1;
+      } catch {
+        // Item may have just been claimed by DSH concurrently; continue draining remaining items.
+      }
+    }
+  }
+  const remaining = await resolveAuthoritativeQueue(ctx, gateway, sessionId, peer);
+  return { removedCount, queue: remaining };
+}
+
 export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, normalizer, waitForLegacyImageRepair }) {
   // ---------------- Sessions ----------------
   router.get('/sessions', async (_req, res, { searchParams, peer }) => {
@@ -88,39 +343,12 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     const rawSessions = Array.isArray(raw)
       ? raw
       : (Array.isArray(raw?.items) ? raw.items : (Array.isArray(raw?.sessions) ? raw.sessions : []));
-
-    const sessionToWs = new Map();
-    for (const w of wsSnap.workspaces) {
-      if (!w.workspaceId) continue;
-      for (const sid of w.sessionIds ?? []) {
-        sessionToWs.set(String(sid), { workspaceId: w.workspaceId, workspaceName: w.name });
-      }
-    }
-    const archivedSet = new Set(wsSnap.archivedSessionIds);
-    const pinnedSet = new Set(wsSnap.pinnedSessionIds);
-
-    let sessions = rawSessions.map((s) => {
-      if (!s || typeof s !== 'object') return s;
-      const sid = String(s.sessionId ?? s.id ?? '');
-      const membership = sessionToWs.get(sid);
-      const rawProjTitle = s.projections?.values?.title ?? s.projections?.title ?? s.title ?? s.name;
-      const rawCwd = s.cwd ?? s.projections?.values?.workingDirectory ?? s.projections?.workingDirectory;
-      const cleanTitle = sanitizeSessionTitle(rawProjTitle, rawCwd);
-      return {
-        ...s,
-        ...(cleanTitle ? { title: cleanTitle } : {}),
-        ...(membership ? { workspaceId: membership.workspaceId, workspaceName: membership.workspaceName } : {}),
-        archived: Boolean(s.archived || archivedSet.has(sid)),
-        pinned: Boolean(s.pinned || pinnedSet.has(sid)),
-      };
+    const sessions = buildSessionsListData({
+      rawSessions,
+      wsSnap,
+      workspaceId: searchParams.get('workspaceId') || null,
+      includeArchived: searchParams.get('includeArchived') === 'true',
     });
-    const filterWsId = searchParams.get('workspaceId');
-    if (filterWsId) {
-      sessions = sessions.filter((s) => s && (s.workspaceId === filterWsId || s.cwd === filterWsId));
-    }
-    if (searchParams.get('includeArchived') !== 'true') {
-      sessions = sessions.filter((s) => !s?.archived);
-    }
     sendJson(res, 200, { v: 1, sessions });
   }, { domain: 'chat' });
 
@@ -319,12 +547,21 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     const oldestSeq = turns.length > 0 && typeof turns[0].seqStart === 'number' && turns[0].seqStart > 0
       ? turns[0].seqStart
       : rawOldestSeq;
+    let queue = readLiveSessionQueue(ctx, params.id, projections);
+    if (queue === null && rawEvents.length > 0) {
+      const tracker = new InboxSpliceTracker();
+      tracker.resetFromEvents(rawEvents);
+      if (tracker.hasObservedInbox) {
+        queue = tracker.getQueue();
+      }
+    }
     sendJson(res, 200, {
       v: 1,
       sessionId: params.id,
       turns,
       hasMore: Boolean(page?.hasMore ?? page?.nextCursor),
       nextCursor: page?.nextCursor ?? (page?.hasMore && oldestSeq != null ? String(oldestSeq) : null),
+      ...(queue !== null ? { queue } : {}),
       ...(projections ? { projections } : {}),
     });
   }, { domain: 'chat' });
@@ -360,8 +597,16 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     // Allow inline base64 images up to 16 MiB so phone camera/screenshot attachments never hit HTTP 413!
     const body = await readJsonBody(req, Math.max(DEFAULT_MAX_UPLOAD_BYTES, 16 * 1024 * 1024));
     const mode = body.mode || 'auto'; // auto | steer | queue | interrupt
-    if (mode === 'interrupt' && gateway.has('session/cancel')) {
-      await gateway.call('session/cancel', { sessionId: params.id }, { peer }).catch(() => {});
+    if (mode === 'interrupt') {
+      // DSH `session/cancel` retains pending inbox items (`keepInbox: true`). Drain pending
+      // user queue items BEFORE cancelling so stale queued prompts never jump ahead of the
+      // interrupt prompt when the agent wakes after abort!
+      if (body.clearQueue !== false) {
+        await drainPendingUserQueue(ctx, gateway, params.id, peer).catch(() => {});
+      }
+      if (gateway.has('session/cancel')) {
+        await gateway.call('session/cancel', { sessionId: params.id }, { peer }).catch(() => {});
+      }
     }
     let promptArgs;
     if (usesContentPromptEnvelope(gateway)) {
@@ -428,6 +673,9 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       promptArgs = {
         requestId: body.clientRequestId || body.requestId || randomUUID(),
         sessionId: params.id,
+        // After `drainPendingUserQueue` + `session/cancel`, DSH's `wakingAfterAbort` automatically
+        // routes `steer` to a clean fresh next turn once abort settles (and falls back to step-level
+        // steering if the turn wasn't abortable).
         mode: (mode === 'steer' || mode === 'interrupt') ? 'steer' : 'queue',
         content,
         ...(body.clientTimeZone ? { clientTimeZone: body.clientTimeZone } : {}),
@@ -444,11 +692,36 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       };
     }
     const result = await gateway.call('session/prompt', promptArgs, { peer });
-    sendJson(res, 200, { v: 1, result });
+    const wantQueueLookup = mode === 'steer' || mode === 'queue' || mode === 'interrupt';
+    const queue = wantQueueLookup
+      ? await resolveAuthoritativeQueue(ctx, gateway, params.id, peer)
+      : readLiveSessionQueue(ctx, params.id, null);
+    const reqId = promptArgs.requestId ? String(promptArgs.requestId) : null;
+    const matchedItem = (Array.isArray(queue) && reqId)
+      ? (queue.find((q) => q.rpcId === reqId) ?? null)
+      : null;
+    sendJson(res, 200, {
+      v: 1,
+      result,
+      ...(matchedItem ? { itemId: matchedItem.id, placement: matchedItem.mode } : {}),
+      ...(queue !== null ? { queue } : {}),
+    });
   }, { domain: 'chat' });
 
   router.patch('/sessions/:id/queue', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req);
+    const rawActionKind = typeof body.action === 'string'
+      ? body.action
+      : (typeof body.action?.kind === 'string' ? body.action.kind : '');
+    if (rawActionKind === 'clear') {
+      const { removedCount, queue } = await drainPendingUserQueue(ctx, gateway, params.id, peer);
+      sendJson(res, 200, {
+        v: 1,
+        result: { accepted: true, removedCount },
+        ...(queue !== null ? { queue } : {}),
+      });
+      return;
+    }
     let action = body.action;
     if (typeof action === 'string') {
       if (action === 'edit') {
@@ -459,8 +732,9 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
             : [{ type: 'text', text: String(body.text ?? '') }],
         };
       } else {
-        // DSH session/updateQueue Zod enum accepts 'edit' | 'remove' | 'steer' (not 'promote').
-        action = { kind: action === 'promote' ? 'steer' : action };
+        // DSH session/updateQueue Zod enum accepts 'edit' | 'remove' | 'steer' (not 'promote' / 'delete').
+        const kind = action === 'promote' ? 'steer' : (action === 'delete' ? 'remove' : action);
+        action = { kind };
       }
     }
     const reqPayload = body.request && typeof body.request === 'object'
@@ -471,12 +745,28 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
           action,
         };
     const result = await gateway.call('session/updateQueue', { request: reqPayload }, { peer });
-    sendJson(res, 200, { v: 1, result });
+    const queue = await resolveAuthoritativeQueue(ctx, gateway, params.id, peer);
+    sendJson(res, 200, {
+      v: 1,
+      result,
+      ...(queue !== null ? { queue } : {}),
+    });
   }, { domain: 'chat' });
 
-  router.post('/sessions/:id/cancel', async (_req, res, { params, peer }) => {
+  router.post('/sessions/:id/cancel', async (req, res, { params, peer }) => {
+    const body = await readJsonBody(req).catch(() => ({}));
+    let clearedQueue = null;
+    if (body.clearQueue === true) {
+      const drained = await drainPendingUserQueue(ctx, gateway, params.id, peer).catch(() => null);
+      clearedQueue = drained?.queue ?? null;
+    }
     const result = await gateway.call('session/cancel', { sessionId: params.id }, { peer });
-    sendJson(res, 200, { v: 1, result });
+    const queue = clearedQueue ?? readLiveSessionQueue(ctx, params.id, null);
+    sendJson(res, 200, {
+      v: 1,
+      result,
+      ...(queue !== null ? { queue } : {}),
+    });
   }, { domain: 'chat' });
 
   router.post('/sessions/:id/fork', async (req, res, { params, peer }) => {
@@ -778,10 +1068,12 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
             data: String(body.data ?? ''),
             ...(body.filename || body.name ? { name: String(body.filename ?? body.name) } : {}),
           };
-      const result = await gateway.call('fileUploads/upload', {
+      const result = await callFileUploadWithRepair(gateway, {
         agentId: String(agentId),
         request: uploadReq,
-      }, { peer });
+        peer,
+        logger: ctx?.logger,
+      });
       sendJson(res, 200, {
         v: 1,
         upload: result,
@@ -795,13 +1087,16 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     if (!sessionId) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'query param sessionId is required for binary upload');
     }
-    const result = await gateway.call('fileUploads/upload', {
+    const result = await callFileUploadWithRepair(gateway, {
       agentId: String(sessionId),
       request: {
         data: raw.toString('base64'),
         name: filename,
       },
-    }, { peer });
+      rawBytes: raw,
+      peer,
+      logger: ctx?.logger,
+    });
     sendJson(res, 200, {
       v: 1,
       upload: result,
@@ -839,12 +1134,14 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       ...(width > 0 ? { width } : {}),
       ...(height > 0 ? { height } : {}),
     };
-    if (usesReqEnvelope && sessionId && bytes <= 0 && gateway.has('session/page')) {
+    let verifiedSessionFileRef = null;
+    const lookupSessionRef = async () => {
+      if (!sessionId || !gateway.has('session/page')) return null;
       try {
         const isModernPage = usesAddressEnvelope(gateway, 'session/page');
         const pageArgs = isModernPage
-          ? { address: { kind: 'session', sessionId }, maxMessages: 120 }
-          : { sessionId, limit: 120 };
+          ? { address: { kind: 'session', sessionId }, maxMessages: 160 }
+          : { sessionId, limit: 160 };
         const page = await gateway.call('session/page', pageArgs, { peer });
         const events = Array.isArray(page) ? page : (page?.records ?? page?.events ?? page?.items ?? []);
         for (const rawEv of events) {
@@ -855,18 +1152,67 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
             const att = p?.attachment ?? (p?.attachmentId ? p : null);
             if (att && String(att.attachmentId) === params.id) {
               attachmentObj = { ...attachmentObj, ...att };
-              break;
+              if (p?.type === 'file' || !String(att.mediaType || mediaType).startsWith('image/')) {
+                verifiedSessionFileRef = att;
+              }
+              return { partType: p?.type || '', ref: att };
             }
           }
         }
       } catch (err) {
         logSuppressed(ctx?.logger, 'chat', err, { level: 'debug', detail: `attachment metadata lookup failed for ${params.id}` });
       }
+      return null;
+    };
+    if (usesReqEnvelope && sessionId && bytes <= 0) {
+      await lookupSessionRef();
+    }
+    const readNonImageFromAttachmentsStore = async (ref) => {
+      const attSvc = typeof ctx?.get === 'function' ? (ctx.get('attachments') ?? ctx.attachments) : ctx?.attachments;
+      if (!attSvc || typeof attSvc.readFileStream !== 'function' || !ref) return null;
+      const MAX_PREVIEW_BYTES = 16 * 1024 * 1024;
+      const chunks = [];
+      let total = 0;
+      for await (const chunk of attSvc.readFileStream(ref)) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.length;
+        if (total > MAX_PREVIEW_BYTES) {
+          throw new GbridgeError(413, 'gbridge/file_too_large', 'attachment exceeds 16MB preview cap');
+        }
+        chunks.push(buf);
+      }
+      return Buffer.concat(chunks, total);
+    };
+    if (verifiedSessionFileRef) {
+      const fileBuf = await readNonImageFromAttachmentsStore(verifiedSessionFileRef).catch(() => null);
+      if (fileBuf) {
+        sendBinary(res, 200, fileBuf, verifiedSessionFileRef.mediaType || attachmentObj.mediaType || mediaType);
+        return;
+      }
     }
     const callArgs = usesReqEnvelope
       ? { request: { sessionId, attachment: attachmentObj } }
       : { attachmentId: params.id, ...(sessionId ? { sessionId } : {}) };
-    const result = await gateway.call('session/attachment', callArgs, { peer });
+    let result;
+    try {
+      result = await gateway.call('session/attachment', callArgs, { peer });
+    } catch (err) {
+      // DSH `session/attachment` only serves images (`referencedImage`). For authorized non-image
+      // file attachments (`.zip`, `.html`, `.md`, `.txt`, `.pdf`, `.docx`, etc.), verify session
+      // ownership via `session/page` and stream verbatim bytes from `ctx.attachments.readFileStream`.
+      if (sessionId) {
+        const looked = verifiedSessionFileRef ? { ref: verifiedSessionFileRef } : await lookupSessionRef();
+        const ref = verifiedSessionFileRef ?? looked?.ref ?? null;
+        if (ref) {
+          const fileBuf = await readNonImageFromAttachmentsStore(ref);
+          if (fileBuf) {
+            sendBinary(res, 200, fileBuf, ref.mediaType || attachmentObj.mediaType || mediaType);
+            return;
+          }
+        }
+      }
+      throw err;
+    }
     let rawBuf = null;
     if (Buffer.isBuffer(result)) {
       rawBuf = result;

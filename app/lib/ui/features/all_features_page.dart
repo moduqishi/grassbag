@@ -10,6 +10,7 @@ import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 import 'jobs_page.dart';
 import 'plugins_center_page.dart';
+import 'presets_manager_page.dart';
 import 'schedules_page.dart';
 import 'sdui_extensions_page.dart';
 import 'subagents_page.dart';
@@ -80,6 +81,7 @@ class AllFeaturesPage extends ConsumerWidget {
           glassTier: s.glassTier,
           hostsCount: s.hosts.length,
           pluginsCount: s.plugins.length,
+          presetsCount: s.presets.length,
           subagentsCount: s.subagents.length,
           schedulesCount: s.schedules.length,
           activeScheduleCount: s.activeScheduleCount,
@@ -227,15 +229,28 @@ class AllFeaturesPage extends ConsumerWidget {
             icon: CupertinoIcons.square_stack_3d_up_fill,
             color: t.ok,
             title: '插件与市场',
-            subtitle: pluginsSupported ? '市场安装与动态扩展能力' : '当前主机未开放插件管理',
+            subtitle: pluginsSupported ? '详情、有界面插件与市场安装' : '当前主机未开放插件管理',
             badgeText: !pluginsSupported
                 ? '不可用'
-                : (state.plugins.isNotEmpty ? '${state.plugins.length} 已装' : null),
+                : (state.plugins.where((p) => !p.isHiddenCore && p.installed).isNotEmpty
+                    ? '${state.plugins.where((p) => !p.isHiddenCore && p.installed).length} 已装'
+                    : null),
             badgeColor: !pluginsSupported ? t.text3 : t.ok,
             badgeBg: !pluginsSupported ? t.fill1 : t.okSoft,
             onTap: pluginsSupported
                 ? () => pushOrCall(onOpenPlugins, (_) => const PluginsCenterPage())
                 : () => notifyUnsupported('插件与市场', 'plugins'),
+          ),
+          _FeatureTileSpec(
+            icon: CupertinoIcons.sparkles,
+            color: t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E),
+            title: '预设管理',
+            subtitle: '本地 .zip/.yml/.md 导入、编辑与导出',
+            badgeText: state.presets.isNotEmpty ? '${state.presets.length} 预设' : null,
+            badgeColor: t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E),
+            badgeBg: (t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E))
+                .withValues(alpha: t.isDark ? 0.20 : 0.12),
+            onTap: () => pushOrCall(null, (_) => const PresetsManagerPage()),
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.clock_fill,

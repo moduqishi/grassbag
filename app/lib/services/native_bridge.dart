@@ -591,6 +591,8 @@ class GrassBagNativeBridge {
 
   Future<Map<String, dynamic>> restartLocalEngine() => _safeInvokeMap('runtime.restartEngine');
 
+  Future<Map<String, dynamic>> enableLocalWebUi() => _safeInvokeMap('runtime.enableLocalWebUi');
+
   Future<Map<String, dynamic>> cleanRuntimeCache() => _safeInvokeMap('runtime.cleanCache');
 
   Future<Map<String, dynamic>> rebuildContainer() => _safeInvokeMap('runtime.rebuildContainer');
@@ -1047,6 +1049,63 @@ class GrassBagNativeBridge {
 
   Future<void> shareText(String text) async {
     await _safeInvoke<bool>('device.shareText', {'text': text});
+  }
+
+  /// Opens PDF bytes with Android's built-in `PdfRenderer` (zero external native libs).
+  Future<({bool ok, String? docId, int pageCount, List<({int width, int height})> pages, String? error})>
+      openNativePdf(Uint8List bytes) async {
+    if (!isAndroidNative || bytes.isEmpty) {
+      return (ok: false, docId: null, pageCount: 0, pages: const <({int width, int height})>[], error: '当前平台不支持原生 PDF 渲染');
+    }
+    final res = await _safeInvoke<Map<Object?, Object?>>('pdf.open', {'bytes': bytes});
+    if (res == null || res['ok'] != true) {
+      return (
+        ok: false,
+        docId: null,
+        pageCount: 0,
+        pages: const <({int width, int height})>[],
+        error: res?['error']?.toString() ?? '无法解析 PDF 文档',
+      );
+    }
+    final rawPages = res['pages'];
+    final pages = <({int width, int height})>[
+      if (rawPages is List)
+        for (final p in rawPages)
+          if (p is Map)
+            (
+              width: (p['width'] as num?)?.toInt() ?? 595,
+              height: (p['height'] as num?)?.toInt() ?? 842,
+            ),
+    ];
+    return (
+      ok: true,
+      docId: res['docId']?.toString(),
+      pageCount: (res['pageCount'] as num?)?.toInt() ?? pages.length,
+      pages: pages,
+      error: null,
+    );
+  }
+
+  /// Renders a single PDF page to crisp PNG bytes via Android `PdfRenderer`.
+  Future<Uint8List?> renderNativePdfPage({
+    required String docId,
+    required int pageIndex,
+    int widthPx = 1080,
+  }) async {
+    if (!isAndroidNative || docId.isEmpty) return null;
+    final res = await _safeInvoke<Object?>('pdf.renderPage', {
+      'docId': docId,
+      'pageIndex': pageIndex,
+      'widthPx': widthPx,
+    });
+    if (res is Uint8List) return res;
+    if (res is List<int>) return Uint8List.fromList(res);
+    return null;
+  }
+
+  Future<void> closeNativePdf(String docId) async {
+    if (!isAndroidNative || docId.isEmpty) return;
+    await _safeInvoke<bool>('pdf.close', {'docId': docId});
   }
 
   /// Shares arbitrary bytes as a real named file via Android FileProvider (`ACTION_SEND`).

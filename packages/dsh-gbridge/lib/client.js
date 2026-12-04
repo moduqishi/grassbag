@@ -989,6 +989,143 @@ window.__ModuleLoader__.load({
           GrassBagGlyph
         );
       });
+
+      // 4. GrassBag Deep-Link Router for UI-bearing DSH plugins (`#gb-nav=<kind>:<target>`)
+      // Enables GrassBag mobile WebView to jump directly into any plugin's sidebar panel,
+      // plugin detail/config surface, plugins directory, or settings section.
+      var navServices = {
+        layout: null,
+        pluginNavigation: null,
+        settingsDialog: null,
+      };
+      var bindOptionalService = function (key) {
+        try {
+          if (ctx && typeof ctx.get === 'function' && ctx.get(key)) {
+            navServices[key] = ctx.get(key);
+          }
+          if (ctx && typeof ctx.inject === 'function') {
+            ctx.inject([key], function (subCtx) {
+              navServices[key] = subCtx && subCtx[key] ? subCtx[key] : (subCtx && typeof subCtx.get === 'function' ? subCtx.get(key) : null);
+            });
+          }
+        } catch (err) {
+          if (typeof console !== 'undefined' && console.debug) {
+            console.debug('[gbridge-client] optional service bind skipped:', key, err);
+          }
+        }
+      };
+      bindOptionalService('layout');
+      bindOptionalService('pluginNavigation');
+      bindOptionalService('settingsDialog');
+
+      var resolveService = function (key) {
+        if (navServices[key]) return navServices[key];
+        try {
+          if (ctx && typeof ctx.get === 'function') {
+            var svc = ctx.get(key);
+            if (svc) {
+              navServices[key] = svc;
+              return svc;
+            }
+          }
+        } catch (err) {
+          if (typeof console !== 'undefined' && console.debug) {
+            console.debug('[gbridge-client] service resolve error:', key, err);
+          }
+        }
+        return null;
+      };
+
+      var executeDeepNav = function (kind, target) {
+        var layout = resolveService('layout');
+        var pluginNav = resolveService('pluginNavigation');
+        var settingsDialog = resolveService('settingsDialog');
+        if (kind === 'plugin' && target) {
+          var acted = false;
+          if (layout && typeof layout.selectPanel === 'function') {
+            layout.selectPanel('plugins');
+            acted = true;
+          }
+          if (pluginNav && typeof pluginNav.openBundle === 'function') {
+            pluginNav.openBundle(target);
+            return true;
+          }
+          return acted && Boolean(pluginNav);
+        }
+        if (kind === 'plugins') {
+          if (layout && typeof layout.selectPanel === 'function') {
+            layout.selectPanel('plugins');
+          }
+          if (pluginNav && typeof pluginNav.openList === 'function') {
+            pluginNav.openList();
+            return true;
+          }
+          return Boolean(layout && typeof layout.selectPanel === 'function');
+        }
+        if (kind === 'panel' && target) {
+          if (layout && typeof layout.selectPanel === 'function') {
+            layout.selectPanel(target);
+            return true;
+          }
+          return false;
+        }
+        if (kind === 'settings') {
+          if (settingsDialog && typeof settingsDialog.open === 'function') {
+            settingsDialog.open(target || undefined);
+            return true;
+          }
+          if (layout && typeof layout.openSettings === 'function') {
+            layout.openSettings(target || undefined);
+            return true;
+          }
+          return false;
+        }
+        return false;
+      };
+
+      var scheduleDeepNav = function (kind, target) {
+        if (!kind) return false;
+        if (executeDeepNav(kind, target)) return true;
+        var attempts = 0;
+        var timer = setInterval(function () {
+          attempts += 1;
+          if (executeDeepNav(kind, target) || attempts >= 25) {
+            clearInterval(timer);
+          }
+        }, 160);
+        return true;
+      };
+
+      var parseAndRunHashNav = function () {
+        if (typeof window === 'undefined' || !window.location) return;
+        var hash = String(window.location.hash || '');
+        var m = /gb-nav=([^&#]+)/.exec(hash);
+        if (!m || !m[1]) return;
+        var raw = m[1];
+        var colon = raw.indexOf(':');
+        var kind = colon >= 0 ? decodeURIComponent(raw.slice(0, colon)) : decodeURIComponent(raw);
+        var target = colon >= 0 ? decodeURIComponent(raw.slice(colon + 1)) : '';
+        scheduleDeepNav(kind, target);
+      };
+
+      if (typeof window !== 'undefined') {
+        window.__GB_NAVIGATE__ = function (kind, target) {
+          return scheduleDeepNav(String(kind || ''), String(target || ''));
+        };
+        if (typeof window.addEventListener === 'function') {
+          window.addEventListener('hashchange', parseAndRunHashNav);
+        }
+        if (typeof setTimeout === 'function') {
+          setTimeout(parseAndRunHashNav, 60);
+        }
+        if (ctx && typeof ctx.on === 'function') {
+          ctx.on('dispose', function () {
+            if (typeof window.removeEventListener === 'function') {
+              window.removeEventListener('hashchange', parseAndRunHashNav);
+            }
+          });
+        }
+      }
     };
 
     return module.exports;

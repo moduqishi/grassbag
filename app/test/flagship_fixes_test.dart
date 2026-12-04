@@ -2842,7 +2842,8 @@ void main() {
       expect(classifyPreviewFile('README.md'), PreviewFileKind.markdown);
       expect(classifyPreviewFile('data.json'), PreviewFileKind.json);
       expect(classifyPreviewFile('report.csv'), PreviewFileKind.csv);
-      expect(classifyPreviewFile('archive.zip'), PreviewFileKind.binary);
+      expect(classifyPreviewFile('archive.zip'), PreviewFileKind.archive);
+      expect(classifyPreviewFile('program.bin'), PreviewFileKind.binary);
 
       final anchor = parseFilePathAnchor('lib/main.dart#L42-L58');
       expect(anchor.path, 'lib/main.dart');

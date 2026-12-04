@@ -10,8 +10,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.drawable.ColorDrawable
+import android.graphics.pdf.PdfRenderer
 import android.media.ExifInterface
 import android.net.ConnectivityManager
 import android.net.Network
@@ -26,6 +29,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -59,6 +63,31 @@ import java.util.concurrent.Executors
 class GrassBagBridgePlugin(private val activity: Activity) :
     MethodChannel.MethodCallHandler,
     EventChannel.StreamHandler {
+
+    private data class OpenPdfDoc(
+        val file: File,
+        val pfd: ParcelFileDescriptor,
+        val renderer: PdfRenderer,
+    )
+
+    private val pdfLock = Any()
+    private val openPdfDocs = LinkedHashMap<String, OpenPdfDoc>()
+    private var pdfSeq = 0L
+
+    private fun closePdfDocLocked(id: String) {
+        val doc = openPdfDocs.remove(id) ?: return
+        runCatching { doc.renderer.close() }
+        runCatching { doc.pfd.close() }
+        runCatching { doc.file.delete() }
+    }
+
+    private fun closeAllPdfDocs() {
+        synchronized(pdfLock) {
+            for (id in openPdfDocs.keys.toList()) {
+                closePdfDocLocked(id)
+            }
+        }
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgPool = Executors.newCachedThreadPool()
@@ -258,6 +287,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         GrassBagAccessibilityService.removeStateListener(a11yStateListener)
         SafetyGate.removeEmergencyStopListener(emergencyStopListener)
         SafetyGate.removePauseListener(pauseStateListener)
+        closeAllPdfDocs()
         unregisterNetworkChangeCallback()
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
@@ -395,6 +425,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             }
             "runtime.restartEngine" -> withRuntime(result) { rt ->
                 rt.restartEngine { res ->
+                    replySafe(result) { it.success(res) }
+                }
+            }
+            "runtime.enableLocalWebUi" -> withRuntime(result) { rt ->
+                rt.enableLocalWebUi { res ->
                     replySafe(result) { it.success(res) }
                 }
             }
@@ -989,6 +1024,94 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     }.onFailure {
                         replySafe(result) { it.success(false) }
                     }
+                }
+            }
+            "pdf.open" -> {
+                val rawBytes = call.argument<ByteArray>("bytes")
+                runBg(result) {
+                    val res = runCatching {
+                        if (rawBytes == null || rawBytes.isEmpty()) {
+                            return@runCatching mapOf("ok" to false, "error" to "PDF 数据为空")
+                        }
+                        val pdfDir = File(activity.cacheDir, "pdf_preview").apply { mkdirs() }
+                        val docId = synchronized(pdfLock) {
+                            while (openPdfDocs.size >= 3) {
+                                val oldest = openPdfDocs.keys.firstOrNull() ?: break
+                                closePdfDocLocked(oldest)
+                            }
+                            "pdf-${++pdfSeq}-${System.currentTimeMillis()}"
+                        }
+                        val tmpFile = File(pdfDir, "$docId.pdf")
+                        tmpFile.writeBytes(rawBytes)
+                        val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                        val renderer = try {
+                            PdfRenderer(pfd)
+                        } catch (e: Throwable) {
+                            runCatching { pfd.close() }
+                            runCatching { tmpFile.delete() }
+                            throw e
+                        }
+                        val pageCount = renderer.pageCount
+                        val pages = ArrayList<Map<String, Int>>(minOf(pageCount, 200))
+                        for (i in 0 until minOf(pageCount, 200)) {
+                            renderer.openPage(i).use { page ->
+                                pages.add(mapOf("width" to page.width, "height" to page.height))
+                            }
+                        }
+                        synchronized(pdfLock) {
+                            openPdfDocs[docId] = OpenPdfDoc(tmpFile, pfd, renderer)
+                        }
+                        mapOf(
+                            "ok" to true,
+                            "docId" to docId,
+                            "pageCount" to pageCount,
+                            "pages" to pages,
+                        )
+                    }.getOrElse { err ->
+                        mapOf("ok" to false, "error" to (err.message ?: "无法解析 PDF 文件"))
+                    }
+                    replySafe(result) { it.success(res) }
+                }
+            }
+            "pdf.renderPage" -> {
+                val docId = call.argument<String>("docId")?.trim() ?: ""
+                val pageIndex = call.argument<Int>("pageIndex") ?: 0
+                val targetWidth = (call.argument<Int>("widthPx") ?: 1080).coerceIn(240, 2400)
+                runBg(result) {
+                    val pngBytes = runCatching {
+                        synchronized(pdfLock) {
+                            val doc = openPdfDocs[docId] ?: return@synchronized null
+                            if (pageIndex < 0 || pageIndex >= doc.renderer.pageCount) {
+                                return@synchronized null
+                            }
+                            doc.renderer.openPage(pageIndex).use { page ->
+                                val scale = targetWidth.toFloat() / maxOf(1, page.width).toFloat()
+                                val outW = maxOf(1, (page.width * scale).toInt()).coerceAtMost(2400)
+                                val outH = maxOf(1, (page.height * scale).toInt()).coerceAtMost(3600)
+                                val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                                try {
+                                    val canvas = Canvas(bmp)
+                                    canvas.drawColor(Color.WHITE)
+                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    val out = ByteArrayOutputStream()
+                                    bmp.compress(Bitmap.CompressFormat.PNG, 92, out)
+                                    out.toByteArray()
+                                } finally {
+                                    bmp.recycle()
+                                }
+                            }
+                        }
+                    }.getOrNull()
+                    replySafe(result) { it.success(pngBytes) }
+                }
+            }
+            "pdf.close" -> {
+                val docId = call.argument<String>("docId")?.trim() ?: ""
+                runBg(result) {
+                    synchronized(pdfLock) {
+                        if (docId.isNotEmpty()) closePdfDocLocked(docId)
+                    }
+                    replySafe(result) { it.success(true) }
                 }
             }
             "device.shareFile" -> {

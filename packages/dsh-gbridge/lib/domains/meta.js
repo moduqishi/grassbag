@@ -4,6 +4,9 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { GbridgeError, readJsonBody, sendJson } from '../http-util.js';
 import { logSuppressed } from '../diagnostics.js';
+import { buildSessionsListData } from './chat.js';
+import { buildWorkspacesListData, readWorkspaceRegistrySnapshot } from './workspace.js';
+import { fetchAccountPayload, fetchModelsPayload } from './system.js';
 
 const TICKET_TTL_MS = 60_000;
 let cachedDiscoveredDshVersion = null;
@@ -125,7 +128,10 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
       settings: { ok: has('settings/describe'), features: settingsFeatures },
       experimental: { ok: experimentalFeatures.length > 0, features: experimentalFeatures },
       sdui: { ok: true, version: 1 },
-      webTicket: { ok: mode !== 'lan' && ctx.get?.('webServer') !== undefined },
+      webTicket: {
+        ok: mode !== 'lan' && ctx.get?.('webServer') !== undefined,
+        clientModulesMounted: ctx.get?.('clientModules') !== undefined,
+      },
       phoneTools: { ok: Boolean(phoneState?.active), reason: phoneState?.reason ?? 'disabled' },
     },
     endpointsCount: gateway.listEndpoints().length,
@@ -181,6 +187,55 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
 
   router.get('/capabilities', async (_req, res, { mode } = {}) => {
     sendJson(res, 200, buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneState, isLocalAndroid, mode }));
+  });
+
+  // Single-round-trip cold-start bootstrap: delivers capabilities, sessions, workspaces,
+  // model catalog, and fast local account state in ONE local UDS/HTTP call (sharing a single
+  // `session/list` + `workspaceRegistry` read and ZERO public-internet HTTPS stalls!).
+  router.get('/bootstrap', async (_req, res, { searchParams, peer, mode } = {}) => {
+    const includeArchived = searchParams?.get('includeArchived') !== 'false';
+    const capabilities = buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneState, isLocalAndroid, mode });
+    const [sessionsRes, wsSnapRes, modelsRes, accountRes] = await Promise.allSettled([
+      gateway.has('session/list')
+        ? gateway.call('session/list', includeArchived ? { includeArchived: true } : {}, { peer })
+        : [],
+      readWorkspaceRegistrySnapshot(ctx, gateway, peer),
+      gateway.has('session/modelCatalog')
+        ? fetchModelsPayload({ gateway, peer })
+        : null,
+      fetchAccountPayload({ gateway, peer, fast: true }),
+    ]);
+
+    const sessionsOk = sessionsRes.status === 'fulfilled';
+    const rawList = sessionsOk ? sessionsRes.value : [];
+    const rawSessions = Array.isArray(rawList)
+      ? rawList
+      : (Array.isArray(rawList?.items)
+          ? rawList.items
+          : (Array.isArray(rawList?.sessions) ? rawList.sessions : []));
+    const wsSnapOk = wsSnapRes.status === 'fulfilled';
+    const wsSnap = wsSnapOk
+      ? wsSnapRes.value
+      : { workspaces: [], archivedSessionIds: [], pinnedSessionIds: [] };
+
+    const sessions = buildSessionsListData({ rawSessions, wsSnap, includeArchived });
+    const workspacesData = buildWorkspacesListData({ wsSnap, rawSessions });
+    const modelsOk = modelsRes.status === 'fulfilled' && modelsRes.value !== null;
+    const account = accountRes.status === 'fulfilled' ? accountRes.value : null;
+
+    sendJson(res, 200, {
+      v: 1,
+      capabilities,
+      sessions,
+      sessionsOk,
+      workspaces: workspacesData.workspaces,
+      workspacesOk: wsSnapOk || sessionsOk,
+      archivedSessionIds: workspacesData.archivedSessionIds,
+      pinnedSessionIds: workspacesData.pinnedSessionIds,
+      models: modelsOk ? modelsRes.value : null,
+      modelsOk,
+      account,
+    });
   });
 
   // Single-request aggregate for Settings OverviewCard & Drawer IdentityBar.
@@ -300,7 +355,26 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
       ? connection.authenticatedUrl(baseUrl)
       : baseUrl;
     const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null;
-    if (sessionId) {
+    const rawNavKind = typeof body.navKind === 'string'
+      ? body.navKind.trim()
+      : (typeof body.nav?.kind === 'string' ? body.nav.kind.trim() : '');
+    const rawNavTarget = typeof body.navTarget === 'string'
+      ? body.navTarget.trim()
+      : (typeof body.nav?.target === 'string' ? body.nav.target.trim() : '');
+    const ALLOWED_NAV_KINDS = new Set(['plugin', 'panel', 'plugins', 'settings']);
+    const navKind = ALLOWED_NAV_KINDS.has(rawNavKind) ? rawNavKind : null;
+    const navTarget = navKind ? rawNavTarget : '';
+    if (navKind) {
+      try {
+        const u = new URL(authenticatedUrl);
+        u.hash = navTarget
+          ? `gb-nav=${encodeURIComponent(navKind)}:${encodeURIComponent(navTarget)}`
+          : `gb-nav=${encodeURIComponent(navKind)}`;
+        authenticatedUrl = u.toString();
+      } catch (err) {
+        logSuppressed(ctx?.logger, 'meta', err, { level: 'warn', detail: 'failed to append gb-nav hash to web-ticket URL' });
+      }
+    } else if (sessionId) {
       try {
         const u = new URL(authenticatedUrl);
         u.hash = `/sessions/${encodeURIComponent(sessionId)}`;
@@ -319,6 +393,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
       expiresAt,
       authenticatedUrl,
       sessionId,
+      ...(navKind ? { nav: { kind: navKind, target: navTarget } } : {}),
     });
   });
 }

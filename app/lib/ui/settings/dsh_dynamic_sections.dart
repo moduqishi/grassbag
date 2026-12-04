@@ -9,7 +9,9 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
+import '../features/plugin_detail_page.dart';
 import '../features/plugins_center_page.dart';
+import '../features/presets_manager_page.dart';
 import '../sdui/schemastery_form.dart';
 import 'dsh_settings_sheets.dart';
 
@@ -221,7 +223,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
         ),
         const SizedBox(height: 16),
 
-        // 2. Default Agent Presets (Direct inline selector + DSH registry editor)
+        // 2. Default Agent Presets (Direct inline selector + Local Preset Import & Manager)
         GrassBagGroupedSection(
           header: '默认角色与 Agent 预设 (${state.presets.length})',
           dividerIndent: 60,
@@ -229,29 +231,50 @@ class DshGeneralSettingsView extends ConsumerWidget {
             for (final preset in state.presets)
               GrassBagListTile(
                 leading: GrassBagSquircleIcon(
-                  icon: CupertinoIcons.compass_fill,
-                  color: t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E),
+                  icon: preset.isLocal ? CupertinoIcons.sparkles : CupertinoIcons.compass_fill,
+                  color: preset.isBroken
+                      ? t.err
+                      : (preset.isLocal
+                          ? t.primary
+                          : (t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E))),
                   size: 32,
                   iconSize: 15,
-                  filled: state.activePresetId == preset.id,
+                  filled: state.activePresetId == preset.id || preset.isDefault,
                 ),
-                title: Text(preset.name, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-                subtitle: Text(preset.desc),
+                title: Text(
+                  '${preset.name}${preset.isDefault ? ' · 默认' : (preset.isLocal ? ' · 本地' : '')}',
+                  style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
+                ),
+                subtitle: Text(preset.isBroken ? '异常：${preset.broken}' : preset.desc),
                 trailing: state.activePresetId == preset.id
                     ? Icon(CupertinoIcons.checkmark_circle_fill, size: 19, color: t.primary)
                     : null,
                 onTap: () => ctrl.setPreset(preset.id),
               ),
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.tray_arrow_down_fill,
+                color: t.primary,
+                size: 32,
+                iconSize: 15,
+              ),
+              title: Text('本地预设导入与管理', style: TextStyle(color: t.primary, fontWeight: FontWeight.w600)),
+              subtitle: const Text('导入 .zip / .yml / .md 预设包、编辑人设、导出与删除'),
+              showChevron: true,
+              onTap: () => Navigator.of(context).push(
+                GrassBagPageRoute<void>(builder: (_) => const PresetsManagerPage()),
+              ),
+            ),
             if (presetRegistryNs != null)
               GrassBagListTile(
                 leading: GrassBagSquircleIcon(
                   icon: CupertinoIcons.slider_horizontal_3,
-                  color: t.primary,
+                  color: t.text2,
                   size: 32,
                   iconSize: 15,
                 ),
-                title: Text('在 DSH 中管理角色预设', style: TextStyle(color: t.primary, fontWeight: FontWeight.w600)),
-                subtitle: const Text('直接编辑 agent-preset-registry 命名空间配置'),
+                title: Text('高级：编辑 agent-preset-registry', style: TextStyle(fontWeight: FontWeight.w500, color: t.text)),
+                subtitle: const Text('直接查看或修改底层 DSH 预设注册表配置'),
                 showChevron: true,
                 onTap: () => showDshNamespaceEditorSheet(context, ref, presetRegistryNs),
               ),
@@ -724,7 +747,7 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
           ),
           const SizedBox(height: 16),
         ],
-        if (state.plugins.isEmpty)
+        if (state.plugins.where((p) => !p.isHiddenCore && p.installed).isEmpty)
           GrassBagEmptyStateCard(
             icon: CupertinoIcons.square_stack_3d_up,
             title: '暂未安装第三方插件包',
@@ -738,27 +761,29 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
           )
         else
           GrassBagGroupedSection(
-            header: '已安装插件包 (${state.plugins.length})',
-            footer: '系统核心运行组件（dsh-base / dsh-web-app / dsh-headless / dsh-gbridge）已锁定保护，防止误关导致引擎不可用。',
+            header: '已安装插件包 (${state.plugins.where((p) => !p.isHiddenCore && p.installed).length})',
+            footer: '点击任意插件可查看完整说明文档、子组件运行状态、原生配置并直接打开有界面的插件面板。',
             children: [
-              for (final plugin in state.plugins)
+              for (final plugin in state.plugins.where((p) => !p.isHiddenCore && p.installed))
                 () {
-                  final idLower = plugin.id.toLowerCase();
                   final busy = _busyPluginIds.contains(plugin.id);
-                  final isCore = !plugin.optional ||
-                      idLower.endsWith('dsh-base') ||
-                      idLower.endsWith('dsh-web-app') ||
-                      idLower.endsWith('dsh-headless') ||
-                      idLower.endsWith('dsh-gbridge') ||
-                      idLower == 'base';
+                  final isCore = plugin.isManagementRequired;
                   final versionLabel = plugin.version.trim();
                   final descText = (plugin.readOnlyReason != null &&
                           plugin.readOnlyReason!.trim().isNotEmpty)
                       ? '${plugin.desc} · ${plugin.readOnlyReason!.trim()}'
                       : plugin.desc;
                   return GrassBagListTile(
+                    leading: PluginIconAvatar(
+                      iconDataUrl: plugin.iconDataUrl,
+                      hasUi: plugin.hasInteractiveUi,
+                      official: plugin.official,
+                      enabled: plugin.enabled,
+                      hasError: plugin.hasError,
+                      size: 36,
+                    ),
                     title: Text(
-                      plugin.name,
+                      '${plugin.name}${plugin.hasInteractiveUi ? ' · 界面' : ''}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -788,13 +813,18 @@ class _DshPluginsSettingsViewState extends ConsumerState<DshPluginsSettingsView>
                         ),
                       ],
                     ),
+                    onTap: () => Navigator.of(context).push(
+                      GrassBagPageRoute<void>(
+                        builder: (_) => PluginDetailPage(pluginId: plugin.id, initialPlugin: plugin),
+                      ),
+                    ),
                     trailing: isCore
                         ? GrassBagFresnelGlassSurface(
                             isPill: true,
                             innerWell: true,
                             padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 4),
                             child: Text(
-                              '内置核心',
+                              '核心保护',
                               style: TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.w600,

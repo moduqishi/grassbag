@@ -31,6 +31,58 @@ const int _kMaxAttachmentCacheEntries = 48;
 const int _kMaxAttachmentCacheBytes = 24 * 1024 * 1024;
 const int _kAsyncDecodeThresholdChars = 64 * 1024;
 
+// Cross-mount bounded LRU caches so downward/upward scroll recycling NEVER cold-parses
+// Markdown blocks, syntax-highlighted code spans, LaTeX formatting, or table column widths!
+final Map<String, List<_RawMdBlock>> _mdBlockSplitLru = <String, List<_RawMdBlock>>{};
+final Map<String, List<InlineSpan>> _mdInlineSpansLru = <String, List<InlineSpan>>{};
+final Map<String, String> _latexReadableLru = <String, String>{};
+final Map<String, TextSpan> _codeHighlightSpanLru = <String, TextSpan>{};
+final Map<String, List<double>> _tableRawWidthsLru = <String, List<double>>{};
+
+const int _kMaxMdBlockSplitLru = 96;
+const int _kMaxMdInlineSpansLru = 320;
+const int _kMaxLatexReadableLru = 160;
+const int _kMaxCodeHighlightSpanLru = 96;
+const int _kMaxTableRawWidthsLru = 64;
+
+V? _lruGet<V>(Map<String, V> cache, String key) {
+  final hit = cache.remove(key);
+  if (hit != null) {
+    cache[key] = hit;
+  }
+  return hit;
+}
+
+void _lruPut<V>(Map<String, V> cache, String key, V value, int maxEntries) {
+  cache.remove(key);
+  cache[key] = value;
+  while (cache.length > maxEntries) {
+    cache.remove(cache.keys.first);
+  }
+}
+
+@visibleForTesting
+int get debugMdBlockSplitCacheLength => _mdBlockSplitLru.length;
+
+@visibleForTesting
+int get debugCodeHighlightCacheLength => _codeHighlightSpanLru.length;
+
+@visibleForTesting
+int get debugMdInlineSpansCacheLength => _mdInlineSpansLru.length;
+
+@visibleForTesting
+void clearPreviewRenderCachesForTest() {
+  _mdBlockSplitLru.clear();
+  _mdInlineSpansLru.clear();
+  _latexReadableLru.clear();
+  _codeHighlightSpanLru.clear();
+  _tableRawWidthsLru.clear();
+}
+
+@visibleForTesting
+int snapStreamingRevealBoundaryForTest(String text, int rawNext) =>
+    _AssistantBodyState._snapRevealBoundary(text, rawNext, text.length);
+
 Uint8List _decodeBase64Payload(String payload) {
   try {
     return base64Decode(payload);
@@ -66,7 +118,10 @@ void clearTurnProcessCaches() {
   _decodedAttachmentBytesCache.clear();
   _decodedAttachmentCacheBytes = 0;
   _AssistantBodyState._revealedProgressByTurn.clear();
+  _ToolStepRowState._toolStartedAtMs.clear();
   _ToolStepRowState._kDetailCache.clear();
+  _ToolStepRowState._kDetailCacheChars.clear();
+  _ToolStepRowState._kDetailCacheTotalChars = 0;
 }
 
 /// Decodes large (>64 KB) base64 image attachments off the UI thread via `compute`
@@ -406,6 +461,7 @@ class TurnView extends ConsumerWidget {
     this.onRegenerate,
     this.onOpenModelSettings,
     this.onOpenHostSettings,
+    this.onTypingActiveChanged,
   });
 
   final NormalizedTurn turn;
@@ -418,6 +474,7 @@ class TurnView extends ConsumerWidget {
   final VoidCallback? onRegenerate;
   final VoidCallback? onOpenModelSettings;
   final VoidCallback? onOpenHostSettings;
+  final ValueChanged<bool>? onTypingActiveChanged;
 
   static List<String> _extractModifiedFiles(List<NormalizedStep> steps) {
     final out = <String>[];
@@ -496,26 +553,34 @@ class TurnView extends ConsumerWidget {
           activeHostId: s.activeHostId,
           sessionRenderGen: s.sessionRenderGen,
           autoFoldSteps: s.autoFoldSteps,
-          expandedSegMask: _computeSegmentBitmask(
-            processSegments,
-            (seg) =>
-                s.expandedTurnProcessIds.contains(seg.segmentKey) ||
-                (seg.isFirstProcessSegment && s.expandedTurnProcessIds.contains(turn.turnId)),
-          ),
-          collapsedSegMask: _computeSegmentBitmask(
-            processSegments,
-            (seg) =>
-                s.collapsedTurnProcessIds.contains(seg.segmentKey) ||
-                (seg.isFirstProcessSegment && s.collapsedTurnProcessIds.contains(turn.turnId)),
-          ),
-          childExpandedSegMask: _computeSegmentBitmask(
-            processSegments,
-            (seg) => seg.steps.any(
-              (st) =>
-                  (st is ReasoningStep && s.expandedStepIds.contains(st.id)) ||
-                  (st is ToolStep && s.expandedStepIds.contains(st.callId)),
-            ),
-          ),
+          expandedSegMask: (processSegments.isEmpty || s.expandedTurnProcessIds.isEmpty)
+              ? ''
+              : _computeSegmentBitmask(
+                  processSegments,
+                  (seg) =>
+                      s.expandedTurnProcessIds.contains(seg.segmentKey) ||
+                      (seg.isFirstProcessSegment &&
+                          s.expandedTurnProcessIds.contains(turn.turnId)),
+                ),
+          collapsedSegMask: (processSegments.isEmpty || s.collapsedTurnProcessIds.isEmpty)
+              ? ''
+              : _computeSegmentBitmask(
+                  processSegments,
+                  (seg) =>
+                      s.collapsedTurnProcessIds.contains(seg.segmentKey) ||
+                      (seg.isFirstProcessSegment &&
+                          s.collapsedTurnProcessIds.contains(turn.turnId)),
+                ),
+          childExpandedSegMask: (processSegments.isEmpty || s.expandedStepIds.isEmpty)
+              ? ''
+              : _computeSegmentBitmask(
+                  processSegments,
+                  (seg) => seg.steps.any(
+                    (st) =>
+                        (st is ReasoningStep && s.expandedStepIds.contains(st.id)) ||
+                        (st is ToolStep && s.expandedStepIds.contains(st.callId)),
+                  ),
+                ),
           canTranslateCot: s.connectionPhase == ConnectionPhase.connected,
           glassTier: s.glassTier,
           feedback: s.turnFeedback.isEmpty || s.activeSessionId == null
@@ -619,12 +684,16 @@ class TurnView extends ConsumerWidget {
         final segExpanded = _segmentMaskBit(slice.expandedSegMask, pIdx);
         final segCollapsed = _segmentMaskBit(slice.collapsedSegMask, pIdx);
         final segChildExpanded = _segmentMaskBit(slice.childExpandedSegMask, pIdx);
+        final isLastProcessSeg = identical(seg, lastProcessSegment);
+        // Fold cleanly as soon as assistant prose starts streaming (Codex rhythm): prevents a
+        // 200-400px process block from collapsing ABOVE the paragraph the user is reading!
         final isLiveSeg = turn.isStreaming &&
             trailingIsProcess &&
-            identical(seg, lastProcessSegment);
+            isLastProcessSeg &&
+            turn.assistantText.isEmpty;
         final segOpen = isLiveSeg
             ? !segCollapsed
-            : (isCancelledTurn && identical(seg, lastProcessSegment)
+            : (isCancelledTurn && isLastProcessSeg
                 ? !segCollapsed
                 : (slice.autoFoldSteps
                     ? (segExpanded || segChildExpanded)
@@ -639,6 +708,7 @@ class TurnView extends ConsumerWidget {
               tier: slice.glassTier,
               open: segOpen,
               isLiveSegment: isLiveSeg,
+              isLastProcessSegment: isLastProcessSeg,
               canTranslateCot: slice.canTranslateCot,
               onToggleOpen: () => ctrl.toggleTurnProcessFor(
                 seg.segmentKey,
@@ -688,6 +758,7 @@ class TurnView extends ConsumerWidget {
           RepaintBoundary(
             child: _UserMessageBlock(
               msg: turn.userMessage!,
+              isSteer: turn.isSteer,
               onCopy: () {
                 Clipboard.setData(ClipboardData(text: turn.userMessage!.text));
               },
@@ -709,9 +780,10 @@ class TurnView extends ConsumerWidget {
             ),
           ),
         ],
-        GrassBagSmoothDisclosure(
-          expanded: turn.isStreaming && slice.streamStalled,
-          child: Padding(
+        if (turn.isStreaming)
+          GrassBagSmoothDisclosure(
+            expanded: slice.streamStalled,
+            child: Padding(
             padding: const EdgeInsets.only(top: 10),
             child: Align(
               alignment: Alignment.centerLeft,
@@ -927,6 +999,7 @@ class TurnView extends ConsumerWidget {
                 onContinue: (showCancelledPartialBadge && isLastTurn)
                     ? () => unawaited(ctrl.continueTurn(turn))
                     : null,
+                onTypingActiveChanged: onTypingActiveChanged,
                 onDeliverableTap: (item) {
                   final name = (item['name'] ?? '附件').toString();
                   showDeliverablePreviewSheet(
@@ -1045,15 +1118,15 @@ class _TurnEntranceState extends State<_TurnEntrance>
       child: widget.child,
       builder: (_, child) {
         final v = curve.value;
-        if (v >= 0.999) return child!;
+        final settled = v >= 0.999;
+        // Constant widget depth across v < 1.0 and v == 1.0 so TurnView NEVER unmounts/remounts
+        // at t = 220ms (`GrassBagControlledOpacity` elides OpacityLayer at 1.0 automatically!).
         return GrassBagControlledOpacity(
-          opacity: v,
-          child: reduceMotion
-              ? child!
-              : Transform.translate(
-                  offset: Offset(0, (1.0 - v) * 6.0),
-                  child: child,
-                ),
+          opacity: settled ? 1.0 : v,
+          child: Transform.translate(
+            offset: (reduceMotion || settled) ? Offset.zero : Offset(0, (1.0 - v) * 6.0),
+            child: child,
+          ),
         );
       },
     );
@@ -1132,7 +1205,7 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
     super.dispose();
   }
 
-  String _phaseLabel(String? livePhase) {
+  String _phaseLabel(String? livePhase, int elapsedTenths) {
     if (widget.isCreatingSession || widget.sendStage == SendStage.creatingSession) {
       return '正在创建对话并接入工作区…';
     }
@@ -1142,7 +1215,9 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
       }
       return '正在上传附件…';
     }
-    if (widget.sendStage == SendStage.sending) {
+    // Debounce transient sub-350ms `sending` HTTP handshake so fast sends settle on ONE calm
+    // waiting label instead of flashing "正在发送消息…" -> "已发送，等待模型响应…" in 80ms!
+    if (widget.sendStage == SendStage.sending && elapsedTenths >= 4) {
       return '正在发送消息…';
     }
     final p = (livePhase ?? '').toLowerCase();
@@ -1169,12 +1244,15 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
           ),
           const SizedBox(width: 8),
           Expanded(
-            child: GrassBagShimmerText(
-              _phaseLabel(livePhase),
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w500,
-                color: t.text2,
+            child: ValueListenableBuilder<int>(
+              valueListenable: _elapsedTenthsNotifier,
+              builder: (_, tenths, __) => GrassBagShimmerText(
+                _phaseLabel(livePhase, tenths),
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w500,
+                  color: t.text2,
+                ),
               ),
             ),
           ),
@@ -1210,11 +1288,13 @@ class _UserMessageBlock extends StatefulWidget {
   const _UserMessageBlock({
     required this.msg,
     required this.onCopy,
+    this.isSteer = false,
     this.onPrefillPrompt,
     this.onQuoteText,
   });
 
   final NormalizedUserMessage msg;
+  final bool isSteer;
   final VoidCallback onCopy;
   final ValueChanged<String>? onPrefillPrompt;
   final ValueChanged<String>? onQuoteText;
@@ -1318,12 +1398,14 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
         ),
         borderRadius: bubbleRadius,
         border: Border.all(
-          color: isSolid
-              ? (t.isDark ? Colors.white.withValues(alpha: 0.12) : t.sep)
-              : (t.isDark
-                  ? Colors.white.withValues(alpha: 0.11)
-                  : t.primary.withValues(alpha: 0.14)),
-          width: 0.65,
+          color: widget.isSteer
+              ? t.primary.withValues(alpha: t.isDark ? 0.36 : 0.28)
+              : (isSolid
+                  ? (t.isDark ? Colors.white.withValues(alpha: 0.12) : t.sep)
+                  : (t.isDark
+                      ? Colors.white.withValues(alpha: 0.11)
+                      : t.primary.withValues(alpha: 0.14))),
+          width: widget.isSteer ? 0.85 : 0.65,
         ),
         boxShadow: [
           BoxShadow(
@@ -1362,6 +1444,41 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                 crossAxisAlignment: CrossAxisAlignment.end,
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  if (widget.isSteer)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 5, right: 2),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                        decoration: ShapeDecoration(
+                          color: t.primarySoft,
+                          shape: StadiumBorder(
+                            side: BorderSide(
+                              color: t.primary.withValues(alpha: 0.26),
+                              width: 0.6,
+                            ),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              CupertinoIcons.arrow_turn_down_right,
+                              size: 10.5,
+                              color: t.primary,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '插话引导',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.primary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   GrassBagSelectableScope(
                     onSelectionChanged: (content) {
                       _selectedPlainText = content?.plainText ?? '';
@@ -1442,15 +1559,37 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                                       ),
                                     ),
                                   ),
+                                if (widget.onQuoteText != null && widget.msg.text.trim().isNotEmpty)
+                                  Tooltip(
+                                    message: '引用消息',
+                                    child: GrassBagSpringTap(
+                                      onTap: () {
+                                        HapticFeedback.selectionClick();
+                                        widget.onQuoteText!(widget.msg.text.trim());
+                                      },
+                                      pressedScale: 0.9,
+                                      haptic: true,
+                                      child: SizedBox(
+                                        width: 36,
+                                        height: 32,
+                                        child: Center(
+                                          child: Icon(
+                                            CupertinoIcons.quote_bubble,
+                                            size: 13.5,
+                                            color: iconColor,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 if (widget.onPrefillPrompt != null && widget.msg.text.trim().isNotEmpty)
                                   Consumer(
                                     builder: (_, ref, __) {
                                       final streaming =
                                           ref.watch(appProvider.select((s) => s.isStreaming));
                                       return Tooltip(
-                                        message: streaming ? '生成中暂不可编辑重发' : '编辑重发',
+                                        message: streaming ? '编辑并插话/排队重发' : '编辑重发',
                                         child: FocusableActionDetector(
-                                          enabled: !streaming,
                                           shortcuts: const {
                                             SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
                                             SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
@@ -1458,20 +1597,13 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                                           actions: {
                                             ActivateIntent: CallbackAction<ActivateIntent>(
                                               onInvoke: (_) {
-                                                if (!streaming) {
-                                                  widget.onPrefillPrompt!(widget.msg.text);
-                                                }
+                                                widget.onPrefillPrompt!(widget.msg.text);
                                                 return null;
                                               },
                                             ),
                                           },
                                           child: GrassBagSpringTap(
-                                            enabled: !streaming,
-                                            onTap: () {
-                                              if (!streaming) {
-                                                widget.onPrefillPrompt!(widget.msg.text);
-                                              }
-                                            },
+                                            onTap: () => widget.onPrefillPrompt!(widget.msg.text),
                                             pressedScale: 0.9,
                                             haptic: true,
                                             child: SizedBox(
@@ -1481,9 +1613,7 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                                                 child: Icon(
                                                   CupertinoIcons.pencil,
                                                   size: 13.5,
-                                                  color: streaming
-                                                      ? iconColor.withValues(alpha: 0.35)
-                                                      : iconColor,
+                                                  color: iconColor,
                                                 ),
                                               ),
                                             ),
@@ -1598,8 +1728,125 @@ class _UserMessageContent extends StatelessWidget {
       );
     }
 
+    Widget buildQuoteCard(String quoteText) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(9, 6, 10, 6),
+          decoration: BoxDecoration(
+            color: t.isDark
+                ? Colors.white.withValues(alpha: 0.06)
+                : Colors.black.withValues(alpha: 0.045),
+            borderRadius: BorderRadius.circular(11),
+            border: Border(
+              left: BorderSide(color: t.primary.withValues(alpha: 0.85), width: 2.5),
+            ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Icon(
+                  CupertinoIcons.quote_bubble_fill,
+                  size: 11,
+                  color: t.primary.withValues(alpha: 0.85),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  quoteText,
+                  maxLines: longExpanded ? null : 3,
+                  overflow: longExpanded ? TextOverflow.visible : TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.42,
+                    color: t.text2,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    ({String quote, String body})? splitLeadingQuote(String raw) {
+      if (!raw.startsWith('>')) return null;
+      final lines = raw.split('\n');
+      final quoteLines = <String>[];
+      var i = 0;
+      while (i < lines.length) {
+        final l = lines[i];
+        if (l.startsWith('> ')) {
+          quoteLines.add(l.substring(2));
+          i++;
+        } else if (l == '>') {
+          quoteLines.add('');
+          i++;
+        } else if (l.startsWith('>')) {
+          quoteLines.add(l.substring(1));
+          i++;
+        } else {
+          break;
+        }
+      }
+      if (quoteLines.isEmpty) return null;
+      while (i < lines.length && lines[i].trim().isEmpty) {
+        i++;
+      }
+      final q = quoteLines.join('\n').trim();
+      if (q.isEmpty) return null;
+      return (quote: q, body: i < lines.length ? lines.sublist(i).join('\n') : '');
+    }
+
     Widget buildTextWidget() {
       if (msg.maskedRanges.isEmpty) {
+        final parsedQuote = splitLeadingQuote(msg.text);
+        if (parsedQuote != null) {
+          final bodyText = parsedQuote.body;
+          final bodyLines = _countLines(bodyText);
+          final isLongBody = bodyLines > 9 || bodyText.length > 560;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              buildQuoteCard(parsedQuote.quote),
+              if (bodyText.isNotEmpty)
+                isLongBody
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            bodyText,
+                            maxLines: longExpanded ? null : 7,
+                            overflow: longExpanded ? TextOverflow.visible : TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14.5,
+                              height: 1.55,
+                              letterSpacing: -0.1,
+                              color: t.text,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          buildExpandToggle(),
+                        ],
+                      )
+                    : Text(
+                        bodyText,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          height: 1.55,
+                          letterSpacing: -0.1,
+                          color: t.text,
+                        ),
+                      ),
+            ],
+          );
+        }
         if (!isLongMessage) {
           return Text(
             msg.text,
@@ -2372,8 +2619,9 @@ class _LiveProcessSummaryText extends ConsumerWidget {
     final t = GrassBagTokens.of(context);
     final p = (live.phase ?? '').toLowerCase();
     final isToolPhase = runningTool != null || p.contains('tool');
-    // Never show bogus frozen LLM decode t/s while executing a shell/file tool!
-    final speed = (!isToolPhase && live.tpsRounded != null) ? ' · ${live.tpsRounded} t/s' : '';
+    // Keep live t/s telemetry strictly OUTSIDE GrassBagShimmerText so numeric updates every
+    // 250ms NEVER reset or jitter the shimmer sweep across the phase label!
+    final speedLabel = (!isToolPhase && live.tpsRounded != null) ? '${live.tpsRounded} t/s' : null;
     final String summaryText;
     if (runningTool != null) {
       final verb = _humanizeToolName(runningTool!.name);
@@ -2386,20 +2634,37 @@ class _LiveProcessSummaryText extends ConsumerWidget {
         summaryText = target.isNotEmpty ? '正在$verb $target' : '正在$verb…';
       }
     } else if (p.contains('stream') || p.contains('text') || p.contains('answer') || hasAssistantText) {
-      summaryText = '正在生成回复$speed';
+      summaryText = '正在生成回复';
     } else if (p.contains('reason') || p.contains('think') || hasReasoning) {
-      summaryText = '正在深度思考…$speed';
+      summaryText = '正在深度思考…';
     } else {
-      summaryText = '正在思考与执行步骤…$speed';
+      summaryText = '正在思考与执行步骤…';
     }
-    return GrassBagShimmerText(
-      summaryText,
-      style: TextStyle(
-        fontSize: 13,
-        fontWeight: FontWeight.w500,
-        fontFeatures: const [FontFeature.tabularFigures()],
-        color: t.text2,
-      ),
+    return Row(
+      children: [
+        Expanded(
+          child: GrassBagShimmerText(
+            summaryText,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w500,
+              color: t.text2,
+            ),
+          ),
+        ),
+        if (speedLabel != null) ...[
+          const SizedBox(width: 6),
+          Text(
+            speedLabel,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w500,
+              fontFeatures: const [FontFeature.tabularFigures()],
+              color: t.text3,
+            ),
+          ),
+        ],
+      ],
     );
   }
 }
@@ -2484,6 +2749,7 @@ class _TurnProcessBlock extends StatelessWidget {
     required this.tier,
     required this.open,
     this.isLiveSegment = true,
+    this.isLastProcessSegment = true,
     required this.canTranslateCot,
     required this.onToggleOpen,
     required this.onToggleStep,
@@ -2498,6 +2764,7 @@ class _TurnProcessBlock extends StatelessWidget {
   final GrassBagGlassTier tier;
   final bool open;
   final bool isLiveSegment;
+  final bool isLastProcessSegment;
   final bool canTranslateCot;
   final VoidCallback onToggleOpen;
   final ValueChanged<String> onToggleStep;
@@ -2516,6 +2783,8 @@ class _TurnProcessBlock extends StatelessWidget {
     var errTools = 0;
     var cancelledTools = 0;
     var runningToolCount = 0;
+    var sumReasonMs = 0;
+    var hasReasonMs = false;
     ToolStep? runningTool;
     for (final s in visibleSteps) {
       if (s is ToolStep) {
@@ -2528,23 +2797,31 @@ class _TurnProcessBlock extends StatelessWidget {
         if (s.status == 'cancelled') cancelledTools++;
       } else if (s is ReasoningStep) {
         reasonCount++;
+        if (s.durationMs != null && s.durationMs! > 0) {
+          sumReasonMs += s.durationMs!;
+          hasReasonMs = true;
+        }
       }
     }
     final isCancelledTurn = !segStreaming &&
         (turn.status == 'cancelled' || turn.status == 'interrupted') &&
         !turn.hasError;
-    final durSec = (isLiveSegment && turn.usage?.durationMs != null)
-        ? '${(turn.usage!.durationMs! / 1000).toStringAsFixed(1)}s'
+    final int? effectiveDurMs = isLastProcessSegment
+        ? (turn.usage?.durationMs ?? (hasReasonMs ? sumReasonMs : null))
+        : (hasReasonMs ? sumReasonMs : null);
+    final durSec = (effectiveDurMs != null && effectiveDurMs >= 100)
+        ? '${(effectiveDurMs / 1000).toStringAsFixed(1)}s'
         : null;
+    final hasSegmentError = errTools > 0 || (isLastProcessSegment && turn.hasError);
     final settledSummaryText = () {
       final bits = <String>[];
       if (isCancelledTurn) {
         bits.add('已停止');
       }
-      if (durSec != null) {
+      if (reasonCount > 0 && !isCancelledTurn) {
+        bits.add(durSec != null ? '已思考 $durSec' : '已思考');
+      } else if (durSec != null) {
         bits.add('耗时 $durSec');
-      } else if (reasonCount > 0 && !isCancelledTurn) {
-        bits.add('已思考');
       } else if (reasonCount > 0 && toolCount == 0) {
         bits.add('思考已中断');
       }
@@ -2552,7 +2829,7 @@ class _TurnProcessBlock extends StatelessWidget {
       if (errTools > 0) bits.add('$errTools 项异常');
       if (cancelledTools > 0 && errTools == 0 && !isCancelledTurn) bits.add('已中断');
       if (bits.isEmpty) {
-        return turn.hasError ? '执行遇到错误' : '执行过程 (${visibleSteps.length})';
+        return hasSegmentError ? '执行遇到错误' : '执行过程 (${visibleSteps.length})';
       }
       return bits.join(' · ');
     }();
@@ -2577,13 +2854,13 @@ class _TurnProcessBlock extends StatelessWidget {
                     child: segStreaming
                         ? _BreathingStatusDot(color: t.primary)
                         : Icon(
-                            errTools > 0 || (isLiveSegment && turn.hasError)
+                            hasSegmentError
                                 ? CupertinoIcons.exclamationmark_circle_fill
                                 : (isCancelledTurn
                                     ? CupertinoIcons.stop_circle
                                     : CupertinoIcons.sparkles),
                             size: 15.5,
-                            color: errTools > 0 || (isLiveSegment && turn.hasError)
+                            color: hasSegmentError
                                 ? t.err
                                 : (isCancelledTurn ? t.text3 : t.primary),
                           ),
@@ -2591,24 +2868,26 @@ class _TurnProcessBlock extends StatelessWidget {
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: segStreaming
-                      ? _LiveProcessSummaryText(
-                          runningTool: runningTool,
-                          runningToolCount: runningToolCount,
-                          hasAssistantText: turn.assistantText.isNotEmpty,
-                          hasReasoning: reasonCount > 0,
-                        )
-                      : Text(
-                          settledSummaryText,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                            color: t.text2,
+                  child: SelectionContainer.disabled(
+                    child: segStreaming
+                        ? _LiveProcessSummaryText(
+                            runningTool: runningTool,
+                            runningToolCount: runningToolCount,
+                            hasAssistantText: turn.assistantText.isNotEmpty,
+                            hasReasoning: reasonCount > 0,
+                          )
+                        : Text(
+                            settledSummaryText,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                              color: t.text2,
+                            ),
                           ),
-                        ),
+                  ),
                 ),
                 if (segStreaming) ...[
                   const SizedBox(width: 6),
@@ -2703,12 +2982,19 @@ class _TurnProcessBlock extends StatelessWidget {
                             width: 22,
                             height: 22,
                             child: Center(
-                              child: _BreathingStatusDot(color: t.primary),
+                              child: Container(
+                                width: 5,
+                                height: 5,
+                                decoration: BoxDecoration(
+                                  color: t.primary.withValues(alpha: 0.72),
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
                             ),
                           ),
                           const SizedBox(width: 6),
                           Expanded(
-                            child: GrassBagShimmerText(
+                            child: Text(
                               '正在分析结果并规划下一步…',
                               style: TextStyle(
                                 fontSize: 12.2,
@@ -2788,6 +3074,10 @@ class _SmoothDisclosureState extends State<_SmoothDisclosure>
   void didUpdateWidget(covariant _SmoothDisclosure oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.expanded == oldWidget.expanded) return;
+    if (mounted && MediaQuery.disableAnimationsOf(context)) {
+      _ctrl.value = widget.expanded ? 1.0 : 0.0;
+      return;
+    }
     if (widget.expanded) {
       _ctrl.forward();
     } else {
@@ -2804,6 +3094,9 @@ class _SmoothDisclosureState extends State<_SmoothDisclosure>
 
   @override
   Widget build(BuildContext context) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return widget.expanded ? widget.builder() : const SizedBox.shrink();
+    }
     if (!widget.expanded && _ctrl.isDismissed) {
       return const SizedBox.shrink();
     }
@@ -2995,6 +3288,8 @@ class _ThinkingRichProse extends StatelessWidget {
     return spans;
   }
 
+  static final RegExp _multiNewlineRe = RegExp(r'\n{2,}');
+
   @override
   Widget build(BuildContext context) {
     final trimmed = text.trim();
@@ -3004,7 +3299,7 @@ class _ThinkingRichProse extends StatelessWidget {
       height: lineHeight,
       color: bodyColor,
     );
-    final rawBlocks = trimmed.split(RegExp(r'\n{2,}'));
+    final rawBlocks = trimmed.split(_multiNewlineRe);
     final children = <Widget>[];
     for (var bi = 0; bi < rawBlocks.length; bi++) {
       final block = rawBlocks[bi].trim();
@@ -3208,17 +3503,6 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
     );
   }
 
-  static final Map<String, int> _thinkingStartedAtMs = <String, int>{};
-
-  static int _startedMsFor(String stepId) {
-    final existing = _thinkingStartedAtMs[stepId];
-    if (existing != null) return existing;
-    if (_thinkingStartedAtMs.length >= 64) {
-      _thinkingStartedAtMs.remove(_thinkingStartedAtMs.keys.first);
-    }
-    return _thinkingStartedAtMs[stepId] = DateTime.now().millisecondsSinceEpoch;
-  }
-
   bool _copied = false;
 
   void _handleCopyThinking(String text) {
@@ -3353,31 +3637,29 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                   width: 22,
                   height: 22,
                   child: Center(
-                    child: isLiveThinking
-                        ? _BreathingStatusDot(color: t.primary)
-                        : Container(
-                            width: 19,
-                            height: 19,
-                            decoration: BoxDecoration(
-                              color: expanded
-                                  ? t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11)
-                                  : (t.isDark
-                                      ? Colors.white.withValues(alpha: 0.06)
-                                      : t.fill1),
-                              shape: BoxShape.circle,
-                            ),
-                            child: Center(
-                              child: Icon(
-                                CupertinoIcons.sparkles,
-                                size: 11.5,
-                                color: expanded ? t.primary : t.text3,
-                              ),
-                            ),
-                          ),
+                    child: Container(
+                      width: 19,
+                      height: 19,
+                      decoration: BoxDecoration(
+                        color: (isLiveThinking || expanded)
+                            ? t.primary.withValues(alpha: t.isDark ? 0.18 : 0.11)
+                            : (t.isDark
+                                ? Colors.white.withValues(alpha: 0.06)
+                                : t.fill1),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Center(
+                        child: Icon(
+                          CupertinoIcons.sparkles,
+                          size: 11.5,
+                          color: (isLiveThinking || expanded) ? t.primary : t.text3,
+                        ),
+                      ),
+                    ),
                   ),
                 ),
                 const SizedBox(width: 7),
-                if (isLiveThinking) ...[
+                if (isLiveThinking)
                   Text(
                     '思考中',
                     style: TextStyle(
@@ -3385,29 +3667,20 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                       fontWeight: FontWeight.w600,
                       color: t.primary,
                     ),
-                  ),
-                  const SizedBox(width: 5),
-                  _LiveElapsedClock(
-                    startedAtMs: _startedMsFor(step.id),
-                    minTenths: 5,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w500,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                      color: t.text3,
+                  )
+                else
+                  SelectionContainer.disabled(
+                    child: Text(
+                      dur != null ? '深度思考 · $dur' : '深度思考',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                        color: expanded ? t.text : t.text2,
+                      ),
                     ),
                   ),
-                ] else
-                  Text(
-                    dur != null ? '深度思考 · $dur' : '深度思考',
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                      color: expanded ? t.text : t.text2,
-                    ),
-                  ),
-                if (!expanded && step.collapsedPreview.trim().isNotEmpty) ...[
+                if (!expanded && !showLiveTicker && step.collapsedPreview.trim().isNotEmpty) ...[
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 6),
                     child: Container(
@@ -3420,11 +3693,13 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                     ),
                   ),
                   Expanded(
-                    child: Text(
-                      step.collapsedPreview,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12.2, color: t.text3),
+                    child: SelectionContainer.disabled(
+                      child: Text(
+                        step.collapsedPreview,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.2, color: t.text3),
+                      ),
                     ),
                   ),
                 ] else
@@ -3665,53 +3940,37 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                         ? Colors.white.withValues(alpha: 0.08)
                         : t.sep.withValues(alpha: 0.65),
                   ),
-                  // Structured thinking prose body with subtle left accent quote rail
+                  // Structured thinking prose body with zero-IntrinsicHeight left gradient rail
                   Padding(
                     padding: const EdgeInsets.fromLTRB(13, 11, 14, 12),
-                    child: IntrinsicHeight(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Container(
-                            width: 2.5,
-                            margin: const EdgeInsets.only(right: 11, top: 2, bottom: 2),
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(99),
-                              gradient: LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: isLiveThinking
-                                    ? [
-                                        t.primary.withValues(alpha: 0.78),
-                                        t.primary.withValues(alpha: 0.18),
-                                      ]
-                                    : [
-                                        t.primary.withValues(alpha: t.isDark ? 0.42 : 0.34),
-                                        t.text3.withValues(alpha: 0.12),
-                                      ],
-                              ),
-                            ),
+                    child: CustomPaint(
+                      painter: _ThinkingLeftRailPainter(
+                        topColor: isLiveThinking
+                            ? t.primary.withValues(alpha: 0.78)
+                            : t.primary.withValues(alpha: t.isDark ? 0.42 : 0.34),
+                        bottomColor: isLiveThinking
+                            ? t.primary.withValues(alpha: 0.18)
+                            : t.text3.withValues(alpha: 0.12),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.only(left: 13.5),
+                        child: GrassBagSelectableScope(
+                          contextMenuBuilder: buildGrassBagSelectableContextMenu,
+                          key: ValueKey('think-body-${step.id}-$translated'),
+                          child: _ThinkingRichProse(
+                            text: displayBody,
+                            fontSize: 12.8,
+                            lineHeight: 1.66,
+                            bodyColor: t.text2,
+                            headingColor: t.text,
+                            mutedColor: t.text3,
+                            codeBg: t.isDark
+                                ? Colors.white.withValues(alpha: 0.08)
+                                : t.primary.withValues(alpha: 0.08),
+                            codeFg: t.isDark ? t.primaryHi : t.primary,
+                            accentColor: t.primary,
                           ),
-                          Expanded(
-                            child: GrassBagSelectableScope(
-                              contextMenuBuilder: buildGrassBagSelectableContextMenu,
-                              key: ValueKey('think-body-${step.id}-$translated'),
-                              child: _ThinkingRichProse(
-                                text: displayBody,
-                                fontSize: 12.8,
-                                lineHeight: 1.66,
-                                bodyColor: t.text2,
-                                headingColor: t.text,
-                                mutedColor: t.text3,
-                                codeBg: t.isDark
-                                    ? Colors.white.withValues(alpha: 0.08)
-                                    : t.primary.withValues(alpha: 0.08),
-                                codeFg: t.isDark ? t.primaryHi : t.primary,
-                                accentColor: t.primary,
-                              ),
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
@@ -5156,18 +5415,25 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
               builder: (_, ref, __) {
               final errSlice = ref.watch(
                 appProvider.select(
-                  (s) => (
-                    streaming: s.isStreaming,
-                    compacting: s.isCompactingContext,
-                    routableModelsCount: s.modelGroups
-                        .where((g) => g.routable)
-                        .fold<int>(0, (acc, g) => acc + g.models.length),
-                  ),
+                  (s) {
+                    var routableCount = 0;
+                    for (final g in s.modelGroups) {
+                      if (g.routable) {
+                        routableCount += g.models.length;
+                        if (routableCount > 1) break;
+                      }
+                    }
+                    return (
+                      streaming: s.isStreaming,
+                      compacting: s.isCompactingContext,
+                      hasMultipleRoutableModels: routableCount > 1,
+                    );
+                  },
                 ),
               );
               final streaming = errSlice.streaming;
               final showSwitchModelRetry = widget.onSwitchModelAndRetry != null &&
-                  errSlice.routableModelsCount > 1 &&
+                  errSlice.hasMultipleRoutableModels &&
                   (classified.actionKind == null ||
                       classified.actionKind == 'retry' ||
                       classified.actionKind == 'model');
@@ -5323,6 +5589,7 @@ class _AssistantBody extends StatefulWidget {
     this.onRegenerate,
     this.onSwitchModelAndRetry,
     this.onContinue,
+    this.onTypingActiveChanged,
     required this.onDeliverableTap,
   });
 
@@ -5347,6 +5614,7 @@ class _AssistantBody extends StatefulWidget {
   final VoidCallback? onRegenerate;
   final VoidCallback? onSwitchModelAndRetry;
   final VoidCallback? onContinue;
+  final ValueChanged<bool>? onTypingActiveChanged;
   final ValueChanged<Map<String, dynamic>> onDeliverableTap;
 
   @override
@@ -5538,30 +5806,137 @@ class _AssistantBodyState extends State<_AssistantBody>
     _lastPrefixScanLen = 0;
   }
 
-  static int _safeInitialReveal(String text) {
-    if (text.isEmpty) return 0;
-    if (text.length >= 2) {
-      final cu = text.codeUnitAt(0);
-      if (cu >= 0xD800 && cu <= 0xDBFF) return 2;
+  static int _codePointAt(String s, int index) {
+    final cu = s.codeUnitAt(index);
+    if (cu >= 0xD800 && cu <= 0xDBFF && index + 1 < s.length) {
+      final low = s.codeUnitAt(index + 1);
+      if (low >= 0xDC00 && low <= 0xDFFF) {
+        return 0x10000 + ((cu - 0xD800) << 10) + (low - 0xDC00);
+      }
+    }
+    return cu;
+  }
+
+  static int _codePointLen(String s, int index) {
+    final cu = s.codeUnitAt(index);
+    if (cu >= 0xD800 && cu <= 0xDBFF && index + 1 < s.length) {
+      final low = s.codeUnitAt(index + 1);
+      if (low >= 0xDC00 && low <= 0xDFFF) return 2;
     }
     return 1;
   }
 
-  // Smooth 60/120Hz adaptive typewriter engine (eliminates lumpy chunk pops & vertical jitter)
+  static bool _isCombiningOrEmojiExtend(int cp) {
+    return cp == 0xFE0E ||
+        cp == 0xFE0F ||
+        cp == 0x20E3 ||
+        (cp >= 0x1F3FB && cp <= 0x1F3FF) || // Emoji skin tones
+        (cp >= 0x0300 && cp <= 0x036F) || // Combining diacritics
+        (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+        (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+        (cp >= 0x20D0 && cp <= 0x20FF) ||
+        (cp >= 0xFE20 && cp <= 0xFE2F) ||
+        (cp >= 0xE0020 && cp <= 0xE007F); // Tag sequence (subdivision flags)
+  }
+
+  static bool _isRegionalIndicator(int cp) => cp >= 0x1F1E6 && cp <= 0x1F1FF;
+
+  /// Advances [pos] past any incomplete UTF-16 surrogate pair, regional-indicator flag pair,
+  /// ZWJ sequence, skin-tone modifier, variation selector, or combining mark so multi-codepoint
+  /// emoji and accented characters NEVER split mid-cluster during streaming!
+  static int _advancePastGraphemeCluster(String text, int pos, int targetLen) {
+    var next = pos.clamp(0, targetLen);
+    if (next <= 0 || next >= targetLen) return next;
+    // 1. Never split a UTF-16 surrogate pair.
+    final prevCu = text.codeUnitAt(next - 1);
+    if (prevCu >= 0xD800 && prevCu <= 0xDBFF) {
+      next++;
+      if (next >= targetLen) return targetLen;
+    }
+    // 2. Keep Regional Indicator flag pairs atomic (count consecutive RIs before `next`).
+    var riStart = next;
+    var riCount = 0;
+    while (riStart >= 2) {
+      final hi = text.codeUnitAt(riStart - 2);
+      final lo = text.codeUnitAt(riStart - 1);
+      if (hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF) {
+        final cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+        if (_isRegionalIndicator(cp)) {
+          riCount++;
+          riStart -= 2;
+          continue;
+        }
+      }
+      break;
+    }
+    if (riCount.isOdd && next < targetLen && _isRegionalIndicator(_codePointAt(text, next))) {
+      next += _codePointLen(text, next);
+      if (next >= targetLen) return targetLen;
+    }
+    // 3. Absorb trailing variation selectors, skin-tone modifiers, combining marks, and ZWJ chains.
+    var guard = 0;
+    while (next < targetLen && guard++ < 16) {
+      final cp = _codePointAt(text, next);
+      if (_isCombiningOrEmojiExtend(cp)) {
+        next += _codePointLen(text, next);
+        continue;
+      }
+      if (cp == 0x200D /* ZWJ */) {
+        next += 1;
+        if (next < targetLen) {
+          next += _codePointLen(text, next);
+        }
+        continue;
+      }
+      // If the previous char itself was a ZWJ, absorb the joined codepoint too.
+      if (next > 0 && text.codeUnitAt(next - 1) == 0x200D) {
+        next += _codePointLen(text, next);
+        continue;
+      }
+      break;
+    }
+    return next.clamp(0, targetLen);
+  }
+
+  static int _safeInitialReveal(String text) {
+    if (text.isEmpty) return 0;
+    return _advancePastGraphemeCluster(text, 1, text.length);
+  }
+
+  // Smooth 60/120Hz EMA-paced adaptive typewriter engine (Codex-grade liquid cadence)
   late int _revealedLen;
   double _charBudget = 0.0;
+  double _incomingRateCps = 72.0;
+  int _lastArrivalAtMs = 0;
+  int _idleTicks = 0;
+  bool _reportedTypingActive = false;
   Duration? _lastEmitElapsed;
   Ticker? _typeTicker;
   Duration? _lastTickElapsed;
+
+  void _syncTypingActiveReport({bool forceFalse = false}) {
+    final nextActive = !forceFalse &&
+        mounted &&
+        (widget.isStreaming || _revealedLen < widget.text.length);
+    if (nextActive == _reportedTypingActive) return;
+    _reportedTypingActive = nextActive;
+    final cb = widget.onTypingActiveChanged;
+    if (cb == null) return;
+    // Defer notification out of build/initState/didUpdateWidget to keep parent setState clean.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      cb(nextActive);
+    });
+  }
 
   @override
   void initState() {
     super.initState();
     // Completed historical turns mount at 100% immediately (zero replay!).
     // Streaming turns restore prior progress if remounted after scrolling out & back,
-    // and reveal at least 1 character on Frame 0 so the assistant block never collapses to 0px -> 50px.
+    // and reveal at least 1 full grapheme on Frame 0 so the assistant block never collapses.
     if (widget.isStreaming) {
       _animateActionStripEntrance = true;
+      _lastArrivalAtMs = DateTime.now().millisecondsSinceEpoch;
       final prev = _revealedProgressByTurn[widget.turnId] ?? 0;
       if (prev > 0) {
         _revealedLen = prev.clamp(0, widget.text.length);
@@ -5579,15 +5954,21 @@ class _AssistantBodyState extends State<_AssistantBody>
     if (widget.isStreaming && _revealedLen < widget.text.length) {
       _startTypeTicker();
     }
+    _syncTypingActiveReport();
   }
 
   @override
   void didUpdateWidget(covariant _AssistantBody oldWidget) {
     super.didUpdateWidget(oldWidget);
     final targetLen = widget.text.length;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    var snappedBackgroundGap = false;
     if (oldWidget.turnId != widget.turnId) {
       _disposeAllCachedBlocks();
       _streamedBlockIndices.clear();
+      _incomingRateCps = 72.0;
+      _lastArrivalAtMs = widget.isStreaming ? nowMs : 0;
+      _idleTicks = 0;
       if (widget.isStreaming) {
         final prev = _revealedProgressByTurn[widget.turnId] ?? 0;
         if (prev > 0) {
@@ -5608,6 +5989,9 @@ class _AssistantBodyState extends State<_AssistantBody>
       _streamedBlockIndices.clear();
       _revealedLen = 0;
       _charBudget = 0.0;
+      _incomingRateCps = 72.0;
+      _lastArrivalAtMs = 0;
+      _idleTicks = 0;
       _revealedProgressByTurn.remove(widget.turnId);
     } else if (oldWidget.text != widget.text) {
       final isPureAppend = oldWidget.text.isNotEmpty &&
@@ -5626,9 +6010,28 @@ class _AssistantBodyState extends State<_AssistantBody>
         _revealedLen = targetLen;
         _charBudget = 0.0;
         _rememberRevealed(widget.turnId, _revealedLen);
-      } else if (widget.isStreaming && _revealedLen == 0 && targetLen > 0) {
-        // First token arrived while streaming -> reveal 1 char immediately so Frame 0 never collapses!
-        _revealedLen = _safeInitialReveal(widget.text);
+      } else {
+        final deltaChars = targetLen - oldWidget.text.length;
+        if (widget.isStreaming && deltaChars > 0) {
+          final dtMs = _lastArrivalAtMs > 0 ? (nowMs - _lastArrivalAtMs) : 0;
+          if (dtMs > 1200 && (targetLen - _revealedLen) > 240) {
+            // App resumed from background or large reconnect snapshot arrived -> snap instantly
+            // instead of replaying thousands of buffered characters!
+            _revealedLen = targetLen;
+            _charBudget = 0.0;
+            _rememberRevealed(widget.turnId, _revealedLen);
+            snappedBackgroundGap = true;
+          } else if (dtMs >= 10 && dtMs <= 1200) {
+            final instRate = (deltaChars * 1000.0 / dtMs).clamp(18.0, 1600.0);
+            _incomingRateCps = _incomingRateCps * 0.72 + instRate * 0.28;
+          }
+          _lastArrivalAtMs = nowMs;
+          _idleTicks = 0;
+        }
+        if (!snappedBackgroundGap && widget.isStreaming && _revealedLen == 0 && targetLen > 0) {
+          // First token arrived while streaming -> reveal 1 grapheme immediately so Frame 0 never collapses!
+          _revealedLen = _safeInitialReveal(widget.text);
+        }
       }
     } else if (widget.isStreaming && _revealedLen == 0 && targetLen > 0) {
       _revealedLen = _safeInitialReveal(widget.text);
@@ -5648,8 +6051,10 @@ class _AssistantBodyState extends State<_AssistantBody>
       _revealedLen = targetLen;
       _revealedProgressByTurn.remove(widget.turnId);
       _stopTypeTicker();
-    } else if (oldWidget.isStreaming && !widget.isStreaming && widget.cancelledPartial) {
-      // User tapped Stop -> halt typewriter INSTANTLY instead of drifting another ~300ms!
+    } else if (oldWidget.isStreaming &&
+        !widget.isStreaming &&
+        (widget.cancelledPartial || (targetLen - _revealedLen) > 360)) {
+      // User tapped Stop OR a huge final tail arrived on completion -> snap cleanly immediately!
       _revealedLen = targetLen;
       _revealedProgressByTurn.remove(widget.turnId);
       _stopTypeTicker();
@@ -5659,6 +6064,7 @@ class _AssistantBodyState extends State<_AssistantBody>
       _revealedProgressByTurn.remove(widget.turnId);
       _stopTypeTicker();
     }
+    _syncTypingActiveReport();
   }
 
   @override
@@ -5680,6 +6086,13 @@ class _AssistantBodyState extends State<_AssistantBody>
 
   @override
   void dispose() {
+    if (_reportedTypingActive) {
+      _reportedTypingActive = false;
+      final cb = widget.onTypingActiveChanged;
+      if (cb != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => cb(false));
+      }
+    }
     if (widget.isStreaming && _revealedLen > 0 && widget.text.isNotEmpty) {
       _rememberRevealed(widget.turnId, _revealedLen);
     } else if (widget.text.isEmpty) {
@@ -5692,6 +6105,7 @@ class _AssistantBodyState extends State<_AssistantBody>
 
   void _startTypeTicker() {
     _typeTicker ??= createTicker(_onTypeTick);
+    _idleTicks = 0;
     if (!_typeTicker!.isActive) {
       _lastTickElapsed = null;
       _typeTicker!.start();
@@ -5705,6 +6119,7 @@ class _AssistantBodyState extends State<_AssistantBody>
     _lastTickElapsed = null;
     _lastEmitElapsed = null;
     _charBudget = 0.0;
+    _idleTicks = 0;
   }
 
   void _onTypeTick(Duration elapsed) {
@@ -5721,35 +6136,45 @@ class _AssistantBodyState extends State<_AssistantBody>
     final targetLen = widget.text.length;
     final lag = targetLen - _revealedLen;
     if (lag <= 0) {
+      // Keep ticker & fractional budget alive briefly (~80ms / 5 ticks) between live WS frames
+      // so micro-pauses in token arrival never cause stop-start staccato beats!
+      if (widget.isStreaming && _idleTicks < 5) {
+        _idleTicks++;
+        return;
+      }
       _stopTypeTicker();
+      _syncTypingActiveReport();
       return;
     }
+    _idleTicks = 0;
 
-    // Responsive, liquid token cadence inspired by ChatGPT iOS / Claude iOS / Cherry Studio:
-    // stays tightly locked (~45-70ms behind live stream) without erratic slow-fast-slow hiccups
-    // or sluggish post-stream catch-up tails!
+    // EMA-paced liquid token cadence (Codex / Claude iOS feel):
+    // matches actual model output velocity with gentle lag spring (never drains-and-stalls on
+    // slow reasoning models, never lags behind on fast burst streams, and finishes within ~220ms!).
     final charsPerSec = widget.isStreaming
-        ? (105.0 + lag * 11.5).clamp(105.0, 2400.0)
-        : (420.0 + lag * 24.0).clamp(420.0, 4800.0);
+        ? math.max(22.0, _incomingRateCps * 1.08 + lag * 6.5).clamp(22.0, 1800.0)
+        : math.max(480.0, lag / 0.22).clamp(480.0, 4800.0);
     _charBudget += charsPerSec * dtSec;
     final step = _charBudget.floor();
     if (step <= 0) return;
 
-    // Adaptive setState pacing: 60Hz (16ms) for crisp prose, 30Hz (33ms) for very long unsettled
-    // code/table tails (>500 chars) to avoid redundant full-tail re-layout on 120Hz displays.
-    final unsettledLen = _revealedLen - _settledLen;
-    final minEmitUs = widget.isStreaming
-        ? (unsettledLen > 500 ? 33000 : 15500)
-        : 15500;
+    // Consistent 60Hz (15.5ms) pacing across both prose AND code blocks (code highlighting is
+    // already line-cached, so keeping 60Hz eliminates any sudden 60Hz -> 30Hz drop!).
+    const minEmitUs = 15500;
     if (_lastEmitElapsed != null &&
         (elapsed - _lastEmitElapsed!).inMicroseconds < minEmitUs &&
         _revealedLen + step < targetLen) {
       return;
     }
     _lastEmitElapsed = elapsed;
-    _charBudget -= step;
 
-    var nextLen = _snapRevealBoundary(widget.text, (_revealedLen + step).clamp(0, targetLen), targetLen);
+    final nextLen = _snapRevealBoundary(
+      widget.text,
+      (_revealedLen + step).clamp(0, targetLen),
+      targetLen,
+    );
+    final actualDelta = nextLen - _revealedLen;
+    _charBudget = (_charBudget - actualDelta).clamp(-4.0, 64.0);
     if (nextLen != _revealedLen) {
       _rememberRevealed(widget.turnId, nextLen);
       setState(() {
@@ -5759,22 +6184,18 @@ class _AssistantBodyState extends State<_AssistantBody>
     if (_revealedLen >= targetLen && !widget.isStreaming) {
       _revealedProgressByTurn.remove(widget.turnId);
       _stopTypeTicker();
+      _syncTypingActiveReport();
     }
   }
 
-  /// Snaps streaming frontier cleanly to UTF-16 surrogate pairs, paired Markdown delimiters
+  /// Snaps streaming frontier cleanly to full Unicode grapheme clusters (surrogates, ZWJ emoji,
+  /// flags, skin tones, variation selectors, combining marks), paired Markdown delimiters
   /// (`**`, `__`, `~~`, `$$`, `` `` ``), and short ASCII word tails (<=4 chars) so words &
-  /// inline formatting materialize smoothly without mid-word/mid-syntax flicker.
+  /// inline formatting materialize smoothly without mid-word/mid-emoji/mid-syntax flicker.
   static int _snapRevealBoundary(String text, int rawNext, int targetLen) {
-    var next = rawNext.clamp(0, targetLen);
+    var next = _advancePastGraphemeCluster(text, rawNext, targetLen);
     if (next <= 0 || next >= targetLen) return next;
-    // 1. Never split a UTF-16 surrogate pair (emoji / rare CJK).
-    final prevCu = text.codeUnitAt(next - 1);
-    if (prevCu >= 0xD800 && prevCu <= 0xDBFF) {
-      next++;
-      if (next >= targetLen) return targetLen;
-    }
-    // 2. Keep paired 2-char Markdown delimiters atomic (`**`, `__`, `~~`, `$$`, `` `` ``).
+    // Keep paired 2-char Markdown delimiters atomic (`**`, `__`, `~~`, `$$`, `` `` ``).
     final cBefore = text.codeUnitAt(next - 1);
     final cAt = text.codeUnitAt(next);
     if (cBefore == cAt &&
@@ -5786,7 +6207,7 @@ class _AssistantBodyState extends State<_AssistantBody>
       next++;
       if (next >= targetLen) return targetLen;
     }
-    // 3. Snap short remaining ASCII word tail (<=4 alnum chars) so words pop cleanly whole.
+    // Snap short remaining ASCII word tail (<=4 alnum chars) so words pop cleanly whole.
     bool isAsciiWord(int cu) =>
         (cu >= 0x30 && cu <= 0x39) ||
         (cu >= 0x41 && cu <= 0x5A) ||
@@ -5801,7 +6222,7 @@ class _AssistantBodyState extends State<_AssistantBody>
         next = look;
       }
     }
-    return next;
+    return _advancePastGraphemeCluster(text, next, targetLen);
   }
 
   static bool _isClosingFence(String trimmedLine, String fenceChar, int fenceLen) {
@@ -5816,18 +6237,23 @@ class _AssistantBodyState extends State<_AssistantBody>
 
   static final RegExp _incompleteLinkTailRe = RegExp(r'(!?)\[([^\]\n]+)\]\([^)\n]*$');
   static final RegExp _incompleteBlockStarterRe = RegExp(
-    r'^(?:#{1,6}\s*|-{1,2}|>{1}\s*\[![A-Za-z]*|[-*+]\s+\[[ xX]?\]?)$',
+    r'^(?:#{1,6}\s*|-{1,2}|\*{1,2}|_{1,2}|~{1,2}|`{1,2}|>+\s*(?:\[![A-Za-z]*\]?)?|[-*+]\s+(?:\[[ xX]?\]?\s*)?|\d+[.)]\s+)$',
   );
+  static final RegExp _partialPipeLessTableSepRe = RegExp(r'^\|?[\s:\-]+$');
+  static final RegExp _bareCurrencyAmountRe =
+      RegExp(r'^\d[\d,.]*(?:\s*(?:k|m|b|万|亿|元|美元|USD))?$', caseSensitive: false);
 
   /// Stabilize dangling unclosed block & inline syntax at the streaming tail
-  /// (`**`, `` ` ``, `~~`, `[label](url`, GFM table separators, partial closing code/math fences)
-  /// so tokens render styled smoothly with ZERO raw-syntax flash or card flicker.
+  /// (`**`, `__`, `*`, `_`, `***`, `` ` ``, `~~`, `$...$`, `\(...\)`, `[label](url`,
+  /// GFM table separators, partial code/math fences) using a LIFO delimiter stack so tokens
+  /// render styled smoothly with ZERO raw-syntax flash on spaces, nested markers, or card flicker.
   static String _stabilizeStreamingText(String raw, [int settledOffset = 0]) {
     if (raw.isEmpty) return raw;
     String? openChar;
     var openLen = 0;
     var openFenceLineStart = -1;
     var inMathBlock = false;
+    var mathBlockLineStart = -1;
     var mathBlockCloser = r'$$';
     var pos = settledOffset.clamp(0, raw.length);
     final rawLen = raw.length;
@@ -5851,14 +6277,17 @@ class _AssistantBodyState extends State<_AssistantBody>
           }
         } else if (exactTrim.startsWith(r'$$') && !exactTrim.substring(2).contains(r'$$')) {
           inMathBlock = true;
+          mathBlockLineStart = pos;
           mathBlockCloser = r'$$';
         } else if (exactTrim.startsWith(r'\[') && !exactTrim.substring(2).contains(r'\]')) {
           inMathBlock = true;
+          mathBlockLineStart = pos;
           mathBlockCloser = r'\]';
         }
       } else if (inMathBlock) {
         if (exactTrim.contains(mathBlockCloser)) {
           inMathBlock = false;
+          mathBlockLineStart = -1;
         }
       } else if (_isClosingFence(t, openChar!, openLen)) {
         openChar = null;
@@ -5888,8 +6317,19 @@ class _AssistantBodyState extends State<_AssistantBody>
       return raw;
     }
 
-    // 2. Inside an open display math block: strip trailing single `$` or `\` partial closer.
+    // 2. Inside an open display math block:
+    //    - Hold bare `$$` or `\[` opener line until formula body arrives (no empty math card flash!)
+    //    - Strip trailing single `$` or `\` partial closer on subsequent lines.
     if (inMathBlock) {
+      final mathOpenLine = raw.substring(mathBlockLineStart).trim();
+      if (lastLineStart == mathBlockLineStart &&
+          (mathOpenLine == r'$$' || mathOpenLine == r'\[')) {
+        return mathBlockLineStart > 0 ? raw.substring(0, mathBlockLineStart - 1) : '';
+      }
+      final bodyAfterOpener = raw.substring(mathBlockLineStart + 2).trim();
+      if (bodyAfterOpener.isEmpty) {
+        return mathBlockLineStart > 0 ? raw.substring(0, mathBlockLineStart - 1) : '';
+      }
       final lastLine = raw.substring(lastLineStart).trim();
       if ((mathBlockCloser == r'$$' && lastLine == r'$') ||
           (mathBlockCloser == r'\]' && lastLine == r'\')) {
@@ -5904,16 +6344,17 @@ class _AssistantBodyState extends State<_AssistantBody>
     var tail = lastNl >= 0 ? raw.substring(lastNl + 1) : raw;
     final tailTrim = tail.trim();
 
-    // 3a. GFM table streaming protection:
-    //     - If the previous line looks like a table header/row (`contains('|')`):
-    //       * Bare `|` at the start of a new row -> hold until first cell chars arrive (no stray `|` paragraph).
-    //       * Partial separator row (`| --- | ` / `| --- | :`) -> normalize to clean closed separator so
-    //         `_tableSepPattern` stays matched continuously and never flips back to raw pipe text!
+    // 3a. GFM table streaming protection (handles BOTH piped `| a | b |` AND pipe-less `a | b`!):
     if (lastNl > 0) {
       final prevNl = raw.lastIndexOf('\n', lastNl - 1);
       final prevLine = raw.substring(prevNl + 1, lastNl).trim();
-      if (prevLine.contains('|')) {
-        if (tailTrim == '|' || tailTrim == '| -' || tailTrim == '| :' || tailTrim == '| :-') {
+      if (prevLine.contains('|') && !_hrPattern.hasMatch(prevLine)) {
+        if (tailTrim == '|' ||
+            tailTrim == '| -' ||
+            tailTrim == '| :' ||
+            tailTrim == '| :-' ||
+            (!tailTrim.contains('|') && _partialPipeLessTableSepRe.hasMatch(tailTrim))) {
+          // Hold bare `|` or pipe-less `---` separator prefix until `|` arrives (zero <Divider> flash!)
           return raw.substring(0, lastNl);
         }
         if (_streamingTableSepPartialRe.hasMatch(tailTrim) &&
@@ -5928,7 +6369,7 @@ class _AssistantBodyState extends State<_AssistantBody>
       }
     }
 
-    // 3b. Hold bare line-start block tokens (`#`, `## `, `--`, `> [!`, `- [x]`) until content arrives.
+    // 3b. Hold bare line-start block tokens (`#`, `- `, `1. `, `> `, `> [!`, `- [x]`, `**`, `~~`) until content arrives.
     if (tailTrim.isNotEmpty && _incompleteBlockStarterRe.hasMatch(tailTrim)) {
       return lastNl >= 0 ? raw.substring(0, lastNl) : '';
     }
@@ -5942,41 +6383,39 @@ class _AssistantBodyState extends State<_AssistantBody>
       tail = '${tail.substring(0, linkMatch.start)}${isImg ? '' : label}';
     }
 
-    // 3d. Single-pass escape- and backtick-aware scanner over the active paragraph so
-    //     code spans like `` `a**b` ``, multi-line bold `**a\nb`, `***`, and inline math
-    //     `$x+y` / `\(x+y` stabilize smoothly with zero raw-syntax flash!
+    // 3d. Single-pass LIFO delimiter stack over the active paragraph so nested inline styles
+    //     (`***bold italic`, `**bold *italic`, `**bold \`code`, `__bold__`, `_italic_`,
+    //     `$x + y`, `\(x+y`) stabilize with ZERO raw-syntax flash even on trailing spaces!
     var paraStart = settledOffset.clamp(0, prefix.length);
     final blankBreak = prefix.lastIndexOf('\n\n');
     if (blankBreak >= paraStart) {
       paraStart = blankBreak + 2;
     }
     final activePara = '${prefix.substring(paraStart)}$tail';
-    int openTickLen = 0;
-    int openTickStart = -1;
-    bool openBold = false;
-    int openBoldStart = -1;
-    bool openItalic = false;
-    int openItalicStart = -1;
-    bool openStrike = false;
-    int openStrikeStart = -1;
-    bool openDollarMath = false;
-    int openDollarStart = -1;
-    bool openParenMath = false;
-    int openParenStart = -1;
+    final stack = <({String kind, int start, int len})>[];
+
+    bool isWs(String c) => c == ' ' || c == '\t' || c == '\n';
+    int findInStack(String kind) {
+      for (var s = stack.length - 1; s >= 0; s--) {
+        if (stack[s].kind == kind) return s;
+      }
+      return -1;
+    }
 
     var i = 0;
     final pLen = activePara.length;
     while (i < pLen) {
       final ch = activePara[i];
-      if (openTickLen > 0) {
+      final topKind = stack.isNotEmpty ? stack.last.kind : null;
+
+      if (topKind == 'code') {
         if (ch == '`') {
           var end = i;
           while (end < pLen && activePara[end] == '`') {
             end++;
           }
-          if (end - i == openTickLen) {
-            openTickLen = 0;
-            openTickStart = -1;
+          if (end - i == stack.last.len) {
+            stack.removeLast();
           }
           i = end;
           continue;
@@ -5984,174 +6423,313 @@ class _AssistantBodyState extends State<_AssistantBody>
         i++;
         continue;
       }
+
       if (ch == r'\' && i + 1 < pLen) {
         final nextCh = activePara[i + 1];
-        if (!openParenMath && nextCh == '(') {
-          openParenMath = true;
-          openParenStart = i;
+        if (topKind != 'parenMath' && topKind != 'dollarMath' && nextCh == '(') {
+          stack.add((kind: 'parenMath', start: i, len: 2));
           i += 2;
           continue;
         }
-        if (openParenMath && nextCh == ')') {
-          openParenMath = false;
-          openParenStart = -1;
+        if (topKind == 'parenMath' && nextCh == ')') {
+          stack.removeLast();
           i += 2;
           continue;
         }
         i += 2;
         continue;
       }
-      if (openParenMath) {
+
+      if (topKind == 'parenMath') {
         i++;
         continue;
       }
+
+      if (topKind == 'dollarMath') {
+        if (ch == '\n') {
+          stack.removeLast();
+          i++;
+          continue;
+        }
+        if (ch == r'$') {
+          final prevSpace = i > 0 && (activePara[i - 1] == ' ' || activePara[i - 1] == '\t');
+          if (!prevSpace) {
+            stack.removeLast();
+          }
+        }
+        i++;
+        continue;
+      }
+
       if (ch == '`') {
         var end = i;
         while (end < pLen && activePara[end] == '`') {
           end++;
         }
-        openTickLen = end - i;
-        openTickStart = i;
+        stack.add((kind: 'code', start: i, len: end - i));
         i = end;
         continue;
       }
+
       if (ch == r'$') {
         final isDouble = i + 1 < pLen && activePara[i + 1] == r'$';
         if (isDouble) {
           i += 2;
           continue;
         }
-        if (!openDollarMath) {
-          final prevWord = i > 0 && _isWordChar(activePara.codeUnitAt(i - 1));
-          final nextSpace = i + 1 < pLen && (activePara[i + 1] == ' ' || activePara[i + 1] == '\t' || activePara[i + 1] == '\n');
-          if (!prevWord && !nextSpace) {
-            openDollarMath = true;
-            openDollarStart = i;
-          }
+        final prevWord = i > 0 && _isWordChar(activePara.codeUnitAt(i - 1));
+        final nextSpace = i + 1 < pLen && isWs(activePara[i + 1]);
+        final isShellBrace = i + 1 < pLen && activePara[i + 1] == '{';
+        if (!prevWord && !nextSpace && !isShellBrace) {
+          stack.add((kind: 'dollarMath', start: i, len: 1));
+        }
+        i++;
+        continue;
+      }
+
+      // Triple asterisk `***` (bold + italic)
+      if (ch == '*' && i + 2 < pLen && activePara[i + 1] == '*' && activePara[i + 2] == '*') {
+        final triIdx = findInStack('boldItalic');
+        if (triIdx >= 0) {
+          stack.removeRange(triIdx, stack.length);
         } else {
-          final prevSpace = i > 0 && (activePara[i - 1] == ' ' || activePara[i - 1] == '\t');
-          if (!prevSpace) {
-            openDollarMath = false;
-            openDollarStart = -1;
+          final bIdx = findInStack('boldStar');
+          final iIdx = findInStack('italicStar');
+          if (bIdx >= 0 && iIdx >= 0) {
+            stack.removeRange(math.min(bIdx, iIdx), stack.length);
+          } else {
+            final nextSpace = i + 3 < pLen && isWs(activePara[i + 3]);
+            if (!nextSpace) {
+              stack.add((kind: 'boldItalic', start: i, len: 3));
+            }
           }
         }
-        i++;
+        i += 3;
         continue;
       }
-      if (openDollarMath) {
-        if (ch == '\n') {
-          openDollarMath = false;
-          openDollarStart = -1;
-        }
-        i++;
-        continue;
-      }
+
+      // Double asterisk `**`
       if (ch == '*' && i + 1 < pLen && activePara[i + 1] == '*') {
-        // Skip `***` if it's a bare trailing triple-asterisk opener
-        if (i + 2 < pLen && activePara[i + 2] == '*' && i + 3 == pLen) {
-          return '${prefix.substring(0, paraStart)}${activePara.substring(0, i)}';
-        }
-        if (openBold) {
-          openBold = false;
-          openBoldStart = -1;
+        final bIdx = findInStack('boldStar');
+        if (bIdx >= 0) {
+          final prevSpace = i > 0 && isWs(activePara[i - 1]);
+          if (!prevSpace) {
+            stack.removeRange(bIdx, stack.length);
+          }
         } else {
-          openBold = true;
-          openBoldStart = i;
+          final nextSpace = i + 2 < pLen && isWs(activePara[i + 2]);
+          if (!nextSpace) {
+            stack.add((kind: 'boldStar', start: i, len: 2));
+          }
         }
         i += 2;
         continue;
       }
-      if (ch == '*' && !openBold) {
-        final prevSpaceOrStart = i == 0 || activePara[i - 1] == ' ' || activePara[i - 1] == '\n' || activePara[i - 1] == '(';
-        final nextNonSpace = i + 1 < pLen && activePara[i + 1] != ' ' && activePara[i + 1] != '\n' && activePara[i + 1] != '*';
-        if (!openItalic) {
-          if (prevSpaceOrStart && nextNonSpace) {
-            openItalic = true;
-            openItalicStart = i;
+
+      // Single asterisk `*` (supports nesting inside `**bold**` AND CJK adjacency!)
+      if (ch == '*') {
+        final iIdx = findInStack('italicStar');
+        if (iIdx >= 0) {
+          final prevNonSpace = i > 0 && !isWs(activePara[i - 1]);
+          if (prevNonSpace) {
+            stack.removeRange(iIdx, stack.length);
           }
         } else {
-          final prevNonSpace = i > 0 && activePara[i - 1] != ' ' && activePara[i - 1] != '\n';
-          if (prevNonSpace) {
-            openItalic = false;
-            openItalicStart = -1;
+          final prevAllows = i == 0 || !_isWordChar(activePara.codeUnitAt(i - 1));
+          final nextAllows = i + 1 == pLen || (!isWs(activePara[i + 1]) && activePara[i + 1] != '*');
+          if (prevAllows && nextAllows) {
+            stack.add((kind: 'italicStar', start: i, len: 1));
           }
         }
         i++;
         continue;
       }
-      if (ch == '~' && i + 1 < pLen && activePara[i + 1] == '~') {
-        if (openStrike) {
-          openStrike = false;
-          openStrikeStart = -1;
+
+      // Double underscore `__`
+      if (ch == '_' && i + 1 < pLen && activePara[i + 1] == '_') {
+        final buIdx = findInStack('boldUnder');
+        final prevWord = i > 0 && _isWordChar(activePara.codeUnitAt(i - 1));
+        final nextWord = i + 2 < pLen && _isWordChar(activePara.codeUnitAt(i + 2));
+        if (buIdx >= 0) {
+          final prevSpace = i > 0 && isWs(activePara[i - 1]);
+          if (!prevSpace && !nextWord) {
+            stack.removeRange(buIdx, stack.length);
+          }
         } else {
-          openStrike = true;
-          openStrikeStart = i;
+          final nextSpace = i + 2 < pLen && isWs(activePara[i + 2]);
+          if (!prevWord && !nextSpace) {
+            stack.add((kind: 'boldUnder', start: i, len: 2));
+          }
         }
         i += 2;
         continue;
       }
+
+      // Single underscore `_` (never triggers mid-snake_case!)
+      if (ch == '_') {
+        final iuIdx = findInStack('italicUnder');
+        final prevWord = i > 0 && _isWordChar(activePara.codeUnitAt(i - 1));
+        final nextWord = i + 1 < pLen && _isWordChar(activePara.codeUnitAt(i + 1));
+        if (iuIdx >= 0) {
+          final prevNonSpace = i > 0 && !isWs(activePara[i - 1]);
+          if (prevNonSpace && !nextWord) {
+            stack.removeRange(iuIdx, stack.length);
+          }
+        } else {
+          final nextAllows = i + 1 == pLen || (!isWs(activePara[i + 1]) && activePara[i + 1] != '_');
+          if (!prevWord && nextAllows) {
+            stack.add((kind: 'italicUnder', start: i, len: 1));
+          }
+        }
+        i++;
+        continue;
+      }
+
+      // Strikethrough `~~`
+      if (ch == '~' && i + 1 < pLen && activePara[i + 1] == '~') {
+        final stIdx = findInStack('strike');
+        if (stIdx >= 0) {
+          final prevSpace = i > 0 && isWs(activePara[i - 1]);
+          if (!prevSpace) {
+            stack.removeRange(stIdx, stack.length);
+          }
+        } else {
+          final nextSpace = i + 2 < pLen && isWs(activePara[i + 2]);
+          if (!nextSpace) {
+            stack.add((kind: 'strike', start: i, len: 2));
+          }
+        }
+        i += 2;
+        continue;
+      }
+
       i++;
     }
 
+    if (stack.isEmpty) {
+      return '$prefix$tail';
+    }
+
     final basePrefix = prefix.substring(0, paraStart);
-    if (openTickLen > 0) {
-      if (openTickStart + openTickLen == pLen) {
-        return '$basePrefix${activePara.substring(0, openTickStart)}';
-      }
-      return '$basePrefix$activePara${'`' * openTickLen}';
-    }
-    if (openParenMath) {
-      final body = activePara.substring(openParenStart + 2);
-      if (body.trim().isEmpty || body == r'\') {
-        return '$basePrefix${activePara.substring(0, openParenStart)}';
-      }
-      if (activePara.endsWith(r'\')) {
-        return '$basePrefix${activePara.substring(0, pLen - 1)}\\)';
-      }
-      return '$basePrefix$activePara\\)';
-    }
-    if (openDollarMath) {
-      final body = activePara.substring(openDollarStart + 1);
+    var out = activePara;
+
+    // 1. Strip any empty bare openers sitting right at the streaming frontier (e.g. `Hello **`, `Hello \(`).
+    while (stack.isNotEmpty) {
+      final top = stack.last;
+      final body = out.substring(top.start + top.len);
       if (body.isEmpty) {
-        return '$basePrefix${activePara.substring(0, openDollarStart)}';
+        out = out.substring(0, top.start);
+        stack.removeLast();
+        continue;
       }
-      if (!body.endsWith(' ') && !body.endsWith('\t') && !_looksLikeCurrencyNotMath(body, false)) {
-        return '$basePrefix$activePara\$';
+      if (top.kind == 'parenMath' && (body.trim().isEmpty || body == r'\')) {
+        out = out.substring(0, top.start);
+        stack.removeLast();
+        continue;
+      }
+      if (top.kind == 'dollarMath' &&
+          (_looksLikeCurrencyNotMath(body.trimRight(), false) ||
+              _bareCurrencyAmountRe.hasMatch(body.trim()))) {
+        stack.removeLast();
+        continue;
+      }
+      if (top.kind != 'code' && body.trim().isEmpty) {
+        out = out.substring(0, top.start);
+        stack.removeLast();
+        continue;
+      }
+      break;
+    }
+
+    if (stack.isEmpty) {
+      return '$basePrefix$out';
+    }
+
+    // 2. Close inline code / parenMath first if on top of stack (they preserve internal spaces).
+    final closers = StringBuffer();
+    if (stack.isNotEmpty && stack.last.kind == 'code') {
+      final codeOp = stack.removeLast();
+      closers.write('`' * codeOp.len);
+    } else if (stack.isNotEmpty && stack.last.kind == 'parenMath') {
+      stack.removeLast();
+      if (out.endsWith(r'\')) {
+        out = out.substring(0, out.length - 1);
+      }
+      closers.write(r'\)');
+    }
+
+    // 3. For formatting & `$` inline math delimiters, lift trailing horizontal spaces OUTSIDE
+    //    the synthetic closers so typing a space inside `*italic ` / `**bold ` / `$x + ` NEVER
+    //    flashes raw punctuation before the next word arrives!
+    var trailingSpace = '';
+    if (stack.isNotEmpty && closers.isEmpty) {
+      var trimEnd = out.length;
+      final minContentEnd = stack.last.start + stack.last.len;
+      while (trimEnd > minContentEnd && (out[trimEnd - 1] == ' ' || out[trimEnd - 1] == '\t')) {
+        trimEnd--;
+      }
+      if (trimEnd < out.length) {
+        trailingSpace = out.substring(trimEnd);
+        out = out.substring(0, trimEnd);
       }
     }
-    if (openBold) {
-      if (openBoldStart + 2 == pLen) {
-        return '$basePrefix${activePara.substring(0, openBoldStart)}';
-      }
-      if (activePara.endsWith('*') && pLen >= openBoldStart + 3 && activePara[pLen - 2] != ' ') {
-        return '$basePrefix$activePara*';
-      }
-      if (openBoldStart + 2 < pLen && activePara[openBoldStart + 2] != ' ') {
-        return '$basePrefix$activePara**';
+
+    // 4. Emit remaining closers in strict LIFO order, completing half-typed 2-char closers cleanly!
+    while (stack.isNotEmpty) {
+      final op = stack.removeLast();
+      switch (op.kind) {
+        case 'dollarMath':
+          closers.write(r'$');
+          break;
+        case 'boldItalic':
+          if (closers.isEmpty && out.endsWith('**') && out.length >= op.start + 5) {
+            closers.write('*');
+          } else if (closers.isEmpty && out.endsWith('*') && out.length >= op.start + 4) {
+            closers.write('**');
+          } else {
+            closers.write('***');
+          }
+          break;
+        case 'boldStar':
+          if (closers.isEmpty &&
+              out.endsWith('*') &&
+              out.length >= op.start + 3 &&
+              out[out.length - 2] != ' ') {
+            closers.write('*');
+          } else {
+            closers.write('**');
+          }
+          break;
+        case 'boldUnder':
+          if (closers.isEmpty &&
+              out.endsWith('_') &&
+              out.length >= op.start + 3 &&
+              out[out.length - 2] != ' ') {
+            closers.write('_');
+          } else {
+            closers.write('__');
+          }
+          break;
+        case 'italicStar':
+          closers.write('*');
+          break;
+        case 'italicUnder':
+          closers.write('_');
+          break;
+        case 'strike':
+          if (closers.isEmpty &&
+              out.endsWith('~') &&
+              out.length >= op.start + 3 &&
+              out[out.length - 2] != ' ') {
+            closers.write('~');
+          } else {
+            closers.write('~~');
+          }
+          break;
       }
     }
-    if (openItalic) {
-      if (openItalicStart + 1 == pLen) {
-        return '$basePrefix${activePara.substring(0, openItalicStart)}';
-      }
-      if (openItalicStart + 1 < pLen &&
-          activePara[openItalicStart + 1] != ' ' &&
-          !activePara.endsWith(' ')) {
-        return '$basePrefix$activePara*';
-      }
-    }
-    if (openStrike) {
-      if (openStrikeStart + 2 == pLen) {
-        return '$basePrefix${activePara.substring(0, openStrikeStart)}';
-      }
-      if (activePara.endsWith('~') && pLen >= openStrikeStart + 3 && activePara[pLen - 2] != ' ') {
-        return '$basePrefix$activePara~';
-      }
-      if (openStrikeStart + 2 < pLen && activePara[openStrikeStart + 2] != ' ') {
-        return '$basePrefix$activePara~~';
-      }
-    }
-    return '$prefix$tail';
+
+    return '$basePrefix$out${closers.toString()}$trailingSpace';
   }
 
   void _handleCopy() {
@@ -6393,10 +6971,20 @@ class _AssistantBodyState extends State<_AssistantBody>
     GrassBagTokens t,
     List<TapGestureRecognizer> outRecognizers, {
     bool showCursor = false,
+    double caretHeight = 15.0,
     int depth = 0,
     BuildContext? previewContext,
     TapGestureRecognizer? linkRecognizer,
   }) {
+    final String? spanCacheKey =
+        (!showCursor && depth == 0 && linkRecognizer == null && input.length <= 4096)
+            ? '${t.isDark ? 1 : 0}|${t.accent.index}|$input'
+            : null;
+    if (spanCacheKey != null) {
+      final cached = _lruGet(_mdInlineSpansLru, spanCacheKey);
+      if (cached != null) return cached;
+    }
+    final recCountBefore = outRecognizers.length;
     final spans = <InlineSpan>[];
     final buf = StringBuffer();
     final len = input.length;
@@ -6928,10 +7516,19 @@ class _AssistantBodyState extends State<_AssistantBody>
         WidgetSpan(
           alignment: PlaceholderAlignment.middle,
           child: SelectionContainer.disabled(
-            child: _LiveStreamingCaret(color: t.primary),
+            child: _LiveStreamingCaret(
+              key: const ValueKey('stream-caret'),
+              color: t.primary,
+              height: caretHeight,
+            ),
           ),
         ),
       );
+    }
+    if (spanCacheKey != null && outRecognizers.length == recCountBefore) {
+      final immutable = List<InlineSpan>.unmodifiable(spans);
+      _lruPut(_mdInlineSpansLru, spanCacheKey, immutable, _kMaxMdInlineSpansLru);
+      return immutable;
     }
     return spans;
   }
@@ -6998,8 +7595,11 @@ class _AssistantBodyState extends State<_AssistantBody>
     return TextAlign.left;
   }
 
-  /// Fast single-pass linear block splitter enabling O(1) incremental prefix caching during streaming.
+  /// Fast single-pass linear block splitter with cross-mount LRU cache so scroll recycling
+  /// never cold-parses identical Markdown blocks again.
   static List<_RawMdBlock> _splitMarkdownBlocks(String sourceText) {
+    final cached = _lruGet(_mdBlockSplitLru, sourceText);
+    if (cached != null) return cached;
     final out = <_RawMdBlock>[];
     final lines = sourceText.split('\n');
     final paraBuf = <String>[];
@@ -7258,8 +7858,14 @@ class _AssistantBodyState extends State<_AssistantBody>
       i++;
     }
     flushParagraph();
-    return out;
+    final result = List<_RawMdBlock>.unmodifiable(out);
+    if (sourceText.length <= 64000) {
+      _lruPut(_mdBlockSplitLru, sourceText, result, _kMaxMdBlockSplitLru);
+    }
+    return result;
   }
+
+  static final RegExp _mdGalleryImageRe = RegExp(r'!\[([^\]]*)\]\((https?://[^)\s]+)\)');
 
   Widget _buildSingleBlockWidget(
     int idx,
@@ -7332,6 +7938,7 @@ class _AssistantBodyState extends State<_AssistantBody>
                 t,
                 recognizers,
                 showCursor: showCursor,
+                caretHeight: fontSize,
                 previewContext: context,
               ),
             ),
@@ -7347,8 +7954,7 @@ class _AssistantBodyState extends State<_AssistantBody>
         final gallery = <GrassBagImagePreviewItem>[];
         var galleryIdx = 0;
         var matchedGallery = false;
-        final imgRe = RegExp(r'!\[([^\]]*)\]\((https?://[^)\s]+)\)');
-        for (final m in imgRe.allMatches(widget.text)) {
+        for (final m in _mdGalleryImageRe.allMatches(widget.text)) {
           final u = (m.group(2) ?? '').trim();
           final a = (m.group(1) ?? '').trim();
           if (u.isEmpty) continue;
@@ -7713,15 +8319,18 @@ class _AssistantBodyState extends State<_AssistantBody>
       final deltaBlocks = _splitMarkdownBlocks(deltaSlice);
       if (deltaBlocks.isEmpty) return;
 
-      // Wrap each settled block in its own keyed RepaintBoundary so moving from tail -> settled
-      // inside ONE flat Column preserves Element identity (zero SelectionArea wipe or code collapse!).
+      // Keep identical `_StreamingBlockInkReveal(key: ValueKey('md-blk-$absIdx'))` wrapper
+      // across new -> updated -> settled transitions so Flutter NEVER unmounts/remounts
+      // code blocks, tables, or paragraphs on Token #2 or prefix settle, AND omit redundant
+      // per-block RepaintBoundary layers (TurnView & SliverList already isolate each turn!).
       final baseIdx = _settledCachedBlocks.length;
       for (var i = 0; i < deltaBlocks.length; i++) {
         final blk = deltaBlocks[i];
         final absIdx = baseIdx + i;
         final recs = <TapGestureRecognizer>[];
-        final w = RepaintBoundary(
+        final w = _StreamingBlockInkReveal(
           key: ValueKey('md-blk-$absIdx'),
+          animate: false,
           child: _buildSingleBlockWidget(
             absIdx,
             blk,
@@ -7830,8 +8439,9 @@ class _AssistantBodyState extends State<_AssistantBody>
         }
         _deferDisposeRecognizers(existing.recognizers);
         final recs = <TapGestureRecognizer>[];
-        final w = RepaintBoundary(
+        final w = _StreamingBlockInkReveal(
           key: ValueKey('md-blk-$absIdx'),
+          animate: false,
           child: _buildSingleBlockWidget(
             absIdx,
             blk,
@@ -7850,18 +8460,16 @@ class _AssistantBodyState extends State<_AssistantBody>
         );
       } else {
         final recs = <TapGestureRecognizer>[];
-        final w = RepaintBoundary(
+        final w = _StreamingBlockInkReveal(
           key: ValueKey('md-blk-$absIdx'),
-          child: _StreamingBlockInkReveal(
-            animate: showCursor,
-            child: _buildSingleBlockWidget(
-              absIdx,
-              blk,
-              t,
-              recs,
-              showCursor: wantsCursor,
-              isStreamingBlock: isStreamingRichBlock,
-            ),
+          animate: showCursor,
+          child: _buildSingleBlockWidget(
+            absIdx,
+            blk,
+            t,
+            recs,
+            showCursor: wantsCursor,
+            isStreamingBlock: isStreamingRichBlock,
           ),
         );
         _tailCachedBlocks.add(
@@ -7930,9 +8538,10 @@ class _AssistantBodyState extends State<_AssistantBody>
     if (canReuseCachedBody) {
       displayTail = _cachedTailText ?? '';
     } else {
-      // Incrementally settle completed prefix blocks into their own RepaintBoundary
-      // BEFORE slicing the mutable tail — O(delta) work, ZERO full-message copy or O(N) startsWith!
-      if (visibleLen - _settledLen >= 160) {
+      // Incrementally settle completed prefix blocks ONLY while streaming (`isTyping`);
+      // completed historical turns skip prefix scanning & substring copies and hit the
+      // cross-mount `_mdBlockSplitLru` cache directly on `widget.text`!
+      if (isTyping && visibleLen - _settledLen >= 160) {
         _advanceSettledPrefix(widget.text, visibleLen, t);
       }
 
@@ -8275,6 +8884,12 @@ class _AssistantBodyState extends State<_AssistantBody>
                           active: _copied,
                           onTap: _handleCopy,
                         ),
+                      if (widget.text.isNotEmpty && widget.onQuoteText != null)
+                        _QuietReplyAction(
+                          icon: CupertinoIcons.quote_bubble,
+                          label: '引用',
+                          onTap: () => widget.onQuoteText!(widget.text.trim()),
+                        ),
                       Consumer(
                         builder: (_, ref, __) {
                           final streaming = ref.watch(appProvider.select((s) => s.isStreaming));
@@ -8597,7 +9212,11 @@ class _MarkdownTableCardState extends State<_MarkdownTableCard> {
       _cachedRawWidths = null;
       _cachedColWidths = null;
     }
-    _scheduleMetricsSync();
+    if (oldWidget.rows.length != widget.rows.length ||
+        oldWidget.headers.length != widget.headers.length ||
+        oldWidget.isStreaming != widget.isStreaming) {
+      _scheduleMetricsSync();
+    }
   }
 
   @override
@@ -8816,8 +9435,17 @@ class _MarkdownTableCardState extends State<_MarkdownTableCard> {
               sampleLimit >= _cachedWidthRowCount &&
               _cachedWidthRowCount >= 0;
 
+          final String? tableLruKey = !widget.isStreaming
+              ? '${widget.rawMarkdown.hashCode}|${widget.rawMarkdown.length}|${maxCardW.round()}|${textScale.toStringAsFixed(2)}'
+              : null;
+          final List<double>? crossMountWidths =
+              tableLruKey != null ? _lruGet(_tableRawWidthsLru, tableLruKey) : null;
+
           final List<double> rawWidths;
-          if (canIncremental) {
+          if (crossMountWidths != null && crossMountWidths.length == colCount) {
+            rawWidths = crossMountWidths;
+            _cachedRawWidths = rawWidths;
+          } else if (canIncremental) {
             rawWidths = _cachedRawWidths!;
             final startRow = math.max(0, _cachedWidthRowCount - 1);
             for (int ri = startRow; ri < sampleLimit; ri++) {
@@ -8842,6 +9470,14 @@ class _MarkdownTableCardState extends State<_MarkdownTableCard> {
               rawWidths[ci] = w;
             }
             _cachedRawWidths = rawWidths;
+            if (tableLruKey != null) {
+              _lruPut(
+                _tableRawWidthsLru,
+                tableLruKey,
+                List<double>.of(rawWidths, growable: false),
+                _kMaxTableRawWidthsLru,
+              );
+            }
           }
 
           double totalW = 0;
@@ -9630,9 +10266,15 @@ String _replaceLatexCmd2(
   return sb.toString();
 }
 
+final RegExp _latexRawSupBraceRe = RegExp(r'\^\{([^{}]+)\}');
+final RegExp _latexRawSubBraceRe = RegExp(r'_\{([^{}]+)\}');
+
 String _formatReadableLatex(String tex) {
   var s = tex.trim();
   if (s.isEmpty) return s;
+  final cached = _lruGet(_latexReadableLru, s);
+  if (cached != null) return cached;
+  final cacheKey = s;
   // Unwrap aligned/equation environments & line-break markers cleanly
   s = s.replaceAll(_latexEnvRe, '').trim();
   s = s.replaceAll(_latexLineBreakRe, '\n').replaceAll('&', ' ');
@@ -9675,9 +10317,13 @@ String _formatReadableLatex(String tex) {
   s = s.replaceAllMapped(_latexSupSingleRe, (m) => _latexSupMap[m.group(1)!] ?? m.group(0)!);
   s = s.replaceAllMapped(_latexSubSingleRe, (m) => _latexSubMap[m.group(1)!] ?? m.group(0)!);
   // Strip raw braces on non-Unicode superscripts/subscripts like `e^{x}`, `x_{max}`, `A^{T}`
-  s = s.replaceAllMapped(RegExp(r'\^\{([^{}]+)\}'), (m) => '^${m.group(1)!}');
-  s = s.replaceAllMapped(RegExp(r'_\{([^{}]+)\}'), (m) => '_${m.group(1)!}');
-  return s.trim();
+  s = s.replaceAllMapped(_latexRawSupBraceRe, (m) => '^${m.group(1)!}');
+  s = s.replaceAllMapped(_latexRawSubBraceRe, (m) => '_${m.group(1)!}');
+  final res = s.trim();
+  if (cacheKey.length <= 2048) {
+    _lruPut(_latexReadableLru, cacheKey, res, _kMaxLatexReadableLru);
+  }
+  return res;
 }
 
 class _DisplayMathCard extends StatefulWidget {
@@ -10316,6 +10962,16 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
       return _cachedBaseSpan!;
     }
     final lang = widget.lang.trim().toLowerCase();
+    final String? lruKey = (!widget.isStreaming && displayText.length <= 24000)
+        ? '$lang|${isDark ? 1 : 0}|$displayText'
+        : null;
+    if (lruKey != null) {
+      final hit = _lruGet(_codeHighlightSpanLru, lruKey);
+      if (hit != null) {
+        _cachedBaseSpan = hit;
+        return hit;
+      }
+    }
     final canIncremental = displayText.length <= 24000 && lang != 'diff' && lang != 'patch';
     TextSpan baseSpan;
     if (canIncremental) {
@@ -10361,6 +11017,9 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
       baseSpan = _highlightCodeSpan(displayText, widget.lang, isDark: isDark);
     }
     _cachedBaseSpan = baseSpan;
+    if (lruKey != null) {
+      _lruPut(_codeHighlightSpanLru, lruKey, baseSpan, _kMaxCodeHighlightSpanLru);
+    }
     return baseSpan;
   }
 
@@ -10875,7 +11534,9 @@ class _ReplyActionStripRevealState extends State<_ReplyActionStripReveal>
     final size = _size;
     final fade = _fade;
     final ctrl = _ctrl;
-    if (size == null || fade == null || ctrl == null) return widget.child;
+    if (size == null || fade == null || ctrl == null || MediaQuery.disableAnimationsOf(context)) {
+      return widget.child;
+    }
     return AnimatedBuilder(
       animation: ctrl,
       child: widget.child,
@@ -10897,9 +11558,13 @@ class _ReplyActionStripRevealState extends State<_ReplyActionStripReveal>
   }
 }
 
-/// Zero-layout-twitch, non-copyable breathing capsule caret for streaming prose & code blocks.
+/// Zero-layout-twitch, non-copyable phase-locked breathing capsule caret for streaming prose & code blocks.
 class _LiveStreamingCaret extends StatefulWidget {
-  const _LiveStreamingCaret({required this.color, this.height = 15.0});
+  const _LiveStreamingCaret({
+    super.key,
+    required this.color,
+    this.height = 15.0,
+  });
 
   final Color color;
   final double height;
@@ -10948,7 +11613,7 @@ class _LiveStreamingCaretState extends State<_LiveStreamingCaret>
 
   @override
   Widget build(BuildContext context) {
-    final dotSize = (widget.height * 0.44).clamp(6.5, 8.5);
+    final dotSize = (widget.height * 0.44).clamp(6.5, 9.5);
     return RepaintBoundary(
       child: Padding(
         padding: const EdgeInsets.only(left: 3.5),
@@ -10956,7 +11621,11 @@ class _LiveStreamingCaretState extends State<_LiveStreamingCaret>
           width: dotSize,
           height: widget.height,
           child: CustomPaint(
-            painter: _StreamingCaretPainter(animation: _ctrl, color: widget.color),
+            painter: _StreamingCaretPainter(
+              animation: _ctrl,
+              color: widget.color,
+              animated: _running,
+            ),
           ),
         ),
       ),
@@ -10965,16 +11634,29 @@ class _LiveStreamingCaretState extends State<_LiveStreamingCaret>
 }
 
 class _StreamingCaretPainter extends CustomPainter {
-  _StreamingCaretPainter({required this.animation, required this.color})
-      : super(repaint: animation);
+  _StreamingCaretPainter({
+    required this.animation,
+    required this.color,
+    required this.animated,
+  }) : super(repaint: animation);
 
   final Animation<double> animation;
   final Color color;
+  final bool animated;
   final Paint _paint = Paint()..isAntiAlias = true;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final v = Curves.easeInOutSine.transform(animation.value);
+    // Phase-lock to a shared monotonic 1560ms cycle so WidgetSpan shifts across paragraphs,
+    // headings, bullets, or inline spans NEVER stutter or reset the breathing rhythm!
+    final double rawPhase;
+    if (!animated) {
+      rawPhase = 1.0;
+    } else {
+      final ms = DateTime.now().millisecondsSinceEpoch % 1560;
+      rawPhase = ms < 780 ? (ms / 780.0) : ((1560 - ms) / 780.0);
+    }
+    final v = Curves.easeInOutSine.transform(rawPhase);
     final baseR = size.width * 0.5;
     final r = baseR * (0.86 + 0.14 * v);
     final center = Offset(size.width * 0.5, size.height * 0.52);
@@ -10984,7 +11666,9 @@ class _StreamingCaretPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _StreamingCaretPainter oldDelegate) =>
-      oldDelegate.color != color || oldDelegate.animation != animation;
+      oldDelegate.color != color ||
+      oldDelegate.animation != animation ||
+      oldDelegate.animated != animated;
 }
 
 /// Pure compositor-only soft ink-in reveal (opacity 0.28 -> 1.0 over 135ms) for newly minted
@@ -10992,6 +11676,7 @@ class _StreamingCaretPainter extends CustomPainter {
 /// animation on historical/completed turns or under Reduce Motion!
 class _StreamingBlockInkReveal extends StatefulWidget {
   const _StreamingBlockInkReveal({
+    super.key,
     required this.animate,
     required this.child,
   });
@@ -11050,9 +11735,10 @@ class _StreamingBlockInkRevealState extends State<_StreamingBlockInkReveal>
       child: widget.child,
       builder: (_, child) {
         final v = curve.value;
-        if (v >= 0.999) return child!;
+        // Keep identical widget depth across v < 1.0 and v == 1.0 (`GrassBagControlledOpacity`
+        // elides OpacityLayer at 1.0 automatically) so child State NEVER remounts at 135ms!
         return GrassBagControlledOpacity(
-          opacity: 0.28 + 0.72 * v,
+          opacity: v >= 0.999 ? 1.0 : (0.28 + 0.72 * v),
           child: child!,
         );
       },
@@ -11133,44 +11819,38 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
       enablePointerGlow: false,
       haptic: true,
       onTap: _hasError ? _retry : () => _openLightbox(context),
-      child: AnimatedSize(
-        duration: GrassBagMotion.duration(
-          context,
-          const Duration(milliseconds: 210),
-          reduced: const Duration(milliseconds: 1),
+      child: Container(
+        // Stable minHeight prevents 144 -> 0 -> 280 layout bounces while images decode
+        // during downward scroll, and removing AnimatedSize avoids 210ms list relayouts!
+        constraints: const BoxConstraints(
+          minWidth: 160,
+          minHeight: 144,
+          maxWidth: 360,
+          maxHeight: 280,
         ),
-        curve: Curves.easeOutCubic,
-        alignment: Alignment.topLeft,
-        child: Container(
-          constraints: const BoxConstraints(maxWidth: 360, maxHeight: 280),
-          decoration: BoxDecoration(
-            color: t.fill1,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: t.sep, width: 0.7),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Flexible(
-                child: Hero(
-                  tag: _heroTag,
-                  child: Image.network(
-                widget.imageUrl,
-                key: ValueKey('md-img-${widget.imageUrl}-$_retryNonce'),
-                cacheWidth: 900,
-                fit: BoxFit.contain,
-                gaplessPlayback: true,
-                frameBuilder: (ctx, child, frame, wasSynchronouslyLoaded) {
-                  if (wasSynchronouslyLoaded) return child;
-                  return AnimatedOpacity(
-                    opacity: frame == null ? 0.0 : 1.0,
-                    duration: const Duration(milliseconds: 180),
-                    curve: Curves.easeOut,
-                    child: child,
-                  );
-                },
+        decoration: BoxDecoration(
+          color: t.fill1,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: t.sep, width: 0.7),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Flexible(
+              child: Hero(
+                tag: _heroTag,
+                child: Image.network(
+                  widget.imageUrl,
+                  key: ValueKey('md-img-${widget.imageUrl}-$_retryNonce'),
+                  cacheWidth: 900,
+                  fit: BoxFit.contain,
+                  gaplessPlayback: true,
+                  frameBuilder: (ctx, child, frame, wasSynchronouslyLoaded) {
+                    if (wasSynchronouslyLoaded || frame != null) return child;
+                    return const SizedBox(width: 248, height: 144);
+                  },
                 loadingBuilder: (ctx, child, progress) {
                   if (progress == null) return child;
                   final total = progress.expectedTotalBytes;
@@ -11332,7 +12012,6 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
                 ),
               ),
           ],
-        ),
         ),
       ),
     );
@@ -11875,6 +12554,9 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
   }
 }
 
+/// Zero-AnimationController quiet footer icon button (mounted 6x per completed turn).
+/// Avoids allocating ~30 idle AnimationControllers + RenderAnimatedSize + RepaintBoundary
+/// per historical turn while preserving full 42x42 touch target, haptic feedback & semantics.
 class _QuietReplyAction extends StatelessWidget {
   const _QuietReplyAction({
     required this.icon,
@@ -11902,62 +12584,42 @@ class _QuietReplyAction extends StatelessWidget {
     final fg = !enabled
         ? t.text3.withValues(alpha: 0.34)
         : (active ? activeFg : t.text3);
-    return Tooltip(
-      message: label,
-      excludeFromSemantics: true,
-      child: Semantics(
-        button: true,
-        selected: active,
-        enabled: enabled,
-        label: label,
-        child: GrassBagSpringTap(
-          onTap: onTap,
-          enabled: enabled,
-          pressedScale: 0.90,
-          haptic: true,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOutCubic,
+    return Semantics(
+      button: true,
+      selected: active,
+      enabled: enabled,
+      label: label,
+      child: MouseRegion(
+        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: enabled
+              ? () {
+                  HapticFeedback.selectionClick();
+                  onTap();
+                }
+              : null,
+          child: Container(
             constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
             padding: EdgeInsets.symmetric(horizontal: showLabel ? 10 : 8.5, vertical: 7),
-          decoration: ShapeDecoration(
-            color: active && enabled
-                ? activeBg
-                : (showLabel && enabled ? t.fill1 : Colors.transparent),
-            shape: StadiumBorder(
-              side: BorderSide(
-                color: active && enabled
-                    ? activeFg.withValues(alpha: 0.28)
-                    : (showLabel && enabled ? t.sep : Colors.transparent),
-                width: 0.6,
+            decoration: ShapeDecoration(
+              color: active && enabled
+                  ? activeBg
+                  : (showLabel && enabled ? t.fill1 : Colors.transparent),
+              shape: StadiumBorder(
+                side: BorderSide(
+                  color: active && enabled
+                      ? activeFg.withValues(alpha: 0.28)
+                      : (showLabel && enabled ? t.sep : Colors.transparent),
+                  width: 0.6,
+                ),
               ),
             ),
-          ),
-          child: AnimatedSize(
-            duration: GrassBagMotion.duration(
-              context,
-              const Duration(milliseconds: 180),
-              reduced: const Duration(milliseconds: 1),
-            ),
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.centerLeft,
             child: Row(
               mainAxisSize: MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                AnimatedSwitcher(
-                  duration: GrassBagMotion.duration(context, const Duration(milliseconds: 170)),
-                  switchInCurve: Curves.easeOutBack,
-                  switchOutCurve: Curves.easeInCubic,
-                  transitionBuilder: (child, anim) => FadeTransition(
-                    opacity: anim,
-                    child: ScaleTransition(
-                      scale: Tween<double>(begin: 0.72, end: 1.0).animate(anim),
-                      child: child,
-                    ),
-                  ),
-                  child: Icon(icon, key: ValueKey(icon.codePoint), size: 14, color: fg),
-                ),
+                Icon(icon, size: 14, color: fg),
                 if (showLabel) ...[
                   const SizedBox(width: 4),
                   Text(
@@ -11973,7 +12635,6 @@ class _QuietReplyAction extends StatelessWidget {
             ),
           ),
         ),
-      ),
       ),
     );
   }
@@ -12073,23 +12734,20 @@ class _HorizontalCodeScrollerState extends State<_HorizontalCodeScroller> {
           child: IgnorePointer(
             child: ValueListenableBuilder<(bool, bool)>(
               valueListenable: _fadeEdges,
-              builder: (_, edges, __) => AnimatedOpacity(
-                opacity: edges.$1 ? 1.0 : 0.0,
-                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 150)),
-                curve: Curves.easeOutCubic,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.centerLeft,
-                      end: Alignment.centerRight,
-                      colors: [
-                        widget.fadeColor.withValues(alpha: 0.90),
-                        widget.fadeColor.withValues(alpha: 0.0),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+              builder: (_, edges, __) => edges.$1
+                  ? DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.centerLeft,
+                          end: Alignment.centerRight,
+                          colors: [
+                            widget.fadeColor.withValues(alpha: 0.90),
+                            widget.fadeColor.withValues(alpha: 0.0),
+                          ],
+                        ),
+                      ),
+                    )
+                  : const SizedBox.shrink(),
             ),
           ),
         ),
@@ -12101,27 +12759,53 @@ class _HorizontalCodeScrollerState extends State<_HorizontalCodeScroller> {
           child: IgnorePointer(
             child: ValueListenableBuilder<(bool, bool)>(
               valueListenable: _fadeEdges,
-              builder: (_, edges, __) => AnimatedOpacity(
-                opacity: edges.$2 ? 1.0 : 0.0,
-                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 150)),
-                curve: Curves.easeOutCubic,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.centerLeft,
-                      end: Alignment.centerRight,
-                      colors: [
-                        widget.fadeColor.withValues(alpha: 0.0),
-                        widget.fadeColor.withValues(alpha: 0.90),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+              builder: (_, edges, __) => edges.$2
+                  ? DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.centerLeft,
+                          end: Alignment.centerRight,
+                          colors: [
+                            widget.fadeColor.withValues(alpha: 0.0),
+                            widget.fadeColor.withValues(alpha: 0.90),
+                          ],
+                        ),
+                      ),
+                    )
+                  : const SizedBox.shrink(),
             ),
           ),
         ),
       ],
     );
   }
+}
+
+/// Zero-IntrinsicHeight left gradient quote rail painted directly onto the thinking prose box.
+class _ThinkingLeftRailPainter extends CustomPainter {
+  const _ThinkingLeftRailPainter({
+    required this.topColor,
+    required this.bottomColor,
+  });
+
+  final Color topColor;
+  final Color bottomColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.height <= 4) return;
+    final rect = Rect.fromLTWH(0, 2, 2.5, size.height - 4);
+    final rrect = RRect.fromRectAndRadius(rect, const Radius.circular(2));
+    final paint = Paint()
+      ..shader = LinearGradient(
+        begin: Alignment.topCenter,
+        end: Alignment.bottomCenter,
+        colors: [topColor, bottomColor],
+      ).createShader(rect);
+    canvas.drawRRect(rrect, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _ThinkingLeftRailPainter oldDelegate) =>
+      oldDelegate.topColor != topColor || oldDelegate.bottomColor != bottomColor;
 }

@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
+import { listArchiveFile, readArchiveEntry } from '../archive-inspector.js';
 import { GbridgeError, readJsonBody, sendBinary, sendJson } from '../http-util.js';
 import { logSuppressed } from '../diagnostics.js';
 
@@ -496,6 +498,77 @@ function resolveScheduleTarget(body) {
   return { kind: 'new_once' };
 }
 
+export function buildWorkspacesListData({ wsSnap = null, rawSessions = [] } = {}) {
+  const safeSnap = wsSnap ?? { workspaces: [], archivedSessionIds: [], pinnedSessionIds: [] };
+  const explicit = safeSnap.workspaces ?? [];
+  const seenPaths = new Set(
+    explicit
+      .map((w) => safeRealpath(w.rootPath ?? w.path))
+      .filter(Boolean),
+  );
+
+  const derived = [];
+  if (Array.isArray(rawSessions) && rawSessions.length > 0) {
+    const byCwd = new Map();
+    for (const s of rawSessions) {
+      const cwd = s?.cwd ?? s?.projections?.values?.workingDirectory;
+      if (typeof cwd !== 'string' || !cwd.trim()) continue;
+      const canon = safeRealpath(cwd);
+      if (seenPaths.has(canon)) continue;
+      const ts = Number(s?.updatedAt ?? 0);
+      const sid = s?.sessionId ?? s?.id ?? null;
+      const cur = byCwd.get(canon);
+      if (!cur) {
+        byCwd.set(canon, {
+          id: cwd,
+          name: basename(cwd) || cwd,
+          title: basename(cwd) || cwd,
+          path: cwd,
+          rootPath: cwd,
+          sessionIds: sid ? [sid] : [],
+          sessionCount: 1,
+          latestSessionId: sid,
+          lastUsedAt: ts,
+          explicit: false,
+          source: 'sessions',
+        });
+      } else {
+        cur.sessionCount += 1;
+        if (sid) cur.sessionIds.push(sid);
+        if (ts > cur.lastUsedAt) {
+          cur.lastUsedAt = ts;
+          if (sid) cur.latestSessionId = sid;
+        }
+      }
+    }
+    derived.push(...[...byCwd.values()].sort((a, b) => b.lastUsedAt - a.lastUsedAt));
+  }
+
+  const workspaces = [...explicit, ...derived];
+  if (workspaces.length === 0) {
+    const envDefault = process.env.GBRIDGE_DEFAULT_WORKSPACE?.trim();
+    const home = homedir();
+    const androidWs = join(home, 'workspace');
+    const defaultPath = envDefault || (existsSync(androidWs) ? androidWs : home);
+    workspaces.push({
+      id: defaultPath,
+      name: basename(defaultPath) || 'workspace',
+      title: basename(defaultPath) || 'workspace',
+      path: defaultPath,
+      rootPath: defaultPath,
+      sessionIds: [],
+      sessionCount: 0,
+      explicit: false,
+      source: 'default-home',
+    });
+  }
+  return {
+    workspaces,
+    archivedSessionIds: safeSnap.archivedSessionIds ?? [],
+    pinnedSessionIds: safeSnap.pinnedSessionIds ?? [],
+  };
+}
+
 export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = null, isLocalAndroid = false }) {
   const MAX_TRACKED_ENTRIES = 512;
   const terminalSessionMap = new Map();
@@ -513,82 +586,19 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
 
   // ---------------- Workspaces & Files ----------------
   router.get('/workspaces', async (_req, res, { peer }) => {
-    const snap = await readWorkspaceRegistrySnapshot(ctx, gateway, peer);
-    const explicit = snap.workspaces;
-
-    const seenPaths = new Set(
-      explicit
-        .map((w) => safeRealpath(w.rootPath ?? w.path))
-        .filter(Boolean),
-    );
-
-    const derived = [];
-    if (gateway.has('session/list')) {
-      const rawSessions = await gateway.call('session/list', {}, { peer }).catch(() => null);
-      const sessions = Array.isArray(rawSessions)
-        ? rawSessions
-        : (Array.isArray(rawSessions?.items)
-            ? rawSessions.items
-            : (Array.isArray(rawSessions?.sessions) ? rawSessions.sessions : []));
-      const byCwd = new Map();
-      for (const s of sessions) {
-        const cwd = s?.cwd ?? s?.projections?.values?.workingDirectory;
-        if (typeof cwd !== 'string' || !cwd.trim()) continue;
-        const canon = safeRealpath(cwd);
-        if (seenPaths.has(canon)) continue;
-        const ts = Number(s?.updatedAt ?? 0);
-        const sid = s?.sessionId ?? s?.id ?? null;
-        const cur = byCwd.get(canon);
-        if (!cur) {
-          byCwd.set(canon, {
-            id: cwd,
-            name: basename(cwd) || cwd,
-            title: basename(cwd) || cwd,
-            path: cwd,
-            rootPath: cwd,
-            sessionIds: sid ? [sid] : [],
-            sessionCount: 1,
-            latestSessionId: sid,
-            lastUsedAt: ts,
-            explicit: false,
-            source: 'sessions',
-          });
-        } else {
-          cur.sessionCount += 1;
-          if (sid) cur.sessionIds.push(sid);
-          if (ts > cur.lastUsedAt) {
-            cur.lastUsedAt = ts;
-            if (sid) cur.latestSessionId = sid;
-          }
-        }
-      }
-      derived.push(...[...byCwd.values()].sort((a, b) => b.lastUsedAt - a.lastUsedAt));
-    }
-
-    const workspaces = [...explicit, ...derived];
-    if (workspaces.length === 0) {
-      const envDefault = process.env.GBRIDGE_DEFAULT_WORKSPACE?.trim();
-      const home = homedir();
-      const androidWs = join(home, 'workspace');
-      const defaultPath = envDefault || (existsSync(androidWs) ? androidWs : home);
-      workspaces.push({
-        id: defaultPath,
-        name: basename(defaultPath) || 'workspace',
-        title: basename(defaultPath) || 'workspace',
-        path: defaultPath,
-        rootPath: defaultPath,
-        sessionIds: [],
-        sessionCount: 0,
-        explicit: false,
-        source: 'default-home',
-      });
-    }
-    sendJson(res, 200, {
-      v: 1,
-      workspaces,
-      archivedSessionIds: snap.archivedSessionIds,
-      pinnedSessionIds: snap.pinnedSessionIds,
-    });
+    const [wsSnap, rawSessionsResp] = await Promise.all([
+      readWorkspaceRegistrySnapshot(ctx, gateway, peer),
+      gateway.has('session/list')
+        ? gateway.call('session/list', {}, { peer }).catch(() => null)
+        : null,
+    ]);
+    const rawSessions = Array.isArray(rawSessionsResp)
+      ? rawSessionsResp
+      : (Array.isArray(rawSessionsResp?.items)
+          ? rawSessionsResp.items
+          : (Array.isArray(rawSessionsResp?.sessions) ? rawSessionsResp.sessions : []));
+    const data = buildWorkspacesListData({ wsSnap, rawSessions });
+    sendJson(res, 200, { v: 1, ...data });
   }, { domain: 'files' });
 
   router.post('/workspaces', async (req, res, { peer }) => {
@@ -935,22 +945,89 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
       throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'requested path is not a regular file');
     }
     if (binary) {
-      if (st.size > 4 * 1024 * 1024) {
-        throw new GbridgeError(413, 'gbridge/file_too_large', 'binary file exceeds 4MB preview cap');
+      if (st.size > 16 * 1024 * 1024) {
+        throw new GbridgeError(413, 'gbridge/file_too_large', 'binary file exceeds 16MB preview cap');
       }
       sendBinary(res, 200, await readFile(fullPath));
       return;
     }
-    if (st.size > 1024 * 1024) {
-      throw new GbridgeError(413, 'gbridge/file_too_large', 'file exceeds 1MB preview cap');
-    }
-    const rawBuf = await readFile(fullPath);
-    const sample = rawBuf.subarray(0, Math.min(rawBuf.length, 8192));
-    if (sample.includes(0)) {
+    const relPathClean = relative(realBase, fullPath).replace(/\\/g, '/');
+    if (st.size > 2 * 1024 * 1024) {
+      if (st.size > 64 * 1024 * 1024) {
+        throw new GbridgeError(413, 'gbridge/file_too_large', 'file exceeds 64MB streamed preview cap');
+      }
+      // Probe first 4KB for binary / UTF-16 BOM before streaming line window!
+      const probeBuf = await new Promise((resolveProbe, rejectProbe) => {
+        const chunks = [];
+        let got = 0;
+        const rs = createReadStream(fullPath, { start: 0, end: Math.min(4095, st.size - 1) });
+        rs.on('data', (c) => { chunks.push(c); got += c.length; });
+        rs.on('error', rejectProbe);
+        rs.on('end', () => resolveProbe(Buffer.concat(chunks, got)));
+      });
+      const isUtf16Le = probeBuf.length >= 2 && probeBuf[0] === 0xff && probeBuf[1] === 0xfe;
+      const isUtf16Be = probeBuf.length >= 2 && probeBuf[0] === 0xfe && probeBuf[1] === 0xff;
+      if (!isUtf16Le && !isUtf16Be && probeBuf.includes(0)) {
+        sendJson(res, 200, {
+          v: 1,
+          file: {
+            path: relPathClean,
+            binary: true,
+            bytes: st.size,
+            text: '',
+            lines: 0,
+            totalLines: 0,
+            offset,
+            limit,
+            eof: true,
+          },
+        });
+        return;
+      }
+      // Stream ONLY the requested `[offset, offset + limit)` line window for large UTF-8 logs/text!
+      const slice = [];
+      let lineNo = 0;
+      let hasMoreAfter = false;
+      const rs = createReadStream(fullPath, { encoding: isUtf16Le ? 'utf16le' : 'utf8' });
+      const rl = createInterface({ input: rs, crlfDelay: Infinity });
+      try {
+        for await (const line of rl) {
+          lineNo += 1;
+          if (lineNo < offset) continue;
+          if (slice.length < limit) {
+            slice.push(lineNo === 1 ? line.replace(/^\uFEFF/, '') : line);
+          } else {
+            hasMoreAfter = true;
+            break;
+          }
+        }
+      } finally {
+        rl.close();
+        rs.destroy();
+      }
       sendJson(res, 200, {
         v: 1,
         file: {
-          path: relative(realBase, fullPath).replace(/\\/g, '/'),
+          path: relPathClean,
+          bytes: st.size,
+          text: slice.join('\n'),
+          lines: slice.length,
+          offset,
+          limit,
+          eof: !hasMoreAfter,
+        },
+      });
+      return;
+    }
+    const rawBuf = await readFile(fullPath);
+    const isUtf16Le = rawBuf.length >= 2 && rawBuf[0] === 0xff && rawBuf[1] === 0xfe;
+    const isUtf16Be = rawBuf.length >= 2 && rawBuf[0] === 0xfe && rawBuf[1] === 0xff;
+    const sample = rawBuf.subarray(0, Math.min(rawBuf.length, 8192));
+    if (!isUtf16Le && !isUtf16Be && sample.includes(0)) {
+      sendJson(res, 200, {
+        v: 1,
+        file: {
+          path: relPathClean,
           binary: true,
           bytes: st.size,
           text: '',
@@ -963,13 +1040,24 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
       });
       return;
     }
-    const allLines = rawBuf.toString('utf8').split('\n');
+    let decodedText;
+    if (isUtf16Le) {
+      decodedText = rawBuf.subarray(2).toString('utf16le');
+    } else if (isUtf16Be) {
+      const swapped = Buffer.from(rawBuf.subarray(2));
+      swapped.swap16();
+      decodedText = swapped.toString('utf16le');
+    } else {
+      decodedText = rawBuf.toString('utf8').replace(/^\uFEFF/, '');
+    }
+    const allLines = decodedText.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
     const slice = allLines.slice(offset - 1, offset - 1 + limit);
     const eof = (offset - 1 + limit) >= allLines.length;
     sendJson(res, 200, {
       v: 1,
       file: {
-        path: relative(realBase, fullPath).replace(/\\/g, '/'),
+        path: relPathClean,
+        bytes: st.size,
         text: slice.join('\n'),
         lines: slice.length,
         totalLines: allLines.length,
@@ -978,6 +1066,56 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
         eof,
       },
     });
+  }, { domain: 'files' });
+
+  router.get('/workspaces/:id/files/archive/list', async (_req, res, { params, searchParams, peer }) => {
+    const path = searchParams.get('path');
+    if (!path) throw new GbridgeError(400, 'gbridge/validation_error', 'query param path is required');
+    const maxEntries = parseIntClamped(searchParams.get('maxEntries') ?? 2000, 2000, 1, 5000);
+    const { dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
+    if (!dirPath) {
+      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
+    }
+    const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, path);
+    let st;
+    try {
+      st = await stat(fullPath);
+    } catch (err) {
+      if (err?.code === 'ENOENT') throw new GbridgeError(404, 'gbridge/file_not_found', 'requested archive does not exist');
+      throw err;
+    }
+    if (!st.isFile()) throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'requested path is not a regular file');
+    try {
+      const archive = await listArchiveFile(fullPath, { maxEntries });
+      sendJson(res, 200, {
+        v: 1,
+        path: relative(realBase, fullPath).replace(/\\/g, '/'),
+        archive,
+      });
+    } catch (err) {
+      const status = typeof err?.status === 'number' ? err.status : 422;
+      throw new GbridgeError(status, 'gbridge/archive_inspect_failed', err?.message || 'failed to inspect archive');
+    }
+  }, { domain: 'files' });
+
+  router.get('/workspaces/:id/files/archive/entry', async (_req, res, { params, searchParams, peer }) => {
+    const path = searchParams.get('path');
+    const entry = searchParams.get('entry');
+    if (!path || !entry) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'query params path and entry are required');
+    }
+    const { dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
+    if (!dirPath) {
+      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
+    }
+    const { fullPath } = assertContainedWorkspacePath(dirPath, path);
+    try {
+      const extracted = await readArchiveEntry(fullPath, entry, { maxBytes: 8 * 1024 * 1024 });
+      sendBinary(res, 200, extracted.bytes, 'application/octet-stream');
+    } catch (err) {
+      const status = typeof err?.status === 'number' ? err.status : 422;
+      throw new GbridgeError(status, 'gbridge/archive_extract_failed', err?.message || 'failed to extract archive entry');
+    }
   }, { domain: 'files' });
 
   router.get('/workspaces/:id/files/changes', async (_req, res, { params, searchParams, peer }) => {

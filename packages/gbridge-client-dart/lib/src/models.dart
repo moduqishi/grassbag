@@ -102,6 +102,7 @@ class DomainCapability {
     this.features = const [],
     this.version,
     this.reason,
+    this.clientModulesMounted,
   });
 
   factory DomainCapability.fromJson(Map<String, dynamic> json) {
@@ -113,6 +114,9 @@ class DomainCapability {
           const [],
       version: (json['version'] as num?)?.toInt(),
       reason: json['reason']?.toString(),
+      clientModulesMounted: json['clientModulesMounted'] is bool
+          ? json['clientModulesMounted'] as bool
+          : null,
     );
   }
 
@@ -120,6 +124,7 @@ class DomainCapability {
   final List<String> features;
   final int? version;
   final String? reason;
+  final bool? clientModulesMounted;
 
   bool hasFeature(String name) => features.contains(name);
 }
@@ -162,7 +167,7 @@ class TransportCapabilities {
   factory TransportCapabilities.fromJson(Map<String, dynamic> json) {
     return TransportCapabilities(
       wsPath: json['wsPath']?.toString() ?? '/gbridge/v1/stream',
-      coalesceMs: (json['coalesceMs'] as num?)?.toInt() ?? 35,
+      coalesceMs: (json['coalesceMs'] as num?)?.toInt() ?? 16,
       replayCapacity: (json['replayCapacity'] as num?)?.toInt() ?? 2000,
     );
   }
@@ -766,6 +771,7 @@ class NormalizedTurn {
     this.seqStart = 0,
     this.seqEnd = 0,
     this.status = 'completed',
+    this.isSteer = false,
     this.userMessage,
     this.steps = const [],
     this.assistantText = '',
@@ -783,6 +789,7 @@ class NormalizedTurn {
       seqStart: (json['seqStart'] as num?)?.toInt() ?? 0,
       seqEnd: (json['seqEnd'] as num?)?.toInt() ?? 0,
       status: json['status']?.toString() ?? 'completed',
+      isSteer: json['isSteer'] == true,
       userMessage: json['userMessage'] is Map<String, dynamic>
           ? NormalizedUserMessage.fromJson(json['userMessage'] as Map<String, dynamic>)
           : null,
@@ -813,6 +820,8 @@ class NormalizedTurn {
   final int seqStart;
   final int seqEnd;
   final String status; // streaming | completed | cancelled | error
+  /// Whether this segment was injected mid-turn via steering (`next-step` inbox).
+  final bool isSteer;
   final NormalizedUserMessage? userMessage;
   final List<NormalizedStep> steps;
   final String assistantText;
@@ -848,6 +857,7 @@ class NormalizedTurn {
     int? seqStart,
     int? seqEnd,
     String? status,
+    bool? isSteer,
     NormalizedUserMessage? userMessage,
     List<NormalizedStep>? steps,
     String? assistantText,
@@ -863,6 +873,7 @@ class NormalizedTurn {
       seqStart: seqStart ?? this.seqStart,
       seqEnd: seqEnd ?? this.seqEnd,
       status: status ?? this.status,
+      isSteer: isSteer ?? this.isSteer,
       userMessage: userMessage ?? this.userMessage,
       steps: steps ?? this.steps,
       assistantText: assistantText ?? this.assistantText,
@@ -879,6 +890,7 @@ class NormalizedTurn {
         'seqStart': seqStart,
         'seqEnd': seqEnd,
         'status': status,
+        if (isSteer) 'isSteer': true,
         if (userMessage != null) 'userMessage': userMessage!.toJson(),
         'steps': steps.map((s) => s.toJson()).toList(growable: false),
         'assistantText': assistantText,
@@ -898,9 +910,11 @@ class TurnsPage {
     required this.hasMore,
     this.nextCursor,
     this.projections,
+    this.queue,
   });
 
   factory TurnsPage.fromJson(Map<String, dynamic> json) {
+    final rawQueue = json['queue'];
     return TurnsPage(
       sessionId: json['sessionId']?.toString() ?? '',
       turns: (json['turns'] as List<dynamic>?)
@@ -913,6 +927,12 @@ class TurnsPage {
       projections: json['projections'] is Map<String, dynamic>
           ? json['projections'] as Map<String, dynamic>
           : null,
+      queue: rawQueue is List
+          ? rawQueue
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList(growable: false)
+          : null,
     );
   }
 
@@ -921,6 +941,7 @@ class TurnsPage {
   final bool hasMore;
   final String? nextCursor;
   final Map<String, dynamic>? projections;
+  final List<Map<String, dynamic>>? queue;
 }
 
 @immutable

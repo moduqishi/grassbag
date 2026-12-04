@@ -22,7 +22,7 @@ class VanillaDshMuxEngine {
     required this.openSocket,
     required this.normalizer,
     this.autoReconnect = true,
-    this.coalesceWindow = const Duration(milliseconds: 28),
+    this.coalesceWindow = const Duration(milliseconds: 16),
     this.onAutoApprove,
   });
 
@@ -41,6 +41,8 @@ class VanillaDshMuxEngine {
   final Map<String, String> _streamIdToChannel = <String, String>{};
   final Map<String, Completer<dynamic>> _oneShotWaiters = <String, Completer<dynamic>>{};
   final Map<String, String> _activeTurns = <String, String>{};
+  final Set<String> _activeTurnHasInput = <String>{};
+  final Map<String, VanillaInboxTracker> _inboxTrackers = <String, VanillaInboxTracker>{};
   final Map<String, _PendingVanillaInteraction> _pendingInteractions =
       <String, _PendingVanillaInteraction>{};
   final Map<String, _CoalescedDeltaBatch> _pendingDeltas = <String, _CoalescedDeltaBatch>{};
@@ -408,6 +410,8 @@ class VanillaDshMuxEngine {
     if (channel.startsWith('session:')) {
       final sid = channel.substring(8);
       _activeTurns.remove(sid);
+      _activeTurnHasInput.remove(sid);
+      _inboxTrackers.remove(sid);
       normalizer.clearSessionStat(sid);
     }
   }
@@ -678,6 +682,8 @@ class VanillaDshMuxEngine {
       _streamIdToChannel.remove(streamId);
       if (sub.prefix == 'session') {
         _activeTurns.remove(sub.targetId);
+        _activeTurnHasInput.remove(sub.targetId);
+        _inboxTrackers.remove(sub.targetId);
         normalizer.clearSessionStat(sub.targetId);
       }
       _publish(channel, '${sub.prefix}.stream_end', {'id': sub.targetId});
@@ -695,6 +701,8 @@ class VanillaDshMuxEngine {
       _streamIdToChannel.remove(streamId);
       if (sub.prefix == 'session') {
         _activeTurns.remove(sub.targetId);
+        _activeTurnHasInput.remove(sub.targetId);
+        _inboxTrackers.remove(sub.targetId);
         normalizer.clearSessionStat(sub.targetId);
       }
       final errMsg = (err is Map ? err['message']?.toString() : err?.toString()) ?? 'stream error';
@@ -922,6 +930,7 @@ class VanillaDshMuxEngine {
       final activeTid = _activeTurns[targetId];
       if (fType == 'chunk' && frame['chunk'] is Map) {
         final inner = _asStringMap(frame['chunk'] as Map);
+        if (activeTid != null) _activeTurnHasInput.add(targetId);
         final activity = normalizer.observeStreamChunk(targetId, inner);
         if (!_enqueueCoalescedChunk(channel, targetId, activeTid, inner, activity)) {
           _flushCoalescedDelta(channel);
@@ -934,10 +943,8 @@ class VanillaDshMuxEngine {
         }
       } else if (fType == 'start') {
         _flushCoalescedDelta(channel);
-        // Preserve an existing canonical/UUID turnId instead of overwriting with synthetic `turn-N`.
-        final tid = (activeTid != null && !activeTid.startsWith('turn-'))
-            ? activeTid
-            : (frame['turn'] != null ? 'turn-${frame['turn']}' : activeTid);
+        // Never overwrite an existing active turnId (especially a mid-turn `steer-*` ID).
+        final tid = activeTid ?? (frame['turn'] != null ? 'turn-${frame['turn']}' : null);
         if (tid != null) _activeTurns[targetId] = tid;
         normalizer.observeStreamChunk(targetId, const {'type': 'step/start'});
         _publish(channel, 'turn.delta', {
@@ -963,6 +970,7 @@ class VanillaDshMuxEngine {
         kind == 'tool-call-chunks' ||
         kind == 'chunk') {
       final activeTid = _activeTurns[targetId];
+      if (activeTid != null) _activeTurnHasInput.add(targetId);
       final activity = normalizer.observeStreamChunk(targetId, item);
       if (!_enqueueCoalescedChunk(channel, targetId, activeTid, item, activity)) {
         _flushCoalescedDelta(channel);
@@ -979,17 +987,35 @@ class VanillaDshMuxEngine {
     if (kind == 'snapshot') {
       final rawCandidate = item['records'] ?? item['events'] ?? item['history'];
       final rawRecords = rawCandidate is List ? rawCandidate : const <dynamic>[];
+      final tracker = _inboxTrackers.putIfAbsent(targetId, VanillaInboxTracker.new);
+      tracker.resetFromEvents(rawRecords);
+      final projRaw = item['projections'];
+      final projMap = projRaw is Map ? _asStringMap(projRaw) : const <String, dynamic>{};
+      final projValues = projMap['values'] is Map ? projMap['values'] as Map : projMap;
+      if (projValues['inbox'] != null) {
+        tracker.resetFromProjection(projValues['inbox']);
+      }
       final turns = normalizer.normalizeEvents(targetId, rawRecords);
       if (turns.isNotEmpty && turns.last['status'] == 'streaming') {
         final tid = turns.last['turnId']?.toString();
         if (tid != null && tid.isNotEmpty) _activeTurns[targetId] = tid;
+        final hasIn = turns.last['userMessage'] != null ||
+            (turns.last['steps'] is List && (turns.last['steps'] as List).isNotEmpty) ||
+            (turns.last['assistantText']?.toString().isNotEmpty ?? false);
+        if (hasIn) {
+          _activeTurnHasInput.add(targetId);
+        } else {
+          _activeTurnHasInput.remove(targetId);
+        }
       } else {
         _activeTurns.remove(targetId);
+        _activeTurnHasInput.remove(targetId);
       }
       _publish(channel, 'turn.snapshot', {
         'sessionId': targetId,
         'turns': turns,
         'projections': item['projections'] ?? const <String, dynamic>{},
+        if (tracker.hasObservedInbox) 'queue': tracker.getQueue(),
         'rawRevision': item['revision'] ?? item['cursor'],
       });
       return;
@@ -1000,6 +1026,16 @@ class VanillaDshMuxEngine {
       final evType = ev['type']?.toString() ?? '';
       final eventSeq = ev['seq'] is num ? (ev['seq'] as num).toInt() : null;
       final evData = ev['data'] is Map ? _asStringMap(ev['data'] as Map) : const <String, dynamic>{};
+      if (evType == 'agent/inbox/spliced') {
+        final tracker = _inboxTrackers.putIfAbsent(targetId, VanillaInboxTracker.new);
+        tracker.applyEvent(ev);
+        _publish(channel, 'queue.updated', {
+          'sessionId': targetId,
+          'queue': tracker.getQueue(),
+          if (eventSeq != null) 'eventSeq': eventSeq,
+        });
+        return;
+      }
       if (evType == 'turn/start' || evType == 'turn_start') {
         final turnId = evData['turnId']?.toString() ??
             (evData['turn'] != null
@@ -1008,6 +1044,7 @@ class VanillaDshMuxEngine {
                     ? ev['id'].toString()
                     : 'turn-${eventSeq ?? DateTime.now().millisecondsSinceEpoch}'));
         _activeTurns[targetId] = turnId;
+        _activeTurnHasInput.remove(targetId);
         _publish(channel, 'turn.start', {
           'sessionId': targetId,
           'turnId': turnId,
@@ -1017,9 +1054,13 @@ class VanillaDshMuxEngine {
         return;
       }
       if (evType == 'turn/end' || evType == 'turn_end') {
-        final turnId = evData['turnId']?.toString() ??
-            (evData['turn'] != null ? 'turn-${evData['turn']}' : _activeTurns[targetId]);
+        final currentActive = _activeTurns[targetId];
+        final turnId = (currentActive != null && currentActive.startsWith('steer-'))
+            ? currentActive
+            : (evData['turnId']?.toString() ??
+                (evData['turn'] != null ? 'turn-${evData['turn']}' : currentActive));
         _activeTurns.remove(targetId);
+        _activeTurnHasInput.remove(targetId);
         normalizer.clearSessionStat(targetId);
         final fail = VanillaDshNormalizer.extractFailureInfo(evData['reason'], evData);
         _publish(channel, 'turn.completed', {
@@ -1033,12 +1074,40 @@ class VanillaDshMuxEngine {
         return;
       }
       final activeTurnId = _activeTurns[targetId];
+      final isUserEvent = evType == 'user/message' ||
+          evType == 'user_message' ||
+          (evType == 'message' && evData['role'] == 'user');
+      var effectiveTurnId = activeTurnId;
+      var isMidTurnSteer = false;
+      if (isUserEvent && activeTurnId != null && _activeTurnHasInput.contains(targetId)) {
+        final msg = evData['message'] is Map ? _asStringMap(evData['message'] as Map) : evData;
+        final msgId = (msg['id'] ?? ev['id'])?.toString() ?? '';
+        isMidTurnSteer = true;
+        effectiveTurnId = ev['turnId']?.toString() ??
+            (msgId.isNotEmpty ? 'steer-$msgId' : 'steer-${eventSeq ?? DateTime.now().millisecondsSinceEpoch}');
+      }
       final deltaTurns = normalizer.normalizeEvents(
         targetId,
         [ev],
         incremental: true,
-        activeTurnId: activeTurnId,
+        activeTurnId: effectiveTurnId,
+        isSteer: isMidTurnSteer,
       );
+      if (isUserEvent && deltaTurns.isNotEmpty && deltaTurns.first['userMessage'] is Map) {
+        final msgId = (deltaTurns.first['userMessage'] as Map)['id']?.toString() ?? '';
+        if (msgId.isNotEmpty) {
+          _inboxTrackers[targetId]?.consumeClaimedNextStep(msgId);
+        }
+        if (isMidTurnSteer) {
+          final nextTid = deltaTurns.first['turnId']?.toString();
+          if (nextTid != null && nextTid.isNotEmpty) _activeTurns[targetId] = nextTid;
+        }
+        _activeTurnHasInput.add(targetId);
+      } else if (deltaTurns.isNotEmpty &&
+          ((deltaTurns.first['steps'] is List && (deltaTurns.first['steps'] as List).isNotEmpty) ||
+              (deltaTurns.first['assistantText']?.toString().isNotEmpty ?? false))) {
+        if (activeTurnId != null) _activeTurnHasInput.add(targetId);
+      }
       _publish(channel, 'session.event', {
         'sessionId': targetId,
         if (eventSeq != null) 'eventSeq': eventSeq,
@@ -1058,6 +1127,7 @@ class VanillaDshMuxEngine {
                   ? item['id'].toString()
                   : 'turn-${eventSeq ?? DateTime.now().millisecondsSinceEpoch}'));
       _activeTurns[targetId] = turnId;
+      _activeTurnHasInput.remove(targetId);
       _publish(channel, 'turn.start', {
         'sessionId': targetId,
         'turnId': turnId,
@@ -1070,9 +1140,13 @@ class VanillaDshMuxEngine {
     if (kind == 'turn/end' || kind == 'turn_end') {
       final evData = item['data'] is Map ? _asStringMap(item['data'] as Map) : item;
       final eventSeq = item['seq'] is num ? (item['seq'] as num).toInt() : null;
-      final turnId = evData['turnId']?.toString() ??
-          (evData['turn'] != null ? 'turn-${evData['turn']}' : _activeTurns[targetId]);
+      final currentActive = _activeTurns[targetId];
+      final turnId = (currentActive != null && currentActive.startsWith('steer-'))
+          ? currentActive
+          : (evData['turnId']?.toString() ??
+              (evData['turn'] != null ? 'turn-${evData['turn']}' : currentActive));
       _activeTurns.remove(targetId);
+      _activeTurnHasInput.remove(targetId);
       normalizer.clearSessionStat(targetId);
       final fail = VanillaDshNormalizer.extractFailureInfo(evData['reason'], evData);
       _publish(channel, 'turn.completed', {
@@ -1087,9 +1161,19 @@ class VanillaDshMuxEngine {
     }
 
     if (kind == 'projections' || kind == 'projection') {
+      final projRaw = item['projections'] ?? item['data'] ?? item;
+      final projMap = projRaw is Map ? _asStringMap(projRaw) : const <String, dynamic>{};
+      final projValues = projMap['values'] is Map ? projMap['values'] as Map : projMap;
+      final queue = projValues['inbox'] != null
+          ? VanillaInboxTracker.extractQueueFromInboxProjection(projValues['inbox'])
+          : null;
+      if (projValues['inbox'] != null) {
+        _inboxTrackers.putIfAbsent(targetId, VanillaInboxTracker.new).resetFromProjection(projValues['inbox']);
+      }
       _publish(channel, 'projection.updated', {
         'sessionId': targetId,
-        'projections': item['projections'] ?? item['data'] ?? item,
+        'projections': projRaw,
+        if (queue != null) 'queue': queue,
       });
       return;
     }
@@ -1258,6 +1342,8 @@ class VanillaDshMuxEngine {
       normalizer.clearSessionStat(sid);
     }
     _activeTurns.clear();
+    _activeTurnHasInput.clear();
+    _inboxTrackers.clear();
     _activeChannelStreams.clear();
     _streamIdToChannel.clear();
     _eventsClientId = null;
@@ -1398,14 +1484,22 @@ class VanillaDshMuxEngine {
       final suffix = event.substring('plugin-manager/'.length);
       final first = args.isNotEmpty && args.first is Map ? _asStringMap(args.first as Map) : null;
       final reqId = first?['requestId']?.toString();
-      if (reqId != null && reqId.isNotEmpty && (suffix == 'install-log' || suffix == 'install-state')) {
+      if (reqId != null &&
+          reqId.isNotEmpty &&
+          (suffix == 'install-log' || suffix == 'install-state' || suffix == 'update-state')) {
+        final mappedType = suffix == 'update-state'
+            ? 'install.state'
+            : 'install.${suffix.replaceFirst('install-', '')}';
         return (
           channel: 'install:$reqId',
-          type: 'install.${suffix.replaceFirst('install-', '')}',
+          type: mappedType,
           data: first!,
         );
       }
       return (channel: 'host', type: 'plugins.$suffix', data: {'args': args});
+    }
+    if (event == 'plugin-market/changed') {
+      return (channel: 'host', type: 'plugins.market_changed', data: {'args': args});
     }
     if (event.startsWith('deepseek-account/')) {
       return (channel: 'host', type: 'auth.notice', data: {'event': event, 'args': args});

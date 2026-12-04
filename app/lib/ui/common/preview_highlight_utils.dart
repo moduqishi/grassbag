@@ -8,9 +8,15 @@ enum PreviewFileKind {
   rasterImage,
   svg,
   markdown,
+  html,
+  archive,
+  office,
+  pdf,
+  audio,
+  video,
   json,
   csv,
-  html,
+  xml,
   code,
   text,
   binary,
@@ -77,9 +83,15 @@ String _extractLowerExt(String nameOrPath) {
   if (lower == 'dockerfile' || lower.startsWith('dockerfile.')) return 'dockerfile';
   if (lower == 'makefile' || lower == 'gnumakefile') return 'makefile';
   if (lower == 'cmakelists.txt') return 'cmake';
+  if (lower == 'readme' || lower == 'license' || lower == 'authors' || lower == 'changelog') {
+    return lower;
+  }
   if (lower == '.gitignore' || lower == '.dockerignore' || lower == '.env' || lower.startsWith('.env.')) {
     return lower.startsWith('.env') ? 'env' : 'gitignore';
   }
+  if (lower.endsWith('.tar.gz')) return 'tar.gz';
+  if (lower.endsWith('.tar.bz2')) return 'tar.bz2';
+  if (lower.endsWith('.tar.xz')) return 'tar.xz';
   final dot = lower.lastIndexOf('.');
   if (dot <= 0 || dot == lower.length - 1) return '';
   return lower.substring(dot + 1);
@@ -100,24 +112,64 @@ const Set<String> _rasterImageExts = {
 };
 
 const Set<String> _markdownExts = {'md', 'markdown', 'mdx', 'mkd', 'mdown'};
-const Set<String> _jsonExts = {'json', 'jsonc', 'json5', 'jsonl', 'geojson', 'arb'};
+const Set<String> _jsonExts = {'json', 'jsonc', 'json5', 'jsonl', 'ndjson', 'geojson', 'arb'};
 const Set<String> _csvExts = {'csv', 'tsv'};
 const Set<String> _htmlExts = {'html', 'htm', 'xhtml'};
-const Set<String> _textExts = {'txt', 'log', 'out', 'rtf', 'readme', 'license'};
-
-const Set<String> _binaryExts = {
-  'pdf',
+const Set<String> _xmlExts = {'xml', 'plist', 'xaml', 'rss', 'atom', 'xsl', 'xslt', 'xsd', 'kml', 'gpx'};
+const Set<String> _archiveExts = {
   'zip',
   'tar',
+  'tar.gz',
+  'tar.bz2',
+  'tar.xz',
   'gz',
   'tgz',
   'bz2',
   'xz',
   '7z',
   'rar',
+  'jar',
   'apk',
-  'ipa',
   'aab',
+  'ipa',
+  'whl',
+  'epub',
+  'vsix',
+  'nupkg',
+  'gbag',
+};
+const Set<String> _officeExts = {
+  'doc',
+  'docx',
+  'xls',
+  'xlsx',
+  'ppt',
+  'pptx',
+  'odt',
+  'ods',
+  'odp',
+  'rtf',
+};
+const Set<String> _audioExts = {'mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a', 'opus'};
+const Set<String> _videoExts = {'mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v'};
+const Set<String> _textExts = {
+  'txt',
+  'log',
+  'out',
+  'srt',
+  'vtt',
+  'ass',
+  'sub',
+  'ics',
+  'vcf',
+  'nfo',
+  'readme',
+  'license',
+  'authors',
+  'changelog',
+};
+
+const Set<String> _binaryExts = {
   'dmg',
   'pkg',
   'exe',
@@ -127,20 +179,9 @@ const Set<String> _binaryExts = {
   'dylib',
   'wasm',
   'class',
-  'jar',
+  'dex',
   'o',
   'a',
-  'mp3',
-  'wav',
-  'flac',
-  'aac',
-  'ogg',
-  'm4a',
-  'mp4',
-  'mov',
-  'mkv',
-  'avi',
-  'webm',
   'ttf',
   'otf',
   'woff',
@@ -150,12 +191,6 @@ const Set<String> _binaryExts = {
   'db',
   'bin',
   'dat',
-  'doc',
-  'docx',
-  'xls',
-  'xlsx',
-  'ppt',
-  'pptx',
 };
 
 const Map<String, String> _extToLang = {
@@ -198,6 +233,7 @@ const Map<String, String> _extToLang = {
   'jsonc': 'json',
   'json5': 'json',
   'jsonl': 'json',
+  'ndjson': 'json',
   'geojson': 'json',
   'arb': 'json',
   'yaml': 'yaml',
@@ -212,6 +248,15 @@ const Map<String, String> _extToLang = {
   'svg': 'xml',
   'plist': 'xml',
   'xaml': 'xml',
+  'rss': 'xml',
+  'atom': 'xml',
+  'xsl': 'xml',
+  'xslt': 'xml',
+  'xsd': 'xml',
+  'kml': 'xml',
+  'gpx': 'xml',
+  'log': 'log',
+  'out': 'log',
   'html': 'html',
   'htm': 'html',
   'xhtml': 'html',
@@ -256,7 +301,8 @@ const Map<String, String> _extToLang = {
 
 /// Classifies a file into its primary preview category.
 /// Explicitly separates `.svg` / `image/svg+xml` from raster images so SVG files
-/// never fail decoding in `Image.memory`.
+/// never fail decoding in `Image.memory`, and gives archives, HTML, Office docs,
+/// PDFs, audio/video, and XML first-class preview pipelines.
 PreviewFileKind classifyPreviewFile(String nameOrPath, {String? mimeType}) {
   final ext = _extractLowerExt(nameOrPath);
   final mime = (mimeType ?? '').toLowerCase().trim();
@@ -266,11 +312,42 @@ PreviewFileKind classifyPreviewFile(String nameOrPath, {String? mimeType}) {
       (mime.startsWith('image/') && !mime.contains('svg'))) {
     return PreviewFileKind.rasterImage;
   }
+  if (ext == 'pdf' || mime == 'application/pdf') return PreviewFileKind.pdf;
+  if (_officeExts.contains(ext) ||
+      mime.startsWith('application/vnd.openxmlformats-') ||
+      mime == 'application/msword' ||
+      mime == 'application/vnd.ms-excel' ||
+      mime == 'application/vnd.ms-powerpoint' ||
+      mime == 'application/rtf' ||
+      mime == 'text/rtf') {
+    return PreviewFileKind.office;
+  }
+  if (_archiveExts.contains(ext) ||
+      mime == 'application/zip' ||
+      mime == 'application/x-zip-compressed' ||
+      mime == 'application/gzip' ||
+      mime == 'application/x-gzip' ||
+      mime == 'application/x-tar' ||
+      mime == 'application/x-7z-compressed' ||
+      mime == 'application/vnd.rar' ||
+      mime == 'application/x-rar-compressed') {
+    return PreviewFileKind.archive;
+  }
+  if (_audioExts.contains(ext) || mime.startsWith('audio/')) {
+    return PreviewFileKind.audio;
+  }
+  if (_videoExts.contains(ext) || mime.startsWith('video/')) {
+    return PreviewFileKind.video;
+  }
   if (_markdownExts.contains(ext) || mime == 'text/markdown') {
     return PreviewFileKind.markdown;
   }
+  if (_htmlExts.contains(ext) || mime == 'text/html' || mime == 'application/xhtml+xml') {
+    return PreviewFileKind.html;
+  }
   if (_jsonExts.contains(ext) ||
       mime == 'application/json' ||
+      mime == 'application/x-ndjson' ||
       mime.endsWith('+json')) {
     return PreviewFileKind.json;
   }
@@ -279,12 +356,18 @@ PreviewFileKind classifyPreviewFile(String nameOrPath, {String? mimeType}) {
       mime == 'text/tab-separated-values') {
     return PreviewFileKind.csv;
   }
-  if (_htmlExts.contains(ext) || mime == 'text/html') {
-    return PreviewFileKind.html;
+  if (_xmlExts.contains(ext) ||
+      mime == 'application/xml' ||
+      mime == 'text/xml' ||
+      (mime.endsWith('+xml') && !mime.contains('svg') && !mime.contains('xhtml'))) {
+    return PreviewFileKind.xml;
+  }
+  if (_textExts.contains(ext)) {
+    return PreviewFileKind.text;
   }
   if (_extToLang.containsKey(ext)) return PreviewFileKind.code;
   if (_binaryExts.contains(ext)) return PreviewFileKind.binary;
-  if (_textExts.contains(ext) || mime.startsWith('text/')) {
+  if (mime.startsWith('text/')) {
     return PreviewFileKind.text;
   }
   if (mime.isNotEmpty &&
@@ -330,12 +413,26 @@ IconData previewFileIcon(String nameOrPath, {String? mimeType}) {
       return CupertinoIcons.sparkles;
     case PreviewFileKind.markdown:
       return CupertinoIcons.doc_richtext;
+    case PreviewFileKind.html:
+      return CupertinoIcons.globe;
+    case PreviewFileKind.archive:
+      return CupertinoIcons.archivebox;
+    case PreviewFileKind.office:
+      final ext = _extractLowerExt(nameOrPath);
+      if (ext == 'xls' || ext == 'xlsx' || ext == 'ods') return CupertinoIcons.table;
+      if (ext == 'ppt' || ext == 'pptx' || ext == 'odp') return CupertinoIcons.rectangle_on_rectangle;
+      return CupertinoIcons.doc_richtext;
+    case PreviewFileKind.pdf:
+      return CupertinoIcons.doc_text_fill;
+    case PreviewFileKind.audio:
+      return CupertinoIcons.music_note_2;
+    case PreviewFileKind.video:
+      return CupertinoIcons.play_rectangle;
     case PreviewFileKind.json:
+    case PreviewFileKind.xml:
       return CupertinoIcons.chevron_left_slash_chevron_right;
     case PreviewFileKind.csv:
       return CupertinoIcons.table;
-    case PreviewFileKind.html:
-      return CupertinoIcons.globe;
     case PreviewFileKind.code:
       final lang = languageFromFilename(nameOrPath, mimeType: mimeType);
       if (lang == 'bash' || lang == 'dockerfile' || lang == 'makefile') {
@@ -345,18 +442,10 @@ IconData previewFileIcon(String nameOrPath, {String? mimeType}) {
       if (lang == 'yaml' || lang == 'toml') return CupertinoIcons.slider_horizontal_3;
       return CupertinoIcons.chevron_left_slash_chevron_right;
     case PreviewFileKind.binary:
-      final ext = _extractLowerExt(nameOrPath);
-      if (ext == 'zip' || ext == 'tar' || ext == 'gz' || ext == 'tgz' || ext == '7z' || ext == 'rar') {
-        return CupertinoIcons.archivebox;
-      }
-      if (ext == 'mp3' || ext == 'wav' || ext == 'flac' || ext == 'aac' || ext == 'ogg' || ext == 'm4a') {
-        return CupertinoIcons.music_note_2;
-      }
-      if (ext == 'mp4' || ext == 'mov' || ext == 'mkv' || ext == 'avi' || ext == 'webm') {
-        return CupertinoIcons.play_rectangle;
-      }
       return CupertinoIcons.doc_fill;
     case PreviewFileKind.text:
+      final ext = _extractLowerExt(nameOrPath);
+      if (ext == 'log' || ext == 'out') return CupertinoIcons.list_bullet_below_rectangle;
       return CupertinoIcons.doc_text;
   }
 }
@@ -582,6 +671,45 @@ String _normalizeLang(String raw) {
 
   if (line.isEmpty) {
     return (span: TextSpan(text: '', style: baseStyle), inBlockComment: inBlockComment);
+  }
+
+  // Log lines: highlight timestamps and semantic log levels (ERROR/WARN/INFO/DEBUG).
+  if (lang == 'log') {
+    final spans = <TextSpan>[];
+    final logTokenRe = RegExp(
+      r'(\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?|\b\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\b)|(\b(?:FATAL|ERROR|ERR|CRIT|CRITICAL|PANIC|EXCEPTION|FAIL|FAILED)\b)|(\b(?:WARN|WARNING|DEPRECATED)\b)|(\b(?:INFO|NOTICE|OK|READY|SUCCESS|PASSED)\b)|(\b(?:DEBUG|TRACE|VERBOSE)\b)',
+      caseSensitive: false,
+    );
+    var cursor = 0;
+    for (final m in logTokenRe.allMatches(line)) {
+      if (m.start > cursor) {
+        spans.add(TextSpan(text: line.substring(cursor, m.start)));
+      }
+      final tok = m.group(0)!;
+      if (m.group(1) != null) {
+        spans.add(TextSpan(text: tok, style: TextStyle(color: p.comment)));
+      } else if (m.group(2) != null) {
+        spans.add(TextSpan(
+            text: tok, style: TextStyle(color: p.keyword, fontWeight: FontWeight.w700)));
+      } else if (m.group(3) != null) {
+        spans.add(TextSpan(
+            text: tok, style: TextStyle(color: p.annotation, fontWeight: FontWeight.w700)));
+      } else if (m.group(4) != null) {
+        spans.add(TextSpan(
+            text: tok, style: TextStyle(color: p.diffAdd, fontWeight: FontWeight.w600)));
+      } else {
+        spans.add(TextSpan(text: tok, style: TextStyle(color: p.number)));
+      }
+      cursor = m.end;
+    }
+    if (cursor < line.length) {
+      spans.add(TextSpan(text: line.substring(cursor)));
+    }
+    final root = TextSpan(style: baseStyle, children: spans);
+    return (
+      span: _applySearchHighlightToSpan(root, searchQuery, matchBg, matchFg),
+      inBlockComment: false,
+    );
   }
 
   // Diff lines: fast semantic coloring.
@@ -990,6 +1118,7 @@ List<bool> computeBlockCommentStates(List<String> lines, String rawLang) {
           lang != 'markdown' &&
           lang != 'diff' &&
           lang != 'csv' &&
+          lang != 'log' &&
           lang != 'plaintext');
   if (!supportsBlock || n == 0) return states;
 
@@ -1436,6 +1565,35 @@ TextSpan buildAnsiOrLogLineSpan(
 // ═══════════════════════════════════════════════════════════════════════════
 // RFC-4180 CSV / TSV Table Parser
 // ═══════════════════════════════════════════════════════════════════════════
+
+/// Auto-detects the most likely delimiter (`,`, `\t`, or `;`) from filename/MIME/sample lines.
+String detectCsvDelimiter(String content, {String? filename, String? mimeType}) {
+  final lowerName = (filename ?? '').toLowerCase();
+  final lowerMime = (mimeType ?? '').toLowerCase();
+  if (lowerName.endsWith('.tsv') || lowerMime.contains('tab-separated')) {
+    return '\t';
+  }
+  final sampleLines = content
+      .replaceAll('\r\n', '\n')
+      .split('\n')
+      .where((l) => l.trim().isNotEmpty)
+      .take(5)
+      .toList();
+  if (sampleLines.isEmpty) return ',';
+  int scoreFor(String sep) {
+    final counts = sampleLines.map((l) => sep.allMatches(l).length).toList();
+    if (counts.first == 0) return 0;
+    final consistent = counts.every((c) => c == counts.first) ? 10 : 1;
+    return counts.first * consistent;
+  }
+
+  final tabScore = scoreFor('\t');
+  final commaScore = scoreFor(',');
+  final semiScore = scoreFor(';');
+  if (tabScore > commaScore && tabScore >= semiScore) return '\t';
+  if (semiScore > commaScore && semiScore > tabScore) return ';';
+  return ',';
+}
 
 /// Parses CSV or TSV text into rows of cells safely (handling quoted fields
 /// and escaped `""` quotes), capped at [maxRows] × [maxCols] for smooth rendering.

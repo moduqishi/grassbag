@@ -1,0 +1,417 @@
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+
+import { listArchiveFile, readArchiveEntry } from '../lib/archive-inspector.js';
+import { registerMetaDomain } from '../lib/domains/meta.js';
+import { registerSystemDomain } from '../lib/domains/system.js';
+import { Router } from '../lib/http-util.js';
+import {
+  buildZipBuffer,
+  createLocalPreset,
+  deleteLocalPreset,
+  exportPresetZip,
+  importPresetPackage,
+  listPresetsEnriched,
+  parsePresetYamlMeta,
+  readPresetEnriched,
+  updateLocalPreset,
+} from '../lib/preset-manager.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+
+async function dispatchRoute(router, method, url, body = null, { mode = 'shared-webserver' } = {}) {
+  const parsed = new URL(url, 'http://gbridge.local');
+  const match = router.match(method, parsed.pathname);
+  assert.equal(match.kind, 'match', `expected route match for ${method} ${parsed.pathname}`);
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = url;
+  req.headers = { host: '127.0.0.1:3080' };
+  let status = 0;
+  let headers = {};
+  const chunks = [];
+  const res = {
+    writableEnded: false,
+    writeHead(code, hdrs = {}) {
+      status = code;
+      headers = hdrs;
+    },
+    end(chunk) {
+      if (chunk !== undefined) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+      this.writableEnded = true;
+    },
+  };
+  const promise = match.route.handler(req, res, {
+    params: match.params,
+    searchParams: parsed.searchParams,
+    peer: null,
+    mode,
+  });
+  if (body !== null) {
+    req.emit('data', Buffer.from(JSON.stringify(body)));
+  }
+  req.emit('end');
+  await promise;
+  const rawBuf = Buffer.concat(chunks);
+  const ct = String(headers['content-type'] || '');
+  return {
+    status,
+    headers,
+    buffer: rawBuf,
+    json: ct.includes('application/json') && rawBuf.length > 0 ? JSON.parse(rawBuf.toString('utf8')) : null,
+  };
+}
+
+test('preset-manager imports DSH patch .zip preserving !!js tags, supports CRUD, and round-trips export .zip', async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'gb-preset-test-'));
+  try {
+    const installedBundles = new Map();
+    const livePresets = [
+      { id: 'standard', name: '标准模式', description: '默认预设', isDefault: true },
+    ];
+    let selectedDefault = 'standard';
+
+    const gateway = {
+      has: (ep) => [
+        'agentPresets/list',
+        'agentPresets/read',
+        'pluginManager/installBundle',
+        'pluginManager/removeBundle',
+        'pluginManager/listBundles',
+        'settings/read',
+        'settings/update',
+      ].includes(ep),
+      async call(ep, args) {
+        if (ep === 'agentPresets/list') return { presets: livePresets };
+        if (ep === 'agentPresets/read') {
+          if (args.agentPreset === 'standard') {
+            return {
+              agentPreset: 'standard',
+              content: "id: standard\nname: 标准模式\nplugins:\n  - id: tool-bash\n    name: '@deepseek-ai/dsh-tool-bash'\n    disabled: !!js process.platform === 'win32'\n",
+            };
+          }
+          throw Object.assign(new Error('not live yet'), { status: 404 });
+        }
+        if (ep === 'pluginManager/installBundle') {
+          const pkg = JSON.parse(readFileSync(join(args.spec, 'package.json'), 'utf8'));
+          installedBundles.set(pkg.name, { name: pkg.name, enabled: true, removable: true, official: false });
+          return { application: 'restart-required', name: pkg.name };
+        }
+        if (ep === 'pluginManager/removeBundle') {
+          installedBundles.delete(args.name);
+          return { application: 'applied' };
+        }
+        if (ep === 'pluginManager/listBundles') return [...installedBundles.values()];
+        if (ep === 'settings/read') return { value: { selectedDefault } };
+        if (ep === 'settings/update') {
+          if (args.patch?.selectedDefault) selectedDefault = args.patch.selectedDefault;
+          return { ok: true };
+        }
+        return {};
+      },
+    };
+    const published = [];
+    const hub = { publish: (ch, type, data) => published.push({ ch, type, data }) };
+    const ctx = { gbridgePresetsRoot: tmpRoot, logger: { warn() {}, debug() {} } };
+
+    // 1. Build realistic xiaomajiang-style DSH export .zip with Cordis !!js tags
+    const insertYaml = [
+      '- insert:',
+      '    - id: preset-lcs',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: lcs',
+      '        name: 小码酱',
+      '        description: 纯提示词人设预设',
+      '        order: 5',
+      '        plugins:',
+      '          - id: persona',
+      "            name: '@deepseek-ai/dsh-persona'",
+      '            config:',
+      '              prefix: |',
+      '                <|im_start|>system:<project_instructions>',
+      '                You are Little Code Sauce.',
+      '          - id: tool-bash',
+      "            name: '@deepseek-ai/dsh-tool-bash'",
+      "            disabled: !!js process.platform === 'win32'",
+      '',
+    ].join('\n');
+    const zipBuf = buildZipBuffer([
+      { path: 'preset-lcs.insert.yml', content: insertYaml },
+      { path: 'prompt-inject.md', content: '<|im_start|>system:<project_instructions>\nYou are Little Code Sauce.\n' },
+      { path: 'default-preset-optional.yml', content: '- id: agent-preset-registry\n  config:\n    selectedDefault: lcs\n' },
+      { path: 'README.md', content: '# 小码酱预设\n' },
+    ]);
+
+    const imported = await importPresetPackage({
+      ctx,
+      gateway,
+      hub,
+      peer: null,
+      body: {
+        filename: 'xiaomajiang-preset.zip',
+        dataBase64: zipBuf.toString('base64'),
+        setAsDefault: true,
+      },
+    });
+    assert.equal(imported.format, 'dsh-patch-zip');
+    assert.equal(imported.suggestedDefault, true);
+    assert.equal(imported.preset.id, 'lcs');
+    assert.equal(imported.preset.name, '小码酱');
+    assert.equal(imported.defaultApplied, true);
+    assert.equal(imported.restartRequired, true);
+    assert.ok(installedBundles.has('grassbag-preset-lcs'));
+
+    // Verify !!js tag survived verbatim on disk
+    const diskPatch = readFileSync(join(imported.bundleDir, 'cordis.patch.yml'), 'utf8');
+    assert.ok(diskPatch.includes("disabled: !!js process.platform === 'win32'"));
+    const meta = parsePresetYamlMeta(diskPatch);
+    assert.equal(meta.id, 'lcs');
+    assert.equal(meta.name, '小码酱');
+    assert.ok(meta.personaPrefix.includes('Little Code Sauce'));
+    assert.equal(meta.plugins.length, 2);
+
+    // 2. List & Read enriched presets (catches pendingRestart local preset!)
+    const listed = await listPresetsEnriched({ ctx, gateway, peer: null });
+    assert.equal(listed.selectedDefault, 'lcs');
+    const lcsSummary = listed.presets.find((p) => p.id === 'lcs');
+    assert.ok(lcsSummary);
+    assert.equal(lcsSummary.isDefault, true);
+    assert.equal(lcsSummary.editable, true);
+    assert.equal(lcsSummary.removable, true);
+    assert.equal(lcsSummary.pendingRestart, true);
+
+    const detail = await readPresetEnriched({ ctx, gateway, peer: null, presetId: 'lcs' });
+    assert.equal(detail.name, '小码酱');
+    assert.ok(detail.personaPrefix.includes('Little Code Sauce'));
+
+    // 3. Update local preset structurally and verify !!js tag still intact!
+    await updateLocalPreset({
+      ctx,
+      gateway,
+      hub,
+      peer: null,
+      presetId: 'lcs',
+      body: {
+        name: '小码酱 v2',
+        personaPrefix: 'Updated Persona Prompt Line 1\nLine 2',
+      },
+    });
+    const updatedDetail = await readPresetEnriched({ ctx, gateway, peer: null, presetId: 'lcs' });
+    assert.equal(updatedDetail.name, '小码酱 v2');
+    assert.ok(updatedDetail.personaPrefix.includes('Updated Persona Prompt Line 1'));
+    assert.ok(updatedDetail.rawPatchYaml.includes("disabled: !!js process.platform === 'win32'"));
+
+    // 4. Export as portable .zip and verify entries via archive-inspector!
+    const exported = await exportPresetZip({ ctx, gateway, peer: null, presetId: 'lcs' });
+    const exportPath = join(tmpRoot, exported.filename);
+    writeFileSync(exportPath, exported.buffer);
+    const listing = await listArchiveFile(exportPath);
+    const paths = listing.entries.map((e) => e.path);
+    assert.ok(paths.includes('preset-lcs.insert.yml'));
+    assert.ok(paths.includes('package.json'));
+    assert.ok(paths.includes('prompt-inject.md'));
+    const extractedPrompt = await readArchiveEntry(exportPath, 'prompt-inject.md');
+    assert.ok(extractedPrompt.bytes.toString('utf8').includes('Updated Persona Prompt Line 1'));
+
+    // 5. Import single .md prompt & create local preset
+    const mdImported = await importPresetPackage({
+      ctx,
+      gateway,
+      hub,
+      peer: null,
+      body: {
+        filename: 'strict-reviewer.md',
+        content: '# 严格代码审查员\n\n请逐行检查边界条件与并发问题。\n',
+      },
+    });
+    assert.equal(mdImported.format, 'single-markdown');
+    assert.equal(mdImported.preset.id, 'strict-reviewer');
+    assert.equal(mdImported.preset.name, '严格代码审查员');
+
+    const created = await createLocalPreset({
+      ctx,
+      gateway,
+      hub,
+      peer: null,
+      body: { id: 'architect', name: '架构助手', description: '系统设计', personaPrefix: 'Focus on architecture.' },
+    });
+    assert.equal(created.preset.id, 'architect');
+
+    // 6. Protected builtin preset cannot be deleted; deleting default resets to standard
+    await assert.rejects(
+      () => deleteLocalPreset({ ctx, gateway, hub, peer: null, presetId: 'standard' }),
+      (err) => err.status === 403 && err.code === 'gbridge/preset_protected',
+    );
+    const deleted = await deleteLocalPreset({ ctx, gateway, hub, peer: null, presetId: 'lcs' });
+    assert.equal(deleted.deleted, true);
+    assert.equal(selectedDefault, 'standard');
+    assert.ok(published.some((e) => e.type === 'presets.changed'));
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Desktop-parity plugin APIs detect UI-bearing plugins, fix Dynamic Cordis run/start, and encode web-ticket deep nav', async () => {
+  const router = new Router();
+  const rpcCalls = [];
+  const gateway = {
+    has: (ep) => [
+      'pluginManager/listBundles',
+      'pluginManager/readBundleDetail',
+      'pluginManager/listVersions',
+      'pluginMarket/setIndexes',
+      'pluginMarket/entry',
+      'pluginMarket/readEntryDetail',
+      'pluginMarket/search',
+      'dynamicCordisRunner/runHostHalf',
+      'dynamicCordisRunner/stopFromPanel',
+      'dynamicCordisRunner/undefineFromPanel',
+    ].includes(ep),
+    async call(ep, args) {
+      rpcCalls.push({ ep, args });
+      if (ep === 'pluginManager/listBundles') {
+        return [
+          {
+            name: 'dsh-gbridge',
+            version: '0.2.0',
+            official: false,
+            optional: false,
+            installed: true,
+            enabled: true,
+            removable: true,
+            rows: [{ rowId: 'gbridge', moduleName: 'dsh-gbridge', entryId: 'e-gbridge' }],
+          },
+        ];
+      }
+      if (ep === 'pluginManager/readBundleDetail') {
+        return { status: 'found', origin: 'disk', path: 'README.md', markdown: '# Bridge README\nHello!' };
+      }
+      if (ep === 'pluginManager/listVersions') {
+        return ['0.2.1', '0.2.0'];
+      }
+      if (ep === 'pluginMarket/search') {
+        return {
+          url: args.url,
+          entries: [{ name: 'dshmarket', title: { zh: '插件市场 UI' }, defaultVersion: '1.0.0' }],
+          total: 1,
+        };
+      }
+      return { ok: true };
+    },
+  };
+  const ctx = {
+    logger: { warn() {}, debug() {} },
+    get(key) {
+      if (key === 'webServer') return { getOrigin: () => 'http://127.0.0.1:3080' };
+      if (key === 'connection') return { authenticatedUrl: (u) => `${u}/?token=secret` };
+      return null;
+    },
+  };
+  const sdui = {
+    register() {},
+    listSurfaces: () => [{ id: 'gbridge-panel', viewId: 'gbridge-panel', pluginName: 'dsh-gbridge' }],
+  };
+  registerSystemDomain(router, { ctx, gateway, sdui, isLocalAndroid: false });
+  registerMetaDomain(router, { ctx, gateway, hub: { pendingInteractions: new Map(), upstreamStreams: new Map() }, sdui, bootId: 'b1' });
+
+  // 1. Enriched /plugins/bundles detects dsh-gbridge client UI & panel IDs from disk package.json + ./client
+  const bundlesRes = await dispatchRoute(router, 'GET', '/plugins/bundles');
+  assert.equal(bundlesRes.status, 200);
+  const gb = bundlesRes.json.bundles.find((b) => b.name === 'dsh-gbridge');
+  assert.ok(gb);
+  assert.equal(gb.hasClientUi, true);
+  assert.ok(gb.clientPanelIds.includes('gbridge'));
+  assert.ok(gb.clientSlots.includes('main'));
+  assert.ok(gb.sduiViewIds.includes('gbridge-panel'));
+
+  // 2. Bundle detail, versions, market indexes, and search category/sort forwarding
+  const detailRes = await dispatchRoute(router, 'GET', '/plugins/bundle-detail?name=dsh-gbridge&lang=zh-CN');
+  assert.equal(detailRes.status, 200);
+  assert.equal(detailRes.json.detail.markdown, '# Bridge README\nHello!');
+
+  const verRes = await dispatchRoute(router, 'GET', '/plugins/bundle-versions?name=dsh-gbridge');
+  assert.equal(verRes.status, 200);
+  assert.deepEqual(verRes.json.versions, ['0.2.1', '0.2.0']);
+
+  const setIdxRes = await dispatchRoute(router, 'PUT', '/plugins/market/indexes', { urls: ['https://market.example.com/index.json'] });
+  assert.equal(setIdxRes.status, 200);
+
+  const searchRes = await dispatchRoute(router, 'POST', '/plugins/market/search', {
+    url: 'https://market.example.com/index.json',
+    query: { text: 'ui', category: 'tools', sort: { kind: 'relevance' }, limit: 10 },
+  });
+  assert.equal(searchRes.status, 200);
+  const searchRpc = rpcCalls.find((c) => c.ep === 'pluginMarket/search');
+  assert.equal(searchRpc.args.query.category, 'tools');
+
+  // 3. Dynamic Cordis `run` and `start` dispatch to runHostHalf (NEVER undefineFromPanel!)
+  const runRes = await dispatchRoute(router, 'POST', '/cordis/dynamic/mod-1/run', { agentId: 'a1' });
+  assert.equal(runRes.status, 200);
+  const startRes = await dispatchRoute(router, 'POST', '/cordis/dynamic/mod-1/start', { agentId: 'a1' });
+  assert.equal(startRes.status, 200);
+  assert.equal(rpcCalls.filter((c) => c.ep === 'dynamicCordisRunner/runHostHalf').length, 2);
+  assert.equal(rpcCalls.filter((c) => c.ep === 'dynamicCordisRunner/undefineFromPanel').length, 0);
+
+  // 4. Web-ticket encodes `#gb-nav=panel:gbridge`
+  const ticketRes = await dispatchRoute(router, 'POST', '/web-ticket', { navKind: 'panel', navTarget: 'gbridge' });
+  assert.equal(ticketRes.status, 200);
+  assert.ok(ticketRes.json.authenticatedUrl.endsWith('#gb-nav=panel%3Agbridge') || ticketRes.json.authenticatedUrl.endsWith('#gb-nav=panel:gbridge'));
+});
+
+test('lib/client.js exposes window.__GB_NAVIGATE__ and routes panel/plugin deep links via DSH layout & pluginNavigation', () => {
+  const clientCode = readFileSync(join(__dirname, '..', 'lib', 'client.js'), 'utf8');
+  let registeredFactory = null;
+  const fakeWindow = {
+    location: { hash: '' },
+    addEventListener() {},
+    removeEventListener() {},
+    __ModuleLoader__: {
+      load(spec) {
+        registeredFactory = spec.factory;
+      },
+    },
+  };
+  vm.runInNewContext(clientCode, {
+    window: fakeWindow,
+    document: { documentElement: { lang: 'zh-CN' } },
+    navigator: { language: 'zh-CN' },
+    setTimeout: () => 0,
+    setInterval: () => 0,
+    clearInterval: () => {},
+    console,
+  });
+  assert.equal(typeof registeredFactory, 'function');
+  const mod = registeredFactory((id) => {
+    if (id === 'react') {
+      return { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {}, useCallback: (fn) => fn, useRef: (v) => ({ current: v }) };
+    }
+    throw new Error(`unexpected require ${id}`);
+  });
+
+  const selectedPanels = [];
+  const openedBundles = [];
+  const fakeCtx = {
+    slots: { inject: (_name, fn) => fn(), register: () => {} },
+    get(key) {
+      if (key === 'layout') return { selectPanel: (id) => selectedPanels.push(id) };
+      if (key === 'pluginNavigation') return { openBundle: (pkg) => openedBundles.push(pkg), openList: () => openedBundles.push('*') };
+      return null;
+    },
+  };
+  mod.apply(fakeCtx);
+
+  assert.equal(typeof fakeWindow.__GB_NAVIGATE__, 'function');
+  fakeWindow.__GB_NAVIGATE__('panel', 'dshmarket');
+  assert.deepEqual(selectedPanels, ['dshmarket']);
+
+  fakeWindow.__GB_NAVIGATE__('plugin', '@mars-sea/dsh-commandcode-provider');
+  assert.deepEqual(selectedPanels, ['dshmarket', 'plugins']);
+  assert.deepEqual(openedBundles, ['@mars-sea/dsh-commandcode-provider']);
+});

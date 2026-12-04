@@ -321,7 +321,7 @@ class RemoteBootstrapClient {
         ),
         transport: const TransportCapabilities(
           wsPath: '/api/remote.mux',
-          coalesceMs: 35,
+          coalesceMs: 16,
           replayCapacity: 0,
         ),
         domains: const {

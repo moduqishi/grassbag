@@ -64,7 +64,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   static const double _phoneDrawerWidth = 304.0;
 
-  final _composerCtrl = TextEditingController();
+  final _composerCtrl = GrassBagComposerTextController();
   final _composerFocus = FocusNode();
   final _scrollCtrl = _ImeLockStepScrollController();
   final _chatStageKey = GlobalKey(debugLabel: 'grassbag-chat-stage');
@@ -96,6 +96,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   late final Listenable _backScopeListenable;
   Timer? _streamSettleTimer;
   bool _streamStickWindowActive = false;
+  int _activeTypingCount = 0;
+  Ticker? _streamChaseTicker;
+  Duration? _lastChaseElapsed;
 
   bool _userScrolledAway = false;
   bool _userDraggingList = false;
@@ -198,6 +201,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _inChatSearchCtrl.dispose();
     _inChatSearchFocus.dispose();
     _streamSettleTimer?.cancel();
+    _streamChaseTicker?.dispose();
+    _streamChaseTicker = null;
     _scrollCtrl.onLargeStreamGrowth = null;
     _composerFocus.removeListener(_onComposerFocusChanged);
     _drawerCtrl.removeListener(_syncDrawerBackState);
@@ -219,21 +224,49 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     super.dispose();
   }
 
-  /// Synchronizes 0-frame lockstep bottom pinning on [_scrollCtrl].
-  /// Only active when the user is pinned at bottom AND streaming (or briefly settling after send),
+  /// Synchronizes bottom pinning on [_scrollCtrl].
+  /// Stays active while streaming, while `_AssistantBody` is still finishing its typewriter
+  /// catch-up, or during the brief post-completion settle (covering `_ReplyActionStripReveal`),
   /// and ALWAYS yields instantaneously to user drags/flings/selection auto-scroll.
   void _syncStickToBottomLock() {
     final active = !_userScrolledAway &&
         !_userDraggingList &&
         !_selectionAutoScrolling &&
-        (_streamStickWindowActive || (mounted && ref.read(appProvider).isStreaming));
+        (_streamStickWindowActive ||
+            _activeTypingCount > 0 ||
+            (mounted && ref.read(appProvider).isStreaming));
     _scrollCtrl.stickToBottom = active;
     _scrollCtrl.allowImeAnchor = !_userScrolledAway && !_userDraggingList;
+    if (!active) {
+      _stopStreamChase();
+    }
   }
 
-  /// Arms zero-lag lockstep bottom pinning while live tokens stream or during a brief post-send settle.
-  /// Never runs an exponential lag-chase ticker that artificially yanks/tugs the scroll viewport!
-  void _armStreamBottomPin({int settleWindowMs = 220}) {
+  void _handleTypingActiveChanged(bool active) {
+    final prev = _activeTypingCount;
+    if (active) {
+      _activeTypingCount = prev + 1;
+      if (mounted && !_userScrolledAway) {
+        _syncStickToBottomLock();
+        _ensureStreamChaseRunning();
+      }
+    } else {
+      _activeTypingCount = math.max(0, prev - 1);
+      if (mounted) {
+        if (prev > 0 && _activeTypingCount == 0 && !_userScrolledAway) {
+          // Keep auto-follow armed across the 220ms `_ReplyActionStripReveal` so the final lines
+          // and action bar never get clipped behind the composer dock!
+          _armStreamBottomPin(settleWindowMs: 360);
+          _ensureStreamChaseRunning();
+        } else {
+          _syncStickToBottomLock();
+        }
+      }
+    }
+  }
+
+  /// Arms bottom pinning while live tokens stream or during a brief post-send / post-typewriter settle.
+  void _armStreamBottomPin({int settleWindowMs = 360}) {
     if (_userScrolledAway) return;
     _streamStickWindowActive = true;
     _streamSettleTimer?.cancel();
@@ -249,33 +282,90 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _streamSettleTimer = null;
     _streamStickWindowActive = false;
     _scrollCtrl.stickToBottom = false;
+    _stopStreamChase();
   }
 
-  /// Called only when a single frame adds a very large block (>180px, e.g. image or big card)
-  /// while pinned at bottom, gliding smoothly ONCE instead of teleporting or rubber-band tugging.
-  void _handleLargeStreamGrowth() {
+  void _stopStreamChase() {
+    if (_streamChaseTicker != null && _streamChaseTicker!.isActive) {
+      _streamChaseTicker!.stop();
+    }
+    _lastChaseElapsed = null;
+  }
+
+  void _ensureStreamChaseRunning() {
     if (!mounted ||
         _userScrolledAway ||
         _userDraggingList ||
         _selectionAutoScrolling ||
         _isProgrammaticScroll ||
+        !_scrollCtrl.stickToBottom ||
+        _scrollCtrl.isUserDrivenScroll ||
         !_scrollCtrl.hasClients ||
         _scrollCtrl.positions.length != 1) {
       return;
     }
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted ||
-          _userScrolledAway ||
-          _userDraggingList ||
-          _selectionAutoScrolling ||
-          _isProgrammaticScroll ||
-          !_scrollCtrl.hasClients ||
-          _scrollCtrl.positions.length != 1) {
-        return;
+    final pos = _scrollCtrl.position;
+    final gap = pos.maxScrollExtent - pos.pixels;
+    if (gap <= 0.6) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _scrollCtrl.chaseTo(pos.maxScrollExtent);
+      return;
+    }
+    _streamChaseTicker ??= createTicker(_onStreamChaseTick);
+    if (!_streamChaseTicker!.isActive) {
+      _lastChaseElapsed = null;
+      _streamChaseTicker!.start();
+    }
+  }
+
+  void _onStreamChaseTick(Duration elapsed) {
+    if (!mounted ||
+        _userScrolledAway ||
+        _userDraggingList ||
+        _selectionAutoScrolling ||
+        _isProgrammaticScroll ||
+        !_scrollCtrl.stickToBottom ||
+        _scrollCtrl.isUserDrivenScroll ||
+        !_scrollCtrl.hasClients ||
+        _scrollCtrl.positions.length != 1) {
+      _stopStreamChase();
+      return;
+    }
+    final prev = _lastChaseElapsed;
+    _lastChaseElapsed = elapsed;
+    final dt = prev == null
+        ? 0.016
+        : ((elapsed - prev).inMicroseconds / 1000000.0).clamp(0.004, 0.05);
+    final pos = _scrollCtrl.position;
+    final maxExt = pos.maxScrollExtent;
+    final gap = maxExt - pos.pixels;
+    if (gap <= 0.6) {
+      if (gap > 0.01) {
+        _scrollCtrl.chaseTo(maxExt);
       }
-      final pos = _scrollCtrl.position;
-      if ((pos.maxScrollExtent - pos.pixels) <= 2.0) return;
-      _performScrollToBottom(animated: true, durationMs: 200);
+      _stopStreamChase();
+      return;
+    }
+    // Critically smooth exponential chase against LIVE `maxScrollExtent` (never a frozen target!):
+    // glides cleanly over large cards, code blocks, and rapid multi-line bursts with ZERO deadlock!
+    final factor = 1.0 - math.exp(-16.5 * dt);
+    final step = math.max(gap * factor, 0.6);
+    _scrollCtrl.chaseTo(math.min(maxExt, pos.pixels + step));
+  }
+
+  /// Called when a single frame adds a large block (>64px, e.g. code block, table, image, or card)
+  /// or when catching up from a gap while pinned at bottom: wakes the continuous live-target chase!
+  void _handleLargeStreamGrowth() {
+    if (!mounted ||
+        _userScrolledAway ||
+        _userDraggingList ||
+        _selectionAutoScrolling ||
+        _isProgrammaticScroll) {
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _ensureStreamChaseRunning();
     });
   }
 
@@ -540,30 +630,16 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _composerFocus.requestFocus();
   }
 
-  /// Zero-clipboard direct excerpt quotation: appends a clean blockquote straight into
-  /// `_composerCtrl` without touching system clipboard or triggering draft overwrite prompts.
+  /// Zero-clipboard direct excerpt quotation: docks a sleek removable Quote Reply Card
+  /// inside the composer without polluting the text field with raw `> ...` markers!
   void _quoteIntoComposer(String rawExcerpt) {
     final trimmed = rawExcerpt.trim();
     if (trimmed.isEmpty) return;
     HapticFeedback.selectionClick();
-    final runes = trimmed.runes.toList(growable: false);
-    final clipped = runes.length > 240
-        ? '${String.fromCharCodes(runes.take(240))}…'
-        : trimmed;
-    final quotedLines = clipped
-        .split('\n')
-        .map((line) => '> $line')
-        .join('\n');
-    final quoteBlock = '$quotedLines\n\n';
-    final cur = _composerCtrl.text;
-    final nextText = cur.trim().isEmpty
-        ? quoteBlock
-        : (cur.endsWith('\n') ? '$cur\n$quoteBlock' : '$cur\n\n$quoteBlock');
-    _composerCtrl.value = TextEditingValue(
-      text: nextText,
-      selection: TextSelection.collapsed(offset: nextText.length),
-    );
-    _composerFocus.requestFocus();
+    ref.read(appProvider.notifier).insertComposerQuote(
+          trimmed,
+          showFeedbackToast: false,
+        );
   }
 
   List<String> _computeInChatSearchMatchTurnIds(List<NormalizedTurn> turns, String rawQuery) {
@@ -632,7 +708,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         setState(() => _highlightedTurnId = null);
       }
     });
-    final existingCtx = _turnItemKeys[turnId]?.currentContext;
+    final targetStableKey = turns[idx].stableKey;
+    final existingCtx = (_turnItemKeys[targetStableKey] ?? _turnItemKeys[turnId])?.currentContext;
     if (existingCtx != null && existingCtx.mounted) {
       unawaited(
         Scrollable.ensureVisible(
@@ -662,7 +739,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _isProgrammaticScroll = false;
             WidgetsBinding.instance.addPostFrameCallback((_) {
               if (!mounted || gen != _programmaticScrollGen) return;
-              final mountedCtx = _turnItemKeys[turnId]?.currentContext;
+              final mountedCtx =
+                  (_turnItemKeys[targetStableKey] ?? _turnItemKeys[turnId])?.currentContext;
               if (mountedCtx != null && mountedCtx.mounted) {
                 unawaited(
                   Scrollable.ensureVisible(
@@ -865,8 +943,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       } else if (!_isProgrammaticScroll &&
           (delta < -0.5 || _upwardScrollAccum >= 2.0) &&
           maxExtent >= _lastMaxScrollExtent - 1.0 &&
-          pixels <= maxExtent - 1.0) {
+          pixels <= maxExtent - 6.0) {
         // Ballistic upward fling / wheel scroll -> yield control immediately!
+        // Requiring `pixels <= maxExtent - 6.0` prevents iOS/macOS bottom overscroll
+        // rubber-band bounce-back from falsely detaching auto-follow!
         _userScrolledAway = true;
         _disarmStreamBottomPin();
       } else if (!_isProgrammaticScroll && delta > 0.5 && distFromBottom <= 16.0) {
@@ -892,18 +972,20 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _lastMaxScrollExtent = maxExtent;
 
     final isPinned = !_userScrolledAway && _scrollCtrl.stickToBottom;
+    final activelyChasing = _streamChaseTicker?.isActive == true;
     final hasLiveOrNewBelow = _hasNewBelowNotifier.value || ref.read(appProvider).isStreaming;
     final showThreshold = (hasLiveOrNewBelow && _userScrolledAway) ? 36.0 : 120.0;
-    final shouldShowBtn =
-        distFromBottom > showThreshold && !_isProgrammaticScroll && !isPinned;
+    final shouldShowBtn = distFromBottom > showThreshold &&
+        !_isProgrammaticScroll &&
+        (!isPinned || (!activelyChasing && distFromBottom > 120.0));
     if (shouldShowBtn != _showScrollToBottomNotifier.value) {
       _showScrollToBottomNotifier.value = shouldShowBtn;
     }
     return false;
   }
 
-  /// Keeps floating scroll-to-bottom pill accurate when content height grows during streaming.
-  /// Actual bottom pinning runs in 0-frame lockstep inside `_ImeLockStepScrollPosition`!
+  /// Keeps floating scroll-to-bottom pill accurate & wakes continuous chase whenever
+  /// content height grows during streaming/typewriter catch-up or action-strip reveal.
   bool _handleScrollMetricsNotification(ScrollMetricsNotification notification) {
     if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) return false;
     final maxExtent = notification.metrics.maxScrollExtent;
@@ -911,11 +993,22 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final distFromBottom = (maxExtent - pixels).clamp(0.0, double.infinity);
     _lastMaxScrollExtent = maxExtent;
 
+    if (!_userScrolledAway &&
+        !_userDraggingList &&
+        !_selectionAutoScrolling &&
+        !_isProgrammaticScroll &&
+        _scrollCtrl.stickToBottom &&
+        distFromBottom > 1.5) {
+      _ensureStreamChaseRunning();
+    }
+
     final isPinned = !_userScrolledAway && _scrollCtrl.stickToBottom;
+    final activelyChasing = _streamChaseTicker?.isActive == true;
     final hasLiveOrNewBelow = _hasNewBelowNotifier.value || ref.read(appProvider).isStreaming;
     final showThreshold = (hasLiveOrNewBelow && _userScrolledAway) ? 36.0 : 120.0;
-    final shouldShowBtn =
-        distFromBottom > showThreshold && !_isProgrammaticScroll && !isPinned;
+    final shouldShowBtn = distFromBottom > showThreshold &&
+        !_isProgrammaticScroll &&
+        (!isPinned || (!activelyChasing && distFromBottom > 120.0));
     if (shouldShowBtn != _showScrollToBottomNotifier.value) {
       _showScrollToBottomNotifier.value = shouldShowBtn;
     }
@@ -1614,14 +1707,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     });
 
-    // When streaming starts/completes -> enable 0-frame lockstep while live, and release cleanly
-    // right after the brief completion settle so idle reading NEVER gets yanked!
+    // When streaming starts/completes -> enable bottom pinning while live, and keep a 360ms
+    // settle window after completion (extended further while typewriter catch-up finishes)
+    // so final lines & `_ReplyActionStripReveal` never get clipped behind the composer!
     ref.listen<bool>(appProvider.select((s) => s.isStreaming), (prev, next) {
       if (next == true && !_userScrolledAway) {
-        _armStreamBottomPin(settleWindowMs: 240);
+        _armStreamBottomPin(settleWindowMs: 360);
       } else if (prev == true && next == false) {
         if (!_userScrolledAway) {
-          _armStreamBottomPin(settleWindowMs: 220);
+          _armStreamBottomPin(settleWindowMs: 360);
         } else if (!_hasNewBelowNotifier.value) {
           _hasNewBelowNotifier.value = true;
         }
@@ -1798,13 +1892,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final chatStage = Stack(
       key: _chatStageKey,
       children: [
-        // Isolated Chat Canvas wrapped in dismiss-keyboard GestureDetector so tapping the
-        // message list or empty stage dismisses IME, while tapping composer dock padding NEVER does!
+        // Isolated Chat Canvas wrapped in its own RepaintBoundary + dismiss-keyboard GestureDetector
+        // so scrolling the chat list paints in ONE isolated GPU layer beneath floating Liquid Glass chrome!
         Positioned.fill(
-          child: GestureDetector(
-            behavior: HitTestBehavior.translucent,
-            onTap: _handleCanvasTap,
-            child: _ChatCanvasArea(
+          child: RepaintBoundary(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: _handleCanvasTap,
+              child: _ChatCanvasArea(
               scrollCtrl: _scrollCtrl,
               baseListTopPad: baseListTopPad,
               topBannerHeightNotifier: _topBannerStackHeight,
@@ -1861,8 +1956,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               onPrefillPrompt: _prefillComposer,
               onQuoteExcerpt: _quoteIntoComposer,
               onEditTurn: _startEditingTurn,
+              onTypingActiveChanged: _handleTypingActiveChanged,
+              editingContextListenable: _editingContextNotifier,
               turnItemKeys: _turnItemKeys,
               highlightedTurnId: _highlightedTurnId,
+            ),
             ),
           ),
         ),
@@ -3498,17 +3596,17 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
       }
     }
     // Prevent SliverList lazy-estimate shrink from stranding `pixels` past `maxScrollExtent`
-    // (eliminates overshooting into blank void below the last message and jarring snap-backs!):
+    // when idle (NEVER force a 2nd RenderViewport.performLayout() mid-drag/fling on Android!).
     if (newPosition.hasContentDimensions &&
         hasPixels &&
         pixels > newPosition.maxScrollExtent + 0.5 &&
-        (!isUserDrivenActivity || physics is ClampingScrollPhysics)) {
+        !isUserDrivenActivity) {
       correctPixels(newPosition.maxScrollExtent);
       return false;
     }
-    // Zero-frame-lag streaming bottom lockstep (Vercel `use-stick-to-bottom` / native iOS pattern):
-    // when pinned at bottom and streaming lines grow `maxScrollExtent`, shift `pixels` inside
-    // layout BEFORE paint -> ZERO lag, ZERO artificial tug, ZERO notification storm!
+    // Streaming bottom follow: 0-frame lockstep for normal line wraps (`<=64px` when already
+    // close to bottom), handing off larger bursts (`>64px`) OR mid-chase gaps to the continuous
+    // live-target vsync chase ticker so auto-follow NEVER deadlocks or jumps abruptly!
     if (controller.stickToBottom &&
         !isUserDrivenActivity &&
         activity is! DrivenScrollActivity &&
@@ -3519,9 +3617,9 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
       final growth = nextMax - prevMax;
       final distFromPrevBottom =
           (prevMax - oldPosition.pixels).clamp(0.0, double.infinity);
-      final wasBottomAnchored = prevMax <= 12.0 || distFromPrevBottom <= 64.0;
-      if (wasBottomAnchored && growth > 0.1) {
-        if (growth <= 180.0) {
+      if (growth > 0.1) {
+        final tightAtBottom = prevMax <= 12.0 || distFromPrevBottom <= 48.0;
+        if (tightAtBottom && growth <= 64.0) {
           if ((nextMax - pixels).abs() > 0.1) {
             correctPixels(nextMax);
             return false;
@@ -4013,6 +4111,8 @@ class _ChatCanvasArea extends ConsumerWidget {
     required this.onPrefillPrompt,
     required this.onQuoteExcerpt,
     required this.onEditTurn,
+    this.onTypingActiveChanged,
+    this.editingContextListenable,
     required this.turnItemKeys,
     this.highlightedTurnId,
   });
@@ -4047,6 +4147,8 @@ class _ChatCanvasArea extends ConsumerWidget {
   final ValueChanged<String> onPrefillPrompt;
   final ValueChanged<String> onQuoteExcerpt;
   final ValueChanged<NormalizedTurn> onEditTurn;
+  final ValueChanged<bool>? onTypingActiveChanged;
+  final ValueListenable<EditingMessageContext?>? editingContextListenable;
   final Map<String, GlobalKey> turnItemKeys;
   final String? highlightedTurnId;
 
@@ -4135,8 +4237,13 @@ class _ChatCanvasArea extends ConsumerWidget {
       final turn = index < turns.length ? turns[index] : null;
       final turnKey = turn?.stableKey ?? 'turn-idx-$index';
       final scopedKey = '${slice.activeHostId}:${slice.sessionRenderGen}:$turnKey';
+      // Key GlobalKey by immutable `turn.stableKey` (not mutable `turn.turnId`) so optimistic
+      // `client-turn-*` -> `turn-1` promotion NEVER tears down & remounts TurnView mid-stream!
       final anchorKey = turn != null
-          ? turnItemKeys.putIfAbsent(turn.turnId, () => GlobalKey(debugLabel: 'turn-${turn.turnId}'))
+          ? turnItemKeys.putIfAbsent(
+              turn.stableKey,
+              () => GlobalKey(debugLabel: 'turn-${turn.stableKey}'),
+            )
           : null;
       return GrassBagSelectionKeepAlive(
         key: ValueKey(scopedKey),
@@ -4148,10 +4255,12 @@ class _ChatCanvasArea extends ConsumerWidget {
           animatedTurnIds: animatedTurnIds,
           anchorKey: anchorKey,
           highlighted: turn != null && turn.turnId == highlightedTurnId,
+          editingContextListenable: editingContextListenable,
           onOpenTerminal: onOpenTerminal,
           onPrefillPrompt: onPrefillPrompt,
           onQuoteExcerpt: onQuoteExcerpt,
           onEditTurn: onEditTurn,
+          onTypingActiveChanged: onTypingActiveChanged,
           onOpenModelSettings: onOpenModelSettings,
           onOpenHostSettings: onOpenHostSettings,
         ),
@@ -4174,7 +4283,10 @@ class _ChatCanvasArea extends ConsumerWidget {
             sessionGen: slice.sessionRenderGen,
             child: Listener(
             onPointerSignal: (event) {
-              if (event is PointerScrollEvent && event.scrollDelta.dy < -0.5) {
+              // Ignore horizontal / diagonal trackpad scrolls over wide code blocks & tables!
+              if (event is PointerScrollEvent &&
+                  event.scrollDelta.dy < -2.0 &&
+                  event.scrollDelta.dy.abs() > event.scrollDelta.dx.abs() * 1.15) {
                 onUserUpwardWheel();
               }
             },
@@ -4238,7 +4350,9 @@ class _ChatCanvasArea extends ConsumerWidget {
                         child: CustomScrollView(
                     controller: scrollCtrl,
                     center: _centerSliverKey,
-                    cacheExtent: 1400,
+                    // 550dp (~0.65-0.8x screen) pre-warms incoming turns without mounting 3+
+                    // screens of turns & 300+ SelectionArea paragraphs simultaneously!
+                    cacheExtent: 550,
                     keyboardDismissBehavior: isDesktop
                         ? ScrollViewKeyboardDismissBehavior.manual
                         : ScrollViewKeyboardDismissBehavior.onDrag,
@@ -4564,10 +4678,12 @@ class _TurnListItem extends ConsumerWidget {
     required this.animatedTurnIds,
     this.anchorKey,
     this.highlighted = false,
+    this.editingContextListenable,
     required this.onOpenTerminal,
     required this.onPrefillPrompt,
     required this.onQuoteExcerpt,
     required this.onEditTurn,
+    this.onTypingActiveChanged,
     required this.onOpenModelSettings,
     required this.onOpenHostSettings,
   });
@@ -4578,10 +4694,12 @@ class _TurnListItem extends ConsumerWidget {
   final Set<String> animatedTurnIds;
   final GlobalKey? anchorKey;
   final bool highlighted;
+  final ValueListenable<EditingMessageContext?>? editingContextListenable;
   final VoidCallback onOpenTerminal;
   final ValueChanged<String> onPrefillPrompt;
   final ValueChanged<String> onQuoteExcerpt;
   final ValueChanged<NormalizedTurn> onEditTurn;
+  final ValueChanged<bool>? onTypingActiveChanged;
   final VoidCallback onOpenModelSettings;
   final VoidCallback onOpenHostSettings;
 
@@ -4605,32 +4723,45 @@ class _TurnListItem extends ConsumerWidget {
     final shouldAnimate = turn.isStreaming &&
         slice.isLast &&
         animatedTurnIds.add(scopedTurnKey);
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680),
-        child: AnimatedContainer(
-          key: anchorKey,
-          duration: const Duration(milliseconds: 280),
-          curve: Curves.easeOutCubic,
-          decoration: BoxDecoration(
-            color: highlighted
-                ? t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(18),
-          ),
-          child: TurnView(
-            key: ValueKey(scopedTurnKey),
-            turn: turn,
-            isLastTurn: slice.isLast,
-            animateEntrance: shouldAnimate,
-            onOpenTerminal: onOpenTerminal,
-            onPrefillPrompt: onPrefillPrompt,
-            onQuoteExcerpt: onQuoteExcerpt,
-            onEditTurn: onEditTurn,
-            onOpenModelSettings: onOpenModelSettings,
-            onOpenHostSettings: onOpenHostSettings,
+    final turnView = TurnView(
+      key: ValueKey(scopedTurnKey),
+      turn: turn,
+      isLastTurn: slice.isLast,
+      animateEntrance: shouldAnimate,
+      onOpenTerminal: onOpenTerminal,
+      onPrefillPrompt: onPrefillPrompt,
+      onQuoteExcerpt: onQuoteExcerpt,
+      onEditTurn: onEditTurn,
+      onTypingActiveChanged: onTypingActiveChanged,
+      onOpenModelSettings: onOpenModelSettings,
+      onOpenHostSettings: onOpenHostSettings,
+    );
+
+    Widget wrapHighlight(bool isHighlighted) {
+      return Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 680),
+          child: DecoratedBox(
+            key: anchorKey,
+            decoration: isHighlighted
+                ? BoxDecoration(
+                    color: t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08),
+                    borderRadius: BorderRadius.circular(18),
+                  )
+                : const BoxDecoration(),
+            child: turnView,
           ),
         ),
+      );
+    }
+
+    if (editingContextListenable == null) {
+      return wrapHighlight(highlighted);
+    }
+    return ValueListenableBuilder<EditingMessageContext?>(
+      valueListenable: editingContextListenable!,
+      builder: (_, editCtx, __) => wrapHighlight(
+        highlighted || (editCtx != null && editCtx.turnId == turn.turnId),
       ),
     );
   }
@@ -4947,15 +5078,15 @@ class _ActiveChatStageRevealState extends State<_ActiveChatStageReveal>
       child: widget.child,
       builder: (_, child) {
         final v = _curve.value;
-        if (v >= 0.999) return child!;
+        final settled = v >= 0.999;
+        // Constant widget depth across v < 1.0 and v == 1.0 so CustomScrollView, SelectionArea,
+        // ScrollPosition, and every TurnView NEVER unmount/remount at t = 210ms!
         return GrassBagControlledOpacity(
-          opacity: v,
-          child: reduceMotion
-              ? child!
-              : Transform.scale(
-                  scale: 0.988 + 0.012 * v,
-                  child: child,
-                ),
+          opacity: settled ? 1.0 : v,
+          child: Transform.scale(
+            scale: (reduceMotion || settled) ? 1.0 : (0.988 + 0.012 * v),
+            child: child,
+          ),
         );
       },
     );
@@ -5887,8 +6018,8 @@ class _PendingInboxBannerPill extends ConsumerWidget {
       appProvider.select(
         (s) => (
           pendingInteractions: s.pendingInteractions.length,
-          failedJobs: s.failedJobs.length,
-          unsentCount: s.unsentOutboxForActiveHost.length,
+          failedJobs: s.failedJobsCount,
+          unsentCount: s.unsentOutboxCountForActiveHost,
           hasInlineUnsentStrip: s.offlineUnsentNotice != null && !s.isDshConnected,
           hasActiveTakeover: s.pendingApprovalCommand != null ||
               s.activeQuestion != null ||

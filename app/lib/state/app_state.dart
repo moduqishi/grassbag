@@ -72,11 +72,66 @@ class PresetOption {
     required this.name,
     required this.desc,
     this.isDefault = false,
+    this.broken,
+    this.source = 'builtin',
+    this.bundleName,
+    this.managedByGrassbag = false,
+    this.editable = false,
+    this.removable = false,
+    this.enabled = true,
+    this.pendingRestart = false,
+    this.pluginCount,
+    this.hasPersona,
   });
   final String id;
   final String name;
   final String desc;
   final bool isDefault;
+  final String? broken;
+  final String source; // builtin | local | plugin
+  final String? bundleName;
+  final bool managedByGrassbag;
+  final bool editable;
+  final bool removable;
+  final bool enabled;
+  final bool pendingRestart;
+  final int? pluginCount;
+  final bool? hasPersona;
+
+  bool get isBroken => broken != null && broken!.trim().isNotEmpty;
+  bool get isLocal => source == 'local' || managedByGrassbag;
+
+  PresetOption copyWith({
+    String? name,
+    String? desc,
+    bool? isDefault,
+    String? broken,
+    String? source,
+    String? bundleName,
+    bool? managedByGrassbag,
+    bool? editable,
+    bool? removable,
+    bool? enabled,
+    bool? pendingRestart,
+    int? pluginCount,
+    bool? hasPersona,
+  }) =>
+      PresetOption(
+        id: id,
+        name: name ?? this.name,
+        desc: desc ?? this.desc,
+        isDefault: isDefault ?? this.isDefault,
+        broken: broken ?? this.broken,
+        source: source ?? this.source,
+        bundleName: bundleName ?? this.bundleName,
+        managedByGrassbag: managedByGrassbag ?? this.managedByGrassbag,
+        editable: editable ?? this.editable,
+        removable: removable ?? this.removable,
+        enabled: enabled ?? this.enabled,
+        pendingRestart: pendingRestart ?? this.pendingRestart,
+        pluginCount: pluginCount ?? this.pluginCount,
+        hasPersona: hasPersona ?? this.hasPersona,
+      );
 
   @override
   bool operator ==(Object other) {
@@ -85,11 +140,36 @@ class PresetOption {
         other.id == id &&
         other.name == name &&
         other.desc == desc &&
-        other.isDefault == isDefault;
+        other.isDefault == isDefault &&
+        other.broken == broken &&
+        other.source == source &&
+        other.bundleName == bundleName &&
+        other.managedByGrassbag == managedByGrassbag &&
+        other.editable == editable &&
+        other.removable == removable &&
+        other.enabled == enabled &&
+        other.pendingRestart == pendingRestart &&
+        other.pluginCount == pluginCount &&
+        other.hasPersona == hasPersona;
   }
 
   @override
-  int get hashCode => Object.hash(id, name, desc, isDefault);
+  int get hashCode => Object.hash(
+        id,
+        name,
+        desc,
+        isDefault,
+        broken,
+        source,
+        bundleName,
+        managedByGrassbag,
+        editable,
+        removable,
+        enabled,
+        pendingRestart,
+        pluginCount,
+        hasPersona,
+      );
 }
 
 @immutable
@@ -696,6 +776,18 @@ class ChatSessionItem {
       );
 }
 
+/// Official DSH host-infrastructure bundles hidden from Desktop DSH's Plugins manager list.
+const Set<String> kHiddenCorePluginBundles = {
+  '@deepseek-ai/dsh-base',
+  '@deepseek-ai/dsh-web-app',
+  '@deepseek-ai/dsh-headless',
+  '@deepseek-ai/dsh-sdk-app',
+  '@deepseek-ai/dsh-acp-app',
+  '@deepseek-ai/dsh-sdk-minimal',
+  '@deepseek-ai/dsh-experimental-terminal-bundle',
+  '@deepseek-ai/dsh-experimental-tool-worktree',
+};
+
 @immutable
 class PluginItem {
   const PluginItem({
@@ -707,6 +799,25 @@ class PluginItem {
     this.removable = true,
     this.optional = true,
     this.readOnlyReason,
+    this.official = false,
+    this.availability = 'profile',
+    this.installed = true,
+    this.listedByDefault = true,
+    this.iconDataUrl,
+    this.source,
+    this.updateKind,
+    this.installSpec,
+    this.installTargetVersion,
+    this.errorCode,
+    this.errorDiagnostic,
+    this.rows = const [],
+    this.overrides = const [],
+    this.hasClientUi = false,
+    this.clientPlatform,
+    this.clientSlots = const [],
+    this.clientPanelIds = const [],
+    this.clientSettingsSectionIds = const [],
+    this.sduiViewIds = const [],
   });
 
   final String id;
@@ -717,22 +828,71 @@ class PluginItem {
   final bool removable;
   final bool optional;
   final String? readOnlyReason;
+  final bool official;
+  final String availability; // profile | installation | missing
+  final bool installed;
+  final bool listedByDefault;
+  final String? iconDataUrl;
+  final String? source; // registry | git | file | workspace | bundled
+  final String? updateKind; // registry | git
+  final String? installSpec;
+  final String? installTargetVersion;
+  final String? errorCode;
+  final String? errorDiagnostic;
+  final List<PluginRowItem> rows;
+  final List<String> overrides;
+  final bool hasClientUi;
+  final String? clientPlatform;
+  final List<String> clientSlots;
+  final List<String> clientPanelIds;
+  final List<String> clientSettingsSectionIds;
+  final List<String> sduiViewIds;
+
+  bool get isHiddenCore => kHiddenCorePluginBundles.contains(id);
+  bool get isManagementRequired => readOnlyReason == 'management-required';
+  bool get canToggle => !isManagementRequired && installed;
+  bool get isOnDemandAvailable => !installed && availability == 'missing' && (installSpec ?? '').isNotEmpty;
+  bool get hasInteractiveUi => hasClientUi || sduiViewIds.isNotEmpty;
+  bool get isThirdParty => !official;
+  bool get hasError => (errorCode != null && errorCode!.isNotEmpty) || (errorDiagnostic != null && errorDiagnostic!.isNotEmpty);
 
   PluginItem copyWith({
     bool? enabled,
     bool? removable,
     bool? optional,
     String? readOnlyReason,
+    String? version,
+    bool? installed,
+    List<PluginRowItem>? rows,
   }) =>
       PluginItem(
         id: id,
         name: name,
         desc: desc,
-        version: version,
+        version: version ?? this.version,
         enabled: enabled ?? this.enabled,
         removable: removable ?? this.removable,
         optional: optional ?? this.optional,
         readOnlyReason: readOnlyReason ?? this.readOnlyReason,
+        official: official,
+        availability: availability,
+        installed: installed ?? this.installed,
+        listedByDefault: listedByDefault,
+        iconDataUrl: iconDataUrl,
+        source: source,
+        updateKind: updateKind,
+        installSpec: installSpec,
+        installTargetVersion: installTargetVersion,
+        errorCode: errorCode,
+        errorDiagnostic: errorDiagnostic,
+        rows: rows ?? this.rows,
+        overrides: overrides,
+        hasClientUi: hasClientUi,
+        clientPlatform: clientPlatform,
+        clientSlots: clientSlots,
+        clientPanelIds: clientPanelIds,
+        clientSettingsSectionIds: clientSettingsSectionIds,
+        sduiViewIds: sduiViewIds,
       );
 
   @override
@@ -746,12 +906,42 @@ class PluginItem {
         other.enabled == enabled &&
         other.removable == removable &&
         other.optional == optional &&
-        other.readOnlyReason == readOnlyReason;
+        other.readOnlyReason == readOnlyReason &&
+        other.official == official &&
+        other.availability == availability &&
+        other.installed == installed &&
+        other.listedByDefault == listedByDefault &&
+        other.iconDataUrl == iconDataUrl &&
+        other.source == source &&
+        other.updateKind == updateKind &&
+        other.hasClientUi == hasClientUi &&
+        other.errorCode == errorCode &&
+        other.rows.length == rows.length &&
+        other.sduiViewIds.length == sduiViewIds.length;
   }
 
   @override
-  int get hashCode =>
-      Object.hash(id, name, desc, version, enabled, removable, optional, readOnlyReason);
+  int get hashCode => Object.hash(
+        id,
+        name,
+        desc,
+        version,
+        enabled,
+        removable,
+        optional,
+        readOnlyReason,
+        official,
+        availability,
+        installed,
+        listedByDefault,
+        iconDataUrl,
+        source,
+        updateKind,
+        hasClientUi,
+        errorCode,
+        rows.length,
+        sduiViewIds.length,
+      );
 }
 
 class TerminalTabModel {
@@ -822,6 +1012,33 @@ const kEmptyTips = <String>[
   '点击输入框右下角圆环，可随时查看并一键精简上下文',
   '终端支持多标签后台常驻，切回对话继续聊也不会断线',
 ];
+
+/// External composer insertion command (file reference, code line range, or quote reply)
+/// routed directly to the live `ChatComposerDock` controller & chips without draft races!
+@immutable
+class ComposerExternalInsert {
+  const ComposerExternalInsert({
+    required this.seq,
+    this.filePath,
+    this.fileLabel,
+    this.kind = 'file',
+    this.quoteText,
+    this.quoteSourceLabel,
+    this.quoteTurnId,
+    this.insertIntoText = true,
+    this.requestFocus = true,
+  });
+
+  final int seq;
+  final String? filePath;
+  final String? fileLabel;
+  final String kind;
+  final String? quoteText;
+  final String? quoteSourceLabel;
+  final String? quoteTurnId;
+  final bool insertIntoText;
+  final bool requestFocus;
+}
 
 @immutable
 class GrassBagAppState {
@@ -937,6 +1154,16 @@ class GrassBagAppState {
     this.sessionLoadError,
     this.searchingMarket = false,
     this.marketError,
+    this.marketIndexes = const [],
+    this.activeMarketIndexUrl,
+    this.marketCategories = const [],
+    this.marketTotal = 0,
+    this.marketNextOffset,
+    this.activeInstallRequestId,
+    this.activeInstallSpec,
+    this.activeInstallLogs = const [],
+    this.activeInstallState,
+    this.pendingBuildPackages = const [],
     this.speechConfigured = false,
     this.searchSnippets = const {},
     this.accountSigningIn = false,
@@ -991,6 +1218,7 @@ class GrassBagAppState {
     this.pendingOutbox = const [],
     this.offlineUnsentNotice,
     this.pendingPairDeepLinkUri,
+    this.pendingComposerInsert,
   });
 
   final bool isDark;
@@ -1104,6 +1332,16 @@ class GrassBagAppState {
   final String? sessionLoadError;
   final bool searchingMarket;
   final String? marketError;
+  final List<PluginMarketIndexInfo> marketIndexes;
+  final String? activeMarketIndexUrl;
+  final List<String> marketCategories;
+  final int marketTotal;
+  final int? marketNextOffset;
+  final String? activeInstallRequestId;
+  final String? activeInstallSpec;
+  final List<String> activeInstallLogs;
+  final String? activeInstallState;
+  final List<String> pendingBuildPackages;
   final bool speechConfigured;
   final Map<String, String> searchSnippets; // sessionId -> search hit snippet
   final bool accountSigningIn;
@@ -1158,20 +1396,44 @@ class GrassBagAppState {
   final List<PendingOutboxItem> pendingOutbox;
   final String? offlineUnsentNotice;
   final String? pendingPairDeepLinkUri;
+  final ComposerExternalInsert? pendingComposerInsert;
 
-  List<BackgroundJobRecord> get failedJobs => jobs
-      .where((j) {
-        final st = j.status.toLowerCase();
-        return st.contains('fail') || st.contains('error');
-      })
-      .toList(growable: false);
+  int get failedJobsCount {
+    if (jobs.isEmpty) return 0;
+    var count = 0;
+    for (final j in jobs) {
+      final st = j.status.toLowerCase();
+      if (st.contains('fail') || st.contains('error')) count++;
+    }
+    return count;
+  }
 
-  List<PendingOutboxItem> get unsentOutboxForActiveHost => pendingOutbox
-      .where((o) => o.hostId == activeHostId && o.status != 'sending')
-      .toList(growable: false);
+  List<BackgroundJobRecord> get failedJobs => jobs.isEmpty
+      ? const []
+      : jobs
+          .where((j) {
+            final st = j.status.toLowerCase();
+            return st.contains('fail') || st.contains('error');
+          })
+          .toList(growable: false);
+
+  int get unsentOutboxCountForActiveHost {
+    if (pendingOutbox.isEmpty) return 0;
+    var count = 0;
+    for (final o in pendingOutbox) {
+      if (o.hostId == activeHostId && o.status != 'sending') count++;
+    }
+    return count;
+  }
+
+  List<PendingOutboxItem> get unsentOutboxForActiveHost => pendingOutbox.isEmpty
+      ? const []
+      : pendingOutbox
+          .where((o) => o.hostId == activeHostId && o.status != 'sending')
+          .toList(growable: false);
 
   int get pendingInboxCount =>
-      pendingInteractions.length + failedJobs.length + unsentOutboxForActiveHost.length;
+      pendingInteractions.length + failedJobsCount + unsentOutboxCountForActiveHost;
 
   String get appVersionLabel => '$appVersion ($appBuildNumber)';
 
@@ -1671,6 +1933,19 @@ class GrassBagAppState {
     bool? searchingMarket,
     String? marketError,
     bool clearMarketError = false,
+    List<PluginMarketIndexInfo>? marketIndexes,
+    String? activeMarketIndexUrl,
+    bool clearActiveMarketIndexUrl = false,
+    List<String>? marketCategories,
+    int? marketTotal,
+    int? marketNextOffset,
+    bool clearMarketNextOffset = false,
+    String? activeInstallRequestId,
+    bool clearActiveInstall = false,
+    String? activeInstallSpec,
+    List<String>? activeInstallLogs,
+    String? activeInstallState,
+    List<String>? pendingBuildPackages,
     bool? speechConfigured,
     Map<String, String>? searchSnippets,
     bool? accountSigningIn,
@@ -1730,6 +2005,8 @@ class GrassBagAppState {
     bool clearOfflineUnsentNotice = false,
     String? pendingPairDeepLinkUri,
     bool clearPendingPairDeepLinkUri = false,
+    ComposerExternalInsert? pendingComposerInsert,
+    bool clearPendingComposerInsert = false,
   }) {
     return GrassBagAppState(
       isDark: isDark ?? this.isDark,
@@ -1863,6 +2140,22 @@ class GrassBagAppState {
       sessionLoadError: clearSessionLoadError ? null : (sessionLoadError ?? this.sessionLoadError),
       searchingMarket: searchingMarket ?? this.searchingMarket,
       marketError: clearMarketError ? null : (marketError ?? this.marketError),
+      marketIndexes: marketIndexes ?? this.marketIndexes,
+      activeMarketIndexUrl: clearActiveMarketIndexUrl
+          ? null
+          : (activeMarketIndexUrl ?? this.activeMarketIndexUrl),
+      marketCategories: marketCategories ?? this.marketCategories,
+      marketTotal: marketTotal ?? this.marketTotal,
+      marketNextOffset: clearMarketNextOffset ? null : (marketNextOffset ?? this.marketNextOffset),
+      activeInstallRequestId: clearActiveInstall
+          ? null
+          : (activeInstallRequestId ?? this.activeInstallRequestId),
+      activeInstallSpec: clearActiveInstall ? null : (activeInstallSpec ?? this.activeInstallSpec),
+      activeInstallLogs: clearActiveInstall ? const [] : (activeInstallLogs ?? this.activeInstallLogs),
+      activeInstallState: clearActiveInstall ? null : (activeInstallState ?? this.activeInstallState),
+      pendingBuildPackages: clearActiveInstall
+          ? const []
+          : (pendingBuildPackages ?? this.pendingBuildPackages),
       speechConfigured: speechConfigured ?? this.speechConfigured,
       searchSnippets: searchSnippets ?? this.searchSnippets,
       accountSigningIn: accountSigningIn ?? this.accountSigningIn,
@@ -1922,6 +2215,9 @@ class GrassBagAppState {
       pendingPairDeepLinkUri: clearPendingPairDeepLinkUri
           ? null
           : (pendingPairDeepLinkUri ?? this.pendingPairDeepLinkUri),
+      pendingComposerInsert: clearPendingComposerInsert
+          ? null
+          : (pendingComposerInsert ?? this.pendingComposerInsert),
     );
   }
 }
@@ -2157,8 +2453,78 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     showToast('思考深度：${nextOpt.zhLabel}', tone: ToastTone.info);
   }
 
+  int _composerInsertSeq = 0;
+
   void bumpDraftHydratedSignal() {
     state = state.copyWith(draftHydratedSignal: state.draftHydratedSignal + 1);
+  }
+
+  void insertComposerReference(
+    String path, {
+    String? label,
+    String kind = 'file',
+    bool insertIntoText = true,
+    bool requestFocus = true,
+    bool showFeedbackToast = true,
+  }) {
+    final cleanPath = path.trim();
+    if (cleanPath.isEmpty) return;
+    if (insertIntoText && kind != 'session') {
+      final existing = getComposerDraftForActiveHost();
+      final token = '@$cleanPath ';
+      if (!existing.contains('@$cleanPath')) {
+        final next = existing.isEmpty
+            ? token
+            : (existing.endsWith(' ') || existing.endsWith('\n')
+                ? '$existing$token'
+                : '$existing $token');
+        setComposerDraftForActiveHost(next);
+      }
+    }
+    state = state.copyWith(
+      pendingComposerInsert: ComposerExternalInsert(
+        seq: ++_composerInsertSeq,
+        filePath: cleanPath,
+        fileLabel: label?.trim().isNotEmpty == true ? label!.trim() : null,
+        kind: kind,
+        insertIntoText: insertIntoText,
+        requestFocus: requestFocus,
+      ),
+    );
+    if (showFeedbackToast) {
+      final display = (label?.trim().isNotEmpty == true) ? label!.trim() : '@$cleanPath';
+      showToast('已引用 $display 到输入框', tone: ToastTone.info);
+    }
+  }
+
+  void insertComposerQuote(
+    String text, {
+    String? sourceLabel,
+    String? turnId,
+    bool requestFocus = true,
+    bool showFeedbackToast = true,
+  }) {
+    final clean = text.trim();
+    if (clean.isEmpty) return;
+    state = state.copyWith(
+      pendingComposerInsert: ComposerExternalInsert(
+        seq: ++_composerInsertSeq,
+        quoteText: clean,
+        quoteSourceLabel: sourceLabel?.trim().isNotEmpty == true ? sourceLabel!.trim() : null,
+        quoteTurnId: turnId,
+        requestFocus: requestFocus,
+      ),
+    );
+    if (showFeedbackToast) {
+      showToast('已引用到输入框', tone: ToastTone.info);
+    }
+  }
+
+  ComposerExternalInsert? consumePendingComposerInsert() {
+    final cur = state.pendingComposerInsert;
+    if (cur == null) return null;
+    state = state.copyWith(clearPendingComposerInsert: true);
+    return cur;
   }
 
   /// Jump into a child subagent transcript while keeping a one-tap return breadcrumb to the parent chat.
@@ -2209,6 +2575,53 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _lastStreamActivityMs = 0;
   int _lastStage0HydrateMs = 0;
   ({String wsId, int fetchedAtMs, List<String> files})? _refWorkspaceFilesCache;
+  final Map<String, ({int fetchedAtMs, List<String> files})> _mentionFilesIndexCache = {};
+
+  String _currentMentionCacheKey() => '${state.activeHostId}::${state.activeWorkspace.trim()}';
+
+  /// Synchronous 0ms workspace file index cached from recent `@` mentions / file-tree loads
+  /// so typing `@` in the composer opens instantaneously without waiting for a network round-trip.
+  List<String> getCachedMentionFilePaths() {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final key = _currentMentionCacheKey();
+    final entry = _mentionFilesIndexCache[key];
+    if (entry != null && (nowMs - entry.fetchedAtMs) < 60000) {
+      return entry.files;
+    }
+    final wsCache = _refWorkspaceFilesCache;
+    if (wsCache != null && (nowMs - wsCache.fetchedAtMs) < 60000) {
+      return wsCache.files;
+    }
+    return const [];
+  }
+
+  void _rememberMentionFilePaths(Iterable<String> paths) {
+    final clean = <String>[];
+    final seen = <String>{};
+    for (final raw in paths) {
+      final p = raw.trim();
+      if (p.isNotEmpty && !p.startsWith('session:') && seen.add(p)) {
+        clean.add(p);
+        if (clean.length >= 240) break;
+      }
+    }
+    if (clean.isEmpty) return;
+    final key = _currentMentionCacheKey();
+    final existing = _mentionFilesIndexCache[key];
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (existing != null && (nowMs - existing.fetchedAtMs) < 60000) {
+      for (final p in existing.files) {
+        if (seen.add(p)) {
+          clean.add(p);
+          if (clean.length >= 240) break;
+        }
+      }
+    }
+    if (_mentionFilesIndexCache.length >= 16 && !_mentionFilesIndexCache.containsKey(key)) {
+      _mentionFilesIndexCache.remove(_mentionFilesIndexCache.keys.first);
+    }
+    _mentionFilesIndexCache[key] = (fetchedAtMs: nowMs, files: List<String>.unmodifiable(clean));
+  }
   int _stallProbeCount = 0;
   int _lastStallProbeMs = 0;
   Set<String> _deviceLocalIps = const {'127.0.0.1', '::1', '0.0.0.0'};
@@ -4529,12 +4942,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             HostEndpoint.http(baseUri: Uri.parse(httpUrl), token: token),
             timeout: const Duration(seconds: 20),
           );
-          final caps = await client.getCapabilities();
+          final loaded = await _fetchBootstrapOrCapabilities(client);
           if (!mounted || targetGen != _hostConnectGen || !state.activeHost.isLocal) {
             await client.dispose();
             return;
           }
-          await _bindFullLiveClient(client, 'local', caps, gen: targetGen);
+          await _bindFullLiveClient(
+            client,
+            'local',
+            loaded.caps,
+            gen: targetGen,
+            preloadedBootstrap: loaded.bootstrap,
+          );
           return;
         } catch (e) {
           lastError = e;
@@ -5648,15 +6067,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       for (final fresh in page.turns) {
         final prev = prevByTurnId[fresh.turnId];
         if (prev != null) {
+          final mergedSteps = TurnStreamReducer.preserveStepMetadata(prev.steps, fresh.steps);
+          final mergedUser = TurnStreamReducer.mergeUserMessages(prev.userMessage, fresh.userMessage);
           if (prev.isStreaming) {
             // Never let a stale HTTP turn snapshot roll back live WebSocket
             // streaming progress (which could wipe tokens/steps mid-turn).
             final freshIsStrictlyAhead = fresh.seqEnd > prev.seqEnd ||
-                fresh.steps.length > prev.steps.length ||
+                mergedSteps.length > prev.steps.length ||
                 fresh.assistantText.length > prev.assistantText.length;
             if (fresh.isStreaming) {
               effectiveTurns.add(
-                freshIsStrictlyAhead ? fresh.copyWith(stableKey: prev.stableKey) : prev,
+                freshIsStrictlyAhead
+                    ? fresh.copyWith(
+                        stableKey: prev.stableKey,
+                        steps: mergedSteps,
+                        userMessage: mergedUser,
+                      )
+                    : prev,
               );
             } else {
               // Stock DSH `session/page` defaults a persisted `user/message` (whose `assistant/message`
@@ -5665,9 +6092,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               final sessionStillRunning = targetSession?.running == true ||
                   state.sessions.any((s) => s.id == sessionId && s.running);
               final freshSubstantive = fresh.assistantText.length >= prev.assistantText.length &&
-                  fresh.steps.length >= prev.steps.length &&
+                  mergedSteps.length >= prev.steps.length &&
                   (fresh.assistantText.isNotEmpty ||
-                      fresh.steps.isNotEmpty ||
+                      mergedSteps.isNotEmpty ||
                       prev.assistantText.isEmpty && prev.steps.isEmpty);
               final freshHasSubstantiveCompletion = fresh.status == 'completed' &&
                   (fresh.usage != null ||
@@ -5675,26 +6102,39 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       (!sessionStillRunning && freshSubstantive) ||
                       (authoritativeSync &&
                           freshSubstantive &&
-                          !fresh.steps.any((s) => s is ToolStep && s.status == 'running')));
+                          !mergedSteps.any((s) => s is ToolStep && s.status == 'running')));
               final freshTerminalAuthoritative = fresh.status == 'error' ||
                   fresh.status == 'cancelled' ||
                   fresh.status == 'interrupted' ||
                   freshHasSubstantiveCompletion;
               effectiveTurns.add(
-                freshTerminalAuthoritative ? fresh.copyWith(stableKey: prev.stableKey) : prev,
+                freshTerminalAuthoritative
+                    ? fresh.copyWith(
+                        stableKey: prev.stableKey,
+                        steps: mergedSteps,
+                        userMessage: mergedUser,
+                      )
+                    : prev,
               );
             }
           } else {
             final unchangedCompleted = !fresh.isStreaming &&
                 prev.status == fresh.status &&
                 prev.assistantText == fresh.assistantText &&
-                prev.steps.length == fresh.steps.length &&
+                prev.steps.length == mergedSteps.length &&
                 prev.errorMessage == fresh.errorMessage &&
                 prev.usage?.outputTokens == fresh.usage?.outputTokens &&
                 prev.usage?.inputTokens == fresh.usage?.inputTokens &&
-                prev.deliverables.length == fresh.deliverables.length;
+                prev.deliverables.length == fresh.deliverables.length &&
+                identical(prev.userMessage, mergedUser);
             effectiveTurns.add(
-              unchangedCompleted ? prev : fresh.copyWith(stableKey: prev.stableKey),
+              unchangedCompleted
+                  ? prev
+                  : fresh.copyWith(
+                      stableKey: prev.stableKey,
+                      steps: mergedSteps,
+                      userMessage: mergedUser,
+                    ),
             );
           }
         } else {
@@ -5710,14 +6150,36 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           !prevByTurnId.containsKey(effectiveTurns.last.turnId)) {
         final optPrev = prevTurns.last;
         final optUser = optPrev.userMessage?.text.trim() ?? '';
-        final freshUser = effectiveTurns.last.userMessage?.text.trim() ?? '';
-        if (optPrev.turnId == effectiveTurns.last.turnId ||
+        final freshLast = effectiveTurns.last;
+        final freshUser = freshLast.userMessage?.text.trim() ?? '';
+        if (optPrev.turnId == freshLast.turnId ||
             (optUser.isNotEmpty && _userTextsMatch(optUser, freshUser)) ||
             (optUser.isEmpty &&
                 (optPrev.userMessage?.attachments.isNotEmpty ?? false) &&
-                (effectiveTurns.last.userMessage?.attachments.isNotEmpty ?? false))) {
-          effectiveTurns[effectiveTurns.length - 1] =
-              effectiveTurns.last.copyWith(stableKey: optPrev.stableKey);
+                (freshLast.userMessage?.attachments.isNotEmpty ?? false))) {
+          final mergedOptSteps =
+              TurnStreamReducer.preserveStepMetadata(optPrev.steps, freshLast.steps);
+          final mergedOptUser =
+              TurnStreamReducer.mergeUserMessages(optPrev.userMessage, freshLast.userMessage);
+          final keepOptStreaming = optPrev.isStreaming &&
+              !freshLast.isStreaming &&
+              freshLast.usage == null &&
+              freshLast.deliverables.isEmpty &&
+              freshLast.status == 'completed' &&
+              freshLast.assistantText.length <= optPrev.assistantText.length &&
+              mergedOptSteps.length <= optPrev.steps.length;
+          effectiveTurns[effectiveTurns.length - 1] = freshLast.copyWith(
+            stableKey: optPrev.stableKey,
+            status: keepOptStreaming ? 'streaming' : freshLast.status,
+            assistantText: (keepOptStreaming &&
+                    optPrev.assistantText.length > freshLast.assistantText.length)
+                ? optPrev.assistantText
+                : freshLast.assistantText,
+            steps: (keepOptStreaming && optPrev.steps.length > mergedOptSteps.length)
+                ? optPrev.steps
+                : mergedOptSteps,
+            userMessage: mergedOptUser,
+          );
           reconciledNewServerTurn = true;
         }
       }
@@ -5992,10 +6454,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : (projValues is Map<String, dynamic> && projValues.containsKey('goal')
               ? _parseGoalProjection(projValues['goal'])
               : (includeWorkbench ? const <SessionGoalRecord>[] : state.goals));
-      // Sync authoritative DSH server inbox queue IDs when present in `projections.values.inbox`
-      final parsedInbox = projValues is Map<String, dynamic>
-          ? _parseInboxProjection(projValues['inbox'])
-          : null;
+      // Sync authoritative DSH server inbox queue IDs (prefer explicit `page.queue` over `projections.values.inbox`)
+      final parsedQueueFromPage = page.queue != null ? _parseQueueWireList(page.queue) : null;
+      final parsedInbox = parsedQueueFromPage ??
+          (projValues is Map<String, dynamic>
+              ? _parseInboxProjection(projValues['inbox'])
+              : null);
+      final syncedQueuedMessages = parsedInbox != null
+          ? _reconcileAuthoritativeQueue(sessionId, parsedInbox, current: state.queuedMessages)
+          : state.queuedMessages;
       // Parse real slash commands if returned
       final parsedCommands = includeWorkbench
           ? _parseSlashCommandsResponse(cmdResp)
@@ -6093,7 +6560,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         todos: nextTodos,
         subagents: nextSubs,
         goals: nextGoals,
-        queuedMessages: parsedInbox ?? state.queuedMessages,
+        queuedMessages: syncedQueuedMessages,
         jobs: nextJobs,
         slashCommands: nextSlashCommands,
         activePresetId: syncedPreset ?? state.activePresetId,
@@ -6260,12 +6727,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final lines = (fileObj['lines'] as num?)?.toInt() ??
             (txt.isEmpty ? 0 : txt.split('\n').length);
         final totalLines = (fileObj['totalLines'] as num?)?.toInt();
+        final fileBytes = (fileObj['bytes'] as num?)?.toInt();
         final binary = fileObj['binary'] == true;
         return {
           'text': txt,
           'eof': eof,
           'lines': lines,
           if (totalLines != null) 'totalLines': totalLines,
+          if (fileBytes != null) 'bytes': fileBytes,
           'binary': binary,
           'offset': offset,
         };
@@ -6292,6 +6761,51 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
+  Future<Map<String, dynamic>?> listWorkspaceArchive(
+    String filePath, {
+    int maxEntries = 2500,
+  }) async {
+    final client = _liveClient;
+    if (client == null) return null;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return null;
+    try {
+      final resp = await client.listWorkspaceArchive(
+        scope.scopeId,
+        filePath,
+        sessionId: scope.sessionId,
+        maxEntries: maxEntries,
+      );
+      final arch = resp['archive'];
+      if (arch is Map) {
+        return Map<String, dynamic>.from(arch);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Uint8List?> readWorkspaceArchiveEntry(
+    String filePath,
+    String entryPath,
+  ) async {
+    final client = _liveClient;
+    if (client == null) return null;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return null;
+    try {
+      return await client.readWorkspaceArchiveEntry(
+        scope.scopeId,
+        filePath,
+        entry: entryPath,
+        sessionId: scope.sessionId,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<List<Map<String, String>>> fetchSessionReferences(String query) async {
     final client = _liveClient;
     final sid = state.activeSessionId;
@@ -6301,11 +6815,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final out = <Map<String, String>>[];
         final files = resp['files'];
         if (files is List) {
+          final fetchedPaths = <String>[];
           for (final f in files) {
             if (f is! Map) continue;
             final p = (f['path'] ?? f['name'])?.toString() ?? '';
             if (p.isEmpty) continue;
+            fetchedPaths.add(p);
             out.add({'path': p, 'kind': (f['kind'] ?? 'file').toString()});
+          }
+          if (fetchedPaths.isNotEmpty) {
+            _rememberMentionFilePaths(fetchedPaths);
           }
         }
         final sess = resp['sessions'];
@@ -6363,7 +6882,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final nowMs = DateTime.now().millisecondsSinceEpoch;
           List<String>? cachedPaths;
           final cache = _refWorkspaceFilesCache;
-          if (cache != null && cache.wsId == wsId && (nowMs - cache.fetchedAtMs) < 30000) {
+          if (cache != null && cache.wsId == wsId && (nowMs - cache.fetchedAtMs) < 60000) {
             cachedPaths = cache.files;
           } else {
             final tree = await client.getWorkspaceFileTree(wsId);
@@ -6388,6 +6907,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
             collectAll(tree['entries'] ?? tree['children'] ?? tree['files'] ?? tree['tree']);
             _refWorkspaceFilesCache = (wsId: wsId, fetchedAtMs: nowMs, files: allFiles);
+            _rememberMentionFilePaths(allFiles);
             cachedPaths = allFiles;
           }
           for (final p in cachedPaths) {
@@ -6743,45 +7263,112 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return const [];
   }
 
+  static List<QueuedMessageItem>? _parseQueueWireList(dynamic rawQueue) {
+    if (rawQueue is! List) return null;
+    final out = <QueuedMessageItem>[];
+    final seen = <String>{};
+    for (final raw in rawQueue) {
+      if (raw is! Map) continue;
+      final id = (raw['id'] ?? raw['itemId'] ?? '').toString().trim();
+      if (id.isEmpty || !seen.add(id)) continue;
+      final rawMode = raw['mode']?.toString().trim().toLowerCase() ?? '';
+      final mode = (rawMode == 'steer' || rawMode == 'steering' || rawMode == 'next-step')
+          ? 'steer'
+          : 'queue';
+      final attCount = (raw['attachmentCount'] as num?)?.toInt() ?? 0;
+      final hasAttachments = raw['hasAttachments'] == true || attCount > 0;
+      final text = raw['text']?.toString().trim() ?? '';
+      final hasText = raw['hasText'] is bool
+          ? raw['hasText'] == true
+          : (text.isNotEmpty && !(text.startsWith('[附带 ') && text.endsWith(' 个附件]')));
+      final displayText = text.isNotEmpty
+          ? text
+          : (attCount == 1 ? '[附带 1 个附件]' : (attCount > 1 ? '[附带 $attCount 个附件]' : ''));
+      if (displayText.isEmpty) continue;
+      final rpcId = raw['rpcId']?.toString().trim();
+      out.add(
+        QueuedMessageItem(
+          id: id,
+          text: displayText,
+          mode: mode,
+          serverAcked: true,
+          hasAttachments: hasAttachments,
+          attachmentCount: attCount,
+          hasText: hasText,
+          rpcId: (rpcId != null && rpcId.isNotEmpty) ? rpcId : null,
+        ),
+      );
+    }
+    return out;
+  }
+
   static List<QueuedMessageItem>? _parseInboxProjection(dynamic rawInbox) {
     if (rawInbox is! Map) return null;
+    final rawSteer = rawInbox['next-step'] ?? rawInbox['nextStep'] ?? rawInbox['steering'];
+    final rawQueue = rawInbox['next-turn'] ?? rawInbox['nextTurn'] ?? rawInbox['queued'];
+    if (rawSteer is! List && rawQueue is! List) return null;
     final out = <QueuedMessageItem>[];
+    final seen = <String>{};
     void collect(dynamic rawList, String mode) {
       if (rawList is! List) return;
       for (final item in rawList) {
         if (item is! Map) continue;
         final msg = item['message'] is Map ? Map<String, dynamic>.from(item['message'] as Map) : item;
+        // Filter out non-user system/background-job/skill injections into `next-step`.
+        final src = msg['source'];
+        if (src is Map) {
+          final kind = src['kind']?.toString().trim().toLowerCase() ?? '';
+          if (kind.isNotEmpty && kind != 'user') continue;
+        }
         final id = (item['id'] ?? msg['id'] ?? item['itemId'] ?? '').toString().trim();
+        if (id.isEmpty || !seen.add(id)) continue;
         String text = (msg['text'] ?? item['text'] ?? '').toString().trim();
-        if (text.isEmpty && msg['content'] is List) {
-          text = (msg['content'] as List)
+        var attCount = 0;
+        if (msg['content'] is List) {
+          final parts = msg['content'] as List;
+          if (text.isEmpty) {
+            text = parts
+                .whereType<Map>()
+                .where((p) => p['type'] == 'text')
+                .map((p) => p['text']?.toString() ?? '')
+                .where((s) => s.trim().isNotEmpty)
+                .join('\n')
+                .trim();
+          }
+          attCount = parts
               .whereType<Map>()
-              .map((p) => p['text']?.toString() ?? '')
-              .where((s) => s.trim().isNotEmpty)
-              .join('\n')
-              .trim();
+              .where((p) => p['type'] == 'image' || p['type'] == 'file')
+              .length;
         } else if (text.isEmpty && msg['content'] is String) {
           text = (msg['content'] as String).trim();
         }
-        if (id.isNotEmpty) {
-          if (text.isEmpty && msg['content'] is List) {
-            final attCount = (msg['content'] as List)
-                .whereType<Map>()
-                .where((p) => p['type'] == 'image' || p['type'] == 'file')
-                .length;
-            if (attCount > 0) {
-              text = attCount == 1 ? '[附带 1 个附件]' : '[附带 $attCount 个附件]';
-            }
-          }
-          if (text.isNotEmpty) {
-            out.add(QueuedMessageItem(id: id, text: text, mode: mode, serverAcked: true));
-          }
+        if (attCount == 0 && msg['attachments'] is List) {
+          attCount = (msg['attachments'] as List).length;
         }
+        final hasText = text.isNotEmpty;
+        final hasAttachments = attCount > 0;
+        final displayText = hasText
+            ? text
+            : (attCount == 1 ? '[附带 1 个附件]' : (attCount > 1 ? '[附带 $attCount 个附件]' : ''));
+        if (displayText.isEmpty) continue;
+        final rpcId = src is Map ? src['rpcId']?.toString().trim() : null;
+        out.add(
+          QueuedMessageItem(
+            id: id,
+            text: displayText,
+            mode: mode,
+            serverAcked: true,
+            hasAttachments: hasAttachments,
+            attachmentCount: attCount,
+            hasText: hasText,
+            rpcId: (rpcId != null && rpcId.isNotEmpty) ? rpcId : null,
+          ),
+        );
       }
     }
 
-    collect(rawInbox['nextStep'], 'steer');
-    collect(rawInbox['nextTurn'], 'queue');
+    collect(rawSteer, 'steer');
+    collect(rawQueue, 'queue');
     return out;
   }
 
@@ -7881,7 +8468,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  Future<void> setPreset(String presetId) async {
+  Future<void> setPreset(String presetId, {bool alsoSetDefault = true}) async {
     final client = _liveClient;
     if (client == null) {
       showToast('请先连接到运行中的 DSH 主机后再切换角色预设', tone: ToastTone.warn);
@@ -7895,7 +8482,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final prev = state.activePresetId;
     state = state.copyWith(activePresetId: presetId);
     try {
-      await client.selectPreset({
+      final res = await client.selectPreset({
         'agentPreset': presetId,
         'preset': presetId,
         'id': presetId,
@@ -7903,14 +8490,352 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           'sessionId': state.activeSessionId,
       });
       if (!_isStillLive(client) || myPresetGen != _presetSelectionGen) return;
-      await patchDshNamespace('agent-preset-registry', {'selectedDefault': presetId}, silent: true, clientOverride: client);
+      final lockedSession = res['lockedSession'] == true;
+      if (alsoSetDefault && !lockedSession) {
+        await patchDshNamespace(
+          'agent-preset-registry',
+          {'selectedDefault': presetId},
+          silent: true,
+          clientOverride: client,
+        );
+      }
       if (_isStillLive(client) && myPresetGen == _presetSelectionGen) {
-        showToast('已切换预设：${preset.name}');
+        if (alsoSetDefault || lockedSession) {
+          state = state.copyWith(
+            presets: [
+              for (final p in state.presets) p.copyWith(isDefault: p.id == presetId),
+            ],
+          );
+        }
+        showToast(
+          lockedSession
+              ? '当前会话已锁定首轮预设，已将「${preset.name}」设为新会话默认预设'
+              : '已切换预设：${preset.name}',
+        );
       }
     } catch (e) {
       if (!_isStillLive(client) || myPresetGen != _presetSelectionGen) return;
       state = state.copyWith(activePresetId: prev);
       showError('切换角色预设失败', error: e);
+    }
+  }
+
+  Future<bool> setDefaultPreset(String presetId) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return false;
+    }
+    final preset = state.presets.firstWhere(
+      (p) => p.id == presetId,
+      orElse: () => PresetOption(id: presetId, name: presetId, desc: ''),
+    );
+    final err = await patchDshNamespace(
+      'agent-preset-registry',
+      {'selectedDefault': presetId},
+      silent: true,
+      clientOverride: client,
+    );
+    if (!_isStillLive(client)) return false;
+    if (err != null) {
+      showError('设置默认预设失败', error: err);
+      return false;
+    }
+    state = state.copyWith(
+      activePresetId: presetId,
+      presets: [
+        for (final p in state.presets) p.copyWith(isDefault: p.id == presetId),
+      ],
+    );
+    showToast('已将「${preset.name}」设为默认预设');
+    return true;
+  }
+
+  List<PresetOption> _parsePresetsResp(Map<String, dynamic> presetsResp) {
+    final rawPresetWrap = presetsResp['presets'];
+    final selectedDefault = (presetsResp['selectedDefault'] ??
+            (rawPresetWrap is Map ? rawPresetWrap['selectedDefault'] : null))
+        ?.toString()
+        .trim();
+    final rawPresetList = rawPresetWrap is List
+        ? rawPresetWrap
+        : (rawPresetWrap is Map ? rawPresetWrap['presets'] : null);
+    final mapped = <PresetOption>[];
+    if (rawPresetList is List) {
+      for (final item in rawPresetList) {
+        if (item is! Map) continue;
+        final id = item['id']?.toString().trim() ?? '';
+        if (id.isEmpty) continue;
+        final fallbackMeta = kPresetOptions.where((p) => p.id == id).firstOrNull;
+        final rawBroken = item['broken'];
+        String? brokenStr;
+        if (rawBroken is String && rawBroken.trim().isNotEmpty) {
+          brokenStr = rawBroken.trim();
+        } else if (rawBroken is Map) {
+          brokenStr = (rawBroken['message'] ?? rawBroken['diagnostic'] ?? rawBroken['code'] ?? rawBroken.toString()).toString();
+        } else if (rawBroken == true) {
+          brokenStr = '预设加载失败';
+        }
+        final isDef = (selectedDefault != null && selectedDefault.isNotEmpty)
+            ? id == selectedDefault
+            : item['isDefault'] == true;
+        mapped.add(
+          PresetOption(
+            id: id,
+            name: _pickLocalizedText(item['title'] ?? item['name'], fallbackMeta?.name ?? id),
+            desc: _pickLocalizedText(item['description'], fallbackMeta?.desc ?? 'DSH 智能体预设 ($id)'),
+            isDefault: isDef,
+            broken: brokenStr,
+            source: item['source']?.toString() ?? (item['managedByGrassbag'] == true ? 'local' : 'builtin'),
+            bundleName: item['bundleName']?.toString(),
+            managedByGrassbag: item['managedByGrassbag'] == true,
+            editable: item['editable'] == true,
+            removable: item['removable'] == true,
+            enabled: item['enabled'] != false,
+            pendingRestart: item['pendingRestart'] == true,
+            pluginCount: item['pluginCount'] is num ? (item['pluginCount'] as num).toInt() : null,
+            hasPersona: item['hasPersona'] is bool ? item['hasPersona'] as bool : null,
+          ),
+        );
+      }
+    }
+    return mapped;
+  }
+
+  Future<void> refreshPresets({bool silent = true}) async {
+    final client = _liveClient;
+    if (client == null) {
+      if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return;
+    }
+    try {
+      final resp = await client.listPresets();
+      if (!_isStillLive(client)) return;
+      final parsed = _parsePresetsResp(resp);
+      if (parsed.isNotEmpty) {
+        final def = parsed.where((p) => p.isDefault).firstOrNull;
+        state = state.copyWith(
+          presets: parsed,
+          activePresetId: def?.id ?? state.activePresetId,
+        );
+      }
+      if (!silent) showToast('已刷新预设列表', tone: ToastTone.info);
+    } catch (e) {
+      if (!silent && _isStillLive(client)) {
+        showError('刷新预设失败', error: e);
+      }
+    }
+  }
+
+  Future<PresetDetail?> readPresetDetail(String presetId) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return null;
+    }
+    try {
+      final resp = await client.readPreset(presetId);
+      if (!_isStillLive(client)) return null;
+      final raw = resp['preset'] is Map ? Map<String, dynamic>.from(resp['preset'] as Map) : resp;
+      final pluginsRaw = raw['plugins'];
+      final plugins = <PresetPluginRef>[];
+      if (pluginsRaw is List) {
+        for (final p in pluginsRaw) {
+          if (p is! Map) continue;
+          final pname = p['name']?.toString() ?? '';
+          if (pname.isEmpty) continue;
+          plugins.add(
+            PresetPluginRef(
+              id: p['id']?.toString() ?? pname,
+              name: pname,
+              disabled: p['disabled'] == true,
+            ),
+          );
+        }
+      }
+      final rawBroken = raw['broken'];
+      final brokenStr = rawBroken is String && rawBroken.trim().isNotEmpty
+          ? rawBroken.trim()
+          : (rawBroken is Map ? (rawBroken['message'] ?? rawBroken.toString()).toString() : null);
+      return PresetDetail(
+        id: raw['id']?.toString() ?? raw['agentPreset']?.toString() ?? presetId,
+        name: _pickLocalizedText(raw['name'] ?? raw['title'], presetId),
+        desc: _pickLocalizedText(raw['description'], ''),
+        isDefault: raw['isDefault'] == true,
+        broken: brokenStr,
+        source: raw['source']?.toString() ?? 'builtin',
+        bundleName: raw['bundleName']?.toString(),
+        managedByGrassbag: raw['managedByGrassbag'] == true,
+        editable: raw['editable'] == true,
+        removable: raw['removable'] == true,
+        enabled: raw['enabled'] != false,
+        pendingRestart: raw['pendingRestart'] == true,
+        order: raw['order'] is num ? (raw['order'] as num).toInt() : 50,
+        personaPrefix: raw['personaPrefix']?.toString() ?? '',
+        personaSuffix: raw['personaSuffix']?.toString() ?? '',
+        content: raw['content']?.toString() ?? '',
+        rawPatchYaml: raw['rawPatchYaml']?.toString(),
+        plugins: plugins,
+      );
+    } catch (e) {
+      if (_isStillLive(client)) showError('读取预设详情失败', error: e);
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> importLocalPresetFile({
+    required String filename,
+    Uint8List? bytes,
+    String? text,
+    String? presetId,
+    String? displayName,
+    String? description,
+    bool setAsDefault = false,
+    bool overwrite = true,
+  }) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return null;
+    }
+    try {
+      final payload = <String, dynamic>{
+        'filename': filename,
+        'setAsDefault': setAsDefault,
+        'overwrite': overwrite,
+        if (bytes != null) 'dataBase64': base64Encode(bytes),
+        if (bytes == null && text != null) 'content': text,
+        if (presetId != null && presetId.trim().isNotEmpty) 'presetId': presetId.trim(),
+        if (displayName != null && displayName.trim().isNotEmpty) 'displayName': displayName.trim(),
+        if (description != null && description.trim().isNotEmpty) 'description': description.trim(),
+      };
+      final resp = await client.importPreset(payload);
+      if (!_isStillLive(client)) return null;
+      await Future.wait([refreshPresets(silent: true), _refreshInstalledPluginsOnly()]);
+      final pMap = resp['preset'] is Map ? resp['preset'] as Map : const <String, dynamic>{};
+      final pName = pMap['name']?.toString() ?? pMap['id']?.toString() ?? filename;
+      final restartRequired = resp['restartRequired'] == true;
+      showToast(
+        restartRequired
+            ? '已导入预设「$pName」，重启本机引擎后立即生效'
+            : '已导入并启用预设「$pName」',
+        tone: restartRequired ? ToastTone.info : ToastTone.ok,
+      );
+      return resp;
+    } catch (e) {
+      if (_isStillLive(client)) showError('导入本地预设失败', error: e);
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> createLocalPreset({
+    required String id,
+    required String name,
+    String description = '',
+    String personaPrefix = '',
+    String basePreset = 'standard',
+    String? rawYaml,
+    bool setAsDefault = false,
+    bool overwrite = false,
+  }) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return null;
+    }
+    try {
+      final resp = await client.createPreset({
+        'id': id.trim(),
+        'name': name.trim(),
+        'description': description.trim(),
+        'personaPrefix': personaPrefix,
+        'basePreset': basePreset,
+        if (rawYaml != null && rawYaml.trim().isNotEmpty) 'rawYaml': rawYaml,
+        'setAsDefault': setAsDefault,
+        'overwrite': overwrite,
+      });
+      if (!_isStillLive(client)) return null;
+      await Future.wait([refreshPresets(silent: true), _refreshInstalledPluginsOnly()]);
+      final restartRequired = resp['restartRequired'] == true;
+      showToast(
+        restartRequired ? '已创建预设「$name」，重启引擎后生效' : '已创建本地预设「$name」',
+        tone: restartRequired ? ToastTone.info : ToastTone.ok,
+      );
+      return resp;
+    } catch (e) {
+      if (_isStillLive(client)) showError('创建本地预设失败', error: e);
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>?> updateLocalPreset(
+    String id, {
+    String? name,
+    String? description,
+    String? personaPrefix,
+    String? rawYaml,
+    bool setAsDefault = false,
+  }) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return null;
+    }
+    try {
+      final resp = await client.updatePreset(id, {
+        if (name != null) 'name': name.trim(),
+        if (description != null) 'description': description.trim(),
+        if (personaPrefix != null) 'personaPrefix': personaPrefix,
+        if (rawYaml != null && rawYaml.trim().isNotEmpty) 'rawYaml': rawYaml,
+        if (setAsDefault) 'setAsDefault': true,
+      });
+      if (!_isStillLive(client)) return null;
+      await Future.wait([refreshPresets(silent: true), _refreshInstalledPluginsOnly()]);
+      final restartRequired = resp['restartRequired'] == true;
+      showToast(
+        restartRequired ? '已保存预设修改，重启引擎后生效' : '已保存预设修改',
+        tone: restartRequired ? ToastTone.info : ToastTone.ok,
+      );
+      return resp;
+    } catch (e) {
+      if (_isStillLive(client)) showError('更新本地预设失败', error: e);
+      return null;
+    }
+  }
+
+  Future<bool> deleteLocalPreset(String id) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return false;
+    }
+    try {
+      final resp = await client.deletePreset(id);
+      if (!_isStillLive(client)) return false;
+      await Future.wait([refreshPresets(silent: true), _refreshInstalledPluginsOnly()]);
+      final restartRequired = resp['restartRequired'] == true;
+      showToast(
+        restartRequired ? '已删除预设，重启引擎后彻底移除' : '已删除本地预设',
+        tone: ToastTone.info,
+      );
+      return true;
+    } catch (e) {
+      if (_isStillLive(client)) showError('删除预设失败', error: e);
+      return false;
+    }
+  }
+
+  Future<Uint8List?> exportLocalPresetZip(String id) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return null;
+    }
+    try {
+      return await client.exportPresetZip(id);
+    } catch (e) {
+      if (_isStillLive(client)) showError('导出预设失败', error: e);
+      return null;
     }
   }
 
@@ -9030,7 +9955,42 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  List<PluginItem> _parsePluginBundlesResp(Map<String, dynamic> bundlesResp) {
+  static String _pickLocalizedText(dynamic val, [String fallback = '']) {
+    if (val is String) {
+      final t = val.trim();
+      return t.isNotEmpty ? t : fallback;
+    }
+    if (val is Map) {
+      for (final key in const ['zh-CN', 'zh', 'zh-Hans', 'en', 'en-US']) {
+        final v = val[key];
+        if (v is String && v.trim().isNotEmpty) return v.trim();
+      }
+      for (final v in val.values) {
+        if (v is String && v.trim().isNotEmpty) return v.trim();
+      }
+    }
+    return fallback;
+  }
+
+  List<PluginItem> _parsePluginBundlesResp(
+    Map<String, dynamic> bundlesResp, {
+    Map<String, dynamic>? entriesResp,
+  }) {
+    // Build live PluginInfo lookup by `entryId` and `moduleName`
+    final entryById = <String, Map<String, dynamic>>{};
+    final entryByMod = <String, Map<String, dynamic>>{};
+    final rawEntries = entriesResp?['entries'];
+    if (rawEntries is List) {
+      for (final e in rawEntries) {
+        if (e is! Map) continue;
+        final m = Map<String, dynamic>.from(e);
+        final eid = (m['entryId'] ?? m['id'] ?? '').toString().trim();
+        final mod = (m['moduleName'] ?? m['name'] ?? '').toString().trim();
+        if (eid.isNotEmpty) entryById[eid] = m;
+        if (mod.isNotEmpty && !entryByMod.containsKey(mod)) entryByMod[mod] = m;
+      }
+    }
+
     final rawBundles = bundlesResp['bundles'];
     final mappedPlugins = <PluginItem>[];
     if (rawBundles is List) {
@@ -9038,23 +9998,97 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (b is! Map) continue;
         final id = b['name']?.toString() ?? b['id']?.toString() ?? '';
         if (id.isEmpty) continue;
+        final meta = b['meta'] is Map ? Map<String, dynamic>.from(b['meta'] as Map) : const <String, dynamic>{};
+        final readOnlyReason = b['readOnlyReason']?.toString();
+        final official = b['official'] == true || id.startsWith('@deepseek-ai/');
+        final availability = b['availability']?.toString() ??
+            (b['installed'] == false ? 'missing' : (official ? 'installation' : 'profile'));
+        final installed = b['installed'] != false && availability != 'missing';
         final removable = b['removable'] != false &&
             b['core'] != true &&
             b['builtin'] != true &&
-            b['readOnly'] != true;
-        final optional = b['optional'] != false && b['required'] != true;
-        final reason = b['readOnlyReason']?.toString() ??
-            (!removable ? '核心内置插件不可卸载' : null);
+            b['readOnly'] != true &&
+            readOnlyReason != 'management-required';
+        // Upstream DSH sets `optional: true` ONLY on the 16 shipped optional bundles and `optional: false`
+        // on third-party profile bundles! Preserve raw `optional` for sectioning, while gating toggles on
+        // `readOnlyReason == 'management-required'`.
+        final optional = b['optional'] == true;
+        final installTarget = b['installTarget'] is Map
+            ? Map<String, dynamic>.from(b['installTarget'] as Map)
+            : null;
+        final errMap = b['error'] is Map ? Map<String, dynamic>.from(b['error'] as Map) : null;
+        final errorCode = errMap?['code']?.toString();
+        final errorDiagnostic = errMap?['diagnostic']?.toString() ?? meta['error']?.toString();
+
+        final parsedRows = <PluginRowItem>[];
+        final rawRows = b['rows'];
+        if (rawRows is List) {
+          for (final r in rawRows) {
+            if (r is! Map) continue;
+            final rowId = (r['rowId'] ?? r['id'] ?? '').toString().trim();
+            final moduleName = (r['moduleName'] ?? r['name'] ?? '').toString().trim();
+            final entryId = r['entryId']?.toString().trim();
+            final live = (entryId != null && entryId.isNotEmpty ? entryById[entryId] : null) ??
+                (moduleName.isNotEmpty ? entryByMod[moduleName] : null);
+            final rowMeta = r['meta'] is Map
+                ? Map<String, dynamic>.from(r['meta'] as Map)
+                : (live?['meta'] is Map ? Map<String, dynamic>.from(live!['meta'] as Map) : const <String, dynamic>{});
+            parsedRows.add(
+              PluginRowItem(
+                rowId: rowId.isNotEmpty ? rowId : (entryId ?? moduleName),
+                moduleName: moduleName.isNotEmpty ? moduleName : (live?['moduleName']?.toString() ?? ''),
+                title: _pickLocalizedText(rowMeta['title'], rowId),
+                desc: _pickLocalizedText(rowMeta['description'], ''),
+                entryId: entryId?.isNotEmpty == true ? entryId : live?['entryId']?.toString(),
+                enabled: live != null ? live['enabled'] != false : (b['enabled'] != false),
+                fiberPhase: live?['fiberPhase']?.toString() ?? '',
+                diagnostic: live?['diagnostic']?.toString(),
+                readOnlyReason: live?['readOnlyReason']?.toString(),
+              ),
+            );
+          }
+        }
+
+        List<String> strList(dynamic raw) {
+          if (raw is! List) return const [];
+          return raw.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList(growable: false);
+        }
+
+        final fallbackDisplayName = id.replaceFirst('@deepseek-ai/', '');
+        final title = _pickLocalizedText(meta['title'] ?? b['title'], fallbackDisplayName);
+        final desc = _pickLocalizedText(meta['description'] ?? b['description'], 'DSH 插件扩展包');
+        final rawVersion = b['version']?.toString().trim() ?? '';
+        final iconUrl = meta['icon']?.toString().trim();
+
         mappedPlugins.add(
           PluginItem(
             id: id,
-            name: b['title']?.toString() ?? id.replaceFirst('@deepseek-ai/', ''),
-            desc: b['description']?.toString() ?? 'DSH 插件包',
-            version: b['version']?.toString() ?? '0.2.2',
-            enabled: b['enabled'] != false,
+            name: title,
+            desc: desc,
+            version: rawVersion.isNotEmpty ? rawVersion : (installTarget?['version']?.toString() ?? ''),
+            enabled: installed && b['enabled'] != false,
             removable: removable,
             optional: optional,
-            readOnlyReason: reason,
+            readOnlyReason: readOnlyReason,
+            official: official,
+            availability: availability,
+            installed: installed,
+            listedByDefault: b['listedByDefault'] != false,
+            iconDataUrl: (iconUrl != null && iconUrl.isNotEmpty) ? iconUrl : null,
+            source: b['source']?.toString(),
+            updateKind: b['update']?.toString(),
+            installSpec: installTarget?['spec']?.toString(),
+            installTargetVersion: installTarget?['version']?.toString(),
+            errorCode: errorCode,
+            errorDiagnostic: errorDiagnostic,
+            rows: parsedRows,
+            overrides: strList(b['overrides']),
+            hasClientUi: b['hasClientUi'] == true,
+            clientPlatform: b['clientPlatform']?.toString(),
+            clientSlots: strList(b['clientSlots']),
+            clientPanelIds: strList(b['clientPanelIds']),
+            clientSettingsSectionIds: strList(b['clientSettingsSectionIds']),
+            sduiViewIds: strList(b['sduiViewIds']),
           ),
         );
       }
@@ -9097,20 +10131,33 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return mapped;
   }
 
-  Future<void> _refreshInstalledPluginsOnly() async {
+  Future<void> _refreshInstalledPluginsOnly({bool alsoRefreshPresets = false}) async {
     final client = _liveClient;
     if (client == null) return;
     try {
-      final resp = await client.listPluginBundles();
+      final results = await Future.wait([
+        client.listPluginBundles(),
+        client.listPluginEntries().catchError((_) => const <String, dynamic>{}),
+      ]);
       if (!mounted || !identical(_liveClient, client)) return;
-      final parsed = _parsePluginBundlesResp(resp);
+      final parsed = _parsePluginBundlesResp(results[0], entriesResp: results[1]);
+      final installedMap = {for (final p in parsed) if (p.installed) p.id: p};
       state = state.copyWith(
         plugins: parsed,
         marketPlugins: [
           for (final m in state.marketPlugins)
-            m.copyWith(installed: parsed.any((p) => p.id == m.name)),
+            m.copyWith(
+              installed: installedMap.containsKey(m.name),
+              installedVersion: installedMap[m.name]?.version ?? m.installedVersion,
+              installStatus: installedMap.containsKey(m.name)
+                  ? (m.installStatus == 'update-available' ? 'update-available' : 'installed')
+                  : 'not-installed',
+            ),
         ],
       );
+      if (alsoRefreshPresets) {
+        unawaited(refreshPresets(silent: true));
+      }
     } catch (_) {}
   }
 
@@ -9124,7 +10171,322 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     } catch (_) {}
   }
 
-  Future<void> installMarketPlugin(String packageName) async {
+  Future<PluginBundleDetail> fetchPluginBundleDetail(String name, {bool refresh = false}) async {
+    final client = _liveClient;
+    if (client == null) return const PluginBundleDetail(status: 'none');
+    try {
+      final resp = await client.readPluginBundleDetail(name, language: 'zh-CN', refresh: refresh);
+      final raw = resp['detail'] is Map ? Map<String, dynamic>.from(resp['detail'] as Map) : resp;
+      return PluginBundleDetail(
+        status: raw['status']?.toString() ?? 'none',
+        origin: raw['origin']?.toString() ?? '',
+        path: raw['path']?.toString() ?? '',
+        markdown: raw['markdown']?.toString() ?? '',
+      );
+    } catch (_) {
+      return const PluginBundleDetail(status: 'none');
+    }
+  }
+
+  Future<List<String>> listPluginVersions(String name, {String? registry}) async {
+    final client = _liveClient;
+    if (client == null) return const [];
+    try {
+      final resp = await client.listPluginVersions(name, registry: registry);
+      final raw = resp['versions'];
+      if (raw is List) {
+        return raw
+            .map((v) => v is String ? v : (v is Map ? v['version']?.toString() ?? '' : v.toString()))
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false);
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  Future<List<Map<String, dynamic>>> fetchPluginInventory() async {
+    final client = _liveClient;
+    if (client == null) return const [];
+    try {
+      final resp = await client.listPluginInventory();
+      final inv = resp['inventory'];
+      if (inv is List) {
+        return inv.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList(growable: false);
+      }
+      if (inv is Map) {
+        final items = inv['items'] ?? inv['plugins'] ?? inv['entries'];
+        if (items is List) {
+          return items.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList(growable: false);
+        }
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  Future<void> togglePluginRow(String entryId, bool enabled) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return;
+    }
+    try {
+      await client.setPluginEntryEnabled(entryId, enabled);
+      if (!_isStillLive(client)) return;
+      await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
+      if (_isStillLive(client)) {
+        showToast('组件已${enabled ? '启用' : '停用'}', tone: ToastTone.info);
+      }
+    } catch (e) {
+      if (_isStillLive(client)) showError('切换插件子组件失败', error: e);
+    }
+  }
+
+  Future<bool> updatePluginBundle(String name, {String version = 'latest'}) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return false;
+    }
+    try {
+      final resp = await client.updatePluginBundle(name, version: version);
+      if (!_isStillLive(client)) return false;
+      final inner = resp['result'] is Map ? resp['result'] as Map : resp;
+      final appState = inner['application']?.toString() ?? '';
+      await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
+      if (_isStillLive(client)) {
+        showToast(
+          appState == 'restart-required'
+              ? '已更新 $name，重启主机后生效'
+              : '已更新插件 $name',
+          tone: ToastTone.ok,
+        );
+      }
+      return true;
+    } catch (e) {
+      if (_isStillLive(client)) showError('更新插件 $name 失败', error: e);
+      return false;
+    }
+  }
+
+  Future<Map<String, dynamic>?> inspectPluginSpec(String spec, {String? registry}) async {
+    final client = _liveClient;
+    if (client == null) return null;
+    try {
+      final resp = await client.inspectPlugin({
+        'spec': spec.trim(),
+        if (registry != null && registry.isNotEmpty) 'options': {'registry': registry},
+      });
+      final inner = resp['inspection'];
+      return inner is Map ? Map<String, dynamic>.from(inner) : resp;
+    } catch (e) {
+      if (_isStillLive(client)) showError('解析插件包清单失败', error: e);
+      return null;
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> fetchPluginRegistries() async {
+    final client = _liveClient;
+    if (client == null) return const [];
+    try {
+      final resp = await client.listPluginRegistries();
+      final regs = resp['registries'];
+      final list = regs is List ? regs : (regs is Map ? regs['registries'] : null);
+      if (list is List) {
+        return list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList(growable: false);
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  Future<void> loadPluginMarketIndexes({bool silent = true}) async {
+    final client = _liveClient;
+    if (client == null) return;
+    try {
+      final resp = await client.listPluginMarketIndexes();
+      if (!_isStillLive(client)) return;
+      final raw = resp['indexes'];
+      final list = <PluginMarketIndexInfo>[];
+      if (raw is List) {
+        for (final item in raw) {
+          if (item is String && item.trim().isNotEmpty) {
+            list.add(PluginMarketIndexInfo(url: item.trim()));
+          } else if (item is Map) {
+            final url = item['url']?.toString().trim() ?? '';
+            if (url.isEmpty) continue;
+            list.add(
+              PluginMarketIndexInfo(
+                url: url,
+                title: _pickLocalizedText(item['title'], ''),
+                description: _pickLocalizedText(item['description'], ''),
+                official: item['official'] == true,
+                error: item['error']?.toString(),
+              ),
+            );
+          }
+        }
+      }
+      final currentUrl = state.activeMarketIndexUrl;
+      final nextUrl = (currentUrl != null && list.any((i) => i.url == currentUrl))
+          ? currentUrl
+          : (list.isNotEmpty ? list.first.url : null);
+      state = state.copyWith(
+        marketIndexes: list,
+        activeMarketIndexUrl: nextUrl,
+        clearActiveMarketIndexUrl: nextUrl == null,
+      );
+    } catch (e) {
+      if (!silent && _isStillLive(client)) showError('加载插件市场源失败', error: e);
+    }
+  }
+
+  Future<bool> setPluginMarketIndexes(List<String> urls) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return false;
+    }
+    try {
+      await client.setPluginMarketIndexes(urls);
+      if (!_isStillLive(client)) return false;
+      await loadPluginMarketIndexes(silent: true);
+      showToast('已更新插件市场索引源');
+      return true;
+    } catch (e) {
+      if (_isStillLive(client)) showError('保存插件市场索引源失败', error: e);
+      return false;
+    }
+  }
+
+  Future<({PluginBundleDetail detail, Map<String, dynamic>? entry})> fetchPluginMarketDetail({
+    required String name,
+    String? url,
+    String? version,
+    bool refresh = false,
+  }) async {
+    final client = _liveClient;
+    if (client == null) {
+      return (detail: const PluginBundleDetail(status: 'none'), entry: null);
+    }
+    try {
+      final resp = await client.readPluginMarketDetail({
+        'name': name,
+        if (url != null && url.isNotEmpty) 'url': url,
+        if (version != null && version.isNotEmpty) 'version': version,
+        'language': 'zh-CN',
+        if (refresh) 'refresh': true,
+      });
+      final rawDetail = resp['detail'] is Map ? Map<String, dynamic>.from(resp['detail'] as Map) : const <String, dynamic>{};
+      final rawEntry = resp['entry'] is Map ? Map<String, dynamic>.from(resp['entry'] as Map) : null;
+      return (
+        detail: PluginBundleDetail(
+          status: rawDetail['status']?.toString() ?? 'none',
+          origin: rawDetail['origin']?.toString() ?? '',
+          path: rawDetail['document']?.toString() ?? rawDetail['path']?.toString() ?? '',
+          markdown: rawDetail['markdown']?.toString() ?? '',
+        ),
+        entry: rawEntry,
+      );
+    } catch (_) {
+      return (detail: const PluginBundleDetail(status: 'none'), entry: null);
+    }
+  }
+
+  void clearActivePluginInstall() {
+    state = state.copyWith(clearActiveInstall: true);
+  }
+
+  Future<void> cancelActivePluginInstall() async {
+    final client = _liveClient;
+    final reqId = state.activeInstallRequestId;
+    if (client == null || reqId == null || reqId.isEmpty) return;
+    try {
+      await client.cancelPluginInstall(reqId);
+      if (!_isStillLive(client)) return;
+      state = state.copyWith(
+        activeInstallState: 'cancelled',
+        activeInstallLogs: [...state.activeInstallLogs, '> 已取消安装任务'],
+      );
+      showToast('已取消插件安装', tone: ToastTone.warn);
+    } catch (e) {
+      if (_isStillLive(client)) showError('取消插件安装失败', error: e);
+    }
+  }
+
+  Future<bool> installPluginWithLogs(
+    String packageSpec, {
+    String? registry,
+    List<String>? approvedBuilds,
+  }) async {
+    final client = _liveClient;
+    final spec = packageSpec.trim();
+    if (spec.isEmpty) return false;
+    if (client == null) {
+      showError('当前未连接 DSH 主机，无法安装插件 $spec');
+      return false;
+    }
+    final reqId = 'gb-inst-${DateTime.now().millisecondsSinceEpoch}';
+    final initialLog = '> 开始安装 $spec${registry != null && registry.isNotEmpty ? ' ($registry)' : ''}…';
+    state = state.copyWith(
+      activeInstallRequestId: reqId,
+      activeInstallSpec: spec,
+      activeInstallLogs: [initialLog],
+      activeInstallState: 'running',
+      pendingBuildPackages: const [],
+    );
+    client.stream.subscribe('install:$reqId');
+    try {
+      final resp = await client.installPlugin({
+        'spec': spec,
+        'options': {
+          'enabled': true,
+          'requestId': reqId,
+          if (registry != null && registry.isNotEmpty) 'registry': registry,
+          if (approvedBuilds != null && approvedBuilds.isNotEmpty) 'approvedBuilds': approvedBuilds,
+        },
+      });
+      if (!_isStillLive(client)) return false;
+      final inner = resp['result'] is Map ? Map<String, dynamic>.from(resp['result'] as Map) : resp;
+      final appState = inner['application']?.toString() ?? '';
+      final note = (appState.isNotEmpty && appState != 'applied' && appState != 'live')
+          ? '（状态：$appState，重启主机后生效）'
+          : '';
+      state = state.copyWith(
+        activeInstallState: 'succeeded',
+        activeInstallLogs: [...state.activeInstallLogs, '> 安装完成：$spec$note'],
+      );
+      await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
+      if (_isStillLive(client)) {
+        showToast('已安装插件 $spec$note', tone: ToastTone.ok);
+      }
+      return true;
+    } catch (e) {
+      if (!_isStillLive(client)) return false;
+      // Detect DSH pnpm build-script approval gate (`pendingBuilds`)
+      List<String> pendingBuilds = const [];
+      if (e is GbridgeException && e.details is Map) {
+        final det = e.details as Map;
+        final upDet = det['upstreamDetails'] is Map ? det['upstreamDetails'] as Map : det;
+        final rawPending = upDet['pendingBuilds'] ?? upDet['packages'];
+        if (rawPending is List) {
+          pendingBuilds = rawPending.map((x) => x.toString()).where((s) => s.isNotEmpty).toList(growable: false);
+        }
+      }
+      final errStr = formatReadableError(e);
+      state = state.copyWith(
+        activeInstallState: pendingBuilds.isNotEmpty ? 'needs-build-approval' : 'failed',
+        pendingBuildPackages: pendingBuilds,
+        activeInstallLogs: [...state.activeInstallLogs, '> 安装失败：$errStr'],
+      );
+      if (pendingBuilds.isEmpty) {
+        showError('安装插件 $spec 失败', error: e);
+      }
+      return false;
+    } finally {
+      client.stream.unsubscribe('install:$reqId');
+    }
+  }
+
+  Future<void> installMarketPlugin(String packageName, {String? registry}) async {
     final client = _liveClient;
     final existsInMarket = state.marketPlugins.any((p) => p.name == packageName);
     final initialLog = '> 正在解析 $packageName 清单与依赖…';
@@ -9162,55 +10524,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       return;
     }
-    String? appNote;
-    try {
-      final resp = await client.installPlugin({
-        'spec': packageName,
-        'options': {'enabled': true},
-      });
-      if (!_isStillLive(client)) return;
-      final inner = resp['result'] is Map ? resp['result'] as Map : resp;
-      final appState = inner['application']?.toString();
-      if (appState != null && appState.isNotEmpty && appState != 'applied' && appState != 'live') {
-        appNote = '（状态：$appState，可能需要重启主机生效）';
-      }
-    } catch (e) {
-      if (!_isStillLive(client)) return;
-      final errStr = formatReadableError(e);
-      state = state.copyWith(
-        marketPlugins: [
-          for (final p in state.marketPlugins)
-            p.name == packageName
-                ? p.copyWith(
-                    installing: false,
-                    installLogs: [...p.installLogs, '> 安装失败：$errStr'],
-                  )
-                : p,
-        ],
-      );
-      showError('安装插件 $packageName 失败', error: e);
-      return;
-    }
+    final ok = await installPluginWithLogs(packageName, registry: registry);
     if (!_isStillLive(client)) return;
-    final target = state.marketPlugins.where((p) => p.name == packageName).firstOrNull;
+    final logsSnapshot = state.activeInstallLogs;
     state = state.copyWith(
       marketPlugins: [
         for (final p in state.marketPlugins)
           p.name == packageName
               ? p.copyWith(
                   installing: false,
-                  installed: true,
-                  installLogs: [
-                    ...p.installLogs,
-                    '> 已下载并安装 $packageName${appNote ?? ''}',
-                  ],
+                  installed: ok ? true : p.installed,
+                  installStatus: ok ? 'installed' : p.installStatus,
+                  installLogs: logsSnapshot.isNotEmpty ? logsSnapshot : p.installLogs,
                 )
               : p,
       ],
     );
-    await _refreshInstalledPluginsOnly();
-    if (!_isStillLive(client)) return;
-    showToast('已安装 ${target?.displayName ?? packageName}${appNote ?? ''}');
   }
 
   Future<void> refreshPluginsAndCordis({bool silent = false}) async {
@@ -9220,8 +10549,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     await Future.wait([
-      _refreshInstalledPluginsOnly(),
+      _refreshInstalledPluginsOnly(alsoRefreshPresets: true),
       _refreshDynamicCordisOnly(),
+      loadPluginMarketIndexes(silent: true),
     ]);
     if (!silent && _isStillLive(client)) {
       showToast('已刷新插件与动态模块状态', tone: ToastTone.info);
@@ -9244,13 +10574,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(
       plugins: state.plugins.where((p) => p.id != id).toList(growable: false),
       marketPlugins: [
-        for (final m in state.marketPlugins) m.name == id ? m.copyWith(installed: false) : m,
+        for (final m in state.marketPlugins)
+          m.name == id ? m.copyWith(installed: false, installStatus: 'not-installed') : m,
       ],
     );
     try {
       await client.removePluginBundle(id);
       if (!_isStillLive(client)) return;
-      await _refreshInstalledPluginsOnly();
+      await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
       if (_isStillLive(client)) showToast('已卸载插件', tone: ToastTone.info);
     } catch (e) {
       if (!_isStillLive(client)) return;
@@ -10364,12 +11695,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     await probeMcpServer(name);
   }
 
-  void addCustomPreset(String id, String name, String desc) {
-    if (_liveClient == null) {
-      showToast('角色预设由已连接的 DSH 核心统一管理，请先连接 DSH 主机', tone: ToastTone.warn);
-      return;
-    }
-    showToast('DSH 角色预设请在「DSH 完整配置 → agent-preset-registry」中管理', tone: ToastTone.info);
+  Future<void> addCustomPreset(String id, String name, String desc, {String personaPrefix = ''}) async {
+    await createLocalPreset(
+      id: id,
+      name: name,
+      description: desc,
+      personaPrefix: personaPrefix,
+      overwrite: true,
+    );
   }
 
   Future<void> restartLocalEngine() async {
@@ -10902,26 +12235,148 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   int _enqueueSeq = 0;
+  final Map<String, Completer<String?>> _pendingSessionCreateCompleters =
+      <String, Completer<String?>>{};
+  final Set<String> _authoritativeQueueSessions = <String>{};
+  final Set<String> _inFlightEnqueueIds = <String>{};
+
+  List<QueuedMessageItem> _reconcileAuthoritativeQueue(
+    String sessionId,
+    List<QueuedMessageItem> serverQueue, {
+    required List<QueuedMessageItem> current,
+    String? completedTempId,
+  }) {
+    _authoritativeQueueSessions.add(sessionId);
+    final serverRpcIds = <String>{
+      for (final item in serverQueue)
+        if (item.rpcId != null && item.rpcId!.isNotEmpty) item.rpcId!,
+    };
+    final serverIds = <String>{for (final item in serverQueue) item.id};
+    final preservedOptimistic = <QueuedMessageItem>[
+      for (final local in current)
+        if (!local.serverAcked &&
+            local.id != completedTempId &&
+            _inFlightEnqueueIds.contains(local.id) &&
+            !serverIds.contains(local.id) &&
+            (local.rpcId == null || !serverRpcIds.contains(local.rpcId)))
+          local,
+    ];
+    final combined = <QueuedMessageItem>[...serverQueue, ...preservedOptimistic];
+    // Canonical order: steering (`next-step`) first, then queued (`next-turn`) in FIFO order.
+    final steers = <QueuedMessageItem>[];
+    final queues = <QueuedMessageItem>[];
+    for (final item in combined) {
+      if (item.mode == 'steer') {
+        steers.add(item);
+      } else {
+        queues.add(item);
+      }
+    }
+    return List<QueuedMessageItem>.unmodifiable(<QueuedMessageItem>[...steers, ...queues]);
+  }
+
+  static String _upstreamErrorCode(Object error) {
+    if (error is GbridgeException) {
+      final details = error.details;
+      if (details is Map) {
+        final up = details['upstreamCode']?.toString();
+        if (up != null && up.isNotEmpty) return up;
+      }
+      return error.code;
+    }
+    return '';
+  }
+
+  static bool _isQueueAlreadyConsumedError(Object error) {
+    final code = _upstreamErrorCode(error).toLowerCase();
+    if (code.contains('queue-item-not-found')) return true;
+    final msg = error.toString().toLowerCase();
+    return msg.contains('queue-item-not-found') || msg.contains('no longer pending');
+  }
+
+  static bool _isSteerUnavailableError(Object error) {
+    final code = _upstreamErrorCode(error).toLowerCase();
+    if (code.contains('steer-unavailable')) return true;
+    final msg = error.toString().toLowerCase();
+    return msg.contains('steer-unavailable') || msg.contains('no longer accepts steering');
+  }
+
+  Future<void> setBusyEnterMode(String mode) async {
+    final nextMode = mode == 'steer' ? 'steer' : 'queue';
+    final currentList = List<DshSettingsNamespace>.of(state.dshNamespaces);
+    final idx = currentList.indexWhere((n) => n.ns == 'ui-conversation');
+    if (idx >= 0) {
+      final existing = currentList[idx];
+      if (existing.value['busyEnter']?.toString().trim().toLowerCase() == nextMode) {
+        return;
+      }
+      currentList[idx] = existing.copyWith(
+        value: {...existing.value, 'busyEnter': nextMode},
+      );
+    } else {
+      currentList.add(
+        DshSettingsNamespace(
+          ns: 'ui-conversation',
+          title: '对话交互',
+          subtitle: '配置回复中发送消息的默认行为',
+          group: '对话',
+          revision: 0,
+          schema: const <String, dynamic>{},
+          value: {'busyEnter': nextMode},
+        ),
+      );
+    }
+    state = state.copyWith(dshNamespaces: currentList);
+    if (_liveClient != null) {
+      await patchDshNamespace(
+        'ui-conversation',
+        {'busyEnter': nextMode},
+        silent: true,
+        skipHydrate: true,
+        suppressErrorToast: true,
+      );
+    }
+  }
 
   Future<bool> enqueueMessage(
     String text, {
     String mode = 'queue',
     List<Map<String, dynamic>>? references,
+    bool includePendingAttachments = true,
+    List<ComposerAttachment>? explicitAttachments,
   }) async {
     final trimmed = text.trim();
-    final attached = List<ComposerAttachment>.of(state.pendingAttachments);
+    final hasExplicit = explicitAttachments != null;
+    final attached = hasExplicit
+        ? List<ComposerAttachment>.of(explicitAttachments)
+        : (includePendingAttachments
+            ? List<ComposerAttachment>.of(state.pendingAttachments)
+            : const <ComposerAttachment>[]);
     if (trimmed.isEmpty && attached.isEmpty) return false;
     final client = _liveClient;
-    final sid = state.activeSessionId;
-    if (sid != null && sid.startsWith('pending-session-')) {
-      showToast('对话正在创建中，请稍候 1 秒后再发送补充消息', tone: ToastTone.info);
-      return false;
-    }
+    var sid = state.activeSessionId;
     if (client == null || sid == null) {
       showToast('请先连接到运行中的 DSH 会话', tone: ToastTone.warn);
       return false;
     }
     final enqueueGen = _hostConnectGen;
+    if (sid.startsWith('pending-session-')) {
+      final waiter = _pendingSessionCreateCompleters[sid];
+      if (waiter != null) {
+        final resolved = await waiter.future.timeout(
+          const Duration(seconds: 4),
+          onTimeout: () => null,
+        );
+        if (!mounted || !_isStillLive(client, gen: enqueueGen)) return false;
+        if (resolved != null && resolved.isNotEmpty && state.activeSessionId == resolved) {
+          sid = resolved;
+        }
+      }
+      if (sid.startsWith('pending-session-')) {
+        showToast('对话正在创建中，请稍候片刻后再试', tone: ToastTone.info);
+        return false;
+      }
+    }
     final uploadedRefs = await _prepareAttachmentsForUpload(
       client,
       sid,
@@ -10933,16 +12388,36 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (!_isStillLive(client, gen: enqueueGen) || state.activeSessionId != sid) return false;
 
     final tempId = 'q-${DateTime.now().millisecondsSinceEpoch}-${++_enqueueSeq}';
-    final label = trimmed.isNotEmpty ? trimmed : '[附带 ${attached.length} 个附件]';
-    final item = QueuedMessageItem(id: tempId, text: label, mode: mode);
-    final sentIds = attached.map((a) => a.id).toSet();
-    state = state.copyWith(
-      queuedMessages: [...state.queuedMessages, item],
-      pendingAttachments: state.pendingAttachments
-          .where((a) => !sentIds.contains(a.id))
-          .toList(growable: false),
+    final label = trimmed.isNotEmpty
+        ? trimmed
+        : (attached.length == 1 ? '[附带 1 个附件]' : '[附带 ${attached.length} 个附件]');
+    final item = QueuedMessageItem(
+      id: tempId,
+      text: label,
+      mode: mode,
+      hasAttachments: attached.isNotEmpty,
+      attachmentCount: attached.length,
+      hasText: trimmed.isNotEmpty,
+      rpcId: tempId,
     );
-    if (sentIds.isNotEmpty) {
+    _inFlightEnqueueIds.add(tempId);
+    final sentIds = attached.map((a) => a.id).toSet();
+    final optimisticList = mode == 'steer'
+        ? <QueuedMessageItem>[
+            ...state.queuedMessages.where((q) => q.mode == 'steer'),
+            item,
+            ...state.queuedMessages.where((q) => q.mode != 'steer'),
+          ]
+        : <QueuedMessageItem>[...state.queuedMessages, item];
+    state = state.copyWith(
+      queuedMessages: optimisticList,
+      pendingAttachments: hasExplicit
+          ? state.pendingAttachments
+          : state.pendingAttachments
+              .where((a) => !sentIds.contains(a.id))
+              .toList(growable: false),
+    );
+    if (sentIds.isNotEmpty && !hasExplicit) {
       for (final scopeKey in _sessionAttachmentsMemory.keys.toList(growable: false)) {
         final existingList = _sessionAttachmentsMemory[scopeKey];
         if (existingList == null) continue;
@@ -10965,49 +12440,80 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         attachments: uploadedRefs.isEmpty ? null : uploadedRefs,
         references: references != null && references.isNotEmpty ? references : null,
       );
+      _inFlightEnqueueIds.remove(tempId);
       if (!_isStillLive(client)) return true;
+
+      final serverQueue = _parseQueueWireList(resp['queue']);
       final res = resp['result'];
-      // Only accept genuine server queue item IDs — never treat echoed `requestId` (`q-...`) as serverAcked!
-      final rawServerId = (res is Map
-              ? (res['itemId'] ?? res['queueItemId'] ?? res['id'])
-              : (resp['itemId'] ?? resp['queueItemId'] ?? resp['id']))
+      final rawServerId = (resp['itemId'] ??
+              (res is Map ? (res['itemId'] ?? res['queueItemId'] ?? res['id']) : null))
           ?.toString();
       final hasRealServerId =
           rawServerId != null && rawServerId.isNotEmpty && rawServerId != tempId;
-      final resolvedId = hasRealServerId ? rawServerId : tempId;
+
       if (state.activeSessionId == sid) {
-        state = state.copyWith(
-          queuedMessages: [
-            for (final q in state.queuedMessages)
-              q.id == tempId
-                  ? q.copyWith(id: resolvedId, serverAcked: hasRealServerId)
-                  : q,
-          ],
-        );
-        if (!hasRealServerId) {
-          // Reconcile authoritative inbox itemId from DSH projections immediately.
-          unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
+        if (serverQueue != null) {
+          final nextQueue = _reconcileAuthoritativeQueue(
+            sid,
+            serverQueue,
+            current: state.queuedMessages,
+            completedTempId: tempId,
+          );
+          state = state.copyWith(queuedMessages: nextQueue);
+          final stillPending = serverQueue.any(
+            (q) =>
+                q.rpcId == tempId ||
+                (hasRealServerId && q.id == rawServerId),
+          );
+          if (!stillPending) {
+            // The prior turn ended right as this message landed; DSH already started executing it!
+            showToast('上一轮已结束，已直接开始回复', tone: ToastTone.info);
+          } else {
+            final placement = resp['placement']?.toString() ?? mode;
+            showToast(
+              placement == 'steer'
+                  ? '已插入引导，将在当前步骤间隙生效'
+                  : '已加入排队（待发 ${nextQueue.length} 条）',
+              tone: ToastTone.info,
+            );
+          }
+        } else {
+          final resolvedId = hasRealServerId ? rawServerId : tempId;
+          state = state.copyWith(
+            queuedMessages: [
+              for (final q in state.queuedMessages)
+                q.id == tempId
+                    ? q.copyWith(id: resolvedId, serverAcked: hasRealServerId)
+                    : q,
+            ],
+          );
+          if (!hasRealServerId) {
+            unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
+          }
+          showToast(
+            mode == 'steer' ? '已作为插话指令加入队列' : '已加入待发队列（${state.queuedMessages.length} 条）',
+            tone: ToastTone.info,
+          );
         }
-        showToast(
-          mode == 'steer' ? '已作为插话指令加入队列' : '已加入待发队列（${state.queuedMessages.length} 条）',
-          tone: ToastTone.info,
-        );
       } else if (mounted) {
         showToast(mode == 'steer' ? '已作为插话指令加入原对话队列' : '已加入原对话待发队列', tone: ToastTone.info);
       }
       return true;
     } catch (e) {
+      _inFlightEnqueueIds.remove(tempId);
       if (!_isStillLive(client)) return false;
       if (state.activeSessionId == sid) {
         final existingIds = state.pendingAttachments.map((a) => a.id).toSet();
         state = state.copyWith(
           queuedMessages: state.queuedMessages.where((q) => q.id != tempId).toList(growable: false),
-          pendingAttachments: [
-            ...attached.where((a) => !existingIds.contains(a.id)),
-            ...state.pendingAttachments,
-          ],
+          pendingAttachments: hasExplicit
+              ? state.pendingAttachments
+              : [
+                  ...attached.where((a) => !existingIds.contains(a.id)),
+                  ...state.pendingAttachments,
+                ],
         );
-      } else if (attached.isNotEmpty) {
+      } else if (attached.isNotEmpty && !hasExplicit) {
         final scopeKey = _attachmentsScopeKey(state.activeHostId, sid);
         final prevStashed = _sessionAttachmentsMemory[scopeKey] ?? const <ComposerAttachment>[];
         final prevIds = prevStashed.map((a) => a.id).toSet();
@@ -11021,9 +12527,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  Future<void> removeQueuedMessage(String id) async {
+  Future<bool> removeQueuedMessage(String id, {bool silent = false}) async {
     final target = state.queuedMessages.where((q) => q.id == id).firstOrNull;
-    if (target == null) return;
+    if (target == null) return false;
     final client = _liveClient;
     state = state.copyWith(
       queuedMessages: state.queuedMessages.where((q) => q.id != id).toList(growable: false),
@@ -11032,15 +12538,111 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final isServerKnown = target.serverAcked || !id.startsWith('q-');
     if (sid != null && !sid.startsWith('pending-session-') && client != null && isServerKnown) {
       try {
-        await client.updateQueue(sid, {'itemId': id, 'action': 'remove'});
+        final resp = await client.updateQueue(sid, {'itemId': id, 'action': 'remove'});
+        if (!_isStillLive(client)) return true;
+        final serverQueue = _parseQueueWireList(resp['queue']);
+        if (serverQueue != null && state.activeSessionId == sid) {
+          state = state.copyWith(
+            queuedMessages: _reconcileAuthoritativeQueue(
+              sid,
+              serverQueue,
+              current: state.queuedMessages,
+            ),
+          );
+        }
+        return true;
       } catch (e) {
-        if (!_isStillLive(client)) return;
+        if (!_isStillLive(client)) return false;
+        if (_isQueueAlreadyConsumedError(e)) {
+          if (state.activeSessionId == sid) {
+            unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
+          }
+          if (!silent) showToast('该消息已开始执行', tone: ToastTone.info);
+          return false;
+        }
         if (state.activeSessionId == sid && !state.queuedMessages.any((q) => q.id == id)) {
           state = state.copyWith(queuedMessages: [...state.queuedMessages, target]);
         }
-        showError('移除队列消息失败', error: e);
+        if (!silent) showError('移除队列消息失败', error: e);
+        return false;
       }
     }
+    return true;
+  }
+
+  /// Recall a pending queued/steer item from DSH and restore its text straight into the composer
+  /// so the user can smoothly rewrite, append attachments, or resend in a different mode.
+  Future<bool> recallQueuedMessage(String id) async {
+    final target = state.queuedMessages.where((q) => q.id == id).firstOrNull;
+    if (target == null) return false;
+    final sid = state.activeSessionId;
+    final removed = await removeQueuedMessage(id, silent: true);
+    if (!removed) {
+      showToast('该消息已开始执行，无法收回', tone: ToastTone.info);
+      return false;
+    }
+    if (!mounted || state.activeSessionId != sid) return true;
+    final recallText = target.hasText &&
+            !(target.text.startsWith('[附带 ') && target.text.endsWith(' 个附件]'))
+        ? target.text.trim()
+        : '';
+    if (recallText.isNotEmpty) {
+      final existingDraft = getComposerDraftForScope(state.activeHostId, sid).trim();
+      final merged = existingDraft.isEmpty ? recallText : '$recallText\n$existingDraft';
+      setComposerDraftForScope(state.activeHostId, sid, merged);
+      state = state.copyWith(
+        draftHydratedSignal: state.draftHydratedSignal + 1,
+        focusComposerSignal: state.focusComposerSignal + 1,
+      );
+      showToast(
+        target.hasAttachments ? '已收回文字到输入框（原附件需重新添加）' : '已收回到输入框',
+        tone: ToastTone.info,
+      );
+    } else {
+      showToast('已移出队列（纯附件消息需重新添加）', tone: ToastTone.info);
+    }
+    return true;
+  }
+
+  Future<void> clearQueuedMessages() async {
+    final snapshot = List<QueuedMessageItem>.of(state.queuedMessages);
+    if (snapshot.isEmpty) return;
+    final client = _liveClient;
+    final sid = state.activeSessionId;
+    state = state.copyWith(queuedMessages: const []);
+    if (sid != null && !sid.startsWith('pending-session-') && client != null) {
+      try {
+        final resp = await client.updateQueue(sid, {'action': 'clear'});
+        if (!_isStillLive(client)) return;
+        final serverQueue = _parseQueueWireList(resp['queue']);
+        if (serverQueue != null && state.activeSessionId == sid) {
+          state = state.copyWith(
+            queuedMessages: _reconcileAuthoritativeQueue(
+              sid,
+              serverQueue,
+              current: state.queuedMessages,
+            ),
+          );
+        }
+        showToast('已清空待发队列', tone: ToastTone.info);
+        return;
+      } catch (_) {
+        // Fallback for older bridges that do not support `action: 'clear'`
+        for (final q in snapshot) {
+          if (q.serverAcked || !q.id.startsWith('q-')) {
+            await client
+                .updateQueue(sid, {'itemId': q.id, 'action': 'remove'})
+                .catchError((_) => <String, dynamic>{});
+          }
+        }
+        if (mounted && state.activeSessionId == sid) {
+          unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
+          showToast('已清空待发队列', tone: ToastTone.info);
+        }
+        return;
+      }
+    }
+    showToast('已清空待发队列', tone: ToastTone.info);
   }
 
   Future<bool> editQueuedMessage(String id, String nextText) async {
@@ -11051,9 +12653,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('该消息已开始发送，无法修改', tone: ToastTone.info);
       return false;
     }
-    final isAttachmentPlaceholder =
-        target.text.startsWith('[附带 ') && target.text.endsWith(' 个附件]');
-    if (isAttachmentPlaceholder && trimmed == target.text) {
+    if (!target.canEditText) {
+      showToast('含附件的排队消息暂不支持直接改写文字，可点击收回后重发', tone: ToastTone.info);
       return false;
     }
     if (target.text == trimmed) return true;
@@ -11067,12 +12668,32 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final isServerKnown = target.serverAcked || !id.startsWith('q-');
     if (sid != null && !sid.startsWith('pending-session-') && client != null && isServerKnown) {
       try {
-        await client.updateQueue(sid, {'itemId': id, 'action': 'edit', 'text': trimmed});
+        final resp = await client.updateQueue(sid, {'itemId': id, 'action': 'edit', 'text': trimmed});
         if (!_isStillLive(client)) return true;
+        final serverQueue = _parseQueueWireList(resp['queue']);
+        if (serverQueue != null && state.activeSessionId == sid) {
+          state = state.copyWith(
+            queuedMessages: _reconcileAuthoritativeQueue(
+              sid,
+              serverQueue,
+              current: state.queuedMessages,
+            ),
+          );
+        }
         showToast('已更新排队内容', tone: ToastTone.info);
         return true;
       } catch (e) {
         if (!_isStillLive(client)) return false;
+        if (_isQueueAlreadyConsumedError(e)) {
+          if (state.activeSessionId == sid) {
+            state = state.copyWith(
+              queuedMessages: state.queuedMessages.where((q) => q.id != id).toList(growable: false),
+            );
+            unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
+          }
+          showToast('该消息已开始执行，无法修改', tone: ToastTone.info);
+          return false;
+        }
         if (state.activeSessionId == sid) {
           state = state.copyWith(
             queuedMessages: [
@@ -11095,27 +12716,53 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     final client = _liveClient;
-    state = state.copyWith(
-      queuedMessages: [
-        for (final q in state.queuedMessages) q.id == id ? q.copyWith(mode: 'steer') : q,
-      ],
-    );
+    final promoted = target.copyWith(mode: 'steer');
+    final reordered = <QueuedMessageItem>[
+      ...state.queuedMessages.where((q) => q.mode == 'steer' && q.id != id),
+      promoted,
+      ...state.queuedMessages.where((q) => q.mode != 'steer' && q.id != id),
+    ];
+    state = state.copyWith(queuedMessages: reordered);
     final sid = state.activeSessionId;
     final isServerKnown = target.serverAcked || !id.startsWith('q-');
     if (sid != null && !sid.startsWith('pending-session-') && client != null && isServerKnown) {
       try {
-        await client.updateQueue(sid, {'itemId': id, 'action': 'promote'});
+        final resp = await client.updateQueue(sid, {'itemId': id, 'action': 'promote'});
         if (!_isStillLive(client)) return;
-        showToast('已改为插话，将在当前步骤间隙执行', tone: ToastTone.info);
+        final serverQueue = _parseQueueWireList(resp['queue']);
+        if (serverQueue != null && state.activeSessionId == sid) {
+          state = state.copyWith(
+            queuedMessages: _reconcileAuthoritativeQueue(
+              sid,
+              serverQueue,
+              current: state.queuedMessages,
+            ),
+          );
+        }
+        showToast('已改为插话，将在当前步骤间隙生效', tone: ToastTone.info);
         return;
       } catch (e) {
         if (!_isStillLive(client)) return;
+        if (_isQueueAlreadyConsumedError(e)) {
+          if (state.activeSessionId == sid) {
+            state = state.copyWith(
+              queuedMessages: state.queuedMessages.where((q) => q.id != id).toList(growable: false),
+            );
+            unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
+          }
+          showToast('该消息已开始执行', tone: ToastTone.info);
+          return;
+        }
         if (state.activeSessionId == sid) {
           state = state.copyWith(
             queuedMessages: [
               for (final q in state.queuedMessages) q.id == id ? target : q,
             ],
           );
+        }
+        if (_isSteerUnavailableError(e)) {
+          showToast('当前回复已接近结束，该消息将按顺序自动发送', tone: ToastTone.info);
+          return;
         }
         showError('提升队列优先级失败', error: e);
         return;
@@ -11124,7 +12771,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (sid != null && !sid.startsWith('pending-session-') && client != null) {
       unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
     }
-    showToast('该消息已提交至队列，将在当前回复间隙执行', tone: ToastTone.info);
+    showToast('已同步队列状态', tone: ToastTone.info);
   }
 
   Future<void> patchEngineSettings(Map<String, dynamic> patch) async {
@@ -11576,13 +13223,25 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
 
     if (state.isStreaming && (mode == 'queue' || mode == 'steer')) {
-      return enqueueMessage(trimmed, mode: mode, references: references);
+      return enqueueMessage(
+        trimmed,
+        mode: mode,
+        references: references,
+        includePendingAttachments: includePendingAttachments,
+        explicitAttachments: explicitAttachments,
+      );
     }
     if (state.isStreaming && mode == 'auto') {
       final convNs = state.dshNamespaces.where((n) => n.ns == 'ui-conversation').firstOrNull;
       final busyEnter = convNs?.value['busyEnter']?.toString().trim().toLowerCase();
       final effectiveBusyMode = (busyEnter == 'queue' || busyEnter == 'steer') ? busyEnter! : 'queue';
-      return enqueueMessage(trimmed, mode: effectiveBusyMode, references: references);
+      return enqueueMessage(
+        trimmed,
+        mode: effectiveBusyMode,
+        references: references,
+        includePendingAttachments: includePendingAttachments,
+        explicitAttachments: explicitAttachments,
+      );
     }
     final sendGen = _hostConnectGen;
     final sendSessionKey = _attachmentsScopeKey(state.activeHostId, state.activeSessionId);
@@ -11754,6 +13413,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (isBrandNewSession) {
         if (sendClient != null) {
           final prevTempId = sessionId;
+          final createCompleter = Completer<String?>();
+          _pendingSessionCreateCompleters[prevTempId] = createCompleter;
           try {
             final effModel = state.effectiveActiveModelEntry;
             final effProvider = state.activeModelProvider.isNotEmpty
@@ -11776,7 +13437,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               model: effModelId.isEmpty ? null : effModelId,
               reasoningEffort: effEffortId.isEmpty ? null : effEffortId,
             );
-            if (!_isStillLive(sendClient, gen: sendGen)) return false;
+            if (!_isStillLive(sendClient, gen: sendGen)) {
+              _pendingSessionCreateCompleters.remove(prevTempId);
+              if (!createCompleter.isCompleted) createCompleter.complete(null);
+              return false;
+            }
             if (created.setupWarnings.isNotEmpty) {
               final stepLabels = created.setupWarnings
                   .map((w) => switch (w['step']) {
@@ -11862,6 +13527,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   : state.sendStage,
             );
             _sessionTurnsMemory.remove(prevTempId);
+            _pendingSessionCreateCompleters.remove(prevTempId);
+            if (!createCompleter.isCompleted) {
+              createCompleter.complete(wasAborted ? null : sessionId);
+            }
             if (stillOnTemp) {
               _saveCurrentHostContext();
             }
@@ -11908,6 +13577,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               }
             }
           } catch (e) {
+            _pendingSessionCreateCompleters.remove(prevTempId);
+            if (!createCompleter.isCompleted) createCompleter.complete(null);
             if (!_isStillLive(sendClient, gen: sendGen)) return false;
             _sessionTurnsMemory.remove(prevTempId);
             final stillOnTempErr = state.activeSessionId == prevTempId;
@@ -12078,15 +13749,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             mode: mode,
             status: 'sending',
           );
-          await sendClient.sendMessage(
+          final sendResp = await sendClient.sendMessage(
             sessionId,
             text: trimmed,
             mode: mode,
             attachments: uploadedRefs.isEmpty ? null : uploadedRefs,
             references: references != null && references.isNotEmpty ? references : null,
             clientRequestId: turnId,
+            clearQueue: mode == 'interrupt' ? true : null,
           );
           _clearOutboxEntry(turnId);
+          final respQueue = _parseQueueWireList(sendResp['queue']);
+          if (respQueue != null && state.activeSessionId == sessionId) {
+            state = state.copyWith(
+              queuedMessages: _reconcileAuthoritativeQueue(
+                sessionId,
+                respQueue,
+                current: state.queuedMessages,
+              ),
+            );
+          }
           if (_isStillLive(sendClient, gen: sendGen) &&
               runId == _streamRunId &&
               state.activeSessionId == sessionId &&
@@ -12107,26 +13789,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             status: 'failed',
             errorMessage: errDetail,
           );
-          final failedTurn = initialTurn.copyWith(
-            status: 'error',
-            errorMessage: errDetail,
-            steps: const [],
-            assistantText: '',
-          );
           final onTarget = state.activeSessionId == sessionId;
           if (onTarget) {
             _disarmStreamWatchdog();
+            // Single source of truth on send failure: ChatComposerDock restores the exact prompt
+            // back into the draft box, so remove the ephemeral failed `client-turn-*` bubble
+            // instead of showing duplicate failed text in BOTH the chat canvas and composer!
             final currentTurns = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
-            final errTurns = [
+            final cleanedTurns = [
               for (final t in currentTurns)
-                (t.turnId == turnId || t.stableKey == initialTurn.stableKey) ? failedTurn : t,
+                if (t.turnId != turnId && t.stableKey != initialTurn.stableKey) t,
             ];
-            _turnReducer.replaceAll(errTurns);
+            _turnReducer.replaceAll(cleanedTurns);
             state = state.copyWith(
               sessions: [
                 for (final s in state.sessions) s.id == sessionId ? s.copyWith(running: false) : s,
               ],
-              turns: errTurns,
+              turns: cleanedTurns,
               isStreaming: false,
               sendStage: SendStage.idle,
               uploadDoneCount: 0,
@@ -12138,7 +13817,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             if (cached != null) {
               _cacheSessionTurns(sessionId, [
                 for (final t in cached)
-                  (t.turnId == turnId || t.stableKey == initialTurn.stableKey) ? failedTurn : t,
+                  if (t.turnId != turnId && t.stableKey != initialTurn.stableKey) t,
               ]);
             }
             state = state.copyWith(
@@ -12420,16 +14099,33 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (client != null) {
         final cancelFuture = () async {
           var cancelledOk = false;
+          Map<String, dynamic>? cancelResp;
           for (var attempt = 0; attempt < 2 && !cancelledOk; attempt++) {
             if (!mounted || !_isStillLive(client) || cancelRunId != _streamRunId) {
               break;
             }
             try {
-              await client.cancelSession(sid).timeout(const Duration(seconds: 3));
+              cancelResp = await client
+                  .cancelSession(sid, clearQueue: queuedToClear.isNotEmpty)
+                  .timeout(const Duration(seconds: 3));
               cancelledOk = true;
             } catch (_) {
               if (attempt == 0 && cancelRunId == _streamRunId) {
                 await Future<void>.delayed(const Duration(milliseconds: 220));
+              }
+            }
+          }
+          // Backward compatibility: older bridges do not drain queue inside `POST /cancel`;
+          // fall back to explicit `updateQueue(remove)` when `queue` wasn't returned.
+          if (queuedToClear.isNotEmpty &&
+              (cancelResp == null || !cancelResp.containsKey('queue')) &&
+              mounted &&
+              _isStillLive(client)) {
+            for (final q in queuedToClear) {
+              if (q.serverAcked || !q.id.startsWith('q-')) {
+                await client
+                    .updateQueue(sid, {'itemId': q.id, 'action': 'remove'})
+                    .catchError((_) => <String, dynamic>{});
               }
             }
           }
@@ -12450,15 +14146,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
           }),
         );
-        for (final q in queuedToClear) {
-          if (q.serverAcked || !q.id.startsWith('q-')) {
-            unawaited(
-              client
-                  .updateQueue(sid, {'itemId': q.id, 'action': 'remove'})
-                  .catchError((_) => <String, dynamic>{}),
-            );
-          }
-        }
       } else if (_bootstrapClient != null) {
         final boot = _bootstrapClient!;
         final cancelFuture = boot.bootstrap
@@ -13296,6 +14983,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       clearTurnsNextCursor: true,
       clearSessionLoadError: true,
       clearMarketError: true,
+      marketIndexes: const [],
+      clearActiveMarketIndexUrl: true,
+      marketCategories: const [],
+      marketTotal: 0,
+      clearMarketNextOffset: true,
+      clearActiveInstall: true,
       checkingUpdate: false,
       hasMoreTurns: false,
       loadingOlderTurns: false,
@@ -13421,6 +15114,31 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _detachLiveClientsSync();
   }
 
+  /// Fetches `/gbridge/v1/bootstrap` in a single round-trip (delivering capabilities + sessions +
+  /// workspaces + models + fast local account), falling back seamlessly to `/capabilities` on
+  /// older bridge versions that do not expose `/bootstrap`.
+  Future<({Capabilities caps, Map<String, dynamic>? bootstrap})> _fetchBootstrapOrCapabilities(
+    GbridgeClient client,
+  ) async {
+    try {
+      final boot = await client.getBootstrap(includeArchived: true);
+      final rawCaps = boot['capabilities'];
+      if (rawCaps is Map<String, dynamic>) {
+        return (caps: Capabilities.fromJson(rawCaps), bootstrap: boot);
+      }
+      if (rawCaps is Map) {
+        return (
+          caps: Capabilities.fromJson(Map<String, dynamic>.from(rawCaps)),
+          bootstrap: boot,
+        );
+      }
+    } on GbridgeException catch (e) {
+      if (!e.isNotFound && !e.isUnsupported) rethrow;
+    }
+    final caps = await client.getCapabilities();
+    return (caps: caps, bootstrap: null);
+  }
+
   Future<bool> _connectUnixBridge(String socketPath, String token, {int? gen}) async {
     GbridgeClient? client;
     try {
@@ -13430,12 +15148,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         HostEndpoint.unix(socketPath: socketPath, token: token),
         timeout: const Duration(seconds: 25),
       );
-      final caps = await client.getCapabilities();
+      final loaded = await _fetchBootstrapOrCapabilities(client);
       if (!mounted || (gen != null && gen != _hostConnectGen) || !state.activeHost.isLocal) {
         await client.dispose();
         return false;
       }
-      await _bindFullLiveClient(client, 'local', caps, gen: gen);
+      await _bindFullLiveClient(
+        client,
+        'local',
+        loaded.caps,
+        gen: gen,
+        preloadedBootstrap: loaded.bootstrap,
+      );
       return true;
     } catch (_) {
       await client?.dispose();
@@ -14328,6 +16052,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       clearTurnsNextCursor: true,
       clearSessionLoadError: true,
       clearMarketError: true,
+      marketIndexes: const [],
+      clearActiveMarketIndexUrl: true,
+      marketCategories: const [],
+      marketTotal: 0,
+      clearMarketNextOffset: true,
+      clearActiveInstall: true,
       checkingUpdate: false,
       hasMoreTurns: false,
       loadingOlderTurns: false,
@@ -14807,6 +16537,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool alreadyConnected = false,
     WelcomeInfo? initialWelcome,
     bool hasPreloadedSessions = false,
+    Map<String, dynamic>? preloadedBootstrap,
   }) async {
     if (!mounted || (gen != null && gen != _hostConnectGen)) {
       await client.dispose();
@@ -14876,6 +16607,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         client,
         restoreLastSession: restoreLastSession,
         allowEmptyModels: false,
+        preloadedBootstrap: preloadedBootstrap,
       ),
     );
 
@@ -15183,43 +16915,87 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool skipAutoDefaultSync = false,
     bool restoreLastSession = false,
     bool allowEmptyModels = true,
+    Map<String, dynamic>? preloadedBootstrap,
   }) async {
     final myHydrateGen = ++_hydrationGen;
     _lastStage0HydrateMs = DateTime.now().millisecondsSinceEpoch;
     _refWorkspaceFilesCache = null;
+    _mentionFilesIndexCache.clear();
     _domainRetryTimer?.cancel();
     _domainRetryTimer = null;
     try {
-      // Stage 0a (Sessions + Workspaces) AND Stage 0b (Models + Account) launch in parallel
-      // (ONLY 4 lightweight calls total — zero contention from giant settings schema payloads!),
-      // and Stage 0a commits IMMEDIATELY so the sidebar updates before slower model/account endpoints!
+      // Stage 0a (Sessions + Workspaces) AND Stage 0b (Models + fast local Account):
+      // When `/gbridge/v1/bootstrap` already delivered Stage 0 in a SINGLE UDS round-trip,
+      // unpack immediately with ZERO extra HTTP requests and ZERO remote internet calls!
+      // Otherwise run Stage 0a + Stage 0b in parallel using `getAccount(fast: true)` so cold
+      // startup NEVER stalls waiting for DeepSeek's remote profile/balance HTTPS endpoints!
       var sessionsFailed = false;
       var workspacesFailed = false;
       final hydrateModelGen = _modelSelectionGen;
       final hydratePresetGen = _presetSelectionGen;
       final hydratePermissionGen = _permissionSelectionGen;
       var modelsFailed = false;
-      final stage0bFuture = Future.wait<Map<String, dynamic>>([
-        client.getModels().catchError((_) {
-          modelsFailed = true;
-          return const <String, dynamic>{};
-        }),
-        client.getAccount().catchError((_) => const <String, dynamic>{}),
-      ]);
-      final fastResults = await Future.wait<Object?>([
-        client.listSessions(includeArchived: true).catchError((_) {
-          sessionsFailed = true;
-          return const <SessionSummary>[];
-        }),
-        client.listWorkspaces().catchError((_) {
-          workspacesFailed = true;
-          return const <String, dynamic>{};
-        }),
-      ]);
-      if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
 
-      final liveSessions = fastResults[0] as List<SessionSummary>;
-      final workspacesResp = fastResults[1] as Map<String, dynamic>;
+      final List<SessionSummary> liveSessions;
+      final Map<String, dynamic> workspacesResp;
+      final Future<List<Map<String, dynamic>>> stage0bFuture;
+
+      if (preloadedBootstrap != null) {
+        sessionsFailed = preloadedBootstrap['sessionsOk'] == false;
+        workspacesFailed = preloadedBootstrap['workspacesOk'] == false;
+        final rawSessions = preloadedBootstrap['sessions'];
+        liveSessions = rawSessions is List
+            ? rawSessions
+                .whereType<Map>()
+                .map((e) => SessionSummary.fromJson(Map<String, dynamic>.from(e)))
+                .toList(growable: false)
+            : const <SessionSummary>[];
+        workspacesResp = <String, dynamic>{
+          if (preloadedBootstrap['workspaces'] is List)
+            'workspaces': preloadedBootstrap['workspaces'],
+          if (preloadedBootstrap['archivedSessionIds'] is List)
+            'archivedSessionIds': preloadedBootstrap['archivedSessionIds'],
+          if (preloadedBootstrap['pinnedSessionIds'] is List)
+            'pinnedSessionIds': preloadedBootstrap['pinnedSessionIds'],
+        };
+        final rawModels = preloadedBootstrap['models'];
+        final hasBootstrapModels = preloadedBootstrap['modelsOk'] == true && rawModels is Map;
+        final rawAccount = preloadedBootstrap['account'];
+        final hasBootstrapAccount = rawAccount is Map;
+        stage0bFuture = Future.wait<Map<String, dynamic>>([
+          hasBootstrapModels
+              ? Future.value(Map<String, dynamic>.from(rawModels))
+              : client.getModels().catchError((_) {
+                  modelsFailed = true;
+                  return const <String, dynamic>{};
+                }),
+          hasBootstrapAccount
+              ? Future.value(Map<String, dynamic>.from(rawAccount))
+              : client.getAccount(fast: true).catchError((_) => const <String, dynamic>{}),
+        ]);
+      } else {
+        stage0bFuture = Future.wait<Map<String, dynamic>>([
+          client.getModels().catchError((_) {
+            modelsFailed = true;
+            return const <String, dynamic>{};
+          }),
+          client.getAccount(fast: true).catchError((_) => const <String, dynamic>{}),
+        ]);
+        final fastResults = await Future.wait<Object?>([
+          client.listSessions(includeArchived: true).catchError((_) {
+            sessionsFailed = true;
+            return const <SessionSummary>[];
+          }),
+          client.listWorkspaces().catchError((_) {
+            workspacesFailed = true;
+            return const <String, dynamic>{};
+          }),
+        ]);
+        if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
+        liveSessions = fastResults[0] as List<SessionSummary>;
+        workspacesResp = fastResults[1] as Map<String, dynamic>;
+      }
+
       final hasValidWorkspaces = !workspacesFailed && workspacesResp.containsKey('workspaces');
       final mappedSessions = _mapSessionSummaries(liveSessions);
       final mappedWs = hasValidWorkspaces ? _mapWorkspacesResp(workspacesResp) : state.workspaces;
@@ -15301,6 +17077,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // 1. User hasn't tapped New Chat / switched session / typed a draft during connect;
       // 2. Saved session belongs strictly to THIS host's origin and matches by exact UUID `id`;
       // Otherwise stay cleanly on the New Chat empty stage (NEVER open a same-title or first session!).
+      var shouldDeferWorkspaceScan = false;
       if (state.activeSessionId != null) {
         if (!state.activeSessionId!.startsWith('pending-session-')) {
           unawaited(_syncLiveSessionBundle(
@@ -15316,8 +17093,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           effectiveSessions.any((s) => s.id == savedSid)) {
         selectSession(savedSid);
       } else if (mappedWs.isNotEmpty) {
-        unawaited(loadWorkspaceDirectory(path: '.'));
-        unawaited(refreshWorkspaceDiffs(silent: true));
+        // Defer workspace file listing & `git status` subprocess until AFTER Stage 0b settles
+        // so spawning `git` inside tawcroot never competes with cold-start hydration!
+        shouldDeferWorkspaceScan = true;
       }
 
       if (sessionsFailed && attempt == 0 && identical(_liveClient, client)) {
@@ -15328,7 +17106,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         });
       }
 
-      // Stage 0b (Models + Account — already running in parallel with Stage 0a!)
+      // Stage 0b (Models + fast local Account — already unpacked or running in parallel!)
       final stage0bResults = await stage0bFuture;
       if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
 
@@ -15531,11 +17309,41 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           identical(_liveClient, client);
       final keepHydratingUntilRetry = needsModelWarmupRetry && !skipAutoDefaultSync;
 
-      // Commit Stage 0b IMMEDIATELY: models & DeepSeek account are 100% live!
+      // Commit Stage 0b IMMEDIATELY: models & DeepSeek local account state are 100% live!
       state = wave0Next.copyWith(
         hydratingDomains: keepHydratingUntilRetry,
         initialDomainsHydrated: !keepHydratingUntilRetry,
       );
+
+      // Refresh remote DeepSeek profile + balance off the critical launch path (after splash lifts)
+      // and defer workspace file/git scan so `git status` never steals CPU during cold boot!
+      if (accountResp['fast'] == true) {
+        unawaited(
+          client.getAccount().then((fullAcct) {
+            if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
+            if (fullAcct.isEmpty) return;
+            final merged = <String, dynamic>{
+              ...?state.accountSnapshot,
+              if (fullAcct['state'] != null) 'state': fullAcct['state'],
+              if (fullAcct['profile'] != null) 'profile': fullAcct['profile'],
+              if (fullAcct['balance'] != null) 'balance': fullAcct['balance'],
+              'fast': false,
+            };
+            if (!_deepEquals(merged, state.accountSnapshot)) {
+              state = state.copyWith(accountSnapshot: merged);
+            }
+          }).catchError((_) {}),
+        );
+      }
+      if (shouldDeferWorkspaceScan) {
+        Future<void>.delayed(const Duration(milliseconds: 450), () {
+          if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
+          if (state.activeSessionId == null && state.workspaces.isNotEmpty) {
+            unawaited(loadWorkspaceDirectory(path: '.'));
+            unawaited(refreshWorkspaceDiffs(silent: true));
+          }
+        });
+      }
 
       // Wave 1 (Settings schema, manifest, presets, permissions — zero contention with Wave 0!)
       final coreResults = await wave1Future;
@@ -15638,29 +17446,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
 
       // 6. REAL Presets
-      final rawPresetWrap = presetsResp['presets'];
-      final rawPresetList = rawPresetWrap is List
-          ? rawPresetWrap
-          : (rawPresetWrap is Map ? rawPresetWrap['presets'] : null);
-      if (rawPresetList is List && rawPresetList.isNotEmpty) {
-        final mappedPresets = <PresetOption>[];
-        for (final item in rawPresetList) {
-          if (item is! Map) continue;
-          final id = item['id']?.toString() ?? '';
-          if (id.isEmpty) continue;
-          final fallbackMeta = kPresetOptions.where((p) => p.id == id).firstOrNull;
-          mappedPresets.add(
-            PresetOption(
-              id: id,
-              name: item['title']?.toString() ?? item['name']?.toString() ?? fallbackMeta?.name ?? id,
-              desc: item['description']?.toString() ?? fallbackMeta?.desc ?? 'DSH Agent 预设 ($id)',
-              isDefault: item['isDefault'] == true || id == 'standard',
-            ),
-          );
-        }
-        if (mappedPresets.isNotEmpty) {
-          next = next.copyWith(presets: mappedPresets);
-        }
+      final mappedPresets = _parsePresetsResp(presetsResp);
+      if (mappedPresets.isNotEmpty) {
+        final defPreset = mappedPresets.where((p) => p.isDefault).firstOrNull;
+        next = next.copyWith(
+          presets: mappedPresets,
+          activePresetId: defPreset?.id ?? next.activePresetId,
+        );
       }
 
       final needsManifestWarmupRetry =
@@ -15722,6 +17514,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           speechFailed = true;
           return const <String, dynamic>{};
         }),
+        client.listPluginEntries().catchError((_) => const <String, dynamic>{}),
       ]);
       if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
 
@@ -15735,6 +17528,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final jobsResp = extResults[7] as Map<String, dynamic>;
       final cordisResp = extResults[8] as Map<String, dynamic>;
       final speechResp = extResults[9] as Map<String, dynamic>;
+      final pluginEntriesResp = extResults[10] as Map<String, dynamic>;
 
       // Re-anchor `next` to latest `state` so concurrent session/turn actions are never overwritten.
       next = state;
@@ -15745,9 +17539,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         speechConfigured: speechFailed ? next.speechConfigured : (speechResp['configured'] == true),
       );
 
-      // 7. REAL Plugin Bundles
+      // 7. REAL Plugin Bundles + Component Entries
       if (!bundlesFailed) {
-        final mappedPlugins = _parsePluginBundlesResp(bundlesResp);
+        final mappedPlugins = _parsePluginBundlesResp(bundlesResp, entriesResp: pluginEntriesResp);
         next = next.copyWith(plugins: mappedPlugins);
       }
 
@@ -15984,7 +17778,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           identical(_liveClient, client) &&
           myHydrateGen == _hydrationGen) {
         _domainRetryTimer?.cancel();
-        _domainRetryTimer = Timer(const Duration(milliseconds: 950), () {
+        _domainRetryTimer = Timer(const Duration(milliseconds: 350), () {
           if (mounted &&
               identical(_liveClient, client) &&
               myHydrateGen == _hydrationGen &&
@@ -16199,7 +17993,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  Future<void> searchPluginMarket(String query) async {
+  Future<void> searchPluginMarket(
+    String query, {
+    String? indexUrl,
+    String? category,
+    String sortKind = 'auto',
+    int offset = 0,
+    bool append = false,
+  }) async {
     final client = _liveClient;
     if (client == null) {
       state = state.copyWith(
@@ -16209,9 +18010,32 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     final seq = ++_marketSearchSeq;
-    state = state.copyWith(searchingMarket: true, clearMarketError: true);
+    final cleanQuery = query.trim();
+    final targetIndexUrl = (indexUrl ?? state.activeMarketIndexUrl)?.trim();
+    state = state.copyWith(
+      searchingMarket: true,
+      clearMarketError: true,
+      activeMarketIndexUrl: indexUrl ?? state.activeMarketIndexUrl,
+    );
     try {
-      final resp = await client.searchPluginMarket({'query': query.trim(), 'limit': 30});
+      final sortObj = switch (sortKind) {
+        'relevance' => const {'kind': 'relevance'},
+        'index' => const {'kind': 'index'},
+        _ => {'kind': cleanQuery.isNotEmpty ? 'relevance' : 'index'},
+      };
+      final resp = await client.searchPluginMarket({
+        if (targetIndexUrl != null && targetIndexUrl.isNotEmpty) 'url': targetIndexUrl,
+        'query': {
+          'sort': sortObj,
+          'offset': offset,
+          'limit': 30,
+          if (cleanQuery.isNotEmpty) 'text': cleanQuery,
+          if (category != null && category.trim().isNotEmpty) 'category': category.trim(),
+        },
+        'q': cleanQuery,
+        'limit': 30,
+        'offset': offset,
+      });
       if (!mounted || !identical(_liveClient, client) || seq != _marketSearchSeq) return;
       final inner = resp['result'] is Map ? Map<String, dynamic>.from(resp['result'] as Map) : resp;
       final innerErr = inner['error'] ?? resp['error'];
@@ -16222,32 +18046,112 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         state = state.copyWith(searchingMarket: false, marketError: msg);
         return;
       }
-      final raw = inner['items'] ??
+
+      // Extract market index metadata (categories, total, nextOffset, active URL)
+      final metaMap = inner['metadata'] is Map ? Map<String, dynamic>.from(inner['metadata'] as Map) : const <String, dynamic>{};
+      final categories = <String>[];
+      final rawCats = metaMap['categories'];
+      if (rawCats is List) {
+        for (final c in rawCats) {
+          final id = c is String ? c.trim() : (c is Map ? (c['id'] ?? c['name'] ?? '').toString().trim() : '');
+          if (id.isNotEmpty && !categories.contains(id)) categories.add(id);
+        }
+      }
+      final resolvedIndexUrl = inner['url']?.toString().trim() ?? targetIndexUrl;
+      final total = inner['total'] is num ? (inner['total'] as num).toInt() : 0;
+      final nextOffset = inner['nextOffset'] is num ? (inner['nextOffset'] as num).toInt() : null;
+
+      // Official DSH Market returns `entries`, while npm fallback returns `items`
+      final raw = inner['entries'] ??
+          inner['items'] ??
           inner['results'] ??
           inner['plugins'] ??
+          resp['entries'] ??
           resp['results'] ??
           resp['plugins'] ??
           resp['items'];
+
+      final installedMap = {for (final p in state.plugins) if (p.installed) p.id: p};
       final list = <PluginMarketEntry>[];
       if (raw is List) {
         for (final m in raw) {
           if (m is! Map) continue;
           final pkg = m['name']?.toString() ?? m['packageName']?.toString() ?? '';
           if (pkg.isEmpty) continue;
+          final entryMeta = m['metadata'] is Map ? Map<String, dynamic>.from(m['metadata'] as Map) : const <String, dynamic>{};
+          final instMap = m['installation'] is Map ? Map<String, dynamic>.from(m['installation'] as Map) : const <String, dynamic>{};
+          final versions = <String>[];
+          final rawVers = m['versions'];
+          if (rawVers is List) {
+            for (final v in rawVers) {
+              final vs = v is String ? v.trim() : (v is Map ? (v['version'] ?? '').toString().trim() : '');
+              if (vs.isNotEmpty) versions.add(vs);
+            }
+          }
+          final defaultVer = m['defaultVersion']?.toString().trim();
+          final version = (defaultVer != null && defaultVer.isNotEmpty)
+              ? defaultVer
+              : (m['version']?.toString().trim().isNotEmpty == true
+                  ? m['version'].toString().trim()
+                  : (versions.isNotEmpty ? versions.first : 'latest'));
+          final localPlugin = installedMap[pkg];
+          final rawInstallStatus = instMap['status']?.toString().trim() ?? '';
+          final isInstalled = rawInstallStatus == 'installed' ||
+              rawInstallStatus == 'update-available' ||
+              rawInstallStatus == 'different-version' ||
+              rawInstallStatus == 'provided' ||
+              localPlugin != null;
+          final installStatus = rawInstallStatus.isNotEmpty
+              ? rawInstallStatus
+              : (localPlugin != null ? 'installed' : 'not-installed');
+          final installedVer = instMap['installedVersion']?.toString().trim() ?? localPlugin?.version;
+          final authorRaw = m['author'];
+          final author = authorRaw is Map
+              ? (authorRaw['name'] ?? authorRaw['username'] ?? 'DSH').toString()
+              : (authorRaw?.toString().trim().isNotEmpty == true ? authorRaw.toString().trim() : 'DSH');
+
+          List<String> parseStrings(dynamic v) =>
+              v is List ? v.map((e) => e.toString().trim()).where((s) => s.isNotEmpty).toList(growable: false) : const [];
+
           list.add(
             PluginMarketEntry(
               name: pkg,
-              displayName: m['title']?.toString() ?? pkg,
-              version: m['version']?.toString() ?? 'latest',
-              desc: m['description']?.toString() ?? '',
-              author: m['author']?.toString() ?? 'DSH',
-              installed: state.plugins.any((p) => p.id == pkg),
+              displayName: _pickLocalizedText(m['title'], pkg),
+              version: version,
+              desc: _pickLocalizedText(m['description'], ''),
+              author: author,
+              installed: isInstalled,
+              iconDataUrl: m['icon']?.toString().trim().isNotEmpty == true ? m['icon'].toString().trim() : null,
+              category: entryMeta['category']?.toString().trim().isNotEmpty == true
+                  ? entryMeta['category'].toString().trim()
+                  : null,
+              labels: parseStrings(entryMeta['labels']),
+              keywords: parseStrings(entryMeta['keywords'] ?? m['keywords']),
+              homepage: m['homepage']?.toString(),
+              repository: m['repository'] is Map ? m['repository']['url']?.toString() : m['repository']?.toString(),
+              versions: versions,
+              installStatus: installStatus,
+              installedVersion: installedVer,
+              indexUrl: resolvedIndexUrl,
             ),
           );
         }
       }
+
+      final mergedList = append
+          ? [
+              ...state.marketPlugins,
+              for (final item in list)
+                if (!state.marketPlugins.any((existing) => existing.name == item.name)) item,
+            ]
+          : list;
+
       state = state.copyWith(
-        marketPlugins: list,
+        marketPlugins: mergedList,
+        marketCategories: categories.isNotEmpty ? categories : (append ? state.marketCategories : const []),
+        marketTotal: total > 0 ? total : mergedList.length,
+        marketNextOffset: nextOffset,
+        clearMarketNextOffset: nextOffset == null,
         searchingMarket: false,
         clearMarketError: true,
       );
@@ -16340,9 +18244,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final turnCompletedCleanly =
         endedStreaming && updated.isNotEmpty && updated.last.status == 'completed';
     List<QueuedMessageItem> nextQueued = pendingQueue ?? state.queuedMessages;
-    if (pendingQueue == null && turnCompletedCleanly && state.queuedMessages.isNotEmpty) {
-      // Steer instructions belong to the completed turn and are consumed before turn end;
-      // among queued follow-up messages, pop at most the first `queue` item that DSH runs next.
+    final hasAuthoritativeQueue =
+        sid != null && _authoritativeQueueSessions.contains(sid);
+    if (pendingQueue == null &&
+        !hasAuthoritativeQueue &&
+        turnCompletedCleanly &&
+        state.queuedMessages.isNotEmpty) {
+      // Legacy fallback ONLY when talking to an older bridge that does not emit `queue.updated`:
+      // steer instructions belong to the completed turn and pop at most the first `queue` item.
       final remaining = <QueuedMessageItem>[];
       var poppedOneQueue = false;
       for (final q in state.queuedMessages) {
@@ -16480,6 +18389,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final activeSid = state.activeSessionId;
     if (activeSid != null && ch == 'session:$activeSid') {
       _sessionStreamSeq[activeSid] = (_sessionStreamSeq[activeSid] ?? 0) + 1;
+      // Real-time DSH `agent/inbox/spliced` -> `queue.updated` frame: apply IMMEDIATELY with zero delay!
+      if (type == 'queue.updated') {
+        final parsedQueue = _parseQueueWireList(data['queue']);
+        if (parsedQueue != null) {
+          final nextQueue = _reconcileAuthoritativeQueue(
+            activeSid,
+            parsedQueue,
+            current: _pendingStreamQueue ?? state.queuedMessages,
+          );
+          _pendingStreamQueue = null;
+          if (!listEquals(nextQueue, state.queuedMessages)) {
+            state = state.copyWith(queuedMessages: nextQueue);
+          }
+        }
+        return;
+      }
       // Live streaming speed / phase activity from dsh-gbridge `observeStreamChunk`
       SessionTelemetry nextTelemetry = _pendingStreamTelemetry ?? state.sessionTelemetry;
       bool telemetryChanged = false;
@@ -16625,11 +18550,31 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             telemetryChanged = true;
           }
         }
-        if (projVals.containsKey('inbox')) {
+        if (data['queue'] is List) {
+          final parsedWireQueue = _parseQueueWireList(data['queue']);
+          if (parsedWireQueue != null) {
+            final nextQueue = _reconcileAuthoritativeQueue(
+              activeSid,
+              parsedWireQueue,
+              current: _pendingStreamQueue ?? state.queuedMessages,
+            );
+            if (!listEquals(nextQueue, _pendingStreamQueue ?? state.queuedMessages)) {
+              _pendingStreamQueue = nextQueue;
+              telemetryChanged = true;
+            }
+          }
+        } else if (projVals.containsKey('inbox')) {
           final nextQueue = _parseInboxProjection(projVals['inbox']);
-          if (nextQueue != null && !listEquals(nextQueue, _pendingStreamQueue ?? state.queuedMessages)) {
-            _pendingStreamQueue = nextQueue;
-            telemetryChanged = true;
+          if (nextQueue != null) {
+            final reconciled = _reconcileAuthoritativeQueue(
+              activeSid,
+              nextQueue,
+              current: _pendingStreamQueue ?? state.queuedMessages,
+            );
+            if (!listEquals(reconciled, _pendingStreamQueue ?? state.queuedMessages)) {
+              _pendingStreamQueue = reconciled;
+              telemetryChanged = true;
+            }
           }
         }
         final rawLiveTitle = projVals['title'];
@@ -16640,6 +18585,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               cleanTitle != (_pendingStreamTitle ?? state.activeSession?.title)) {
             _pendingStreamTitle = cleanTitle;
             telemetryChanged = true;
+          }
+        }
+      }
+
+      // Also reconcile top-level `data['queue']` when `turn.snapshot` arrives with empty `projections`!
+      bool liveQueueChanged = false;
+      if ((frameProj is! Map || frameProj.isEmpty) && data['queue'] is List) {
+        final parsedWireQueue = _parseQueueWireList(data['queue']);
+        if (parsedWireQueue != null) {
+          final nextQueue = _reconcileAuthoritativeQueue(
+            activeSid,
+            parsedWireQueue,
+            current: _pendingStreamQueue ?? state.queuedMessages,
+          );
+          if (!listEquals(nextQueue, _pendingStreamQueue ?? state.queuedMessages)) {
+            _pendingStreamQueue = nextQueue;
+            telemetryChanged = true;
+            liveQueueChanged = true;
           }
         }
       }
@@ -16790,6 +18753,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final isImmediate = isTurnDone ||
             firstVisibleArrived ||
             liveTodoOrGoalEvent ||
+            liveQueueChanged ||
             !state.isStreaming ||
             type == 'turn.start' ||
             type == 'session.turn_start' ||
@@ -16805,6 +18769,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (state.streamStalled) {
             state = state.copyWith(streamStalled: false);
           }
+          // 16ms (1-frame 60Hz) Riverpod batching aligned with server/mux 16ms coalesce window
+          // so tokens feed `_AssistantBody`'s EMA typewriter continuously with zero beat jitter.
           _streamCoalesceTimer ??= Timer(
             const Duration(milliseconds: 16),
             _flushCoalescedStreamFrame,
@@ -16886,8 +18852,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       } else if (type == 'schedule.changed' || type == 'schedules.changed') {
         unawaited(_refreshSchedulesOnly());
+      } else if (type == 'plugins.market_changed') {
+        unawaited(loadPluginMarketIndexes(silent: true));
       } else if (type.startsWith('plugins.')) {
-        unawaited(_refreshInstalledPluginsOnly());
+        unawaited(_refreshInstalledPluginsOnly(alsoRefreshPresets: true));
       } else if (type == 'settings.updated' ||
           type == 'models.updated' ||
           type == 'credentials.updated' ||
@@ -16973,6 +18941,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           unawaited(refreshJobs(silent: true));
         }
       }
+    } else if (ch.startsWith('install:')) {
+      final reqId = ch.substring('install:'.length);
+      if (reqId == state.activeInstallRequestId) {
+        if (type == 'install.log') {
+          final line = (data['line'] ?? data['text'] ?? data['message'] ?? data['chunk'] ?? '').toString().trimRight();
+          if (line.isNotEmpty) {
+            final nextLogs = [...state.activeInstallLogs, line];
+            state = state.copyWith(
+              activeInstallLogs: nextLogs.length > 240 ? nextLogs.sublist(nextLogs.length - 240) : nextLogs,
+            );
+          }
+        } else if (type == 'install.state') {
+          final phase = (data['phase'] ?? data['state'] ?? data['status'] ?? '').toString().trim();
+          final msg = (data['message'] ?? data['detail'] ?? '').toString().trim();
+          state = state.copyWith(
+            activeInstallState: phase.isNotEmpty ? phase : state.activeInstallState,
+            activeInstallLogs: msg.isNotEmpty ? [...state.activeInstallLogs, '> $msg'] : state.activeInstallLogs,
+          );
+        }
+      }
     }
   }
 
@@ -17026,10 +19014,68 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _recomputeVisibleInteractions();
   }
 
-  Future<String?> createWebUiTicketUrl({ManagedHost? host}) async {
+  /// Ensures full browser frontend bundles (`dsh-client-modules` + UI plugins) are mounted on the
+  /// local Android DSH engine before opening Official WebUI, upgrading transparently on demand from
+  /// GrassBag's fast slim native cold-start profile.
+  Future<bool> ensureLocalWebUiReady() async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isAndroidNative || !state.activeHost.isLocal) return true;
+    final wt = state.liveCapabilities?.domains['webTicket'];
+    if (wt?.clientModulesMounted != false) return true;
+    showToast('正在按需加载官方网页版前端组件…', tone: ToastTone.info);
+    final gen = ++_hostConnectGen;
+    _detachLiveClientsSync();
+    state = state.copyWith(
+      connectionPhase: ConnectionPhase.connecting,
+      loadingSessions: true,
+    );
+    final res = await native.enableLocalWebUi();
+    if (!mounted || gen != _hostConnectGen) return false;
+    if (res['ok'] != true) {
+      state = state.copyWith(
+        connectionPhase: ConnectionPhase.error,
+        loadingSessions: false,
+      );
+      showError('启用官方网页版前端组件失败', error: res['error'] ?? '重启本机引擎失败');
+      return false;
+    }
+    final status = await native.getRuntimeStatus();
+    if (!mounted || gen != _hostConnectGen || status == null) return false;
+    if (status.engineRunning && status.bridgeToken.isNotEmpty) {
+      await _connectLocalAndroidEngine(
+        status.bridgeSocketPath,
+        status.bridgeHttpUrl,
+        status.bridgeToken,
+        gen: gen,
+      );
+    }
+    return mounted && gen == _hostConnectGen && _liveClient != null;
+  }
+
+  String _appendNavHashToUrl(String url, String? navKind, String? navTarget) {
+    final nk = navKind?.trim() ?? '';
+    if (nk.isEmpty) return url;
+    final nt = navTarget?.trim() ?? '';
+    final parsed = Uri.tryParse(url);
+    if (parsed == null) return url;
+    final frag = nt.isNotEmpty
+        ? 'gb-nav=${Uri.encodeComponent(nk)}:${Uri.encodeComponent(nt)}'
+        : 'gb-nav=${Uri.encodeComponent(nk)}';
+    return parsed.replace(fragment: frag).toString();
+  }
+
+  Future<String?> createWebUiTicketUrl({
+    ManagedHost? host,
+    String? navKind,
+    String? navTarget,
+  }) async {
     final targetHost = host ?? state.activeHost;
+    if (targetHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative) {
+      final ready = await ensureLocalWebUiReady();
+      if (!ready || !mounted) return null;
+    }
     final activeSid = state.activeSessionId;
-    final realSid = (activeSid != null && !activeSid.startsWith('pending-session-'))
+    final realSid = (navKind == null && activeSid != null && !activeSid.startsWith('pending-session-'))
         ? activeSid
         : null;
 
@@ -17061,47 +19107,61 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               await tempClient.exchangeAuthToken(tok);
             } catch (_) {}
           }
-          final ticket = await tempClient.createWebTicket();
+          final ticket = await tempClient.createWebTicket(
+            navKind: navKind,
+            navTarget: navTarget,
+          );
           final authUrl = ticket.authenticatedUrl.trim();
           if (authUrl.isNotEmpty) {
             final parsed = Uri.tryParse(authUrl);
             if (parsed != null && parsed.hasScheme) {
               final isLoopback = parsed.host == '127.0.0.1' || parsed.host == 'localhost' || parsed.host == '::1';
               if (isLoopback && cleanUri.host != '127.0.0.1' && cleanUri.host != 'localhost') {
-                return parsed
-                    .replace(scheme: cleanUri.scheme, host: cleanUri.host, port: cleanUri.hasPort ? cleanUri.port : null)
-                    .toString();
+                return _appendNavHashToUrl(
+                  parsed
+                      .replace(scheme: cleanUri.scheme, host: cleanUri.host, port: cleanUri.hasPort ? cleanUri.port : null)
+                      .toString(),
+                  navKind,
+                  navTarget,
+                );
               }
-              return authUrl;
+              return _appendNavHashToUrl(authUrl, navKind, navTarget);
             }
-            return tempClient.endpoint.resolveHttpUri(authUrl).toString();
+            return _appendNavHashToUrl(tempClient.endpoint.resolveHttpUri(authUrl).toString(), navKind, navTarget);
           }
         } catch (_) {
           // Fallback to direct host URL below
         } finally {
           await tempClient.dispose();
         }
-        return tok != null && tok.isNotEmpty
+        final fallback = tok != null && tok.isNotEmpty
             ? cleanUri.replace(queryParameters: {'token': tok}).toString()
             : cleanUri.toString();
+        return _appendNavHashToUrl(fallback, navKind, navTarget);
       }
     }
 
     final client = _liveClient;
     if (client != null && targetHost.id == state.activeHostId) {
       try {
-        final ticket = await client.createWebTicket(sessionId: realSid);
+        final ticket = await client.createWebTicket(
+          sessionId: realSid,
+          navKind: navKind,
+          navTarget: navTarget,
+        );
         final authUrl = ticket.authenticatedUrl.trim();
         if (authUrl.isNotEmpty) {
           if (targetHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative) {
             final base = Uri.parse(state.nativeRuntimeStatus.bridgeHttpUrl);
             final parsed = Uri.tryParse(authUrl);
             if (parsed != null && parsed.hasScheme) {
-              return parsed
-                  .replace(scheme: base.scheme, host: base.host, port: base.port)
-                  .toString();
+              return _appendNavHashToUrl(
+                parsed.replace(scheme: base.scheme, host: base.host, port: base.port).toString(),
+                navKind,
+                navTarget,
+              );
             }
-            return base.resolve(authUrl).toString();
+            return _appendNavHashToUrl(base.resolve(authUrl).toString(), navKind, navTarget);
           }
           final parsed = Uri.tryParse(authUrl);
           if (parsed != null && parsed.hasScheme) {
@@ -17109,24 +19169,28 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             final epUri = client.endpoint.baseUri;
             if (isLoopback && epUri != null && epUri.host.isNotEmpty &&
                 epUri.host != '127.0.0.1' && epUri.host != 'localhost' && epUri.host != '::1') {
-              return parsed
-                  .replace(
-                    scheme: epUri.scheme,
-                    host: epUri.host,
-                    port: epUri.hasPort ? epUri.port : null,
-                  )
-                  .toString();
+              return _appendNavHashToUrl(
+                parsed
+                    .replace(
+                      scheme: epUri.scheme,
+                      host: epUri.host,
+                      port: epUri.hasPort ? epUri.port : null,
+                    )
+                    .toString(),
+                navKind,
+                navTarget,
+              );
             }
-            return authUrl;
+            return _appendNavHashToUrl(authUrl, navKind, navTarget);
           }
-          return client.endpoint.resolveHttpUri(authUrl).toString();
+          return _appendNavHashToUrl(client.endpoint.resolveHttpUri(authUrl).toString(), navKind, navTarget);
         }
       } catch (_) {}
     }
     if (targetHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative) {
       final direct = state.nativeRuntimeStatus.dshWebUrl.trim();
       if (direct.startsWith('http://') || direct.startsWith('https://')) {
-        return direct;
+        return _appendNavHashToUrl(direct, navKind, navTarget);
       }
     }
     return null;
@@ -17825,8 +19889,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final target = state.plugins.where((p) => p.id == id).firstOrNull;
     if (target == null) return;
-    if (!target.optional && target.enabled) {
-      showToast(target.readOnlyReason ?? '该插件为核心必选插件，不可关闭', tone: ToastTone.warn);
+    if (!target.installed) {
+      showToast('该扩展尚未安装，请先点击安装', tone: ToastTone.warn);
+      return;
+    }
+    if (target.isManagementRequired && target.enabled) {
+      showToast(target.readOnlyReason ?? '该插件为核心必选管理组件，不可关闭', tone: ToastTone.warn);
       return;
     }
     final nextEnabled = !target.enabled;
@@ -17839,6 +19907,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     try {
       await client.setPluginBundleEnabled(id, nextEnabled);
       if (!_isStillLive(client)) return;
+      await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
       unawaited(_hydrateLiveDomains(client));
       showToast('${target.name}已${nextEnabled ? '开启' : '关闭'}', tone: ToastTone.info);
     } catch (e) {

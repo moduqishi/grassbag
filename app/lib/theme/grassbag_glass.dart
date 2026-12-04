@@ -978,23 +978,27 @@ class _GrassBagInteractiveHighlightState extends State<GrassBagInteractiveHighli
 
   void _onDown(PointerDownEvent e) {
     if (_activePointerId != null) return;
-    _ensureAnim();
     _cancelTimers();
     _activePointerId = e.pointer;
     _downPos = e.localPosition;
     _suppressed = false;
     _shown = false;
-    _touchPos!.value = e.localPosition;
     final scrollable = Scrollable.maybeOf(context);
     _scrollableAxis =
         scrollable != null ? axisDirectionToAxis(scrollable.axisDirection) : null;
     if (_scrollableAxis != null) {
+      // Defer lazy AnimationController allocation & setState until the pointer actually
+      // dwells (not an immediate scroll drag), eliminating synchronous rebuilds on scroll touch-down!
       _scrollDeferTimer = Timer(const Duration(milliseconds: 45), () {
         if (!mounted || _suppressed || _activePointerId != e.pointer) return;
+        _ensureAnim();
+        _touchPos?.value = _downPos ?? e.localPosition;
         _shown = true;
         _alphaCtrl?.forward();
       });
     } else {
+      _ensureAnim();
+      _touchPos!.value = e.localPosition;
       _shown = true;
       _alphaCtrl?.forward();
     }
@@ -1386,12 +1390,15 @@ class GrassBagGlassBarLayer extends StatelessWidget {
     }
     final t = GrassBagTokens.of(context);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
+    final navSettings = GrassBagGlassConfig.navBarSettings(
+      t,
+      effectiveTier,
+      opticalStrength: opticalStrength,
+    );
+    // Strip layer-level shadow baking (`_bakeShadows()` -> 2x saveLayer + synchronous
+    // `picture.toImageSync()` on every header AnimatedSize frame in Light Mode).
     return AdaptiveLiquidGlassLayer(
-      settings: GrassBagGlassConfig.navBarSettings(
-        t,
-        effectiveTier,
-        opticalStrength: opticalStrength,
-      ),
+      settings: navSettings.copyWith(shadow: const []),
       quality: GrassBagGlassConfig.chromeQualityFor(effectiveTier),
       blendAmount: 0.0,
       clipExpansion: const EdgeInsets.all(12),
@@ -3596,47 +3603,47 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final inner = RepaintBoundary(
-      child: ListenableBuilder(
-        listenable: _tickProxy,
-        child: widget.child,
-        builder: (context, child) {
-          final p = _pressSpring?.value ?? 0.0;
-          final dx = _dragXSpring?.value ?? 0.0;
-          final dy = _dragYSpring?.value ?? 0.0;
-          final atRest = p.abs() < 0.0005 && dx.abs() < 0.01 && dy.abs() < 0.01;
+    // Omit unconditional per-button RepaintBoundary (saves 10-25+ offscreen GPU textures
+    // per chat turn inside SliverList.builder, which already isolates each turn boundary!).
+    final inner = ListenableBuilder(
+      listenable: _tickProxy,
+      child: widget.child,
+      builder: (context, child) {
+        final p = _pressSpring?.value ?? 0.0;
+        final dx = _dragXSpring?.value ?? 0.0;
+        final dy = _dragYSpring?.value ?? 0.0;
+        final atRest = p.abs() < 0.0005 && dx.abs() < 0.01 && dy.abs() < 0.01;
 
-          final Matrix4 mat;
-          if (atRest) {
-            mat = Matrix4.identity();
-          } else {
-            final baseScale = 1.0 + (widget.pressedScale - 1.0) * p;
-            final stretchX = (baseScale + dx.abs() * 0.004).clamp(0.84, 1.08);
-            final stretchY = (baseScale + dy.abs() * 0.004).clamp(0.84, 1.08);
-            mat = Matrix4.identity()
-              ..translateByDouble(dx, dy, 0.0, 1.0)
-              ..scaleByDouble(stretchX, stretchY, 1.0, 1.0);
-          }
+        final Matrix4 mat;
+        if (atRest) {
+          mat = Matrix4.identity();
+        } else {
+          final baseScale = 1.0 + (widget.pressedScale - 1.0) * p;
+          final stretchX = (baseScale + dx.abs() * 0.004).clamp(0.84, 1.08);
+          final stretchY = (baseScale + dy.abs() * 0.004).clamp(0.84, 1.08);
+          mat = Matrix4.identity()
+            ..translateByDouble(dx, dy, 0.0, 1.0)
+            ..scaleByDouble(stretchX, stretchY, 1.0, 1.0);
+        }
 
-          return Transform(
-            alignment: Alignment.center,
-            transform: mat,
-            child: CustomPaint(
-              foregroundPainter: (widget.enablePointerGlow && p > 0.01)
-                  ? _KyantPointerGlowPainter(
-                      repaint: _glowRepaintListenable,
-                      centerNotifier: _pointerPosNotifier,
-                      progress: p.clamp(0.0, 1.0),
-                      isDark: t.isDark,
-                      accent: t.primaryHi,
-                      borderRadius: widget.borderRadius,
-                    )
-                  : null,
-              child: child!,
-            ),
-          );
-        },
-      ),
+        return Transform(
+          alignment: Alignment.center,
+          transform: mat,
+          child: CustomPaint(
+            foregroundPainter: (widget.enablePointerGlow && p > 0.01)
+                ? _KyantPointerGlowPainter(
+                    repaint: _glowRepaintListenable,
+                    centerNotifier: _pointerPosNotifier,
+                    progress: p.clamp(0.0, 1.0),
+                    isDark: t.isDark,
+                    accent: t.primaryHi,
+                    borderRadius: widget.borderRadius,
+                  )
+                : null,
+            child: child!,
+          ),
+        );
+      },
     );
 
     return MouseRegion(
@@ -7543,6 +7550,7 @@ Widget Function(BuildContext, SelectableRegionState)
     buildGrassBagSelectableContextMenuWithQuote({
   required ValueChanged<String> onQuoteSelectedText,
   String Function()? getSelectedText,
+  String quoteLabel = '引用回复',
 }) {
   return (BuildContext context, SelectableRegionState selectableRegionState) {
     final baseItems = List<ContextMenuButtonItem>.of(
@@ -7552,7 +7560,7 @@ Widget Function(BuildContext, SelectableRegionState)
         .where((b) => b.type == ContextMenuButtonType.copy && b.onPressed != null)
         .firstOrNull;
     final quoteItem = ContextMenuButtonItem(
-      label: '引用回复',
+      label: quoteLabel,
       onPressed: () {
         final directText = getSelectedText?.call().trim() ?? '';
         if (directText.isNotEmpty) {
@@ -8076,6 +8084,8 @@ class _GrassBagShimmerTextState extends State<GrassBagShimmerText>
   void dispose() {
     _measureTp?.dispose();
     _measureTp = null;
+    _shimmerTp?.dispose();
+    _shimmerTp = null;
     _ctrl.dispose();
     super.dispose();
   }
@@ -8093,13 +8103,13 @@ class _GrassBagShimmerTextState extends State<GrassBagShimmerText>
         style: widget.style,
       );
     }
-    // Paint shimmer via a cached TextPainter inside CustomPainter(repaint: _ctrl) so
-    // Zero-saveLayer, leak-free 1-pass shimmer: reuses a single Paint shader and disposes
-    // cached TextPainter cleanly on unmount, eliminating 120Hz offscreen render passes!
+    // TRUE zero-saveLayer 1-pass shimmer: paints directly via `TextStyle(foreground: Paint()..shader)`
+    // quantized to 48 smooth steps (zero offscreen GPU render-pass breaks on Impeller!).
     final textDirection = Directionality.of(context);
     final textScaler = MediaQuery.textScalerOf(context);
     final defaultStyle = DefaultTextStyle.of(context).style;
     final effectiveStyle = defaultStyle.merge(widget.style);
+    final ellipsis = widget.overflow == TextOverflow.ellipsis ? '…' : null;
     return Semantics(
       label: widget.text,
       child: RepaintBoundary(
@@ -8112,7 +8122,7 @@ class _GrassBagShimmerTextState extends State<GrassBagShimmerText>
               text: widget.text,
               style: effectiveStyle,
               maxLines: widget.maxLines,
-              ellipsis: widget.overflow == TextOverflow.ellipsis ? '…' : null,
+              ellipsis: ellipsis,
               textDirection: textDirection,
               textScaler: textScaler,
               maxW: maxW,
@@ -8128,9 +8138,19 @@ class _GrassBagShimmerTextState extends State<GrassBagShimmerText>
                 size: size,
                 painter: _GrassBagShimmerTextPainter(
                   animation: _ctrl,
-                  textPainter: measureTp,
-                  baseColor: baseColor,
-                  hiColor: hiColor,
+                  resolvePainter: (rect, stepBucket) => _ensureShimmerPainter(
+                    rect: rect,
+                    stepBucket: stepBucket,
+                    text: widget.text,
+                    style: effectiveStyle,
+                    maxLines: widget.maxLines,
+                    ellipsis: ellipsis,
+                    textDirection: textDirection,
+                    textScaler: textScaler,
+                    maxW: maxW,
+                    baseColor: baseColor,
+                    hiColor: hiColor,
+                  ),
                 ),
               ),
             );
@@ -8142,6 +8162,8 @@ class _GrassBagShimmerTextState extends State<GrassBagShimmerText>
 
   TextPainter? _measureTp;
   String? _measureSig;
+  TextPainter? _shimmerTp;
+  String? _shimmerSig;
 
   TextPainter _ensureMeasurePainter({
     required String text,
@@ -8167,44 +8189,83 @@ class _GrassBagShimmerTextState extends State<GrassBagShimmerText>
     )..layout(maxWidth: maxW);
     return _measureTp!;
   }
+
+  TextPainter _ensureShimmerPainter({
+    required Rect rect,
+    required int stepBucket,
+    required String text,
+    required TextStyle style,
+    required int maxLines,
+    required String? ellipsis,
+    required TextDirection textDirection,
+    required TextScaler textScaler,
+    required double maxW,
+    required Color baseColor,
+    required Color hiColor,
+  }) {
+    final sig = '$_measureSig|$stepBucket|${baseColor.toARGB32()}|${hiColor.toARGB32()}|${rect.width.round()}';
+    if (_shimmerTp != null && _shimmerSig == sig) {
+      return _shimmerTp!;
+    }
+    final phase = stepBucket / 48.0;
+    final slide = -0.6 + phase * 2.2;
+    final fgPaint = Paint()
+      ..shader = LinearGradient(
+        begin: Alignment(slide - 0.55, 0),
+        end: Alignment(slide + 0.55, 0),
+        colors: [baseColor, hiColor, baseColor],
+        stops: const [0.0, 0.5, 1.0],
+      ).createShader(rect);
+    final shaderStyle = TextStyle(
+      inherit: style.inherit,
+      fontSize: style.fontSize,
+      fontWeight: style.fontWeight,
+      fontStyle: style.fontStyle,
+      letterSpacing: style.letterSpacing,
+      wordSpacing: style.wordSpacing,
+      textBaseline: style.textBaseline,
+      height: style.height,
+      leadingDistribution: style.leadingDistribution,
+      locale: style.locale,
+      fontFamily: style.fontFamily,
+      fontFamilyFallback: style.fontFamilyFallback,
+      fontFeatures: style.fontFeatures,
+      fontVariations: style.fontVariations,
+      decoration: style.decoration,
+      foreground: fgPaint,
+    );
+    _shimmerTp?.dispose();
+    _shimmerSig = sig;
+    _shimmerTp = TextPainter(
+      text: TextSpan(text: text, style: shaderStyle),
+      maxLines: maxLines,
+      ellipsis: ellipsis,
+      textDirection: textDirection,
+      textScaler: textScaler,
+    )..layout(maxWidth: maxW);
+    return _shimmerTp!;
+  }
 }
 
 class _GrassBagShimmerTextPainter extends CustomPainter {
   _GrassBagShimmerTextPainter({
     required this.animation,
-    required this.textPainter,
-    required this.baseColor,
-    required this.hiColor,
+    required this.resolvePainter,
   }) : super(repaint: animation);
 
   final Animation<double> animation;
-  final TextPainter textPainter;
-  final Color baseColor;
-  final Color hiColor;
-
-  final Paint _maskPaint = Paint()..blendMode = BlendMode.srcIn;
+  final TextPainter Function(Rect rect, int stepBucket) resolvePainter;
 
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    final slide = -0.6 + animation.value * 2.2;
-    _maskPaint.shader = LinearGradient(
-      begin: Alignment(slide - 0.55, 0),
-      end: Alignment(slide + 0.55, 0),
-      colors: [baseColor, hiColor, baseColor],
-      stops: const [0.0, 0.5, 1.0],
-    ).createShader(rect);
-    canvas.saveLayer(rect, Paint());
-    textPainter.paint(canvas, Offset.zero);
-    canvas.drawRect(rect, _maskPaint);
-    canvas.restore();
+    final stepBucket = (animation.value * 48.0).floor().clamp(0, 48);
+    final tp = resolvePainter(rect, stepBucket);
+    tp.paint(canvas, Offset.zero);
   }
 
   @override
   bool shouldRepaint(covariant _GrassBagShimmerTextPainter oldDelegate) =>
-      oldDelegate.textPainter != textPainter ||
-      oldDelegate.baseColor != baseColor ||
-      oldDelegate.hiColor != hiColor ||
       oldDelegate.animation != animation;
 }
 

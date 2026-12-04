@@ -1,0 +1,1243 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../state/app_state.dart';
+import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_theme.dart';
+import '../common/grassbag_sheets.dart';
+import '../settings/dsh_settings_sheets.dart';
+import '../web/official_web_page.dart';
+import 'sdui_extensions_page.dart';
+
+final Map<String, Uint8List?> _decodedPluginIconCache = <String, Uint8List?>{};
+
+Uint8List? _decodeRasterDataUrl(String? raw) {
+  if (raw == null || raw.isEmpty) return null;
+  if (_decodedPluginIconCache.containsKey(raw)) return _decodedPluginIconCache[raw];
+  Uint8List? result;
+  if (raw.startsWith('data:image/') && !raw.startsWith('data:image/svg')) {
+    final comma = raw.indexOf(',');
+    if (comma > 0 && raw.substring(0, comma).contains(';base64')) {
+      try {
+        final decoded = base64Decode(raw.substring(comma + 1).trim());
+        if (decoded.isNotEmpty) result = decoded;
+      } catch (_) {
+        result = null;
+      }
+    }
+  }
+  if (_decodedPluginIconCache.length > 120) _decodedPluginIconCache.clear();
+  _decodedPluginIconCache[raw] = result;
+  return result;
+}
+
+/// Renders a plugin's real `meta.icon` (base64 raster data URL) or crisp fallback squircle icon.
+class PluginIconAvatar extends StatelessWidget {
+  const PluginIconAvatar({
+    super.key,
+    required this.iconDataUrl,
+    required this.hasUi,
+    required this.official,
+    required this.enabled,
+    this.hasError = false,
+    this.size = 40,
+  });
+
+  final String? iconDataUrl;
+  final bool hasUi;
+  final bool official;
+  final bool enabled;
+  final bool hasError;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final bytes = _decodeRasterDataUrl(iconDataUrl);
+    if (bytes != null) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(size * 0.28),
+        child: Container(
+          width: size,
+          height: size,
+          color: t.fill2,
+          child: Image.memory(
+            bytes,
+            width: size,
+            height: size,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            errorBuilder: (_, __, ___) => _fallback(t),
+          ),
+        ),
+      );
+    }
+    return _fallback(t);
+  }
+
+  Widget _fallback(GrassBagTokens t) {
+    final color = hasError
+        ? t.err
+        : hasUi
+            ? t.primary
+            : (official ? (t.isDark ? const Color(0xFF7FA3F2) : const Color(0xFF425EA8)) : t.ok);
+    final icon = hasError
+        ? CupertinoIcons.exclamationmark_triangle_fill
+        : hasUi
+            ? CupertinoIcons.macwindow
+            : (official ? CupertinoIcons.cube_box_fill : CupertinoIcons.square_stack_3d_up_fill);
+    return GrassBagSquircleIcon(
+      icon: icon,
+      color: enabled ? color : t.text3,
+      size: size,
+      iconSize: size * 0.46,
+      filled: enabled && (hasUi || !official),
+    );
+  }
+}
+
+/// Matches ALL Schemastery settings namespaces belonging to a given plugin bundle
+/// (via `rows[].rowId`, `rows[].moduleName`, and `plugin.id`).
+List<DshSettingsNamespace> matchPluginNamespaces(
+  PluginItem plugin,
+  List<DshSettingsNamespace> allNamespaces,
+) {
+  if (allNamespaces.isEmpty) return const [];
+  final tokens = <String>{};
+  void addToken(String raw) {
+    final clean = raw.trim().toLowerCase();
+    if (clean.isEmpty) return;
+    tokens.add(clean);
+    final strippedScope = clean.replaceFirst(RegExp(r'^@[^/]+/'), '');
+    tokens.add(strippedScope);
+    final strippedDsh = strippedScope.replaceFirst(RegExp(r'^dsh-'), '');
+    if (strippedDsh.isNotEmpty) tokens.add(strippedDsh);
+    final slashBase = strippedDsh.split('/').first;
+    if (slashBase.isNotEmpty) tokens.add(slashBase);
+  }
+
+  addToken(plugin.id);
+  for (final row in plugin.rows) {
+    addToken(row.rowId);
+    addToken(row.moduleName);
+  }
+
+  final matched = <DshSettingsNamespace>[];
+  for (final ns in allNamespaces) {
+    final n = ns.ns.toLowerCase();
+    if (tokens.contains(n)) {
+      matched.add(ns);
+      continue;
+    }
+    final hit = tokens.any(
+      (tok) => tok.length >= 4 && (n == tok || n.startsWith('$tok-') || tok.endsWith('-$n')),
+    );
+    if (hit) matched.add(ns);
+  }
+  return matched;
+}
+
+/// Launches the interactive UI of a UI-bearing plugin via SDUI or deep-linked OfficialWebPage.
+void launchPluginInteractiveUi(
+  BuildContext context,
+  WidgetRef ref,
+  PluginItem plugin, {
+  String? preferredNavKind,
+  String? preferredNavTarget,
+}) {
+  final state = ref.read(appProvider);
+  final ctrl = ref.read(appProvider.notifier);
+
+  if (preferredNavKind == 'sdui' ||
+      (preferredNavKind == null && plugin.sduiViewIds.isNotEmpty && !plugin.hasClientUi)) {
+    Navigator.of(context).push(
+      GrassBagPageRoute<void>(builder: (_) => const SduiExtensionsPage()),
+    );
+    return;
+  }
+
+  if (!plugin.enabled) {
+    ctrl.showToast('请先启用「${plugin.name}」后再打开其交互界面', tone: ToastTone.warn);
+    return;
+  }
+
+  final navKind = preferredNavKind ??
+      (plugin.clientPanelIds.isNotEmpty ? 'panel' : 'plugin');
+  final navTarget = preferredNavTarget ??
+      (navKind == 'panel' && plugin.clientPanelIds.isNotEmpty
+          ? plugin.clientPanelIds.first
+          : (navKind == 'settings' && plugin.clientSettingsSectionIds.isNotEmpty
+              ? plugin.clientSettingsSectionIds.first
+              : plugin.id));
+
+  final title = navKind == 'panel'
+      ? plugin.name
+      : (navKind == 'settings' ? '${plugin.name} · 设置' : '${plugin.name} · 插件界面');
+
+  Navigator.of(context).push(
+    GrassBagPageRoute<void>(
+      builder: (_) => OfficialWebPage(
+        hostName: state.activeHost.name,
+        customTitle: title,
+        navKind: navKind,
+        navTarget: navTarget,
+      ),
+    ),
+  );
+}
+
+/// Desktop-DSH Parity Plugin Detail Page:
+/// - Real `meta.icon`, localized title/description, version, badges, switch, update & uninstall
+/// - Prominent Interactive UI launch card for `dsh.client` & SDUI plugins
+/// - Matched native Schemastery config namespaces
+/// - Per-component `RowsSection` with live `fiberPhase` status, diagnostics, and per-row toggles
+/// - Localized README Markdown viewer (`pluginManager/readBundleDetail`)
+/// - Available versions & in-place version switcher (`pluginManager/listVersions`)
+class PluginDetailPage extends ConsumerStatefulWidget {
+  const PluginDetailPage({
+    super.key,
+    required this.pluginId,
+    this.initialPlugin,
+  });
+
+  final String pluginId;
+  final PluginItem? initialPlugin;
+
+  @override
+  ConsumerState<PluginDetailPage> createState() => _PluginDetailPageState();
+}
+
+class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
+  PluginBundleDetail? _readme;
+  bool _loadingReadme = true;
+  List<String> _versions = const [];
+  bool _loadingVersions = false;
+  bool _versionsChecked = false;
+  bool _busyAction = false;
+  final Set<String> _busyRows = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadReadme());
+  }
+
+  Future<void> _loadReadme({bool refresh = false}) async {
+    setState(() => _loadingReadme = true);
+    final detail = await ref.read(appProvider.notifier).fetchPluginBundleDetail(
+          widget.pluginId,
+          refresh: refresh,
+        );
+    if (!mounted) return;
+    setState(() {
+      _readme = detail;
+      _loadingReadme = false;
+    });
+  }
+
+  Future<void> _loadVersions() async {
+    setState(() => _loadingVersions = true);
+    final list = await ref.read(appProvider.notifier).listPluginVersions(widget.pluginId);
+    if (!mounted) return;
+    setState(() {
+      _versions = list;
+      _loadingVersions = false;
+      _versionsChecked = true;
+    });
+  }
+
+  Future<void> _confirmUninstall(PluginItem plugin) async {
+    final confirmed = await showCupertinoDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => CupertinoAlertDialog(
+        title: const Text('卸载插件'),
+        content: Text('确定卸载「${plugin.name}」(${plugin.id})？'),
+        actions: [
+          CupertinoDialogAction(
+            onPressed: () => Navigator.of(dlgCtx).pop(false),
+            child: const Text('取消'),
+          ),
+          CupertinoDialogAction(
+            isDestructiveAction: true,
+            onPressed: () => Navigator.of(dlgCtx).pop(true),
+            child: const Text('卸载'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _busyAction = true);
+    await ref.read(appProvider.notifier).removePluginBundle(plugin.id);
+    if (!mounted) return;
+    setState(() => _busyAction = false);
+    if (!ref.read(appProvider).plugins.any((p) => p.id == plugin.id && p.installed)) {
+      Navigator.of(context).pop();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final slice = ref.watch(
+      appProvider.select(
+        (s) => (
+          plugin: s.plugins.where((p) => p.id == widget.pluginId).firstOrNull,
+          dshNamespaces: s.effectiveDshNamespaces,
+          glassTier: s.glassTier,
+          isLocalHost: s.activeHost.isLocal,
+          isConnected: s.connectionPhase == ConnectionPhase.connected,
+        ),
+      ),
+    );
+    final plugin = slice.plugin ?? widget.initialPlugin;
+    final ctrl = ref.read(appProvider.notifier);
+    final t = GrassBagTokens.of(context);
+    final topPad = MediaQuery.viewPaddingOf(context).top;
+    final botPad = MediaQuery.viewPaddingOf(context).bottom;
+    final isWide = MediaQuery.sizeOf(context).width >= 760;
+
+    if (plugin == null) {
+      return GrassBagGlassPage(
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: Stack(
+            children: [
+              Center(
+                child: Text('未找到插件 ${widget.pluginId}', style: TextStyle(color: t.text2)),
+              ),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: GrassBagUnifiedHeader(
+                  title: '插件详情',
+                  tier: slice.glassTier,
+                  onBack: () => Navigator.of(context).pop(),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final matchedNamespaces = matchPluginNamespaces(plugin, slice.dshNamespaces);
+    final failedRows = plugin.rows.where((r) => r.fiberPhase == 'failed').toList(growable: false);
+
+    return GrassBagGlassPage(
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        body: Stack(
+          children: [
+            Positioned.fill(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: isWide ? 740 : double.infinity),
+                  child: RefreshIndicator.adaptive(
+                    edgeOffset: topPad + 74,
+                    onRefresh: () async {
+                      await ctrl.refreshPluginsAndCordis(silent: true);
+                      await _loadReadme(refresh: true);
+                    },
+                    child: CustomScrollView(
+                      physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+                      slivers: [
+                        SliverPadding(
+                          padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 44 + botPad),
+                          sliver: SliverList.list(
+                            children: [
+                              // 1. Hero header card
+                              _buildHeroCard(context, plugin, slice.glassTier, t, ctrl),
+                              const SizedBox(height: 14),
+
+                              // 2. Bundle / Row Error Diagnostic Banner
+                              if (plugin.hasError || failedRows.isNotEmpty) ...[
+                                GrassBagStatusBanner(
+                                  tone: GrassBagBannerTone.error,
+                                  icon: CupertinoIcons.exclamationmark_octagon_fill,
+                                  title: plugin.errorCode != null
+                                      ? '插件状态异常 (${plugin.errorCode})'
+                                      : '${failedRows.length} 个组件运行失败',
+                                  message: plugin.errorDiagnostic ??
+                                      failedRows.map((r) => '${r.displayTitle}: ${r.diagnostic ?? 'failed'}').join('\n'),
+                                  borderRadius: 18,
+                                  padding: const EdgeInsets.all(12),
+                                ),
+                                const SizedBox(height: 14),
+                              ],
+
+                              // 3. Interactive UI Launch Card (for UI-bearing plugins!)
+                              if (plugin.hasInteractiveUi) ...[
+                                _buildInteractiveUiCard(context, plugin, slice.glassTier, slice.isLocalHost, t),
+                                const SizedBox(height: 14),
+                              ],
+
+                              // 4. Native Schemastery Configuration Namespaces
+                              if (matchedNamespaces.isNotEmpty) ...[
+                                GrassBagGroupedSection(
+                                  header: '原生参数配置 (${matchedNamespaces.length})',
+                                  dividerIndent: 56,
+                                  children: [
+                                    for (final ns in matchedNamespaces)
+                                      GrassBagListTile(
+                                        leading: GrassBagSquircleIcon(
+                                          icon: CupertinoIcons.slider_horizontal_3,
+                                          color: t.primary,
+                                          size: 32,
+                                          iconSize: 15,
+                                        ),
+                                        title: Text(ns.title, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                                        subtitle: Text(ns.ns, style: TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: t.text3)),
+                                        showChevron: true,
+                                        onTap: () => showDshNamespaceEditorSheet(context, ref, ns),
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 16),
+                              ],
+
+                              // 5. Component Rows (`RowsSection` — exact Desktop DSH parity!)
+                              if (plugin.rows.isNotEmpty) ...[
+                                GrassBagGroupedSection(
+                                  header: '包含组件与运行状态 (${plugin.rows.length})',
+                                  dividerIndent: 52,
+                                  children: [
+                                    for (final row in plugin.rows)
+                                      _buildComponentRowTile(row, slice.glassTier, t, ctrl),
+                                  ],
+                                ),
+                                const SizedBox(height: 16),
+                              ],
+
+                              // 6. Localized README / Documentation
+                              _buildReadmeSection(plugin, slice.glassTier, t),
+                              const SizedBox(height: 16),
+
+                              // 7. Versions & Updates
+                              if (plugin.installed && (plugin.updateKind != null || plugin.isThirdParty)) ...[
+                                _buildVersionsSection(plugin, slice.glassTier, t, ctrl),
+                                const SizedBox(height: 16),
+                              ],
+
+                              // 8. Package Source & Metadata
+                              _buildMetadataSection(plugin, t, ctrl),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: GrassBagUnifiedHeader(
+                title: plugin.name,
+                subtitle: plugin.version.isNotEmpty ? 'v${plugin.version}' : plugin.id,
+                tier: slice.glassTier,
+                onBack: () => Navigator.of(context).pop(),
+                trailing: GrassBagGlassCircleButton(
+                  icon: CupertinoIcons.refresh,
+                  tooltip: '刷新插件详情',
+                  tier: slice.glassTier,
+                  useOwnLayer: false,
+                  onTap: () async {
+                    await ctrl.refreshPluginsAndCordis(silent: true);
+                    await _loadReadme(refresh: true);
+                  },
+                ),
+              ),
+            ),
+            const GrassBagToastOverlay(bottomOffset: 28),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeroCard(
+    BuildContext context,
+    PluginItem plugin,
+    GrassBagGlassTier tier,
+    GrassBagTokens t,
+    GrassBagController ctrl,
+  ) {
+    return GrassBagCard(
+      borderRadius: 22,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              PluginIconAvatar(
+                iconDataUrl: plugin.iconDataUrl,
+                hasUi: plugin.hasInteractiveUi,
+                official: plugin.official,
+                enabled: plugin.enabled,
+                hasError: plugin.hasError,
+                size: 52,
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      plugin.name,
+                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: t.text, height: 1.2),
+                    ),
+                    const SizedBox(height: 4),
+                    GestureDetector(
+                      onTap: () {
+                        Clipboard.setData(ClipboardData(text: plugin.id));
+                        ctrl.showToast('已复制包名 ${plugin.id}');
+                      },
+                      child: Text(
+                        plugin.id,
+                        style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text3),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        if (plugin.version.isNotEmpty)
+                          _BadgeChip(label: 'v${plugin.version}', color: t.text2, bg: t.fill2),
+                        _BadgeChip(
+                          label: plugin.official ? '官方扩展' : '第三方插件',
+                          color: plugin.official ? t.primary : t.ok,
+                          bg: plugin.official ? t.primarySoft : t.okSoft,
+                        ),
+                        if (plugin.hasInteractiveUi)
+                          _BadgeChip(
+                            label: '有交互界面',
+                            color: t.dusk,
+                            bg: t.dusk.withValues(alpha: t.isDark ? 0.24 : 0.14),
+                          ),
+                        if (plugin.isManagementRequired)
+                          _BadgeChip(label: '核心管理保护', color: t.warn, bg: t.warnSoft)
+                        else if (!plugin.installed)
+                          _BadgeChip(label: '未安装（按需）', color: t.text2, bg: t.fill2)
+                        else
+                          _BadgeChip(
+                            label: plugin.enabled ? '已启用' : '已停用',
+                            color: plugin.enabled ? t.ok : t.text3,
+                            bg: plugin.enabled ? t.okSoft : t.fill2,
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (plugin.desc.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Text(
+              plugin.desc,
+              style: TextStyle(fontSize: 13.5, color: t.text2, height: 1.48),
+            ),
+          ],
+          const SizedBox(height: 14),
+          Divider(height: 0.6, color: t.sep),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              if (plugin.isOnDemandAvailable)
+                Expanded(
+                  child: GrassBagPrimaryGlassButton(
+                    label: _busyAction ? '正在安装…' : '立即安装此扩展',
+                    icon: CupertinoIcons.cloud_download_fill,
+                    height: 40,
+                    tier: tier,
+                    onTap: _busyAction
+                        ? null
+                        : () async {
+                            setState(() => _busyAction = true);
+                            await ctrl.installPluginWithLogs(plugin.installSpec ?? plugin.id);
+                            if (mounted) setState(() => _busyAction = false);
+                          },
+                  ),
+                )
+              else ...[
+                Expanded(
+                  child: Row(
+                    children: [
+                      Text(
+                        plugin.isManagementRequired
+                            ? '必选管理组件'
+                            : (plugin.enabled ? '插件已启用' : '插件已关闭'),
+                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
+                      ),
+                      const SizedBox(width: 10),
+                      if (!plugin.isManagementRequired)
+                        GrassBagGlassSwitch(
+                          value: plugin.enabled,
+                          tier: tier,
+                          onChanged: _busyAction
+                              ? null
+                              : (_) async {
+                                  setState(() => _busyAction = true);
+                                  await ctrl.togglePlugin(plugin.id);
+                                  if (mounted) setState(() => _busyAction = false);
+                                },
+                        ),
+                    ],
+                  ),
+                ),
+                if (plugin.updateKind != null || plugin.isThirdParty) ...[
+                  GrassBagSecondaryGlassButton(
+                    label: '更新',
+                    icon: CupertinoIcons.arrow_up_circle,
+                    height: 36,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    tier: tier,
+                    insideGlass: true,
+                    accentForeground: true,
+                    onTap: _busyAction
+                        ? null
+                        : () async {
+                            setState(() => _busyAction = true);
+                            await ctrl.updatePluginBundle(plugin.id);
+                            if (mounted) setState(() => _busyAction = false);
+                          },
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                if (plugin.removable)
+                  GrassBagSecondaryGlassButton(
+                    label: '卸载',
+                    icon: CupertinoIcons.trash,
+                    height: 36,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    tier: tier,
+                    insideGlass: true,
+                    onTap: _busyAction ? null : () => _confirmUninstall(plugin),
+                  ),
+              ],
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildInteractiveUiCard(
+    BuildContext context,
+    PluginItem plugin,
+    GrassBagGlassTier tier,
+    bool isLocalHost,
+    GrassBagTokens t,
+  ) {
+    final slotLabels = <String>[
+      if (plugin.sduiViewIds.isNotEmpty) 'SDUI 原生交互面板',
+      if (plugin.clientPanelIds.isNotEmpty) '侧边栏独立面板 (${plugin.clientPanelIds.join(', ')})',
+      if (plugin.clientSlots.contains('plugins.bundle.config') || plugin.clientSlots.contains('plugins.row.config'))
+        '插件内嵌配置页',
+      if (plugin.clientSettingsSectionIds.isNotEmpty) '设置页专属分区',
+      if (plugin.clientSlots.any((s) => s.startsWith('chat.') || s.startsWith('header.'))) '对话工作台增强 UI',
+    ];
+
+    return GrassBagCard(
+      borderRadius: 20,
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              GrassBagSquircleIcon(
+                icon: CupertinoIcons.macwindow,
+                color: t.primary,
+                size: 36,
+                iconSize: 18,
+                filled: true,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '插件交互界面',
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: t.text),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      slotLabels.isNotEmpty
+                          ? slotLabels.join(' · ')
+                          : '该插件包含 Web 客户端交互组件，可在手机端直接操作',
+                      style: TextStyle(fontSize: 12.5, color: t.text2, height: 1.35),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (plugin.sduiViewIds.isNotEmpty)
+                GrassBagPrimaryGlassButton(
+                  label: '打开原生面板 (SDUI)',
+                  icon: CupertinoIcons.sparkles,
+                  height: 38,
+                  tier: tier,
+                  onTap: () => launchPluginInteractiveUi(
+                    context,
+                    ref,
+                    plugin,
+                    preferredNavKind: 'sdui',
+                  ),
+                ),
+              if (plugin.clientPanelIds.isNotEmpty)
+                GrassBagPrimaryGlassButton(
+                  label: '打开独立面板',
+                  icon: CupertinoIcons.rectangle_on_rectangle_angled,
+                  height: 38,
+                  tier: tier,
+                  onTap: () => launchPluginInteractiveUi(
+                    context,
+                    ref,
+                    plugin,
+                    preferredNavKind: 'panel',
+                    preferredNavTarget: plugin.clientPanelIds.first,
+                  ),
+                ),
+              if (plugin.hasClientUi)
+                GrassBagSecondaryGlassButton(
+                  label: plugin.clientPanelIds.isEmpty ? '打开插件交互界面' : '打开插件 Web 详情与配置',
+                  icon: CupertinoIcons.globe,
+                  height: 38,
+                  tier: tier,
+                  insideGlass: true,
+                  accentForeground: true,
+                  onTap: () => launchPluginInteractiveUi(
+                    context,
+                    ref,
+                    plugin,
+                    preferredNavKind: 'plugin',
+                    preferredNavTarget: plugin.id,
+                  ),
+                ),
+              if (plugin.clientSettingsSectionIds.isNotEmpty)
+                GrassBagSecondaryGlassButton(
+                  label: '打开设置分区 (Web)',
+                  icon: CupertinoIcons.settings,
+                  height: 38,
+                  tier: tier,
+                  insideGlass: true,
+                  onTap: () => launchPluginInteractiveUi(
+                    context,
+                    ref,
+                    plugin,
+                    preferredNavKind: 'settings',
+                    preferredNavTarget: plugin.clientSettingsSectionIds.first,
+                  ),
+                ),
+            ],
+          ),
+          if (isLocalHost && plugin.hasClientUi) ...[
+            const SizedBox(height: 8),
+            Text(
+              '提示：本机引擎首次打开 Web 插件界面时将自动按需激活 WebUI，平时保持极速精简启动。',
+              style: TextStyle(fontSize: 11.5, color: t.text3),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildComponentRowTile(
+    PluginRowItem row,
+    GrassBagGlassTier tier,
+    GrassBagTokens t,
+    GrassBagController ctrl,
+  ) {
+    final (Color dotColor, String phaseLabel) = switch (row.fiberPhase) {
+      'active' => (t.ok, '运行中'),
+      'loading' => (t.primary, '加载中'),
+      'pending' => (t.warn, '待启动'),
+      'failed' => (t.err, '失败'),
+      'unloading' => (t.warn, '卸载中'),
+      _ => (row.enabled ? t.text3 : t.text3, row.enabled ? '就绪' : '已停用'),
+    };
+    final busy = row.entryId != null && _busyRows.contains(row.entryId);
+
+    return GrassBagListTile(
+      leading: Container(
+        width: 10,
+        height: 10,
+        margin: const EdgeInsets.only(left: 6),
+        decoration: BoxDecoration(
+          color: dotColor,
+          shape: BoxShape.circle,
+        ),
+      ),
+      title: Row(
+        children: [
+          Flexible(
+            child: Text(
+              row.displayTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
+            ),
+          ),
+          const SizedBox(width: 6),
+          _BadgeChip(label: phaseLabel, color: dotColor, bg: dotColor.withValues(alpha: 0.14)),
+        ],
+      ),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (row.moduleName.isNotEmpty)
+            Text(
+              row.moduleName,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: t.text3),
+            ),
+          if (row.desc.isNotEmpty)
+            Text(row.desc, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: t.text2)),
+          if (row.diagnostic != null && row.diagnostic!.trim().isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                row.diagnostic!.trim(),
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11.5, color: t.err),
+              ),
+            ),
+        ],
+      ),
+      trailing: row.canToggle
+          ? GrassBagGlassSwitch(
+              value: row.enabled,
+              tier: tier,
+              onChanged: busy
+                  ? null
+                  : (next) async {
+                      final eid = row.entryId!;
+                      setState(() => _busyRows.add(eid));
+                      await ctrl.togglePluginRow(eid, next);
+                      if (mounted) setState(() => _busyRows.remove(eid));
+                    },
+            )
+          : null,
+    );
+  }
+
+  Widget _buildReadmeSection(PluginItem plugin, GrassBagGlassTier tier, GrassBagTokens t) {
+    return GrassBagCard(
+      borderRadius: 20,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(CupertinoIcons.doc_text_fill, size: 16, color: t.primary),
+              const SizedBox(width: 8),
+              Text(
+                '插件说明文档',
+                style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: t.text),
+              ),
+              const Spacer(),
+              if (!_loadingReadme)
+                CupertinoButton(
+                  padding: EdgeInsets.zero,
+                  minimumSize: const Size(24, 24),
+                  onPressed: () => _loadReadme(refresh: true),
+                  child: Text('刷新文档', style: TextStyle(fontSize: 12, color: t.primary)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (_loadingReadme)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 20),
+              child: Center(child: CupertinoActivityIndicator()),
+            )
+          else if (_readme != null && _readme!.hasMarkdown)
+            PluginReadmeMarkdownView(markdown: _readme!.markdown)
+          else
+            Text(
+              '该插件包未提供 README 详情文档。',
+              style: TextStyle(fontSize: 13, color: t.text3),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVersionsSection(
+    PluginItem plugin,
+    GrassBagGlassTier tier,
+    GrassBagTokens t,
+    GrassBagController ctrl,
+  ) {
+    return GrassBagCard(
+      borderRadius: 20,
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(CupertinoIcons.tag_fill, size: 15, color: t.primary),
+              const SizedBox(width: 8),
+              Text(
+                '版本与更新',
+                style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: t.text),
+              ),
+              const Spacer(),
+              GrassBagSecondaryGlassButton(
+                label: _loadingVersions ? '查询中…' : '检查可用版本',
+                height: 30,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                tier: tier,
+                insideGlass: true,
+                accentForeground: true,
+                onTap: _loadingVersions ? null : _loadVersions,
+              ),
+            ],
+          ),
+          if (_versionsChecked) ...[
+            const SizedBox(height: 10),
+            if (_versions.isEmpty)
+              Text('未在当前仓库查到更多历史版本。', style: TextStyle(fontSize: 12.5, color: t.text3))
+            else
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final v in _versions.take(12))
+                    GestureDetector(
+                      onTap: _busyAction || v == plugin.version
+                          ? null
+                          : () async {
+                              setState(() => _busyAction = true);
+                              await ctrl.updatePluginBundle(plugin.id, version: v);
+                              if (mounted) setState(() => _busyAction = false);
+                            },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: v == plugin.version ? t.primary : t.fill2,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          v == plugin.version ? 'v$v (当前)' : 'v$v',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontFamily: 'monospace',
+                            fontWeight: FontWeight.w600,
+                            color: v == plugin.version ? Colors.white : t.text,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMetadataSection(PluginItem plugin, GrassBagTokens t, GrassBagController ctrl) {
+    final rows = <(String, String)>[
+      ('包名', plugin.id),
+      if (plugin.version.isNotEmpty) ('版本', 'v${plugin.version}'),
+      ('可用性', plugin.availability),
+      if (plugin.source != null && plugin.source!.isNotEmpty) ('来源', plugin.source!),
+      if (plugin.updateKind != null && plugin.updateKind!.isNotEmpty) ('更新方式', plugin.updateKind!),
+      if (plugin.clientPlatform != null) ('前端界面平台', plugin.clientPlatform!),
+      if (plugin.clientSlots.isNotEmpty) ('挂载 UI 插槽', plugin.clientSlots.join(', ')),
+      if (plugin.overrides.isNotEmpty) ('覆盖模块', plugin.overrides.join(', ')),
+    ];
+
+    return GrassBagGroupedSection(
+      header: '包元信息',
+      children: [
+        for (final item in rows)
+          GrassBagListTile(
+            title: Text(item.$1, style: TextStyle(fontSize: 13.5, color: t.text2)),
+            trailing: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 210),
+              child: Text(
+                item.$2,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.right,
+                style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text),
+              ),
+            ),
+            onTap: () {
+              Clipboard.setData(ClipboardData(text: item.$2));
+              ctrl.showToast('已复制 ${item.$1}');
+            },
+          ),
+      ],
+    );
+  }
+}
+
+class _BadgeChip extends StatelessWidget {
+  const _BadgeChip({
+    required this.label,
+    required this.color,
+    required this.bg,
+  });
+
+  final String label;
+  final Color color;
+  final Color bg;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(7),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: color),
+      ),
+    );
+  }
+}
+
+/// Crisp, dependency-free Markdown viewer tailored for Plugin README & Market Detail docs.
+class PluginReadmeMarkdownView extends StatelessWidget {
+  const PluginReadmeMarkdownView({super.key, required this.markdown});
+
+  final String markdown;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final lines = markdown.replaceAll('\r\n', '\n').split('\n');
+    final blocks = <Widget>[];
+
+    int i = 0;
+    while (i < lines.length) {
+      final raw = lines[i];
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) {
+        i++;
+        continue;
+      }
+
+      // Fenced code block
+      if (trimmed.startsWith('```')) {
+        final codeLines = <String>[];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          codeLines.add(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        final codeText = codeLines.join('\n');
+        blocks.add(
+          Container(
+            width: double.infinity,
+            margin: const EdgeInsets.symmetric(vertical: 6),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: t.codeBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: t.sep, width: 0.6),
+            ),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: SelectableText(
+                codeText,
+                style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text, height: 1.45),
+              ),
+            ),
+          ),
+        );
+        continue;
+      }
+
+      // Headings
+      final hMatch = RegExp(r'^(#{1,4})\s+(.+)$').firstMatch(trimmed);
+      if (hMatch != null) {
+        final level = hMatch.group(1)!.length;
+        final text = hMatch.group(2)!.trim();
+        final size = switch (level) {
+          1 => 17.5,
+          2 => 15.5,
+          3 => 14.2,
+          _ => 13.5,
+        };
+        blocks.add(
+          Padding(
+            padding: EdgeInsets.only(top: blocks.isEmpty ? 0 : 12, bottom: 4),
+            child: Text(
+              text,
+              style: TextStyle(fontSize: size, fontWeight: FontWeight.w700, color: t.text, height: 1.3),
+            ),
+          ),
+        );
+        i++;
+        continue;
+      }
+
+      // Horizontal rule
+      if (RegExp(r'^(-{3,}|\*{3,}|_{3,})$').hasMatch(trimmed)) {
+        blocks.add(Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Divider(height: 0.6, color: t.sep),
+        ));
+        i++;
+        continue;
+      }
+
+      // Blockquote
+      if (trimmed.startsWith('>')) {
+        final quoteLines = <String>[];
+        while (i < lines.length && lines[i].trim().startsWith('>')) {
+          quoteLines.add(lines[i].trim().replaceFirst(RegExp(r'^>\s?'), ''));
+          i++;
+        }
+        blocks.add(
+          Container(
+            margin: const EdgeInsets.symmetric(vertical: 5),
+            padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+            decoration: BoxDecoration(
+              color: t.fill1,
+              border: Border(left: BorderSide(color: t.primary, width: 3)),
+              borderRadius: const BorderRadius.only(
+                topRight: Radius.circular(8),
+                bottomRight: Radius.circular(8),
+              ),
+            ),
+            child: Text(
+              quoteLines.join('\n'),
+              style: TextStyle(fontSize: 13, color: t.text2, height: 1.45),
+            ),
+          ),
+        );
+        continue;
+      }
+
+      // Bullet / numbered list
+      final listMatch = RegExp(r'^([-*+]|\d+\.)\s+(.+)$').firstMatch(trimmed);
+      if (listMatch != null) {
+        final marker = listMatch.group(1)!;
+        final itemText = listMatch.group(2)!;
+        blocks.add(
+          Padding(
+            padding: const EdgeInsets.only(left: 4, top: 2, bottom: 2),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  marker.endsWith('.') ? '$marker ' : '• ',
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: t.primary, height: 1.45),
+                ),
+                Expanded(child: _buildInlineRichText(itemText, t)),
+              ],
+            ),
+          ),
+        );
+        i++;
+        continue;
+      }
+
+      // Paragraph
+      final para = <String>[trimmed];
+      i++;
+      while (i < lines.length) {
+        final next = lines[i].trim();
+        if (next.isEmpty ||
+            next.startsWith('#') ||
+            next.startsWith('```') ||
+            next.startsWith('>') ||
+            RegExp(r'^([-*+]|\d+\.)\s+').hasMatch(next)) {
+          break;
+        }
+        para.add(next);
+        i++;
+      }
+      blocks.add(
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: _buildInlineRichText(para.join(' '), t),
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: blocks,
+    );
+  }
+
+  Widget _buildInlineRichText(String text, GrassBagTokens t) {
+    final spans = <InlineSpan>[];
+    final tokenRe = RegExp(r'`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\(([^)]+)\)');
+    int cursor = 0;
+    for (final m in tokenRe.allMatches(text)) {
+      if (m.start > cursor) {
+        spans.add(TextSpan(text: text.substring(cursor, m.start)));
+      }
+      if (m.group(1) != null) {
+        spans.add(
+          TextSpan(
+            text: ' ${m.group(1)!} ',
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 12,
+              backgroundColor: t.fill2,
+              color: t.primary,
+            ),
+          ),
+        );
+      } else if (m.group(2) != null) {
+        spans.add(
+          TextSpan(
+            text: m.group(2)!,
+            style: TextStyle(fontWeight: FontWeight.w700, color: t.text),
+          ),
+        );
+      } else if (m.group(3) != null) {
+        spans.add(
+          TextSpan(
+            text: m.group(3)!,
+            style: TextStyle(color: t.primary, decoration: TextDecoration.underline),
+          ),
+        );
+      }
+      cursor = m.end;
+    }
+    if (cursor < text.length) {
+      spans.add(TextSpan(text: text.substring(cursor)));
+    }
+    return SelectableText.rich(
+      TextSpan(
+        style: TextStyle(fontSize: 13.5, color: t.text2, height: 1.5),
+        children: spans,
+      ),
+    );
+  }
+}

@@ -967,8 +967,14 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                           ? t.primary
                           : switch (fKind) {
                               PreviewFileKind.rasterImage || PreviewFileKind.svg => t.ok,
-                              PreviewFileKind.markdown => t.primary,
-                              PreviewFileKind.json || PreviewFileKind.csv => t.warn,
+                              PreviewFileKind.markdown || PreviewFileKind.html => t.primary,
+                              PreviewFileKind.archive => t.warn,
+                              PreviewFileKind.office || PreviewFileKind.pdf => t.err,
+                              PreviewFileKind.audio || PreviewFileKind.video => t.primaryHi,
+                              PreviewFileKind.json ||
+                              PreviewFileKind.csv ||
+                              PreviewFileKind.xml =>
+                                t.warn,
                               PreviewFileKind.binary => t.text3,
                               _ => t.dusk,
                             };
@@ -992,8 +998,11 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
-                        trailing: nodeDiff != null
-                            ? GrassBagFresnelGlassSurface(
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (nodeDiff != null) ...[
+                              GrassBagFresnelGlassSurface(
                                 isPill: true,
                                 innerWell: true,
                                 tintColor: nodeDiff.summary == '新增'
@@ -1015,8 +1024,41 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                         : (nodeDiff.summary == '已删除' ? t.err : t.warn),
                                   ),
                                 ),
-                              )
-                            : null,
+                              ),
+                              const SizedBox(width: 4),
+                            ],
+                            if (!node.isDir)
+                              Tooltip(
+                                message: '引用到输入框',
+                                child: GrassBagSpringTap(
+                                  pressedScale: 0.88,
+                                  enablePointerGlow: false,
+                                  haptic: true,
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    ref
+                                        .read(appProvider.notifier)
+                                        .insertComposerReference(node.path);
+                                    if (MediaQuery.sizeOf(context).width < 840 &&
+                                        Navigator.of(context).canPop()) {
+                                      Navigator.of(context).pop();
+                                    }
+                                  },
+                                  child: SizedBox(
+                                    width: 30,
+                                    height: 30,
+                                    child: Center(
+                                      child: Icon(
+                                        CupertinoIcons.at,
+                                        size: 14,
+                                        color: t.primary,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
                         showChevron: true,
                         onTap: () {
                           if (node.isDir) {

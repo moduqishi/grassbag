@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { isPlainObject } from './http-util.js';
 import { extractFailureInfo } from './normalizer.js';
+import { InboxSpliceTracker, extractQueueFromInboxProjection, readLiveAgentInbox } from './inbox-queue.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 
 const DEFAULT_REPLAY_CAPACITY = 2000;
 const DEFAULT_REPLAY_MAX_BYTES = 4 * 1024 * 1024;
 const DEFAULT_DURABLE_REPLAY_MAX_BYTES = 2 * 1024 * 1024;
-const DEFAULT_COALESCE_MS = 35;
+const DEFAULT_COALESCE_MS = 16;
 const HEARTBEAT_MS = 20000;
 const MAX_CHANNELS_PER_CLIENT = 64;
 
@@ -104,6 +105,7 @@ export class StreamHub {
     gateway,
     normalizer,
     logger,
+    ctx,
     replayCapacity = DEFAULT_REPLAY_CAPACITY,
     durableReplayMaxBytes = DEFAULT_DURABLE_REPLAY_MAX_BYTES,
   } = {}) {
@@ -111,6 +113,7 @@ export class StreamHub {
     this.gateway = gateway;
     this.normalizer = normalizer;
     this.logger = logger;
+    this.ctx = ctx ?? null;
     this.replayCapacity = replayCapacity;
     this.durableReplayMaxBytes = durableReplayMaxBytes;
 
@@ -126,7 +129,9 @@ export class StreamHub {
 
     this.clients = new Map(); // clientId -> ClientState
     this.upstreamStreams = new Map(); // channel -> { subscribers: Set<clientId>, abort: AbortController }
-    this.activeTurns = new Map(); // sessionId -> active server turnId (e.g. 'turn-1')
+    this.activeTurns = new Map(); // sessionId -> active server turnId (e.g. 'turn-1' or 'steer-<msgId>')
+    this.activeTurnHasInput = new Set(); // sessionId whose active turn already has a prompt/steps/text
+    this.sessionInboxTrackers = new Map(); // sessionId -> InboxSpliceTracker
     this.pendingTurnEndTimers = new Map(); // sessionId -> fallback timer handle
     this.tornDownChannels = new Set(); // channels whose upstream closed after idle grace (must force client resync)
     this.pendingInteractions = new Map(); // interactionId -> { id, kind, event, eventId, gatewayClientId, sessionId, payload, createdAt }
@@ -552,6 +557,7 @@ export class StreamHub {
             type === 'turn.cancelled' ||
             type === 'turn.error' ||
             type === 'session.event' ||
+            type === 'queue.updated' ||
             type === 'projection.updated')
         ) {
           // Invalidate cached initial turn.snapshot once newer durable session frames arrive
@@ -958,11 +964,37 @@ export class StreamHub {
           if (channel.startsWith('session:')) {
             const sid = channel.slice(8);
             this.activeTurns.delete(sid);
+            this.activeTurnHasInput.delete(sid);
+            this.sessionInboxTrackers.delete(sid);
             this.normalizer?.clearSessionStat(sid);
           }
         }
       }
     })();
+  }
+
+  _getInboxTracker(sessionId) {
+    let tracker = this.sessionInboxTrackers.get(sessionId);
+    if (!tracker) {
+      tracker = new InboxSpliceTracker();
+      this.sessionInboxTrackers.set(sessionId, tracker);
+    }
+    return tracker;
+  }
+
+  _resolveSessionQueue(sessionId, fallbackProjections = null) {
+    const tracker = this._getInboxTracker(sessionId);
+    const liveInbox = readLiveAgentInbox(this.ctx, sessionId);
+    if (liveInbox) {
+      tracker.resetFromProjection(liveInbox);
+      return tracker.getQueue();
+    }
+    const projInbox = fallbackProjections?.values?.inbox ?? fallbackProjections?.inbox ?? null;
+    if (projInbox) {
+      tracker.resetFromProjection(projInbox);
+      return tracker.getQueue();
+    }
+    return tracker.hasObservedInbox ? tracker.getQueue() : null;
   }
 
   _forwardUpstreamStreamItem(prefix, targetId, channel, item) {
@@ -1027,6 +1059,7 @@ export class StreamHub {
       const activeTid = this.activeTurns.get(targetId);
       if (frame?.type === 'chunk' && frame.chunk) {
         const inner = frame.chunk;
+        if (activeTid) this.activeTurnHasInput.add(targetId);
         const activity = this.normalizer?.observeStreamChunk(targetId, inner);
         this.publish(channel, 'turn.delta', {
           sessionId: targetId,
@@ -1035,9 +1068,8 @@ export class StreamHub {
           ...(activity ? { activity } : {}),
         }, { isDelta: true });
       } else if (frame?.type === 'start') {
-        const tid = (activeTid && !activeTid.startsWith('turn-'))
-          ? activeTid
-          : (frame.turn !== undefined ? `turn-${frame.turn}` : activeTid);
+        // Never overwrite an active turnId (especially a mid-turn `steer-*` turnId) with `turn-N`.
+        const tid = activeTid || (frame.turn !== undefined ? `turn-${frame.turn}` : undefined);
         if (tid) this.activeTurns.set(targetId, tid);
         this.normalizer?.observeStreamChunk(targetId, { type: 'step/start' });
         this.publish(channel, 'turn.delta', {
@@ -1056,6 +1088,7 @@ export class StreamHub {
     }
     if (kind === 'text-chunks' || kind === 'reasoning-chunks' || kind === 'tool-call-chunks' || kind === 'chunk') {
       const activeTid = this.activeTurns.get(targetId);
+      if (activeTid) this.activeTurnHasInput.add(targetId);
       const activity = this.normalizer?.observeStreamChunk(targetId, item);
       this.publish(channel, 'turn.delta', {
         sessionId: targetId,
@@ -1067,17 +1100,27 @@ export class StreamHub {
     }
     if (kind === 'snapshot') {
       const rawRecords = item.records ?? item.events ?? item.history ?? [];
+      const tracker = this._getInboxTracker(targetId);
+      tracker.resetFromEvents(rawRecords);
       const turns = this.normalizer?.normalizeEvents(targetId, rawRecords) ?? [];
       const last = turns.length > 0 ? turns[turns.length - 1] : null;
       if (last && last.status === 'streaming' && last.turnId) {
         this.activeTurns.set(targetId, last.turnId);
+        if (last.userMessage || (last.steps && last.steps.length > 0) || last.assistantText) {
+          this.activeTurnHasInput.add(targetId);
+        } else {
+          this.activeTurnHasInput.delete(targetId);
+        }
       } else {
         this.activeTurns.delete(targetId);
+        this.activeTurnHasInput.delete(targetId);
       }
+      const queue = this._resolveSessionQueue(targetId, item.projections ?? null);
       this.publish(channel, 'turn.snapshot', {
         sessionId: targetId,
         turns,
         projections: item.projections ?? {},
+        ...(queue !== null ? { queue } : {}),
         rawRevision: item.revision ?? item.cursor ?? null,
       });
       return;
@@ -1085,11 +1128,24 @@ export class StreamHub {
     if (kind === 'event' && item.event) {
       const ev = item.event;
       const eventSeq = typeof ev.seq === 'number' ? ev.seq : undefined;
+      if (ev.type === 'agent/inbox/spliced') {
+        const tracker = this._getInboxTracker(targetId);
+        tracker.applyEvent(ev);
+        const liveInbox = readLiveAgentInbox(this.ctx, targetId);
+        if (liveInbox) tracker.resetFromProjection(liveInbox);
+        this.publish(channel, 'queue.updated', {
+          sessionId: targetId,
+          queue: tracker.getQueue(),
+          ...(eventSeq !== undefined ? { eventSeq } : {}),
+        });
+        return;
+      }
       if (ev.type === 'turn/start' || ev.type === 'turn_start') {
         this._clearPendingTurnEndTimer(targetId);
         const turnId = ev.data?.turnId ||
           (ev.data?.turn !== undefined ? `turn-${ev.data.turn}` : (ev.id || `turn-${ev.seq ?? Date.now()}`));
         this.activeTurns.set(targetId, turnId);
+        this.activeTurnHasInput.delete(targetId);
         try {
           this._onTurnStarted?.({ sessionId: targetId, turnId });
         } catch (err) {
@@ -1105,8 +1161,12 @@ export class StreamHub {
       }
       if (ev.type === 'turn/end' || ev.type === 'turn_end') {
         this._clearPendingTurnEndTimer(targetId);
-        const turnId = ev.data?.turnId || (ev.data?.turn !== undefined ? `turn-${ev.data.turn}` : this.activeTurns.get(targetId));
+        const currentActive = this.activeTurns.get(targetId);
+        const turnId = (currentActive && currentActive.startsWith('steer-'))
+          ? currentActive
+          : (ev.data?.turnId || (ev.data?.turn !== undefined ? `turn-${ev.data.turn}` : currentActive));
         this.activeTurns.delete(targetId);
+        this.activeTurnHasInput.delete(targetId);
         const failCtx = this.normalizer?.getSessionFailureContext?.(targetId) ?? null;
         this.normalizer?.clearSessionStat(targetId);
         const fail = extractFailureInfo(ev.data?.reason, ev.data ?? ev, failCtx);
@@ -1129,10 +1189,34 @@ export class StreamHub {
         return;
       }
       const activeTurnId = this.activeTurns.get(targetId) ?? null;
+      const isUserEvent = ev.type === 'user/message' ||
+        ev.type === 'user_message' ||
+        (ev.type === 'message' && ev.data?.role === 'user');
+      let effectiveTurnId = activeTurnId;
+      let isMidTurnSteer = false;
+      if (isUserEvent) {
+        const msg = ev.data?.message && typeof ev.data.message === 'object' ? ev.data.message : ev.data;
+        const msgId = String(msg?.id || ev.id || '');
+        if (activeTurnId && this.activeTurnHasInput.has(targetId)) {
+          isMidTurnSteer = true;
+          effectiveTurnId = ev.turnId || (msgId ? `steer-${msgId}` : `steer-${eventSeq ?? Date.now()}`);
+        }
+      }
       const deltaTurns = this.normalizer?.normalizeEvents(targetId, [ev], {
         incremental: true,
-        activeTurnId,
+        activeTurnId: effectiveTurnId,
+        isSteer: isMidTurnSteer,
       }) ?? [];
+      if (isUserEvent && deltaTurns.length > 0 && deltaTurns[0]?.userMessage) {
+        const msgId = deltaTurns[0].userMessage.id;
+        this._getInboxTracker(targetId).consumeClaimedNextStep(msgId);
+        if (isMidTurnSteer && deltaTurns[0].turnId) {
+          this.activeTurns.set(targetId, deltaTurns[0].turnId);
+        }
+        this.activeTurnHasInput.add(targetId);
+      } else if (deltaTurns.length > 0 && ((deltaTurns[0].steps?.length ?? 0) > 0 || deltaTurns[0].assistantText)) {
+        if (activeTurnId) this.activeTurnHasInput.add(targetId);
+      }
       // When normalizedTurn is produced, avoid duplicating massive raw tool outputs/base64 payloads over WS;
       // retain full `raw: ev` for non-normalized events (e.g. `todo/write`, `goal/*`).
       const wireRaw = deltaTurns.length > 0
@@ -1147,17 +1231,28 @@ export class StreamHub {
       return;
     }
     if (kind === 'projections' || kind === 'projection') {
+      const proj = item.projections ?? item.data ?? item;
+      const projInbox = proj?.values?.inbox ?? proj?.inbox ?? null;
+      const queue = projInbox ? extractQueueFromInboxProjection(projInbox) : null;
+      if (projInbox) {
+        this._getInboxTracker(targetId).resetFromProjection(projInbox);
+      }
       this.publish(channel, 'projection.updated', {
         sessionId: targetId,
-        projections: item.projections ?? item.data ?? item,
+        projections: proj,
+        ...(queue !== null ? { queue } : {}),
       });
       return;
     }
     if (kind === 'turn/end' || kind === 'turn_end' || item?.event?.type === 'turn/end' || item?.event?.type === 'turn_end') {
       this._clearPendingTurnEndTimer(targetId);
       const evData = item?.event?.data ?? item?.data ?? item;
-      const turnId = evData?.turnId || (evData?.turn !== undefined ? `turn-${evData.turn}` : this.activeTurns.get(targetId));
+      const currentActive = this.activeTurns.get(targetId);
+      const turnId = (currentActive && currentActive.startsWith('steer-'))
+        ? currentActive
+        : (evData?.turnId || (evData?.turn !== undefined ? `turn-${evData.turn}` : currentActive));
       this.activeTurns.delete(targetId);
+      this.activeTurnHasInput.delete(targetId);
       const failCtx = this.normalizer?.getSessionFailureContext?.(targetId) ?? null;
       this.normalizer?.clearSessionStat(targetId);
       const fail = extractFailureInfo(evData?.reason, evData, failCtx);
@@ -1384,10 +1479,16 @@ function mapHostEmitEvent(event, args) {
   if (event.startsWith('plugin-manager/')) {
     const suffix = event.slice('plugin-manager/'.length);
     const reqId = args[0]?.requestId;
-    if (reqId && (suffix === 'install-log' || suffix === 'install-state')) {
-      return { channel: `install:${reqId}`, type: `install.${suffix.replace('install-', '')}`, data: args[0] };
+    if (reqId && (suffix === 'install-log' || suffix === 'install-state' || suffix === 'update-state')) {
+      const normalizedType = suffix === 'update-state'
+        ? 'install.state'
+        : `install.${suffix.replace('install-', '')}`;
+      return { channel: `install:${reqId}`, type: normalizedType, data: args[0] };
     }
     return { channel: 'host', type: `plugins.${suffix}`, data: { args } };
+  }
+  if (event === 'plugin-market/changed') {
+    return { channel: 'host', type: 'plugins.market_changed', data: { args } };
   }
   if (event.startsWith('deepseek-account/')) {
     return { channel: 'host', type: 'auth.notice', data: { event, args } };

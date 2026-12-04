@@ -605,10 +605,26 @@ class TurnStreamReducer {
             if (!alreadyPresent) {
               parsed.add(pendingOpt);
             } else {
-              // Preserve the optimistic turn's stableKey so TurnView & _AssistantBody
-              // never unmount/remount or replay typewriter from char 0 mid-stream!
+              // Preserve the optimistic turn's stableKey, steps metadata, user photo bytes, and
+              // live streaming progress so TurnView & _AssistantBody never remount or regress!
+              final enrichedSteps = _preserveStepDurations(pendingOpt.steps, lastSnap.steps);
+              final keepStreaming = pendingOpt.isStreaming &&
+                  !lastSnap.isStreaming &&
+                  lastSnap.usage == null &&
+                  lastSnap.deliverables.isEmpty &&
+                  lastSnap.status == 'completed' &&
+                  lastSnap.assistantText.length <= pendingOpt.assistantText.length &&
+                  enrichedSteps.length <= pendingOpt.steps.length;
               parsed[parsed.length - 1] = lastSnap.copyWith(
                 stableKey: pendingOpt.stableKey,
+                status: keepStreaming ? 'streaming' : lastSnap.status,
+                assistantText: (keepStreaming &&
+                        pendingOpt.assistantText.length > lastSnap.assistantText.length)
+                    ? pendingOpt.assistantText
+                    : lastSnap.assistantText,
+                steps: (keepStreaming && pendingOpt.steps.length > enrichedSteps.length)
+                    ? pendingOpt.steps
+                    : enrichedSteps,
                 userMessage: _mergeUserMessages(pendingOpt.userMessage, lastSnap.userMessage),
               );
             }
@@ -721,7 +737,8 @@ class TurnStreamReducer {
         final rawData = rawObj['data'] is Map<String, dynamic>
             ? rawObj['data'] as Map<String, dynamic>
             : data;
-        final endTurnId = (data['turnId'] ?? rawData['turnId'])?.toString();
+        final rawEndTurnId = (data['turnId'] ?? rawData['turnId'])?.toString();
+        String? endTurnId = rawEndTurnId;
         final rawReasonPre = rawData['reason'] ?? data['reason'] ?? data['status'] ?? 'completed';
         final reasonPre = rawReasonPre is Map<String, dynamic>
             ? (rawReasonPre['kind'] ?? rawReasonPre['status'] ?? 'completed').toString()
@@ -734,10 +751,16 @@ class TurnStreamReducer {
         if (endTurnId != null && endTurnId.isNotEmpty) {
           final matchedIdx = _turns.indexWhere((t) => t.turnId == endTurnId);
           if (_turns.isNotEmpty && _turns.last.isStreaming && _turns.last.turnId != endTurnId) {
-            // Ignore stale completion for an unknown older turn OR an already-cancelled
-            // interrupted turn while a newer streaming/interrupt turn is active at the tail!
-            if ((matchedIdx < 0 && !_turns.last.turnId.startsWith('client-turn-')) ||
+            if (_turns.last.isSteer &&
+                matchedIdx >= 0 &&
+                matchedIdx < _turns.length - 1 &&
+                _turns[matchedIdx].status == 'completed') {
+              // Parent turn's `turn/end` closing an active mid-turn steer segment!
+              endTurnId = _turns.last.turnId;
+            } else if ((matchedIdx < 0 && !_turns.last.turnId.startsWith('client-turn-')) ||
                 (matchedIdx >= 0 && matchedIdx < _turns.length - 1 && !_turns[matchedIdx].isStreaming)) {
+              // Ignore stale completion for an unknown older turn OR an already-cancelled
+              // interrupted turn while a newer streaming/interrupt turn is active at the tail!
               return false;
             }
           } else if (matchedIdx < 0 &&
@@ -925,9 +948,25 @@ class TurnStreamReducer {
       }
       if (cType == 'turn/start') {
         _flushBuffers();
-        final tid = rawChunk['turn'] != null
-            ? 'turn-${rawChunk['turn']}'
-            : (data['turnId']?.toString() ?? 'turn-$fallbackIdSeq');
+        final explicitDataTid = data['turnId']?.toString();
+        final tid = (explicitDataTid != null && explicitDataTid.startsWith('steer-'))
+            ? explicitDataTid
+            : (rawChunk['turn'] != null
+                ? 'turn-${rawChunk['turn']}'
+                : (explicitDataTid ?? 'turn-$fallbackIdSeq'));
+        if (_turns.isNotEmpty &&
+            _turns.last.isStreaming &&
+            _turns.last.isSteer &&
+            !tid.startsWith('steer-')) {
+          // Mid-turn steer step start carrying parent turn's `turn-N`: keep streaming under `steer-*`!
+          final prev = _turns.last;
+          _turns[_turns.length - 1] = prev.copyWith(
+            seqEnd: eventSeq > prev.seqEnd ? eventSeq : prev.seqEnd,
+          );
+          _invalidateCache();
+          changed = true;
+          continue;
+        }
         final existingIdx = _turns.indexWhere((t) => t.turnId == tid);
         if (existingIdx >= 0) {
           _turns[existingIdx] = _turns[existingIdx].copyWith(
@@ -956,18 +995,30 @@ class TurnStreamReducer {
               _turns.last.assistantText.isEmpty &&
               _turns.last.steps.isEmpty) {
             final prev = _turns.last;
+            final keepSteerId = prev.isSteer && !tid.startsWith('steer-');
             _turns[_turns.length - 1] = NormalizedTurn(
-              turnId: tid,
+              turnId: keepSteerId ? prev.turnId : tid,
               stableKey: prev.stableKey,
               assistantMessageId: prev.assistantMessageId,
               seqStart: prev.seqStart,
               seqEnd: eventSeq > prev.seqEnd ? eventSeq : prev.seqEnd,
               status: 'streaming',
+              isSteer: prev.isSteer,
               userMessage: prev.userMessage,
               steps: prev.steps,
               assistantText: prev.assistantText,
               deliverables: prev.deliverables,
               usage: prev.usage,
+            );
+          } else if (_turns.isNotEmpty &&
+              _turns.last.isStreaming &&
+              _turns.last.isSteer &&
+              !tid.startsWith('steer-')) {
+            // Mid-turn steer step start carrying the parent turn's `turn-N` label:
+            // keep streaming under the active `steer-*` turn instead of closing it!
+            final prev = _turns.last;
+            _turns[_turns.length - 1] = prev.copyWith(
+              seqEnd: eventSeq > prev.seqEnd ? eventSeq : prev.seqEnd,
             );
           } else {
             // Close any previously unclosed streaming turn (and settle running tools) before starting a new server turn.
@@ -1211,6 +1262,7 @@ class TurnStreamReducer {
         assistantMessageId: snap.assistantMessageId ?? cur.assistantMessageId,
         seqEnd: effSeq > cur.seqEnd ? effSeq : cur.seqEnd,
         status: nextStatus,
+        isSteer: cur.isSteer || snap.isSteer,
         userMessage: _mergeUserMessages(cur.userMessage, snap.userMessage),
         steps: List.unmodifiable(mergedSteps),
         assistantText: nextAssistantText,
@@ -1224,7 +1276,7 @@ class TurnStreamReducer {
     }
     if (_turns.isNotEmpty && _turns.last.isStreaming) {
       final cur = _turns.last;
-      final canFoldIntoLast = cur.turnId.startsWith('client-turn-') || snap.turnId.isEmpty;
+      final canFoldIntoLast = !snap.isSteer && (cur.turnId.startsWith('client-turn-') || snap.turnId.isEmpty);
       if (canFoldIntoLast) {
         final promotedNarration = _shouldClearPromotedNarration(cur, snap);
         final mergedSteps = List<NormalizedStep>.of(cur.steps);
@@ -1256,6 +1308,7 @@ class TurnStreamReducer {
           seqStart: cur.seqStart > 0 ? cur.seqStart : snap.seqStart,
           seqEnd: effSeq > cur.seqEnd ? effSeq : cur.seqEnd,
           status: nextStatus,
+          isSteer: cur.isSteer || snap.isSteer,
           userMessage: _mergeUserMessages(cur.userMessage, snap.userMessage),
           steps: List.unmodifiable(settledMergedSteps),
           assistantText: nextAssistantText,
@@ -1267,8 +1320,8 @@ class TurnStreamReducer {
         _invalidateCache();
         return true;
       }
-      // A distinct new server turn arrived before the prior streaming turn's turn.completed!
-      // Settle the prior turn (including any still-running tool spinners) instead of overwriting.
+      // A distinct new server turn (including a mid-turn steer segment!) arrived before the prior
+      // streaming turn's turn.completed! Settle the prior turn cleanly instead of overwriting.
       if (snap.userMessage != null) {
         _finalizeOpenReasoningSteps(_turns.length - 1);
         final settledPrevSteps = _turns[_turns.length - 1]
@@ -1500,6 +1553,20 @@ class TurnStreamReducer {
     return a == b;
   }
 
+  /// Public wrapper so HTTP bundle reconciliation preserves local previewBytes & references.
+  static NormalizedUserMessage? mergeUserMessages(
+    NormalizedUserMessage? local,
+    NormalizedUserMessage? server,
+  ) =>
+      _mergeUserMessages(local, server);
+
+  /// Public wrapper so HTTP bundle reconciliation preserves step durations, IDs, & translations.
+  static List<NormalizedStep> preserveStepMetadata(
+    List<NormalizedStep> prevSteps,
+    List<NormalizedStep> nextSteps,
+  ) =>
+      _preserveStepDurations(prevSteps, nextSteps);
+
   static List<NormalizedStep> _preserveStepDurations(
     List<NormalizedStep> prevSteps,
     List<NormalizedStep> nextSteps,
@@ -1531,13 +1598,24 @@ class TurnStreamReducer {
             );
           }
         }
-      } else if (s is ToolStep && s.durationMs == null) {
+      } else if (s is ToolStep) {
         final matchIdx = prevSteps.indexWhere((x) => x is ToolStep && x.callId == s.callId);
         if (matchIdx >= 0) {
           final prev = prevSteps[matchIdx] as ToolStep;
-          if (prev.durationMs != null) {
+          final keepDur = s.durationMs ?? prev.durationMs;
+          final keepHasFull = s.hasFullOutput || prev.hasFullOutput;
+          final keepSub = (s.subagentSessionId != null && s.subagentSessionId!.isNotEmpty)
+              ? s.subagentSessionId
+              : prev.subagentSessionId;
+          if (keepDur != s.durationMs ||
+              keepHasFull != s.hasFullOutput ||
+              keepSub != s.subagentSessionId) {
             out ??= List<NormalizedStep>.of(nextSteps);
-            out[i] = s.copyWith(durationMs: prev.durationMs);
+            out[i] = s.copyWith(
+              durationMs: keepDur,
+              hasFullOutput: keepHasFull,
+              subagentSessionId: keepSub,
+            );
           }
         }
       }

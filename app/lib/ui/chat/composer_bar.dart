@@ -37,6 +37,210 @@ class EditingMessageContext {
   bool get canForkBefore => forkBeforeTurnId != null && forkBeforeTurnId!.isNotEmpty;
 }
 
+/// Active removable quote reply card docked above the composer TextField (Codex / Telegram feel),
+/// keeping the input text clean while serializing to standard Markdown `> ...` on send!
+@immutable
+class ComposerQuoteContext {
+  const ComposerQuoteContext({
+    required this.text,
+    this.sourceLabel,
+    this.turnId,
+  });
+
+  final String text;
+  final String? sourceLabel;
+  final String? turnId;
+}
+
+/// Codex-grade composer [TextEditingController] that softly highlights leading `/commands`,
+/// `@file` / `@file:L10-L25` / `@session:` mentions, and inline `` `code` `` right inside
+/// the input field while strictly preserving CJK IME composing underline ranges.
+class GrassBagComposerTextController extends TextEditingController {
+  GrassBagComposerTextController({super.text});
+
+  static final RegExp _leadingSlashRe = RegExp(r'^([ \t]*)([/／][^\s/／\u3000，。！？；：、（）【】《》“”"' "'" r']+)');
+  static final RegExp _inlineTokenRe = RegExp(
+    r'(`[^`\n]+`)|((?:^|[^a-zA-Z0-9._+-])[@＠][^\s\u3000，。！？；：、（）【】《》“”"' "'" r'()\[\]{}<>,;!?]+)',
+  );
+
+  @visibleForTesting
+  static List<TextSpan> buildStyledSpans(
+    String input, {
+    TextStyle? baseStyle,
+    required Color primaryColor,
+    required Color primarySoftBg,
+    required Color sessionColor,
+    required Color sessionSoftBg,
+    required Color codeColor,
+    required Color codeSoftBg,
+  }) {
+    if (input.isEmpty) return const [];
+    final spans = <TextSpan>[];
+    var pos = 0;
+
+    final slashM = _leadingSlashRe.firstMatch(input);
+    if (slashM != null) {
+      final ws = slashM.group(1) ?? '';
+      final cmd = slashM.group(2) ?? '';
+      if (ws.isNotEmpty) {
+        spans.add(TextSpan(text: ws, style: baseStyle));
+      }
+      if (cmd.isNotEmpty) {
+        spans.add(
+          TextSpan(
+            text: cmd,
+            style: (baseStyle ?? const TextStyle()).copyWith(
+              fontFamily: 'monospace',
+              fontWeight: FontWeight.w600,
+              color: primaryColor,
+              backgroundColor: primarySoftBg,
+            ),
+          ),
+        );
+      }
+      pos = slashM.end;
+    }
+
+    if (pos < input.length) {
+      final rest = pos == 0 ? input : input.substring(pos);
+      var last = 0;
+      for (final m in _inlineTokenRe.allMatches(rest)) {
+        final codeToken = m.group(1);
+        final mentionFull = m.group(2);
+        if (codeToken != null) {
+          if (m.start > last) {
+            spans.add(TextSpan(text: rest.substring(last, m.start), style: baseStyle));
+          }
+          spans.add(
+            TextSpan(
+              text: codeToken,
+              style: (baseStyle ?? const TextStyle()).copyWith(
+                fontFamily: 'monospace',
+                fontSize: baseStyle?.fontSize != null ? baseStyle!.fontSize! - 0.8 : null,
+                color: codeColor,
+                backgroundColor: codeSoftBg,
+              ),
+            ),
+          );
+          last = m.end;
+        } else if (mentionFull != null) {
+          final atIdx = mentionFull.contains('@')
+              ? mentionFull.indexOf('@')
+              : mentionFull.indexOf('＠');
+          final leadLen = atIdx > 0 ? atIdx : 0;
+          final tokenStart = m.start + leadLen;
+          if (tokenStart > last) {
+            spans.add(TextSpan(text: rest.substring(last, tokenStart), style: baseStyle));
+          }
+          final tokenText = mentionFull.substring(leadLen);
+          final isSession = tokenText.startsWith('@session:') || tokenText.startsWith('＠session:');
+          spans.add(
+            TextSpan(
+              text: tokenText,
+              style: (baseStyle ?? const TextStyle()).copyWith(
+                fontWeight: FontWeight.w600,
+                color: isSession ? sessionColor : primaryColor,
+                backgroundColor: isSession ? sessionSoftBg : primarySoftBg,
+              ),
+            ),
+          );
+          last = m.end;
+        }
+      }
+      if (last < rest.length) {
+        spans.add(TextSpan(text: rest.substring(last), style: baseStyle));
+      }
+    }
+    return spans;
+  }
+
+  @override
+  TextSpan buildTextSpan({
+    required BuildContext context,
+    TextStyle? style,
+    required bool withComposing,
+  }) {
+    final raw = value.text;
+    if (raw.isEmpty) {
+      return TextSpan(style: style, text: raw);
+    }
+    // Fast-path plain text without any `/`, `@`, or backticks -> zero RegExp overhead!
+    if (!raw.contains('@') &&
+        !raw.contains('＠') &&
+        !raw.contains('`') &&
+        !raw.trimLeft().startsWith('/') &&
+        !raw.trimLeft().startsWith('／')) {
+      return super.buildTextSpan(
+        context: context,
+        style: style,
+        withComposing: withComposing,
+      );
+    }
+    final t = GrassBagTokens.of(context);
+    final primarySoftBg = t.primary.withValues(alpha: t.isDark ? 0.20 : 0.11);
+    final sessionSoftBg = t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.12);
+    final codeColor = t.isDark ? t.primaryHi : t.primary;
+    final codeSoftBg = t.fill1;
+
+    final composing = value.composing;
+    if (!withComposing || !composing.isValid || composing.isCollapsed) {
+      return TextSpan(
+        style: style,
+        children: buildStyledSpans(
+          raw,
+          baseStyle: style,
+          primaryColor: t.primary,
+          primarySoftBg: primarySoftBg,
+          sessionColor: t.dusk,
+          sessionSoftBg: sessionSoftBg,
+          codeColor: codeColor,
+          codeSoftBg: codeSoftBg,
+        ),
+      );
+    }
+
+    // Preserve active CJK IME composing underline strictly without ever splitting composing text!
+    final cStart = composing.start.clamp(0, raw.length);
+    final cEnd = composing.end.clamp(cStart, raw.length);
+    final children = <InlineSpan>[];
+    if (cStart > 0) {
+      children.addAll(
+        buildStyledSpans(
+          raw.substring(0, cStart),
+          baseStyle: style,
+          primaryColor: t.primary,
+          primarySoftBg: primarySoftBg,
+          sessionColor: t.dusk,
+          sessionSoftBg: sessionSoftBg,
+          codeColor: codeColor,
+          codeSoftBg: codeSoftBg,
+        ),
+      );
+    }
+    children.add(
+      TextSpan(
+        text: raw.substring(cStart, cEnd),
+        style: (style ?? const TextStyle()).copyWith(decoration: TextDecoration.underline),
+      ),
+    );
+    if (cEnd < raw.length) {
+      children.addAll(
+        buildStyledSpans(
+          raw.substring(cEnd),
+          baseStyle: style,
+          primaryColor: t.primary,
+          primarySoftBg: primarySoftBg,
+          sessionColor: t.dusk,
+          sessionSoftBg: sessionSoftBg,
+          codeColor: codeColor,
+          codeSoftBg: codeSoftBg,
+        ),
+      );
+    }
+    return TextSpan(style: style, children: children);
+  }
+}
+
 /// Floating bottom thumb-zone Apple iOS 26 Liquid Glass Composer:
 /// - Rock-solid spring-animated Floating Liquid Glass '+' Deck directly above composer (NO WebUI, zero mobile clipping!)
 /// - True liquid-morphing [GlassMenu] for Steer / Queue / Interrupt while streaming
@@ -81,17 +285,185 @@ class ChatComposerDock extends ConsumerStatefulWidget {
   final ValueNotifier<bool>? suggestionsOpenNotifier;
   final ValueNotifier<EditingMessageContext?>? editingContextNotifier;
 
+  /// Strictly ranks slash commands by prefix priority so `/p` + Enter picks `/plan` (not `/compact`)
+  /// and `/n` + Enter picks `/new` (not `/plan`).
+  @visibleForTesting
+  static List<SlashCommandItem> rankSlashCommands(
+    List<SlashCommandItem> commands,
+    String rawQuery,
+  ) {
+    final q = rawQuery.trim().toLowerCase();
+    if (q.isEmpty) {
+      return commands.take(24).toList(growable: false);
+    }
+    final scored = <({SlashCommandItem item, int rank, int idx})>[];
+    final prefixSlash = '/$q';
+    for (var i = 0; i < commands.length; i++) {
+      final c = commands[i];
+      final cmdLow = c.command.toLowerCase();
+      final titleLow = c.title.toLowerCase();
+      final descLow = c.desc.toLowerCase();
+      final catLow = c.category.toLowerCase();
+      int rank = -1;
+      if (cmdLow == prefixSlash) {
+        rank = 0;
+      } else if (cmdLow.startsWith(prefixSlash)) {
+        rank = 1;
+      } else if (cmdLow.contains(':$q') || cmdLow.contains('-$q') || cmdLow.contains('_$q')) {
+        rank = 2;
+      } else if (cmdLow.contains(q)) {
+        rank = 3;
+      } else if (titleLow.startsWith(q)) {
+        rank = 4;
+      } else if (titleLow.contains(q)) {
+        rank = 5;
+      } else if (descLow.contains(q) || catLow.contains(q)) {
+        rank = 6;
+      }
+      if (rank >= 0) {
+        scored.add((item: c, rank: rank, idx: i));
+      }
+    }
+    scored.sort((a, b) {
+      final byRank = a.rank.compareTo(b.rank);
+      if (byRank != 0) return byRank;
+      if (a.rank <= 2) {
+        final byLen = a.item.command.length.compareTo(b.item.command.length);
+        if (byLen != 0) return byLen;
+      }
+      return a.idx.compareTo(b.idx);
+    });
+    return [
+      for (var i = 0; i < scored.length && i < 24; i++) scored[i].item,
+    ];
+  }
+
+  /// Stops mention/command token boundaries cleanly on ASCII whitespace, full-width space,
+  /// CJK punctuation, and surrounding brackets/quotes so mid-sentence Chinese completions
+  /// (`帮我看下@comp，谢谢`) NEVER swallow or delete trailing prose!
+  static bool isMentionBoundaryCodeUnit(int cu) {
+    if (cu <= 0x20 || cu == 0x3000) return true;
+    switch (cu) {
+      case 0x28: // (
+      case 0x29: // )
+      case 0x5B: // [
+      case 0x5D: // ]
+      case 0x7B: // {
+      case 0x7D: // }
+      case 0x3C: // <
+      case 0x3E: // >
+      case 0x22: // "
+      case 0x27: // '
+      case 0x2C: // ,
+      case 0x3B: // ;
+      case 0x21: // !
+      case 0x3F: // ?
+      case 0xFF0C: // ，
+      case 0x3002: // 。
+      case 0xFF01: // ！
+      case 0xFF1F: // ？
+      case 0xFF1B: // ；
+      case 0xFF1A: // ：
+      case 0x3001: // 、
+      case 0xFF08: // （
+      case 0xFF09: // ）
+      case 0x3010: // 【
+      case 0x3011: // 】
+      case 0x300A: // 《
+      case 0x300B: // 》
+      case 0x201C: // “
+      case 0x201D: // ”
+      case 0x2018: // ‘
+      case 0x2019: // ’
+      case 0x300C: // 「
+      case 0x300D: // 」
+      case 0x300E: // 『
+      case 0x300F: // 』
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  @visibleForTesting
+  static int findMentionTokenEnd(String raw, int cursor) {
+    var end = cursor.clamp(0, raw.length);
+    while (end < raw.length) {
+      if (isMentionBoundaryCodeUnit(raw.codeUnitAt(end))) break;
+      end++;
+    }
+    return end;
+  }
+
+  @visibleForTesting
+  static ({String trigger, String query, int start})? detectActiveMentionTrigger(
+    String raw,
+    int cursor,
+  ) {
+    final c = cursor.clamp(0, raw.length);
+    final beforeCursor = c == raw.length ? raw : raw.substring(0, c);
+    if (beforeCursor.isEmpty) return null;
+    // 1. Slash command at start of input (supports both `/` and full-width `／`).
+    var firstNonWs = 0;
+    while (firstNonWs < beforeCursor.length &&
+        (beforeCursor.codeUnitAt(firstNonWs) <= 0x20 ||
+            beforeCursor.codeUnitAt(firstNonWs) == 0x3000)) {
+      firstNonWs++;
+    }
+    if (firstNonWs < beforeCursor.length) {
+      final leadCu = beforeCursor.codeUnitAt(firstNonWs);
+      if (leadCu == 0x2F /* '/' */ || leadCu == 0xFF0F /* '／' */) {
+        final querySlice = beforeCursor.substring(firstNonWs + 1);
+        var validSlash = true;
+        for (var i = 0; i < querySlice.length; i++) {
+          final cu = querySlice.codeUnitAt(i);
+          if (cu == 0x2F || cu == 0xFF0F || isMentionBoundaryCodeUnit(cu)) {
+            validSlash = false;
+            break;
+          }
+        }
+        if (validSlash) {
+          return (trigger: '/', query: querySlice.toLowerCase(), start: firstNonWs);
+        }
+      }
+    }
+    // 2. `@` or full-width `＠` anywhere in the sentence (ignoring email addresses like `a@b.com`).
+    if (!beforeCursor.contains('@') && !beforeCursor.contains('＠')) {
+      return null;
+    }
+    var scan = beforeCursor.length - 1;
+    while (scan >= 0) {
+      final cu = beforeCursor.codeUnitAt(scan);
+      if (cu == 0x40 /* '@' */ || cu == 0xFF20 /* '＠' */) {
+        if (scan > 0) {
+          final prev = beforeCursor.codeUnitAt(scan - 1);
+          final isEmailPre = (prev >= 0x30 && prev <= 0x39) ||
+              (prev >= 0x41 && prev <= 0x5A) ||
+              (prev >= 0x61 && prev <= 0x7A) ||
+              prev == 0x2E ||
+              prev == 0x5F ||
+              prev == 0x2B ||
+              prev == 0x2D;
+          if (isEmailPre) return null;
+        }
+        return (
+          trigger: '@',
+          query: beforeCursor.substring(scan + 1).toLowerCase(),
+          start: scan,
+        );
+      }
+      if (isMentionBoundaryCodeUnit(cu)) return null;
+      scan--;
+    }
+    return null;
+  }
+
   @override
   ConsumerState<ChatComposerDock> createState() => _ChatComposerDockState();
 }
 
 class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     with SingleTickerProviderStateMixin {
-  static final RegExp _slashTriggerRe = RegExp(r'^/([^\s/]*)$');
-  // Allow Chinese prose or punctuation immediately before `@` (e.g. `看看@composer`),
-  // while ignoring email addresses (`foo@bar.com`).
-  static final RegExp _atTriggerRe = RegExp(r'(?:^|[^a-zA-Z0-9._+-])(@([^\s]*))$');
-
   final ValueNotifier<int> _suggestionTickNotifier = ValueNotifier<int>(0);
   final ScrollController _suggestionScrollCtrl = ScrollController();
   bool _plusOpen = false;
@@ -104,6 +476,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   bool _wasImeComposing = false;
   int _lastImeComposingEndMs = 0;
   bool _editBranchResend = true;
+  bool _suppressMentionReopen = false;
   String? _mentionTrigger; // '/' or '@'
   String _mentionQuery = '';
   int _mentionStartOffset = -1;
@@ -118,6 +491,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   bool _loadingRefs = false;
   List<Map<String, String>> _remoteRefs = const [];
   final List<Map<String, dynamic>> _pickedReferences = [];
+  List<Map<String, dynamic>> _stashedPickedReferences = const [];
+  ComposerQuoteContext? _activeQuote;
+  bool _hadEditingContext = false;
   final Map<String, ({Map<String, Set<String>> selected, Map<String, String> custom})>
       _questionDraftsByInteractionId = {};
   bool _keyboardNavigatingSuggestions = false;
@@ -133,10 +509,25 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       defaultTargetPlatform == TargetPlatform.linux;
 
   static bool _isInstantSlashCommand(String command, {required bool isEmptyChat}) {
+    // Exclude `/compact` & `/goal` from instant execution so users can pass arguments
+    // (e.g. `/compact focus on auth`) and `/p` + Enter never accidentally triggers compaction!
     return const {'/new', '/plan', '/status'}.contains(command) ||
-        (!isEmptyChat &&
-            const {'/fork', '/export', '/compact', '/stop'}.contains(command));
+        (!isEmptyChat && const {'/fork', '/export', '/stop'}.contains(command));
   }
+
+  static ({String filePath, int? startLine, int? endLine}) _parseFileLineRange(String rawPath) {
+    final m = RegExp(r'^(.+?):L(\d+)(?:-L?(\d+))?$').firstMatch(rawPath.trim());
+    if (m != null) {
+      final p = m.group(1) ?? rawPath;
+      final start = int.tryParse(m.group(2) ?? '');
+      final end = int.tryParse(m.group(3) ?? '');
+      return (filePath: p, startLine: start, endLine: end ?? start);
+    }
+    return (filePath: rawPath.trim(), startLine: null, endLine: null);
+  }
+
+  static bool _isDetachedReference(Map<String, dynamic> refItem) =>
+      refItem['detached'] == true || refItem['kind'] == 'session';
 
   void _setStreamModeDeckOpen(bool open) {
     if (_streamModeDeckOpen == open) return;
@@ -147,9 +538,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 
   void _removePickedReference(String path) {
     HapticFeedback.selectionClick();
+    final idx = _pickedReferences.indexWhere((r) => r['path'] == path);
+    final wasDetached = idx >= 0 && _isDetachedReference(_pickedReferences[idx]);
     setState(() {
       _pickedReferences.removeWhere((r) => r['path'] == path);
     });
+    if (wasDetached) return;
     final cur = widget.controller.text;
     final tokenWithSpace = '@$path ';
     final tokenBare = '@$path';
@@ -168,15 +562,18 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   }
 
   void _showEditQueuedDialog(BuildContext context, QueuedMessageItem item) {
-    if (item.text.startsWith('[附带 ') && item.text.endsWith(' 个附件]')) {
-      ref.read(appProvider.notifier).showToast('纯附件排队消息暂不支持修改文字', tone: ToastTone.info);
+    if (!item.canEditText) {
+      ref.read(appProvider.notifier).showToast(
+            '含附件的消息暂不支持直接修改文字，可点击收回按钮放回输入框重发',
+            tone: ToastTone.info,
+          );
       return;
     }
     showGrassBagSheet(
       context,
-      title: item.mode == 'steer' ? '编辑插话内容' : '编辑排队消息',
-      subtitle: '修改后将同步更新待发送队列',
-      preferredHeight: 240,
+      title: item.mode == 'steer' ? '编辑插话引导' : '编辑排队消息',
+      subtitle: item.mode == 'steer' ? '将在当前步骤间隙立即生效' : '修改后将同步更新待发送队列',
+      preferredHeight: 260,
       bodyBuilder: (sheetCtx) => _EditQueuedMessageSheetBody(item: item),
     );
   }
@@ -204,6 +601,48 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       selection: TextSelection.collapsed(offset: restore.length),
     );
     _flushDraftSync();
+  }
+
+  void _onEditingContextChanged() {
+    final editCtx = widget.editingContextNotifier?.value;
+    if (editCtx != null) {
+      if (!_hadEditingContext) {
+        _stashedPickedReferences = [
+          for (final r in _pickedReferences) Map<String, dynamic>.from(r),
+        ];
+      }
+      _hadEditingContext = true;
+      final hydrated = <Map<String, dynamic>>[];
+      for (final raw in editCtx.references) {
+        final p = (raw['path'] ?? '').toString().trim();
+        if (p.isEmpty) continue;
+        final kind = (raw['kind'] ?? 'file').toString();
+        hydrated.add({
+          'kind': kind,
+          'path': p,
+          if ((raw['label'] ?? '').toString().isNotEmpty) 'label': raw['label'].toString(),
+          if (kind == 'session' || !editCtx.originalText.contains('@$p')) 'detached': true,
+        });
+      }
+      if (mounted) {
+        setState(() {
+          _pickedReferences
+            ..clear()
+            ..addAll(hydrated);
+        });
+      }
+    } else if (_hadEditingContext) {
+      _hadEditingContext = false;
+      final restored = _stashedPickedReferences;
+      _stashedPickedReferences = const [];
+      if (mounted && !_submitting) {
+        setState(() {
+          _pickedReferences
+            ..clear()
+            ..addAll(restored);
+        });
+      }
+    }
   }
 
   KeyEventResult _handleComposerKeyEvent(FocusNode node, KeyEvent event) {
@@ -278,11 +717,16 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       }
     }
 
-    if (event is KeyDownEvent &&
-        event.logicalKey == LogicalKeyboardKey.escape &&
-        widget.editingContextNotifier?.value != null) {
-      _cancelEditingMessage();
-      return KeyEventResult.handled;
+    if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.escape) {
+      if (widget.editingContextNotifier?.value != null) {
+        _cancelEditingMessage();
+        return KeyEventResult.handled;
+      }
+      if (_activeQuote != null) {
+        HapticFeedback.selectionClick();
+        setState(() => _activeQuote = null);
+        return KeyEventResult.handled;
+      }
     }
 
     // Desktop power-user shortcut: press ArrowUp in an empty composer to quickly edit the last prompt!
@@ -380,6 +824,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     widget.focusNode.addListener(_onFocusChanged);
     widget.plusOpenNotifier?.addListener(_onExternalPlusChanged);
     widget.suggestionsOpenNotifier?.addListener(_onExternalSuggestionsChanged);
+    widget.editingContextNotifier?.addListener(_onEditingContextChanged);
+    if (widget.editingContextNotifier?.value != null) {
+      _onEditingContextChanged();
+    }
   }
 
   @override
@@ -402,6 +850,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       oldWidget.suggestionsOpenNotifier?.removeListener(_onExternalSuggestionsChanged);
       widget.suggestionsOpenNotifier?.addListener(_onExternalSuggestionsChanged);
     }
+    if (oldWidget.editingContextNotifier != widget.editingContextNotifier) {
+      oldWidget.editingContextNotifier?.removeListener(_onEditingContextChanged);
+      widget.editingContextNotifier?.addListener(_onEditingContextChanged);
+    }
   }
 
   @override
@@ -412,6 +864,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     widget.focusNode.removeListener(_onFocusChanged);
     widget.plusOpenNotifier?.removeListener(_onExternalPlusChanged);
     widget.suggestionsOpenNotifier?.removeListener(_onExternalSuggestionsChanged);
+    widget.editingContextNotifier?.removeListener(_onEditingContextChanged);
     _suggestionTickNotifier.dispose();
     _activeSuggestionIdxNotifier.dispose();
     _suggestionScrollCtrl.dispose();
@@ -1080,6 +1533,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     if (_pickedReferences.isNotEmpty) {
       final beforeLen = _pickedReferences.length;
       _pickedReferences.removeWhere((r) {
+        if (_isDetachedReference(r)) return false;
         final p = (r['path'] ?? '').toString();
         return p.isEmpty || !draft.contains('@$p');
       });
@@ -1143,35 +1597,16 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     final cursor = val.selection.isValid
         ? val.selection.baseOffset.clamp(0, raw.length)
         : raw.length;
-    final beforeCursor = cursor == raw.length ? raw : raw.substring(0, cursor);
     String? nextTrigger;
     var nextQuery = '';
     var nextStart = -1;
-    // Fast-path: skip RegExp matching entirely on normal prose keystrokes!
-    RegExpMatch? slashMatch;
-    var slashLeadingOffset = 0;
-    if (beforeCursor.isNotEmpty) {
-      var firstNonWs = 0;
-      while (firstNonWs < beforeCursor.length && beforeCursor.codeUnitAt(firstNonWs) <= 32) {
-        firstNonWs++;
+    if (!_suppressMentionReopen) {
+      final detected = ChatComposerDock.detectActiveMentionTrigger(raw, cursor);
+      if (detected != null) {
+        nextTrigger = detected.trigger;
+        nextQuery = detected.query;
+        nextStart = detected.start;
       }
-      if (firstNonWs < beforeCursor.length && beforeCursor.codeUnitAt(firstNonWs) == 47 /* '/' */) {
-        slashLeadingOffset = firstNonWs;
-        final trimmedBefore = firstNonWs == 0 ? beforeCursor : beforeCursor.substring(firstNonWs);
-        slashMatch = _slashTriggerRe.firstMatch(trimmedBefore);
-      }
-    }
-    final atMatch = slashMatch == null && beforeCursor.contains('@')
-        ? _atTriggerRe.firstMatch(beforeCursor)
-        : null;
-    if (slashMatch != null) {
-      nextTrigger = '/';
-      nextQuery = (slashMatch.group(1) ?? '').toLowerCase();
-      nextStart = slashLeadingOffset;
-    } else if (atMatch != null) {
-      nextTrigger = '@';
-      nextQuery = (atMatch.group(2) ?? '').toLowerCase();
-      nextStart = atMatch.end - (atMatch.group(1)?.length ?? 0);
     }
     if (_dismissedTokenStart != null) {
       if (cursor < _dismissedTokenStart! || _dismissedTokenStart! >= raw.length) {
@@ -1193,13 +1628,14 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       if (_remoteRefs.isNotEmpty) {
         _remoteRefs = const [];
       }
-    } else if (nextQuery != _mentionQuery || _mentionTrigger != '@') {
+    } else if (!nowComposing && (nextQuery != _mentionQuery || _mentionTrigger != '@')) {
+      // Skip remote RPC while Pinyin/Kana IME composition is active (local 0ms matches stay live!).
       _refDebounceTimer?.cancel();
       final q = nextQuery;
       final seq = ++_refReqSeq;
       final reqHostId = ref.read(appProvider).activeHostId;
       _loadingRefs = true;
-      _refDebounceTimer = Timer(const Duration(milliseconds: 180), () async {
+      _refDebounceTimer = Timer(const Duration(milliseconds: 140), () async {
         List<Map<String, String>> refs = const [];
         try {
           refs = await ref.read(appProvider.notifier).fetchSessionReferences(q);
@@ -1222,6 +1658,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     if (_pickedReferences.isNotEmpty) {
       final beforeLen = _pickedReferences.length;
       _pickedReferences.removeWhere((r) {
+        if (_isDetachedReference(r)) return false;
         final p = (r['path'] ?? '').toString();
         return p.isEmpty || !raw.contains('@$p');
       });
@@ -1255,15 +1692,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     }
   }
 
-  static int _findTokenEnd(String raw, int cursor) {
-    var end = cursor;
-    while (end < raw.length) {
-      final cu = raw.codeUnitAt(end);
-      if (cu == 0x20 || cu == 0x0A || cu == 0x0D || cu == 0x09) break;
-      end++;
-    }
-    return end;
-  }
+  static int _findTokenEnd(String raw, int cursor) =>
+      ChatComposerDock.findMentionTokenEnd(raw, cursor);
 
   void _applySuggestion(
     String replacement, {
@@ -1271,67 +1701,189 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     Map<String, String>? refItem,
   }) {
     HapticFeedback.selectionClick();
-    if (_mentionTrigger == '/') {
-      final val = widget.controller.value;
-      final raw = val.text;
-      final cursor = val.selection.isValid
-          ? val.selection.baseOffset.clamp(0, raw.length)
-          : raw.length;
-      final start = (_mentionStartOffset >= 0 && _mentionStartOffset <= cursor)
-          ? _mentionStartOffset
-          : 0;
-      final tokenEnd = _findTokenEnd(raw, cursor);
-      final afterToken = raw.substring(tokenEnd);
-      final insert = afterToken.startsWith(' ') ? replacement : '$replacement ';
-      final updated = raw.replaceRange(start, tokenEnd, insert);
-      widget.controller.value = TextEditingValue(
-        text: updated,
-        selection: TextSelection.collapsed(offset: start + insert.length),
-      );
-      if (executeImmediately && afterToken.trim().isEmpty) {
-        unawaited(_submit());
-      }
-    } else if (_mentionTrigger == '@') {
-      final val = widget.controller.value;
-      final raw = val.text;
-      final cursor = val.selection.isValid
-          ? val.selection.baseOffset.clamp(0, raw.length)
-          : raw.length;
-      final start = (_mentionStartOffset >= 0 && _mentionStartOffset <= cursor)
-          ? _mentionStartOffset
-          : raw.lastIndexOf('@', cursor > 0 ? cursor - 1 : 0);
-      if (start >= 0 && start <= cursor) {
+    final activeTrigger = _mentionTrigger;
+    _refDebounceTimer?.cancel();
+    _refReqSeq++;
+    _loadingRefs = false;
+    _suppressMentionReopen = true;
+    try {
+      if (activeTrigger == '/') {
+        final val = widget.controller.value;
+        final raw = val.text;
+        final cursor = val.selection.isValid
+            ? val.selection.baseOffset.clamp(0, raw.length)
+            : raw.length;
+        final start = (_mentionStartOffset >= 0 && _mentionStartOffset <= cursor)
+            ? _mentionStartOffset
+            : 0;
         final tokenEnd = _findTokenEnd(raw, cursor);
         final afterToken = raw.substring(tokenEnd);
-        final insert = afterToken.startsWith(' ') ? '@$replacement' : '@$replacement ';
+        final hasNextSpace = afterToken.startsWith(' ');
+        final insert = hasNextSpace ? replacement : '$replacement ';
         final updated = raw.replaceRange(start, tokenEnd, insert);
+        final nextOffset = (start + insert.length + (hasNextSpace ? 1 : 0)).clamp(0, updated.length);
         widget.controller.value = TextEditingValue(
           text: updated,
-          selection: TextSelection.collapsed(offset: start + insert.length),
+          selection: TextSelection.collapsed(offset: nextOffset),
         );
-      }
-      if (refItem != null && (refItem['path'] ?? '').isNotEmpty) {
-        final path = refItem['path']!;
-        if (!_pickedReferences.any((r) => r['path'] == path)) {
-          _pickedReferences.add({
-            'kind': refItem['kind'] ?? 'file',
-            'path': path,
-            if (refItem['label']?.isNotEmpty == true) 'label': refItem['label'],
-          });
+        if (executeImmediately && afterToken.trim().isEmpty) {
+          unawaited(_submit());
+        }
+      } else if (activeTrigger == '@') {
+        final isSessionRef = refItem != null && refItem['kind'] == 'session';
+        final val = widget.controller.value;
+        final raw = val.text;
+        final cursor = val.selection.isValid
+            ? val.selection.baseOffset.clamp(0, raw.length)
+            : raw.length;
+        final start = (_mentionStartOffset >= 0 && _mentionStartOffset <= cursor)
+            ? _mentionStartOffset
+            : math.max(
+                raw.lastIndexOf('@', cursor > 0 ? cursor - 1 : 0),
+                raw.lastIndexOf('＠', cursor > 0 ? cursor - 1 : 0),
+              );
+        if (start >= 0 && start <= cursor) {
+          final tokenEnd = _findTokenEnd(raw, cursor);
+          final afterToken = raw.substring(tokenEnd);
+          if (isSessionRef) {
+            // Session mentions attach as clean titled chips without polluting prose with `@session:<uuid>`!
+            final updated = raw.replaceRange(start, tokenEnd, '');
+            widget.controller.value = TextEditingValue(
+              text: updated,
+              selection: TextSelection.collapsed(offset: start.clamp(0, updated.length)),
+            );
+          } else {
+            final hasNextSpace = afterToken.startsWith(' ');
+            final insert = hasNextSpace ? '@$replacement' : '@$replacement ';
+            final updated = raw.replaceRange(start, tokenEnd, insert);
+            final nextOffset =
+                (start + insert.length + (hasNextSpace ? 1 : 0)).clamp(0, updated.length);
+            widget.controller.value = TextEditingValue(
+              text: updated,
+              selection: TextSelection.collapsed(offset: nextOffset),
+            );
+          }
+        }
+        if (refItem != null && (refItem['path'] ?? '').isNotEmpty) {
+          final path = refItem['path']!;
+          if (!_pickedReferences.any((r) => r['path'] == path)) {
+            _pickedReferences.add({
+              'kind': refItem['kind'] ?? 'file',
+              'path': path,
+              if (refItem['label']?.isNotEmpty == true) 'label': refItem['label'],
+              if (isSessionRef) 'detached': true,
+            });
+          }
         }
       }
+    } finally {
+      _suppressMentionReopen = false;
     }
-    _refDebounceTimer?.cancel();
     setState(() {
+      _hasText = widget.controller.text.trim().isNotEmpty;
       _dismissedTokenStart = null;
       _dismissedTrigger = null;
       _mentionTrigger = null;
       _mentionQuery = '';
       _mentionStartOffset = -1;
+      _loadingRefs = false;
       _remoteRefs = const [];
     });
     _activeSuggestionIdxNotifier.value = 0;
     _syncSuggestionsNotifier(false);
+  }
+
+  void _triggerQuickInsertToken(String token) {
+    HapticFeedback.selectionClick();
+    if (_plusOpen) _setPlusOpen(false);
+    final val = widget.controller.value;
+    final raw = val.text;
+    final sel = val.selection;
+    if (token == '/') {
+      final next = raw.trim().isEmpty ? '/' : '/$raw';
+      widget.controller.value = TextEditingValue(
+        text: next,
+        selection: const TextSelection.collapsed(offset: 1),
+      );
+    } else {
+      final start = sel.isValid ? sel.start.clamp(0, raw.length) : raw.length;
+      final end = sel.isValid ? sel.end.clamp(start, raw.length) : raw.length;
+      final needsSpace = start > 0 &&
+          raw.codeUnitAt(start - 1) > 0x20 &&
+          !ChatComposerDock.isMentionBoundaryCodeUnit(raw.codeUnitAt(start - 1));
+      final insert = needsSpace ? ' @' : '@';
+      final updated = raw.replaceRange(start, end, insert);
+      widget.controller.value = TextEditingValue(
+        text: updated,
+        selection: TextSelection.collapsed(offset: start + insert.length),
+      );
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.focusNode.requestFocus();
+    });
+  }
+
+  void _applyExternalComposerInsert(ComposerExternalInsert cmd) {
+    if (_plusOpen) _setPlusOpen(false);
+    if (_streamModeDeckOpen) _setStreamModeDeckOpen(false);
+    if (cmd.filePath != null && cmd.filePath!.trim().isNotEmpty) {
+      final path = cmd.filePath!.trim();
+      final isSess = cmd.kind == 'session';
+      if (!_pickedReferences.any((r) => r['path'] == path)) {
+        _pickedReferences.add({
+          'kind': cmd.kind,
+          'path': path,
+          if (cmd.fileLabel != null && cmd.fileLabel!.isNotEmpty) 'label': cmd.fileLabel,
+          if (isSess || !cmd.insertIntoText) 'detached': true,
+        });
+      }
+      if (cmd.insertIntoText && !isSess) {
+        final val = widget.controller.value;
+        final raw = val.text;
+        final token = '@$path';
+        if (!raw.contains(token)) {
+          final sel = val.selection;
+          final start = sel.isValid ? sel.start.clamp(0, raw.length) : raw.length;
+          final end = sel.isValid ? sel.end.clamp(start, raw.length) : raw.length;
+          final needsLead = start > 0 &&
+              raw.codeUnitAt(start - 1) != 0x20 &&
+              raw.codeUnitAt(start - 1) != 0x0A;
+          final after = raw.substring(end);
+          final hasNextSpace = after.startsWith(' ');
+          final insert = '${needsLead ? ' ' : ''}$token${hasNextSpace ? '' : ' '}';
+          final updated = raw.replaceRange(start, end, insert);
+          final nextOffset =
+              (start + insert.length + (hasNextSpace ? 1 : 0)).clamp(0, updated.length);
+          _suppressMentionReopen = true;
+          try {
+            widget.controller.value = TextEditingValue(
+              text: updated,
+              selection: TextSelection.collapsed(offset: nextOffset),
+            );
+          } finally {
+            _suppressMentionReopen = false;
+          }
+        }
+      }
+      setState(() {
+        _hasText = widget.controller.text.trim().isNotEmpty;
+      });
+      _flushDraftSync();
+    }
+    if (cmd.quoteText != null && cmd.quoteText!.trim().isNotEmpty) {
+      setState(() {
+        _activeQuote = ComposerQuoteContext(
+          text: cmd.quoteText!.trim(),
+          sourceLabel: cmd.quoteSourceLabel,
+          turnId: cmd.quoteTurnId,
+        );
+      });
+    }
+    if (cmd.requestFocus) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.focusNode.requestFocus();
+      });
+    }
   }
 
   List<String> _getFlattenedFilePaths(List<WorkspaceFileNode> nodes) {
@@ -1356,6 +1908,21 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       if (_plusOpen) _setPlusOpen(false);
     } else {
       _flushDraftSync();
+      // Popover hygiene: dismiss open mention/stream popovers cleanly on composer blur.
+      if (_mentionTrigger != null || _streamModeDeckOpen) {
+        _refDebounceTimer?.cancel();
+        _refReqSeq++;
+        setState(() {
+          _mentionTrigger = null;
+          _mentionQuery = '';
+          _mentionStartOffset = -1;
+          _loadingRefs = false;
+          _remoteRefs = const [];
+          _streamModeDeckOpen = false;
+        });
+        _activeSuggestionIdxNotifier.value = 0;
+        _syncSuggestionsNotifier(false);
+      }
     }
   }
 
@@ -1363,6 +1930,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     _refDebounceTimer?.cancel();
     _refReqSeq++;
     _pickedReferences.clear();
+    _stashedPickedReferences = const [];
+    _activeQuote = null;
+    _hadEditingContext = false;
     _cachedWorkspaceFilesRef = null;
     _cachedFlatFilePaths = const [];
     _dismissedTokenStart = null;
@@ -1481,18 +2051,33 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     if (_plusOpen) {
       _setPlusOpen(false);
     }
-    // Snapshot picked references BEFORE `widget.controller.clear()` triggers `_onTextChanged`
-    // (which synchronously prunes `_pickedReferences` when `raw == ""`).
+    // Snapshot picked references & quote BEFORE `widget.controller.clear()` triggers `_onTextChanged`.
     final savedRefs = List<Map<String, dynamic>>.of(_pickedReferences);
+    final savedQuote = _activeQuote;
     final activeRefs = <Map<String, dynamic>>[
-      ...savedRefs.where((r) => text.contains('@${r['path']}')),
+      ...savedRefs
+          .where((r) => _isDetachedReference(r) || text.contains('@${r['path']}'))
+          .map((r) => {
+                'kind': r['kind'] ?? 'file',
+                'path': r['path'],
+                if (r['label'] != null && r['label'].toString().isNotEmpty) 'label': r['label'],
+              }),
       if (editCtx != null)
         ...editCtx.references.where(
           (r) =>
               !savedRefs.any((p) => p['path'] == r['path']) &&
-              (r['path'] == null || text.contains('@${r['path']}')),
+              (r['path'] == null || r['kind'] == 'session' || text.contains('@${r['path']}')),
         ),
     ];
+    final promptToSend = () {
+      if (savedQuote == null || savedQuote.text.trim().isEmpty) return text;
+      final runes = savedQuote.text.trim().runes.toList(growable: false);
+      final clipped = runes.length > 360
+          ? '${String.fromCharCodes(runes.take(360))}…'
+          : savedQuote.text.trim();
+      final quotedLines = clipped.split('\n').map((l) => '> $l').join('\n');
+      return text.isEmpty ? quotedLines : '$quotedLines\n\n$text';
+    }();
     // Persist the unconfirmed prompt BEFORE clearing the visual controller so an app kill,
     // crash, offline failure, or RPC error NEVER loses the user's draft!
     if (editCtx == null) {
@@ -1505,6 +2090,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     widget.controller.clear();
     _suppressDraftSync = false;
     if (widget.editingContextNotifier?.value != null) {
+      _hadEditingContext = false;
       widget.editingContextNotifier!.value = null;
     }
     if (hadFocus && !widget.focusNode.hasFocus) {
@@ -1513,6 +2099,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     setState(() {
       _submitting = true;
       _hasText = false;
+      _activeQuote = null;
       _streamModeDeckOpen = false;
       _dismissedTokenStart = null;
       _dismissedTrigger = null;
@@ -1532,7 +2119,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         _pickedReferences
           ..clear()
           ..addAll(savedRefs);
-        setState(() => _submitting = false);
+        setState(() {
+          _submitting = false;
+          _activeQuote = savedQuote;
+        });
+        _hadEditingContext = true;
         widget.editingContextNotifier?.value = editCtx;
         widget.controller.value = TextEditingValue(
           text: rawText,
@@ -1545,7 +2136,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       _flushDraftSync();
     }
     final sent = await ref.read(appProvider.notifier).sendPrompt(
-          text,
+          promptToSend,
           mode: mode,
           references: activeRefs.isEmpty ? null : activeRefs,
         );
@@ -1576,6 +2167,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     }
     if (sent) {
       _pickedReferences.clear();
+      _stashedPickedReferences = const [];
       // Server confirmed receipt: now clear the persisted pre-send draft (while keeping any
       // brand-new text the user already started typing into the composer while in flight!).
       if (editCtx == null) {
@@ -1601,22 +2193,28 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         _flushDraftSync();
       }
       widget.onMessageSent?.call();
-    } else if (rawText.isNotEmpty) {
-      // Never drop user's failed prompt or `@` refs even if they started typing while in flight!
+    } else if (rawText.isNotEmpty || savedQuote != null) {
+      // Never drop user's failed prompt, quote card, or `@` refs even if they started typing while in flight!
       _pickedReferences
         ..clear()
         ..addAll(savedRefs);
+      if (savedQuote != null) {
+        setState(() => _activeQuote = savedQuote);
+      }
       if (editCtx != null && !shouldForkBefore) {
+        _hadEditingContext = true;
         widget.editingContextNotifier?.value = editCtx;
       }
-      final curText = widget.controller.text;
-      final restored = curText.isEmpty ? rawText : '$rawText\n\n$curText';
-      widget.controller.value = TextEditingValue(
-        text: restored,
-        selection: TextSelection.collapsed(offset: restored.length),
-      );
-      if (editCtx == null) {
-        ctrl.setComposerDraftForScope(startHostId, curState.activeSessionId, restored);
+      if (rawText.isNotEmpty) {
+        final curText = widget.controller.text;
+        final restored = curText.isEmpty ? rawText : '$rawText\n\n$curText';
+        widget.controller.value = TextEditingValue(
+          text: restored,
+          selection: TextSelection.collapsed(offset: restored.length),
+        );
+        if (editCtx == null) {
+          ctrl.setComposerDraftForScope(startHostId, curState.activeSessionId, restored);
+        }
       }
     }
     if (hadFocus && mounted && !widget.focusNode.hasFocus) {
@@ -1670,6 +2268,17 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         }
       }
     });
+    ref.listen<ComposerExternalInsert?>(
+      appProvider.select((s) => s.pendingComposerInsert),
+      (prev, next) {
+        if (next != null && next.seq != prev?.seq) {
+          final consumed = ref.read(appProvider.notifier).consumePendingComposerInsert();
+          if (consumed != null && mounted) {
+            _applyExternalComposerInsert(consumed);
+          }
+        }
+      },
+    );
     final state = ref.watch(
       appProvider.select(
         (s) {
@@ -1856,18 +2465,21 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       final pillLabel = state.isStreaming ? '正在回复' : '有新回复';
       final morphDur = GrassBagMotion.duration(context, const Duration(milliseconds: 220));
       return AnimatedSwitcher(
-        duration: GrassBagMotion.duration(context, const Duration(milliseconds: 210)),
-        reverseDuration: GrassBagMotion.duration(context, const Duration(milliseconds: 160)),
-        switchInCurve: Curves.linear,
-        switchOutCurve: Curves.linear,
+        duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+        reverseDuration: GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        // Pure GPU fade + scale over Fresnel surface: eliminates a 3rd full-screen BackdropFilter
+        // pass during the entire downward scroll AND eliminates the 120dp GlassBackdropGroup
+        // join/leave repaint storm while flinging!
         transitionBuilder: (child, anim) {
-          return GrassBagMaterializeTransition(
-            animation: anim,
-            tier: state.glassTier,
-            alignment: Alignment.bottomRight,
-            scaleFrom: 0.86,
-            contentSigma: 3.5,
-            child: child,
+          return FadeTransition(
+            opacity: anim,
+            child: ScaleTransition(
+              scale: Tween<double>(begin: 0.88, end: 1.0).animate(anim),
+              alignment: Alignment.bottomRight,
+              child: child,
+            ),
           );
         },
         child: visible
@@ -1880,45 +2492,57 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                   alignment: Alignment.centerRight,
                   child: Tooltip(
                     message: showActivityPill ? '回到底部查看最新回复' : '回到底部',
-                    child: GrassBagGlassPillButton(
-                      tier: state.glassTier,
-                      height: showActivityPill ? (inlineWithPills ? 34 : 38) : size,
-                      padding: EdgeInsets.symmetric(
-                        horizontal: showActivityPill ? 12 : (inlineWithPills ? 8.5 : 10.5),
-                      ),
+                    child: GrassBagSpringTap(
                       onTap: () => widget.onScrollToBottom?.call(),
-                      child: AnimatedSize(
-                        duration: morphDur,
-                        curve: Curves.easeOutCubic,
-                        alignment: Alignment.centerRight,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (showActivityPill) ...[
-                              GrassBagStatusDot(
-                                color: t.primary,
-                                pulsing: state.isStreaming,
-                                size: 7,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                pillLabel,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
+                      pressedScale: 0.94,
+                      enablePointerGlow: false,
+                      haptic: true,
+                      child: GrassBagFresnelGlassSurface(
+                        isPill: true,
+                        innerWell: false,
+                        interactive: false,
+                        elevated: true,
+                        tintColor: t.isDark
+                            ? t.cardSolid.withValues(alpha: 0.86)
+                            : Colors.white.withValues(alpha: 0.92),
+                        height: showActivityPill ? (inlineWithPills ? 34 : 38) : size,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: showActivityPill ? 12 : (inlineWithPills ? 8.5 : 10.5),
+                        ),
+                        alignment: Alignment.center,
+                        child: AnimatedSize(
+                          duration: morphDur,
+                          curve: Curves.easeOutCubic,
+                          alignment: Alignment.centerRight,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (showActivityPill) ...[
+                                GrassBagStatusDot(
                                   color: t.primary,
+                                  pulsing: state.isStreaming,
+                                  size: 7,
                                 ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  pillLabel,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.primary,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              Icon(
+                                CupertinoIcons.chevron_down,
+                                size: showActivityPill
+                                    ? 13.5
+                                    : (inlineWithPills ? 17 : 19),
+                                color: showActivityPill ? t.primary : t.text,
                               ),
-                              const SizedBox(width: 4),
                             ],
-                            Icon(
-                              CupertinoIcons.chevron_down,
-                              size: showActivityPill
-                                  ? 13.5
-                                  : (inlineWithPills ? 17 : 19),
-                              color: showActivityPill ? t.primary : t.text,
-                            ),
-                          ],
+                          ),
                         ),
                       ),
                     ),
@@ -1965,6 +2589,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             final maxDockH = dockBox.maxHeight.isFinite ? dockBox.maxHeight : 560.0;
             final hasComposerAccessories = state.pendingAttachments.isNotEmpty ||
                 _pickedReferences.isNotEmpty ||
+                _activeQuote != null ||
                 state.queuedMessages.isNotEmpty ||
                 widget.editingContextNotifier?.value != null;
             final isTightDock = dockBox.maxHeight.isFinite &&
@@ -1974,7 +2599,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                 ? 1
                 : (maxDockH < 210.0
                     ? 2
-                    : (maxDockH < 270.0 || (hasComposerAccessories && maxDockH < 420.0) ? 3 : 5));
+                    : (maxDockH < 270.0 || (hasComposerAccessories && maxDockH < 420.0)
+                        ? 3
+                        : (isDesktopPlatform && maxDockH >= 480.0 ? 10 : 6)));
             final suggestionListMaxH =
                 math.min(220.0, math.max(84.0, maxDockH - (hasStatusPills ? 196.0 : 156.0)));
             // On compact phones with IME open (< 300dp dock height), fold "收起查看对话" inside
@@ -2025,27 +2652,34 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         final leafWorkspaceFiles = _mentionTrigger == '@'
                             ? leafRef.watch(appProvider.select((s) => s.workspaceFiles))
                             : const <WorkspaceFileNode>[];
+                        final leafWorkspaceDiffs = _mentionTrigger == '@'
+                            ? leafRef.watch(appProvider.select((s) => s.workspaceDiffs))
+                            : const <WorkspaceDiffRecord>[];
+                        final leafSessions = _mentionTrigger == '@'
+                            ? leafRef.watch(appProvider.select((s) => s.sessions))
+                            : const <ChatSessionItem>[];
+                        final leafActiveSessionId = _mentionTrigger == '@'
+                            ? leafRef.watch(appProvider.select((s) => s.activeSessionId))
+                            : null;
                         return ValueListenableBuilder<int>(
                           valueListenable: _suggestionTickNotifier,
                           builder: (context, _, __) {
                             final filteredCommands = _mentionTrigger == '/'
-                                ? leafSlashCommands
-                                    .where((c) =>
-                                        _mentionQuery.isEmpty ||
-                                        c.command.toLowerCase().contains(_mentionQuery) ||
-                                        c.title.toLowerCase().contains(_mentionQuery) ||
-                                        c.desc.toLowerCase().contains(_mentionQuery) ||
-                                        c.category.toLowerCase().contains(_mentionQuery))
-                                    .take(24)
-                                    .toList(growable: false)
+                                ? ChatComposerDock.rankSlashCommands(
+                                    leafSlashCommands,
+                                    _mentionQuery,
+                                  )
                                 : const <SlashCommandItem>[];
                             final filteredRefs = _mentionTrigger == '@'
                                 ? () {
                                     final seen = <String>{};
-                                    final candidates = <({Map<String, String> item, int rank})>[];
+                                    final candidates =
+                                        <({Map<String, String> item, int rank, int sectionOrder})>[];
                                     bool isSubsequence(String needle, String haystack) {
                                       var ni = 0;
-                                      for (var hi = 0; hi < haystack.length && ni < needle.length; hi++) {
+                                      for (var hi = 0;
+                                          hi < haystack.length && ni < needle.length;
+                                          hi++) {
                                         if (haystack.codeUnitAt(hi) == needle.codeUnitAt(ni)) {
                                           ni++;
                                         }
@@ -2062,7 +2696,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       if (base.startsWith(q) || lLow.startsWith(q)) return 0;
                                       if (base.contains(q) || lLow.contains(q)) return 1;
                                       if (pLow.contains(q)) return 2;
-                                      final tokens = q.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+                                      final tokens = q
+                                          .split(RegExp(r'\s+'))
+                                          .where((w) => w.isNotEmpty)
+                                          .toList();
                                       if (tokens.length > 1) {
                                         final combined = '$pLow $lLow';
                                         if (tokens.every(combined.contains)) return 3;
@@ -2075,23 +2712,99 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       }
                                       return -1;
                                     }
+                                    // 1. Modified workspace files (0ms instant, highest Codex relevance!)
+                                    for (final d in leafWorkspaceDiffs) {
+                                      final p = d.path.trim();
+                                      if (p.isEmpty) continue;
+                                      final rank = rankFor(p, '');
+                                      if (rank >= 0 && seen.add(p)) {
+                                        final badge = d.summary == '新增'
+                                            ? 'A +${d.added}'
+                                            : (d.summary == '已删除'
+                                                ? 'D -${d.removed}'
+                                                : 'M +${d.added}');
+                                        candidates.add((
+                                          item: {
+                                            'path': p,
+                                            'kind': 'file',
+                                            'section': 'modified',
+                                            'diffBadge': badge,
+                                          },
+                                          rank: rank,
+                                          sectionOrder: 0,
+                                        ));
+                                      }
+                                    }
+                                    // 2. Remote fetched refs (live server search)
                                     for (final r in _remoteRefs) {
                                       final p = r['path'] ?? '';
                                       final lbl = r['label'] ?? '';
                                       if (p.isEmpty) continue;
+                                      final isSess = r['kind'] == 'session';
+                                      if (isSess && p == 'session:$leafActiveSessionId') continue;
                                       final rank = rankFor(p, lbl);
                                       if (rank >= 0 && seen.add(p)) {
-                                        candidates.add((item: r, rank: rank));
+                                        candidates.add((
+                                          item: {
+                                            ...r,
+                                            'section': isSess ? 'session' : 'file',
+                                          },
+                                          rank: rank,
+                                          sectionOrder: isSess ? 2 : 1,
+                                        ));
+                                      }
+                                    }
+                                    // 3. 0ms cached workspace file index + mounted workspace tree
+                                    for (final p in ctrl.getCachedMentionFilePaths()) {
+                                      final rank = rankFor(p, '');
+                                      if (rank >= 0 && seen.add(p)) {
+                                        candidates.add((
+                                          item: {'path': p, 'kind': 'file', 'section': 'file'},
+                                          rank: rank,
+                                          sectionOrder: 1,
+                                        ));
                                       }
                                     }
                                     for (final p in _getFlattenedFilePaths(leafWorkspaceFiles)) {
                                       final rank = rankFor(p, '');
                                       if (rank >= 0 && seen.add(p)) {
-                                        candidates.add((item: {'path': p, 'kind': 'file'}, rank: rank));
+                                        candidates.add((
+                                          item: {'path': p, 'kind': 'file', 'section': 'file'},
+                                          rank: rank,
+                                          sectionOrder: 1,
+                                        ));
                                       }
                                     }
-                                    if (_mentionQuery.isNotEmpty && candidates.length > 1) {
-                                      candidates.sort((a, b) => a.rank.compareTo(b.rank));
+                                    // 4. 0ms local recent sessions (so `@` always surfaces conversations!)
+                                    var localSessAdded = 0;
+                                    for (final s in leafSessions) {
+                                      if (s.archived || s.id == leafActiveSessionId) continue;
+                                      final p = 'session:${s.id}';
+                                      final rank = rankFor(p, s.title);
+                                      if (rank >= 0 && seen.add(p)) {
+                                        candidates.add((
+                                          item: {
+                                            'path': p,
+                                            'label': s.title,
+                                            'kind': 'session',
+                                            'section': 'session',
+                                          },
+                                          rank: rank,
+                                          sectionOrder: 2,
+                                        ));
+                                        if (++localSessAdded >= 6 && _mentionQuery.isEmpty) break;
+                                      }
+                                    }
+                                    if (_mentionQuery.isNotEmpty) {
+                                      candidates.sort((a, b) {
+                                        final byRank = a.rank.compareTo(b.rank);
+                                        if (byRank != 0) return byRank;
+                                        return a.sectionOrder.compareTo(b.sectionOrder);
+                                      });
+                                    } else {
+                                      candidates.sort(
+                                        (a, b) => a.sectionOrder.compareTo(b.sectionOrder),
+                                      );
                                     }
                                     return [
                                       for (var i = 0; i < candidates.length && i < 24; i++)
@@ -2386,6 +3099,19 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                       for (var ri = 0; ri < filteredRefs.length; ri++)
                                                         () {
                                                           final refItem = filteredRefs[ri];
+                                                          final prevSection = ri > 0
+                                                              ? filteredRefs[ri - 1]['section']
+                                                              : null;
+                                                          final curSection = refItem['section'];
+                                                          final showSectionHeader =
+                                                              _mentionQuery.isEmpty &&
+                                                              curSection != null &&
+                                                              curSection != prevSection;
+                                                          final sectionTitle = switch (curSection) {
+                                                            'modified' => '已修改文件',
+                                                            'session' => '历史对话',
+                                                            _ => '工作区文件',
+                                                          };
                                                           final active = (isDesktopPlatform || _keyboardNavigatingSuggestions) &&
                                                               ri ==
                                                                   activeSuggestionIdx.clamp(
@@ -2395,6 +3121,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                           final isSess = refItem['kind'] == 'session';
                                                           final rawPath = refItem['path'] ?? '';
                                                           final rawLabel = refItem['label'] ?? '';
+                                                          final diffBadge = refItem['diffBadge'] ?? '';
                                                           final lastSlash = rawPath.lastIndexOf('/');
                                                           final primaryText = isSess
                                                               ? (rawLabel.isNotEmpty ? rawLabel : rawPath)
@@ -2406,7 +3133,63 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                               : (lastSlash > 0
                                                                   ? rawPath.substring(0, lastSlash)
                                                                   : '');
-                                                          return MouseRegion(
+                                                          final q = _mentionQuery.trim().toLowerCase();
+                                                          final basePrimaryStyle = TextStyle(
+                                                            fontFamily: isSess ? null : 'monospace',
+                                                            fontSize: 12.5,
+                                                            fontWeight: FontWeight.w600,
+                                                            color: t.text,
+                                                          );
+                                                          Widget buildPrimaryLabel() {
+                                                            if (q.isEmpty) {
+                                                              return Text(
+                                                                primaryText,
+                                                                maxLines: 1,
+                                                                overflow: TextOverflow.ellipsis,
+                                                                style: basePrimaryStyle,
+                                                              );
+                                                            }
+                                                            final low = primaryText.toLowerCase();
+                                                            final hit = low.indexOf(q);
+                                                            if (hit < 0) {
+                                                              return Text(
+                                                                primaryText,
+                                                                maxLines: 1,
+                                                                overflow: TextOverflow.ellipsis,
+                                                                style: basePrimaryStyle,
+                                                              );
+                                                            }
+                                                            return Text.rich(
+                                                              TextSpan(
+                                                                style: basePrimaryStyle,
+                                                                children: [
+                                                                  if (hit > 0)
+                                                                    TextSpan(
+                                                                      text: primaryText.substring(0, hit),
+                                                                    ),
+                                                                  TextSpan(
+                                                                    text: primaryText.substring(
+                                                                      hit,
+                                                                      hit + q.length,
+                                                                    ),
+                                                                    style: basePrimaryStyle.copyWith(
+                                                                      fontWeight: FontWeight.w800,
+                                                                      color: isSess ? t.dusk : t.primary,
+                                                                    ),
+                                                                  ),
+                                                                  if (hit + q.length < primaryText.length)
+                                                                    TextSpan(
+                                                                      text: primaryText.substring(
+                                                                        hit + q.length,
+                                                                      ),
+                                                                    ),
+                                                                ],
+                                                              ),
+                                                              maxLines: 1,
+                                                              overflow: TextOverflow.ellipsis,
+                                                            );
+                                                          }
+                                                          final rowWidget = MouseRegion(
                                                             onEnter: (_) {
                                                               if (_activeSuggestionIdxNotifier.value != ri) {
                                                                 _keyboardNavigatingSuggestions = true;
@@ -2424,7 +3207,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                   const Duration(milliseconds: 110),
                                                                 ),
                                                                 curve: Curves.easeOutCubic,
-                                                                constraints: const BoxConstraints(minHeight: 44),
+                                                                constraints: const BoxConstraints(minHeight: 42),
                                                                 alignment: Alignment.centerLeft,
                                                                 decoration: ShapeDecoration(
                                                                   gradient: LinearGradient(
@@ -2450,16 +3233,20 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                 ),
                                                                 padding: const EdgeInsets.symmetric(
                                                                   horizontal: 8,
-                                                                  vertical: 7,
+                                                                  vertical: 6.5,
                                                                 ),
                                                                 child: Row(
                                                                   children: [
                                                                     Icon(
                                                                       isSess
                                                                           ? CupertinoIcons.chat_bubble_text_fill
-                                                                          : CupertinoIcons.doc_text_fill,
+                                                                          : previewFileIcon(rawPath),
                                                                       size: 14.5,
-                                                                      color: isSess ? t.dusk : t.primary,
+                                                                      color: isSess
+                                                                          ? t.dusk
+                                                                          : (diffBadge.isNotEmpty
+                                                                              ? t.warn
+                                                                              : t.primary),
                                                                     ),
                                                                     const SizedBox(width: 9),
                                                                     Expanded(
@@ -2467,17 +3254,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                         mainAxisSize: MainAxisSize.min,
                                                                         crossAxisAlignment: CrossAxisAlignment.start,
                                                                         children: [
-                                                                          Text(
-                                                                            primaryText,
-                                                                            maxLines: 1,
-                                                                            overflow: TextOverflow.ellipsis,
-                                                                            style: TextStyle(
-                                                                              fontFamily: isSess ? null : 'monospace',
-                                                                              fontSize: 12.5,
-                                                                              fontWeight: FontWeight.w600,
-                                                                              color: t.text,
-                                                                            ),
-                                                                          ),
+                                                                          buildPrimaryLabel(),
                                                                           if (secondaryText.isNotEmpty)
                                                                             Text(
                                                                               secondaryText,
@@ -2492,10 +3269,63 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                         ],
                                                                       ),
                                                                     ),
+                                                                    if (diffBadge.isNotEmpty) ...[
+                                                                      const SizedBox(width: 6),
+                                                                      GrassBagFresnelGlassSurface(
+                                                                        isPill: true,
+                                                                        innerWell: true,
+                                                                        tintColor: diffBadge.startsWith('A')
+                                                                            ? t.okSoft
+                                                                            : (diffBadge.startsWith('D')
+                                                                                ? t.errSoft
+                                                                                : t.warnSoft),
+                                                                        padding: const EdgeInsets.symmetric(
+                                                                          horizontal: 6,
+                                                                          vertical: 2,
+                                                                        ),
+                                                                        child: Text(
+                                                                          diffBadge,
+                                                                          style: TextStyle(
+                                                                            fontFamily: 'monospace',
+                                                                            fontSize: 10,
+                                                                            fontWeight: FontWeight.w700,
+                                                                            color: diffBadge.startsWith('A')
+                                                                                ? t.ok
+                                                                                : (diffBadge.startsWith('D')
+                                                                                    ? t.err
+                                                                                    : t.warn),
+                                                                          ),
+                                                                        ),
+                                                                      ),
+                                                                    ],
                                                                   ],
                                                                 ),
                                                               ),
                                                             ),
+                                                          );
+                                                          if (!showSectionHeader) return rowWidget;
+                                                          return Column(
+                                                            mainAxisSize: MainAxisSize.min,
+                                                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                                                            children: [
+                                                              Padding(
+                                                                padding: EdgeInsets.fromLTRB(
+                                                                  8,
+                                                                  ri == 0 ? 2 : 7,
+                                                                  8,
+                                                                  3,
+                                                                ),
+                                                                child: Text(
+                                                                  sectionTitle,
+                                                                  style: TextStyle(
+                                                                    fontSize: 10.5,
+                                                                    fontWeight: FontWeight.w600,
+                                                                    color: t.text3,
+                                                                  ),
+                                                                ),
+                                                              ),
+                                                              rowWidget,
+                                                            ],
                                                           );
                                                         }(),
                                                   ],
@@ -2559,6 +3389,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   onClose: () => _setPlusOpen(false),
                                   onOpenTerminal: widget.onOpenTerminal,
                                   onOpenVoice: state.speechConfigured ? _openVoiceInput : null,
+                                  onTriggerMention: () => _triggerQuickInsertToken('@'),
+                                  onTriggerSlash: () => _triggerQuickInsertToken('/'),
                                 ),
                               ),
                             ),
@@ -2611,7 +3443,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     icon: CupertinoIcons.arrow_turn_down_right,
                                     iconColor: t.primary,
                                     title: '插话引导',
-                                    subtitle: '立即注入当前正在执行的任务',
+                                    subtitle: '在当前步骤间隙立即注入，调整方向',
                                     isDefault: state.busyEnterMode == 'steer',
                                     onTap: () {
                                       _setStreamModeDeckOpen(false);
@@ -2623,7 +3455,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     icon: CupertinoIcons.text_append,
                                     iconColor: t.primary,
                                     title: '本轮后排队',
-                                    subtitle: '等待当前回复结束后自动发送',
+                                    subtitle: '等待当前回复结束后自动继续',
                                     isDefault: state.busyEnterMode != 'steer',
                                     onTap: () {
                                       _setStreamModeDeckOpen(false);
@@ -2641,6 +3473,30 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       _setStreamModeDeckOpen(false);
                                       unawaited(_submit(mode: 'interrupt'));
                                     },
+                                  ),
+                                  Divider(height: 0.5, indent: 8, endIndent: 8, color: t.sep),
+                                  Padding(
+                                    padding: const EdgeInsets.fromLTRB(10, 7, 8, 3),
+                                    child: Row(
+                                      children: [
+                                        Text(
+                                          '默认发送',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: t.text3,
+                                          ),
+                                        ),
+                                        const Spacer(),
+                                        _BusyDefaultModeSwitch(
+                                          activeMode: state.busyEnterMode,
+                                          onSelect: (m) {
+                                            HapticFeedback.selectionClick();
+                                            unawaited(ctrl.setBusyEnterMode(m));
+                                          },
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                 ],
                               ),
@@ -3094,19 +3950,15 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                               tier: state.glassTier,
                               borderRadius: 28,
                               elevated: true,
+                              // Single-pass lightweight Liquid Glass shader over scrolling chat & moving IME:
+                              // eliminates 2x BackdropFilter + 12-tap chromatic shader + toImageSync on every scroll/IME frame!
+                              // Native Column (NO outer AnimatedSize!) keeps multiline TextField growth crisp & lag-free!
+                              useCardQuality: true,
                               interactiveGlow: false,
                               padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-                              child: AnimatedSize(
-                                duration: GrassBagMotion.duration(
-                                  context,
-                                  const Duration(milliseconds: 180),
-                                  reduced: const Duration(milliseconds: 1),
-                                ),
-                                curve: Curves.easeOutCubic,
-                                alignment: Alignment.bottomCenter,
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
                                   if (state.offlineUnsentNotice != null && !state.isDshConnected)
                                     Padding(
                                       key: const ValueKey('composer-offline-unsent-strip'),
@@ -3352,6 +4204,95 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         );
                                       },
                                     ),
+                                  if (_activeQuote != null)
+                                    Padding(
+                                      key: const ValueKey('composer-quote-card'),
+                                      padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
+                                      child: GrassBagFresnelGlassSurface(
+                                        borderRadius: 14,
+                                        innerWell: true,
+                                        tintColor: t.primarySoft,
+                                        padding: const EdgeInsets.fromLTRB(10, 6, 4, 6),
+                                        child: Row(
+                                          crossAxisAlignment: CrossAxisAlignment.center,
+                                          children: [
+                                            Container(
+                                              width: 2.5,
+                                              height: 28,
+                                              decoration: BoxDecoration(
+                                                color: t.primary,
+                                                borderRadius: BorderRadius.circular(2),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment: CrossAxisAlignment.start,
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Row(
+                                                    children: [
+                                                      Icon(
+                                                        CupertinoIcons.quote_bubble_fill,
+                                                        size: 11,
+                                                        color: t.primary,
+                                                      ),
+                                                      const SizedBox(width: 4),
+                                                      Text(
+                                                        _activeQuote!.sourceLabel ?? '引用回复',
+                                                        style: TextStyle(
+                                                          fontSize: 10.5,
+                                                          fontWeight: FontWeight.w700,
+                                                          color: t.primary,
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                  const SizedBox(height: 1.5),
+                                                  Text(
+                                                    _activeQuote!.text.replaceAll('\n', ' '),
+                                                    maxLines: 2,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      height: 1.32,
+                                                      color: t.text2,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            Tooltip(
+                                              message: '取消引用',
+                                              excludeFromSemantics: true,
+                                              child: Semantics(
+                                                button: true,
+                                                label: '取消引用',
+                                                child: GrassBagSpringTap(
+                                                  onTap: () {
+                                                    HapticFeedback.selectionClick();
+                                                    setState(() => _activeQuote = null);
+                                                  },
+                                                  pressedScale: 0.88,
+                                                  haptic: true,
+                                                  child: SizedBox(
+                                                    width: 32,
+                                                    height: 32,
+                                                    child: Center(
+                                                      child: Icon(
+                                                        CupertinoIcons.xmark,
+                                                        size: 13,
+                                                        color: t.primary,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
                                   if (_pickedReferences.isNotEmpty)
                                     SizedBox(
                                       height: 36,
@@ -3366,10 +4307,20 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                           final path = (refItem['path'] ?? '').toString();
                                           final label = (refItem['label'] ?? '').toString();
                                           final isSess = refItem['kind'] == 'session';
-                                          final slash = path.lastIndexOf('/');
+                                          final parsed = _parseFileLineRange(path);
+                                          final slash = parsed.filePath.lastIndexOf('/');
+                                          final baseName = slash >= 0
+                                              ? parsed.filePath.substring(slash + 1)
+                                              : parsed.filePath;
+                                          final lineTag = parsed.startLine != null
+                                              ? (parsed.endLine != null &&
+                                                      parsed.endLine! > parsed.startLine!
+                                                  ? ':L${parsed.startLine}-L${parsed.endLine}'
+                                                  : ':L${parsed.startLine}')
+                                              : '';
                                           final display = label.isNotEmpty
                                               ? label
-                                              : (slash >= 0 ? path.substring(slash + 1) : path);
+                                              : '$baseName$lineTag';
                                           return GrassBagFresnelGlassSurface(
                                             isPill: true,
                                             innerWell: true,
@@ -3381,26 +4332,46 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             child: Row(
                                               mainAxisSize: MainAxisSize.min,
                                               children: [
-                                                Icon(
-                                                  isSess
-                                                      ? CupertinoIcons.chat_bubble_text_fill
-                                                      : CupertinoIcons.doc_text_fill,
-                                                  size: 12,
-                                                  color: isSess ? t.dusk : t.primary,
-                                                ),
-                                                const SizedBox(width: 4.5),
-                                                ConstrainedBox(
-                                                  constraints: const BoxConstraints(maxWidth: 160),
-                                                  child: Text(
-                                                    display,
-                                                    maxLines: 1,
-                                                    overflow: TextOverflow.ellipsis,
-                                                    style: TextStyle(
-                                                      fontFamily: isSess ? null : 'monospace',
-                                                      fontSize: 11.5,
-                                                      fontWeight: FontWeight.w600,
-                                                      color: isSess ? t.dusk : t.primary,
-                                                    ),
+                                                GestureDetector(
+                                                  behavior: HitTestBehavior.opaque,
+                                                  onTap: !isSess && parsed.filePath.isNotEmpty
+                                                      ? () {
+                                                          HapticFeedback.selectionClick();
+                                                          showWorkspaceFilePreviewSheet(
+                                                            context,
+                                                            path: parsed.filePath,
+                                                            title: baseName,
+                                                            initialLine: parsed.startLine,
+                                                            highlightEndLine: parsed.endLine,
+                                                          );
+                                                        }
+                                                      : null,
+                                                  child: Row(
+                                                    mainAxisSize: MainAxisSize.min,
+                                                    children: [
+                                                      Icon(
+                                                        isSess
+                                                            ? CupertinoIcons.chat_bubble_text_fill
+                                                            : previewFileIcon(parsed.filePath),
+                                                        size: 12,
+                                                        color: isSess ? t.dusk : t.primary,
+                                                      ),
+                                                      const SizedBox(width: 4.5),
+                                                      ConstrainedBox(
+                                                        constraints: const BoxConstraints(maxWidth: 168),
+                                                        child: Text(
+                                                          display,
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow.ellipsis,
+                                                          style: TextStyle(
+                                                            fontFamily: isSess ? null : 'monospace',
+                                                            fontSize: 11.5,
+                                                            fontWeight: FontWeight.w600,
+                                                            color: isSess ? t.dusk : t.primary,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    ],
                                                   ),
                                                 ),
                                                 GrassBagSpringTap(
@@ -3667,140 +4638,312 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             ),
                                       ),
                                     ),
-                                  if (state.queuedMessages.isNotEmpty)
-                                    Padding(
-                                            padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
-                                            child: GrassBagFresnelGlassSurface(
-                                              borderRadius: 15,
-                                              innerWell: true,
-                                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                                              child: ConstrainedBox(
-                                                constraints: const BoxConstraints(maxHeight: 112),
-                                                child: SingleChildScrollView(
-                                                  physics: const BouncingScrollPhysics(),
-                                                  child: Column(
-                                                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                                                    mainAxisSize: MainAxisSize.min,
-                                                    children: [
-                                                      Text(
-                                                        '待发送队列 (${state.queuedMessages.length})',
-                                                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.text3),
-                                                      ),
-                                                      const SizedBox(height: 4),
-                                                      for (final q in state.queuedMessages)
-                                                        Padding(
-                                                          padding: const EdgeInsets.only(top: 3),
-                                                          child: Row(
-                                                            children: [
+                                  AnimatedSize(
+                                    duration: GrassBagMotion.duration(
+                                      context,
+                                      const Duration(milliseconds: 210),
+                                      reduced: const Duration(milliseconds: 1),
+                                    ),
+                                    curve: Curves.easeOutCubic,
+                                    alignment: Alignment.bottomCenter,
+                                    child: state.queuedMessages.isEmpty
+                                        ? const SizedBox.shrink()
+                                        : () {
+                                            final steerItems = [
+                                              for (final q in state.queuedMessages)
+                                                if (q.mode == 'steer') q,
+                                            ];
+                                            final queueItems = [
+                                              for (final q in state.queuedMessages)
+                                                if (q.mode != 'steer') q,
+                                            ];
+                                            final ordered = [
+                                              ...steerItems,
+                                              ...queueItems,
+                                            ];
+                                            final headerLabel = steerItems.isNotEmpty && queueItems.isNotEmpty
+                                                ? '插话 ${steerItems.length} · 排队 ${queueItems.length}'
+                                                : (steerItems.isNotEmpty
+                                                    ? '即将插话 (${steerItems.length}) · 下步生效'
+                                                    : '待发队列 (${queueItems.length}) · 本轮后发送');
+                                            var queueOrder = 0;
+                                            return Padding(
+                                              padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
+                                              child: GrassBagFresnelGlassSurface(
+                                                borderRadius: 16,
+                                                innerWell: true,
+                                                padding: const EdgeInsets.fromLTRB(10, 8, 8, 7),
+                                                child: ConstrainedBox(
+                                                  constraints: const BoxConstraints(maxHeight: 164),
+                                                  child: SingleChildScrollView(
+                                                    physics: const BouncingScrollPhysics(),
+                                                    child: Column(
+                                                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        Row(
+                                                          children: [
+                                                            if (steerItems.isNotEmpty) ...[
                                                               Container(
-                                                                padding: const EdgeInsets.symmetric(
-                                                                  horizontal: 6,
-                                                                  vertical: 2,
-                                                                ),
-                                                                decoration: ShapeDecoration(
-                                                                  color: q.mode == 'steer'
-                                                                      ? t.primarySoft
-                                                                      : t.fill2,
-                                                                  shape: RoundedSuperellipseBorder(
-                                                                    borderRadius: BorderRadius.circular(7),
-                                                                    side: BorderSide(
-                                                                      color: q.mode == 'steer'
-                                                                          ? t.primary.withValues(alpha: 0.28)
-                                                                          : t.sep,
-                                                                      width: 0.55,
-                                                                    ),
-                                                                  ),
-                                                                ),
-                                                                child: Text(
-                                                                  q.mode == 'steer' ? '插话' : '排队',
-                                                                  style: TextStyle(
-                                                                    fontSize: 10,
-                                                                    fontWeight: FontWeight.w600,
-                                                                    color: q.mode == 'steer'
-                                                                        ? t.primary
-                                                                        : t.text2,
-                                                                  ),
+                                                                width: 6,
+                                                                height: 6,
+                                                                decoration: BoxDecoration(
+                                                                  color: t.primary,
+                                                                  shape: BoxShape.circle,
                                                                 ),
                                                               ),
                                                               const SizedBox(width: 6),
-                                                              Expanded(
-                                                                child: GestureDetector(
-                                                                  behavior: HitTestBehavior.opaque,
-                                                                  onTap: () {
-                                                                    HapticFeedback.selectionClick();
-                                                                    _showEditQueuedDialog(context, q);
-                                                                  },
+                                                            ],
+                                                            Expanded(
+                                                              child: Text(
+                                                                headerLabel,
+                                                                maxLines: 1,
+                                                                overflow: TextOverflow.ellipsis,
+                                                                style: TextStyle(
+                                                                  fontSize: 11,
+                                                                  fontWeight: FontWeight.w600,
+                                                                  color: steerItems.isNotEmpty ? t.primary : t.text3,
+                                                                ),
+                                                              ),
+                                                            ),
+                                                            if (ordered.length >= 2)
+                                                              GrassBagSpringTap(
+                                                                pressedScale: 0.92,
+                                                                enablePointerGlow: false,
+                                                                haptic: true,
+                                                                onTap: () => unawaited(ctrl.clearQueuedMessages()),
+                                                                child: Padding(
+                                                                  padding: const EdgeInsets.symmetric(
+                                                                    horizontal: 6,
+                                                                    vertical: 2,
+                                                                  ),
                                                                   child: Text(
-                                                                    q.text.replaceAll('\n', ' '),
-                                                                    maxLines: 1,
-                                                                    overflow: TextOverflow.ellipsis,
-                                                                    style: TextStyle(fontSize: 12.5, color: t.text),
-                                                                  ),
-                                                                ),
-                                                              ),
-                                                              Tooltip(
-                                                                message: '编辑待发消息',
-                                                                child: GrassBagSpringTap(
-                                                                  pressedScale: 0.88,
-                                                                  haptic: true,
-                                                                  onTap: () => _showEditQueuedDialog(context, q),
-                                                                  child: SizedBox(
-                                                                    width: 36,
-                                                                    height: 36,
-                                                                    child: Center(
-                                                                      child: Icon(CupertinoIcons.pencil, size: 13.5, color: t.text3),
+                                                                    '清空',
+                                                                    style: TextStyle(
+                                                                      fontSize: 11,
+                                                                      fontWeight: FontWeight.w500,
+                                                                      color: t.text3,
                                                                     ),
                                                                   ),
                                                                 ),
                                                               ),
-                                                              if (q.mode != 'steer') ...[
-                                                                const SizedBox(width: 4),
-                                                                GrassBagSpringTap(
-                                                                  enablePointerGlow: false,
-                                                                  haptic: true,
-                                                                  onTap: () => ctrl.promoteQueuedMessage(q.id),
-                                                                  child: GrassBagFresnelGlassSurface(
-                                                                    isPill: true,
-                                                                    innerWell: true,
-                                                                    interactive: true,
-                                                                    tintColor: t.primarySoft,
-                                                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                                                                    child: Text(
-                                                                      '改插话',
-                                                                      style: TextStyle(
-                                                                        fontSize: 11,
-                                                                        fontWeight: FontWeight.w600,
-                                                                        color: t.primary,
+                                                          ],
+                                                        ),
+                                                        const SizedBox(height: 5),
+                                                        for (var idx = 0; idx < ordered.length; idx++)
+                                                          () {
+                                                            final q = ordered[idx];
+                                                            final isSteer = q.mode == 'steer';
+                                                            final qNum = isSteer ? 0 : ++queueOrder;
+                                                            return Column(
+                                                              mainAxisSize: MainAxisSize.min,
+                                                              children: [
+                                                                if (idx > 0)
+                                                                  Divider(
+                                                                    height: 1,
+                                                                    thickness: 0.5,
+                                                                    color: t.sep.withValues(alpha: 0.65),
+                                                                  ),
+                                                                Padding(
+                                                                  padding: const EdgeInsets.symmetric(vertical: 4),
+                                                                  child: Row(
+                                                                    children: [
+                                                                      Container(
+                                                                        padding: const EdgeInsets.symmetric(
+                                                                          horizontal: 6,
+                                                                          vertical: 2.5,
+                                                                        ),
+                                                                        decoration: ShapeDecoration(
+                                                                          color: isSteer ? t.primarySoft : t.fill2,
+                                                                          shape: RoundedSuperellipseBorder(
+                                                                            borderRadius: BorderRadius.circular(7),
+                                                                            side: BorderSide(
+                                                                              color: isSteer
+                                                                                  ? t.primary.withValues(alpha: 0.28)
+                                                                                  : t.sep,
+                                                                              width: 0.55,
+                                                                            ),
+                                                                          ),
+                                                                        ),
+                                                                        child: Row(
+                                                                          mainAxisSize: MainAxisSize.min,
+                                                                          children: [
+                                                                            if (isSteer) ...[
+                                                                              Icon(
+                                                                                CupertinoIcons.arrow_turn_down_right,
+                                                                                size: 9.5,
+                                                                                color: t.primary,
+                                                                              ),
+                                                                              const SizedBox(width: 3),
+                                                                            ],
+                                                                            Text(
+                                                                              isSteer ? '插话' : '#$qNum',
+                                                                              style: TextStyle(
+                                                                                fontSize: 10,
+                                                                                fontWeight: FontWeight.w600,
+                                                                                fontFeatures: const [
+                                                                                  FontFeature.tabularFigures(),
+                                                                                ],
+                                                                                color: isSteer ? t.primary : t.text2,
+                                                                              ),
+                                                                            ),
+                                                                          ],
+                                                                        ),
                                                                       ),
-                                                                    ),
+                                                                      const SizedBox(width: 7),
+                                                                      Expanded(
+                                                                        child: GestureDetector(
+                                                                          behavior: HitTestBehavior.opaque,
+                                                                          onTap: () {
+                                                                            HapticFeedback.selectionClick();
+                                                                            if (q.canEditText) {
+                                                                              _showEditQueuedDialog(context, q);
+                                                                            } else {
+                                                                              unawaited(ctrl.recallQueuedMessage(q.id));
+                                                                            }
+                                                                          },
+                                                                          child: Row(
+                                                                            children: [
+                                                                              Expanded(
+                                                                                child: Text(
+                                                                                  q.text.replaceAll('\n', ' '),
+                                                                                  maxLines: 2,
+                                                                                  overflow: TextOverflow.ellipsis,
+                                                                                  style: TextStyle(
+                                                                                    fontSize: 12.5,
+                                                                                    height: 1.32,
+                                                                                    color: t.text,
+                                                                                  ),
+                                                                                ),
+                                                                              ),
+                                                                              if (q.attachmentCount > 0 && q.hasText) ...[
+                                                                                const SizedBox(width: 5),
+                                                                                Icon(
+                                                                                  CupertinoIcons.paperclip,
+                                                                                  size: 11,
+                                                                                  color: t.text3,
+                                                                                ),
+                                                                                Text(
+                                                                                  '${q.attachmentCount}',
+                                                                                  style: TextStyle(
+                                                                                    fontSize: 10.5,
+                                                                                    fontFeatures: const [
+                                                                                      FontFeature.tabularFigures(),
+                                                                                    ],
+                                                                                    color: t.text3,
+                                                                                  ),
+                                                                                ),
+                                                                              ],
+                                                                            ],
+                                                                          ),
+                                                                        ),
+                                                                      ),
+                                                                      if (!isSteer) ...[
+                                                                        const SizedBox(width: 4),
+                                                                        GrassBagSpringTap(
+                                                                          enablePointerGlow: false,
+                                                                          pressedScale: 0.92,
+                                                                          haptic: true,
+                                                                          onTap: () => unawaited(
+                                                                            ctrl.promoteQueuedMessage(q.id),
+                                                                          ),
+                                                                          child: GrassBagFresnelGlassSurface(
+                                                                            isPill: true,
+                                                                            innerWell: true,
+                                                                            interactive: true,
+                                                                            tintColor: t.primarySoft,
+                                                                            padding: const EdgeInsets.symmetric(
+                                                                              horizontal: 8,
+                                                                              vertical: 4.5,
+                                                                            ),
+                                                                            child: Text(
+                                                                              '改插话',
+                                                                              style: TextStyle(
+                                                                                fontSize: 11,
+                                                                                fontWeight: FontWeight.w600,
+                                                                                color: t.primary,
+                                                                              ),
+                                                                            ),
+                                                                          ),
+                                                                        ),
+                                                                      ],
+                                                                      const SizedBox(width: 2),
+                                                                      if (q.canEditText)
+                                                                        Tooltip(
+                                                                          message: '编辑待发消息',
+                                                                          child: GrassBagSpringTap(
+                                                                            pressedScale: 0.88,
+                                                                            haptic: true,
+                                                                            onTap: () => _showEditQueuedDialog(context, q),
+                                                                            child: SizedBox(
+                                                                              width: 30,
+                                                                              height: 30,
+                                                                              child: Center(
+                                                                                child: Icon(
+                                                                                  CupertinoIcons.pencil,
+                                                                                  size: 13,
+                                                                                  color: t.text3,
+                                                                                ),
+                                                                              ),
+                                                                            ),
+                                                                          ),
+                                                                        ),
+                                                                      Tooltip(
+                                                                        message: '收回到输入框修改',
+                                                                        child: GrassBagSpringTap(
+                                                                          pressedScale: 0.88,
+                                                                          haptic: true,
+                                                                          onTap: () => unawaited(
+                                                                            ctrl.recallQueuedMessage(q.id),
+                                                                          ),
+                                                                          child: SizedBox(
+                                                                            width: 30,
+                                                                            height: 30,
+                                                                            child: Center(
+                                                                              child: Icon(
+                                                                                CupertinoIcons.arrow_down_left,
+                                                                                size: 13.5,
+                                                                                color: t.text3,
+                                                                              ),
+                                                                            ),
+                                                                          ),
+                                                                        ),
+                                                                      ),
+                                                                      Tooltip(
+                                                                        message: '移出队列',
+                                                                        child: GrassBagSpringTap(
+                                                                          pressedScale: 0.88,
+                                                                          haptic: true,
+                                                                          onTap: () => unawaited(
+                                                                            ctrl.removeQueuedMessage(q.id),
+                                                                          ),
+                                                                          child: SizedBox(
+                                                                            width: 30,
+                                                                            height: 30,
+                                                                            child: Center(
+                                                                              child: Icon(
+                                                                                CupertinoIcons.xmark,
+                                                                                size: 13.5,
+                                                                                color: t.text3,
+                                                                              ),
+                                                                            ),
+                                                                          ),
+                                                                        ),
+                                                                      ),
+                                                                    ],
                                                                   ),
                                                                 ),
                                                               ],
-                                                              const SizedBox(width: 6),
-                                                              Tooltip(
-                                                                message: '移出队列',
-                                                                child: GrassBagSpringTap(
-                                                                  pressedScale: 0.88,
-                                                                  haptic: true,
-                                                                  onTap: () => ctrl.removeQueuedMessage(q.id),
-                                                                  child: SizedBox(
-                                                                    width: 36,
-                                                                    height: 36,
-                                                                    child: Center(
-                                                                      child: Icon(CupertinoIcons.xmark, size: 13.5, color: t.text3),
-                                                                    ),
-                                                                  ),
-                                                                ),
-                                                              ),
-                                                            ],
-                                                          ),
-                                                        ),
-                                                    ],
+                                                            );
+                                                          }(),
+                                                      ],
+                                                    ),
                                                   ),
                                                 ),
                                               ),
-                                            ),
-                                          ),
+                                            );
+                                          }(),
+                                  ),
                                   RepaintBoundary(
                                     child: GestureDetector(
                                       behavior: HitTestBehavior.translucent,
@@ -3890,17 +5033,19 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                         ? '请点击下方「待授权」完成授权…'
                                                         : (needsModelConfig
                                                             ? '登录 DeepSeek 或添加 API Key 后即可对话…'
-                                                            : (state.pendingAttachments.isNotEmpty
-                                                                ? '添加说明，或直接发送附件…'
-                                                                : (state.isStreaming
-                                                                    ? (state.busyEnterMode == 'steer'
-                                                                        ? '生成中，输入内容可直接插话…'
-                                                                        : '生成中，输入内容可排队发送…')
-                                                                    : (state.planMode
-                                                                        ? '计划模式：先出方案，确认后执行…'
-                                                                        : (isDesktopPlatform
-                                                                            ? '给 GrassBag 发消息…（Enter 发送 · Shift+Enter 换行）'
-                                                                            : '给 GrassBag 发消息…')))))),
+                                                            : (_activeQuote != null
+                                                                ? '输入你对引用内容的提问…'
+                                                                : (state.pendingAttachments.isNotEmpty
+                                                                    ? '添加说明，或直接发送附件…'
+                                                                    : (state.isStreaming
+                                                                        ? (state.busyEnterMode == 'steer'
+                                                                            ? '生成中，输入内容可直接插话…'
+                                                                            : '生成中，输入内容可排队发送…')
+                                                                        : (state.planMode
+                                                                            ? '计划模式：先出方案，确认后执行…'
+                                                                            : (isDesktopPlatform
+                                                                                ? '给 GrassBag 发消息…（Enter 发送 · Shift+Enter 换行）'
+                                                                                : '给 GrassBag 发消息…'))))))),
                                                 hintStyle: TextStyle(
                                                   fontSize: 15,
                                                   letterSpacing: -0.15,
@@ -4321,51 +5466,72 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                 child: Padding(
                                   padding: const EdgeInsets.only(right: 4),
                                   child: Tooltip(
-                                    message: '选择发送方式：插话、排队或打断',
-                                    child: GrassBagSpringTap(
-                                      onTap: () {
-                                        HapticFeedback.selectionClick();
-                                        _setStreamModeDeckOpen(!_streamModeDeckOpen);
+                                    message: '点击选择发送方式（插话/排队/打断）· 长按切换默认',
+                                    child: GestureDetector(
+                                      onLongPress: () {
+                                        HapticFeedback.mediumImpact();
+                                        final next = state.busyEnterMode == 'steer' ? 'queue' : 'steer';
+                                        unawaited(ctrl.setBusyEnterMode(next));
+                                        ctrl.showToast(
+                                          next == 'steer' ? '默认改为：插话引导' : '默认改为：本轮后排队',
+                                          tone: ToastTone.info,
+                                        );
                                       },
-                                      pressedScale: 0.94,
-                                      enablePointerGlow: false,
-                                      haptic: true,
-                                      child: GrassBagFresnelGlassSurface(
-                                        isPill: true,
-                                        innerWell: true,
-                                        interactive: false,
-                                        tintColor: _streamModeDeckOpen
-                                            ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
-                                            : t.primarySoft,
-                                        height: 36,
-                                        padding: EdgeInsets.symmetric(horizontal: tightRow ? 9 : 11),
-                                        alignment: Alignment.center,
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Text(
-                                              state.busyEnterMode == 'steer' ? '插话' : '排队',
-                                              style: TextStyle(
-                                                fontSize: 12,
-                                                fontWeight: FontWeight.w600,
-                                                color: t.primary,
+                                      child: GrassBagSpringTap(
+                                        onTap: () {
+                                          HapticFeedback.selectionClick();
+                                          _setStreamModeDeckOpen(!_streamModeDeckOpen);
+                                        },
+                                        pressedScale: 0.94,
+                                        enablePointerGlow: false,
+                                        haptic: true,
+                                        child: GrassBagFresnelGlassSurface(
+                                          isPill: true,
+                                          innerWell: true,
+                                          interactive: false,
+                                          tintColor: _streamModeDeckOpen
+                                              ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
+                                              : t.primarySoft,
+                                          height: 36,
+                                          padding: EdgeInsets.symmetric(horizontal: tightRow ? 9 : 11),
+                                          alignment: Alignment.center,
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              if (!tightRow) ...[
+                                                Icon(
+                                                  state.busyEnterMode == 'steer'
+                                                      ? CupertinoIcons.arrow_turn_down_right
+                                                      : CupertinoIcons.text_append,
+                                                  size: 11.5,
+                                                  color: t.primary,
+                                                ),
+                                                const SizedBox(width: 4),
+                                              ],
+                                              Text(
+                                                state.busyEnterMode == 'steer' ? '插话' : '排队',
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: t.primary,
+                                                ),
                                               ),
-                                            ),
-                                            const SizedBox(width: 3),
-                                            AnimatedRotation(
-                                              turns: _streamModeDeckOpen ? 0.5 : 0.0,
-                                              duration: GrassBagMotion.duration(
-                                                context,
-                                                const Duration(milliseconds: 180),
+                                              const SizedBox(width: 3),
+                                              AnimatedRotation(
+                                                turns: _streamModeDeckOpen ? 0.5 : 0.0,
+                                                duration: GrassBagMotion.duration(
+                                                  context,
+                                                  const Duration(milliseconds: 180),
+                                                ),
+                                                curve: Curves.easeOutCubic,
+                                                child: Icon(
+                                                  CupertinoIcons.chevron_up,
+                                                  size: 10.5,
+                                                  color: t.primary,
+                                                ),
                                               ),
-                                              curve: Curves.easeOutCubic,
-                                              child: Icon(
-                                                CupertinoIcons.chevron_up,
-                                                size: 10.5,
-                                                color: t.primary,
-                                              ),
-                                            ),
-                                          ],
+                                            ],
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -4563,7 +5729,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                     ),
                   ),
                 ),
-              ),
                 ],
               );
                 if (isTightDock && !showExpandedTakeover) {
@@ -4798,11 +5963,15 @@ class _PlusDeckContent extends ConsumerWidget {
     required this.onClose,
     required this.onOpenTerminal,
     this.onOpenVoice,
+    this.onTriggerMention,
+    this.onTriggerSlash,
   });
 
   final VoidCallback onClose;
   final VoidCallback onOpenTerminal;
   final VoidCallback? onOpenVoice;
+  final VoidCallback? onTriggerMention;
+  final VoidCallback? onTriggerSlash;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -4883,6 +6052,75 @@ class _PlusDeckContent extends ConsumerWidget {
               ),
             ],
           ),
+          if (onTriggerMention != null || onTriggerSlash != null) ...[
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                if (onTriggerMention != null)
+                  Expanded(
+                    child: GrassBagSpringTap(
+                      pressedScale: 0.97,
+                      enablePointerGlow: false,
+                      haptic: true,
+                      onTap: onTriggerMention!,
+                      child: GrassBagFresnelGlassSurface(
+                        borderRadius: 14,
+                        innerWell: true,
+                        interactive: true,
+                        tintColor: t.primarySoft,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(CupertinoIcons.at, size: 14, color: t.primary),
+                            const SizedBox(width: 5),
+                            Text(
+                              '引用文件 / 会话',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.primary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                if (onTriggerMention != null && onTriggerSlash != null) const SizedBox(width: 8),
+                if (onTriggerSlash != null)
+                  Expanded(
+                    child: GrassBagSpringTap(
+                      pressedScale: 0.97,
+                      enablePointerGlow: false,
+                      haptic: true,
+                      onTap: onTriggerSlash!,
+                      child: GrassBagFresnelGlassSurface(
+                        borderRadius: 14,
+                        innerWell: true,
+                        interactive: true,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(CupertinoIcons.command, size: 13.5, color: t.text2),
+                            const SizedBox(width: 5),
+                            Text(
+                              '快捷指令 /',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.text,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
           const SizedBox(height: 12),
           // Concentric luminous well keeps rows crystal-legible over busy Home cards
           GrassBagSheetSection(
@@ -7067,6 +8305,17 @@ class _EditQueuedMessageSheetBodyState extends ConsumerState<_EditQueuedMessageS
           const SizedBox(height: 14),
           Row(
             children: [
+              GrassBagSecondaryGlassButton(
+                label: '收回',
+                height: 40,
+                tier: tier,
+                insideGlass: true,
+                onTap: () {
+                  Navigator.of(context).pop();
+                  unawaited(ref.read(appProvider.notifier).recallQueuedMessage(widget.item.id));
+                },
+              ),
+              const SizedBox(width: 8),
               Expanded(
                 child: GrassBagSecondaryGlassButton(
                   label: '取消',
@@ -7076,7 +8325,7 @@ class _EditQueuedMessageSheetBodyState extends ConsumerState<_EditQueuedMessageS
                   onTap: () => Navigator.of(context).pop(),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 8),
               Expanded(
                 child: GrassBagPrimaryGlassButton(
                   label: '保存修改',
@@ -7177,6 +8426,68 @@ class _ScrollableCommandWellState extends State<_ScrollableCommandWell> {
 }
 
 /// Interactive row inside the Kyant0 Liquid Glass Steer / Queue / Interrupt deck.
+class _BusyDefaultModeSwitch extends StatelessWidget {
+  const _BusyDefaultModeSwitch({
+    required this.activeMode,
+    required this.onSelect,
+  });
+
+  final String activeMode;
+  final ValueChanged<String> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    Widget chip(String mode, String label) {
+      final selected = (mode == 'steer') ? activeMode == 'steer' : activeMode != 'steer';
+      return GrassBagSpringTap(
+        key: ValueKey('busy-default-$mode'),
+        pressedScale: 0.94,
+        enablePointerGlow: false,
+        onTap: () => onSelect(mode),
+        child: AnimatedContainer(
+          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 160)),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: ShapeDecoration(
+            color: selected ? t.primarySoft : Colors.transparent,
+            shape: StadiumBorder(
+              side: selected
+                  ? BorderSide(color: t.primary.withValues(alpha: 0.30), width: 0.6)
+                  : BorderSide.none,
+            ),
+          ),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              color: selected ? t.primary : t.text3,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(2),
+      decoration: ShapeDecoration(
+        color: t.isDark
+            ? Colors.white.withValues(alpha: 0.06)
+            : Colors.black.withValues(alpha: 0.045),
+        shape: const StadiumBorder(),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          chip('queue', '排队'),
+          chip('steer', '插话'),
+        ],
+      ),
+    );
+  }
+}
+
 class _StreamSendModeRow extends StatelessWidget {
   const _StreamSendModeRow({
     required this.icon,

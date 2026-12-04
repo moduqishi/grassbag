@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -13,8 +14,11 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../web/web_embed.dart';
+import 'archive_preview_utils.dart';
+import 'file_preview_panes.dart';
 import 'grassbag_sheets.dart';
 import 'preview_highlight_utils.dart';
+import 'preview_webview_pane.dart';
 
 enum FilePreviewSourceKind {
   workspace,
@@ -283,6 +287,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
 
   String _resolvedPath = '';
   String _rawText = '';
+  String _selectedCodeText = '';
   List<String> _lines = const [];
   List<bool> _blockCommentStates = const [];
   double _maxLinePx = 280.0;
@@ -296,29 +301,9 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   String? _error;
   String? _loadMoreError;
 
-  static const Set<String> _officeExtensions = {
-    'doc',
-    'docx',
-    'xls',
-    'xlsx',
-    'ppt',
-    'pptx',
-    'odt',
-    'ods',
-    'odp',
-    'rtf',
-  };
+  bool get _isPdfDocument => _fileKind == PreviewFileKind.pdf;
 
-  bool get _isPdfDocument {
-    final ext = _effectiveName.split('.').last.toLowerCase();
-    final mime = (widget.source.mimeType ?? '').toLowerCase();
-    return ext == 'pdf' || mime == 'application/pdf';
-  }
-
-  bool get _isOfficeDocument {
-    final ext = _effectiveName.split('.').last.toLowerCase();
-    return _officeExtensions.contains(ext);
-  }
+  bool get _isOfficeDocument => _fileKind == PreviewFileKind.office;
 
   static int? _estimatePdfPages(Uint8List bytes) {
     if (bytes.length < 8) return null;
@@ -343,7 +328,19 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   // Format-specific caches
   String? _prettyJsonText;
   List<String>? _prettyJsonLines;
+  String? _prettyXmlText;
+  List<String>? _prettyXmlLines;
   List<List<String>>? _csvRows;
+  ArchiveListing? _archiveListing;
+  bool _archiveFromWorkspace = false;
+  String? _officeDocxMarkdown;
+  List<XlsxSheetData>? _officeXlsxSheets;
+  List<PptxSlideData>? _officePptxSlides;
+  String? _officeRtfText;
+  ArchiveListing? _officeArchiveListing;
+  bool _officeShowArchive = false;
+  bool _officePreferPdf = false;
+  bool _showBinaryHex = false;
   _RichViewMode _viewMode = _RichViewMode.source;
 
   // Search state
@@ -367,10 +364,30 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         mimeType: widget.source.mimeType,
       );
 
+  bool get _isLogFile => _lang == 'log';
+
+  bool get _isJsonlFile {
+    final lower = _effectiveName.toLowerCase();
+    return lower.endsWith('.jsonl') || lower.endsWith('.ndjson');
+  }
+
+  bool get _hasNativeOfficePreview =>
+      (_officeDocxMarkdown != null && _officeDocxMarkdown!.isNotEmpty) ||
+      (_officeXlsxSheets != null && _officeXlsxSheets!.isNotEmpty) ||
+      (_officePptxSlides != null && _officePptxSlides!.isNotEmpty) ||
+      (_officeRtfText != null && _officeRtfText!.isNotEmpty);
+
+  bool get _supportsPlainTextReading =>
+      _fileKind == PreviewFileKind.text && !_isLogFile && _rawText.trim().isNotEmpty;
+
   bool get _supportsRichMode =>
       _fileKind == PreviewFileKind.markdown ||
+      _fileKind == PreviewFileKind.html ||
+      _fileKind == PreviewFileKind.svg ||
       (_fileKind == PreviewFileKind.json && _prettyJsonText != null) ||
-      (_fileKind == PreviewFileKind.csv && _csvRows != null && _csvRows!.isNotEmpty);
+      (_fileKind == PreviewFileKind.xml && _prettyXmlText != null) ||
+      (_fileKind == PreviewFileKind.csv && _csvRows != null && _csvRows!.isNotEmpty) ||
+      _supportsPlainTextReading;
 
   @override
   void initState() {
@@ -489,21 +506,35 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   void _prepareFormatViews({required bool setInitialRichMode}) {
     _prettyJsonText = null;
     _prettyJsonLines = null;
+    _prettyXmlText = null;
+    _prettyXmlLines = null;
     _csvRows = null;
 
-    if (_fileKind == PreviewFileKind.json && _rawText.trim().isNotEmpty && _rawText.length <= 400000) {
-      try {
-        final decoded = jsonDecode(_rawText);
-        final formatted = const JsonEncoder.withIndent('  ').convert(decoded);
+    if (_fileKind == PreviewFileKind.json &&
+        _rawText.trim().isNotEmpty &&
+        _rawText.length <= 400000) {
+      final formatted = prettyFormatJsonOrJsonl(_rawText, isJsonl: _isJsonlFile);
+      if (formatted != null) {
         _prettyJsonText = formatted;
         _prettyJsonLines = formatted.split('\n');
-      } catch (_) {}
+      }
+    } else if (_fileKind == PreviewFileKind.xml &&
+        _rawText.trim().isNotEmpty &&
+        _rawText.length <= 400000) {
+      final formatted = prettyFormatXml(_rawText);
+      if (formatted != null) {
+        _prettyXmlText = formatted;
+        _prettyXmlLines = formatted.split('\n');
+      }
     } else if (_fileKind == PreviewFileKind.csv && _rawText.trim().isNotEmpty) {
-      final isTsv = _effectiveName.toLowerCase().endsWith('.tsv') ||
-          (widget.source.mimeType?.toLowerCase().contains('tab-separated') ?? false);
+      final delimiter = detectCsvDelimiter(
+        _rawText,
+        filename: _effectiveName,
+        mimeType: widget.source.mimeType,
+      );
       final parsed = parseDelimitedTable(
         _rawText,
-        delimiter: isTsv ? '\t' : ',',
+        delimiter: delimiter,
         maxRows: 250,
         maxCols: 32,
       );
@@ -513,6 +544,9 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
 
     if (setInitialRichMode) {
+      if (_fileKind == PreviewFileKind.text) {
+        _softWrap = true;
+      }
       if (widget.initialLine != null) {
         // When jumping straight to `#L123`, always show line-numbered source code!
         _viewMode = _RichViewMode.source;
@@ -522,6 +556,65 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         _viewMode = _RichViewMode.source;
       }
     }
+  }
+
+  void _extractNativeOfficeContent(Uint8List bytes) {
+    _officeDocxMarkdown = null;
+    _officeXlsxSheets = null;
+    _officePptxSlides = null;
+    _officeRtfText = null;
+    _officeArchiveListing = null;
+    final lower = _effectiveName.toLowerCase();
+    if (lower.endsWith('.rtf')) {
+      final raw = decodeTextBytesSmart(bytes);
+      final plain = extractRtfPlainText(raw);
+      if (plain.isNotEmpty) _officeRtfText = plain;
+      return;
+    }
+    if (lower.endsWith('.docx')) {
+      _officeDocxMarkdown = extractDocxMarkdown(bytes);
+    } else if (lower.endsWith('.xlsx')) {
+      final sheets = extractXlsxSheets(bytes);
+      if (sheets.isNotEmpty) _officeXlsxSheets = sheets;
+    } else if (lower.endsWith('.pptx')) {
+      final slides = extractPptxSlides(bytes);
+      if (slides.isNotEmpty) _officePptxSlides = slides;
+    }
+    final arch = parseArchiveBytes(bytes, filename: _effectiveName);
+    if (arch.format == 'zip' && arch.entries.isNotEmpty) {
+      _officeArchiveListing = arch;
+    }
+  }
+
+  Future<Uint8List?> _extractArchiveEntry(ArchiveEntry entry) async {
+    if (_archiveFromWorkspace && _resolvedPath.isNotEmpty) {
+      final fromHost = await ref
+          .read(appProvider.notifier)
+          .readWorkspaceArchiveEntry(_resolvedPath, entry.path);
+      if (fromHost != null) return fromHost;
+    }
+    final raw = _binaryBytes ?? widget.source.bytes;
+    if (raw != null && raw.isNotEmpty) {
+      return extractArchiveEntryBytes(raw, entry.path, filename: _effectiveName);
+    }
+    if (_resolvedPath.isNotEmpty) {
+      final fetched = await ref.read(appProvider.notifier).readWorkspaceFileBytes(_resolvedPath);
+      if (fetched != null && fetched.isNotEmpty) {
+        _binaryBytes = fetched;
+        return extractArchiveEntryBytes(fetched, entry.path, filename: _effectiveName);
+      }
+    }
+    return null;
+  }
+
+  void _openExtractedArchiveEntry(ArchiveEntry entry, Uint8List bytes) {
+    if (!mounted) return;
+    showMemoryFilePreviewSheet(
+      context,
+      name: entry.name,
+      bytes: bytes,
+      subtitle: '${widget.source.name} › ${entry.path} · ${formatPreviewBytes(bytes.length)}',
+    );
   }
 
   Future<void> _loadInitial() async {
@@ -535,6 +628,16 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       _pdfPageCount = null;
       _convertingOfficePdf = false;
       _officePdfError = null;
+      _archiveListing = null;
+      _archiveFromWorkspace = false;
+      _officeDocxMarkdown = null;
+      _officeXlsxSheets = null;
+      _officePptxSlides = null;
+      _officeRtfText = null;
+      _officeArchiveListing = null;
+      _officeShowArchive = false;
+      _officePreferPdf = false;
+      _showBinaryHex = false;
       _imageDims = null;
       _binary = false;
       _lines = const [];
@@ -586,21 +689,59 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
           });
           return;
         }
-        if (_fileKind == PreviewFileKind.binary || _looksBinaryBytes(bytes)) {
-          final binBytes = bytes;
+        if (_fileKind == PreviewFileKind.archive) {
+          final listing = parseArchiveBytes(bytes, filename: _effectiveName);
           setState(() {
             _loading = false;
             _binary = true;
-            _binaryBytes = binBytes;
-            if (_isPdfDocument) {
-              _renderedPdfBytes = binBytes;
-              _pdfPageCount = _estimatePdfPages(binBytes);
-            }
+            _binaryBytes = bytes;
+            _archiveListing = listing;
+            _archiveFromWorkspace = false;
             _eof = true;
           });
           return;
         }
-        final decoded = utf8.decode(bytes, allowMalformed: true);
+        if (_fileKind == PreviewFileKind.pdf) {
+          final pdfBytes = bytes;
+          setState(() {
+            _loading = false;
+            _binary = true;
+            _binaryBytes = pdfBytes;
+            _renderedPdfBytes = pdfBytes;
+            _pdfPageCount = _estimatePdfPages(pdfBytes);
+            _eof = true;
+          });
+          return;
+        }
+        if (_fileKind == PreviewFileKind.office) {
+          _extractNativeOfficeContent(bytes);
+          setState(() {
+            _loading = false;
+            _binary = true;
+            _binaryBytes = bytes;
+            _eof = true;
+          });
+          return;
+        }
+        if (_fileKind == PreviewFileKind.audio || _fileKind == PreviewFileKind.video) {
+          setState(() {
+            _loading = false;
+            _binary = true;
+            _binaryBytes = bytes;
+            _eof = true;
+          });
+          return;
+        }
+        if (_fileKind == PreviewFileKind.binary || looksLikeBinaryBytesSmart(bytes)) {
+          setState(() {
+            _loading = false;
+            _binary = true;
+            _binaryBytes = bytes;
+            _eof = true;
+          });
+          return;
+        }
+        final decoded = decodeTextBytesSmart(bytes);
         setState(() {
           _loading = false;
           _eof = true;
@@ -636,7 +777,44 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         return;
       }
 
-      if (_isPdfDocument) {
+      if (_fileKind == PreviewFileKind.archive) {
+        final archMap = await ctrl.listWorkspaceArchive(targetPath);
+        if (!mounted) return;
+        if (archMap != null) {
+          final listing = ArchiveListing.fromJson(archMap);
+          setState(() {
+            _loading = false;
+            _binary = true;
+            _archiveListing = listing;
+            _archiveFromWorkspace = true;
+            _byteSize = listing.archiveBytes > 0 ? listing.archiveBytes : _byteSize;
+            _eof = true;
+          });
+          return;
+        }
+        final bytes = await ctrl.readWorkspaceFileBytes(targetPath);
+        if (!mounted) return;
+        if (bytes == null || bytes.isEmpty) {
+          setState(() {
+            _loading = false;
+            _error = '无法读取压缩包内容，可能文件过大或不在当前工作区。';
+          });
+          return;
+        }
+        final listing = parseArchiveBytes(bytes, filename: targetPath);
+        setState(() {
+          _loading = false;
+          _binary = true;
+          _binaryBytes = bytes;
+          _byteSize = bytes.length;
+          _archiveListing = listing;
+          _archiveFromWorkspace = false;
+          _eof = true;
+        });
+        return;
+      }
+
+      if (_fileKind == PreviewFileKind.pdf) {
         final bytes = await ctrl.readWorkspaceFileBytes(targetPath);
         if (!mounted) return;
         setState(() {
@@ -651,13 +829,37 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         return;
       }
 
-      if (_isOfficeDocument) {
+      if (_fileKind == PreviewFileKind.office) {
+        final bytes = await ctrl.readWorkspaceFileBytes(targetPath);
+        if (!mounted) return;
+        if (bytes != null && bytes.isNotEmpty) {
+          _extractNativeOfficeContent(bytes);
+        }
         setState(() {
           _loading = false;
           _binary = true;
+          _binaryBytes = bytes;
+          _byteSize = bytes?.length;
           _eof = true;
         });
-        unawaited(_convertOfficeToPdf());
+        if (!_hasNativeOfficePreview) {
+          unawaited(_convertOfficeToPdf());
+        }
+        return;
+      }
+
+      if (_fileKind == PreviewFileKind.audio ||
+          _fileKind == PreviewFileKind.video ||
+          _fileKind == PreviewFileKind.binary) {
+        final bytes = await ctrl.readWorkspaceFileBytes(targetPath);
+        if (!mounted) return;
+        setState(() {
+          _loading = false;
+          _binary = true;
+          _binaryBytes = bytes;
+          _byteSize = bytes?.length;
+          _eof = true;
+        });
         return;
       }
 
@@ -690,11 +892,19 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       final pageLines = (page['lines'] as num?)?.toInt() ??
           (txt.isEmpty ? 0 : txt.split('\n').length);
       final totalLines = (page['totalLines'] as num?)?.toInt();
+      final pageBytes = (page['bytes'] as num?)?.toInt();
+      Uint8List? fetchedBin;
+      if (!isError && isBin) {
+        fetchedBin = await ctrl.readWorkspaceFileBytes(targetPath);
+        if (!mounted) return;
+      }
 
       setState(() {
         _loading = false;
         _firstLineNumber = fetchOffset;
         _binary = isBin;
+        _binaryBytes = fetchedBin;
+        _byteSize = pageBytes ?? fetchedBin?.length ?? _byteSize;
         _totalLines = totalLines;
         if (isError) {
           _error = txt.isNotEmpty ? txt : '读取文件失败';
@@ -718,17 +928,6 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         _error = GrassBagController.formatReadableError(e);
       });
     }
-  }
-
-  bool _looksBinaryBytes(Uint8List bytes) {
-    final sampleLen = math.min(bytes.length, 4096);
-    var bad = 0;
-    for (var i = 0; i < sampleLen; i++) {
-      final b = bytes[i];
-      if (b == 0) return true;
-      if (b < 7 || (b > 14 && b < 32 && b != 27)) bad++;
-    }
-    return sampleLen > 0 && (bad / sampleLen) > 0.25;
   }
 
   Future<void> _loadMore() async {
@@ -770,19 +969,63 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
   }
 
-  List<String> get _activeCodeLines =>
-      (_fileKind == PreviewFileKind.json &&
-              _viewMode == _RichViewMode.rich &&
-              _prettyJsonLines != null)
-          ? _prettyJsonLines!
-          : _lines;
+  List<String> get _activeCodeLines {
+    if (_fileKind == PreviewFileKind.json &&
+        _viewMode == _RichViewMode.rich &&
+        _prettyJsonLines != null) {
+      return _prettyJsonLines!;
+    }
+    if (_fileKind == PreviewFileKind.xml &&
+        _viewMode == _RichViewMode.rich &&
+        _prettyXmlLines != null) {
+      return _prettyXmlLines!;
+    }
+    return _lines;
+  }
 
-  String get _activeCopyText =>
-      (_fileKind == PreviewFileKind.json &&
-              _viewMode == _RichViewMode.rich &&
-              _prettyJsonText != null)
-          ? _prettyJsonText!
-          : _rawText;
+  String get _activeCopyText {
+    if (_fileKind == PreviewFileKind.json &&
+        _viewMode == _RichViewMode.rich &&
+        _prettyJsonText != null) {
+      return _prettyJsonText!;
+    }
+    if (_fileKind == PreviewFileKind.xml &&
+        _viewMode == _RichViewMode.rich &&
+        _prettyXmlText != null) {
+      return _prettyXmlText!;
+    }
+    return _rawText;
+  }
+
+  String? get _activeBinaryCopyText {
+    if (_showBinaryHex && _binaryBytes != null && _binaryBytes!.isNotEmpty) {
+      return formatHexDumpLines(_binaryBytes!, maxBytes: 4096).join('\n');
+    }
+    if (_fileKind == PreviewFileKind.archive && _archiveListing != null) {
+      if (_archiveListing!.entries.isNotEmpty) {
+        return _archiveListing!.entries.map((e) => e.path).join('\n');
+      }
+    }
+    if (_fileKind == PreviewFileKind.office && !_officeShowArchive && !_officePreferPdf) {
+      if (_officeDocxMarkdown != null && _officeDocxMarkdown!.isNotEmpty) {
+        return _officeDocxMarkdown!;
+      }
+      if (_officeRtfText != null && _officeRtfText!.isNotEmpty) {
+        return _officeRtfText!;
+      }
+      if (_officePptxSlides != null && _officePptxSlides!.isNotEmpty) {
+        return _officePptxSlides!
+            .map((s) => '# ${s.title}\n${s.lines.map((l) => '- $l').join('\n')}')
+            .join('\n\n');
+      }
+      if (_officeXlsxSheets != null && _officeXlsxSheets!.isNotEmpty) {
+        return _officeXlsxSheets!
+            .map((s) => '[${s.name}]\n${s.rows.map((r) => r.join('\t')).join('\n')}')
+            .join('\n\n');
+      }
+    }
+    return null;
+  }
 
   double _lineExtentFor(BuildContext ctx) {
     final scaler = MediaQuery.textScalerOf(ctx);
@@ -867,17 +1110,53 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     final refPath = _resolvedPath.isNotEmpty ? _resolvedPath : widget.source.name;
     if (refPath.isEmpty) return;
     HapticFeedback.selectionClick();
-    final ctrl = ref.read(appProvider.notifier);
-    final existing = ctrl.getComposerDraftForActiveHost();
-    final token = '@$refPath ';
-    final next = existing.isEmpty
-        ? token
-        : (existing.endsWith(' ') || existing.endsWith('\n')
-            ? '$existing$token'
-            : '$existing $token');
-    ctrl.setComposerDraftForActiveHost(next);
-    ctrl.bumpDraftHydratedSignal();
-    ctrl.showToast('已引用 @$refPath 到输入框', tone: ToastTone.info);
+    ref.read(appProvider.notifier).insertComposerReference(refPath);
+  }
+
+  void _insertSelectedCodeReference(String rawSelected) {
+    final selected = rawSelected.trim();
+    final refPath = _resolvedPath.isNotEmpty ? _resolvedPath : widget.source.name;
+    if (refPath.isEmpty) return;
+    HapticFeedback.selectionClick();
+    String targetRef = refPath;
+    if (selected.isNotEmpty && _lines.isNotEmpty) {
+      final normRaw = _rawText.replaceAll('\r\n', '\n');
+      final normSel = selected.replaceAll('\r\n', '\n');
+      int? startLine;
+      int? endLine;
+      final hitIdx = normRaw.indexOf(normSel);
+      if (hitIdx >= 0) {
+        var lineOffset = 0;
+        for (var i = 0; i < hitIdx; i++) {
+          if (normRaw.codeUnitAt(i) == 0x0A) lineOffset++;
+        }
+        var spanLines = 0;
+        for (var i = 0; i < normSel.length; i++) {
+          if (normSel.codeUnitAt(i) == 0x0A) spanLines++;
+        }
+        startLine = _firstLineNumber + lineOffset;
+        endLine = startLine + spanLines;
+      } else {
+        final selLines = normSel.split('\n').map((l) => l.trim()).where((l) => l.isNotEmpty).toList();
+        if (selLines.isNotEmpty) {
+          final firstNeedle = selLines.first;
+          final idx = _lines.indexWhere((l) => l.contains(firstNeedle));
+          if (idx >= 0) {
+            startLine = _firstLineNumber + idx;
+            endLine = startLine + math.max(0, selLines.length - 1);
+          }
+        }
+      }
+      if (startLine != null) {
+        targetRef = (endLine != null && endLine > startLine)
+            ? '$refPath:L$startLine-L$endLine'
+            : '$refPath:L$startLine';
+      }
+    }
+    ref.read(appProvider.notifier).insertComposerReference(targetRef);
+    if (mounted && MediaQuery.sizeOf(context).width < 840 && Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
   }
 
   Future<void> _convertOfficeToPdf() async {
@@ -894,6 +1173,8 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       if (pdfBytes != null && pdfBytes.isNotEmpty) {
         _renderedPdfBytes = pdfBytes;
         _pdfPageCount = _estimatePdfPages(pdfBytes);
+        _officePreferPdf = true;
+        _officeShowArchive = false;
         _byteSize ??= pdfBytes.length;
       } else {
         _officePdfError = '主机未启用 Office 转 PDF 插件或当前为直连模式，仍可直接导出原文件';
@@ -1106,27 +1387,94 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     final showingDiff = _viewMode == _RichViewMode.diff && matchingDiff != null;
     final showingMarkdownRich =
         !showingDiff && _fileKind == PreviewFileKind.markdown && _viewMode == _RichViewMode.rich;
+    final showingHtmlRich =
+        !showingDiff && _fileKind == PreviewFileKind.html && _viewMode == _RichViewMode.rich;
+    final showingSvgRich =
+        !showingDiff && _fileKind == PreviewFileKind.svg && _viewMode == _RichViewMode.rich;
+    final showingTextRich =
+        !showingDiff && _supportsPlainTextReading && _viewMode == _RichViewMode.rich;
     final showingCsvRich = !showingDiff &&
         _fileKind == PreviewFileKind.csv &&
         _viewMode == _RichViewMode.rich &&
         _csvRows != null &&
         _csvRows!.isNotEmpty;
-    final showingCodeLines = isCodeLike && !showingDiff && !showingMarkdownRich && !showingCsvRich;
+    final showingCodeLines = isCodeLike &&
+        !showingDiff &&
+        !showingMarkdownRich &&
+        !showingHtmlRich &&
+        !showingSvgRich &&
+        !showingTextRich &&
+        !showingCsvRich;
 
-    final langBadge = _fileKind == PreviewFileKind.svg
-        ? 'SVG'
-        : (_lang == 'plaintext' ? 'TEXT' : _lang.toUpperCase());
+    final showingBinaryHex = _binary &&
+        _showBinaryHex &&
+        _binaryBytes != null &&
+        _binaryBytes!.isNotEmpty;
+    final showingOfficeNative = _binary &&
+        _fileKind == PreviewFileKind.office &&
+        !showingBinaryHex &&
+        !_officeShowArchive &&
+        !(_officePreferPdf && _renderedPdfBytes != null && _renderedPdfBytes!.isNotEmpty) &&
+        _hasNativeOfficePreview;
+    final showingFontAdjustable = showingCodeLines ||
+        showingMarkdownRich ||
+        showingTextRich ||
+        showingBinaryHex ||
+        (showingOfficeNative &&
+            (_officeDocxMarkdown != null ||
+                _officePptxSlides != null ||
+                _officeRtfText != null));
+
+    final langBadge = switch (_fileKind) {
+      PreviewFileKind.svg => 'SVG',
+      PreviewFileKind.html => 'HTML',
+      PreviewFileKind.markdown => 'MD',
+      PreviewFileKind.archive => _archiveListing?.formatLabel ?? 'ARCHIVE',
+      PreviewFileKind.pdf => 'PDF',
+      PreviewFileKind.office => _effectiveName.split('.').last.toUpperCase(),
+      PreviewFileKind.audio => 'AUDIO',
+      PreviewFileKind.video => 'VIDEO',
+      PreviewFileKind.xml => 'XML',
+      PreviewFileKind.json => _isJsonlFile ? 'JSONL' : 'JSON',
+      PreviewFileKind.csv => _effectiveName.toLowerCase().endsWith('.tsv') ? 'TSV' : 'CSV',
+      PreviewFileKind.binary => 'BINARY',
+      _ => _lang == 'plaintext' ? 'TEXT' : _lang.toUpperCase(),
+    };
     final lineMeta = _totalLines != null && !_eof
         ? '${_lines.length} / $_totalLines 行'
         : '${_activeCodeLines.length} 行${_eof ? '' : '+'}';
+    final csvMeta = (showingCsvRich && _csvRows != null && _csvRows!.isNotEmpty)
+        ? '${_csvRows!.length} 行 × ${_csvRows!.fold<int>(0, (mx, r) => math.max(mx, r.length))} 列'
+        : '';
+    final archiveMeta = (_fileKind == PreviewFileKind.archive &&
+            _archiveListing != null &&
+            _archiveListing!.isSupported)
+        ? '${_archiveListing!.entries.where((e) => !e.isDir).length} 个文件'
+        : '';
     final sizeStr = formatPreviewBytes(_byteSize);
     final metaSummary = [
       langBadge,
-      if (!isImage && !_binary && !_loading && _error == null) lineMeta,
+      if (csvMeta.isNotEmpty)
+        csvMeta
+      else if (archiveMeta.isNotEmpty)
+        archiveMeta
+      else if (!isImage && !_binary && !_loading && _error == null)
+        lineMeta,
       if (isImage && _imageDims != null)
         '${_imageDims!.width.round()} × ${_imageDims!.height.round()}',
       if (sizeStr.isNotEmpty) sizeStr,
     ].join(' · ');
+
+    final binaryCopyText = _binary ? _activeBinaryCopyText : null;
+    final copyBtnLabel = _copiedFlash
+        ? '已复制'
+        : (_binary
+            ? (showingBinaryHex
+                ? '复制 Hex'
+                : (binaryCopyText != null
+                    ? (_fileKind == PreviewFileKind.archive ? '复制目录' : '复制文本')
+                    : '复制路径'))
+            : (showingDiff ? '复制 Diff' : (_eof ? '复制全部' : '复制已加载')));
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1162,16 +1510,26 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                     _PreviewToolbarPill(
                       icon: _viewMode == _RichViewMode.rich
                           ? CupertinoIcons.chevron_left_slash_chevron_right
-                          : (_fileKind == PreviewFileKind.csv
-                              ? CupertinoIcons.table
-                              : CupertinoIcons.doc_richtext),
+                          : switch (_fileKind) {
+                              PreviewFileKind.csv => CupertinoIcons.table,
+                              PreviewFileKind.html => CupertinoIcons.globe,
+                              PreviewFileKind.svg => CupertinoIcons.sparkles,
+                              PreviewFileKind.text => CupertinoIcons.book,
+                              _ => CupertinoIcons.doc_richtext,
+                            },
                       label: switch (_fileKind) {
                         PreviewFileKind.markdown =>
                           _viewMode == _RichViewMode.rich ? '源码' : '渲染预览',
-                        PreviewFileKind.json =>
+                        PreviewFileKind.html =>
+                          _viewMode == _RichViewMode.rich ? '源码' : '网页预览',
+                        PreviewFileKind.svg =>
+                          _viewMode == _RichViewMode.rich ? '源码' : '矢量预览',
+                        PreviewFileKind.json || PreviewFileKind.xml =>
                           _viewMode == _RichViewMode.rich ? '原始' : '格式化',
                         PreviewFileKind.csv =>
                           _viewMode == _RichViewMode.rich ? '原始' : '表格视图',
+                        PreviewFileKind.text =>
+                          _viewMode == _RichViewMode.rich ? '行号视图' : '阅读视图',
                         _ => '切换视图',
                       },
                       active: _viewMode == _RichViewMode.rich,
@@ -1183,6 +1541,65 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                               : _RichViewMode.rich;
                           _recomputeSearchMatches();
                         });
+                      },
+                    ),
+                  ],
+                  if (_binary &&
+                      _fileKind == PreviewFileKind.office &&
+                      _officeArchiveListing != null) ...[
+                    const SizedBox(width: 6),
+                    _PreviewToolbarPill(
+                      icon: CupertinoIcons.archivebox,
+                      label: _officeShowArchive ? '返回文档' : '包内容',
+                      active: _officeShowArchive,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() {
+                          _officeShowArchive = !_officeShowArchive;
+                          if (_officeShowArchive) _showBinaryHex = false;
+                        });
+                      },
+                    ),
+                  ],
+                  if (_binary &&
+                      _fileKind == PreviewFileKind.office &&
+                      _resolvedPath.isNotEmpty &&
+                      !_convertingOfficePdf) ...[
+                    const SizedBox(width: 6),
+                    _PreviewToolbarPill(
+                      icon: CupertinoIcons.doc_text_viewfinder,
+                      label: (_renderedPdfBytes != null && _renderedPdfBytes!.isNotEmpty)
+                          ? (_officePreferPdf ? '文档视图' : 'PDF 视图')
+                          : '转 PDF',
+                      active: _officePreferPdf && _renderedPdfBytes != null,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        if (_renderedPdfBytes != null && _renderedPdfBytes!.isNotEmpty) {
+                          setState(() {
+                            _officePreferPdf = !_officePreferPdf;
+                            _officeShowArchive = false;
+                            _showBinaryHex = false;
+                          });
+                        } else {
+                          unawaited(_convertOfficeToPdf());
+                        }
+                      },
+                    ),
+                  ],
+                  if (_binary &&
+                      _binaryBytes != null &&
+                      _binaryBytes!.isNotEmpty &&
+                      (_fileKind == PreviewFileKind.binary ||
+                          _fileKind == PreviewFileKind.archive ||
+                          _fileKind == PreviewFileKind.pdf)) ...[
+                    const SizedBox(width: 6),
+                    _PreviewToolbarPill(
+                      icon: CupertinoIcons.rectangle_grid_3x2,
+                      label: _showBinaryHex ? '返回预览' : 'Hex 视图',
+                      active: _showBinaryHex,
+                      onTap: () {
+                        HapticFeedback.selectionClick();
+                        setState(() => _showBinaryHex = !_showBinaryHex);
                       },
                     ),
                   ],
@@ -1239,6 +1656,8 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                         setState(() => _softWrap = !_softWrap);
                       },
                     ),
+                  ],
+                  if (showingFontAdjustable) ...[
                     const SizedBox(width: 6),
                     _FontStepperPill(
                       fontSize: _fontSize,
@@ -1353,14 +1772,24 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
               borderRadius: BorderRadius.circular(16),
               child: Container(
                 decoration: ShapeDecoration(
-                  color: (isImage || _binary || showingMarkdownRich)
+                  color: (isImage ||
+                          (_binary && !showingBinaryHex) ||
+                          showingMarkdownRich ||
+                          showingHtmlRich ||
+                          showingSvgRich ||
+                          showingTextRich)
                       ? t.fill1
                       : t.codeBg,
                   shape: RoundedSuperellipseBorder(
                     borderRadius: BorderRadius.circular(16),
                     side: tier == GrassBagGlassTier.solid
                         ? BorderSide(
-                            color: (isImage || _binary || showingMarkdownRich)
+                            color: (isImage ||
+                                    (_binary && !showingBinaryHex) ||
+                                    showingMarkdownRich ||
+                                    showingHtmlRich ||
+                                    showingSvgRich ||
+                                    showingTextRich)
                                 ? t.sep
                                 : (t.isDark
                                     ? Colors.white.withValues(alpha: 0.11)
@@ -1397,14 +1826,22 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                               : (isImage
                                   ? 'fp-img'
                                   : (_binary
-                                      ? 'fp-bin'
+                                      ? (showingBinaryHex
+                                          ? 'fp-hex'
+                                          : 'fp-bin-${_officeShowArchive ? 'arch' : (_officePreferPdf ? 'pdf' : _fileKind.name)}')
                                       : (showingDiff
                                           ? 'fp-diff'
                                           : (showingMarkdownRich
                                               ? 'fp-md'
-                                              : (showingCsvRich && _csvRows != null
-                                                  ? 'fp-csv'
-                                                  : 'fp-code')))))),
+                                              : (showingHtmlRich
+                                                  ? 'fp-html'
+                                                  : (showingSvgRich
+                                                      ? 'fp-svg'
+                                                      : (showingTextRich
+                                                          ? 'fp-txt'
+                                                          : (showingCsvRich && _csvRows != null
+                                                              ? 'fp-csv'
+                                                              : 'fp-code'))))))))),
                     ),
                     child: _buildViewportContent(
                       context,
@@ -1414,7 +1851,11 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                       isImage: isImage,
                       showingDiff: showingDiff,
                       showingMarkdownRich: showingMarkdownRich,
+                      showingHtmlRich: showingHtmlRich,
+                      showingSvgRich: showingSvgRich,
+                      showingTextRich: showingTextRich,
                       showingCsvRich: showingCsvRich,
+                      showingBinaryHex: showingBinaryHex,
                     ),
                   ),
                 ),
@@ -1518,13 +1959,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
               const SizedBox(width: 8),
               Expanded(
                 child: GrassBagPrimaryGlassButton(
-                  label: _copiedFlash
-                      ? '已复制'
-                      : (_binary
-                          ? '复制路径'
-                          : (showingDiff
-                              ? '复制 Diff'
-                              : (_eof ? '复制全部' : '复制已加载'))),
+                  label: copyBtnLabel,
                   icon: _copiedFlash ? CupertinoIcons.checkmark : CupertinoIcons.doc_on_doc,
                   height: 38,
                   tier: tier,
@@ -1535,12 +1970,19 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                       : () {
                           HapticFeedback.selectionClick();
                           final copyText = _binary
-                              ? (_resolvedPath.isNotEmpty ? _resolvedPath : widget.source.name)
+                              ? (binaryCopyText ??
+                                  (_resolvedPath.isNotEmpty ? _resolvedPath : widget.source.name))
                               : (showingDiff ? matchingDiff.unifiedDiff : _activeCopyText);
                           Clipboard.setData(ClipboardData(text: copyText));
                           _triggerCopiedFlash(
                             _binary
-                                ? '已复制路径'
+                                ? (showingBinaryHex
+                                    ? '已复制 Hex 字节转储'
+                                    : (binaryCopyText != null
+                                        ? (_fileKind == PreviewFileKind.archive
+                                            ? '已复制压缩包目录清单'
+                                            : '已复制文档文本')
+                                        : '已复制路径'))
                                 : (showingDiff
                                     ? '已复制 Diff'
                                     : (_eof ? '已复制文件内容' : '已复制已加载片段')),
@@ -1563,7 +2005,11 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     required bool isImage,
     required bool showingDiff,
     required bool showingMarkdownRich,
+    required bool showingHtmlRich,
+    required bool showingSvgRich,
+    required bool showingTextRich,
     required bool showingCsvRich,
+    required bool showingBinaryHex,
   }) {
     if (_loading) {
       return Center(
@@ -1630,13 +2076,106 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
 
     if (_binary) {
+      if (showingBinaryHex) {
+        final bytes = _binaryBytes!;
+        return BinaryHexInspectorPane(
+          bytes: bytes,
+          magicLabel: detectBinaryMagicLabel(bytes, filename: _effectiveName),
+          fontSize: _fontSize,
+        );
+      }
+
+      // 1. Archive Browser (ZIP / TAR / TAR.GZ / GZIP / 7z / RAR)
+      if (_fileKind == PreviewFileKind.archive && _archiveListing != null) {
+        return ArchiveBrowserPreviewPane(
+          listing: _archiveListing!,
+          archiveName: widget.source.name,
+          onExtractEntry: _extractArchiveEntry,
+          onOpenExtracted: _openExtractedArchiveEntry,
+          onShare: () => unawaited(_shareOrExport()),
+        );
+      }
+
+      // 2. Audio / Video Inline Player
+      if ((_fileKind == PreviewFileKind.audio || _fileKind == PreviewFileKind.video) &&
+          _binaryBytes != null &&
+          _binaryBytes!.isNotEmpty) {
+        return MediaWebPreviewPane(
+          bytes: _binaryBytes!,
+          filename: widget.source.name,
+          mimeType: widget.source.mimeType ?? '',
+          isVideo: _fileKind == PreviewFileKind.video,
+          isDark: t.isDark,
+          onShare: () => unawaited(_shareOrExport()),
+        );
+      }
+
+      // 3. Native PDF Viewer (direct PDF or converted Office PDF)
       final isPdf = _isPdfDocument;
       final isOffice = _isOfficeDocument;
       final pdfReady = _renderedPdfBytes != null && _renderedPdfBytes!.isNotEmpty;
+      if (isPdf && pdfReady) {
+        return NativePdfPreviewPane(
+          pdfBytes: _renderedPdfBytes!,
+          filename: widget.source.name,
+          estimatedPageCount: _pdfPageCount,
+          onSharePdf: () => unawaited(_sharePdfBytes(_renderedPdfBytes!)),
+        );
+      }
+
+      // 4. Native Office Preview (DOCX / XLSX / PPTX / RTF) + optional ZIP / PDF views
+      if (isOffice) {
+        if (_officeShowArchive && _officeArchiveListing != null) {
+          return ArchiveBrowserPreviewPane(
+            listing: _officeArchiveListing!,
+            archiveName: widget.source.name,
+            onExtractEntry: _extractArchiveEntry,
+            onOpenExtracted: _openExtractedArchiveEntry,
+            onShare: () => unawaited(_shareOrExport()),
+          );
+        }
+        if (pdfReady && (_officePreferPdf || !_hasNativeOfficePreview)) {
+          return NativePdfPreviewPane(
+            pdfBytes: _renderedPdfBytes!,
+            filename: widget.source.name,
+            estimatedPageCount: _pdfPageCount,
+            onSharePdf: () => unawaited(_sharePdfBytes(_renderedPdfBytes!)),
+          );
+        }
+        if (_officeDocxMarkdown != null && _officeDocxMarkdown!.isNotEmpty) {
+          return _RichMarkdownPreviewPane(
+            markdown: _officeDocxMarkdown!,
+            fontSize: _fontSize,
+            currentWorkspacePath: _resolvedPath,
+          );
+        }
+        if (_officeXlsxSheets != null && _officeXlsxSheets!.isNotEmpty) {
+          return XlsxWorkbookPreviewPane(
+            sheets: _officeXlsxSheets!,
+            tableBuilder: (rows) => _CompactTableCard(rows: rows),
+          );
+        }
+        if (_officePptxSlides != null && _officePptxSlides!.isNotEmpty) {
+          return PptxDeckPreviewPane(
+            slides: _officePptxSlides!,
+            fontSize: _fontSize,
+          );
+        }
+        if (_officeRtfText != null && _officeRtfText!.isNotEmpty) {
+          return PlainTextReadingPane(
+            text: _officeRtfText!,
+            fontSize: _fontSize,
+          );
+        }
+      }
+
+      // 5. Generic Binary / Office Conversion Fallback Card
       final sizeDesc = _byteSize != null ? formatPreviewBytes(_byteSize!) : '';
-      final pageDesc = _pdfPageCount != null ? '共 $_pdfPageCount 页' : '';
+      final magicDesc = (_binaryBytes != null && _binaryBytes!.isNotEmpty)
+          ? detectBinaryMagicLabel(_binaryBytes!, filename: _effectiveName)
+          : '';
       final metaLine = [
-        if (pageDesc.isNotEmpty) pageDesc,
+        if (magicDesc.isNotEmpty) magicDesc,
         if (sizeDesc.isNotEmpty) sizeDesc,
       ].join(' · ');
 
@@ -1647,46 +2186,32 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(
-                (isPdf || pdfReady)
-                    ? CupertinoIcons.doc_richtext
-                    : previewFileIcon(_effectiveName, mimeType: widget.source.mimeType),
+                previewFileIcon(_effectiveName, mimeType: widget.source.mimeType),
                 size: 38,
-                color: (isPdf || pdfReady) ? t.primary : t.text3,
+                color: isOffice ? t.primary : t.text3,
               ),
               const SizedBox(height: 10),
               Text(
-                isPdf
-                    ? 'PDF 文档已就绪'
-                    : (isOffice
-                        ? (_convertingOfficePdf
-                            ? '正在通过 DSH 桥转换 Office 为 PDF…'
-                            : (pdfReady ? 'Office 文档已转换为 PDF' : 'Office 文档'))
-                        : '二进制文件，不支持纯文本预览'),
+                isOffice
+                    ? (_convertingOfficePdf ? '正在通过 DSH 桥转换 Office 为 PDF…' : 'Office 文档')
+                    : '二进制文件',
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
               ),
               if (metaLine.isNotEmpty) ...[
                 const SizedBox(height: 4),
                 Text(
                   metaLine,
+                  textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 12, color: t.text2),
                 ),
               ],
-              const SizedBox(height: 6),
+              const SizedBox(height: 8),
               if (_convertingOfficePdf)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 10),
                   child: GrassBagActivityIndicator(radius: 10, color: t.primary),
                 )
-              else if (pdfReady) ...[
-                const SizedBox(height: 6),
-                GrassBagPrimaryGlassButton(
-                  label: isOffice ? '打开 / 分享转换后的 PDF' : '用系统阅读器打开 / 分享 PDF',
-                  icon: CupertinoIcons.doc_text_viewfinder,
-                  height: 40,
-                  tier: tier,
-                  onTap: () => unawaited(_sharePdfBytes(_renderedPdfBytes!)),
-                ),
-              ] else if (isOffice && _officePdfError != null) ...[
+              else if (isOffice && _officePdfError != null) ...[
                 Text(
                   _officePdfError!,
                   textAlign: TextAlign.center,
@@ -1700,14 +2225,28 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                   tier: tier,
                   onTap: () => unawaited(_convertOfficeToPdf()),
                 ),
-              ] else
+              ] else ...[
                 Text(
-                  _resolvedPath.isNotEmpty
-                      ? '可点击下方「分享 / 导出」下载原文件或引用路径到对话检查'
-                      : '可点击下方「分享 / 导出」使用外部应用打开',
+                  _binaryBytes != null && _binaryBytes!.isNotEmpty
+                      ? '可切换顶部「Hex 视图」查看二进制头信息，或点击下方「分享 / 导出」使用外部应用打开'
+                      : (_resolvedPath.isNotEmpty
+                          ? '可点击下方「分享 / 导出」下载原文件或引用路径到对话检查'
+                          : '可点击下方「分享 / 导出」使用外部应用打开'),
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 12, color: t.text3),
                 ),
+                if (_binaryBytes != null && _binaryBytes!.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  GrassBagSecondaryGlassButton(
+                    label: '查看 Hex 字节信息',
+                    icon: CupertinoIcons.rectangle_grid_3x2,
+                    height: 36,
+                    tier: tier,
+                    insideGlass: true,
+                    onTap: () => setState(() => _showBinaryHex = true),
+                  ),
+                ],
+              ],
             ],
           ),
         ),
@@ -1718,8 +2257,27 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       return _InlineDiffPreviewPane(record: matchingDiff, fontSize: _fontSize);
     }
 
+    if (showingHtmlRich) {
+      return HtmlWebPreviewPane(html: _rawText, isDark: t.isDark);
+    }
+
+    if (showingSvgRich) {
+      return SvgVectorPreviewPane(svgMarkup: _rawText, isDark: t.isDark);
+    }
+
     if (showingMarkdownRich) {
-      return _RichMarkdownPreviewPane(markdown: _rawText);
+      return _RichMarkdownPreviewPane(
+        markdown: _rawText,
+        fontSize: _fontSize,
+        currentWorkspacePath: _resolvedPath,
+      );
+    }
+
+    if (showingTextRich) {
+      return PlainTextReadingPane(
+        text: _rawText,
+        fontSize: _fontSize,
+      );
     }
 
     if (showingCsvRich && _csvRows != null) {
@@ -1758,9 +2316,10 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         final activeMatchLine = _matchLineIndices.isNotEmpty
             ? _matchLineIndices[_activeMatchCursor.clamp(0, _matchLineIndices.length - 1)]
             : -1;
-        final usePrettyJson =
-            _fileKind == PreviewFileKind.json && _viewMode == _RichViewMode.rich;
-        final effectiveBlockStates = usePrettyJson ? const <bool>[] : _blockCommentStates;
+        final usePrettyLines =
+            (_fileKind == PreviewFileKind.json || _fileKind == PreviewFileKind.xml) &&
+                _viewMode == _RichViewMode.rich;
+        final effectiveBlockStates = usePrettyLines ? const <bool>[] : _blockCommentStates;
         final targetStart = widget.initialLine;
         final targetEnd = widget.highlightEndLine ?? targetStart;
 
@@ -1834,9 +2393,18 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
           );
         }
 
+        final codeMenuBuilder = buildGrassBagSelectableContextMenuWithQuote(
+          onQuoteSelectedText: _insertSelectedCodeReference,
+          getSelectedText: () => _selectedCodeText,
+          quoteLabel: '引用选中代码',
+        );
+
         if (_softWrap) {
           return SelectionArea(
-            contextMenuBuilder: buildGrassBagSelectableContextMenu,
+            onSelectionChanged: (content) {
+              _selectedCodeText = content?.plainText ?? '';
+            },
+            contextMenuBuilder: codeMenuBuilder,
             child: Scrollbar(
               controller: _vScrollCtrl,
               child: ListView.builder(
@@ -1858,7 +2426,10 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         final contentW = math.max(availW, scaledMaxCodePx + gutterW + 36.0);
 
         return SelectionArea(
-          contextMenuBuilder: buildGrassBagSelectableContextMenu,
+          onSelectionChanged: (content) {
+            _selectedCodeText = content?.plainText ?? '';
+          },
+          contextMenuBuilder: codeMenuBuilder,
           child: Scrollbar(
             controller: _hScrollCtrl,
             notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
@@ -2244,20 +2815,152 @@ class _MiniNavButton extends StatelessWidget {
   }
 }
 
-/// Self-contained rich Markdown renderer for `.md` files inside the unified previewer
-/// (supports headings, paragraphs, bold/italic/code/links, syntax-highlighted code blocks,
-/// blockquotes, lists, checklists, tables, horizontal rules, and clickable images).
-class _RichMarkdownPreviewPane extends StatelessWidget {
-  const _RichMarkdownPreviewPane({required this.markdown});
+/// Self-contained rich Markdown renderer for `.md` & `.docx` files inside the unified previewer
+/// (supports YAML frontmatter metadata cards, headings, paragraphs, bold/italic/code/clickable links,
+/// syntax-highlighted code blocks, blockquotes, lists, checklists, tables, horizontal rules, and images).
+class _RichMarkdownPreviewPane extends StatefulWidget {
+  const _RichMarkdownPreviewPane({
+    required this.markdown,
+    this.fontSize = 12.0,
+    this.currentWorkspacePath = '',
+  });
+
   final String markdown;
+  final double fontSize;
+  final String currentWorkspacePath;
+
+  @override
+  State<_RichMarkdownPreviewPane> createState() => _RichMarkdownPreviewPaneState();
+}
+
+class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
+  final List<TapGestureRecognizer> _recognizers = <TapGestureRecognizer>[];
+
+  void _clearRecognizers() {
+    for (final r in _recognizers) {
+      r.dispose();
+    }
+    _recognizers.clear();
+  }
+
+  @override
+  void dispose() {
+    _clearRecognizers();
+    super.dispose();
+  }
+
+  void _handleLinkTap(String rawTarget) {
+    final target = rawTarget.trim();
+    if (target.isEmpty) return;
+    HapticFeedback.selectionClick();
+    if (target.startsWith('http://') || target.startsWith('https://')) {
+      if (!openUrlInNewTab(target) && GrassBagNativeBridge.instance.isAndroidNative) {
+        unawaited(GrassBagNativeBridge.instance.openExternalUrl(target));
+      }
+      return;
+    }
+    if (target.startsWith('#') || target.startsWith('mailto:') || target.startsWith('javascript:')) {
+      return;
+    }
+    // Resolve relative path against currentWorkspacePath if present.
+    final resolved = _resolveRelativeWorkspacePath(widget.currentWorkspacePath, target);
+    if (resolved.isNotEmpty) {
+      showWorkspaceFilePreviewSheet(context, path: resolved);
+    }
+  }
+
+  static String _resolveRelativeWorkspacePath(String currentPath, String link) {
+    final cleanLink = link.replaceAll('\\', '/').trim();
+    if (cleanLink.isEmpty) return '';
+    if (cleanLink.startsWith('/')) return cleanLink.replaceFirst(RegExp(r'^/+'), '');
+    final baseParts = currentPath.replaceAll('\\', '/').split('/').where((s) => s.isNotEmpty).toList();
+    if (baseParts.isNotEmpty) baseParts.removeLast(); // drop current filename
+    for (final seg in cleanLink.split('/')) {
+      if (seg.isEmpty || seg == '.') continue;
+      if (seg == '..') {
+        if (baseParts.isNotEmpty) baseParts.removeLast();
+      } else {
+        baseParts.add(seg);
+      }
+    }
+    return baseParts.join('/');
+  }
 
   @override
   Widget build(BuildContext context) {
+    _clearRecognizers();
     final t = GrassBagTokens.of(context);
-    final lines = markdown.replaceAll('\r\n', '\n').split('\n');
+    final scale = (widget.fontSize / 12.0).clamp(0.84, 1.5);
+    final lines = widget.markdown.replaceAll('\r\n', '\n').split('\n');
     final widgets = <Widget>[];
 
     var i = 0;
+
+    // Optional YAML frontmatter block (`---\nkey: value\n---`) at top of file.
+    if (lines.length >= 3 && lines[0].trim() == '---') {
+      var closeIdx = -1;
+      for (var k = 1; k < math.min(lines.length, 40); k++) {
+        final lt = lines[k].trim();
+        if (lt == '---' || lt == '...') {
+          closeIdx = k;
+          break;
+        }
+      }
+      if (closeIdx > 1) {
+        final fmPairs = <({String k, String v})>[];
+        for (var k = 1; k < closeIdx; k++) {
+          final m = RegExp(r'^([A-Za-z0-9_.-]+)\s*:\s*(.*)$').firstMatch(lines[k].trim());
+          if (m != null) {
+            final val = m.group(2)!.trim().replaceAll(RegExp(r'^["\x27]|["\x27]$'), '');
+            if (val.isNotEmpty) {
+              fmPairs.add((k: m.group(1)!, v: val));
+            }
+          }
+        }
+        if (fmPairs.isNotEmpty) {
+          widgets.add(
+            Container(
+              margin: const EdgeInsets.only(bottom: 10),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: t.fill2.withValues(alpha: t.isDark ? 0.55 : 0.75),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: t.sep, width: 0.6),
+              ),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  for (final pair in fmPairs)
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                      decoration: BoxDecoration(
+                        color: t.fill1,
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: t.sep.withValues(alpha: 0.7), width: 0.5),
+                      ),
+                      child: Text.rich(
+                        TextSpan(
+                          style: TextStyle(fontSize: 11.2 * scale, color: t.text2),
+                          children: [
+                            TextSpan(
+                              text: '${pair.k}: ',
+                              style: TextStyle(fontWeight: FontWeight.w700, color: t.text3),
+                            ),
+                            TextSpan(text: pair.v),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+          i = closeIdx + 1;
+        }
+      }
+    }
+
     while (i < lines.length) {
       final line = lines[i];
       final trimmed = line.trim();
@@ -2302,7 +3005,7 @@ class _RichMarkdownPreviewPane extends StatelessWidget {
                         lang,
                         style: TextStyle(
                           fontFamily: 'monospace',
-                          fontSize: 10.5,
+                          fontSize: 10.5 * scale,
                           fontWeight: FontWeight.w600,
                           color: t.text3,
                         ),
@@ -2320,7 +3023,7 @@ class _RichMarkdownPreviewPane extends StatelessWidget {
                               codeLines[k],
                               lang,
                               isDark: t.isDark,
-                              fontSize: 11.8,
+                              fontSize: 11.8 * scale,
                               height: 1.48,
                               inBlockComment: k < blockStates.length ? blockStates[k] : false,
                             ).span,
@@ -2354,12 +3057,13 @@ class _RichMarkdownPreviewPane extends StatelessWidget {
       if (hMatch != null) {
         final level = hMatch.group(1)!.length;
         final headingText = hMatch.group(2)!.trim();
-        final fs = switch (level) {
-          1 => 19.5,
-          2 => 16.8,
-          3 => 15.0,
-          _ => 13.8,
-        };
+        final fs = (switch (level) {
+              1 => 19.5,
+              2 => 16.8,
+              3 => 15.0,
+              _ => 13.8,
+            }) *
+            scale;
         widgets.add(
           Padding(
             padding: EdgeInsets.only(top: widgets.isEmpty ? 0 : 12, bottom: 5),
@@ -2457,7 +3161,7 @@ class _RichMarkdownPreviewPane extends StatelessWidget {
             ),
             child: Text.rich(
               _buildInlineMdSpan(quoteLines.join('\n'), t,
-                  baseSize: 13.0, baseColor: t.text2),
+                  baseSize: 13.0 * scale, baseColor: t.text2),
             ),
           ),
         );
@@ -2491,7 +3195,7 @@ class _RichMarkdownPreviewPane extends StatelessWidget {
                       checked
                           ? CupertinoIcons.checkmark_square_fill
                           : CupertinoIcons.square,
-                      size: 14,
+                      size: 14 * scale,
                       color: checked ? t.ok : t.text3,
                     ),
                   )
@@ -2501,7 +3205,7 @@ class _RichMarkdownPreviewPane extends StatelessWidget {
                     child: Text(
                       marker.endsWith('.') ? marker : '•',
                       style: TextStyle(
-                        fontSize: 13.5,
+                        fontSize: 13.5 * scale,
                         fontWeight: FontWeight.w700,
                         color: t.primary,
                       ),
@@ -2509,7 +3213,7 @@ class _RichMarkdownPreviewPane extends StatelessWidget {
                   ),
                 Expanded(
                   child: Text.rich(
-                    _buildInlineMdSpan(body, t, baseSize: 13.4, baseColor: t.text),
+                    _buildInlineMdSpan(body, t, baseSize: 13.4 * scale, baseColor: t.text),
                   ),
                 ),
               ],
@@ -2541,7 +3245,7 @@ class _RichMarkdownPreviewPane extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
           child: Text.rich(
-            _buildInlineMdSpan(para.join('\n'), t, baseSize: 13.5, baseColor: t.text),
+            _buildInlineMdSpan(para.join('\n'), t, baseSize: 13.5 * scale, baseColor: t.text),
           ),
         ),
       );
@@ -2616,9 +3320,13 @@ class _RichMarkdownPreviewPane extends StatelessWidget {
           ),
         );
       } else if (m.group(6) != null && m.group(7) != null) {
+        final targetUrl = m.group(7)!;
+        final recognizer = TapGestureRecognizer()..onTap = () => _handleLinkTap(targetUrl);
+        _recognizers.add(recognizer);
         spans.add(
           TextSpan(
             text: m.group(6),
+            recognizer: recognizer,
             style: TextStyle(
               color: t.isDark ? t.primaryHi : t.primary,
               decoration: TextDecoration.underline,

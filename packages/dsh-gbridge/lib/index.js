@@ -30,7 +30,10 @@ import { buildQrPathData, encodeQrMatrix } from './qr-svg.js';
 import { renderPairingDashboardHtml } from './pairing-ui.js';
 import { startMdnsAdvertiser } from './mdns.js';
 import { detectDshVersion, registerMetaDomain } from './domains/meta.js';
-import { registerChatAndInteractionsDomain } from './domains/chat.js';
+import {
+  registerChatAndInteractionsDomain,
+  repairAllBrokenAttachmentSymlinks,
+} from './domains/chat.js';
 import { registerWorkspaceDomain } from './domains/workspace.js';
 import { registerSystemDomain } from './domains/system.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
@@ -642,7 +645,7 @@ export function createGbridgeCore(ctx, options = {}) {
   const logger = options.logger ?? ctx.logger ?? console;
   const gateway = options.gateway ?? new GatewayAdapter(ctx);
   const normalizer = new SessionNormalizer();
-  const hub = new StreamHub({ bootId, gateway, normalizer, logger });
+  const hub = new StreamHub({ bootId, gateway, normalizer, logger, ctx });
   const sdui = new SduiRegistry();
   let legacyRepairPromise = null;
   const waitForLegacyImageRepair = async (timeoutMs = 2000) => {
@@ -1490,6 +1493,26 @@ export function apply(ctx, config = {}) {
       if (legacyImageRepairTriggered) return;
       legacyImageRepairTriggered = true;
       const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+      // Defer one-time legacy attachment symlink sweep off the startup critical path;
+      // individual uploads still self-heal on demand in `POST /uploads` if needed.
+      const attSweepMarker = join(dshHome, 'attachments', 'v1', '.symlinks-repaired-v1');
+      if (!existsSync(attSweepMarker)) {
+        const sweepTimer = setTimeout(() => {
+          try {
+            const repaired = repairAllBrokenAttachmentSymlinks(dshHome, logger);
+            if (repaired > 0) {
+              logger?.info?.(`[gbridge] repaired ${repaired} legacy broken attachment symlink(s)`);
+            }
+            const markerDir = dirname(attSweepMarker);
+            if (existsSync(markerDir)) {
+              writeFileSync(attSweepMarker, '1\n', 'utf8');
+            }
+          } catch (err) {
+            logger?.warn?.('[gbridge] attachment symlink repair failed:', err?.message || err);
+          }
+        }, 4000);
+        sweepTimer.unref?.();
+      }
       // Fast-path O(1) skip once historical sessions have been migrated cleanly.
       if (hasLegacyInlineImageRepairCompleted(dshHome)) return;
       const attachments = attCtx.attachments ?? attCtx.get?.('attachments');

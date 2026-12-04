@@ -1,0 +1,1924 @@
+/**
+ * Local Agent Preset Manager for `dsh-gbridge`.
+ *
+ * Bridges the gap between DSH 0.2.x's bundle-based preset architecture (`@deepseek-ai/dsh-agent-preset`
+ * via `pluginManager/installBundle`) and mobile/desktop local preset workflows:
+ * - Zero-dependency import of:
+ *   1. DSH patch export `.zip` / `.tgz` (e.g. `preset-*.insert.yml` + `prompt-inject.md` + `default-preset-optional.yml`)
+ *   2. Official DSH 0.2.x bundle `.zip` / `.tgz` (`package.json` `dsh.bundle.patch` + `cordis.patch.yml`)
+ *   3. Legacy DSH 0.1.0 preset `.zip` (`preset.yml` + `agent.cordis.yml`)
+ *   4. Single-file `.yml` / `.yaml`, `.json`, or `.md` / `.txt` persona prompt
+ * - Preserves Cordis `!!js` YAML tags verbatim when importing or patching presets
+ * - Materializes DSH 0.2.x bundles under `<dshHome>/grassbag-presets/<id>/` and registers via `pluginManager/installBundle`
+ * - Enriches `GET /presets` and `GET /presets/:id` with source, editability, persona preview, plugin list, and pending-restart state
+ * - Exports any preset (local, plugin, or built-in) as a portable `.zip` compatible with both GrassBag and Desktop DSH
+ */
+
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { basename, extname, join, posix } from 'node:path';
+import { deflateRawSync } from 'node:zlib';
+
+import { listArchiveFile, readArchiveEntry } from './archive-inspector.js';
+import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
+import { GbridgeError } from './http-util.js';
+
+const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
+const MAX_ARCHIVE_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_ARCHIVE_EXTRACT_FILES = 64;
+
+const PROTECTED_PRESET_IDS = new Set(['standard', 'readonly']);
+
+// Module-level map of live hot-registered preset disposers (for non-HMR runtimes like Android slim mode)
+const livePresetDisposers = new Map();
+
+// ---------------- Zero-dependency PKZIP writer ----------------
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function dateToDos(date = new Date()) {
+  const year = Math.max(1980, date.getUTCFullYear());
+  const dosDate = (((year - 1980) & 0x7f) << 9) | (((date.getUTCMonth() + 1) & 0x0f) << 5) | (date.getUTCDate() & 0x1f);
+  const dosTime = ((date.getUTCHours() & 0x1f) << 11) | ((date.getUTCMinutes() & 0x3f) << 5) | ((date.getUTCSeconds() >> 1) & 0x1f);
+  return { dosDate, dosTime };
+}
+
+/**
+ * Create a standard PKZIP archive buffer from `{ path, content }` entries.
+ */
+export function buildZipBuffer(entries) {
+  const { dosDate, dosTime } = dateToDos();
+  const localChunks = [];
+  const centralChunks = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const cleanPath = String(entry.path || '')
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '');
+    if (!cleanPath || cleanPath.includes('..')) continue;
+    const nameBuf = Buffer.from(cleanPath, 'utf8');
+    const rawBuf = Buffer.isBuffer(entry.content) ? entry.content : Buffer.from(String(entry.content ?? ''), 'utf8');
+    const sum = crc32(rawBuf);
+    let method = 0;
+    let dataBuf = rawBuf;
+    if (rawBuf.length >= 32) {
+      const deflated = deflateRawSync(rawBuf, { level: 6 });
+      if (deflated.length < rawBuf.length) {
+        method = 8;
+        dataBuf = deflated;
+      }
+    }
+
+    const localHdr = Buffer.alloc(30);
+    localHdr.writeUInt32LE(0x04034b50, 0);
+    localHdr.writeUInt16LE(20, 4); // version needed 2.0
+    localHdr.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    localHdr.writeUInt16LE(method, 8);
+    localHdr.writeUInt16LE(dosTime, 10);
+    localHdr.writeUInt16LE(dosDate, 12);
+    localHdr.writeUInt32LE(sum, 14);
+    localHdr.writeUInt32LE(dataBuf.length, 18);
+    localHdr.writeUInt32LE(rawBuf.length, 22);
+    localHdr.writeUInt16LE(nameBuf.length, 26);
+    localHdr.writeUInt16LE(0, 28);
+
+    localChunks.push(localHdr, nameBuf, dataBuf);
+
+    const centralHdr = Buffer.alloc(46);
+    centralHdr.writeUInt32LE(0x02014b50, 0);
+    centralHdr.writeUInt16LE(20, 4); // version made by
+    centralHdr.writeUInt16LE(20, 6); // version needed
+    centralHdr.writeUInt16LE(0x0800, 8); // UTF-8 flag
+    centralHdr.writeUInt16LE(method, 10);
+    centralHdr.writeUInt16LE(dosTime, 12);
+    centralHdr.writeUInt16LE(dosDate, 14);
+    centralHdr.writeUInt32LE(sum, 16);
+    centralHdr.writeUInt32LE(dataBuf.length, 20);
+    centralHdr.writeUInt32LE(rawBuf.length, 24);
+    centralHdr.writeUInt16LE(nameBuf.length, 28);
+    centralHdr.writeUInt16LE(0, 30); // extra len
+    centralHdr.writeUInt16LE(0, 32); // comment len
+    centralHdr.writeUInt16LE(0, 34); // disk number
+    centralHdr.writeUInt16LE(0, 36); // internal attrs
+    centralHdr.writeUInt32LE(0, 38); // external attrs
+    centralHdr.writeUInt32LE(offset, 42);
+
+    centralChunks.push(centralHdr, nameBuf);
+    offset += localHdr.length + nameBuf.length + dataBuf.length;
+  }
+
+  const centralBuf = Buffer.concat(centralChunks);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(centralChunks.length / 2, 8);
+  eocd.writeUInt16LE(centralChunks.length / 2, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localChunks, centralBuf, eocd]);
+}
+
+// ---------------- Standard DSH 0.2.2 Plugin Template ----------------
+
+const DEFAULT_STANDARD_PLUGINS_TAIL = `          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-schedule
+            name: '@deepseek-ai/dsh-tool-schedule'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: command-goal
+            name: '@deepseek-ai/dsh-command-goal'
+          - id: tool-goal
+            name: '@deepseek-ai/dsh-tool-goal'
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+              - id: tool-subagent
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent
+                  modelSelectionSettings: true
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+              - id: workflow-ptc
+                name: '@deepseek-ai/dsh-workflow-ptc'
+                config:
+                  provider: spawn
+              - id: tool-workflow
+                name: '@deepseek-ai/dsh-tool-workflow'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: tool-plugin-manager
+            name: '@deepseek-ai/dsh-plugin-manager/tools'
+            disabled: true
+          - id: tool-plugin-market
+            name: '@deepseek-ai/dsh-plugin-market/tools'
+            disabled: true`;
+
+// ---------------- Path & ID Helpers ----------------
+
+export function getPresetsRoot(ctx) {
+  const override = ctx?.gbridgePresetsRoot || process.env.GB_PRESETS_ROOT;
+  if (override && typeof override === 'string') return override;
+  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+  return join(dshHome, 'grassbag-presets');
+}
+
+export function sanitizePresetId(raw, fallback = 'custom-preset') {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^preset-/, '')
+    .replace(/^grassbag-preset-/, '')
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 56);
+  if (cleaned && /^[a-z0-9]/.test(cleaned)) return cleaned;
+  return fallback;
+}
+
+export function bundleNameForPresetId(presetId) {
+  return `grassbag-preset-${sanitizePresetId(presetId)}`;
+}
+
+function unquoteYamlScalar(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try {
+      return JSON.parse(s);
+    } catch (err) {
+      ignoreCleanupError(err);
+      return s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+function yamlInlineString(value) {
+  const s = String(value ?? '').replace(/\r\n/g, '\n');
+  if (s.includes('\n')) return JSON.stringify(s);
+  if (
+    !s ||
+    /^\s|\s$/.test(s) ||
+    /^(true|false|null|~|yes|no|on|off)$/i.test(s) ||
+    /^[+-]?\d+(\.\d+)?$/.test(s) ||
+    /[:#{}[\],&*?|>!'"%@`]/.test(s) ||
+    s.startsWith('-')
+  ) {
+    return `'${s.replace(/'/g, "''")}'`;
+  }
+  return s;
+}
+
+function formatYamlBlockScalar(value, indentSpaces) {
+  const normalized = String(value ?? '').replace(/\r\n/g, '\n');
+  const chomp = normalized.endsWith('\n') ? '|' : '|-';
+  const body = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
+  const pad = ' '.repeat(indentSpaces);
+  const lines = body.split('\n').map((line) => (line.length > 0 ? `${pad}${line}` : ''));
+  return `${chomp}\n${lines.join('\n')}`;
+}
+
+function indentBlock(text, spaces) {
+  const pad = ' '.repeat(spaces);
+  return String(text || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => (line.length > 0 ? `${pad}${line}` : ''))
+    .join('\n');
+}
+
+// ---------------- Tolerant Cordis Preset YAML Parser ----------------
+
+function countLeadingSpaces(line) {
+  let n = 0;
+  while (n < line.length && line[n] === ' ') n++;
+  return n;
+}
+
+function readYamlScalarOrBlock(lines, lineIdx, rawValue) {
+  const val = String(rawValue || '').trim();
+  const blockMatch = /^([|>])([+-])?(\d+)?(?:\s+#.*)?$/.exec(val);
+  if (!blockMatch) {
+    return { value: unquoteYamlScalar(val), nextIdx: lineIdx + 1 };
+  }
+  const style = blockMatch[1];
+  const chomp = blockMatch[2] || '';
+  const baseIndent = countLeadingSpaces(lines[lineIdx]);
+  let contentIndent = blockMatch[3] ? baseIndent + Number(blockMatch[3]) : -1;
+  const collected = [];
+  let i = lineIdx + 1;
+  for (; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === '') {
+      collected.push('');
+      continue;
+    }
+    const ind = countLeadingSpaces(line);
+    if (contentIndent < 0) {
+      if (ind <= baseIndent) break;
+      contentIndent = ind;
+    } else if (ind < contentIndent) {
+      break;
+    }
+    collected.push(line.slice(contentIndent));
+  }
+  // Remove trailing blank lines for chomp calculation
+  let trailingEmpty = 0;
+  while (collected.length > 0 && collected[collected.length - 1] === '') {
+    collected.pop();
+    trailingEmpty++;
+  }
+  let text;
+  if (style === '>') {
+    // Folded block scalar: single newlines become spaces, blank lines become newlines
+    const out = [];
+    for (let k = 0; k < collected.length; k++) {
+      const cur = collected[k];
+      const prev = k > 0 ? collected[k - 1] : null;
+      if (cur === '') {
+        out.push('\n');
+      } else if (prev === null || prev === '') {
+        out.push(cur);
+      } else {
+        out.push(` ${cur}`);
+      }
+    }
+    text = out.join('');
+  } else {
+    text = collected.join('\n');
+  }
+  if (chomp === '+') {
+    text += '\n'.repeat(1 + trailingEmpty);
+  } else if (chomp === '') {
+    if (text.length > 0) text += '\n';
+  }
+  return { value: text, nextIdx: i };
+}
+
+/**
+ * Tolerantly extracts preset metadata (`id`, `name`, `description`, `order`, `personaPrefix`,
+ * `personaSuffix`, `plugins`, `hasAgentPresetRow`, `isCordisInsert`) from any Cordis patch YAML
+ * or raw preset YAML, WITHOUT choking on Cordis `!!js` tags!
+ */
+export function parsePresetYamlMeta(yamlText) {
+  const text = String(yamlText || '').replace(/\r\n/g, '\n');
+  const lines = text.split('\n');
+  const hasJsTags = /!!js\b/.test(text);
+  const hasAgentPresetRow = /name:\s*['"]?@deepseek-ai\/dsh-agent-preset['"]?/.test(text);
+  const isCordisInsert = /^\s*-\s+insert:\s*$/m.test(text);
+
+  let presetConfigIndent = -1;
+  let presetRowFound = false;
+  let id = null;
+  let name = null;
+  let description = null;
+  let order = null;
+  let personaPrefix = null;
+  let personaSuffix = null;
+  const plugins = [];
+
+  // Locate `config:` block of `@deepseek-ai/dsh-agent-preset` if present; otherwise scan top-level
+  let scanStart = 0;
+  if (hasAgentPresetRow) {
+    for (let i = 0; i < lines.length; i++) {
+      if (/name:\s*['"]?@deepseek-ai\/dsh-agent-preset['"]?/.test(lines[i])) {
+        presetRowFound = true;
+        const rowFieldIndent = countLeadingSpaces(lines[i]);
+        for (let j = i + 1; j < lines.length; j++) {
+          const trimmed = lines[j].trim();
+          if (!trimmed || trimmed.startsWith('#')) continue;
+          const ind = countLeadingSpaces(lines[j]);
+          if (ind < rowFieldIndent) break;
+          if (/^config:\s*$/.test(trimmed)) {
+            presetConfigIndent = ind;
+            scanStart = j + 1;
+            break;
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  let fieldIndent = -1;
+  let inPluginsIndent = -1;
+
+  for (let i = scanStart; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const ind = countLeadingSpaces(line);
+    if (presetConfigIndent >= 0 && ind <= presetConfigIndent) break;
+
+    if (inPluginsIndent >= 0 && ind <= inPluginsIndent && !trimmed.startsWith('-')) {
+      inPluginsIndent = -1;
+    }
+
+    if (inPluginsIndent < 0) {
+      if (fieldIndent < 0) fieldIndent = ind;
+      if (ind === fieldIndent) {
+        const kv = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(trimmed);
+        if (kv) {
+          const key = kv[1];
+          const val = kv[2];
+          if (key === 'plugins') {
+            inPluginsIndent = ind;
+            continue;
+          }
+          const read = readYamlScalarOrBlock(lines, i, val);
+          if (key === 'id' && !id) id = read.value.trim();
+          else if (key === 'name' && !name) name = read.value.trim();
+          else if (key === 'description' && description === null) description = read.value.trim();
+          else if (key === 'order' && order === null) {
+            const num = Number(read.value.trim());
+            if (Number.isFinite(num)) order = num;
+          } else if ((key === 'prefix' || key === 'prompt' || key === 'systemPrompt' || key === 'personaPrefix') && personaPrefix === null) {
+            personaPrefix = read.value;
+          } else if (key === 'suffix' && personaSuffix === null) {
+            personaSuffix = read.value;
+          }
+          i = read.nextIdx - 1;
+        }
+      }
+    } else {
+      // Inside `plugins:` block — extract plugin entries and persona config
+      const itemMatch = /^-\s+([a-zA-Z0-9_-]+):\s*(.*)$/.exec(trimmed);
+      if (itemMatch) {
+        const itemIndent = ind;
+        const entry = {
+          id: itemMatch[1] === 'id' ? unquoteYamlScalar(itemMatch[2]) : '',
+          name: itemMatch[1] === 'name' ? unquoteYamlScalar(itemMatch[2]) : '',
+          disabled: false,
+          _indent: itemIndent,
+        };
+        // Peek lines belonging to this plugin item (direct fields only)
+        let isPersona = entry.id === 'persona' || entry.name === '@deepseek-ai/dsh-persona';
+        let j = i + 1;
+        let inPersonaConfigIndent = -1;
+        for (; j < lines.length; j++) {
+          const sub = lines[j];
+          const subTrim = sub.trim();
+          if (!subTrim || subTrim.startsWith('#')) continue;
+          const subInd = countLeadingSpaces(sub);
+          if (subInd <= itemIndent) break;
+          // Stop before nested `cordis:group` child `- id:` items so the outer loop also indexes them
+          if (subTrim.startsWith('- ')) break;
+
+          if (inPersonaConfigIndent >= 0 && subInd <= inPersonaConfigIndent) {
+            inPersonaConfigIndent = -1;
+          }
+          const subKv = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(subTrim);
+          if (!subKv) continue;
+          const sk = subKv[1];
+          const sv = subKv[2];
+          if (inPersonaConfigIndent >= 0) {
+            if (sk === 'prefix' && personaPrefix === null) {
+              const r = readYamlScalarOrBlock(lines, j, sv);
+              personaPrefix = r.value;
+              j = r.nextIdx - 1;
+            } else if (sk === 'suffix' && personaSuffix === null) {
+              const r = readYamlScalarOrBlock(lines, j, sv);
+              personaSuffix = r.value;
+              j = r.nextIdx - 1;
+            }
+            continue;
+          }
+          if (sk === 'id' && !entry.id) entry.id = unquoteYamlScalar(sv);
+          else if (sk === 'name' && !entry.name) entry.name = unquoteYamlScalar(sv);
+          else if (sk === 'disabled') entry.disabled = sv.trim() === 'true';
+          else if (sk === 'config') {
+            if (entry.id === 'persona' || entry.name === '@deepseek-ai/dsh-persona') {
+              isPersona = true;
+              inPersonaConfigIndent = subInd;
+            }
+          }
+          if (entry.id === 'persona' || entry.name === '@deepseek-ai/dsh-persona') {
+            isPersona = true;
+          }
+        }
+        if (entry.name && entry.name !== 'cordis:group') {
+          plugins.push({
+            id: entry.id || entry.name,
+            name: entry.name,
+            disabled: Boolean(entry.disabled),
+          });
+        }
+        if (isPersona) {
+          i = j - 1;
+        }
+      }
+    }
+  }
+
+  return {
+    id: id || null,
+    name: name || null,
+    description: description ?? '',
+    order: order ?? 50,
+    personaPrefix: personaPrefix ?? '',
+    personaSuffix: personaSuffix ?? '',
+    plugins,
+    hasJsTags,
+    hasAgentPresetRow: presetRowFound || hasAgentPresetRow,
+    isCordisInsert,
+  };
+}
+
+/**
+ * Extract the indented `plugins:` list (excluding persona, which we synthesize cleanly) from a base preset YAML
+ * returned by `agentPresets/read` (e.g. `standard`), or fall back to DSH 0.2.2 standard plugin tail.
+ */
+function extractNonPersonaPluginsFromBaseYaml(baseYaml) {
+  if (typeof baseYaml !== 'string' || !baseYaml.trim()) return DEFAULT_STANDARD_PLUGINS_TAIL;
+  const lines = baseYaml.replace(/\r\n/g, '\n').split('\n');
+  let pluginsIdx = -1;
+  let pluginsIndent = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(\s*)plugins:\s*$/.exec(lines[i]);
+    if (m) {
+      pluginsIdx = i;
+      pluginsIndent = m[1].length;
+      break;
+    }
+  }
+  if (pluginsIdx < 0) return DEFAULT_STANDARD_PLUGINS_TAIL;
+
+  // Collect all items under `plugins:` at itemIndent, dropping any `id: persona` / `@deepseek-ai/dsh-persona` item
+  let itemIndent = -1;
+  const blocks = [];
+  let curBlock = null;
+  for (let i = pluginsIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    const trim = line.trim();
+    const ind = countLeadingSpaces(line);
+    if (trim && !trim.startsWith('#') && ind <= pluginsIndent) break;
+    if (trim.startsWith('- ')) {
+      if (itemIndent < 0) itemIndent = ind;
+      if (ind === itemIndent) {
+        if (curBlock) blocks.push(curBlock);
+        curBlock = [line];
+        continue;
+      }
+    }
+    if (curBlock) curBlock.push(line);
+  }
+  if (curBlock) blocks.push(curBlock);
+
+  const kept = blocks.filter((blk) => {
+    const joined = blk.join('\n');
+    return !/name:\s*['"]?@deepseek-ai\/dsh-persona['"]?/.test(joined) && !/^\s*-\s+id:\s*['"]?persona['"]?\s*$/m.test(joined);
+  });
+  if (kept.length === 0) return DEFAULT_STANDARD_PLUGINS_TAIL;
+
+  const shift = 10 - itemIndent;
+  return kept
+    .map((blk) =>
+      blk
+        .map((line) => {
+          if (!line.trim()) return '';
+          if (shift > 0) return ' '.repeat(shift) + line;
+          if (shift < 0) return line.slice(Math.min(countLeadingSpaces(line), -shift));
+          return line;
+        })
+        .join('\n'),
+    )
+    .join('\n');
+}
+
+/**
+ * Build a valid DSH 0.2.x `cordis.patch.yml` declaring an `@deepseek-ai/dsh-agent-preset` row.
+ */
+export function buildCordisPresetPatchYaml({
+  id,
+  name,
+  description = '',
+  order = 50,
+  personaPrefix = '',
+  personaSuffix = '',
+  basePresetYaml = null,
+}) {
+  const safeId = sanitizePresetId(id);
+  const displayName = String(name || safeId).trim() || safeId;
+  const desc = String(description || '').trim();
+  const numOrder = Number.isFinite(Number(order)) ? Math.round(Number(order)) : 50;
+  const tail = extractNonPersonaPluginsFromBaseYaml(basePresetYaml);
+
+  const lines = [
+    '# Generated by GrassBag Local Preset Manager',
+    '- insert:',
+    `    - id: preset-${safeId}`,
+    `      name: '@deepseek-ai/dsh-agent-preset'`,
+    '      config:',
+    `        id: ${yamlInlineString(safeId)}`,
+    `        name: ${yamlInlineString(displayName)}`,
+  ];
+  if (desc) {
+    lines.push(`        description: ${yamlInlineString(desc)}`);
+  }
+  lines.push(`        order: ${numOrder}`);
+  lines.push('        plugins:');
+
+  const hasPrefix = Boolean(String(personaPrefix || '').trim());
+  const hasSuffix = Boolean(String(personaSuffix || '').trim());
+  lines.push('          - id: persona');
+  lines.push(`            name: '@deepseek-ai/dsh-persona'`);
+  if (hasPrefix || hasSuffix) {
+    lines.push('            config:');
+    if (hasPrefix) {
+      lines.push(`              prefix: ${formatYamlBlockScalar(personaPrefix, 16)}`);
+    }
+    if (hasSuffix) {
+      lines.push(`              suffix: ${formatYamlBlockScalar(personaSuffix, 16)}`);
+    }
+  }
+  if (tail) {
+    lines.push(tail);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Wrap raw YAML (e.g. a single preset row or `config` object from `agentPresets/read`) into
+ * a valid `- insert:` Cordis patch file while preserving `!!js` tags verbatim.
+ */
+export function normalizeToCordisPatchYaml(rawYaml, overrides = {}) {
+  const text = String(rawYaml || '').replace(/\r\n/g, '\n').trim();
+  const meta = parsePresetYamlMeta(text);
+  const targetId = sanitizePresetId(overrides.id || meta.id || 'custom-preset');
+
+  if (meta.isCordisInsert && meta.hasAgentPresetRow) {
+    // Already a valid Cordis `- insert:` patch — apply any explicit field overrides cleanly
+    return applyMetadataOverridesToPatchYaml(text, {
+      ...(overrides.id ? { id: targetId } : {}),
+      ...(overrides.name !== undefined ? { name: overrides.name } : {}),
+      ...(overrides.description !== undefined ? { description: overrides.description } : {}),
+      ...(overrides.order !== undefined ? { order: overrides.order } : {}),
+      ...(overrides.personaPrefix !== undefined ? { personaPrefix: overrides.personaPrefix } : {}),
+      ...(overrides.personaSuffix !== undefined ? { personaSuffix: overrides.personaSuffix } : {}),
+    });
+  }
+
+  if (meta.hasAgentPresetRow) {
+    // Single row or array of rows without `- insert:` wrapper
+    const startsWithDash = /^\s*-\s+/.test(text);
+    const wrapped = startsWithDash
+      ? `- insert:\n${indentBlock(text, 4)}\n`
+      : `- insert:\n    - ${text.replace(/\n/g, '\n      ')}\n`;
+    return applyMetadataOverridesToPatchYaml(wrapped, overrides);
+  }
+
+  // Raw preset config (`id`, `name`, `plugins:` — e.g. exported from `agentPresets/read`)
+  if (/^\s*plugins:\s*$/m.test(text)) {
+    const wrapped = [
+      '- insert:',
+      `    - id: preset-${targetId}`,
+      `      name: '@deepseek-ai/dsh-agent-preset'`,
+      '      config:',
+      indentBlock(text, 8),
+      '',
+    ].join('\n');
+    return applyMetadataOverridesToPatchYaml(wrapped, {
+      id: targetId,
+      ...(overrides.name !== undefined ? { name: overrides.name } : {}),
+      ...(overrides.description !== undefined ? { description: overrides.description } : {}),
+      ...(overrides.order !== undefined ? { order: overrides.order } : {}),
+      ...(overrides.personaPrefix !== undefined ? { personaPrefix: overrides.personaPrefix } : {}),
+      ...(overrides.personaSuffix !== undefined ? { personaSuffix: overrides.personaSuffix } : {}),
+    });
+  }
+
+  // Simplified YAML containing only metadata + prompt/prefix -> wrap with standard plugin template
+  return buildCordisPresetPatchYaml({
+    id: targetId,
+    name: overrides.name || meta.name || targetId,
+    description: overrides.description ?? meta.description ?? '',
+    order: overrides.order ?? meta.order ?? 50,
+    personaPrefix: overrides.personaPrefix ?? meta.personaPrefix ?? '',
+    personaSuffix: overrides.personaSuffix ?? meta.personaSuffix ?? '',
+    basePresetYaml: overrides.basePresetYaml || null,
+  });
+}
+
+/**
+ * Surgically update `id`, `name`, `description`, `order`, and/or `persona.config.prefix`
+ * inside an existing Cordis patch YAML without touching other plugins or `!!js` tags.
+ */
+export function applyMetadataOverridesToPatchYaml(patchYaml, overrides = {}) {
+  const hasAny =
+    overrides.id !== undefined ||
+    overrides.name !== undefined ||
+    overrides.description !== undefined ||
+    overrides.order !== undefined ||
+    overrides.personaPrefix !== undefined ||
+    overrides.personaSuffix !== undefined;
+  if (!hasAny) {
+    return String(patchYaml || '').endsWith('\n') ? String(patchYaml) : `${patchYaml}\n`;
+  }
+
+  const lines = String(patchYaml || '').replace(/\r\n/g, '\n').split('\n');
+  let presetRowIdx = -1;
+  let presetConfigIdx = -1;
+  let presetConfigIndent = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    if (/name:\s*['"]?@deepseek-ai\/dsh-agent-preset['"]?/.test(lines[i])) {
+      presetRowIdx = i;
+      const rowFieldInd = countLeadingSpaces(lines[i]);
+      // Also update the Cordis row `id: preset-<old>` right above or below if `overrides.id` is set
+      if (overrides.id) {
+        const cleanId = sanitizePresetId(overrides.id);
+        for (let k = Math.max(0, i - 3); k < i; k++) {
+          if (/^(\s*-\s+)id:\s*/.test(lines[k])) {
+            lines[k] = lines[k].replace(/^(\s*-\s+)id:\s*.*$/, `$1id: preset-${cleanId}`);
+            break;
+          }
+        }
+      }
+      for (let j = i + 1; j < lines.length; j++) {
+        const trim = lines[j].trim();
+        if (!trim || trim.startsWith('#')) continue;
+        const ind = countLeadingSpaces(lines[j]);
+        if (ind < rowFieldInd) break;
+        if (/^config:\s*$/.test(trim)) {
+          presetConfigIdx = j;
+          presetConfigIndent = ind;
+          break;
+        }
+      }
+      break;
+    }
+  }
+
+  if (presetRowIdx < 0 || presetConfigIdx < 0) {
+    return `${lines.join('\n')}\n`;
+  }
+
+  // Locate config scalar field span (before `plugins:`)
+  let fieldIndent = presetConfigIndent + 2;
+  let pluginsLineIdx = lines.length;
+  for (let i = presetConfigIdx + 1; i < lines.length; i++) {
+    const trim = lines[i].trim();
+    if (!trim || trim.startsWith('#')) continue;
+    const ind = countLeadingSpaces(lines[i]);
+    if (ind <= presetConfigIndent) {
+      pluginsLineIdx = i;
+      break;
+    }
+    fieldIndent = ind;
+    break;
+  }
+  for (let i = presetConfigIdx + 1; i < lines.length; i++) {
+    const trim = lines[i].trim();
+    if (!trim || trim.startsWith('#')) continue;
+    const ind = countLeadingSpaces(lines[i]);
+    if (ind <= presetConfigIndent) {
+      pluginsLineIdx = i;
+      break;
+    }
+    if (ind === fieldIndent && /^plugins:\s*$/.test(trim)) {
+      pluginsLineIdx = i;
+      break;
+    }
+  }
+
+  const replaceOrInsertScalar = (key, formattedValue) => {
+    const pad = ' '.repeat(fieldIndent);
+    for (let i = presetConfigIdx + 1; i < pluginsLineIdx; i++) {
+      const trim = lines[i].trim();
+      if (!trim || trim.startsWith('#')) continue;
+      if (countLeadingSpaces(lines[i]) !== fieldIndent) continue;
+      const m = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(trim);
+      if (m && m[1] === key) {
+        const { nextIdx } = readYamlScalarOrBlock(lines, i, m[2]);
+        const replacement = `${pad}${key}: ${formattedValue}`;
+        lines.splice(i, nextIdx - i, replacement);
+        pluginsLineIdx += 1 - (nextIdx - i);
+        return;
+      }
+    }
+    lines.splice(pluginsLineIdx, 0, `${pad}${key}: ${formattedValue}`);
+    pluginsLineIdx += 1;
+  };
+
+  if (overrides.id !== undefined) {
+    replaceOrInsertScalar('id', yamlInlineString(sanitizePresetId(overrides.id)));
+  }
+  if (overrides.name !== undefined) {
+    replaceOrInsertScalar('name', yamlInlineString(String(overrides.name).trim()));
+  }
+  if (overrides.description !== undefined) {
+    replaceOrInsertScalar('description', yamlInlineString(String(overrides.description).trim()));
+  }
+  if (overrides.order !== undefined && Number.isFinite(Number(overrides.order))) {
+    replaceOrInsertScalar('order', String(Math.round(Number(overrides.order))));
+  }
+
+  // Update `@deepseek-ai/dsh-persona` `prefix` / `suffix` if requested
+  if (overrides.personaPrefix !== undefined || overrides.personaSuffix !== undefined) {
+    let personaStart = -1;
+    let personaItemIndent = -1;
+    let personaEnd = lines.length;
+    for (let i = pluginsLineIdx + 1; i < lines.length; i++) {
+      const trim = lines[i].trim();
+      if (!trim || trim.startsWith('#')) continue;
+      const ind = countLeadingSpaces(lines[i]);
+      if (ind <= fieldIndent) break;
+      if (trim.startsWith('- ')) {
+        if (personaStart >= 0 && ind <= personaItemIndent) {
+          personaEnd = i;
+          break;
+        }
+        // Check if this item is persona
+        let isHit = /^-\s+id:\s*['"]?persona['"]?\s*$/.test(trim) || /^-\s+name:\s*['"]?@deepseek-ai\/dsh-persona['"]?\s*$/.test(trim);
+        if (!isHit) {
+          for (let j = i + 1; j < lines.length; j++) {
+            const st = lines[j].trim();
+            if (!st || st.startsWith('#')) continue;
+            if (countLeadingSpaces(lines[j]) <= ind) break;
+            if (/^name:\s*['"]?@deepseek-ai\/dsh-persona['"]?\s*$/.test(st)) {
+              isHit = true;
+              break;
+            }
+          }
+        }
+        if (isHit) {
+          personaStart = i;
+          personaItemIndent = ind;
+        }
+      }
+    }
+    if (personaStart >= 0 && personaEnd === lines.length) {
+      for (let i = personaStart + 1; i < lines.length; i++) {
+        const trim = lines[i].trim();
+        if (!trim || trim.startsWith('#')) continue;
+        if (countLeadingSpaces(lines[i]) <= personaItemIndent) {
+          personaEnd = i;
+          break;
+        }
+      }
+    }
+
+    const itemIndent = personaStart >= 0 ? personaItemIndent : fieldIndent + 2;
+    const itemPad = ' '.repeat(itemIndent);
+    const propPad = ' '.repeat(itemIndent + 2);
+    const cfgPad = ' '.repeat(itemIndent + 4);
+    const existingMeta = parsePresetYamlMeta(lines.join('\n'));
+    const nextPrefix = overrides.personaPrefix !== undefined ? String(overrides.personaPrefix) : existingMeta.personaPrefix;
+    const nextSuffix = overrides.personaSuffix !== undefined ? String(overrides.personaSuffix) : existingMeta.personaSuffix;
+
+    const personaLines = [
+      `${itemPad}- id: persona`,
+      `${propPad}name: '@deepseek-ai/dsh-persona'`,
+    ];
+    if (nextPrefix.trim() || nextSuffix.trim()) {
+      personaLines.push(`${propPad}config:`);
+      if (nextPrefix.trim()) {
+        personaLines.push(`${cfgPad}prefix: ${formatYamlBlockScalar(nextPrefix, itemIndent + 6)}`);
+      }
+      if (nextSuffix.trim()) {
+        personaLines.push(`${cfgPad}suffix: ${formatYamlBlockScalar(nextSuffix, itemIndent + 6)}`);
+      }
+    }
+    if (personaStart >= 0) {
+      lines.splice(personaStart, personaEnd - personaStart, ...personaLines);
+    } else if (pluginsLineIdx < lines.length && /^plugins:\s*$/.test(lines[pluginsLineIdx].trim())) {
+      lines.splice(pluginsLineIdx + 1, 0, ...personaLines);
+    }
+  }
+
+  return `${lines.join('\n').replace(/\n+$/, '')}\n`;
+}
+
+// ---------------- Local Bundle Disk & Live Sync ----------------
+
+async function readBasePresetYaml(gateway, peer, basePresetId = 'standard', logger = null) {
+  if (!gateway?.has?.('agentPresets/read')) return null;
+  try {
+    const res = await gateway.call('agentPresets/read', { agentPreset: basePresetId, id: basePresetId }, { peer });
+    if (typeof res?.content === 'string' && res.content.trim()) return res.content;
+  } catch (err) {
+    logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: `agentPresets/read(${basePresetId}) fallback to default template` });
+  }
+  return null;
+}
+
+async function scanLocalPresetBundles(rootDir, logger = null) {
+  const result = [];
+  if (!existsSync(rootDir)) return result;
+  let dirents = [];
+  try {
+    dirents = await readdir(rootDir, { withFileTypes: true });
+  } catch (err) {
+    logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'readdir grassbag-presets failed' });
+    return result;
+  }
+  for (const d of dirents) {
+    if (!d.isDirectory()) continue;
+    const dir = join(rootDir, d.name);
+    const pkgPath = join(dir, 'package.json');
+    if (!existsSync(pkgPath)) continue;
+    try {
+      const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+      const patchRel = pkg?.dsh?.bundle?.patch || './cordis.patch.yml';
+      const patchPath = join(dir, patchRel.replace(/^\.\//, ''));
+      const patchYaml = existsSync(patchPath) ? await readFile(patchPath, 'utf8') : '';
+      const meta = parsePresetYamlMeta(patchYaml);
+      const id = sanitizePresetId(pkg?.grassbagPreset?.id || meta.id || d.name);
+      result.push({
+        id,
+        dir,
+        bundleName: String(pkg.name || bundleNameForPresetId(id)),
+        version: String(pkg.version || '1.0.0'),
+        name: meta.name || pkg?.grassbagPreset?.name || id,
+        description: meta.description || pkg.description || '',
+        order: meta.order,
+        personaPrefix: meta.personaPrefix,
+        personaSuffix: meta.personaSuffix,
+        plugins: meta.plugins,
+        rawPatchYaml: patchYaml,
+        grassbagPreset: pkg.grassbagPreset || { id, managedBy: 'grassbag' },
+      });
+    } catch (err) {
+      logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `failed to read local preset ${d.name}` });
+    }
+  }
+  return result;
+}
+
+function buildBundlePackageJson({ presetId, bundleName, name, description, patchRel = './cordis.patch.yml', importMeta = {} }) {
+  return {
+    name: bundleName || bundleNameForPresetId(presetId),
+    version: '1.0.0',
+    description: description || `${name || presetId} agent preset (managed by GrassBag)`,
+    private: true,
+    dsh: {
+      bundle: {
+        patch: patchRel,
+      },
+      meta: {
+        title: {
+          zh: name || presetId,
+          en: name || presetId,
+        },
+        description: {
+          zh: description || 'GrassBag 本地导入/管理的智能体预设',
+          en: description || 'Local agent preset managed by GrassBag',
+        },
+      },
+    },
+    grassbagPreset: {
+      id: presetId,
+      name: name || presetId,
+      managedBy: 'grassbag',
+      updatedAt: new Date().toISOString(),
+      ...importMeta,
+    },
+  };
+}
+
+async function materializeAndInstallPreset({
+  ctx,
+  gateway,
+  hub,
+  peer,
+  presetId,
+  bundleName,
+  name,
+  description,
+  patchYaml,
+  extraFiles = [],
+  importMeta = {},
+  setAsDefault = false,
+}) {
+  const logger = ctx?.logger;
+  const rootDir = getPresetsRoot(ctx);
+  await mkdir(rootDir, { recursive: true });
+  const targetDir = join(rootDir, presetId);
+  const stagingDir = await mkdtemp(join(rootDir, `.stage-${presetId}-`));
+
+  try {
+    const pkg = buildBundlePackageJson({
+      presetId,
+      bundleName,
+      name,
+      description,
+      patchRel: './cordis.patch.yml',
+      importMeta,
+    });
+    await writeFile(join(stagingDir, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
+    await writeFile(join(stagingDir, 'cordis.patch.yml'), patchYaml, 'utf8');
+
+    for (const extra of extraFiles) {
+      const cleanRel = String(extra.path || '')
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '');
+      if (!cleanRel || cleanRel.includes('..') || cleanRel === 'package.json' || cleanRel === 'cordis.patch.yml') continue;
+      const dest = join(stagingDir, cleanRel);
+      await mkdir(join(dest, '..'), { recursive: true });
+      await writeFile(dest, extra.content);
+    }
+
+    // Swap into targetDir cleanly
+    await rm(targetDir, { recursive: true, force: true });
+    await mkdir(targetDir, { recursive: true });
+    const copyTree = async (src, dst) => {
+      const entries = await readdir(src, { withFileTypes: true });
+      for (const e of entries) {
+        const sp = join(src, e.name);
+        const dp = join(dst, e.name);
+        if (e.isDirectory()) {
+          await mkdir(dp, { recursive: true });
+          await copyTree(sp, dp);
+        } else {
+          await writeFile(dp, await readFile(sp));
+        }
+      }
+    };
+    await copyTree(stagingDir, targetDir);
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true }).catch(ignoreCleanupError);
+  }
+
+  // Install / re-install bundle via DSH pluginManager
+  let installResult = null;
+  let installError = null;
+  const effectiveBundleName = bundleName || bundleNameForPresetId(presetId);
+
+  if (gateway?.has?.('pluginManager/installBundle')) {
+    try {
+      // If bundle already installed, ensure enabled & reinstall cleanly from targetDir
+      const bundles = gateway.has('pluginManager/listBundles')
+        ? await gateway.call('pluginManager/listBundles', {}, { peer }).catch(() => [])
+        : [];
+      const existingBundle = Array.isArray(bundles)
+        ? bundles.find((b) => String(b?.name || '') === effectiveBundleName)
+        : null;
+      if (existingBundle && gateway.has('pluginManager/removeBundle') && existingBundle.removable !== false) {
+        await gateway.call('pluginManager/removeBundle', { name: effectiveBundleName }, { peer }).catch((err) => {
+          logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: `removeBundle before reinstall (${effectiveBundleName})` });
+        });
+      }
+      installResult = await gateway.call('pluginManager/installBundle', {
+        spec: targetDir,
+        options: { enabled: true },
+      }, { peer });
+    } catch (err) {
+      installError = err;
+      logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `pluginManager/installBundle failed for ${presetId}` });
+    }
+  }
+
+  // Check whether the preset is immediately visible in live `agentPresets/list`
+  let liveVisible = false;
+  if (gateway?.has?.('agentPresets/list')) {
+    try {
+      const listRes = await gateway.call('agentPresets/list', {}, { peer });
+      const items = Array.isArray(listRes) ? listRes : (listRes?.presets ?? []);
+      liveVisible = items.some((p) => String(p?.id || '') === presetId);
+    } catch (err) {
+      logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'post-install agentPresets/list check failed' });
+    }
+  }
+
+  const application = String(installResult?.application || '');
+  const restartRequired = !liveVisible && (application === 'restart-required' || Boolean(installResult));
+
+  // Optional: set as global default preset
+  let defaultApplied = false;
+  if (setAsDefault && gateway?.has?.('settings/update')) {
+    try {
+      await gateway.call('settings/update', {
+        ns: 'agent-preset-registry',
+        patch: { selectedDefault: presetId },
+      }, { peer });
+      defaultApplied = true;
+    } catch (err) {
+      logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `failed to set selectedDefault=${presetId}` });
+    }
+  }
+
+  if (hub && typeof hub.publish === 'function') {
+    hub.publish('host', 'presets.changed', {
+      action: 'upsert',
+      presetId,
+      bundleName: effectiveBundleName,
+      restartRequired,
+    });
+  }
+
+  const parsed = parsePresetYamlMeta(patchYaml);
+  return {
+    preset: {
+      id: presetId,
+      name: parsed.name || name || presetId,
+      description: parsed.description || description || '',
+      order: parsed.order,
+      bundleName: effectiveBundleName,
+      source: 'local',
+      managedByGrassbag: true,
+      editable: true,
+      removable: true,
+      enabled: true,
+      isDefault: defaultApplied,
+      pendingRestart: restartRequired,
+      pluginCount: parsed.plugins.length,
+      hasPersona: Boolean(parsed.personaPrefix.trim()),
+    },
+    bundleDir: targetDir,
+    bundleName: effectiveBundleName,
+    application: application || (liveVisible ? 'applied' : 'stored'),
+    liveVisible,
+    restartRequired,
+    defaultApplied,
+    installWarning: installError ? String(installError.message || installError) : null,
+  };
+}
+
+// ---------------- Archive Unpacking & Format Detection ----------------
+
+function stripCommonArchivePrefix(paths) {
+  if (paths.length === 0) return '';
+  const firstSegs = paths.map((p) => p.split('/')[0]);
+  const candidate = firstSegs[0];
+  if (!candidate) return '';
+  const allMatch = paths.every((p) => p.startsWith(`${candidate}/`));
+  return allMatch ? `${candidate}/` : '';
+}
+
+function deriveNameFromMarkdown(mdText, fallbackName) {
+  const lines = String(mdText || '').split('\n');
+  for (const line of lines.slice(0, 12)) {
+    const m = /^#\s+(.+)$/.exec(line.trim());
+    if (m && m[1].trim()) return m[1].trim().slice(0, 64);
+  }
+  return fallbackName;
+}
+
+function parseDefaultOptionalYaml(text) {
+  const m = /selectedDefault:\s*([^\s#]+)/.exec(String(text || ''));
+  return m ? unquoteYamlScalar(m[1]) : null;
+}
+
+/**
+ * Import a preset from a local file payload (`.zip`, `.tgz`/`.tar.gz`, `.yml`/`.yaml`, `.json`, `.md`/`.txt`).
+ */
+export async function importPresetPackage({ ctx, gateway, hub, peer, body }) {
+  const filename = String(body.filename || body.name || 'preset.yml').trim();
+  const ext = extname(filename).toLowerCase();
+  const lowerFilename = filename.toLowerCase();
+  const overwrite = body.overwrite !== false; // default true for local re-import convenience
+  const explicitSetDefault = typeof body.setAsDefault === 'boolean' ? body.setAsDefault : null;
+  const overrideId = typeof body.presetId === 'string' && body.presetId.trim() ? sanitizePresetId(body.presetId) : null;
+  const overrideName = typeof body.displayName === 'string' && body.displayName.trim()
+    ? body.displayName.trim()
+    : (typeof body.presetName === 'string' && body.presetName.trim() ? body.presetName.trim() : undefined);
+  const overrideDesc = typeof body.description === 'string' ? body.description.trim() : undefined;
+  const basePreset = typeof body.basePreset === 'string' && body.basePreset.trim() ? body.basePreset.trim() : 'standard';
+
+  let rawBuffer = null;
+  if (typeof body.dataBase64 === 'string' && body.dataBase64.trim()) {
+    const cleaned = body.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+    rawBuffer = Buffer.from(cleaned, 'base64');
+  } else if (typeof body.content === 'string') {
+    rawBuffer = Buffer.from(body.content, 'utf8');
+  } else if (typeof body.text === 'string') {
+    rawBuffer = Buffer.from(body.text, 'utf8');
+  }
+
+  if (!rawBuffer || rawBuffer.length === 0) {
+    throw new GbridgeError(400, 'gbridge/validation_error', 'preset file content (dataBase64 or content) is required');
+  }
+  if (rawBuffer.length > MAX_IMPORT_BYTES) {
+    throw new GbridgeError(413, 'gbridge/payload_too_large', `preset file exceeds ${Math.round(MAX_IMPORT_BYTES / (1024 * 1024))}MB limit`);
+  }
+
+  const isZipMagic = rawBuffer.length >= 4 && rawBuffer[0] === 0x50 && rawBuffer[1] === 0x4b && (rawBuffer[2] === 0x03 || rawBuffer[2] === 0x05);
+  const isGzipMagic = rawBuffer.length >= 2 && rawBuffer[0] === 0x1f && rawBuffer[1] === 0x8b;
+  const isArchive =
+    isZipMagic ||
+    isGzipMagic ||
+    ext === '.zip' ||
+    ext === '.tgz' ||
+    lowerFilename.endsWith('.tar.gz') ||
+    ext === '.tar';
+
+  let detectedFormat = 'unknown';
+  let patchYaml = '';
+  let presetId = overrideId;
+  let presetName = overrideName;
+  let presetDesc = overrideDesc;
+  let extraFiles = [];
+  let suggestedDefault = false;
+
+  if (isArchive) {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'gbridge-preset-import-'));
+    const archiveExt = isZipMagic ? '.zip' : (lowerFilename.endsWith('.tar.gz') ? '.tar.gz' : (ext || '.zip'));
+    const archivePath = join(tmpDir, `upload${archiveExt}`);
+    try {
+      await writeFile(archivePath, rawBuffer);
+      const listing = await listArchiveFile(archivePath, { maxEntries: 500 });
+      const fileEntries = (listing.entries || []).filter(
+        (e) => !e.isDir && !e.path.startsWith('__MACOSX/') && !basename(e.path).startsWith('._'),
+      );
+      if (fileEntries.length === 0) {
+        throw new GbridgeError(400, 'gbridge/preset_empty_archive', '压缩包内未找到任何预设文件');
+      }
+
+      const commonPrefix = stripCommonArchivePrefix(fileEntries.map((e) => e.path));
+      const filesByRel = new Map();
+      let extractedCount = 0;
+      for (const entry of fileEntries) {
+        if (extractedCount >= MAX_ARCHIVE_EXTRACT_FILES) break;
+        if (entry.size > MAX_ARCHIVE_FILE_BYTES) continue;
+        const rel = commonPrefix && entry.path.startsWith(commonPrefix)
+          ? entry.path.slice(commonPrefix.length)
+          : entry.path;
+        if (!rel || rel.includes('..')) continue;
+        const extracted = await readArchiveEntry(archivePath, entry.path, { maxBytes: MAX_ARCHIVE_FILE_BYTES });
+        filesByRel.set(rel, extracted.bytes);
+        extractedCount++;
+      }
+
+      // Check optional default-preset hint
+      for (const [rel, buf] of filesByRel.entries()) {
+        if (/default-preset.*\.ya?ml$/i.test(basename(rel))) {
+          const defId = parseDefaultOptionalYaml(buf.toString('utf8'));
+          if (defId) suggestedDefault = true;
+        }
+      }
+
+      // 1) Official DSH 0.2.x Bundle (`package.json` with `dsh.bundle.patch`)
+      const pkgBuf = filesByRel.get('package.json');
+      if (pkgBuf) {
+        let pkgObj = null;
+        try {
+          pkgObj = JSON.parse(pkgBuf.toString('utf8'));
+        } catch (err) {
+          logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'invalid package.json inside preset archive' });
+        }
+        const patchRef = pkgObj?.dsh?.bundle?.patch;
+        if (typeof patchRef === 'string' && patchRef.trim()) {
+          const normPatch = posix.normalize(patchRef.replace(/^\.\//, ''));
+          const patchBuf = filesByRel.get(normPatch);
+          if (patchBuf) {
+            detectedFormat = 'dsh-bundle-zip';
+            const rawPatch = patchBuf.toString('utf8');
+            const meta = parsePresetYamlMeta(rawPatch);
+            presetId = presetId || sanitizePresetId(meta.id || pkgObj.grassbagPreset?.id || pkgObj.name || basename(filename, ext));
+            presetName = presetName ?? meta.name ?? pkgObj.dsh?.meta?.title?.zh ?? pkgObj.dsh?.meta?.title?.en ?? presetId;
+            presetDesc = presetDesc ?? meta.description ?? pkgObj.description ?? '';
+            patchYaml = normalizeToCordisPatchYaml(rawPatch, {
+              id: presetId,
+              ...(overrideName !== undefined ? { name: overrideName } : {}),
+              ...(overrideDesc !== undefined ? { description: overrideDesc } : {}),
+            });
+            for (const [rel, buf] of filesByRel.entries()) {
+              if (rel !== 'package.json' && rel !== normPatch) {
+                extraFiles.push({ path: rel, content: buf });
+              }
+            }
+          }
+        }
+      }
+
+      // 2) DSH Patch Export `.zip` (`preset-*.insert.yml`, `cordis.patch.yml`, `*.insert.yml`, `*.patch.yml`)
+      if (!patchYaml) {
+        const ymlCandidates = [...filesByRel.entries()]
+          .filter(([rel]) => /\.ya?ml$/i.test(rel) && !/default-preset/i.test(basename(rel)))
+          .sort(([a], [b]) => {
+            const score = (p) => {
+              const lower = p.toLowerCase();
+              if (lower.includes('insert.yml') || lower.includes('cordis.patch')) return 0;
+              if (lower.includes('preset')) return 1;
+              return 2;
+            };
+            return score(a) - score(b);
+          });
+
+        for (const [rel, buf] of ymlCandidates) {
+          const txt = buf.toString('utf8');
+          const meta = parsePresetYamlMeta(txt);
+          if (meta.hasAgentPresetRow || meta.plugins.length > 0 || meta.id) {
+            detectedFormat = rel.toLowerCase().includes('preset.yml') ? 'dsh-legacy-zip' : 'dsh-patch-zip';
+            // Also check for companion prompt-inject.md if YAML lacks inline prefix
+            let companionPrompt = '';
+            const promptBuf = filesByRel.get('prompt-inject.md') || filesByRel.get('prompt.md');
+            if (promptBuf && !meta.personaPrefix.trim()) {
+              companionPrompt = promptBuf.toString('utf8');
+            }
+            const baseYaml = meta.hasAgentPresetRow || meta.plugins.length > 0
+              ? null
+              : await readBasePresetYaml(gateway, peer, basePreset, ctx?.logger);
+            presetId = presetId || sanitizePresetId(meta.id || basename(rel, extname(rel)) || basename(filename, ext));
+            presetName = presetName ?? meta.name ?? presetId;
+            presetDesc = presetDesc ?? meta.description ?? '';
+            patchYaml = normalizeToCordisPatchYaml(txt, {
+              id: presetId,
+              ...(overrideName !== undefined ? { name: overrideName } : {}),
+              ...(overrideDesc !== undefined ? { description: overrideDesc } : {}),
+              ...(companionPrompt ? { personaPrefix: companionPrompt } : {}),
+              basePresetYaml: baseYaml,
+            });
+            for (const [erel, ebuf] of filesByRel.entries()) {
+              if (erel !== rel && erel !== 'package.json') {
+                extraFiles.push({ path: erel, content: ebuf });
+              }
+            }
+            break;
+          }
+        }
+      }
+
+      // 3) Prompt-only `.zip` (`prompt-inject.md`, `*.md`, `*.json`)
+      if (!patchYaml) {
+        const mdEntry =
+          [...filesByRel.entries()].find(([rel]) => /^prompt/i.test(basename(rel)) && /\.(md|txt)$/i.test(rel)) ||
+          [...filesByRel.entries()].find(([rel]) => /\.(md|txt)$/i.test(rel) && !/^readme/i.test(basename(rel))) ||
+          [...filesByRel.entries()].find(([rel]) => /\.json$/i.test(rel) && basename(rel) !== 'package.json');
+
+        if (!mdEntry) {
+          throw new GbridgeError(
+            400,
+            'gbridge/preset_unrecognized_archive',
+            '未能在压缩包中识别有效的预设定义（支持 cordis.patch.yml / preset-*.insert.yml / preset.yml / prompt-inject.md）',
+          );
+        }
+        const [rel, buf] = mdEntry;
+        const txt = buf.toString('utf8');
+        const baseYaml = await readBasePresetYaml(gateway, peer, basePreset, ctx?.logger);
+        if (/\.json$/i.test(rel)) {
+          detectedFormat = 'json-in-zip';
+          const parsedJson = parseJsonPresetObject(txt, basename(filename, ext));
+          presetId = presetId || parsedJson.id;
+          presetName = presetName ?? parsedJson.name;
+          presetDesc = presetDesc ?? parsedJson.description;
+          patchYaml = parsedJson.cordisPatchYaml
+            ? normalizeToCordisPatchYaml(parsedJson.cordisPatchYaml, { id: presetId, name: presetName, description: presetDesc })
+            : buildCordisPresetPatchYaml({
+                id: presetId,
+                name: presetName,
+                description: presetDesc,
+                order: parsedJson.order,
+                personaPrefix: parsedJson.personaPrefix,
+                personaSuffix: parsedJson.personaSuffix,
+                basePresetYaml: baseYaml,
+              });
+        } else {
+          detectedFormat = 'prompt-zip';
+          const stem = basename(filename, ext);
+          presetId = presetId || sanitizePresetId(stem);
+          presetName = presetName ?? deriveNameFromMarkdown(txt, stem);
+          presetDesc = presetDesc ?? `从 ${filename} 导入的人设预设`;
+          patchYaml = buildCordisPresetPatchYaml({
+            id: presetId,
+            name: presetName,
+            description: presetDesc,
+            personaPrefix: txt,
+            basePresetYaml: baseYaml,
+          });
+          extraFiles.push({ path: 'prompt-inject.md', content: buf });
+        }
+      }
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true }).catch(ignoreCleanupError);
+    }
+  } else {
+    const text = rawBuffer.toString('utf8');
+    const stem = basename(filename, ext) || 'custom-preset';
+    if (ext === '.json' || text.trimStart().startsWith('{')) {
+      detectedFormat = 'single-json';
+      const parsedJson = parseJsonPresetObject(text, stem);
+      presetId = presetId || parsedJson.id;
+      presetName = presetName ?? parsedJson.name;
+      presetDesc = presetDesc ?? parsedJson.description;
+      const baseYaml = parsedJson.cordisPatchYaml ? null : await readBasePresetYaml(gateway, peer, basePreset, ctx?.logger);
+      patchYaml = parsedJson.cordisPatchYaml
+        ? normalizeToCordisPatchYaml(parsedJson.cordisPatchYaml, { id: presetId, name: presetName, description: presetDesc })
+        : buildCordisPresetPatchYaml({
+            id: presetId,
+            name: presetName,
+            description: presetDesc,
+            order: parsedJson.order,
+            personaPrefix: parsedJson.personaPrefix,
+            personaSuffix: parsedJson.personaSuffix,
+            basePresetYaml: baseYaml,
+          });
+    } else if (ext === '.yml' || ext === '.yaml') {
+      detectedFormat = 'single-yaml';
+      const meta = parsePresetYamlMeta(text);
+      const baseYaml = meta.hasAgentPresetRow || meta.plugins.length > 0
+        ? null
+        : await readBasePresetYaml(gateway, peer, basePreset, ctx?.logger);
+      presetId = presetId || sanitizePresetId(meta.id || stem);
+      presetName = presetName ?? meta.name ?? presetId;
+      presetDesc = presetDesc ?? meta.description ?? '';
+      patchYaml = normalizeToCordisPatchYaml(text, {
+        id: presetId,
+        ...(overrideName !== undefined ? { name: overrideName } : {}),
+        ...(overrideDesc !== undefined ? { description: overrideDesc } : {}),
+        basePresetYaml: baseYaml,
+      });
+    } else {
+      // Plain `.md` / `.txt` system prompt
+      detectedFormat = 'single-markdown';
+      const baseYaml = await readBasePresetYaml(gateway, peer, basePreset, ctx?.logger);
+      presetId = presetId || sanitizePresetId(stem);
+      presetName = presetName ?? deriveNameFromMarkdown(text, stem);
+      presetDesc = presetDesc ?? `从 ${filename} 导入的提示词预设`;
+      patchYaml = buildCordisPresetPatchYaml({
+        id: presetId,
+        name: presetName,
+        description: presetDesc,
+        personaPrefix: text,
+        basePresetYaml: baseYaml,
+      });
+      extraFiles.push({ path: 'prompt-inject.md', content: Buffer.from(text, 'utf8') });
+    }
+  }
+
+  presetId = sanitizePresetId(presetId || 'custom-preset');
+  if (PROTECTED_PRESET_IDS.has(presetId)) {
+    presetId = `${presetId}-custom`;
+    patchYaml = applyMetadataOverridesToPatchYaml(patchYaml, { id: presetId });
+  }
+
+  if (!overwrite) {
+    const existingLocal = await scanLocalPresetBundles(getPresetsRoot(ctx), ctx?.logger);
+    if (existingLocal.some((p) => p.id === presetId)) {
+      throw new GbridgeError(409, 'gbridge/preset_conflict', `预设 "${presetId}" 已存在，请勾选覆盖或修改预设 ID`);
+    }
+  }
+
+  const finalMeta = parsePresetYamlMeta(patchYaml);
+  const res = await materializeAndInstallPreset({
+    ctx,
+    gateway,
+    hub,
+    peer,
+    presetId,
+    bundleName: bundleNameForPresetId(presetId),
+    name: presetName || finalMeta.name || presetId,
+    description: presetDesc ?? finalMeta.description ?? '',
+    patchYaml,
+    extraFiles,
+    importMeta: {
+      format: detectedFormat,
+      originalFilename: filename,
+      importedAt: new Date().toISOString(),
+    },
+    setAsDefault: explicitSetDefault !== null ? explicitSetDefault : false,
+  });
+
+  return {
+    ...res,
+    format: detectedFormat,
+    suggestedDefault,
+  };
+}
+
+function parseJsonPresetObject(jsonText, fallbackStem) {
+  let obj;
+  try {
+    obj = JSON.parse(jsonText);
+  } catch {
+    throw new GbridgeError(400, 'gbridge/invalid_json', '预设 JSON 文件格式不正确');
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    throw new GbridgeError(400, 'gbridge/validation_error', '预设 JSON 顶层必须是对象');
+  }
+  const id = sanitizePresetId(obj.id || obj.presetId || fallbackStem);
+  const name = String(obj.name || obj.title || id).trim();
+  const description = String(obj.description || '').trim();
+  const order = Number.isFinite(Number(obj.order)) ? Number(obj.order) : 50;
+  const personaPrefix = String(obj.personaPrefix ?? obj.prefix ?? obj.systemPrompt ?? obj.prompt ?? '');
+  const personaSuffix = String(obj.personaSuffix ?? obj.suffix ?? '');
+  const cordisPatchYaml = typeof obj.cordisPatchYaml === 'string' && obj.cordisPatchYaml.trim()
+    ? obj.cordisPatchYaml
+    : (typeof obj.yaml === 'string' && obj.yaml.trim() ? obj.yaml : null);
+  return { id, name, description, order, personaPrefix, personaSuffix, cordisPatchYaml };
+}
+
+// ---------------- CRUD & Export APIs ----------------
+
+export async function listPresetsEnriched({ ctx, gateway, peer }) {
+  const logger = ctx?.logger;
+  const [liveRes, localBundles, bundlesRes, settingsRes] = await Promise.allSettled([
+    gateway?.has?.('agentPresets/list') ? gateway.call('agentPresets/list', {}, { peer }) : { presets: [] },
+    scanLocalPresetBundles(getPresetsRoot(ctx), logger),
+    gateway?.has?.('pluginManager/listBundles') ? gateway.call('pluginManager/listBundles', {}, { peer }) : [],
+    gateway?.has?.('settings/read') ? gateway.call('settings/read', { ns: 'agent-preset-registry' }, { peer }) : null,
+  ]);
+
+  const rawLive = liveRes.status === 'fulfilled' ? liveRes.value : null;
+  const liveList = Array.isArray(rawLive) ? rawLive : (Array.isArray(rawLive?.presets) ? rawLive.presets : []);
+  const localList = localBundles.status === 'fulfilled' ? localBundles.value : [];
+  const allBundles = bundlesRes.status === 'fulfilled' && Array.isArray(bundlesRes.value) ? bundlesRes.value : [];
+  const regVal = settingsRes.status === 'fulfilled' ? (settingsRes.value?.value ?? settingsRes.value) : null;
+  const selectedDefault = typeof regVal?.selectedDefault === 'string' && regVal.selectedDefault.trim()
+    ? regVal.selectedDefault.trim()
+    : null;
+
+  const localById = new Map(localList.map((p) => [p.id, p]));
+  const bundleByName = new Map(allBundles.map((b) => [String(b?.name || ''), b]));
+
+  // Map presetId -> third-party/official bundle if declared in `rows` (`preset-<id>`)
+  const presetBundleMap = new Map();
+  for (const b of allBundles) {
+    const rows = Array.isArray(b?.rows) ? b.rows : [];
+    for (const r of rows) {
+      if (String(r?.moduleName || '') === '@deepseek-ai/dsh-agent-preset') {
+        const rid = String(r?.rowId || '');
+        const inferredId = rid.startsWith('preset-') ? rid.slice('preset-'.length) : rid;
+        if (inferredId) presetBundleMap.set(inferredId, b);
+      }
+    }
+  }
+
+  const merged = new Map();
+
+  for (const p of liveList) {
+    const id = String(p?.id || '').trim();
+    if (!id) continue;
+    const local = localById.get(id);
+    const ownerBundle = (local ? bundleByName.get(local.bundleName) : null) || presetBundleMap.get(id) || null;
+    const isProtected = PROTECTED_PRESET_IDS.has(id);
+    const isLocal = Boolean(local);
+    const source = isLocal
+      ? 'local'
+      : (ownerBundle && !ownerBundle.official ? 'plugin' : 'builtin');
+    const isDefault = selectedDefault
+      ? id === selectedDefault
+      : Boolean(p?.isDefault);
+
+    merged.set(id, {
+      id,
+      name: String(p?.name || local?.name || id),
+      description: String(p?.description ?? local?.description ?? ''),
+      isDefault,
+      broken: p?.broken ?? null,
+      source,
+      bundleName: local?.bundleName || ownerBundle?.name || null,
+      managedByGrassbag: isLocal,
+      editable: isLocal,
+      removable: isLocal || (Boolean(ownerBundle?.removable) && !isProtected),
+      enabled: ownerBundle ? ownerBundle.enabled !== false : true,
+      pendingRestart: false,
+      order: local?.order ?? null,
+      pluginCount: local ? local.plugins.length : null,
+      hasPersona: local ? Boolean(local.personaPrefix.trim()) : null,
+    });
+  }
+
+  // Include GrassBag local presets not yet loaded into live DSH (e.g. pending restart or disabled)
+  for (const local of localList) {
+    if (merged.has(local.id)) continue;
+    const ownerBundle = bundleByName.get(local.bundleName) || null;
+    const enabled = ownerBundle ? ownerBundle.enabled !== false : true;
+    merged.set(local.id, {
+      id: local.id,
+      name: local.name || local.id,
+      description: local.description || '',
+      isDefault: selectedDefault ? local.id === selectedDefault : false,
+      broken: null,
+      source: 'local',
+      bundleName: local.bundleName,
+      managedByGrassbag: true,
+      editable: true,
+      removable: true,
+      enabled,
+      pendingRestart: enabled,
+      order: local.order,
+      pluginCount: local.plugins.length,
+      hasPersona: Boolean(local.personaPrefix.trim()),
+    });
+  }
+
+  const presets = [...merged.values()];
+  return {
+    presets,
+    selectedDefault: selectedDefault || presets.find((p) => p.isDefault)?.id || 'standard',
+  };
+}
+
+export async function readPresetEnriched({ ctx, gateway, peer, presetId }) {
+  const cleanId = String(presetId || '').trim();
+  if (!cleanId) {
+    throw new GbridgeError(400, 'gbridge/validation_error', 'preset id is required');
+  }
+
+  const [listData, localBundles] = await Promise.all([
+    listPresetsEnriched({ ctx, gateway, peer }),
+    scanLocalPresetBundles(getPresetsRoot(ctx), ctx?.logger),
+  ]);
+  const summary = listData.presets.find((p) => p.id === cleanId) || null;
+  const local = localBundles.find((p) => p.id === cleanId) || null;
+
+  let liveRead = null;
+  if (gateway?.has?.('agentPresets/read')) {
+    try {
+      liveRead = await gateway.call('agentPresets/read', { agentPreset: cleanId, id: cleanId }, { peer });
+    } catch (err) {
+      if (!local) throw err;
+      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: `agentPresets/read(${cleanId}) falling back to local disk` });
+    }
+  }
+
+  const content = typeof liveRead?.content === 'string' && liveRead.content.trim()
+    ? liveRead.content
+    : (local?.rawPatchYaml || '');
+  const parsed = parsePresetYamlMeta(local?.rawPatchYaml || content);
+
+  return {
+    id: cleanId,
+    agentPreset: cleanId,
+    name: summary?.name || liveRead?.name || parsed.name || cleanId,
+    description: summary?.description || liveRead?.description || parsed.description || '',
+    isDefault: Boolean(summary?.isDefault),
+    broken: summary?.broken ?? null,
+    source: summary?.source || (local ? 'local' : 'builtin'),
+    bundleName: summary?.bundleName || local?.bundleName || null,
+    managedByGrassbag: Boolean(local),
+    editable: Boolean(local),
+    removable: summary ? summary.removable : Boolean(local),
+    enabled: summary ? summary.enabled : true,
+    pendingRestart: Boolean(summary?.pendingRestart),
+    order: parsed.order,
+    personaPrefix: parsed.personaPrefix,
+    personaSuffix: parsed.personaSuffix,
+    plugins: parsed.plugins,
+    content,
+    rawPatchYaml: local?.rawPatchYaml || null,
+  };
+}
+
+export async function createLocalPreset({ ctx, gateway, hub, peer, body }) {
+  const rawName = String(body.name || '').trim();
+  const rawId = String(body.id || body.presetId || rawName || '').trim();
+  if (!rawId && !rawName) {
+    throw new GbridgeError(400, 'gbridge/validation_error', '预设名称或 ID 不能为空');
+  }
+  const presetId = sanitizePresetId(rawId || rawName);
+  if (PROTECTED_PRESET_IDS.has(presetId)) {
+    throw new GbridgeError(400, 'gbridge/preset_protected', `内置预设 ID "${presetId}" 不可覆盖，请换一个 ID`);
+  }
+
+  const overwrite = Boolean(body.overwrite);
+  if (!overwrite) {
+    const existingLocal = await scanLocalPresetBundles(getPresetsRoot(ctx), ctx?.logger);
+    if (existingLocal.some((p) => p.id === presetId)) {
+      throw new GbridgeError(409, 'gbridge/preset_conflict', `本地预设 "${presetId}" 已存在`);
+    }
+  }
+
+  const displayName = rawName || presetId;
+  const description = String(body.description || '').trim();
+  const order = Number.isFinite(Number(body.order)) ? Math.round(Number(body.order)) : 50;
+  const basePreset = typeof body.basePreset === 'string' && body.basePreset.trim() ? body.basePreset.trim() : 'standard';
+
+  let patchYaml;
+  if (typeof body.rawYaml === 'string' && body.rawYaml.trim()) {
+    const baseYaml = await readBasePresetYaml(gateway, peer, basePreset, ctx?.logger);
+    patchYaml = normalizeToCordisPatchYaml(body.rawYaml, {
+      id: presetId,
+      name: displayName,
+      description,
+      order,
+      basePresetYaml: baseYaml,
+    });
+  } else {
+    const baseYaml = await readBasePresetYaml(gateway, peer, basePreset, ctx?.logger);
+    patchYaml = buildCordisPresetPatchYaml({
+      id: presetId,
+      name: displayName,
+      description,
+      order,
+      personaPrefix: String(body.personaPrefix ?? body.prompt ?? ''),
+      personaSuffix: String(body.personaSuffix ?? ''),
+      basePresetYaml: baseYaml,
+    });
+  }
+
+  return materializeAndInstallPreset({
+    ctx,
+    gateway,
+    hub,
+    peer,
+    presetId,
+    bundleName: bundleNameForPresetId(presetId),
+    name: displayName,
+    description,
+    patchYaml,
+    importMeta: {
+      format: 'grassbag-created',
+      basePreset,
+      createdAt: new Date().toISOString(),
+    },
+    setAsDefault: Boolean(body.setAsDefault),
+  });
+}
+
+export async function updateLocalPreset({ ctx, gateway, hub, peer, presetId, body }) {
+  const cleanId = sanitizePresetId(presetId);
+  if (PROTECTED_PRESET_IDS.has(cleanId)) {
+    throw new GbridgeError(403, 'gbridge/preset_protected', `内置预设 "${cleanId}" 为只读，请先克隆为本地预设后再编辑`);
+  }
+  const localBundles = await scanLocalPresetBundles(getPresetsRoot(ctx), ctx?.logger);
+  const existing = localBundles.find((p) => p.id === cleanId);
+  if (!existing) {
+    throw new GbridgeError(404, 'gbridge/preset_not_found', `未找到可编辑的本地预设 "${cleanId}"`);
+  }
+
+  let nextPatchYaml;
+  if (typeof body.rawYaml === 'string' && body.rawYaml.trim()) {
+    nextPatchYaml = normalizeToCordisPatchYaml(body.rawYaml, {
+      id: cleanId,
+      ...(body.name !== undefined ? { name: body.name } : {}),
+      ...(body.description !== undefined ? { description: body.description } : {}),
+    });
+  } else {
+    nextPatchYaml = applyMetadataOverridesToPatchYaml(existing.rawPatchYaml, {
+      ...(body.name !== undefined ? { name: body.name } : {}),
+      ...(body.description !== undefined ? { description: body.description } : {}),
+      ...(body.order !== undefined ? { order: body.order } : {}),
+      ...(body.personaPrefix !== undefined ? { personaPrefix: body.personaPrefix } : {}),
+      ...(body.personaSuffix !== undefined ? { personaSuffix: body.personaSuffix } : {}),
+    });
+  }
+
+  const parsed = parsePresetYamlMeta(nextPatchYaml);
+  return materializeAndInstallPreset({
+    ctx,
+    gateway,
+    hub,
+    peer,
+    presetId: cleanId,
+    bundleName: existing.bundleName || bundleNameForPresetId(cleanId),
+    name: parsed.name || existing.name || cleanId,
+    description: parsed.description ?? existing.description ?? '',
+    patchYaml: nextPatchYaml,
+    importMeta: {
+      ...(existing.grassbagPreset || {}),
+      updatedAt: new Date().toISOString(),
+    },
+    setAsDefault: Boolean(body.setAsDefault),
+  });
+}
+
+export async function deleteLocalPreset({ ctx, gateway, hub, peer, presetId }) {
+  const cleanId = String(presetId || '').trim();
+  if (!cleanId) {
+    throw new GbridgeError(400, 'gbridge/validation_error', 'preset id is required');
+  }
+  if (PROTECTED_PRESET_IDS.has(cleanId)) {
+    throw new GbridgeError(403, 'gbridge/preset_protected', `内置预设 "${cleanId}" 不可删除`);
+  }
+
+  const logger = ctx?.logger;
+  const listData = await listPresetsEnriched({ ctx, gateway, peer });
+  const target = listData.presets.find((p) => p.id === cleanId);
+  const localBundles = await scanLocalPresetBundles(getPresetsRoot(ctx), logger);
+  const local = localBundles.find((p) => p.id === cleanId);
+
+  if (!target && !local) {
+    throw new GbridgeError(404, 'gbridge/preset_not_found', `未找到预设 "${cleanId}"`);
+  }
+  if (target && !target.removable && !local) {
+    throw new GbridgeError(403, 'gbridge/preset_protected', `预设 "${cleanId}" 不支持删除`);
+  }
+
+  const bundleName = local?.bundleName || target?.bundleName || null;
+  let removeResult = null;
+  if (bundleName && gateway?.has?.('pluginManager/removeBundle')) {
+    try {
+      removeResult = await gateway.call('pluginManager/removeBundle', { name: bundleName }, { peer });
+    } catch (err) {
+      logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `removeBundle(${bundleName}) failed during preset delete` });
+    }
+  }
+
+  // Dispose any live handle
+  const disposer = livePresetDisposers.get(cleanId);
+  if (typeof disposer === 'function') {
+    livePresetDisposers.delete(cleanId);
+    try {
+      disposer();
+    } catch (err) {
+      ignoreCleanupError(err);
+    }
+  }
+
+  if (local?.dir) {
+    await rm(local.dir, { recursive: true, force: true }).catch(ignoreCleanupError);
+  }
+
+  // Reset default back to `standard` if we just deleted the active default preset
+  if (listData.selectedDefault === cleanId && gateway?.has?.('settings/update')) {
+    await gateway.call('settings/update', {
+      ns: 'agent-preset-registry',
+      patch: { selectedDefault: 'standard' },
+    }, { peer }).catch((err) => {
+      logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'reset selectedDefault to standard failed' });
+    });
+  }
+
+  if (hub && typeof hub.publish === 'function') {
+    hub.publish('host', 'presets.changed', { action: 'delete', presetId: cleanId, bundleName });
+  }
+
+  return {
+    deleted: true,
+    presetId: cleanId,
+    bundleName,
+    restartRequired: String(removeResult?.application || '') === 'restart-required',
+  };
+}
+
+export async function exportPresetZip({ ctx, gateway, peer, presetId }) {
+  const detail = await readPresetEnriched({ ctx, gateway, peer, presetId });
+  const safeId = sanitizePresetId(detail.id);
+  const patchYaml = detail.rawPatchYaml
+    ? detail.rawPatchYaml
+    : normalizeToCordisPatchYaml(detail.content || '', {
+        id: safeId,
+        name: detail.name,
+        description: detail.description,
+      });
+  const pkg = buildBundlePackageJson({
+    presetId: safeId,
+    bundleName: bundleNameForPresetId(safeId),
+    name: detail.name,
+    description: detail.description,
+    importMeta: { exportedAt: new Date().toISOString() },
+  });
+
+  const defaultOptYaml = [
+    `# 可选：将新会话默认预设设为 ${safeId}`,
+    '- id: agent-preset-registry',
+    '  config:',
+    '    default: standard',
+    `    selectedDefault: ${yamlInlineString(safeId)}`,
+    '',
+  ].join('\n');
+
+  const readme = [
+    `# ${detail.name} (${safeId})`,
+    '',
+    detail.description || '由 GrassBag 导出的 DSH 智能体预设包。',
+    '',
+    '## 包含文件',
+    '',
+    `- \`preset-${safeId}.insert.yml\`: DSH Cordis 预设补丁文件（可直接导入 GrassBag 或合并到桌面端 \`cordis.patch.yml\`）`,
+    '- `package.json` / `cordis.patch.yml`: 标准 DSH 0.2.x 预设扩展包结构',
+    ...(detail.personaPrefix?.trim() ? ['- `prompt-inject.md`: 独立提取的人设系统提示词原文'] : []),
+    '- `default-preset-optional.yml`: 可选默认预设切换片段',
+    '',
+  ].join('\n');
+
+  const entries = [
+    { path: `preset-${safeId}.insert.yml`, content: patchYaml },
+    { path: 'cordis.patch.yml', content: patchYaml },
+    { path: 'package.json', content: `${JSON.stringify(pkg, null, 2)}\n` },
+    { path: 'default-preset-optional.yml', content: defaultOptYaml },
+    { path: 'README.md', content: readme },
+  ];
+  if (detail.personaPrefix && detail.personaPrefix.trim()) {
+    entries.push({ path: 'prompt-inject.md', content: detail.personaPrefix });
+  }
+
+  const buffer = buildZipBuffer(entries);
+  return {
+    filename: `preset-${safeId}-export.zip`,
+    buffer,
+    size: buffer.length,
+    presetId: safeId,
+  };
+}

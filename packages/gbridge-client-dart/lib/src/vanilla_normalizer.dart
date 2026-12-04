@@ -528,11 +528,13 @@ class VanillaDshNormalizer {
     List<dynamic> rawEvents, {
     bool incremental = false,
     String? activeTurnId,
+    bool isSteer = false,
   }) {
     final turns = <Map<String, dynamic>>[];
     Map<String, dynamic>? current;
     final toolIndex = <String, Map<String, dynamic>>{};
     final toolStartTimes = <String, int>{};
+    final inboxTracker = incremental ? null : VanillaInboxTracker();
     final turnDiagnostics = Expando<_TurnFailureContext>();
     _TurnFailureContext getTurnDiag(Map<String, dynamic> turn) {
       var d = turnDiagnostics[turn];
@@ -624,6 +626,11 @@ class VanillaDshNormalizer {
       final rawData = ev['data'] ?? ev['payload'] ?? ev;
       final data = rawData is Map ? _asStringMap(rawData) : ev;
 
+      if (type == 'agent/inbox/spliced') {
+        inboxTracker?.applyEvent(ev);
+        continue;
+      }
+
       if (type == 'user/message' ||
           type == 'user_message' ||
           (type == 'message' && data['role'] == 'user')) {
@@ -674,32 +681,49 @@ class VanillaDshNormalizer {
         if (!_isHumanUserMessage(msg, data, text) && mergedAttachments.isEmpty) {
           continue;
         }
+        final msgId = (msg['id'] ?? ev['id'])?.toString() ?? '';
         final canReuse = current != null &&
             current!['userMessage'] == null &&
             (current!['steps'] as List).isEmpty &&
             (current!['assistantText'] as String).isEmpty;
+        final wasOpenStreamingTurn = current != null && current!['status'] == 'streaming';
+        final claimedNextStep = !incremental &&
+            inboxTracker != null &&
+            msgId.isNotEmpty &&
+            inboxTracker.consumeClaimedNextStep(msgId);
+        final midTurnSteer = incremental
+            ? isSteer
+            : (!canReuse && (wasOpenStreamingTurn || claimedNextStep));
         if (!canReuse) {
           if (current != null && current!['status'] == 'streaming' && !incremental) {
             current!['status'] = 'completed';
+            restoreFallbackNarration(current!);
           }
           current = null;
         }
-        final turn = ensureTurn(
-          (ev['turnId'] ?? ev['id'])?.toString() ?? 'turn-$seq',
-          seq,
+        final canonicalSeed = midTurnSteer
+            ? (ev['turnId']?.toString() ?? (msgId.isNotEmpty ? 'steer-$msgId' : 'steer-$seq'))
+            : ((ev['turnId'] ?? ev['id'])?.toString() ?? 'turn-$seq');
+        final turn = ensureTurn(canonicalSeed, seq);
+        if (midTurnSteer) {
+          turn['isSteer'] = true;
+        }
+        final hydrated = _extractReferencesAndCleanText(
+          text,
+          msg['references'] is List ? msg['references'] as List : const <dynamic>[],
         );
         turn['userMessage'] = {
-          'id': (msg['id'] ?? ev['id'] ?? 'msg-$seq').toString(),
-          'text': text,
+          'id': msgId.isNotEmpty ? msgId : 'msg-$seq',
+          'text': hydrated.cleanText,
           'attachments': mergedAttachments,
-          'references': msg['references'] is List ? msg['references'] : const <dynamic>[],
-          'maskedRanges': detectSecretRanges(text),
+          'references': hydrated.references,
+          'maskedRanges': detectSecretRanges(hydrated.cleanText),
           'createdAt': (ev['time'] is num)
               ? (ev['time'] as num).toInt()
               : DateTime.now().millisecondsSinceEpoch,
         };
         if (!canReuse && !incremental) {
-          turn['status'] = 'completed';
+          turn['status'] = (midTurnSteer && wasOpenStreamingTurn) ? 'streaming' : 'completed';
         }
         continue;
       }
@@ -1206,6 +1230,80 @@ class VanillaDshNormalizer {
     return true;
   }
 
+  static ({String cleanText, List<Map<String, dynamic>> references}) _extractReferencesAndCleanText(
+    String rawText,
+    List<dynamic> explicitRefs,
+  ) {
+    final refs = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    void addRef(Object? r) {
+      if (r is! Map) return;
+      final kind = (r['kind'] ?? 'file').toString();
+      final path = (r['path'] ?? r['id'] ?? r['value'] ?? '').toString().trim();
+      if (path.isEmpty) return;
+      final key = '$kind:$path';
+      if (!seen.add(key)) return;
+      final segs = path.split('/').where((s) => s.isNotEmpty).toList();
+      refs.add({
+        'kind': kind,
+        'path': path,
+        'label': (r['label'] ?? (segs.isNotEmpty ? segs.last : path)).toString(),
+      });
+    }
+
+    for (final r in explicitRefs) {
+      addRef(r);
+    }
+
+    final lines = rawText.replaceAll('\r\n', '\n').split('\n');
+    var startIdx = 0;
+    final fileRe = RegExp(r'^\[引用文件:\s*(.+?)\]$');
+    final sessRe = RegExp(r'^\[引用会话:\s*(.+?)\s*\(([^)]+)\)\]$');
+    final vFileRe = RegExp(r'^@file:(.+)$');
+    final vSessRe = RegExp(r'^@session:(\S+)$');
+
+    while (startIdx < lines.length) {
+      final trimmed = lines[startIdx].trim();
+      if (trimmed.isEmpty) {
+        if (startIdx > 0) {
+          startIdx++;
+          continue;
+        }
+        break;
+      }
+      final fm = fileRe.firstMatch(trimmed);
+      if (fm != null) {
+        final p = fm.group(1)!.trim();
+        addRef({'kind': 'file', 'path': p});
+        startIdx++;
+        continue;
+      }
+      final sm = sessRe.firstMatch(trimmed);
+      if (sm != null) {
+        addRef({'kind': 'session', 'path': sm.group(2)!.trim(), 'label': sm.group(1)!.trim()});
+        startIdx++;
+        continue;
+      }
+      final vfm = vFileRe.firstMatch(trimmed);
+      if (vfm != null) {
+        final p = vfm.group(1)!.trim();
+        addRef({'kind': 'file', 'path': p});
+        startIdx++;
+        continue;
+      }
+      final vsm = vSessRe.firstMatch(trimmed);
+      if (vsm != null) {
+        final sid = vsm.group(1)!.trim();
+        addRef({'kind': 'session', 'path': sid, 'label': sid});
+        startIdx++;
+        continue;
+      }
+      break;
+    }
+    final cleanText = startIdx > 0 ? lines.sublist(startIdx).join('\n').trimLeft() : rawText;
+    return (cleanText: cleanText, references: refs);
+  }
+
   static String _extractText(Object? data) {
     if (data is String) return data;
     if (data is Map) {
@@ -1215,7 +1313,13 @@ class VanillaDshNormalizer {
         final buf = StringBuffer();
         for (final b in data['content'] as List) {
           if (b is Map && b['type'] == 'text' && b['text'] is String) {
-            buf.write(b['text']);
+            final part = b['text'] as String;
+            if (part.isEmpty) continue;
+            final cur = buf.toString();
+            if (cur.isNotEmpty && !cur.endsWith('\n') && !part.startsWith('\n')) {
+              buf.write('\n');
+            }
+            buf.write(part);
           }
         }
         return buf.toString();
@@ -1321,4 +1425,196 @@ class _SessionStreamStat {
   double estTokens = 0.0;
   String phase = 'thinking';
   String? target;
+}
+
+/// Pure-Dart DSH `agent/inbox/spliced` & `projections.values.inbox` tracker
+/// mirroring `packages/dsh-gbridge/lib/inbox-queue.js` for Vanilla Direct Mode parity.
+class VanillaInboxTracker {
+  final List<Map<String, dynamic>> _nextStep = <Map<String, dynamic>>[];
+  final List<Map<String, dynamic>> _nextTurn = <Map<String, dynamic>>[];
+  final Set<String> _claimedNextStepIds = <String>{};
+  bool hasObservedInbox = false;
+
+  static bool isUserAuthored(Map<String, dynamic> msg) {
+    final src = msg['source'];
+    if (src is! Map) return true;
+    final kind = src['kind']?.toString().trim().toLowerCase() ?? '';
+    return kind.isEmpty || kind == 'user';
+  }
+
+  static Map<String, dynamic>? normalizeItem(Object? rawItem, String mode) {
+    if (rawItem is! Map) return null;
+    final item = Map<String, dynamic>.from(rawItem);
+    final msg = item['message'] is Map
+        ? Map<String, dynamic>.from(item['message'] as Map)
+        : item;
+    if (!isUserAuthored(msg)) return null;
+    final id = (item['id'] ?? msg['id'] ?? item['itemId'] ?? '').toString().trim();
+    if (id.isEmpty) return null;
+
+    final textParts = <String>[];
+    var attachmentCount = 0;
+    final rawContent = msg['content'];
+    if (rawContent is List) {
+      for (final part in rawContent) {
+        if (part is! Map) continue;
+        final pType = part['type']?.toString() ?? '';
+        if (pType == 'text') {
+          final t = part['text']?.toString() ?? '';
+          if (t.trim().isNotEmpty) textParts.add(t);
+        } else if (pType == 'image' || pType == 'file') {
+          attachmentCount += 1;
+        }
+      }
+    } else if (rawContent is String && rawContent.trim().isNotEmpty) {
+      textParts.add(rawContent);
+    }
+    if (textParts.isEmpty) {
+      final direct = (msg['text'] ?? item['text'])?.toString() ?? '';
+      if (direct.trim().isNotEmpty) textParts.add(direct);
+    }
+    if (attachmentCount == 0) {
+      final atts = msg['attachments'] ?? item['attachments'];
+      if (atts is List) attachmentCount = atts.length;
+    }
+
+    final trimmed = textParts.join('\n').trim();
+    final hasText = trimmed.isNotEmpty;
+    final hasAttachments = attachmentCount > 0;
+    if (!hasText && !hasAttachments) return null;
+
+    final displayText = hasText
+        ? trimmed
+        : (attachmentCount == 1 ? '[附带 1 个附件]' : '[附带 $attachmentCount 个附件]');
+    final src = msg['source'];
+    final rpcId = src is Map ? src['rpcId']?.toString().trim() : item['rpcId']?.toString().trim();
+    final createdAt = (msg['createdAt'] ?? item['createdAt']) is num
+        ? ((msg['createdAt'] ?? item['createdAt']) as num).toInt()
+        : null;
+
+    return {
+      'id': id,
+      'mode': mode == 'steer' ? 'steer' : 'queue',
+      'text': displayText,
+      'hasText': hasText,
+      'hasAttachments': hasAttachments,
+      'attachmentCount': attachmentCount,
+      if (rpcId != null && rpcId.isNotEmpty) 'rpcId': rpcId,
+      if (createdAt != null) 'createdAt': createdAt,
+    };
+  }
+
+  static List<Map<String, dynamic>>? extractQueueFromInboxProjection(Object? rawInbox) {
+    if (rawInbox is! Map) return null;
+    final rawSteer = rawInbox['next-step'] ?? rawInbox['nextStep'] ?? rawInbox['steering'];
+    final rawQueue = rawInbox['next-turn'] ?? rawInbox['nextTurn'] ?? rawInbox['queued'];
+    if (rawSteer is! List && rawQueue is! List) return null;
+
+    final out = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    void collect(Object? list, String mode) {
+      if (list is! List) return;
+      for (final item in list) {
+        final norm = normalizeItem(item, mode);
+        if (norm == null) continue;
+        final id = norm['id'] as String;
+        if (seen.add(id)) out.add(norm);
+      }
+    }
+
+    collect(rawSteer, 'steer');
+    collect(rawQueue, 'queue');
+    return out;
+  }
+
+  void resetFromProjection(Object? rawInbox) {
+    if (rawInbox is! Map) return;
+    final rawSteer = rawInbox['next-step'] ?? rawInbox['nextStep'] ?? rawInbox['steering'];
+    final rawQueue = rawInbox['next-turn'] ?? rawInbox['nextTurn'] ?? rawInbox['queued'];
+    if (rawSteer is! List && rawQueue is! List) return;
+    _nextStep
+      ..clear()
+      ..addAll(rawSteer is List
+          ? rawSteer.whereType<Map>().map((m) => Map<String, dynamic>.from(m))
+          : const <Map<String, dynamic>>[]);
+    _nextTurn
+      ..clear()
+      ..addAll(rawQueue is List
+          ? rawQueue.whereType<Map>().map((m) => Map<String, dynamic>.from(m))
+          : const <Map<String, dynamic>>[]);
+    hasObservedInbox = true;
+  }
+
+  void resetFromEvents(List<dynamic> rawEvents) {
+    _nextStep.clear();
+    _nextTurn.clear();
+    _claimedNextStepIds.clear();
+    hasObservedInbox = false;
+    for (final rawEntry in rawEvents) {
+      if (rawEntry is! Map) continue;
+      final ev = rawEntry['type'] == 'event' && rawEntry['event'] is Map
+          ? Map<String, dynamic>.from(rawEntry['event'] as Map)
+          : Map<String, dynamic>.from(rawEntry);
+      if (ev['type'] == 'agent/inbox/spliced') {
+        applyEvent(ev);
+      }
+    }
+  }
+
+  bool applyEvent(Map<String, dynamic> ev) {
+    if (ev['type'] != 'agent/inbox/spliced') return false;
+    final splice = ev['data'];
+    if (splice is! Map) return false;
+    final target = splice['target']?.toString() ?? '';
+    final List<Map<String, dynamic>> list;
+    if (target == 'next-step') {
+      list = _nextStep;
+    } else if (target == 'next-turn') {
+      list = _nextTurn;
+    } else {
+      return false;
+    }
+
+    final rawInserted = splice['inserted'];
+    final inserted = rawInserted is List
+        ? rawInserted.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList()
+        : const <Map<String, dynamic>>[];
+    final rawStart = splice['start'] is num ? (splice['start'] as num).toInt() : list.length;
+    final start = rawStart.clamp(0, list.length);
+    final rawRemoved = splice['removedCount'] is num ? (splice['removedCount'] as num).toInt() : 0;
+    final removedCount = rawRemoved.clamp(0, list.length - start);
+
+    final removed = list.sublist(start, start + removedCount);
+    list.replaceRange(start, start + removedCount, inserted);
+    hasObservedInbox = true;
+
+    if (target == 'next-step') {
+      final outcome = splice['outcome']?.toString() ?? '';
+      if (removedCount > 0 && outcome != 'canceled') {
+        _claimedNextStepIds.clear();
+        for (final msg in removed) {
+          final id = msg['id']?.toString() ?? '';
+          if (id.isNotEmpty && isUserAuthored(msg)) {
+            _claimedNextStepIds.add(id);
+          }
+        }
+      } else if (inserted.isNotEmpty) {
+        for (final msg in inserted) {
+          final id = msg['id']?.toString() ?? '';
+          if (id.isNotEmpty) _claimedNextStepIds.remove(id);
+        }
+      }
+    }
+    return true;
+  }
+
+  bool consumeClaimedNextStep(String msgId) => _claimedNextStepIds.remove(msgId);
+
+  List<Map<String, dynamic>> getQueue() {
+    return extractQueueFromInboxProjection({
+          'next-step': _nextStep,
+          'next-turn': _nextTurn,
+        }) ??
+        const <Map<String, dynamic>>[];
+  }
 }

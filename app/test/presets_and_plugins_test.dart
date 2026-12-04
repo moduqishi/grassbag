@@ -1,0 +1,193 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:grassbag/state/app_state.dart';
+import 'package:grassbag/theme/grassbag_glass.dart';
+import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/features/plugin_detail_page.dart';
+import 'package:grassbag/ui/features/plugins_center_page.dart';
+import 'package:grassbag/ui/features/presets_manager_page.dart';
+
+class _TestAppController extends GrassBagController {
+  _TestAppController(GrassBagAppState Function(GrassBagAppState base) configure) : super() {
+    state = configure(state);
+  }
+
+  @override
+  Future<void> refreshPresets({bool silent = true}) async {}
+
+  @override
+  Future<void> refreshPluginsAndCordis({bool silent = false}) async {}
+
+  @override
+  Future<PluginBundleDetail> fetchPluginBundleDetail(String name, {bool refresh = false}) async {
+    return const PluginBundleDetail(
+      status: 'found',
+      origin: 'disk',
+      path: 'README.md',
+      markdown: '# 小码插件文档\n\n支持**独立交互面板**与自定义参数。',
+    );
+  }
+}
+
+Widget _wrapWithState(
+  GrassBagAppState Function(GrassBagAppState base) configure,
+  Widget child,
+) {
+  final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light);
+  return ProviderScope(
+    overrides: [
+      appProvider.overrideWith((_) => _TestAppController(configure)),
+    ],
+    child: MaterialApp(
+      theme: tokens.toMaterialTheme(),
+      home: child,
+    ),
+  );
+}
+
+void main() {
+  testWidgets('PresetsManagerPage displays local vs builtin presets, restart banner, and broken status', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _wrapWithState(
+        (base) => base.copyWith(
+          glassTier: GrassBagGlassTier.solid,
+          connectionPhase: ConnectionPhase.connected,
+          activePresetId: 'lcs',
+          presets: const [
+            PresetOption(
+              id: 'lcs',
+              name: '小码酱',
+              desc: '纯提示词人设预设',
+              isDefault: true,
+              source: 'local',
+              managedByGrassbag: true,
+              editable: true,
+              removable: true,
+              pendingRestart: true,
+              pluginCount: 22,
+              hasPersona: true,
+            ),
+            PresetOption(
+              id: 'standard',
+              name: '标准模式',
+              desc: '官方默认全能力预设',
+              isDefault: false,
+              source: 'builtin',
+            ),
+            PresetOption(
+              id: 'broken-one',
+              name: '故障预设',
+              desc: '测试异常展示',
+              source: 'plugin',
+              broken: 'missing dependency',
+            ),
+          ],
+        ),
+        const PresetsManagerPage(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('预设管理'), findsOneWidget);
+    expect(find.text('导入本地预设'), findsOneWidget);
+    expect(find.text('小码酱'), findsOneWidget);
+    expect(find.text('标准模式'), findsOneWidget);
+    expect(find.text('新导入或修改的预设待重启生效'), findsOneWidget);
+    expect(find.textContaining('missing dependency'), findsOneWidget);
+  });
+
+  testWidgets('PluginsCenterPage fixes third-party toggle lock, hides core bundles, and opens PluginDetailPage with UI launcher', (
+    tester,
+  ) async {
+    final thirdPartyUiPlugin = PluginItem(
+      id: 'dshmarket',
+      name: '社区插件市场',
+      desc: '提供可视化插件浏览与安装面板',
+      version: '1.4.2',
+      enabled: true,
+      removable: true,
+      // Upstream DSH sets optional=false on third-party profile plugins — MUST STILL BE TOGGLEABLE!
+      optional: false,
+      official: false,
+      installed: true,
+      hasClientUi: true,
+      clientPlatform: 'web',
+      clientSlots: const ['main', 'sidebar.panellist', 'plugins.bundle.config'],
+      clientPanelIds: const ['dshmarket'],
+      rows: const [
+        PluginRowItem(
+          rowId: 'dshmarket-core',
+          moduleName: 'dshmarket',
+          title: '市场主服务',
+          entryId: 'entry-1',
+          enabled: true,
+          fiberPhase: 'active',
+        ),
+      ],
+    );
+    const hiddenBase = PluginItem(
+      id: '@deepseek-ai/dsh-base',
+      name: 'dsh-base',
+      desc: 'hidden core',
+      version: '0.2.2',
+      enabled: true,
+      removable: false,
+      optional: false,
+      official: true,
+      readOnlyReason: 'management-required',
+    );
+
+    await tester.pumpWidget(
+      _wrapWithState(
+        (base) => base.copyWith(
+          glassTier: GrassBagGlassTier.solid,
+          connectionPhase: ConnectionPhase.connected,
+          plugins: [hiddenBase, thirdPartyUiPlugin],
+          dshNamespaces: const [
+            DshSettingsNamespace(
+              ns: 'dshmarket',
+              title: '社区市场配置',
+              subtitle: '配置社区插件市场镜像',
+              group: 'plugins',
+              revision: 1,
+              value: {'mirror': 'default'},
+              schema: {'type': 'object'},
+            ),
+          ],
+        ),
+        const PluginsCenterPage(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Hidden core bundle is NOT shown; third-party plugin IS shown with a working Switch (NOT "内置核心"!)
+    expect(find.text('dsh-base'), findsNothing);
+    expect(find.text('内置核心'), findsNothing);
+    expect(find.text('社区插件市场'), findsWidgets);
+    expect(find.byType(GrassBagGlassSwitch), findsOneWidget);
+    expect(find.text('有界面的插件 · 一键打开交互面板'), findsOneWidget);
+    expect(find.text('打开'), findsOneWidget);
+
+    // 2. Tapping plugin row opens full Desktop-parity PluginDetailPage!
+    await tester.tap(find.text('提供可视化插件浏览与安装面板'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(PluginDetailPage), findsOneWidget);
+    expect(find.text('插件交互界面'), findsOneWidget);
+    expect(find.text('打开独立面板'), findsOneWidget);
+    expect(find.text('打开插件 Web 详情与配置'), findsOneWidget);
+    expect(find.text('社区市场配置'), findsOneWidget);
+    expect(find.text('市场主服务'), findsOneWidget);
+    expect(find.text('运行中'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('小码插件文档'),
+      250,
+      scrollable: find.byType(Scrollable).last,
+    );
+    expect(find.text('小码插件文档'), findsOneWidget);
+  });
+}

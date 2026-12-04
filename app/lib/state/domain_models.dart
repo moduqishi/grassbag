@@ -725,7 +725,149 @@ class ScheduleTaskRecord {
       );
 }
 
-/// Plugin Market catalog entry with live install progress logs.
+/// Single Cordis component row inside a DSH plugin bundle (`BundleInfo.rows` merged with `listPlugins`).
+@immutable
+class PluginRowItem {
+  const PluginRowItem({
+    required this.rowId,
+    required this.moduleName,
+    this.title = '',
+    this.desc = '',
+    this.entryId,
+    this.enabled = true,
+    this.fiberPhase = '',
+    this.diagnostic,
+    this.readOnlyReason,
+  });
+
+  final String rowId;
+  final String moduleName;
+  final String title;
+  final String desc;
+  final String? entryId;
+  final bool enabled;
+  final String fiberPhase; // active | loading | pending | failed | unloading | ''
+  final String? diagnostic;
+  final String? readOnlyReason;
+
+  String get displayTitle => title.isNotEmpty ? title : rowId;
+  bool get canToggle => (entryId ?? '').isNotEmpty && readOnlyReason != 'management-required';
+
+  PluginRowItem copyWith({
+    bool? enabled,
+    String? fiberPhase,
+    String? diagnostic,
+  }) =>
+      PluginRowItem(
+        rowId: rowId,
+        moduleName: moduleName,
+        title: title,
+        desc: desc,
+        entryId: entryId,
+        enabled: enabled ?? this.enabled,
+        fiberPhase: fiberPhase ?? this.fiberPhase,
+        diagnostic: diagnostic ?? this.diagnostic,
+        readOnlyReason: readOnlyReason,
+      );
+}
+
+/// Plugin README / localized detail Markdown payload (`readBundleDetail` / `readEntryDetail`).
+@immutable
+class PluginBundleDetail {
+  const PluginBundleDetail({
+    required this.status,
+    this.origin = '',
+    this.path = '',
+    this.markdown = '',
+  });
+
+  final String status; // found | none
+  final String origin;
+  final String path;
+  final String markdown;
+
+  bool get hasMarkdown => status == 'found' && markdown.trim().isNotEmpty;
+}
+
+/// Configured Plugin Market index source (`pluginMarket/listIndexes`).
+@immutable
+class PluginMarketIndexInfo {
+  const PluginMarketIndexInfo({
+    required this.url,
+    this.title = '',
+    this.description = '',
+    this.official = false,
+    this.error,
+  });
+
+  final String url;
+  final String title;
+  final String description;
+  final bool official;
+  final String? error;
+
+  String get displayTitle => title.isNotEmpty ? title : url;
+}
+
+/// Single plugin entry declared inside an Agent Preset definition.
+@immutable
+class PresetPluginRef {
+  const PresetPluginRef({
+    required this.id,
+    required this.name,
+    this.disabled = false,
+  });
+
+  final String id;
+  final String name;
+  final bool disabled;
+}
+
+/// Full detail payload for an Agent Preset (`GET /presets/:id`).
+@immutable
+class PresetDetail {
+  const PresetDetail({
+    required this.id,
+    required this.name,
+    required this.desc,
+    this.isDefault = false,
+    this.broken,
+    this.source = 'builtin',
+    this.bundleName,
+    this.managedByGrassbag = false,
+    this.editable = false,
+    this.removable = false,
+    this.enabled = true,
+    this.pendingRestart = false,
+    this.order = 50,
+    this.personaPrefix = '',
+    this.personaSuffix = '',
+    this.content = '',
+    this.rawPatchYaml,
+    this.plugins = const [],
+  });
+
+  final String id;
+  final String name;
+  final String desc;
+  final bool isDefault;
+  final String? broken;
+  final String source; // builtin | local | plugin
+  final String? bundleName;
+  final bool managedByGrassbag;
+  final bool editable;
+  final bool removable;
+  final bool enabled;
+  final bool pendingRestart;
+  final int order;
+  final String personaPrefix;
+  final String personaSuffix;
+  final String content;
+  final String? rawPatchYaml;
+  final List<PresetPluginRef> plugins;
+}
+
+/// Plugin Market catalog entry with Desktop-DSH metadata & live install progress logs.
 @immutable
 class PluginMarketEntry {
   const PluginMarketEntry({
@@ -737,6 +879,16 @@ class PluginMarketEntry {
     this.installed = false,
     this.installing = false,
     this.installLogs = const [],
+    this.iconDataUrl,
+    this.category,
+    this.labels = const [],
+    this.keywords = const [],
+    this.homepage,
+    this.repository,
+    this.versions = const [],
+    this.installStatus = 'not-installed',
+    this.installedVersion,
+    this.indexUrl,
   });
 
   final String name;
@@ -747,11 +899,25 @@ class PluginMarketEntry {
   final bool installed;
   final bool installing;
   final List<String> installLogs;
+  final String? iconDataUrl;
+  final String? category;
+  final List<String> labels;
+  final List<String> keywords;
+  final String? homepage;
+  final String? repository;
+  final List<String> versions;
+  final String installStatus; // not-installed | installed | update-available | different-version | provided
+  final String? installedVersion;
+  final String? indexUrl;
+
+  bool get hasUpdate => installStatus == 'update-available';
 
   PluginMarketEntry copyWith({
     bool? installed,
     bool? installing,
     List<String>? installLogs,
+    String? installStatus,
+    String? installedVersion,
   }) =>
       PluginMarketEntry(
         name: name,
@@ -762,6 +928,16 @@ class PluginMarketEntry {
         installed: installed ?? this.installed,
         installing: installing ?? this.installing,
         installLogs: installLogs ?? this.installLogs,
+        iconDataUrl: iconDataUrl,
+        category: category,
+        labels: labels,
+        keywords: keywords,
+        homepage: homepage,
+        repository: repository,
+        versions: versions,
+        installStatus: installStatus ?? this.installStatus,
+        installedVersion: installedVersion ?? this.installedVersion,
+        indexUrl: indexUrl,
       );
 }
 
@@ -1133,24 +1309,48 @@ class QueuedMessageItem {
     required this.text,
     required this.mode, // queue | steer
     this.serverAcked = false,
+    this.hasAttachments = false,
+    this.attachmentCount = 0,
+    this.hasText = true,
+    this.rpcId,
   });
 
   final String id;
   final String text;
   final String mode;
   final bool serverAcked;
+  final bool hasAttachments;
+  final int attachmentCount;
+  final bool hasText;
+  final String? rpcId;
+
+  /// DSH `session/updateQueue` `edit` replaces `content` with text-only parts, so only
+  /// attachment-free items can safely be edited in place without dropping files/images.
+  bool get canEditText =>
+      !hasAttachments &&
+      attachmentCount == 0 &&
+      hasText &&
+      !(text.startsWith('[附带 ') && text.endsWith(' 个附件]'));
 
   QueuedMessageItem copyWith({
     String? id,
     String? text,
     String? mode,
     bool? serverAcked,
+    bool? hasAttachments,
+    int? attachmentCount,
+    bool? hasText,
+    String? rpcId,
   }) =>
       QueuedMessageItem(
         id: id ?? this.id,
         text: text ?? this.text,
         mode: mode ?? this.mode,
         serverAcked: serverAcked ?? this.serverAcked,
+        hasAttachments: hasAttachments ?? this.hasAttachments,
+        attachmentCount: attachmentCount ?? this.attachmentCount,
+        hasText: hasText ?? this.hasText,
+        rpcId: rpcId ?? this.rpcId,
       );
 
   @override
@@ -1160,11 +1360,24 @@ class QueuedMessageItem {
         other.id == id &&
         other.text == text &&
         other.mode == mode &&
-        other.serverAcked == serverAcked;
+        other.serverAcked == serverAcked &&
+        other.hasAttachments == hasAttachments &&
+        other.attachmentCount == attachmentCount &&
+        other.hasText == hasText &&
+        other.rpcId == rpcId;
   }
 
   @override
-  int get hashCode => Object.hash(id, text, mode, serverAcked);
+  int get hashCode => Object.hash(
+        id,
+        text,
+        mode,
+        serverAcked,
+        hasAttachments,
+        attachmentCount,
+        hasText,
+        rpcId,
+      );
 }
 
 /// Real reasoning effort option from DSH `session/modelCatalog`.

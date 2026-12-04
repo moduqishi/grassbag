@@ -71,7 +71,7 @@ class GbridgeStreamClient {
     this.transport, {
     this.wsPath = '/gbridge/v1/stream',
     this.clientId = 'grassbag-web',
-    this.coalesceMs = 35,
+    this.coalesceMs = 16,
     this.autoReconnect = true,
   });
 

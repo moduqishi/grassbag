@@ -17,13 +17,16 @@ import {
   buildZipBuffer,
   createLocalPreset,
   deleteLocalPreset,
+  disposeAllLiveLocalPresets,
   exportAllPresetsZip,
   exportPresetYaml,
   exportPresetZip,
   importPresetPackage,
   listPresetsEnriched,
+  parsePresetDefinitionForLiveRegister,
   parsePresetYamlMeta,
   readPresetEnriched,
+  sanitizePresetId,
   updateLocalPreset,
 } from '../lib/preset-manager.js';
 
@@ -643,6 +646,155 @@ test('dsh-gbridge plugin exposes /api/gbridge/presets (list, export .zip, export
     else process.env.GB_BUNDLED_PRESETS_DIR = prevBundledDir;
     if (prevRoot === undefined) delete process.env.GB_PRESETS_ROOT;
     else process.env.GB_PRESETS_ROOT = prevRoot;
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('preset-manager preserves native Cordis { __jsExpr } nodes, classifies core bundles as builtin, avoids CJK ID collisions, and awaits loader readiness', async () => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'gb-preset-regressions-'));
+  const prevBundled = process.env.GB_BUNDLED_PRESETS_DIR;
+  process.env.GB_BUNDLED_PRESETS_DIR = mkdtempSync(join(tmpdir(), 'gb-bundled-empty-'));
+  try {
+    await disposeAllLiveLocalPresets();
+
+    // 1. Complex Cordis `!!js` & `!!js/expr` (e.g. `standard` skill-filesystem customSkillDirs)
+    // must be preserved as `{ __jsExpr }` so Cordis evaluates them natively instead of `false`!
+    const yamlWithComplexJs = [
+      '- insert:',
+      '    - id: preset-coder',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: coder',
+      '        name: Coder',
+      '        plugins:',
+      '          - id: skill-filesystem',
+      "            name: '@deepseek-ai/dsh-skill-filesystem'",
+      '            config:',
+      '              customSkillDirs:',
+      "                - !!js process.getBuiltinModule('node:path').join('/tmp', 'skills')",
+      '          - id: tool-plugin-manager',
+      "            name: '@deepseek-ai/dsh-plugin-manager/tools'",
+      "            disabled: !!js/expr \"!ctx.get('profileContext')\"",
+      '',
+    ].join('\n');
+    const parsedDef = parsePresetDefinitionForLiveRegister(yamlWithComplexJs);
+    if (parsedDef) {
+      const skillFs = parsedDef.plugins.find((p) => p.id === 'skill-filesystem');
+      assert.deepEqual(skillFs.config.customSkillDirs[0], {
+        __jsExpr: "process.getBuiltinModule('node:path').join('/tmp', 'skills')",
+      });
+      const pmTool = parsedDef.plugins.find((p) => p.id === 'tool-plugin-manager');
+      assert.deepEqual(pmTool.disabled, { __jsExpr: "!ctx.get('profileContext')" });
+    }
+
+    // 2. Distinct non-ASCII filenames must never collide on `custom-preset`.
+    const idA = sanitizePresetId('代码审查');
+    const idB = sanitizePresetId('翻译助手');
+    assert.notEqual(idA, idB);
+    assert.match(idA, /^custom-[0-9a-f]{8}$/);
+    assert.equal(sanitizePresetId(''), 'custom-preset');
+
+    // 3. Core `@deepseek-ai/dsh-base` bundle with `official: false, removable: false` classifies
+    // `standard` and `minimal` as `builtin`, NOT `plugin`, AND cold `/settings/manifest` waits
+    // for `loader.await()` before calling `agentPresets/list`.
+    let loaderReady = false;
+    const router = new Router();
+    const removedBundles = [];
+    const gateway = {
+      has: (ep) => [
+        'agentPresets/list',
+        'agentPresets/read',
+        'pluginManager/listBundles',
+        'pluginManager/removeBundle',
+        'settings/read',
+        'settings/describe',
+      ].includes(ep),
+      async call(ep, args) {
+        if (ep === 'agentPresets/list') {
+          if (!loaderReady) return { presets: [] };
+          return {
+            presets: [
+              { id: 'standard', name: 'standard', isDefault: true },
+              { id: 'minimal', name: 'minimal', isDefault: false },
+            ],
+          };
+        }
+        if (ep === 'pluginManager/listBundles') {
+          return [
+            {
+              name: '@deepseek-ai/dsh-base',
+              official: false,
+              removable: false,
+              enabled: true,
+              rows: [
+                { rowId: 'preset-standard', moduleName: '@deepseek-ai/dsh-agent-preset' },
+                { rowId: 'preset-minimal', moduleName: '@deepseek-ai/dsh-agent-preset' },
+              ],
+            },
+            {
+              name: 'grassbag-preset-legacy',
+              official: false,
+              removable: true,
+              enabled: true,
+              rows: [],
+            },
+          ];
+        }
+        if (ep === 'pluginManager/removeBundle') {
+          removedBundles.push(args.name);
+          return { application: 'applied' };
+        }
+        if (ep === 'settings/read') return { value: { selectedDefault: 'standard' } };
+        if (ep === 'settings/describe') return { namespaces: [] };
+        return {};
+      },
+    };
+    const ctx = {
+      gbridgePresetsRoot: tmpRoot,
+      logger: { warn() {}, debug() {} },
+      get(name) {
+        if (name === 'gbridgePresetsRoot') return tmpRoot;
+        if (name === 'loader') {
+          return {
+            await: () => new Promise((resolve) => setTimeout(() => { loaderReady = true; resolve(); }, 25)),
+          };
+        }
+        if (name === 'agentPresets') {
+          return {
+            definitions: new Map(),
+            async register() { return () => {}; },
+          };
+        }
+        return undefined;
+      },
+    };
+    registerSystemDomain(router, { ctx, gateway });
+
+    const mfRes = await dispatchRoute(router, 'GET', '/settings/manifest');
+    assert.equal(mfRes.status, 200);
+    assert.equal(mfRes.json.dynamicOptions['agent-preset-registry.selectedDefault'].length, 2);
+
+    const listRes = await dispatchRoute(router, 'GET', '/presets');
+    assert.equal(listRes.status, 200);
+    const std = listRes.json.presets.presets.find((p) => p.id === 'standard');
+    const min = listRes.json.presets.presets.find((p) => p.id === 'minimal');
+    assert.equal(std.source, 'builtin');
+    assert.equal(min.source, 'builtin');
+
+    // 4. Deleting a local preset that also has a legacy bundle installed removes BOTH live handle and bundle.
+    await createLocalPreset({
+      ctx,
+      gateway,
+      hub: null,
+      peer: null,
+      body: { id: 'legacy', name: 'Legacy Local', personaPrefix: 'hi' },
+    });
+    await deleteLocalPreset({ ctx, gateway, hub: null, peer: null, presetId: 'legacy' });
+    assert.ok(removedBundles.includes('grassbag-preset-legacy'));
+  } finally {
+    await disposeAllLiveLocalPresets();
+    if (prevBundled === undefined) delete process.env.GB_BUNDLED_PRESETS_DIR;
+    else process.env.GB_BUNDLED_PRESETS_DIR = prevBundled;
     rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

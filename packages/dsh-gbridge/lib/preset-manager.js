@@ -308,7 +308,8 @@ function resolvePresetJsExprSentinels(node) {
   if (node && typeof node === 'object') {
     const keys = Object.keys(node);
     if (keys.length === 1 && keys[0] === '__jsExpr' && typeof node.__jsExpr === 'string') {
-      return evaluateSafeCordisJsExpr(node.__jsExpr);
+      const evaluated = evaluateSafeCordisJsExpr(node.__jsExpr);
+      return evaluated !== undefined ? evaluated : { __jsExpr: node.__jsExpr };
     }
     const out = {};
     for (const key of keys) out[key] = resolvePresetJsExprSentinels(node[key]);
@@ -455,6 +456,10 @@ function planBundledPresetAction({ bundled, local, stateEntry }) {
   }
   const localHash = sha256OfText(local.rawPatchYaml);
   if (localHash === bundled.contentHash) return { action: 'adopt', reason: 'content-match', localHash };
+  // Never overwrite a user-modified copy (neither on the next boot nor after a revision bump).
+  if (local?.grassbagPreset?.userModified === true || stateEntry?.state === 'kept-local') {
+    return { action: 'keep', reason: 'user-modified', localHash };
+  }
   const seededHash = stateEntry?.hash ? String(stateEntry.hash) : '';
   const pkgHash = local?.grassbagPreset?.bundled === true ? String(local.grassbagPreset.contentHash || '') : '';
   if ((seededHash && seededHash === localHash) || (pkgHash && pkgHash === localHash)) {
@@ -496,7 +501,10 @@ async function seedBundledPresets({ ctx, gateway = null, hub = null, peer = null
       summary.kept.push(bundled.id);
       const nextEntry = {
         revision: bundled.revision,
-        hash: plan.localHash,
+        // Keep `hash` null (NEVER store `plan.localHash` into `hash`!) so a subsequent boot
+        // never mistakes the user's edited hash for an unmodified seeded copy and overwrites it.
+        hash: null,
+        userHash: plan.localHash,
         state: 'kept-local',
         name: bundled.name,
         checkedAt: new Date().toISOString(),
@@ -504,7 +512,12 @@ async function seedBundledPresets({ ctx, gateway = null, hub = null, peer = null
         removedRev: null,
       };
       const prev = stateEntry || {};
-      if (prev.revision !== nextEntry.revision || prev.hash !== nextEntry.hash || prev.state !== nextEntry.state) {
+      if (
+        prev.revision !== nextEntry.revision ||
+        prev.hash !== null ||
+        prev.userHash !== nextEntry.userHash ||
+        prev.state !== nextEntry.state
+      ) {
         state.presets[bundled.id] = { ...prev, ...nextEntry };
         stateDirty = true;
       }
@@ -645,7 +658,36 @@ function loadJsYaml(ctx) {
 }
 
 /**
- * Safely evaluate standard Cordis `!!js` platform expressions without ever invoking `eval()`.
+ * Record that a bundled preset was modified or replaced by the user, so future boots
+ * never overwrite the user's customized version with the stock bundled payload.
+ */
+async function markBundledPresetUserModified({ ctx, presetId, patchYaml, logger = null }) {
+  const cleanId = sanitizePresetId(presetId);
+  if (!cleanId) return false;
+  const bundled = (await listBundledPresets(logger)).find((p) => p.id === cleanId);
+  if (!bundled) return false;
+  const localHash = sha256OfText(patchYaml);
+  if (localHash === bundled.contentHash) return false;
+  const state = await readBundledSeedState(ctx, logger);
+  state.presets[cleanId] = {
+    ...(state.presets[cleanId] || {}),
+    revision: bundled.revision,
+    hash: null,
+    userHash: localHash,
+    state: 'kept-local',
+    name: bundled.name,
+    checkedAt: new Date().toISOString(),
+    removedAt: null,
+    removedRev: null,
+  };
+  await writeBundledSeedState(ctx, state, logger);
+  return true;
+}
+
+/**
+ * Safely evaluate simple platform/boolean Cordis `!!js` expressions without ever invoking `eval()`.
+ * Returns `undefined` for complex expressions (e.g. `process.getBuiltinModule(...)` or `ctx.get(...)`)
+ * so callers preserve `{ __jsExpr }` for Cordis's native loader evaluator!
  */
 function evaluateSafeCordisJsExpr(rawExpr) {
   const expr = String(rawExpr || '').trim();
@@ -659,21 +701,28 @@ function evaluateSafeCordisJsExpr(rawExpr) {
       ? process.platform === target
       : process.platform !== target;
   }
-  return false;
+  return undefined;
 }
 
 /**
- * Parse a `cordis.patch.yml` (preserving `!!js` safely) into a live DSH `agentPresets.register(def)` payload.
+ * Parse a `cordis.patch.yml` (preserving `!!js` / `!!js/expr` as native Cordis `{ __jsExpr }`
+ * nodes so `EntryTree` evaluates `process.getBuiltinModule(...)`, `ctx.get(...)`, and platform
+ * expressions identically to built-in DSH presets) into a live `agentPresets.register(def)` payload.
  */
 export function parsePresetDefinitionForLiveRegister(patchYaml, ctx = null) {
   const jsYaml = loadJsYaml(ctx);
   if (!jsYaml) return null;
   try {
+    const makeJsExpr = (data) => ({ __jsExpr: String(data ?? '') });
     const jsTagType = new jsYaml.Type('tag:yaml.org,2002:js', {
       kind: 'scalar',
-      construct: (data) => evaluateSafeCordisJsExpr(data),
+      construct: makeJsExpr,
     });
-    const schema = jsYaml.DEFAULT_SCHEMA.extend([jsTagType]);
+    const jsExprTagType = new jsYaml.Type('tag:yaml.org,2002:js/expr', {
+      kind: 'scalar',
+      construct: makeJsExpr,
+    });
+    const schema = jsYaml.DEFAULT_SCHEMA.extend([jsTagType, jsExprTagType]);
     const doc = jsYaml.load(String(patchYaml || ''), { schema });
 
     const findPresetConfig = (node) => {
@@ -730,6 +779,8 @@ export async function unregisterLocalPresetLive(presetId) {
 
 let liveLocalPresetsSynced = false;
 let liveLocalPresetsSyncPromise = null;
+let hostLoaderSettled = false;
+let hostLoaderSettledPromise = null;
 
 export async function disposeAllLiveLocalPresets() {
   const ids = [...livePresetDisposers.keys()];
@@ -737,9 +788,62 @@ export async function disposeAllLiveLocalPresets() {
   liveLocalPresetsSyncPromise = null;
   bundledPresetsSeeded = false;
   bundledPresetsSeedPromise = null;
+  hostLoaderSettled = false;
+  hostLoaderSettledPromise = null;
   for (const id of ids) {
     await unregisterLocalPresetLive(id);
   }
+}
+
+/**
+ * Wait once per process lifecycle for DSH's root Cordis Loader (`ctx.loader.await()`) to finish
+ * mounting built-in presets (`standard`, `minimal`) and `agents`/`agent-loop` services.
+ * Safe to invoke from HTTP route handlers (NEVER call synchronously from inside a Cordis `apply()`).
+ */
+export async function ensureHostLoaderSettled(ctx, { timeoutMs = 4000, logger = null } = {}) {
+  if (hostLoaderSettled || !ctx) return true;
+  const loader = safeGetCtxService(ctx, 'loader');
+  if (!loader || typeof loader.await !== 'function') {
+    hostLoaderSettled = true;
+    return true;
+  }
+  if (hostLoaderSettledPromise) return hostLoaderSettledPromise;
+  let timer = null;
+  hostLoaderSettledPromise = Promise.race([
+    Promise.resolve(loader.await()).then(() => {
+      hostLoaderSettled = true;
+      return true;
+    }),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+      timer.unref?.();
+    }),
+  ])
+    .catch((err) => {
+      logSuppressed(logger ?? ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'loader.await() failed during preset readiness check' });
+      return false;
+    })
+    .finally(() => {
+      if (timer) clearTimeout(timer);
+      hostLoaderSettledPromise = null;
+    });
+  return hostLoaderSettledPromise;
+}
+
+/**
+ * Full readiness barrier for preset/session routes: waits for built-in DSH presets & agent services
+ * to finish mounting, seeds bundled GrassBag presets, and live-registers all local presets on disk.
+ * Becomes a 0ms instant no-op once all three steps have succeeded in the current runtime process.
+ */
+export async function ensurePresetsReady({ ctx, gateway = null, hub = null, peer = null, logger = null } = {}) {
+  const log = logger ?? ctx?.logger ?? null;
+  await ensureHostLoaderSettled(ctx, { logger: log });
+  await ensureBundledPresetsSeeded({ ctx, gateway, hub, peer, logger: log }).catch((err) => {
+    logSuppressed(log, 'preset-manager', err, { level: 'debug', detail: 'ensurePresetsReady bundled seeding failed' });
+  });
+  await ensureLiveLocalPresetsSynced(ctx, log).catch((err) => {
+    logSuppressed(log, 'preset-manager', err, { level: 'debug', detail: 'ensurePresetsReady local live sync failed' });
+  });
 }
 
 export async function registerLocalPresetLive(ctx, presetId, patchYaml, logger = null, precomputedDefinition = null) {
@@ -758,9 +862,10 @@ export async function registerLocalPresetLive(ctx, presetId, patchYaml, logger =
   // Dispose any prior GrassBag-owned live handle for this preset before re-registering
   await unregisterLocalPresetLive(presetId);
 
-  // If already registered by another DSH bundle, do not collide
+  // If still registered by a non-GrassBag / legacy DSH bundle (not owned by our live disposer),
+  // do NOT falsely report `registered: true` — let caller fall back to bundle update + restartRequired.
   if (agentPresets.definitions && typeof agentPresets.definitions.has === 'function' && agentPresets.definitions.has(presetId)) {
-    return { registered: true, alreadyRegisteredByBundle: true };
+    return { registered: false, reason: 'registered-by-bundle', alreadyRegisteredByBundle: true };
   }
 
   try {
@@ -802,7 +907,7 @@ export async function syncLiveLocalPresets(ctx, logger = null) {
       continue;
     }
     const res = await registerLocalPresetLive(ctx, local.id, local.rawPatchYaml, log);
-    if (res.registered) count++;
+    if (res.registered || res.alreadyRegisteredByBundle) count++;
   }
   liveLocalPresetsSynced = true;
   return count;
@@ -823,8 +928,8 @@ export async function ensureLiveLocalPresetsSynced(ctx, logger = null) {
 }
 
 export function sanitizePresetId(raw, fallback = 'custom-preset') {
-  const cleaned = String(raw || '')
-    .trim()
+  const rawStr = String(raw || '').trim();
+  const cleaned = rawStr
     .toLowerCase()
     .replace(/^preset-/, '')
     .replace(/^grassbag-preset-/, '')
@@ -832,6 +937,11 @@ export function sanitizePresetId(raw, fallback = 'custom-preset') {
     .replace(/^-+|-+$/g, '')
     .slice(0, 56);
   if (cleaned && /^[a-z0-9]/.test(cleaned)) return cleaned;
+  // Deterministic unique ID for non-ASCII names (e.g. `代码审查.md` vs `翻译助手.md`) so they
+  // never collide on the same `custom-preset` ID and silently overwrite each other.
+  if (rawStr && fallback === 'custom-preset') {
+    return `custom-${sha256OfText(rawStr).slice(0, 8)}`;
+  }
   return fallback;
 }
 
@@ -1635,11 +1745,11 @@ function buildBundlePackageJson({ presetId, bundleName, name, description, patch
       },
     },
     grassbagPreset: {
+      ...importMeta,
       id: presetId,
       name: name || presetId,
       managedBy: 'grassbag',
       updatedAt: new Date().toISOString(),
-      ...importMeta,
     },
   };
 }
@@ -1740,7 +1850,7 @@ async function materializeAndInstallPreset({
 
   // Check whether the preset is immediately visible in live `agentPresets/list`
   let liveVisible = Boolean(liveReg.registered);
-  if (!liveVisible && gateway?.has?.('agentPresets/list')) {
+  if (!liveVisible && !liveReg.alreadyRegisteredByBundle && gateway?.has?.('agentPresets/list')) {
     try {
       const listRes = await gateway.call('agentPresets/list', {}, { peer });
       const items = Array.isArray(listRes) ? listRes : (listRes?.presets ?? []);
@@ -1751,7 +1861,11 @@ async function materializeAndInstallPreset({
   }
 
   const application = liveReg.registered ? 'applied' : String(installResult?.application || '');
-  const restartRequired = !liveVisible && (application === 'restart-required' || Boolean(installResult));
+  const restartRequired = !liveVisible && (
+    application === 'restart-required' ||
+    Boolean(installResult) ||
+    Boolean(liveReg.alreadyRegisteredByBundle)
+  );
 
   // Optional: set as global default preset
   let defaultApplied = false;
@@ -2135,8 +2249,13 @@ export async function importPresetPackage({ ctx, gateway, hub, peer, body }) {
       format: detectedFormat,
       originalFilename: filename,
       importedAt: new Date().toISOString(),
+      userModified: true,
     },
     setAsDefault: explicitSetDefault !== null ? explicitSetDefault : false,
+  });
+
+  await markBundledPresetUserModified({ ctx, presetId, patchYaml, logger: ctx?.logger }).catch((err) => {
+    logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'markBundledPresetUserModified after import failed' });
   });
 
   return {
@@ -2213,9 +2332,16 @@ export async function listPresetsEnriched({ ctx, gateway, peer }) {
     const ownerBundle = (local ? bundleByName.get(local.bundleName) : null) || presetBundleMap.get(id) || null;
     const isProtected = PROTECTED_PRESET_IDS.has(id);
     const isLocal = Boolean(local);
+    // DSH core profile bundles (e.g. `@deepseek-ai/dsh-base`) set `official: false, removable: false`.
+    // Classify them as `builtin`, reserving `plugin` for genuine third-party removable plugin bundles.
+    const isBuiltinOwner =
+      !ownerBundle ||
+      ownerBundle.official === true ||
+      ownerBundle.removable === false ||
+      String(ownerBundle.name || '').startsWith('@deepseek-ai/');
     const source = isLocal
       ? 'local'
-      : (ownerBundle && !ownerBundle.official ? 'plugin' : 'builtin');
+      : (isBuiltinOwner ? 'builtin' : 'plugin');
     const isDefault = selectedDefault
       ? id === selectedDefault
       : Boolean(p?.isDefault);
@@ -2421,8 +2547,33 @@ export async function updateLocalPreset({ ctx, gateway, hub, peer, presetId, bod
     });
   }
 
+  // Preserve existing companion files (README.md, docs, etc.) and keep `prompt-inject.md` in sync.
+  const preservedExtras = [];
+  try {
+    const existingEntries = await readdir(existing.dir, { withFileTypes: true });
+    for (const ent of existingEntries) {
+      if (!ent.isFile()) continue;
+      if (ent.name === 'package.json' || ent.name === 'cordis.patch.yml' || ent.name === 'prompt-inject.md') continue;
+      preservedExtras.push({ path: ent.name, content: await readFile(join(existing.dir, ent.name)) });
+    }
+  } catch (err) {
+    ignoreCleanupError(err);
+  }
+
   const parsed = parsePresetYamlMeta(nextPatchYaml);
-  return materializeAndInstallPreset({
+  if (parsed.personaPrefix && parsed.personaPrefix.trim()) {
+    preservedExtras.push({ path: 'prompt-inject.md', content: Buffer.from(parsed.personaPrefix, 'utf8') });
+  }
+
+  const nextImportMeta = {
+    ...(existing.grassbagPreset || {}),
+    userModified: true,
+    updatedAt: new Date().toISOString(),
+  };
+  // Clear stock bundled contentHash so a future revision bump never overwrites the user's edits.
+  delete nextImportMeta.contentHash;
+
+  const result = await materializeAndInstallPreset({
     ctx,
     gateway,
     hub,
@@ -2432,12 +2583,16 @@ export async function updateLocalPreset({ ctx, gateway, hub, peer, presetId, bod
     name: parsed.name || existing.name || cleanId,
     description: parsed.description ?? existing.description ?? '',
     patchYaml: nextPatchYaml,
-    importMeta: {
-      ...(existing.grassbagPreset || {}),
-      updatedAt: new Date().toISOString(),
-    },
+    extraFiles: preservedExtras,
+    importMeta: nextImportMeta,
     setAsDefault: Boolean(body.setAsDefault),
   });
+
+  await markBundledPresetUserModified({ ctx, presetId: cleanId, patchYaml: nextPatchYaml, logger: ctx?.logger }).catch((err) => {
+    logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'markBundledPresetUserModified after update failed' });
+  });
+
+  return result;
 }
 
 export async function deleteLocalPreset({ ctx, gateway, hub, peer, presetId }) {
@@ -2467,11 +2622,20 @@ export async function deleteLocalPreset({ ctx, gateway, hub, peer, presetId }) {
 
   const bundleName = local?.bundleName || target?.bundleName || null;
   let removeResult = null;
-  if (!hadLiveHandle && bundleName && gateway?.has?.('pluginManager/removeBundle')) {
-    try {
-      removeResult = await gateway.call('pluginManager/removeBundle', { name: bundleName }, { peer });
-    } catch (err) {
-      logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `removeBundle(${bundleName}) failed during preset delete` });
+  if (bundleName && gateway?.has?.('pluginManager/removeBundle')) {
+    // Also uninstall any matching DSH bundle (including legacy installs from older GrassBag versions)
+    // whenever it actually exists in `pluginManager/listBundles`, even if `hadLiveHandle` was true.
+    let shouldRemoveBundle = !hadLiveHandle;
+    if (hadLiveHandle && gateway.has('pluginManager/listBundles')) {
+      const bundles = await gateway.call('pluginManager/listBundles', {}, { peer }).catch(() => []);
+      shouldRemoveBundle = Array.isArray(bundles) && bundles.some((b) => String(b?.name || '') === bundleName);
+    }
+    if (shouldRemoveBundle) {
+      try {
+        removeResult = await gateway.call('pluginManager/removeBundle', { name: bundleName }, { peer });
+      } catch (err) {
+        logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `removeBundle(${bundleName}) failed during preset delete` });
+      }
     }
   }
 

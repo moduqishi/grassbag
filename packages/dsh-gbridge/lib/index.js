@@ -32,8 +32,8 @@ import { registerWorkspaceDomain } from './domains/workspace.js';
 import { registerSystemDomain } from './domains/system.js';
 import {
   disposeAllLiveLocalPresets,
-  ensureBundledPresetsSeeded,
   ensureLiveLocalPresetsSynced,
+  ensurePresetsReady,
   exportAllPresetsZip,
   exportPresetYaml,
   exportPresetZip,
@@ -1634,6 +1634,7 @@ export function apply(ctx, config = {}) {
           fetch: async (request) => {
             try {
               const reqUrl = new URL(request.url, 'http://gbridge.local');
+              await ensurePresetsReady({ ctx, gateway: core.gateway, hub: core.hub, peer: null, logger });
               if (request.method === 'POST') {
                 const text = await request.text();
                 let body = {};
@@ -1691,12 +1692,6 @@ export function apply(ctx, config = {}) {
                 });
               }
 
-              await ensureBundledPresetsSeeded({ ctx, gateway: core.gateway, peer: null, logger }).catch((err) => {
-                logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'ensureBundledPresetsSeeded failed on /api/gbridge/presets' });
-              });
-              await ensureLiveLocalPresetsSynced(ctx, logger).catch((err) => {
-                logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'ensureLiveLocalPresetsSynced failed on /api/gbridge/presets' });
-              });
               const enriched = await listPresetsEnriched({ ctx, gateway: core.gateway, peer: null });
               return new Response(JSON.stringify({ v: 1, presets: enriched.presets, selectedDefault: enriched.selectedDefault }), {
                 status: 200,

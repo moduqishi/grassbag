@@ -5138,9 +5138,9 @@ class RuntimeController private constructor(
         private const val TAG = "GrassBagRuntime"
         const val LOCAL_DSH_PORT = 13080
         private const val PACKED_LOCAL_TOKENS_KEY = "local_runtime_tokens_v1"
-        private const val CORDIS_PATCH_VERSION_PREFIX = "# grassbag-patch-v4-"
-        private const val CORDIS_PATCH_HEADER_SLIM = "# grassbag-patch-v4-slim"
-        private const val CORDIS_PATCH_HEADER_FULL = "# grassbag-patch-v4-full"
+        private const val CORDIS_PATCH_VERSION_PREFIX = "# grassbag-patch-v5-"
+        private const val CORDIS_PATCH_HEADER_SLIM = "# grassbag-patch-v5-slim"
+        private const val CORDIS_PATCH_HEADER_FULL = "# grassbag-patch-v5-full"
 
         private val ALWAYS_DISABLED_ANDROID_PLUGINS = listOf(
             "otel",
@@ -5160,9 +5160,11 @@ class RuntimeController private constructor(
 
         // Slim native Android profile: disables browser-only UI modules plus heavy desktop-only
         // subtrees (`cordis-inspect-providers` 842 KB api-catalog, `preset-cordis` 33 entries,
-        // `preset-ptc` 34 entries + `ptc-runtime` 523 KB) while keeping 100% of GrassBag native
-        // features (standard/minimal/local presets, plugin-manager, cordis-host-runner, deliverables,
-        // schedules, mcp-manager, llm-pi-ai, dsh-gbridge). Full Web UI mode re-enables all of them!
+        // `preset-ptc` 34 entries) while keeping `ptc-runtime` enabled (required by BOTH the
+        // built-in `standard` preset and `standard`-based local presets like `lcs` for
+        // `workflow-ptc` / `tool-workflow`) plus 100% of GrassBag native features (standard/minimal/
+        // local presets, plugin-manager, cordis-host-runner, deliverables, schedules, mcp-manager,
+        // llm-pi-ai, dsh-gbridge). Full Web UI mode re-enables all of them!
         private val SLIM_NATIVE_DISABLED_BROWSER_PLUGINS = listOf(
             "modules",
             "resources",
@@ -5170,7 +5172,6 @@ class RuntimeController private constructor(
             "cordis-inspect-providers",
             "preset-cordis",
             "preset-ptc",
-            "ptc-runtime",
             "message-quotes",
             "entry-customization",
             "ui-agent-preset",

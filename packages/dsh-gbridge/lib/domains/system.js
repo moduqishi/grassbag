@@ -10,8 +10,7 @@ import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 import {
   createLocalPreset,
   deleteLocalPreset,
-  ensureBundledPresetsSeeded,
-  ensureLiveLocalPresetsSynced,
+  ensurePresetsReady,
   exportAllPresetsZip,
   exportPresetYaml,
   exportPresetZip,
@@ -1217,13 +1216,24 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.get('/settings/manifest', async (_req, res, { peer }) => {
+    // Ensure built-in + local presets are ready BEFORE calling `agentPresets/list` so cold-start
+    // manifest reads never see an empty `[]` roster or poison `shortCache` with stale empty options.
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const [descRes, webProvRes, presetsRes, permsRes, bundlesRes] = await Promise.allSettled([
       gateway.has('settings/describe')
         ? callCoalesced('settings/describe', () => gateway.call('settings/describe', {}, { peer }))
         : null,
       gateway.has('web/listProviders') ? gateway.call('web/listProviders', {}, { peer }) : null,
       gateway.has('agentPresets/list')
-        ? callCoalesced('agentPresets/list', () => gateway.call('agentPresets/list', {}, { peer }))
+        ? callCoalesced('agentPresets/list', async () => {
+            const val = await gateway.call('agentPresets/list', {}, { peer });
+            const items = Array.isArray(val) ? val : (val?.presets ?? []);
+            if (items.length === 0) {
+              // Never pin an empty startup roster in `shortCache`.
+              queueMicrotask(() => invalidateShortCache('agentPresets/list'));
+            }
+            return val;
+          })
         : null,
       gateway.has('permissionPresets/catalog')
         ? callCoalesced('permissionPresets/catalog', () => gateway.call('permissionPresets/catalog', {}, { peer }))
@@ -1528,29 +1538,24 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.get('/presets', async (_req, res, { peer }) => {
-    // Seed bundled (built-in) presets with a live gateway available, so hosts where the in-process
-    // `agentPresets.register` path is unavailable still install the bundle via `pluginManager`.
-    await ensureBundledPresetsSeeded({ ctx, gateway, hub, peer, logger: ctx?.logger }).catch((err) => {
-      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'on-demand ensureBundledPresetsSeeded failed' });
-    });
-    await ensureLiveLocalPresetsSynced(ctx, ctx?.logger).catch((err) => {
-      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'on-demand ensureLiveLocalPresetsSynced failed' });
-    });
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const enriched = await listPresetsEnriched({ ctx, gateway, peer });
     sendJson(res, 200, { v: 1, presets: enriched, selectedDefault: enriched.selectedDefault });
   }, { domain: 'settings' });
 
   router.post('/presets/import', async (req, res, { peer }) => {
     const body = await readJsonBody(req, 24 * 1024 * 1024);
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const result = await importPresetPackage({ ctx, gateway, hub, peer, body });
-    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles');
+    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles', 'settings/describe');
     sendJson(res, 201, { v: 1, ...result });
   }, { domain: 'settings' });
 
   router.post('/presets', async (req, res, { peer }) => {
     const body = await readJsonBody(req, 4 * 1024 * 1024);
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const result = await createLocalPreset({ ctx, gateway, hub, peer, body });
-    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles');
+    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles', 'settings/describe');
     sendJson(res, 201, { v: 1, ...result });
   }, { domain: 'settings' });
 
@@ -1560,6 +1565,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     if (!agentPreset) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'agentPreset is required');
     }
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const agentId = body.agentId ?? body.sessionId;
     if (agentId && gateway.has('agentPresets/select')) {
       try {
@@ -1567,6 +1573,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
           agentId: String(agentId),
           agentPreset,
         }, { peer });
+        invalidateShortCache('agentPresets/list', 'settings/describe');
         sendJson(res, 200, { v: 1, scope: 'session', agentPreset, result });
         return;
       } catch (err) {
@@ -1578,6 +1585,10 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
           ns: 'agent-preset-registry',
           patch: { selectedDefault: agentPreset },
         }, { peer });
+        invalidateShortCache('agentPresets/list', 'settings/describe');
+        if (hub && typeof hub.publish === 'function') {
+          hub.publish('host', 'presets.changed', { action: 'default', presetId: agentPreset });
+        }
         sendJson(res, 200, { v: 1, scope: 'default', lockedSession: true, agentPreset, result });
         return;
       }
@@ -1587,6 +1598,10 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
         ns: 'agent-preset-registry',
         patch: { selectedDefault: agentPreset },
       }, { peer });
+      invalidateShortCache('agentPresets/list', 'settings/describe');
+      if (hub && typeof hub.publish === 'function') {
+        hub.publish('host', 'presets.changed', { action: 'default', presetId: agentPreset });
+      }
       sendJson(res, 200, { v: 1, scope: 'default', agentPreset, result });
       return;
     }
@@ -1594,6 +1609,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.get('/presets/export-all', async (_req, res, { peer }) => {
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const exported = await exportAllPresetsZip({ ctx, gateway, peer });
     const safeName = exported.filename.replace(/["\\\r\n]/g, '_');
     sendBinary(res, 200, exported.buffer, 'application/zip', {
@@ -1602,6 +1618,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.get('/presets/:id/export', async (_req, res, { params, searchParams, peer }) => {
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     if (searchParams.get('format') === 'yaml') {
       const yamlPayload = await exportPresetYaml({ ctx, gateway, peer, presetId: params.id });
       sendJson(res, 200, { v: 1, ...yamlPayload });
@@ -1615,26 +1632,23 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.get('/presets/:id', async (_req, res, { params, peer }) => {
-    await ensureBundledPresetsSeeded({ ctx, gateway, hub, peer, logger: ctx?.logger }).catch((err) => {
-      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'on-demand ensureBundledPresetsSeeded failed' });
-    });
-    await ensureLiveLocalPresetsSynced(ctx, ctx?.logger).catch((err) => {
-      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'on-demand ensureLiveLocalPresetsSynced failed' });
-    });
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const preset = await readPresetEnriched({ ctx, gateway, peer, presetId: params.id });
     sendJson(res, 200, { v: 1, preset });
   }, { domain: 'settings' });
 
   router.put('/presets/:id', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req, 4 * 1024 * 1024);
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const result = await updateLocalPreset({ ctx, gateway, hub, peer, presetId: params.id, body });
-    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles');
+    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles', 'settings/describe');
     sendJson(res, 200, { v: 1, ...result });
   }, { domain: 'settings' });
 
   router.delete('/presets/:id', async (_req, res, { params, peer }) => {
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const result = await deleteLocalPreset({ ctx, gateway, hub, peer, presetId: params.id });
-    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles');
+    invalidateShortCache('agentPresets/list', 'pluginManager/listBundles', 'settings/describe');
     sendJson(res, 200, { v: 1, ...result });
   }, { domain: 'settings' });
 

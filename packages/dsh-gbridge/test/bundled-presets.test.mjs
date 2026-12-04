@@ -13,6 +13,7 @@ import {
   listBundledPresets,
   listPresetsEnriched,
   readPresetEnriched,
+  updateLocalPreset,
 } from '../lib/preset-manager.js';
 
 const cleanupDirs = [];
@@ -309,4 +310,43 @@ test('falls back to pluginManager/installBundle when live registration is unavai
   const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
   assert.deepEqual(summary.seeded, ['lcs']);
   assert.ok([...installedBundles.values()].some((b) => b.name === 'grassbag-preset-lcs'));
+});
+
+test('user edits to a bundled preset survive multiple restarts without being wiped back to stock', async () => {
+  const root = makeRoot();
+  const { ctx, gateway } = makeFakeHost();
+  ctx.gbridgePresetsRoot = root;
+
+  await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+
+  await updateLocalPreset({
+    ctx,
+    gateway,
+    hub: null,
+    peer: null,
+    presetId: 'lcs',
+    body: {
+      name: '小码酱自定义版',
+      description: '我的定制描述',
+      personaPrefix: '我是定制小码酱。',
+    },
+  });
+
+  // Verify package.json grassbagPreset.name and prompt-inject.md updated cleanly (no stale overwrite).
+  const pkgAfterEdit = JSON.parse(readFileSync(join(root, 'lcs', 'package.json'), 'utf8'));
+  assert.equal(pkgAfterEdit.grassbagPreset.name, '小码酱自定义版');
+  assert.equal(pkgAfterEdit.grassbagPreset.userModified, true);
+  assert.equal(readFileSync(join(root, 'lcs', 'prompt-inject.md'), 'utf8'), '我是定制小码酱。');
+
+  // Restart #1, Restart #2, AND Restart #3 must all keep the user's edited preset!
+  for (let boot = 1; boot <= 3; boot++) {
+    await disposeAllLiveLocalPresets();
+    const sum = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+    assert.deepEqual(sum.kept, ['lcs'], `boot #${boot} must keep user-modified bundled preset`);
+    assert.deepEqual(sum.upgraded, [], `boot #${boot} must never wipe user edits via upgrade`);
+    const det = await readPresetEnriched({ ctx, gateway, peer: null, presetId: 'lcs' });
+    assert.equal(det.name, '小码酱自定义版', `boot #${boot} name mismatch`);
+    assert.equal(det.description, '我的定制描述', `boot #${boot} description mismatch`);
+    assert.equal(det.personaPrefix.trim(), '我是定制小码酱。', `boot #${boot} persona mismatch`);
+  }
 });

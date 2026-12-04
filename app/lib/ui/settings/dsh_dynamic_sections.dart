@@ -231,7 +231,9 @@ class DshGeneralSettingsView extends ConsumerWidget {
             for (final preset in state.presets)
               GrassBagListTile(
                 leading: GrassBagSquircleIcon(
-                  icon: preset.isLocal ? CupertinoIcons.sparkles : CupertinoIcons.compass_fill,
+                  icon: preset.isBroken
+                      ? CupertinoIcons.exclamationmark_triangle_fill
+                      : (preset.isLocal ? CupertinoIcons.sparkles : CupertinoIcons.compass_fill),
                   color: preset.isBroken
                       ? t.err
                       : (preset.isLocal
@@ -242,14 +244,34 @@ class DshGeneralSettingsView extends ConsumerWidget {
                   filled: state.activePresetId == preset.id || preset.isDefault,
                 ),
                 title: Text(
-                  '${preset.name}${preset.isDefault ? ' · 默认' : (preset.isLocal ? ' · 本地' : '')}',
+                  '${preset.name}'
+                  '${preset.isDefault ? ' · 默认' : ''}'
+                  '${preset.bundled ? ' · 内置' : (preset.isLocal ? ' · 本地' : '')}'
+                  '${preset.isBroken ? ' · 异常' : (preset.pendingRestart ? ' · 待重启' : '')}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
                 ),
-                subtitle: Text(preset.isBroken ? '异常：${preset.broken}' : preset.desc),
-                trailing: state.activePresetId == preset.id
-                    ? Icon(CupertinoIcons.checkmark_circle_fill, size: 19, color: t.primary)
-                    : null,
-                onTap: () => ctrl.setPreset(preset.id),
+                subtitle: Text(
+                  preset.isBroken
+                      ? '异常：${preset.broken}'
+                      : (preset.desc.isNotEmpty ? preset.desc : 'ID: ${preset.id}'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: preset.isBroken ? TextStyle(color: t.err) : null,
+                ),
+                trailing: preset.isBroken || preset.pendingRestart
+                    ? Icon(CupertinoIcons.chevron_right, size: 15, color: preset.isBroken ? t.err : t.text3)
+                    : (state.activePresetId == preset.id
+                        ? Icon(CupertinoIcons.checkmark_circle_fill, size: 19, color: t.primary)
+                        : null),
+                onTap: () {
+                  if (preset.isBroken || preset.pendingRestart) {
+                    showPresetDetailSheet(context, ref, preset);
+                  } else {
+                    ctrl.setPreset(preset.id);
+                  }
+                },
               ),
             GrassBagListTile(
               leading: GrassBagSquircleIcon(

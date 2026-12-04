@@ -514,6 +514,7 @@ class _PresetDetailSheetBody extends ConsumerStatefulWidget {
 class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> {
   PresetDetail? _detail;
   bool _loading = true;
+  bool _loadFailed = false;
   bool _busy = false;
   bool _showYaml = false;
 
@@ -524,12 +525,16 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
   }
 
   Future<void> _load() async {
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _loadFailed = false;
+    });
     final detail = await ref.read(appProvider.notifier).readPresetDetail(widget.preset.id);
     if (!mounted) return;
     setState(() {
       _detail = detail;
       _loading = false;
+      _loadFailed = detail == null;
     });
   }
 
@@ -561,25 +566,18 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
   }
 
   Future<void> _confirmDelete() async {
-    final confirmed = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => CupertinoAlertDialog(
-        title: const Text('删除本地预设'),
-        content: Text('确定删除「${widget.preset.name}」(${widget.preset.id})？该操作将卸载对应的本地预设包。'),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.of(dlgCtx).pop(false),
-            child: const Text('取消'),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            onPressed: () => Navigator.of(dlgCtx).pop(true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
+    final isBundled = _detail?.bundled ?? widget.preset.bundled;
+    final confirmed = await showGrassBagConfirmDialog(
+      context,
+      title: isBundled ? '移除内置预设' : '删除本地预设',
+      message: isBundled
+          ? '确定移除「${widget.preset.name}」(${widget.preset.id})？该操作将卸载本机预设包，后续重启也不会自动恢复（除非手动重新导入或后续版本更新）。'
+          : '确定删除「${widget.preset.name}」(${widget.preset.id})？该操作将卸载对应的本地预设包，且无法撤销。',
+      confirmLabel: '删除',
+      isDestructive: true,
+      icon: CupertinoIcons.trash_fill,
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed || !mounted) return;
     setState(() => _busy = true);
     final ok = await ref.read(appProvider.notifier).deleteLocalPreset(widget.preset.id);
     if (!mounted) return;
@@ -592,6 +590,11 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
     final isDirect = ref.watch(appProvider.select((s) => s.activeHost.directMode));
+    final isLocalHost = ref.watch(appProvider.select((s) => s.activeHost.isLocal));
+    final liveSummary = ref.watch(
+      appProvider.select((s) => s.presets.where((p) => p.id == widget.preset.id).firstOrNull),
+    );
+    final summary = liveSummary ?? widget.preset;
     final ctrl = ref.read(appProvider.notifier);
     final d = _detail;
 
@@ -604,27 +607,73 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
 
     final persona = d?.personaPrefix ?? '';
     final yaml = d?.rawPatchYaml ?? d?.content ?? '';
-    final editable = (d?.editable ?? widget.preset.editable) && !isDirect;
-    final removable = (d?.removable ?? widget.preset.removable) && !isDirect;
-    final isDefault = d?.isDefault ?? widget.preset.isDefault;
+    final editable = (d?.editable ?? summary.editable) && !isDirect;
+    final removable = (d?.removable ?? summary.removable) && !isDirect;
+    final isDefault = d?.isDefault ?? summary.isDefault;
+    final brokenText = d?.broken ?? summary.broken;
+    final isBroken = brokenText != null && brokenText.trim().isNotEmpty;
+    final pendingRestart = d?.pendingRestart ?? summary.pendingRestart;
+    final canSelect = !_busy && !isBroken && !pendingRestart;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if ((d?.broken ?? widget.preset.broken) != null) ...[
+        if (_loadFailed) ...[
+          GrassBagStatusBanner(
+            tone: GrassBagBannerTone.warn,
+            icon: CupertinoIcons.exclamationmark_circle_fill,
+            title: '预设完整配置读取失败',
+            message: '当前仅显示摘要信息；请确认主机连接正常后重试，以查看完整人设与编辑配置。',
+            borderRadius: 14,
+            padding: const EdgeInsets.all(10),
+            trailing: GrassBagSecondaryGlassButton(
+              label: '重试',
+              height: 28,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              tier: tier,
+              insideGlass: true,
+              accentForeground: true,
+              onTap: _busy ? null : () => unawaited(_load()),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (isBroken) ...[
           GrassBagStatusBanner(
             tone: GrassBagBannerTone.error,
             icon: CupertinoIcons.exclamationmark_triangle_fill,
-            title: '预设存在加载异常',
-            message: d?.broken ?? widget.preset.broken ?? '',
+            title: '预设存在加载异常（暂不可切换）',
+            message: brokenText,
             borderRadius: 14,
             padding: const EdgeInsets.all(10),
           ),
           const SizedBox(height: 12),
         ],
-        if ((d?.desc ?? widget.preset.desc).isNotEmpty) ...[
+        if (pendingRestart) ...[
+          GrassBagStatusBanner(
+            tone: GrassBagBannerTone.info,
+            icon: CupertinoIcons.arrow_2_circlepath_circle_fill,
+            title: '预设待重启引擎后生效',
+            message: '重启本机引擎即可完成加载并用于对话。',
+            borderRadius: 14,
+            padding: const EdgeInsets.all(10),
+            trailing: isLocalHost
+                ? GrassBagSecondaryGlassButton(
+                    label: '立即重启',
+                    height: 28,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    tier: tier,
+                    insideGlass: true,
+                    accentForeground: true,
+                    onTap: _busy ? null : () => unawaited(ctrl.restartLocalEngine()),
+                  )
+                : null,
+          ),
+          const SizedBox(height: 12),
+        ],
+        if ((d?.desc ?? summary.desc).isNotEmpty) ...[
           Text(
-            d?.desc ?? widget.preset.desc,
+            d?.desc ?? summary.desc,
             style: TextStyle(fontSize: 13.5, color: t.text2, height: 1.45),
           ),
           const SizedBox(height: 12),
@@ -640,7 +689,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
               icon: CupertinoIcons.checkmark_alt,
               height: 36,
               tier: tier,
-              onTap: _busy
+              onTap: !canSelect
                   ? null
                   : () async {
                       await ctrl.setPreset(widget.preset.id, alsoSetDefault: false);
@@ -654,14 +703,14 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                 height: 36,
                 tier: tier,
                 accentForeground: true,
-                onTap: _busy
+                onTap: !canSelect
                     ? null
                     : () async {
                         final ok = await ctrl.setDefaultPreset(widget.preset.id);
                         if (ok && mounted) await _load();
                       },
               ),
-            if (editable)
+            if (editable && d != null)
               GrassBagSecondaryGlassButton(
                 label: '编辑',
                 icon: CupertinoIcons.pencil,
@@ -674,7 +723,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                         showEditLocalPresetSheet(context, ref, existing: d);
                       },
               )
-            else if (!isDirect && d != null)
+            else if (!editable && !isDirect && d != null)
               GrassBagSecondaryGlassButton(
                 label: '克隆为本地预设',
                 icon: CupertinoIcons.doc_on_doc,
@@ -1183,7 +1232,15 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
 
   Future<void> _importPromptFile() async {
     final picked = await GrassBagNativeBridge.instance.pickAttachment(mime: '*/*');
-    if (!mounted || picked == null || picked.bytes.isEmpty) return;
+    if (!mounted || picked == null) return;
+    if (picked.error != null && picked.error!.isNotEmpty) {
+      ref.read(appProvider.notifier).showToast('读取文件失败：${picked.error}', tone: ToastTone.error);
+      return;
+    }
+    if (picked.bytes.isEmpty) {
+      ref.read(appProvider.notifier).showToast('所选文件为空', tone: ToastTone.warn);
+      return;
+    }
     final text = utf8.decode(picked.bytes, allowMalformed: true);
     setState(() => _personaCtrl.text = text);
     ref.read(appProvider.notifier).showToast('已载入提示词文件 ${picked.name}');
@@ -1195,6 +1252,10 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
     final name = _nameCtrl.text.trim();
     if (name.isEmpty && id.isEmpty) {
       ctrl.showToast('请填写预设名称或 ID', tone: ToastTone.warn);
+      return;
+    }
+    if (_advancedYaml && _rawYamlCtrl.text.trim().isEmpty) {
+      ctrl.showToast('高级 YAML 内容不能为空', tone: ToastTone.warn);
       return;
     }
     setState(() => _busy = true);

@@ -8732,6 +8732,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       (p) => p.id == presetId,
       orElse: () => PresetOption(id: presetId, name: presetId, desc: ''),
     );
+    if (preset.isBroken) {
+      showToast('预设「${preset.name}」存在加载异常，无法切换', tone: ToastTone.error);
+      return;
+    }
+    if (preset.pendingRestart) {
+      showToast('预设「${preset.name}」尚未加载，请先重启引擎后再切换', tone: ToastTone.warn);
+      return;
+    }
     final myPresetGen = ++_presetSelectionGen;
     final prev = state.activePresetId;
     state = state.copyWith(activePresetId: presetId);
@@ -8745,8 +8753,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       });
       if (!_isStillLive(client) || myPresetGen != _presetSelectionGen) return;
       final lockedSession = res['lockedSession'] == true;
+      Object? defaultPatchErr;
       if (alsoSetDefault && !lockedSession) {
-        await patchDshNamespace(
+        defaultPatchErr = await patchDshNamespace(
           'agent-preset-registry',
           {'selectedDefault': presetId},
           silent: true,
@@ -8754,18 +8763,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       }
       if (_isStillLive(client) && myPresetGen == _presetSelectionGen) {
-        if (alsoSetDefault || lockedSession) {
-          state = state.copyWith(
-            presets: [
-              for (final p in state.presets) p.copyWith(isDefault: p.id == presetId),
-            ],
-          );
-        }
-        showToast(
-          lockedSession
-              ? '当前会话已锁定首轮预设，已将「${preset.name}」设为新会话默认预设'
-              : '已切换预设：${preset.name}',
+        final defaultUpdated = lockedSession || (alsoSetDefault && defaultPatchErr == null);
+        state = state.copyWith(
+          // A started session keeps its own locked first-turn preset; only new chats inherit the default.
+          activePresetId: lockedSession ? prev : presetId,
+          presets: defaultUpdated
+              ? [
+                  for (final p in state.presets) p.copyWith(isDefault: p.id == presetId),
+                ]
+              : state.presets,
         );
+        if (lockedSession) {
+          showToast('当前会话已锁定首轮预设，已将「${preset.name}」设为新会话默认预设');
+        } else if (alsoSetDefault && defaultPatchErr != null) {
+          showToast('已应用至当前会话，但设为默认预设失败', tone: ToastTone.warn);
+        } else {
+          showToast('已切换预设：${preset.name}');
+        }
       }
     } catch (e) {
       if (!_isStillLive(client) || myPresetGen != _presetSelectionGen) return;
@@ -8784,6 +8798,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       (p) => p.id == presetId,
       orElse: () => PresetOption(id: presetId, name: presetId, desc: ''),
     );
+    if (preset.isBroken) {
+      showToast('预设「${preset.name}」存在加载异常，无法设为默认', tone: ToastTone.error);
+      return false;
+    }
+    if (preset.pendingRestart) {
+      showToast('预设「${preset.name}」需重启引擎生效后才能设为默认', tone: ToastTone.warn);
+      return false;
+    }
     final err = await patchDshNamespace(
       'agent-preset-registry',
       {'selectedDefault': presetId},
@@ -8795,8 +8817,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showError('设置默认预设失败', error: err);
       return false;
     }
+    final hasStartedSession = state.activeSessionId != null &&
+        !state.activeSessionId!.startsWith('pending-session-') &&
+        state.turns.isNotEmpty;
     state = state.copyWith(
-      activePresetId: presetId,
+      activePresetId: hasStartedSession ? state.activePresetId : presetId,
       presets: [
         for (final p in state.presets) p.copyWith(isDefault: p.id == presetId),
       ],
@@ -8870,9 +8895,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final parsed = _parsePresetsResp(resp);
       if (parsed.isNotEmpty) {
         final def = parsed.where((p) => p.isDefault).firstOrNull;
+        final currentStillExists = parsed.any((p) => p.id == state.activePresetId);
+        final hasActiveSession = state.activeSessionId != null &&
+            !state.activeSessionId!.startsWith('pending-session-');
+        final nextActiveId = (!currentStillExists || !hasActiveSession)
+            ? (def?.id ?? parsed.first.id)
+            : state.activePresetId;
         state = state.copyWith(
           presets: parsed,
-          activePresetId: def?.id ?? state.activePresetId,
+          activePresetId: nextActiveId,
         );
       }
       if (!silent) showToast('已刷新预设列表', tone: ToastTone.info);
@@ -9115,6 +9146,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final resp = await client.deletePreset(id);
       if (!_isStillLive(client)) return false;
       await Future.wait([refreshPresets(silent: true), _refreshInstalledPluginsOnly()]);
+      if (_isStillLive(client) && state.activePresetId == id) {
+        final def = state.presets.where((p) => p.isDefault).firstOrNull;
+        state = state.copyWith(activePresetId: def?.id ?? 'standard');
+      }
       final restartRequired = resp['restartRequired'] == true;
       showToast(
         restartRequired ? '已删除预设，重启引擎后彻底移除' : '已删除本地预设',

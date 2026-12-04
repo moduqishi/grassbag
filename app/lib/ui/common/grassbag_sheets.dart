@@ -2919,7 +2919,9 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
               children: [
                 for (int i = 0; i < presets.length; i++) ...[
                   _SheetOptionRow(
-                    icon: presets[i].isLocal ? CupertinoIcons.sparkles : iconSpecs[i % iconSpecs.length].$1,
+                    icon: presets[i].isBroken
+                        ? CupertinoIcons.exclamationmark_triangle_fill
+                        : (presets[i].isLocal ? CupertinoIcons.sparkles : iconSpecs[i % iconSpecs.length].$1),
                     iconColor: presets[i].isBroken
                         ? t.err
                         : (presets[i].isLocal ? t.primary : iconSpecs[i % iconSpecs.length].$2),
@@ -2928,12 +2930,21 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                         ? '异常'
                         : (presets[i].pendingRestart
                             ? '待重启'
-                            : (presets[i].isDefault ? '默认' : (presets[i].isLocal ? '本地' : null))),
+                            : (presets[i].isDefault
+                                ? '默认'
+                                : (presets[i].bundled
+                                    ? '内置'
+                                    : (presets[i].isLocal ? '本地' : null)))),
                     subtitle: presets[i].isBroken ? '异常：${presets[i].broken}' : presets[i].desc,
                     selected: state.activePresetId == presets[i].id,
                     onTap: () {
-                      ctrl.setPreset(presets[i].id);
+                      final targetPreset = presets[i];
                       Navigator.of(ctx).pop();
+                      if (targetPreset.isBroken || targetPreset.pendingRestart) {
+                        showPresetDetailSheet(context, ref, targetPreset);
+                      } else {
+                        ctrl.setPreset(targetPreset.id);
+                      }
                     },
                   ),
                   if (i < presets.length - 1)

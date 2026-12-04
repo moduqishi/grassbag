@@ -25,7 +25,7 @@ import {
   readLiveSessionQueue,
 } from '../inbox-queue.js';
 import { logSuppressed } from '../diagnostics.js';
-import { ensureLiveLocalPresetsSynced } from '../preset-manager.js';
+import { ensurePresetsReady } from '../preset-manager.js';
 
 function isAttachmentWriteFailedError(err) {
   if (!err || typeof err !== 'object') return false;
@@ -384,12 +384,12 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     const preset = body.agentPreset ?? body.presetId;
     if (typeof preset === 'string' && preset) {
       createArgs.agentPreset = preset;
-      if (!['standard', 'minimal', 'ptc', 'cordis'].includes(preset)) {
-        await ensureLiveLocalPresetsSynced(ctx, ctx?.logger).catch((err) => {
-          logSuppressed(ctx?.logger, 'chat', err, { level: 'debug', detail: 'on-demand ensureLiveLocalPresetsSynced before session/create failed' });
-        });
-      }
     }
+    // Always wait once for DSH's root loader + local/bundled presets before `session/create`:
+    // 1. Even when `agentPreset` is omitted, `selectedDefault` may be a local preset (e.g. `lcs`).
+    // 2. Waiting for `loader.await()` prevents cold-start `dsh-agent-loop` `this.ownership.signal`
+    //    races when a user creates a chat within the first ~300ms after boot (0ms no-op once settled).
+    await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
 
     const created = await gateway.call('session/create', createArgs, { peer });
     const createdId = created?.sessionId ?? created?.id;

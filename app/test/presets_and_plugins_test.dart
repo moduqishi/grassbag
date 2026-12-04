@@ -9,12 +9,26 @@ import 'package:grassbag/ui/features/plugins_center_page.dart';
 import 'package:grassbag/ui/features/presets_manager_page.dart';
 
 class _TestAppController extends GrassBagController {
-  _TestAppController(GrassBagAppState Function(GrassBagAppState base) configure) : super() {
+  _TestAppController(
+    GrassBagAppState Function(GrassBagAppState base) configure, {
+    this.presetDetailResult,
+  }) : super() {
     state = configure(state);
   }
 
+  final PresetDetail? presetDetailResult;
+  final List<String> setPresetCalls = [];
+
   @override
   Future<void> refreshPresets({bool silent = true}) async {}
+
+  @override
+  Future<PresetDetail?> readPresetDetail(String presetId) async => presetDetailResult;
+
+  @override
+  Future<void> setPreset(String presetId, {bool alsoSetDefault = true}) async {
+    setPresetCalls.add(presetId);
+  }
 
   @override
   Future<void> refreshPluginsAndCordis({bool silent = false}) async {}
@@ -32,12 +46,13 @@ class _TestAppController extends GrassBagController {
 
 Widget _wrapWithState(
   GrassBagAppState Function(GrassBagAppState base) configure,
-  Widget child,
-) {
+  Widget child, {
+  PresetDetail? presetDetailResult,
+}) {
   final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light);
   return ProviderScope(
     overrides: [
-      appProvider.overrideWith((_) => _TestAppController(configure)),
+      appProvider.overrideWith((_) => _TestAppController(configure, presetDetailResult: presetDetailResult)),
     ],
     child: MaterialApp(
       theme: tokens.toMaterialTheme(),
@@ -142,6 +157,44 @@ void main() {
     expect(find.textContaining('1 个内置'), findsOneWidget);
     // Bundled presets must not be counted as user-imported local presets.
     expect(find.text('还没有本地预设'), findsOneWidget);
+  });
+
+  testWidgets('Preset detail sheet shows retry banner on null detail and blocks edit/select when broken', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _wrapWithState(
+        (base) => base.copyWith(
+          glassTier: GrassBagGlassTier.solid,
+          connectionPhase: ConnectionPhase.connected,
+          activePresetId: 'standard',
+          presets: const [
+            PresetOption(
+              id: 'lcs',
+              name: '小码酱',
+              desc: '故障测试',
+              source: 'local',
+              managedByGrassbag: true,
+              editable: true,
+              removable: true,
+              broken: 'workflow-ptc: waiting for ptcRuntime',
+            ),
+          ],
+        ),
+        const PresetsManagerPage(),
+        presetDetailResult: null,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('小码酱'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('预设完整配置读取失败'), findsOneWidget);
+    expect(find.text('重试'), findsOneWidget);
+    expect(find.text('预设存在加载异常（暂不可切换）'), findsOneWidget);
+    // Must NEVER show "编辑" when detail is null (otherwise opening edit sheet would open "新建").
+    expect(find.text('编辑'), findsNothing);
   });
 
   testWidgets('PluginsCenterPage fixes third-party toggle lock, hides core bundles, and opens PluginDetailPage with UI launcher', (

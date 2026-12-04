@@ -21,6 +21,7 @@ export const REQUIRED_TARBALL_ENTRIES = [
   'package/lib/preset-manager.js',
   'package/presets/xiaomajiang/package.json',
   'package/presets/xiaomajiang/cordis.patch.yml',
+  'package/presets/xiaomajiang/preset.definition.json',
   'package/presets/xiaomajiang/prompt-inject.md',
   'package/locale/zh.json',
   'package/locale/en.json',

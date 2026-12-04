@@ -303,6 +303,48 @@ export function getBundledPresetsDir() {
   }
 }
 
+function resolvePresetJsExprSentinels(node) {
+  if (Array.isArray(node)) return node.map(resolvePresetJsExprSentinels);
+  if (node && typeof node === 'object') {
+    const keys = Object.keys(node);
+    if (keys.length === 1 && keys[0] === '__jsExpr' && typeof node.__jsExpr === 'string') {
+      return evaluateSafeCordisJsExpr(node.__jsExpr);
+    }
+    const out = {};
+    for (const key of keys) out[key] = resolvePresetJsExprSentinels(node[key]);
+    return out;
+  }
+  return node;
+}
+
+/**
+ * Load the precompiled live-registration definition (`preset.definition.json`) shipped next to a
+ * bundled preset. It must match the current `cordis.patch.yml` hash; on mismatch we ignore it and
+ * let `js-yaml` (when available) parse the YAML instead, so a stale sidecar can never register a
+ * preset that differs from what is written to disk.
+ */
+async function readBundledPresetDefinition(dir, contentHash, logger = null) {
+  const defPath = join(dir, 'preset.definition.json');
+  if (!existsSync(defPath)) return null;
+  try {
+    const payload = JSON.parse(await readFile(defPath, 'utf8'));
+    if (!payload || payload.schemaVersion !== 1 || !payload.definition) return null;
+    if (String(payload.sourceSha256 || '') !== contentHash) {
+      logSuppressed(logger, 'preset-manager', new Error('sidecar hash mismatch'), {
+        level: 'warn',
+        detail: `bundled preset definition for ${dir} is out of sync with cordis.patch.yml`,
+      });
+      return null;
+    }
+    const definition = resolvePresetJsExprSentinels(payload.definition);
+    if (!definition || typeof definition.id !== 'string' || !Array.isArray(definition.plugins)) return null;
+    return definition;
+  } catch (err) {
+    logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: `failed to read ${defPath}` });
+    return null;
+  }
+}
+
 export async function listBundledPresets(logger = null) {
   const root = getBundledPresetsDir();
   if (!root || !existsSync(root)) return [];
@@ -327,6 +369,7 @@ export async function listBundledPresets(logger = null) {
       const patchPath = join(dir, patchRel);
       if (!existsSync(patchPath)) continue;
       const patchYaml = await readFile(patchPath, 'utf8');
+      const contentHash = sha256OfText(patchYaml);
       const meta = parsePresetYamlMeta(patchYaml);
       const id = sanitizePresetId(seed.id || meta.id || d.name);
       result.push({
@@ -339,7 +382,8 @@ export async function listBundledPresets(logger = null) {
         setAsDefault: seed.setAsDefault === true,
         origin: String(seed.bundledFrom || d.name),
         patchYaml,
-        contentHash: sha256OfText(patchYaml),
+        contentHash,
+        definition: await readBundledPresetDefinition(dir, contentHash, logger),
       });
     } catch (err) {
       logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `failed to read bundled preset ${d.name}` });
@@ -480,6 +524,7 @@ async function seedBundledPresets({ ctx, gateway = null, hub = null, peer = null
         name: bundled.name,
         description: bundled.description,
         patchYaml: bundled.patchYaml,
+        liveDefinition: bundled.definition,
         extraFiles: await readBundledExtraFiles(bundled.dir, logger),
         importMeta: {
           format: 'bundled',
@@ -574,6 +619,7 @@ export async function markBundledPresetRemoved({ ctx, presetId, logger = null })
 let cachedJsYaml = undefined;
 
 function loadJsYaml(ctx) {
+  if (process.env.GB_JS_YAML_DISABLED === '1') return null;
   if (cachedJsYaml !== undefined) return cachedJsYaml;
   const bases = [];
   const ownerBase = safeGetCtxService(ctx, 'agentPresets')?.owner?.baseUrl;
@@ -696,12 +742,14 @@ export async function disposeAllLiveLocalPresets() {
   }
 }
 
-export async function registerLocalPresetLive(ctx, presetId, patchYaml, logger = null) {
+export async function registerLocalPresetLive(ctx, presetId, patchYaml, logger = null, precomputedDefinition = null) {
   const agentPresets = safeGetCtxService(ctx, 'agentPresets');
   if (!agentPresets || typeof agentPresets.register !== 'function') {
     return { registered: false, reason: 'service-unavailable' };
   }
-  const definition = parsePresetDefinitionForLiveRegister(patchYaml, ctx);
+  const definition = precomputedDefinition
+    ? structuredClone(precomputedDefinition)
+    : parsePresetDefinitionForLiveRegister(patchYaml, ctx);
   if (!definition) {
     return { registered: false, reason: 'parse-unavailable' };
   }
@@ -1606,6 +1654,7 @@ async function materializeAndInstallPreset({
   name,
   description,
   patchYaml,
+  liveDefinition = null,
   extraFiles = [],
   importMeta = {},
   setAsDefault = false,
@@ -1661,7 +1710,7 @@ async function materializeAndInstallPreset({
 
   // 1) Fast, offline, zero-restart live registration via Cordis `agentPresets.register`
   const effectiveBundleName = bundleName || bundleNameForPresetId(presetId);
-  const liveReg = await registerLocalPresetLive(ctx, presetId, patchYaml, logger);
+  const liveReg = await registerLocalPresetLive(ctx, presetId, patchYaml, logger, liveDefinition);
 
   // 2) Fallback: install bundle via DSH `pluginManager/installBundle` when live registration is unavailable
   let installResult = null;

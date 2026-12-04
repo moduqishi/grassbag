@@ -7,6 +7,7 @@
 |---|---|
 | `cordis.patch.yml` | 预设定义（22 项插件表 + persona prefix），即导出包的 `preset-lcs.insert.yml` 原文 |
 | `prompt-inject.md` | 人设原文，仅作人读副本；真正生效的是 `cordis.patch.yml` 里的 persona `prefix` |
+| `preset.definition.json` | 预编译的 live 注册定义（含 `!!js` 表达式哨兵），由 `scripts/build-bundled-preset-definition.mjs` 生成；用于在没有 `js-yaml` 的宿主上也能直接热注册 |
 | `package.json` | 内置种子元数据（`grassbagPreset.bundled` / `bundledRev`） |
 
 ## 装载方式
@@ -25,5 +26,12 @@
 
 ## 更新内置预设
 
-改完 `cordis.patch.yml` 后同步递增 `package.json` 里的 `bundledRev`，
-再重新打包 `gbridge.gbag` / `dsh-gbridge.tgz`，老设备启动时即会自动升级。
+改完 `cordis.patch.yml` 后：
+
+```bash
+node scripts/build-bundled-preset-definition.mjs xiaomajiang   # 重新生成 preset.definition.json
+```
+
+再同步递增 `package.json` 里的 `bundledRev`，重新打包 `gbridge.gbag` / `dsh-gbridge.tgz`，
+老设备启动时即会自动升级。侧车文件带 `sourceSha256`，与 `cordis.patch.yml` 不一致时会被忽略并回退到
+`js-yaml` 解析，避免注册了与磁盘内容不符的预设。

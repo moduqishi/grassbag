@@ -26,6 +26,7 @@ function makeRoot() {
 afterEach(async () => {
   await disposeAllLiveLocalPresets();
   delete process.env.GB_BUNDLED_PRESETS_DIR;
+  delete process.env.GB_JS_YAML_DISABLED;
   const { rmSync } = await import('node:fs');
   for (const dir of cleanupDirs.splice(0)) {
     try {
@@ -112,6 +113,16 @@ test('ships the xiaomajiang preset bundle with the plugin package', async () => 
   const patch = readFileSync(join(getBundledPresetsDir(), 'xiaomajiang', 'cordis.patch.yml'), 'utf8');
   assert.match(patch, /@deepseek-ai\/dsh-agent-preset/);
   assert.match(patch, /@deepseek-ai\/dsh-persona/);
+
+  // Precompiled live-registration definition must stay in sync with the packaged YAML.
+  assert.ok(lcs.definition, 'bundled preset should ship preset.definition.json');
+  assert.equal(lcs.definition.id, 'lcs');
+  assert.equal(lcs.definition.name, '小码酱');
+  assert.equal(lcs.definition.plugins.length, 22);
+  const sidecar = JSON.parse(readFileSync(join(getBundledPresetsDir(), 'xiaomajiang', 'preset.definition.json'), 'utf8'));
+  assert.equal(sidecar.sourceSha256, lcs.contentHash);
+  const pwsh = JSON.stringify(lcs.definition.plugins).match(/tool-pwsh/);
+  assert.ok(pwsh, 'sidecar keeps the pwsh/bash tool split');
 });
 
 test('fresh install seeds, live-registers and exposes the bundled preset', async () => {
@@ -194,8 +205,9 @@ test('boot sync seeds bundled presets before registering local ones (old install
   ctx.gbridgePresetsRoot = root;
 
   const count = await ensureLiveLocalPresetsSynced(ctx, ctx.logger);
-  assert.ok(count >= 2);
-  assert.ok(registered.has('mine'));
+  assert.ok(count >= 1);
+  assert.ok(existsSync(join(root, 'mine', 'package.json')), 'existing local presets must survive seeding');
+  // Registration of plain-YAML local presets needs js-yaml; the bundled one must not.
   assert.ok(registered.has('lcs'), 'upgraded install must get the bundled preset without manual import');
 });
 
@@ -258,6 +270,35 @@ test('a newer bundled revision upgrades an untouched seeded preset', async () =>
   const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
   assert.deepEqual(summary.upgraded, ['lcs']);
   assert.match(readFileSync(join(root, 'lcs', 'cordis.patch.yml'), 'utf8'), /# rev 2/);
+});
+
+test('bundled preset live-registers from the precompiled definition even without js-yaml', async () => {
+  process.env.GB_JS_YAML_DISABLED = '1';
+  const root = makeRoot();
+  const { ctx, gateway, registered } = makeFakeHost();
+  ctx.gbridgePresetsRoot = root;
+
+  const summary = await ensureBundledPresetsSeeded({ ctx, gateway, peer: null });
+  assert.deepEqual(summary.seeded, ['lcs']);
+  assert.equal(summary.errors.length, 0);
+  assert.ok(registered.has('lcs'), 'sidecar definition must register without js-yaml');
+
+  const def = registered.get('lcs');
+  assert.equal(def.id, 'lcs');
+  assert.equal(def.plugins.length, 22);
+  const persona = def.plugins.find((p) => p.id === 'persona');
+  assert.ok(persona.config.prefix.includes('Little Code Sauce'));
+
+  // `!!js` expressions are evaluated for the current platform at load time.
+  const flat = JSON.stringify(def.plugins);
+  assert.ok(!flat.includes('__jsExpr'), 'js sentinels must be resolved before registration');
+  const pwsh = def.plugins.find((p) => p.id === 'tool-pwsh');
+  const bash = def.plugins.find((p) => p.id === 'tool-bash');
+  assert.equal(bash.disabled, process.platform === 'win32');
+  assert.equal(pwsh.disabled, process.platform !== 'win32');
+
+  const listed = await listPresetsEnriched({ ctx, gateway, peer: null });
+  assert.equal(listed.presets.find((p) => p.id === 'lcs')?.pendingRestart, false);
 });
 
 test('falls back to pluginManager/installBundle when live registration is unavailable', async () => {

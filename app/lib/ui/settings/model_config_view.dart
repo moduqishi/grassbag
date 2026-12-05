@@ -129,9 +129,17 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
 
   Future<void> _refreshCatalog() async {
     if (_refreshing) return;
+    final ctrl = ref.read(appProvider.notifier);
+    if (!ref.read(appProvider).isDshConnected) {
+      ctrl.showToast('当前未连接主机，无法刷新模型目录', tone: ToastTone.warn);
+      return;
+    }
     setState(() => _refreshing = true);
     try {
-      await ref.read(appProvider.notifier).refreshModelCatalog();
+      await ctrl.refreshModelCatalog();
+      if (mounted) {
+        ctrl.showToast('已刷新模型与渠道目录', tone: ToastTone.ok);
+      }
     } finally {
       if (mounted) setState(() => _refreshing = false);
     }
@@ -602,6 +610,14 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
   }) {
     final presets = _quickPresets(t);
     final pq = _providerSearch.trim().toLowerCase();
+    final matchedConfigured = pq.isEmpty
+        ? configured
+        : configured
+            .where((p) =>
+                p.name.toLowerCase().contains(pq) ||
+                p.id.toLowerCase().contains(pq) ||
+                p.envRef.toLowerCase().contains(pq))
+            .toList(growable: false);
     final filteredUnconfigured = pq.isEmpty
         ? unconfigured
         : unconfigured
@@ -615,13 +631,15 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // A. Configured / Active Providers (Always right at top!)
-        if (configured.isNotEmpty) ...[
+        if (matchedConfigured.isNotEmpty) ...[
           GrassBagGroupedSection(
-            header: '已启用渠道 (${configured.length})',
+            header: pq.isEmpty
+                ? '已启用渠道 (${configured.length})'
+                : '已启用渠道匹配 (${matchedConfigured.length})',
             footer: '点击任意渠道即可直接修改 API Key、接口地址 (Base URL) 及自定义模型列表，保存后自动刷新。',
             dividerIndent: 60,
             children: [
-              for (final p in configured)
+              for (final p in matchedConfigured)
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(
                     icon: p.id == 'deepseek-official' || p.id == 'deepseek-account'
@@ -858,7 +876,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                   subtitle: const Text('按名称搜索 Groq、Mistral、xAI、SiliconFlow、Bedrock 等'),
                   trailing: AnimatedRotation(
                     turns: _showAllBuiltin ? 0.5 : 0.0,
-                    duration: const Duration(milliseconds: 180),
+                    duration: GrassBagMotion.duration(context, GrassBagMotion.disclosureDuration),
                     curve: Curves.easeOutCubic,
                     child: Icon(
                       CupertinoIcons.chevron_down,
@@ -868,10 +886,8 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                   ),
                   onTap: () => setState(() => _showAllBuiltin = !_showAllBuiltin),
                 ),
-                AnimatedSize(
-                  duration: const Duration(milliseconds: 200),
-                  curve: Curves.easeOutCubic,
-                  alignment: Alignment.topCenter,
+                GrassBagSmoothDisclosure(
+                  expanded: _showAllBuiltin,
                   child: _showAllBuiltin
                       ? Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1051,7 +1067,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                   subtitle: Text('${llmNamespaces.length} 个底层配置模块 · 超时、兼容性开关与源码'),
                   trailing: AnimatedRotation(
                     turns: _showRawSchemas ? 0.5 : 0.0,
-                    duration: const Duration(milliseconds: 180),
+                    duration: GrassBagMotion.duration(context, GrassBagMotion.disclosureDuration),
                     curve: Curves.easeOutCubic,
                     child: Icon(
                       CupertinoIcons.chevron_down,
@@ -1061,10 +1077,8 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                   ),
                   onTap: () => setState(() => _showRawSchemas = !_showRawSchemas),
                 ),
-                AnimatedSize(
-                  duration: const Duration(milliseconds: 200),
-                  curve: Curves.easeOutCubic,
-                  alignment: Alignment.topCenter,
+                GrassBagSmoothDisclosure(
+                  expanded: _showRawSchemas,
                   child: _showRawSchemas
                       ? Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1288,68 +1302,73 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                       final ctxTag = _formatCtxWindow(m.contextWindow);
                       return GrassBagListTile(
                         contentPadding: const EdgeInsets.symmetric(horizontal: 15, vertical: 10),
-                        title: Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                m.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                                  color: selected ? t.primary : t.text,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 96),
-                              child: GrassBagFresnelGlassSurface(
-                                isPill: true,
-                                innerWell: true,
-                                tintColor: selected ? t.primarySoft : null,
-                                padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
-                                child: Text(
-                                  g.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w500,
-                                    color: selected ? t.primary : t.text3,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            if (!isRoutable) ...[
-                              const SizedBox(width: 5),
-                              GrassBagFresnelGlassSurface(
-                                isPill: true,
-                                innerWell: true,
-                                tintColor: t.warnSoft,
-                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                                child: Text(
-                                  '需配置密钥',
-                                  style: TextStyle(
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w600,
-                                    color: t.warn,
-                                  ),
-                                ),
-                              ),
-                            ] else if (ctxTag.isNotEmpty) ...[
-                              const SizedBox(width: 5),
-                              Text(ctxTag, style: TextStyle(fontSize: 10.5, color: t.text3)),
-                            ],
-                          ],
-                        ),
-                        subtitle: Text(
-                          m.description.isNotEmpty
-                              ? m.description
-                              : '${m.id}${m.supportsReasoning ? ' · 支持思考深度' : ''}${m.supportsImage ? ' · 识图' : ''}',
+                        title: Text(
+                          m.name,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                            color: selected ? t.primary : t.text,
+                          ),
+                        ),
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const SizedBox(height: 3),
+                            Wrap(
+                              spacing: 5,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(maxWidth: 120),
+                                  child: GrassBagFresnelGlassSurface(
+                                    isPill: true,
+                                    innerWell: true,
+                                    tintColor: selected ? t.primarySoft : null,
+                                    padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
+                                    child: Text(
+                                      g.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w500,
+                                        color: selected ? t.primary : t.text3,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                if (!isRoutable)
+                                  GrassBagFresnelGlassSurface(
+                                    isPill: true,
+                                    innerWell: true,
+                                    tintColor: t.warnSoft,
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                    child: Text(
+                                      '需配置密钥',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.warn,
+                                      ),
+                                    ),
+                                  )
+                                else if (ctxTag.isNotEmpty)
+                                  Text(ctxTag, style: TextStyle(fontSize: 10.5, color: t.text3)),
+                              ],
+                            ),
+                            const SizedBox(height: 2.5),
+                            Text(
+                              m.description.isNotEmpty
+                                  ? m.description
+                                  : '${m.id}${m.supportsReasoning ? ' · 支持思考深度' : ''}${m.supportsImage ? ' · 识图' : ''}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
                         ),
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -1383,7 +1402,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                         ),
                         onTap: () {
                           if (!isRoutable) {
-                            if (g.id == 'deepseek-account' || g.id == 'deepseek-official') {
+                            if (g.id == 'deepseek-account') {
                               unawaited(launchDeepSeekSignInFlow(context, ref));
                             } else {
                               final targetCred = cred;
@@ -1519,6 +1538,7 @@ void showVisualProviderEditorSheet(
           : '密钥加密写入宿主机凭据库，修改保存后自动刷新模型目录',
       expandable: true,
       scrollableBody: false,
+      shrinkWrapBody: true,
       onWillDismiss: () async {
         if (!dirtyNotifier.value) return true;
         if (!context.mounted) return true;
@@ -1650,7 +1670,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
       label: 'OpenAI 中转',
       name: '我的 OpenAI 中转',
       protocol: 'openai-completions',
-      baseUrl: 'https://api.openai.com/v1',
+      baseUrl: '',
       sampleModel: 'gpt-4.1',
     ),
     (
@@ -1671,7 +1691,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
       label: 'Claude 中转',
       name: '我的 Claude 中转',
       protocol: 'anthropic-messages',
-      baseUrl: 'https://api.anthropic.com',
+      baseUrl: '',
       sampleModel: 'claude-sonnet-4-5',
     ),
     (
@@ -1685,7 +1705,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
       label: 'Gemini 兼容',
       name: 'Gemini 中转',
       protocol: 'openai-completions',
-      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      baseUrl: '',
       sampleModel: 'gemini-2.5-pro',
     ),
   ];
@@ -1706,9 +1726,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
       _baseUrlCtrl.text = tpl.baseUrl;
       _protocol = tpl.protocol;
       _protocolManuallyPicked = true;
-      // Collapse protocol/Base URL into a compact summary once a template prefills them,
-      // keeping API Key + Test + Sticky Save immediately visible above the fold!
-      _showEndpointSettings = false;
+      // Keep endpoint settings expanded for relay templates with user-supplied URLs so users
+      // never accidentally leak relay API keys to an official endpoint!
+      _showEndpointSettings = tpl.baseUrl.isEmpty;
       final curModel = _newModelIdCtrl.text.trim();
       if (curModel.isEmpty || curModel == _lastTplModel) {
         _newModelIdCtrl.text = tpl.sampleModel;
@@ -1771,6 +1791,32 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
       _probeSuccessMsg = null;
     });
     final pid = _derivedProviderId();
+    final existingCred = ref
+        .read(appProvider)
+        .providerCredentials
+        .where((p) => p.id == widget.providerId)
+        .firstOrNull;
+    final alreadyHasKey = !widget.isCustomNew &&
+        (existingCred?.configured ?? false) &&
+        existingCred?.maskedKey != '免密钥端点';
+    final typedKey = _apiKeyCtrl.text.trim();
+    final initialNormUrl = widget.initialBaseUrl.trim().isEmpty
+        ? ''
+        : _normalizeRelayBaseUrl(widget.initialBaseUrl.trim());
+    final baseUrlChanged =
+        initialNormUrl.isNotEmpty && baseUrl.toLowerCase() != initialNormUrl.toLowerCase();
+    // Avoid HTTP 403 credential_base_url_mismatch on gbridge: never send stored apiKeyEnv for
+    // brand-new keyless endpoints (Ollama/vLLM) or when Base URL changed without re-entering key!
+    if (alreadyHasKey && typedKey.isEmpty && baseUrlChanged) {
+      setState(() {
+        _testingConnection = false;
+        _discovering = false;
+        _errorMsg = '修改 API 地址后请重新填入 API Key 再测试连通，或先保存配置';
+      });
+      return;
+    }
+    final canResolveStoredEnv =
+        !widget.isCustomNew && alreadyHasKey && typedKey.isEmpty && !baseUrlChanged;
     List<Map<String, dynamic>> discovered = const [];
     String? discoverError;
     var discoverReachable = false;
@@ -1779,8 +1825,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             providerId: pid,
             apiProtocol: _protocol,
             baseUrl: baseUrl,
-            apiKeyValue: _apiKeyCtrl.text.trim(),
-            envRef: _derivedEnvRef(pid),
+            apiKeyValue: typedKey,
+            envRef: canResolveStoredEnv ? _derivedEnvRef(pid) : null,
             testOnly: testOnly,
           );
       discovered = res.models;
@@ -1857,8 +1903,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
               return id.isNotEmpty && !existingIds.contains(id);
             })
             .toList(growable: false);
+        final isBuiltin = !widget.isCustomNew && _isBuiltinProvider(pid);
         if (!testOnly) {
-          if (fresh.length <= 6) {
+          if (!isBuiltin && fresh.length <= 6) {
             if (fresh.isNotEmpty) {
               _models.addAll(fresh);
               _markDirty();
@@ -1872,16 +1919,14 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             _selectedDiscoveredIds.clear();
           } else {
             _discoveredPool = fresh;
-            _selectedDiscoveredIds
-              ..clear()
-              ..addAll(fresh.take(5).map((m) => m['id'].toString()));
+            _selectedDiscoveredIds.clear();
+            if (!isBuiltin) {
+              _selectedDiscoveredIds.addAll(fresh.take(5).map((m) => m['id'].toString()));
+            }
           }
-        } else if (fresh.isNotEmpty) {
-          // Retain discovered models from test-only probe so user can import them in 1 tap!
+        } else if (fresh.isNotEmpty && widget.settingsNs == 'llm-pi-ai') {
           _discoveredPool = fresh;
-          _selectedDiscoveredIds
-            ..clear()
-            ..addAll(fresh.take(5).map((m) => m['id'].toString()));
+          _selectedDiscoveredIds.clear();
         }
       }
     });
@@ -2009,6 +2054,9 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
     _modelsDevDebounce?.cancel();
     final q = query.trim();
     if (q.length < 2) {
+      if (forceFill) {
+        ref.read(appProvider.notifier).showToast('请先输入至少 2 个字符的模型 ID', tone: ToastTone.info);
+      }
       if (_modelsDevSuggestions.isNotEmpty || _modelsDevMatched != null || _modelsDevLoading) {
         setState(() {
           _modelsDevSuggestions = const [];
@@ -2047,9 +2095,18 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         _modelsDevMatched = null;
       }
     });
+    if (forceFill && matched == null) {
+      ref.read(appProvider.notifier).showToast(
+            suggestions.isEmpty
+                ? 'models.dev 未收录该模型 ID，可手动调整下方参数'
+                : '未精确匹配到该模型，可从下方候选条目点选填充',
+            tone: ToastTone.info,
+          );
+    }
   }
 
   void _applyModelsDevSpecToNewForm(ModelsDevSpec spec, {required bool overwriteId}) {
+    _markDirty();
     if (overwriteId) {
       _newModelIdCtrl.text = spec.id;
     }
@@ -2279,15 +2336,17 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         return;
       }
     }
-    if (_discoveredPool.isNotEmpty && _selectedDiscoveredIds.isNotEmpty) {
-      _commitSelectedDiscoveredModels();
-    }
+    // Never auto-commit _discoveredPool on Save — built-in providers must not silently override
+    // DSH's built-in catalog with arbitrary models merely because the user tested connectivity!
     if (_showAddModel && _newModelIdCtrl.text.trim().isNotEmpty) {
       if (!_addCustomModel()) return;
     }
     final isCustomProvider = widget.isCustomNew || !_isBuiltinProvider(pid);
     if (isCustomProvider && widget.settingsNs == 'llm-pi-ai' && _models.isEmpty) {
-      setState(() => _errorMsg = '自定义中转站请至少添加或自动拉取 1 个模型后再保存');
+      setState(() {
+        _showAddModel = true;
+        _errorMsg = '自定义中转站请至少添加或自动拉取 1 个模型后再保存';
+      });
       return;
     }
 
@@ -2524,23 +2583,20 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
           if (isPiAi) ...[
             Text('接口协议', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: t.text2)),
             const SizedBox(height: 6),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final proto in _kApiProtocols)
-                  _FilterPill(
-                    label: proto.$2,
-                    active: _protocol == proto.$1,
-                    onTap: () {
-                      setState(() {
-                        _protocol = proto.$1;
-                        _protocolManuallyPicked = true;
-                      });
-                      _markDirty();
-                    },
-                  ),
-              ],
+            GrassBagSegmentedControl(
+              labels: [for (final proto in _kApiProtocols) proto.$2],
+              selectedIndex: _kApiProtocols
+                  .indexWhere((p) => p.$1 == _protocol)
+                  .clamp(0, _kApiProtocols.length - 1),
+              tier: tier,
+              height: 36,
+              onSelected: (idx) {
+                setState(() {
+                  _protocol = _kApiProtocols[idx].$1;
+                  _protocolManuallyPicked = true;
+                });
+                _markDirty();
+              },
             ),
             const SizedBox(height: 10),
           ],
@@ -2578,17 +2634,18 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                 child: Text('已配置', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: t.ok)),
               ),
             const Spacer(),
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () {
-                HapticFeedback.selectionClick();
-                setState(() => _showAdvancedEnv = !_showAdvancedEnv);
-              },
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                child: Text(
-                  _showAdvancedEnv ? '隐藏密钥标识' : '密钥标识设置',
-                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: t.primary),
+            GrassBagSpringTap(
+              pressedScale: 0.94,
+              enablePointerGlow: false,
+              haptic: true,
+              onTap: () => setState(() => _showAdvancedEnv = !_showAdvancedEnv),
+              child: GrassBagHitTarget(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                  child: Text(
+                    _showAdvancedEnv ? '隐藏密钥标识' : '密钥标识设置',
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: t.primary),
+                  ),
                 ),
               ),
             ),
@@ -2607,8 +2664,10 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
           suffix: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
+              GrassBagSpringTap(
+                pressedScale: 0.92,
+                enablePointerGlow: false,
+                haptic: true,
                 onTap: () async {
                   final data = await Clipboard.getData(Clipboard.kTextPlain);
                   final pasted = data?.text?.trim() ?? '';
@@ -2620,35 +2679,35 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                   _apiKeyCtrl.text = pasted;
                   _markDirty();
                   setState(() => _errorMsg = null);
-                  HapticFeedback.selectionClick();
                   ctrl.showToast('已从剪贴板填入密钥', tone: ToastTone.ok);
                 },
-                child: Padding(
-                  padding: const EdgeInsets.only(right: 4),
-                  child: GrassBagFresnelGlassSurface(
-                    borderRadius: 8,
-                    innerWell: true,
-                    interactive: true,
-                    tintColor: t.primarySoft,
-                    padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 3.5),
-                    child: Text(
-                      '粘贴',
-                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.primary),
+                child: GrassBagHitTarget(
+                  child: Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: GrassBagFresnelGlassSurface(
+                      borderRadius: 8,
+                      innerWell: true,
+                      interactive: true,
+                      tintColor: t.primarySoft,
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      child: Text(
+                        '粘贴',
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.primary),
+                      ),
                     ),
                   ),
                 ),
               ),
               Tooltip(
                 message: _obscureKey ? '显示密钥' : '隐藏密钥',
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () {
-                    HapticFeedback.selectionClick();
-                    setState(() => _obscureKey = !_obscureKey);
-                  },
+                child: GrassBagSpringTap(
+                  pressedScale: 0.88,
+                  enablePointerGlow: false,
+                  haptic: true,
+                  onTap: () => setState(() => _obscureKey = !_obscureKey),
                   child: SizedBox(
-                    width: 36,
-                    height: 36,
+                    width: 44,
+                    height: 44,
                     child: Center(
                       child: Icon(
                         _obscureKey ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
@@ -2770,7 +2829,24 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
           ),
         ],
 
-        // 5b. Single clear Test & Fetch button + Visual Custom Models List (zero duplicate "测试连通"!)
+        // 5b. Connectivity test for non-pi-ai providers (e.g. DeepSeek Official / custom proxy)
+        if (!isPiAi && state.connectionPhase == ConnectionPhase.connected) ...[
+          const SizedBox(height: 12),
+          GrassBagSecondaryGlassButton(
+            label: _testingConnection ? '正在测试连通性…' : '测试连通',
+            icon: CupertinoIcons.checkmark_shield,
+            height: 40,
+            tier: tier,
+            insideGlass: true,
+            accentForeground: true,
+            enabled: !_discovering && !_testingConnection && !_saving,
+            onTap: (_discovering || _testingConnection || _saving)
+                ? null
+                : () => _discoverModels(testOnly: true),
+          ),
+        ],
+
+        // 5c. Single clear Test & Fetch button + Visual Custom Models List
         if (isPiAi) ...[
           const SizedBox(height: 12),
           if (state.connectionPhase == ConnectionPhase.connected) ...[
@@ -2884,46 +2960,51 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Row(
-                                      children: [
-                                        Flexible(
-                                          child: Text(
-                                            mname,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                              fontSize: 13,
-                                              fontWeight: FontWeight.w600,
-                                              color: isDefault ? t.primary : t.text,
-                                            ),
-                                          ),
-                                        ),
-                                        if (ctxLabel.isNotEmpty) ...[
-                                          const SizedBox(width: 5),
-                                          Text(
-                                            maxTokLabel.isNotEmpty ? '$ctxLabel / $maxTokLabel' : ctxLabel,
-                                            style: TextStyle(fontSize: 10.5, color: t.text3),
-                                          ),
-                                        ],
-                                        if (hasReasoning) ...[
-                                          const SizedBox(width: 5),
-                                          Text(
-                                            '思考',
-                                            style: TextStyle(
-                                              fontSize: 10,
-                                              fontWeight: FontWeight.w600,
-                                              color: t.primary,
-                                            ),
-                                          ),
-                                        ],
-                                      ],
+                                    Text(
+                                      mname,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                        color: isDefault ? t.primary : t.text,
+                                      ),
                                     ),
-                                    if (mname != mid)
-                                      Text(
-                                        mid,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: t.text3),
+                                    if (ctxLabel.isNotEmpty || hasReasoning || mname != mid)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 2),
+                                        child: Wrap(
+                                          spacing: 6,
+                                          runSpacing: 2,
+                                          crossAxisAlignment: WrapCrossAlignment.center,
+                                          children: [
+                                            if (mname != mid)
+                                              Text(
+                                                mid,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontFamily: 'monospace',
+                                                  fontSize: 10.5,
+                                                  color: t.text3,
+                                                ),
+                                              ),
+                                            if (ctxLabel.isNotEmpty)
+                                              Text(
+                                                maxTokLabel.isNotEmpty ? '$ctxLabel / $maxTokLabel' : ctxLabel,
+                                                style: TextStyle(fontSize: 10.5, color: t.text3),
+                                              ),
+                                            if (hasReasoning)
+                                              Text(
+                                                '思考',
+                                                style: TextStyle(
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: t.primary,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
                                       ),
                                   ],
                                 ),
@@ -3058,20 +3139,60 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Row(
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    alignment: WrapAlignment.spaceBetween,
                     children: [
-                      Expanded(
-                        child: Text(
-                          '已发现 ${_discoveredPool.length} 个远端模型（点选导入）',
-                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text),
-                        ),
+                      Text(
+                        '已发现 ${_discoveredPool.length} 个远端模型（点选导入）',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text),
                       ),
-                      GestureDetector(
-                        onTap: () => _commitSelectedDiscoveredModels(all: true),
-                        child: Text(
-                          '全部添加',
-                          style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: t.primary),
-                        ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (_selectedDiscoveredIds.isNotEmpty) ...[
+                            GestureDetector(
+                              onTap: () => setState(() => _selectedDiscoveredIds.clear()),
+                              child: Text(
+                                '清空勾选',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: t.text2,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                          ],
+                          GestureDetector(
+                            onTap: () => _commitSelectedDiscoveredModels(all: true),
+                            child: Text(
+                              '全部添加',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.primary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          GestureDetector(
+                            onTap: () => setState(() {
+                              _discoveredPool = const [];
+                              _selectedDiscoveredIds.clear();
+                            }),
+                            child: Text(
+                              '收起',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                                color: t.text3,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -3495,6 +3616,7 @@ void showModelParamsEditorSheet(
     expandable: true,
     onWillDismiss: () async {
       if (!dirty.value) return true;
+      if (!context.mounted) return true;
       return showGrassBagConfirmDialog(
         context,
         title: '放弃未保存的模型参数？',

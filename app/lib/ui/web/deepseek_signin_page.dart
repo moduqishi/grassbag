@@ -509,7 +509,10 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
                                         valueListenable: _progress,
                                         builder: (_, val, __) => AnimatedOpacity(
                                           opacity: val < 0.99 ? 1.0 : 0.0,
-                                          duration: const Duration(milliseconds: 160),
+                                          duration: GrassBagMotion.duration(
+                                            context,
+                                            const Duration(milliseconds: 160),
+                                          ),
                                           child: GrassBagProgressBar(
                                             value: val,
                                             height: 2.5,
@@ -527,7 +530,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
                   ),
                 ],
               ),
-              const GrassBagToastOverlay(bottomOffset: 24),
+              GrassBagToastOverlay(bottomOffset: 24 + MediaQuery.viewPaddingOf(context).bottom),
             ],
           ),
         ),

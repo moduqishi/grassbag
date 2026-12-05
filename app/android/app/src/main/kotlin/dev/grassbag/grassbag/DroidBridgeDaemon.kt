@@ -46,7 +46,10 @@ class DroidBridgeDaemon(
     private var pendingTtsText: String? = null
 
     fun start(): Boolean = synchronized(lifecycleLock) {
-        if (running.get()) return true
+        if (running.get() && socketFile.exists()) return true
+        if (running.get()) {
+            runCatching { stop() }
+        }
         var bindSocket: LocalSocket? = null
         return try {
             val exec = if (pool.isShutdown || pool.isTerminated) {

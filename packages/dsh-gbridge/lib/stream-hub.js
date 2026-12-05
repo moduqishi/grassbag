@@ -10,6 +10,8 @@ const DEFAULT_DURABLE_REPLAY_MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_COALESCE_MS = 16;
 const HEARTBEAT_MS = 20000;
 const MAX_CHANNELS_PER_CLIENT = 64;
+const MAX_WS_CLIENTS = 64;
+const HELLO_TIMEOUT_MS = 15_000;
 
 function estimateDeltaBytes(data) {
   if (!data || typeof data !== 'object') return 128;
@@ -20,10 +22,12 @@ function estimateDeltaBytes(data) {
   } else if (ch && typeof ch === 'object') {
     if (typeof ch.text === 'string') n += ch.text.length * 2;
     else if (typeof ch.delta === 'string') n += ch.delta.length * 2;
+    else if (typeof ch.argsDelta === 'string') n += ch.argsDelta.length * 2;
+    else if (typeof ch.arguments === 'string') n += ch.arguments.length * 2;
     else if (Array.isArray(ch.texts)) {
       for (const s of ch.texts) if (typeof s === 'string') n += s.length * 2;
     } else {
-      n += 128;
+      n += 256;
     }
   }
   return n;
@@ -165,7 +169,7 @@ export class StreamHub {
   }
 
   _scheduleHostEventReconnect(delayMs) {
-    if (this._disposed || !this.gateway?.ready) return;
+    if (this._disposed) return;
     if (this._eventsReconnectTimer) {
       clearTimeout(this._eventsReconnectTimer);
       this._eventsReconnectTimer = null;
@@ -177,16 +181,42 @@ export class StreamHub {
     this._eventsReconnectTimer.unref?.();
   }
 
+  /** Force-restart the `$events` pump when `typertGateway` or `connection` reloads in Cordis. */
+  restartHostEventPump() {
+    if (this._disposed) return;
+    if (this._eventsReconnectTimer) {
+      clearTimeout(this._eventsReconnectTimer);
+      this._eventsReconnectTimer = null;
+    }
+    if (this._eventsHealthyTimer) {
+      clearTimeout(this._eventsHealthyTimer);
+      this._eventsHealthyTimer = null;
+    }
+    if (this._eventsAbort) {
+      try { this._eventsAbort.abort(); } catch (err) { ignoreCleanupError(err); }
+      this._eventsAbort = null;
+      this._eventsPeer = null;
+      this._eventsClientId = null;
+    }
+    this._eventsRetryAttempt = 0;
+    this.startHostEventPump();
+  }
+
   /** Start background pump consuming DSH's official `$events` stream. */
   startHostEventPump() {
     if (this._disposed || this._eventsAbort) return;
-    if (!this.gateway?.ready) return;
     const nextHostEventRetryDelay = () => {
-      const steps = [80, 200, 500, 1500];
+      const steps = [80, 200, 500, 1500, 4000, 10000];
       const idx = Math.min(this._eventsRetryAttempt || 0, steps.length - 1);
       this._eventsRetryAttempt = (this._eventsRetryAttempt || 0) + 1;
-      return steps[idx];
+      const base = steps[idx];
+      const jitter = Math.round(base * (Math.random() * 0.25 - 0.1));
+      return Math.max(50, base + jitter);
     };
+    if (!this.gateway?.ready) {
+      this._scheduleHostEventReconnect(nextHostEventRetryDelay());
+      return;
+    }
     const peer = this.gateway.resolvePeer();
     if (!peer) {
       this._scheduleHostEventReconnect(nextHostEventRetryDelay());
@@ -223,10 +253,16 @@ export class StreamHub {
           this.logger?.warn?.('[gbridge] host $events pump ended:', err?.message || err);
         }
       } finally {
+        if (this._eventsHealthyTimer) {
+          clearTimeout(this._eventsHealthyTimer);
+          this._eventsHealthyTimer = null;
+        }
         const staleClientId = this._eventsClientId;
-        this._eventsClientId = null;
-        this._eventsAbort = null;
-        this._eventsPeer = null;
+        if (this._eventsAbort === abort) {
+          this._eventsClientId = null;
+          this._eventsAbort = null;
+          this._eventsPeer = null;
+        }
         if (staleClientId) {
           for (const [id, item] of [...this.pendingInteractions.entries()]) {
             if (item.gatewayClientId === staleClientId) {
@@ -235,7 +271,9 @@ export class StreamHub {
             }
           }
         }
-        this._scheduleHostEventReconnect(nextHostEventRetryDelay());
+        if (!signal.aborted && !this._disposed) {
+          this._scheduleHostEventReconnect(nextHostEventRetryDelay());
+        }
       }
     })();
   }
@@ -243,7 +281,13 @@ export class StreamHub {
   _handleHostEventFrame(frame) {
     if (!frame || typeof frame !== 'object') return;
     if (frame.type === 'ready') {
-      this._eventsRetryAttempt = 0;
+      if (this._eventsHealthyTimer) clearTimeout(this._eventsHealthyTimer);
+      // Only reset retry backoff after `$events` stays connected for >= 5s (prevents 80ms spin-loops).
+      this._eventsHealthyTimer = setTimeout(() => {
+        this._eventsHealthyTimer = null;
+        this._eventsRetryAttempt = 0;
+      }, 5000);
+      this._eventsHealthyTimer.unref?.();
       this._eventsClientId = frame.clientId || null;
       this.publish('host', 'host.ready', { home: frame.host?.home ?? null });
       return;
@@ -281,6 +325,15 @@ export class StreamHub {
         if (sid) this.sessionAlwaysAllowed.delete(String(sid));
       }
       const mapped = mapHostEmitEvent(ev, args);
+      if (typeof this.gateway?.invalidateCache === 'function') {
+        if (mapped.type === 'settings.updated') {
+          this.gateway.invalidateCache('settings/describe', 'agentPresets/list', 'permissionPresets/catalog');
+        } else if (mapped.type.startsWith('plugins.')) {
+          this.gateway.invalidateCache('pluginManager/listBundles', 'agentPresets/list', 'settings/describe');
+        } else if (mapped.type === 'presets.changed') {
+          this.gateway.invalidateCache('agentPresets/list', 'permissionPresets/catalog');
+        }
+      }
       if (mapped.type === 'session.status' && Array.isArray(args) && args.length >= 2) {
         const statusSid = args[0] != null ? String(args[0]) : null;
         if (statusSid && args[1] === true) {
@@ -511,7 +564,21 @@ export class StreamHub {
     // Avoid wasted JSON.stringify on coalesced high-rate deltas; serialize lazily only when sent directly.
     let serialized = null;
     const getSerialized = () => {
-      if (serialized === null) serialized = JSON.stringify(frame);
+      if (serialized === null) {
+        try {
+          serialized = JSON.stringify(frame);
+        } catch (err) {
+          logSuppressed(this.logger, 'stream-hub', err, { detail: `dropped non-serializable frame ${channel}/${type}` });
+          serialized = JSON.stringify({
+            op: frame.op,
+            seq: frame.seq,
+            channel: frame.channel,
+            type: frame.type,
+            ts: frame.ts,
+            data: { serializationError: true },
+          });
+        }
+      }
       return serialized;
     };
     const bytes = isDelta ? estimateDeltaBytes(data) : Buffer.byteLength(getSerialized());
@@ -574,18 +641,31 @@ export class StreamHub {
       }
     }
 
-    const MAX_CLIENT_BUFFER_BYTES = 4 * 1024 * 1024;
-    const HARD_CLIENT_BUFFER_BYTES = 8 * 1024 * 1024;
+    const nowMs = Date.now();
     for (const client of [...this.clients.values()]) {
       if (!client.welcomed || !client.channels.has(channel)) continue;
       const buffered = client.ws.socket?.writableLength ?? 0;
-      if (buffered > HARD_CLIENT_BUFFER_BYTES || (isDelta && buffered > MAX_CLIENT_BUFFER_BYTES)) {
-        // Disconnect congested slow consumer cleanly so it reconnects & resyncs instead of
-        // silently corrupting streaming text/terminal output or growing write buffers unboundedly!
+      const isUds = client.mode === 'uds';
+      const softLimit = isUds ? 16 * 1024 * 1024 : 4 * 1024 * 1024;
+      const hardLimit = isUds ? 32 * 1024 * 1024 : 8 * 1024 * 1024;
+      const graceMs = isUds ? 8_000 : 5_000;
+      if (buffered > hardLimit) {
+        // Hard OOM ceiling: send 1013 close frame cleanly (without instant terminate() that destroys the 1013 frame!)
+        // so the peer sees 1013 and `ws-server.js`'s 1000ms killer handles wedged sockets.
         try { client.ws.close(1013, 'slow consumer'); } catch (err) { ignoreCleanupError(err); }
-        try { client.ws.terminate?.(); } catch (err) { ignoreCleanupError(err); }
         this._detachClient(client);
         continue;
+      }
+      if (buffered > softLimit) {
+        if (!client.congestedSince) {
+          client.congestedSince = nowMs;
+        } else if (nowMs - client.congestedSince >= graceMs) {
+          try { client.ws.close(1013, 'slow consumer'); } catch (err) { ignoreCleanupError(err); }
+          this._detachClient(client);
+          continue;
+        }
+      } else if (client.congestedSince) {
+        client.congestedSince = 0;
       }
       if (isDelta && client.coalesceMs > 0) {
         this._enqueueDelta(client, frame);
@@ -603,6 +683,22 @@ export class StreamHub {
       try { ws.close(1001, 'gbridge reloading'); } catch (err) { ignoreCleanupError(err); }
       return null;
     }
+    if (this.clients.size >= MAX_WS_CLIENTS) {
+      // Evict oldest un-welcomed connection if at capacity; otherwise reject cleanly with 1013.
+      let evicted = false;
+      for (const existing of [...this.clients.values()]) {
+        if (!existing.welcomed) {
+          try { existing.ws.close(1008, 'handshake timeout'); } catch (err) { ignoreCleanupError(err); }
+          this._detachClient(existing);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted && this.clients.size >= MAX_WS_CLIENTS) {
+        try { ws.close(1013, 'too many clients'); } catch (err) { ignoreCleanupError(err); }
+        return null;
+      }
+    }
     const connId = randomUUID();
     const state = {
       id: connId,
@@ -615,12 +711,26 @@ export class StreamHub {
       channels: new Set(['host']),
       pendingDeltas: new Map(), // `${channel}:${type}` -> merged frame
       coalesceTimer: null,
+      helloTimer: null,
+      congestedSince: 0,
       lastAckSeq: 0,
       missedPongs: 0,
     };
     this.clients.set(connId, state);
 
+    state.helloTimer = setTimeout(() => {
+      state.helloTimer = null;
+      if (!state.welcomed && this.clients.has(connId)) {
+        try { ws.close(1008, 'hello timeout'); } catch (err) { ignoreCleanupError(err); }
+        this._detachClient(state);
+      }
+    }, HELLO_TIMEOUT_MS);
+    state.helloTimer.unref?.();
+
     ws.on('pong', () => {
+      state.missedPongs = 0;
+    });
+    ws.on('ping', () => {
       state.missedPongs = 0;
     });
 
@@ -678,8 +788,11 @@ export class StreamHub {
             }
           }
         }
+        if (client.helloTimer) {
+          clearTimeout(client.helloTimer);
+          client.helloTimer = null;
+        }
         const replayChannelSet = new Set([...client.channels, ...requestedChannels]);
-        client.welcomed = true;
         client.pairCode = typeof msg.pairCode === 'string' && msg.pairCode.trim()
           ? msg.pairCode.trim().slice(0, 64)
           : null;
@@ -765,6 +878,9 @@ export class StreamHub {
             lastDeliveredSeq = entry.seq;
           }
         }
+        // Mark client welcomed strictly AFTER `welcome` and replay frames are queued so live
+        // broadcasts can never interleave ahead of the handshake!
+        client.welcomed = true;
         // Start upstream channel pumps AFTER `welcome` is sent so any synchronous `.unavailable`
         // error frame reaches the welcomed client and never skews `welcome.currentSeq`!
         // Pass `minSnapshotSeq` on resumed reconnects so cached snapshots older than already-replayed
@@ -938,36 +1054,91 @@ export class StreamHub {
     }
 
     this.latestSnapshots.delete(channel);
-    entry = { subscribers: new Set([clientId]), abort, uplink, uplinkSeq: 0, terminalId: effectiveTermId };
+    entry = {
+      subscribers: new Set([clientId]),
+      abort,
+      uplink,
+      uplinkSeq: 0,
+      terminalId: effectiveTermId,
+      reconnectTimer: null,
+      retryAttempt: 0,
+    };
     this.upstreamStreams.set(channel, entry);
 
-    (async () => {
-      try {
-        const iterable = await this.gateway.openStream(endpoint, args, {
-          signal: abort.signal,
-          peer,
-          ...(uplink ? { uplink } : {}),
-        });
-        for await (const item of iterable) {
-          if (abort.signal.aborted || this._disposed) break;
-          this._forwardUpstreamStreamItem(prefix, effectiveTermId, channel, item);
-        }
-        if (!abort.signal.aborted && !this._disposed) {
-          this.publish(channel, `${prefix}.stream_end`, { id: effectiveTermId });
-        }
-      } catch (err) {
-        if (!abort.signal.aborted && !this._disposed) {
-          this.publish(channel, `${prefix}.stream_error`, { id: effectiveTermId, message: err?.message || String(err) });
-        }
-      } finally {
-        if (entry.releaseTimer) {
-          clearTimeout(entry.releaseTimer);
-          entry.releaseTimer = null;
-        }
-        uplink?.close?.();
-        if (this.upstreamStreams.get(channel) === entry) {
+    const runPump = (pumpPeer) => {
+      let endedUnexpectedly = false;
+      (async () => {
+        try {
+          const iterable = await this.gateway.openStream(endpoint, args, {
+            signal: entry.abort.signal,
+            peer: pumpPeer,
+            ...(entry.uplink ? { uplink: entry.uplink } : {}),
+          });
+          if (entry.abort.signal.aborted || this._disposed) {
+            try { await iterable?.[Symbol.asyncIterator]?.()?.return?.(); } catch (err) { ignoreCleanupError(err); }
+            return;
+          }
+          let receivedAny = false;
+          for await (const item of iterable) {
+            if (entry.abort.signal.aborted || this._disposed) break;
+            if (!receivedAny) {
+              receivedAny = true;
+              entry.retryAttempt = 0;
+            }
+            this._forwardUpstreamStreamItem(prefix, effectiveTermId, channel, item);
+          }
+          if (!entry.abort.signal.aborted && !this._disposed) {
+            endedUnexpectedly = true;
+            this.publish(channel, `${prefix}.stream_end`, { id: effectiveTermId });
+          }
+        } catch (err) {
+          if (!entry.abort.signal.aborted && !this._disposed) {
+            endedUnexpectedly = true;
+            this.publish(channel, `${prefix}.stream_error`, { id: effectiveTermId, message: err?.message || String(err) });
+          }
+        } finally {
+          if (this.upstreamStreams.get(channel) !== entry) return;
+          // If an upstream stream dropped unexpectedly while subscribers are still attached
+          // (e.g. Cordis service reload or peer abort), mark tornDown and auto-reconnect cleanly
+          // with a fresh peer instead of leaving clients silently deaf!
+          if (
+            endedUnexpectedly &&
+            !this._disposed &&
+            entry.subscribers.size > 0 &&
+            prefix === 'session' &&
+            entry.retryAttempt < 5 &&
+            this.gateway?.has(endpoint)
+          ) {
+            this.tornDownChannels.add(channel);
+            const backoffSteps = [200, 500, 1500, 3000, 5000];
+            const delayMs = backoffSteps[Math.min(entry.retryAttempt, backoffSteps.length - 1)];
+            entry.retryAttempt += 1;
+            entry.reconnectTimer = setTimeout(() => {
+              entry.reconnectTimer = null;
+              if (this._disposed || this.upstreamStreams.get(channel) !== entry || entry.subscribers.size === 0) {
+                return;
+              }
+              entry.abort = new AbortController();
+              const freshPeer = this.gateway?.resolvePeer?.() ?? pumpPeer;
+              runPump(freshPeer);
+            }, delayMs);
+            entry.reconnectTimer.unref?.();
+            return;
+          }
+          if (entry.releaseTimer) {
+            clearTimeout(entry.releaseTimer);
+            entry.releaseTimer = null;
+          }
+          if (entry.reconnectTimer) {
+            clearTimeout(entry.reconnectTimer);
+            entry.reconnectTimer = null;
+          }
+          entry.uplink?.close?.();
           this.upstreamStreams.delete(channel);
           this.latestSnapshots.delete(channel);
+          if (endedUnexpectedly) {
+            this.tornDownChannels.add(channel);
+          }
           if (channel.startsWith('session:')) {
             const sid = channel.slice(8);
             this.activeTurns.delete(sid);
@@ -976,8 +1147,9 @@ export class StreamHub {
             this.normalizer?.clearSessionStat(sid);
           }
         }
-      }
-    })();
+      })();
+    };
+    runPump(peer);
   }
 
   _getInboxTracker(sessionId) {
@@ -1290,6 +1462,10 @@ export class StreamHub {
     if (entry.subscribers.size === 0) {
       const teardown = () => {
         if (this.upstreamStreams.get(channel) !== entry || entry.subscribers.size > 0) return;
+        if (entry.reconnectTimer) {
+          clearTimeout(entry.reconnectTimer);
+          entry.reconnectTimer = null;
+        }
         this.upstreamStreams.delete(channel);
         this.latestSnapshots.delete(channel);
         this.tornDownChannels.add(channel);
@@ -1300,15 +1476,19 @@ export class StreamHub {
         if (channel.startsWith('session:')) {
           const sid = channel.slice(8);
           this.activeTurns.delete(sid);
+          this.activeTurnHasInput.delete(sid);
+          this.sessionInboxTrackers.delete(sid);
           this.normalizer?.clearSessionStat(sid);
         }
+        entry.uplink?.close?.();
         entry.abort.abort();
       };
-      // Generous 30s grace window for `session:` streams so mobile app switches during phone
-      // control or Wi-Fi/5G handoffs reconnect with zero-gap deltas and zero forced resyncs!
-      if (channel.startsWith('session:') && !this._disposed) {
+      // Generous 30s grace window for `session:` streams (and 10s for interactive `terminal:` PTYs)
+      // so brief mobile app switches or Wi-Fi/5G handoffs reconnect with zero-gap replay!
+      if (!this._disposed && (channel.startsWith('session:') || channel.startsWith('terminal:'))) {
         if (entry.releaseTimer) clearTimeout(entry.releaseTimer);
-        entry.releaseTimer = setTimeout(teardown, 30000);
+        const graceMs = channel.startsWith('session:') ? 30_000 : 10_000;
+        entry.releaseTimer = setTimeout(teardown, graceMs);
         entry.releaseTimer.unref?.();
       } else {
         teardown();
@@ -1396,6 +1576,7 @@ export class StreamHub {
   _detachClient(client) {
     if (!this.clients.delete(client.id)) return;
     if (client.coalesceTimer) clearTimeout(client.coalesceTimer);
+    if (client.helloTimer) clearTimeout(client.helloTimer);
     for (const ch of client.channels) {
       this._releaseUpstreamStream(ch, client.id);
     }
@@ -1404,7 +1585,10 @@ export class StreamHub {
 
   _sendHeartbeats() {
     for (const client of [...this.clients.values()]) {
-      if (client.ws.closed) continue;
+      if (client.ws.closed) {
+        this._detachClient(client);
+        continue;
+      }
       // Allow up to 4 missed pings (80s) so backgrounded mobile clients waiting on phone-control
       // confirmation cards or brief OEM timer coalescing are never dropped mid-turn.
       if (client.missedPongs >= 4) {
@@ -1424,9 +1608,15 @@ export class StreamHub {
       clearTimeout(this._eventsReconnectTimer);
       this._eventsReconnectTimer = null;
     }
+    if (this._eventsHealthyTimer) {
+      clearTimeout(this._eventsHealthyTimer);
+      this._eventsHealthyTimer = null;
+    }
     if (this._eventsAbort) this._eventsAbort.abort();
     for (const entry of this.upstreamStreams.values()) {
       if (entry.releaseTimer) clearTimeout(entry.releaseTimer);
+      if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
+      entry.uplink?.close?.();
       entry.abort.abort();
     }
     for (const t of this.pendingTurnEndTimers.values()) clearTimeout(t);

@@ -1,5 +1,7 @@
 import { createServer } from 'node:http';
+import { connect as netConnect } from 'node:net';
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -30,27 +32,38 @@ import {
 } from './domains/chat.js';
 import { registerWorkspaceDomain } from './domains/workspace.js';
 import { registerSystemDomain } from './domains/system.js';
-import {
-  disposeAllLiveLocalPresets,
-  ensureLiveLocalPresetsSynced,
-  ensurePresetsReady,
-  exportAllPresetsZip,
-  exportPresetYaml,
-  exportPresetZip,
-  importPresetPackage,
-  listPresetsEnriched,
-} from './preset-manager.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
+
+let presetManagerModulePromise = null;
+function loadPresetManager() {
+  if (!presetManagerModulePromise) {
+    presetManagerModulePromise = import('./preset-manager.js').catch((err) => {
+      presetManagerModulePromise = null;
+      throw err;
+    });
+  }
+  return presetManagerModulePromise;
+}
 
 let pairingUiModulePromise = null;
 function loadPairingUi() {
-  if (!pairingUiModulePromise) pairingUiModulePromise = import('./pairing-ui.js');
+  if (!pairingUiModulePromise) {
+    pairingUiModulePromise = import('./pairing-ui.js').catch((err) => {
+      pairingUiModulePromise = null;
+      throw err;
+    });
+  }
   return pairingUiModulePromise;
 }
 
 let mdnsModulePromise = null;
 function loadMdnsModule() {
-  if (!mdnsModulePromise) mdnsModulePromise = import('./mdns.js');
+  if (!mdnsModulePromise) {
+    mdnsModulePromise = import('./mdns.js').catch((err) => {
+      mdnsModulePromise = null;
+      throw err;
+    });
+  }
   return mdnsModulePromise;
 }
 
@@ -66,9 +79,11 @@ const PKG_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.me
 // Latch Android container secrets once in module-private memory before scrubbing `process.env`.
 // Prefer one-time `0600` `GBRIDGE_SECRETS_FILE` (unlinked immediately after read) so `/proc/<pid>/environ`
 // never exposes privileged bearer tokens to same-UID child/terminal processes.
+const SECRETS_GLOBAL_SYM = Symbol.for('grassbag.gbridge.secrets');
 const latchedAndroidEnv = (() => {
-  let token = process.env.GBRIDGE_TOKEN || undefined;
-  let phoneToken = process.env.GBRIDGE_PHONE_TOKEN || undefined;
+  const cached = globalThis[SECRETS_GLOBAL_SYM];
+  let token = process.env.GBRIDGE_TOKEN || cached?.token || undefined;
+  let phoneToken = process.env.GBRIDGE_PHONE_TOKEN || cached?.phoneToken || undefined;
   const secretsFile = process.env.GBRIDGE_SECRETS_FILE || undefined;
   if (secretsFile) {
     try {
@@ -82,14 +97,25 @@ const latchedAndroidEnv = (() => {
     try { unlinkSync(secretsFile); } catch (err) { ignoreCleanupError(err); }
     delete process.env.GBRIDGE_SECRETS_FILE;
   }
-  return {
+  const env = {
     token,
-    unixSocket: process.env.GBRIDGE_UNIX_SOCKET || undefined,
-    phoneSocket: process.env.GBRIDGE_PHONE_SOCKET || undefined,
+    unixSocket: process.env.GBRIDGE_UNIX_SOCKET || cached?.unixSocket || undefined,
+    phoneSocket: process.env.GBRIDGE_PHONE_SOCKET || cached?.phoneSocket || undefined,
     phoneToken,
-    pidFile: process.env.GBRIDGE_PID_FILE || undefined,
-    isLocalAndroid: process.env.GBRIDGE_LOCAL_ANDROID === '1',
+    pidFile: process.env.GBRIDGE_PID_FILE || cached?.pidFile || undefined,
+    isLocalAndroid: process.env.GBRIDGE_LOCAL_ANDROID === '1' || Boolean(cached?.isLocalAndroid),
   };
+  try {
+    Object.defineProperty(globalThis, SECRETS_GLOBAL_SYM, {
+      value: Object.freeze({ ...env }),
+      enumerable: false,
+      configurable: true,
+      writable: false,
+    });
+  } catch (err) {
+    ignoreCleanupError(err);
+  }
+  return env;
 })();
 if (latchedAndroidEnv.unixSocket) {
   delete process.env.GBRIDGE_TOKEN;
@@ -378,8 +404,8 @@ export function startLanBridgeListener(core, {
 
   const server = createServer((req, res) => {
     if (entry.core?.hub?._disposed) {
-      res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'retry-after': '1' });
-      res.end(JSON.stringify({ error: { code: 'gbridge/reloading', message: 'bridge reloading, retry shortly', retryable: true } }));
+      applyLoopbackCors(req, res);
+      sendError(res, new GbridgeError(503, 'gbridge/reloading', 'bridge reloading, retry shortly', { retryable: true }));
       return;
     }
     let parsedUrl;
@@ -539,6 +565,16 @@ export function startLanBridgeListener(core, {
     sendError(res, new GbridgeError(404, 'gbridge/route_not_found', `unknown LAN route ${rawPath}`));
   });
 
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+  server.requestTimeout = 300_000;
+  server.on('clientError', (err, socket) => {
+    if (err?.code !== 'ECONNRESET' && socket?.writable) {
+      try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch (endErr) { ignoreCleanupError(endErr); }
+    }
+    try { socket?.destroy?.(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+  });
+
   server.on('upgrade', (req, socket, head) => {
     try {
       if (entry.core?.hub?._disposed) {
@@ -675,7 +711,11 @@ export function createGbridgeCore(ctx, options = {}) {
   const hub = new StreamHub({ bootId, gateway, normalizer, logger, ctx });
   const sdui = new SduiRegistry();
   let legacyRepairPromise = null;
+  let triggerLegacyRepairNow = null;
   const waitForLegacyImageRepair = async (timeoutMs = 2000) => {
+    if (!legacyRepairPromise && typeof triggerLegacyRepairNow === 'function') {
+      triggerLegacyRepairNow();
+    }
     if (!legacyRepairPromise) return;
     let timer;
     try {
@@ -802,11 +842,31 @@ export function createGbridgeCore(ctx, options = {}) {
 
   const myPidGen = ++pidFileGenCounter;
   if (capturedPidFile) {
-    try {
-      mkdirSync(dirname(capturedPidFile), { recursive: true, mode: 0o700 });
-      writeFileSync(capturedPidFile, `${process.pid}\n`, { mode: 0o600 });
-    } catch (err) {
-      logSuppressed(logger, 'boot', err, { detail: `failed to write pid file ${capturedPidFile}` });
+    const tmpPid = `${capturedPidFile}.tmp.${process.pid}.${myPidGen}`;
+    mkdir(dirname(capturedPidFile), { recursive: true, mode: 0o700 })
+      .then(async () => {
+        if (pidFileGenCounter !== myPidGen || hub._disposed) return;
+        await writeFile(tmpPid, `${process.pid}\n`, { mode: 0o600 });
+        await rename(tmpPid, capturedPidFile);
+      })
+      .catch((err) => {
+        try { unlinkSync(tmpPid); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
+        logSuppressed(logger, 'boot', err, { detail: `failed to write pid file ${capturedPidFile}` });
+      });
+    const pidCleanupKey = Symbol.for('grassbag.gbridge.pidCleanupRegistered');
+    const registeredPids = (globalThis[pidCleanupKey] ??= new Set());
+    if (!registeredPids.has(capturedPidFile)) {
+      registeredPids.add(capturedPidFile);
+      process.once('exit', () => {
+        try {
+          const cur = readFileSync(capturedPidFile, 'utf8').trim();
+          if (cur === String(process.pid)) {
+            unlinkSync(capturedPidFile);
+          }
+        } catch (err) {
+          ignoreCleanupError(err);
+        }
+      });
     }
   }
   if (capturedUnixSocket) {
@@ -818,6 +878,10 @@ export function createGbridgeCore(ctx, options = {}) {
   const handleHttp = async (req, res, { mode = 'webServer', bearerToken, lanPort } = {}) => {
     try {
       applyLoopbackCors(req, res);
+      if (hub._disposed) {
+        sendError(res, new GbridgeError(503, 'gbridge/reloading', 'bridge reloading, retry shortly', { retryable: true }));
+        return;
+      }
       if (req.method === 'OPTIONS') {
         res.writeHead(204, { 'content-length': 0 });
         res.end();
@@ -855,6 +919,10 @@ export function createGbridgeCore(ctx, options = {}) {
 
   const handleUpgrade = (req, socket, head, { mode = 'webServer', bearerToken, lanPort } = {}) => {
     try {
+      if (hub._disposed) {
+        rejectUpgrade(socket, 503, 'Service Unavailable');
+        return;
+      }
       const auth = admitRequest(req, { mode, ctx, bearerToken: bearerToken ?? capturedBridgeToken, lanPort });
       if (!auth.ok) {
         rejectUpgrade(socket, auth.status, auth.status === 401 ? 'Unauthorized' : 'Forbidden');
@@ -873,9 +941,8 @@ export function createGbridgeCore(ctx, options = {}) {
     hub.dispose();
     phoneState.dispose();
     gateway.dispose?.();
-    if (capturedPidFile && pidFileGenCounter === myPidGen) {
-      try { unlinkSync(capturedPidFile); } catch (err) { ignoreCleanupError(err); }
-    }
+    // Do NOT unlink `capturedPidFile` synchronously on Cordis plugin reload while the DSH Node
+    // process itself is still alive — `process.once('exit')` handles final PID cleanup cleanly!
   };
 
   return {
@@ -891,6 +958,7 @@ export function createGbridgeCore(ctx, options = {}) {
     router,
     setPairingController(ctrl) { pairingController = ctrl; },
     setLegacyImageRepairPromise(p) { legacyRepairPromise = p; },
+    setLegacyImageRepairTrigger(fn) { triggerLegacyRepairNow = typeof fn === 'function' ? fn : null; },
     handleHttp,
     handleUpgrade,
     dispose,
@@ -901,6 +969,11 @@ function scheduleUdsTeardown(socketPath, expectedGen) {
   const entry = activeUdsListeners.get(socketPath);
   if (!entry || entry.gen !== expectedGen) return;
   const closeNow = () => {
+    entry.closeTimer = null;
+    if (entry.retryTimer) {
+      clearTimeout(entry.retryTimer);
+      entry.retryTimer = null;
+    }
     const cur = activeUdsListeners.get(socketPath);
     if (!cur || cur.gen !== expectedGen) return;
     activeUdsListeners.delete(socketPath);
@@ -917,7 +990,12 @@ function scheduleUdsTeardown(socketPath, expectedGen) {
       }
     }
   };
-  entry.closeTimer = setTimeout(closeNow, 5000);
+  const rawGrace = Number(process.env.GBRIDGE_UDS_RELOAD_GRACE_MS);
+  const graceMs = Number.isFinite(rawGrace) && rawGrace >= 1000 ? Math.min(rawGrace, 60_000) : 15_000;
+  // Unref the idle grace-window server so process exit / test teardown never hangs for 15s,
+  // while keeping the socket bound during Cordis hot-reload (re-ref'd on hot-swap!).
+  try { entry.server?.unref?.(); } catch (err) { ignoreCleanupError(err); }
+  entry.closeTimer = setTimeout(closeNow, graceMs);
   entry.closeTimer.unref?.();
 }
 
@@ -927,17 +1005,31 @@ function scheduleUdsTeardown(socketPath, expectedGen) {
 function startUdsListener(core, socketPath, bearerToken, logger) {
   const myGen = ++udsGenCounter;
   const existing = activeUdsListeners.get(socketPath);
-  if (existing) {
+  if (existing && existing.server?.listening && existsSync(socketPath)) {
     if (existing.closeTimer) {
       clearTimeout(existing.closeTimer);
       existing.closeTimer = null;
     }
+    try { existing.server?.ref?.(); } catch (err) { ignoreCleanupError(err); }
     existing.gen = myGen;
     existing.core = core;
     existing.bearerToken = bearerToken;
     existing.logger = logger;
     logger?.info?.(`[gbridge] UDS listener hot-swapped on ${socketPath}`);
     return () => scheduleUdsTeardown(socketPath, myGen);
+  }
+  if (existing) {
+    if (existing.closeTimer) {
+      clearTimeout(existing.closeTimer);
+      existing.closeTimer = null;
+    }
+    if (existing.retryTimer) {
+      clearTimeout(existing.retryTimer);
+      existing.retryTimer = null;
+    }
+    activeUdsListeners.delete(socketPath);
+    try { existing.server?.closeAllConnections?.(); } catch (err) { ignoreCleanupError(err); }
+    try { existing.server?.close?.(); } catch (err) { ignoreCleanupError(err); }
   }
 
   const entry = {
@@ -947,6 +1039,7 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
     logger,
     server: null,
     closeTimer: null,
+    retryTimer: null,
   };
 
   try {
@@ -959,8 +1052,8 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
 
   const server = createServer((req, res) => {
     if (entry.core?.hub?._disposed) {
-      res.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'retry-after': '1' });
-      res.end(JSON.stringify({ error: { code: 'gbridge/reloading', message: 'bridge reloading, retry shortly', retryable: true } }));
+      applyLoopbackCors(req, res);
+      sendError(res, new GbridgeError(503, 'gbridge/reloading', 'bridge reloading, retry shortly', { retryable: true }));
       return;
     }
     Promise.resolve(
@@ -969,7 +1062,43 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
       entry.logger?.warn?.('[gbridge] UDS request error:', err?.message || err);
     });
   });
+  // Strictly exceed Dart `HttpClient.idleTimeout` so Node never closes a pooled UDS socket mid-flight!
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+  server.requestTimeout = 0; // Local UDS may stream large uploads or long tool RPCs.
+  server.on('clientError', (err, socket) => {
+    if (err?.code !== 'ECONNRESET' && socket?.writable) {
+      try { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch (endErr) { ignoreCleanupError(endErr); }
+    }
+    try { socket?.destroy?.(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+  });
+  let listenAttempts = 0;
   server.on('error', (err) => {
+    if (err?.code === 'EADDRINUSE' && listenAttempts < 4 && activeUdsListeners.get(socketPath) === entry) {
+      listenAttempts += 1;
+      const probe = netConnect(socketPath);
+      let handled = false;
+      probe.once('connect', () => {
+        if (handled) return;
+        handled = true;
+        probe.destroy();
+        entry.logger?.warn?.(`[gbridge] UDS ${socketPath} already actively bound by another process`);
+        activeUdsListeners.delete(socketPath);
+      });
+      probe.once('error', () => {
+        if (handled) return;
+        handled = true;
+        probe.destroy();
+        try { unlinkSync(socketPath); } catch (unlinkErr) { ignoreCleanupError(unlinkErr); }
+        entry.retryTimer = setTimeout(() => {
+          entry.retryTimer = null;
+          if (activeUdsListeners.get(socketPath) !== entry) return;
+          try { server.listen(socketPath); } catch (retryErr) { ignoreCleanupError(retryErr); }
+        }, 120 * listenAttempts);
+        entry.retryTimer.unref?.();
+      });
+      return;
+    }
     if (!server.listening && activeUdsListeners.get(socketPath) === entry) {
       activeUdsListeners.delete(socketPath);
     }
@@ -1000,6 +1129,28 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
         entry.logger?.warn?.('[gbridge] failed to chmod 0600 on UDS:', err?.message || err);
       }
       entry.logger?.info?.(`[gbridge] UDS listener ready on ${socketPath}`);
+      // Signal Android's stdout watcher the exact instant core chat/model endpoints are claimed
+      // so `RuntimeController.kt` skips repetitive 15ms HTTP polling during boot!
+      const checkAndEmitEndpointsReady = () => {
+        const gw = entry.core?.gateway;
+        if (!gw || entry.core?.hub?._disposed) return true;
+        const chatOk = gw.has('session/list') && gw.has('session/prompt');
+        const modelsOk = gw.has('session/modelCatalog');
+        if (chatOk && (modelsOk || (typeof gw.countEndpoints === 'function' ? gw.countEndpoints() : gw.listEndpoints().length) >= 20)) {
+          entry.logger?.info?.('[gbridge] UDS endpoints ready');
+          return true;
+        }
+        return false;
+      };
+      if (!checkAndEmitEndpointsReady()) {
+        const startedAt = Date.now();
+        const readyPoller = setInterval(() => {
+          if (checkAndEmitEndpointsReady() || Date.now() - startedAt > 4000 || activeUdsListeners.get(socketPath) !== entry) {
+            clearInterval(readyPoller);
+          }
+        }, 25);
+        readyPoller.unref?.();
+      }
     });
   } catch (err) {
     activeUdsListeners.delete(socketPath);
@@ -1562,22 +1713,40 @@ export function apply(ctx, config = {}) {
       const legacyRepairMarker = join(dshHome, '.gbridge-legacy-image-repair-v1.json');
       if (process.env.GBRIDGE_FORCE_LEGACY_IMAGE_SCAN !== '1' && existsSync(legacyRepairMarker)) return;
       const attachments = attCtx.attachments ?? attCtx.get?.('attachments');
-      const repairPromise = new Promise((resolve) => setImmediate(resolve))
-        .then(() => import('./session-image-repair.js'))
-        .then(({ hasLegacyInlineImageRepairCompleted, repairLegacyInlineImageSessions }) => {
-          if (hasLegacyInlineImageRepairCompleted(dshHome)) return null;
-          return repairLegacyInlineImageSessions({ dshHome, attachments, logger });
-        })
-        .catch((err) => {
-          logger?.warn?.('[gbridge] legacy inline image session scan failed:', err?.message || err);
-        });
-      core.setLegacyImageRepairPromise(repairPromise);
+      let repairStarted = false;
+      let deferredRepairTimer = null;
+      const startLegacyRepair = () => {
+        if (repairStarted) return;
+        repairStarted = true;
+        if (deferredRepairTimer) {
+          clearTimeout(deferredRepairTimer);
+          deferredRepairTimer = null;
+        }
+        const repairPromise = import('./session-image-repair.js')
+          .then(({ hasLegacyInlineImageRepairCompleted, repairLegacyInlineImageSessions }) => {
+            if (hasLegacyInlineImageRepairCompleted(dshHome)) return null;
+            return repairLegacyInlineImageSessions({ dshHome, attachments, logger });
+          })
+          .catch((err) => {
+            logger?.warn?.('[gbridge] legacy inline image session scan failed:', err?.message || err);
+          });
+        core.setLegacyImageRepairPromise(repairPromise);
+      };
+      core.setLegacyImageRepairTrigger(startLegacyRepair);
+      // Defer background legacy image scan off the startup critical path; `POST /sessions/:id/messages`
+      // triggers it immediately via `waitForLegacyImageRepair` if a user sends before 5s!
+      deferredRepairTimer = setTimeout(startLegacyRepair, 5000);
+      deferredRepairTimer.unref?.();
     });
 
-    // Start host event pump as soon as BOTH `typertGateway` & `connection` are mounted
-    // (avoiding premature `resolvePeer() === undefined` 500ms-1500ms retry sleep on cold start).
-    ctx.inject(['typertGateway', 'connection'], () => {
-      core.hub.startHostEventPump();
+    // Start (or restart across Cordis service reloads) host event pump as soon as BOTH `typertGateway` & `connection` are mounted.
+    ctx.inject(['typertGateway', 'connection'], (svcCtx) => {
+      core.hub.restartHostEventPump();
+      svcCtx.effect?.(() => () => {
+        if (!core.hub._disposed) {
+          core.hub.restartHostEventPump();
+        }
+      }, 'gbridge: host $events pump');
     });
     ctx.inject(['typertGateway'], () => {
       if (core.gateway.resolvePeer()) {
@@ -1634,6 +1803,14 @@ export function apply(ctx, config = {}) {
           fetch: async (request) => {
             try {
               const reqUrl = new URL(request.url, 'http://gbridge.local');
+              const {
+                ensurePresetsReady,
+                exportAllPresetsZip,
+                exportPresetYaml,
+                exportPresetZip,
+                importPresetPackage,
+                listPresetsEnriched,
+              } = await loadPresetManager();
               await ensurePresetsReady({ ctx, gateway: core.gateway, hub: core.hub, peer: null, logger });
               if (request.method === 'POST') {
                 const text = await request.text();
@@ -1715,7 +1892,11 @@ export function apply(ctx, config = {}) {
       webCtx.effect(() => webCtx.webServer.register({
         kind: 'prefix',
         path: PREFIX,
-        handler: (req, res) => core.handleHttp(req, res, { mode: 'webServer' }),
+        handler: (req, res) => {
+          Promise.resolve(core.handleHttp(req, res, { mode: 'webServer' })).catch((err) => {
+            logger?.warn?.('[gbridge] webServer HTTP error:', err?.message || err);
+          });
+        },
       }), 'gbridge: HTTP /gbridge/v1');
 
       webCtx.effect(() => webCtx.webServer.registerUpgrade({
@@ -1757,14 +1938,20 @@ export function apply(ctx, config = {}) {
     // `ensureLiveLocalPresetsSynced()` immediately on demand if it arrives earlier!
     ctx.inject(['agentPresets'], (apCtx) => {
       const presetSyncTimer = setTimeout(() => {
-        void ensureLiveLocalPresetsSynced(apCtx, logger).catch((err) => {
-          logSuppressed(logger, 'preset-manager', err, { detail: 'deferred syncLiveLocalPresets failed' });
-        });
+        void loadPresetManager()
+          .then(({ ensureLiveLocalPresetsSynced }) => ensureLiveLocalPresetsSynced(apCtx, logger))
+          .catch((err) => {
+            logSuppressed(logger, 'preset-manager', err, { detail: 'deferred syncLiveLocalPresets failed' });
+          });
       }, 2500);
       presetSyncTimer.unref?.();
       apCtx.effect(() => () => {
         clearTimeout(presetSyncTimer);
-        void disposeAllLiveLocalPresets();
+        if (presetManagerModulePromise) {
+          void presetManagerModulePromise
+            .then(({ disposeAllLiveLocalPresets }) => disposeAllLiveLocalPresets())
+            .catch(ignoreCleanupError);
+        }
       }, 'gbridge: live local presets');
     });
 
@@ -1812,8 +1999,10 @@ export function apply(ctx, config = {}) {
   // Zero-conflict Desktop / loopback LAN Bridge startup:
   // Wait for `typertGateway` so Desktop's internal webServer binding is already known and avoided!
   const maybeStartLan = () => {
-    if (pairing.computeShouldAutoEnableLan()) {
-      void pairing.startLan();
+    if (pairing.computeShouldAutoEnableLan() && !pairing.getSnapshot()?.lanListening) {
+      pairing.startLan().catch((err) => {
+        logger?.warn?.('[gbridge] auto-start LAN bridge failed:', err?.message || err);
+      });
     }
   };
   if (ctx.get?.('typertGateway') || typeof ctx.inject !== 'function') {

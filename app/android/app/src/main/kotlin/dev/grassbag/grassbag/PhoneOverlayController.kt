@@ -420,6 +420,9 @@ class PhoneOverlayController(private val appContext: Context) {
 
     fun refreshVisualPreferences() {
         mainHandler.post {
+            // Fast-path no-op when no overlay window is active: avoids cold `Settings.canDrawOverlays`
+            // Binder IPC on the Android main thread during Frame 0 / splash theme sync!
+            if (hudContainer == null && fxCanvasView == null) return@post
             val (accentPrimary, accentHi) = resolveAccentColors()
             val dark = isDarkPalette()
             val wantAurora = SafetyGate.isShowEdgeAurora()
@@ -4607,6 +4610,8 @@ class PhoneOverlayController(private val appContext: Context) {
     companion object {
         @Volatile
         private var singleton: PhoneOverlayController? = null
+
+        fun peekInstance(): PhoneOverlayController? = singleton
 
         fun getInstance(context: Context): PhoneOverlayController {
             return singleton ?: synchronized(this) {

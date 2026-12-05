@@ -9,14 +9,66 @@ export class GatewayAdapter {
   constructor(ctx) {
     this.ctx = ctx;
     this._ownerPeerScope = null;
+    this._ownerPeerConnection = null;
+    this._lastGateway = null;
+    this._disposed = false;
+    this._rpcCache = new Map(); // key -> { ts, value, promise }
+  }
+
+  /**
+   * Shared short-TTL in-flight coalescing cache for read-only DSH catalog RPCs
+   * (`settings/describe`, `pluginManager/listBundles`, `agentPresets/list`, `permissionPresets/catalog`).
+   */
+  callCoalesced(key, fn, ttlMs = 10_000) {
+    const gw = this.gateway;
+    if (gw !== this._lastGateway) {
+      this._rpcCache.clear();
+      this._lastGateway = gw;
+    }
+    const now = Date.now();
+    const cur = this._rpcCache.get(key);
+    if (cur) {
+      if (cur.promise) return cur.promise;
+      if (now - cur.ts < ttlMs) return Promise.resolve(cur.value);
+    }
+    const entry = { ts: now, value: undefined, promise: null };
+    const p = Promise.resolve()
+      .then(fn)
+      .then((val) => {
+        if (!this._disposed && this._rpcCache.get(key) === entry) {
+          this._rpcCache.set(key, { ts: Date.now(), value: val, promise: null });
+        }
+        return val;
+      })
+      .catch((err) => {
+        if (this._rpcCache.get(key) === entry) {
+          this._rpcCache.delete(key);
+        }
+        throw err;
+      });
+    entry.promise = p;
+    this._rpcCache.set(key, entry);
+    return p;
+  }
+
+  invalidateCache(...keys) {
+    if (keys.length === 0) {
+      this._rpcCache.clear();
+      return;
+    }
+    for (const k of keys) this._rpcCache.delete(k);
   }
 
   resolvePeer(peer) {
     if (peer && !peer.signal?.aborted) return peer;
     const gw = this.gateway;
     if (typeof gw?.operatorPeer === 'function') {
-      const p = gw.operatorPeer();
-      if (p && !p.signal?.aborted) return p;
+      try {
+        const p = gw.operatorPeer();
+        if (p && !p.signal?.aborted) return p;
+      } catch (err) {
+        logSuppressed(this.ctx?.logger, 'gateway', err, { level: 'debug', detail: 'operatorPeer() threw during reload' });
+      }
     }
     const connection = this.ctx.get?.('connection');
     if (connection?.browserPeer && !connection.browserPeer.signal?.aborted) {
@@ -26,18 +78,33 @@ export class GatewayAdapter {
       return connection.operator;
     }
     if (typeof connection?.createPeer === 'function') {
-      if (!this._ownerPeerScope || this._ownerPeerScope.peer?.signal?.aborted) {
+      const currentOwnerPeer = this._ownerPeerScope?.peer ?? this._ownerPeerScope;
+      const scopeStale = !this._ownerPeerScope ||
+        this._ownerPeerConnection !== connection ||
+        Boolean(currentOwnerPeer?.signal?.aborted);
+      if (scopeStale) {
         try { this._ownerPeerScope?.dispose?.(); } catch (err) { ignoreCleanupError(err); }
-        this._ownerPeerScope = connection.createPeer({ principal: { kind: 'owner' } });
+        this._ownerPeerScope = null;
+        this._ownerPeerConnection = null;
+        try {
+          this._ownerPeerScope = connection.createPeer({ principal: { kind: 'owner' } });
+          this._ownerPeerConnection = connection;
+        } catch (err) {
+          logSuppressed(this.ctx?.logger, 'gateway', err, { level: 'debug', detail: 'connection.createPeer() threw during reload' });
+          return undefined;
+        }
       }
-      return this._ownerPeerScope.peer ?? this._ownerPeerScope;
+      return this._ownerPeerScope?.peer ?? this._ownerPeerScope;
     }
     return undefined;
   }
 
   dispose() {
+    this._disposed = true;
+    this._rpcCache.clear();
     try { this._ownerPeerScope?.dispose?.(); } catch (err) { ignoreCleanupError(err); }
     this._ownerPeerScope = null;
+    this._ownerPeerConnection = null;
   }
 
   get gateway() {
@@ -64,6 +131,29 @@ export class GatewayAdapter {
 
   hasAny(endpoints) {
     return endpoints.some((ep) => this.has(ep));
+  }
+
+  countEndpoints() {
+    const set = new Set();
+    try {
+      const localList = this.typert?.local?.list?.();
+      if (Array.isArray(localList)) {
+        for (const item of localList) {
+          if (item?.namespace && item?.method) set.add(`${item.namespace}/${item.method}`);
+        }
+      }
+    } catch (err) {
+      logSuppressed(this.ctx?.logger, 'gateway', err, { level: 'debug', detail: 'typert.local.list() failed' });
+    }
+    try {
+      const gw = this.gateway;
+      if (gw && typeof gw.collectSrcClaims === 'function') {
+        for (const ep of gw.collectSrcClaims()) set.add(ep);
+      }
+    } catch (err) {
+      logSuppressed(this.ctx?.logger, 'gateway', err, { level: 'debug', detail: 'gateway.collectSrcClaims() failed' });
+    }
+    return set.size;
   }
 
   listEndpoints() {
@@ -158,7 +248,18 @@ export class GatewayAdapter {
     const effectivePeer = this.resolvePeer(peer);
 
     if (typeof gw.dispatchRpc === 'function') {
-      const res = await gw.dispatchRpc(endpoint, { args: cleanArgs }, signal, effectivePeer);
+      let res;
+      try {
+        res = await gw.dispatchRpc(endpoint, { args: cleanArgs }, signal, effectivePeer);
+      } catch (err) {
+        if (err instanceof GbridgeError) throw err;
+        const msg = err?.message || `DSH call ${endpoint} interrupted`;
+        const isTransient = err?.name === 'AbortError' || /abort|dispos|unavail|closed|reload/i.test(msg);
+        throw new GbridgeError(isTransient ? 503 : 500, isTransient ? 'gbridge/gateway_unavailable' : 'gbridge/upstream_error', msg, {
+          retryable: true,
+          details: { endpoint },
+        });
+      }
       if (res && res.ok === true) return rehydrateAttachments(res.value, res.attachments);
       const errObj = res?.error;
       const upstreamCode = typeof errObj?.code === 'string' ? errObj.code : 'unknown';
@@ -200,14 +301,24 @@ export class GatewayAdapter {
     }
     const [namespace, method] = endpoint.split('/');
     const effectivePeer = this.resolvePeer(peer);
-    return gw.stream({
-      namespace,
-      method,
-      args: this.adaptArgs(endpoint, args),
-      signal,
-      peer: effectivePeer,
-      ...(uplink !== undefined ? { uplink } : {}),
-    });
+    try {
+      return await gw.stream({
+        namespace,
+        method,
+        args: this.adaptArgs(endpoint, args),
+        signal,
+        peer: effectivePeer,
+        ...(uplink !== undefined ? { uplink } : {}),
+      });
+    } catch (err) {
+      if (err instanceof GbridgeError) throw err;
+      const msg = err?.message || `DSH stream ${endpoint} failed`;
+      const isTransient = err?.name === 'AbortError' || /abort|dispos|unavail|closed|reload/i.test(msg);
+      throw new GbridgeError(isTransient ? 503 : 500, isTransient ? 'gbridge/gateway_unavailable' : 'gbridge/upstream_error', msg, {
+        retryable: true,
+        details: { endpoint },
+      });
+    }
   }
 
   /**
@@ -227,11 +338,17 @@ export class GatewayAdapter {
   async respondRemoteEvent(clientId, eventId, outcome, signal, peer) {
     const gw = this.gateway;
     if (!gw || typeof gw.dispatchRpc !== 'function') {
-      throw new GbridgeError(503, 'gbridge/gateway_unavailable', 'DSH gateway unavailable for event response');
+      throw new GbridgeError(503, 'gbridge/gateway_unavailable', 'DSH gateway unavailable for event response', { retryable: true });
     }
-    const res = await gw.dispatchRpc('$events/result', {
-      args: { clientId, eventId, outcome },
-    }, signal, this.resolvePeer(peer));
+    let res;
+    try {
+      res = await gw.dispatchRpc('$events/result', {
+        args: { clientId, eventId, outcome },
+      }, signal, this.resolvePeer(peer));
+    } catch (err) {
+      if (err instanceof GbridgeError) throw err;
+      throw new GbridgeError(503, 'gbridge/gateway_unavailable', err?.message || 'event response interrupted', { retryable: true });
+    }
     if (res && res.ok === true) return true;
     throw new GbridgeError(409, 'gbridge/interaction_settlement_failed', res?.error?.message || 'failed to settle interaction', {
       details: { upstreamCode: res?.error?.code },

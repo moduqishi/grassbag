@@ -260,3 +260,95 @@ test('android-shim Unified Binary Boot Snapshot (GBSNAP01) records, replays modu
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('android-shim recycles Undici global dispatcher and updates live proxy env when GBRIDGE_NET_GEN_FILE changes', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'gb-netgen-test-'));
+  const netGenFile = join(root, 'net-gen');
+  try {
+    writeFileSync(netGenFile, JSON.stringify({ gen: '1', proxyUrl: '' }));
+    const runner = `
+      import fs from 'node:fs';
+      const sym = Symbol.for('undici.globalDispatcher.2');
+      let closedCount = 0;
+      class FakeDispatcher {
+        constructor(opts = {}) {
+          this.opts = opts;
+          this.id = ++FakeDispatcher.seq;
+        }
+        close() {
+          closedCount++;
+          return Promise.resolve();
+        }
+      }
+      FakeDispatcher.seq = 0;
+      const initial = new FakeDispatcher();
+      globalThis[sym] = initial;
+      const calls = [];
+      globalThis.fetch = async () => {
+        calls.push(globalThis[sym].id);
+        return { ok: true, status: 200 };
+      };
+      await import(${JSON.stringify(SHIM_PATH)});
+      const idBeforeChange = globalThis[sym].id;
+      // Simulate Android Wi-Fi/proxy transition by bumping net-gen with a proxyUrl
+      fs.writeFileSync(${JSON.stringify(netGenFile)}, JSON.stringify({
+        gen: '2',
+        proxyUrl: 'http://127.0.0.1:7890',
+        noProxy: '127.0.0.1,localhost',
+      }));
+      // Next fetch() syncs net-gen synchronously BEFORE dispatching!
+      await globalThis.fetch('https://api.deepseek.com/v1/models');
+      const after = globalThis[sym];
+      console.log(JSON.stringify({
+        idBeforeChange,
+        idAfterChange: after.id,
+        keepAliveTimeout: after.opts?.keepAliveTimeout ?? null,
+        closedCount,
+        httpProxy: process.env.HTTP_PROXY ?? null,
+        nodeUseEnvProxy: process.env.NODE_USE_ENV_PROXY ?? null,
+        fetchSeenDispatcherId: calls[0] ?? null,
+      }));
+    `;
+    const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', runner], {
+      timeout: 15000,
+      env: {
+        ...process.env,
+        GBRIDGE_LOCAL_ANDROID: '1',
+        GBRIDGE_NET_GEN_FILE: netGenFile,
+      },
+    });
+    const res = JSON.parse(stdout.trim());
+    assert.ok(
+      res.idAfterChange > res.idBeforeChange,
+      `expected dispatcher to be recycled (${res.idBeforeChange} -> ${res.idAfterChange})`,
+    );
+    assert.equal(res.fetchSeenDispatcherId, res.idAfterChange);
+    assert.equal(res.keepAliveTimeout, 15_000);
+    assert.ok(res.closedCount >= 1);
+    assert.equal(res.httpProxy, 'http://127.0.0.1:7890');
+    assert.equal(res.nodeUseEnvProxy, '1');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('android-shim never retries permanent TLS certificate errors on GET', async () => {
+  const res = await runWithMockFetch(`
+    handler = async () => {
+      const err = new TypeError('fetch failed');
+      err.cause = Object.assign(new Error('certificate has expired'), { code: 'CERT_HAS_EXPIRED' });
+      throw err;
+    };
+    let threw = false;
+    try {
+      await globalThis.fetch('https://expired.example.com/v1/models', { method: 'GET' });
+    } catch {
+      threw = true;
+    }
+    console.log(JSON.stringify({ threw, calls }));
+  `);
+  assert.equal(res.threw, true);
+  assert.equal(res.calls.length, 1, 'permanent TLS cert errors must fail fast without retrying');
+});

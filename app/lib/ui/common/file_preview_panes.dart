@@ -568,11 +568,22 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
   bool _nativeFailed = false;
   final LinkedHashMap<int, Uint8List> _pageCache = LinkedHashMap<int, Uint8List>();
   final Set<int> _inFlight = <int>{};
+  final Set<int> _failedPages = <int>{};
+  final TransformationController _transformCtrl = TransformationController();
+  bool _isZoomed = false;
   static const int _maxCachedPages = 8;
+
+  void _onTransformChanged() {
+    final zoomed = _transformCtrl.value.getMaxScaleOnAxis() > 1.05;
+    if (zoomed != _isZoomed && mounted) {
+      setState(() => _isZoomed = zoomed);
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    _transformCtrl.addListener(_onTransformChanged);
     if (GrassBagNativeBridge.instance.isAndroidNative && widget.pdfBytes.isNotEmpty) {
       unawaited(_openNative());
     } else {
@@ -582,6 +593,8 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
 
   @override
   void dispose() {
+    _transformCtrl.removeListener(_onTransformChanged);
+    _transformCtrl.dispose();
     final hid = _handleId;
     _handleId = null;
     if (hid != null) {
@@ -617,11 +630,13 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
     });
   }
 
-  Future<void> _ensurePageRendered(int pageIndex, int targetWidthPx) async {
+  Future<void> _ensurePageRendered(int pageIndex, int targetWidthPx, {bool forceRetry = false}) async {
     final hid = _handleId;
     if (hid == null || _pageCache.containsKey(pageIndex) || _inFlight.contains(pageIndex)) {
       return;
     }
+    if (!forceRetry && _failedPages.contains(pageIndex)) return;
+    _failedPages.remove(pageIndex);
     _inFlight.add(pageIndex);
     try {
       final png = await GrassBagNativeBridge.instance.renderNativePdfPage(
@@ -629,12 +644,21 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
         pageIndex: pageIndex,
         widthPx: targetWidthPx,
       );
-      if (!mounted || png == null || png.isEmpty) return;
+      if (!mounted) return;
+      if (png == null || png.isEmpty) {
+        setState(() => _failedPages.add(pageIndex));
+        return;
+      }
+      _pageCache.remove(pageIndex);
       _pageCache[pageIndex] = png;
       while (_pageCache.length > _maxCachedPages) {
         _pageCache.remove(_pageCache.keys.first);
       }
       setState(() {});
+    } catch (_) {
+      if (mounted) {
+        setState(() => _failedPages.add(pageIndex));
+      }
     } finally {
       _inFlight.remove(pageIndex);
     }
@@ -701,20 +725,31 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
         final widthPx = ((box.maxWidth.isFinite ? box.maxWidth : 360.0) * dpr)
             .round()
             .clamp(720, 1800);
+        final placeholderH = (((box.maxWidth.isFinite ? box.maxWidth : 340.0) - 20.0) * 1.35)
+            .clamp(260.0, 520.0);
         return Stack(
           fit: StackFit.expand,
           children: [
             InteractiveViewer(
+              transformationController: _transformCtrl,
               minScale: 1.0,
               maxScale: 3.5,
               child: ListView.separated(
                 padding: const EdgeInsets.fromLTRB(10, 10, 10, 52),
-                physics: const BouncingScrollPhysics(),
+                physics: _isZoomed
+                    ? const NeverScrollableScrollPhysics()
+                    : const BouncingScrollPhysics(),
                 itemCount: _pageCount,
                 separatorBuilder: (_, __) => const SizedBox(height: 10),
                 itemBuilder: (_, idx) {
                   final bytes = _pageCache[idx];
-                  if (bytes == null) {
+                  if (bytes != null) {
+                    // Refresh true LRU recency on hit!
+                    _pageCache.remove(idx);
+                    _pageCache[idx] = bytes;
+                  }
+                  final failed = _failedPages.contains(idx);
+                  if (bytes == null && !failed) {
                     WidgetsBinding.instance.addPostFrameCallback((_) {
                       if (mounted) unawaited(_ensurePageRendered(idx, widthPx));
                     });
@@ -726,22 +761,56 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
                         borderRadius: BorderRadius.circular(10),
                         child: Container(
                           color: Colors.white,
-                          constraints: const BoxConstraints(minHeight: 280),
+                          constraints: BoxConstraints(minHeight: placeholderH),
                           child: bytes != null
                               ? Image.memory(
                                   bytes,
                                   fit: BoxFit.fitWidth,
                                   gaplessPlayback: true,
                                 )
-                              : Center(
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(vertical: 84),
-                                    child: GrassBagActivityIndicator(
-                                      radius: 9,
-                                      color: t.primary,
-                                    ),
-                                  ),
-                                ),
+                              : (failed
+                                  ? Center(
+                                      child: GestureDetector(
+                                        behavior: HitTestBehavior.opaque,
+                                        onTap: () => unawaited(
+                                          _ensurePageRendered(idx, widthPx, forceRetry: true),
+                                        ),
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 16,
+                                            vertical: 48,
+                                          ),
+                                          child: Column(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                CupertinoIcons.exclamationmark_triangle,
+                                                size: 22,
+                                                color: t.warn,
+                                              ),
+                                              const SizedBox(height: 8),
+                                              Text(
+                                                '第 ${idx + 1} 页渲染失败 · 点击重试',
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: t.primary,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    )
+                                  : Center(
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(vertical: 84),
+                                        child: GrassBagActivityIndicator(
+                                          radius: 9,
+                                          color: t.primary,
+                                        ),
+                                      ),
+                                    )),
                         ),
                       ),
                       const SizedBox(height: 4),

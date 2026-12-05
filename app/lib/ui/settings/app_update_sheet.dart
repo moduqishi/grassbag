@@ -247,7 +247,7 @@ class _AppUpdateSheetBody extends ConsumerWidget {
                   child: GrassBagSecondaryGlassButton(
                     label: '重新下载',
                     icon: CupertinoIcons.arrow_clockwise,
-                    height: 38,
+                    height: 42,
                     tier: s.glassTier,
                     insideGlass: true,
                     onTap: () => unawaited(ctrl.downloadAndInstallAppUpdate(forceRedownload: true)),
@@ -258,7 +258,7 @@ class _AppUpdateSheetBody extends ConsumerWidget {
                   child: GrassBagSecondaryGlassButton(
                     label: '发布页',
                     icon: CupertinoIcons.arrow_up_right_square,
-                    height: 38,
+                    height: 42,
                     tier: s.glassTier,
                     insideGlass: true,
                     onTap: () => unawaited(ctrl.openAppReleasePage()),
@@ -274,15 +274,17 @@ class _AppUpdateSheetBody extends ConsumerWidget {
                 ctrl.skipAppUpdateVersion(release.versionKey);
                 Navigator.of(context).pop();
               },
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                child: Text(
-                  '跳过此版本',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w500,
-                    color: t.text3,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 44),
+                child: Center(
+                  child: Text(
+                    '跳过此版本',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: t.text3,
+                    ),
                   ),
                 ),
               ),
@@ -294,7 +296,7 @@ class _AppUpdateSheetBody extends ConsumerWidget {
                   child: GrassBagSecondaryGlassButton(
                     label: '发布页',
                     icon: CupertinoIcons.arrow_up_right_square,
-                    height: 38,
+                    height: 42,
                     tier: s.glassTier,
                     insideGlass: true,
                     onTap: () => unawaited(ctrl.openAppReleasePage()),
@@ -305,7 +307,7 @@ class _AppUpdateSheetBody extends ConsumerWidget {
                   Expanded(
                     child: GrassBagSecondaryGlassButton(
                       label: '跳过此版本',
-                      height: 38,
+                      height: 42,
                       tier: s.glassTier,
                       insideGlass: true,
                       onTap: () {
@@ -482,15 +484,21 @@ class AppAboutAndUpdateView extends ConsumerWidget {
             message: s.appUpdateError!,
             borderRadius: 16,
             padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
-            trailing: GrassBagSecondaryGlassButton(
-              label: '重试',
-              height: 30,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              tier: s.glassTier,
-              insideGlass: true,
-              onTap: s.checkingAppUpdate
-                  ? null
-                  : () => unawaited(ctrl.checkForAppUpdate(manual: true)),
+            trailing: GrassBagHitTarget(
+              child: GrassBagSecondaryGlassButton(
+                label: '重试',
+                height: 36,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                tier: s.glassTier,
+                insideGlass: true,
+                onTap: (s.checkingAppUpdate || s.appUpdateDownloading)
+                    ? null
+                    : () => unawaited(
+                          s.hasAppUpdate
+                              ? ctrl.downloadAndInstallAppUpdate()
+                              : ctrl.checkForAppUpdate(manual: true),
+                        ),
+              ),
             ),
           ),
           const SizedBox(height: 12),
@@ -515,34 +523,46 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                     : '检查新版本',
               ),
               subtitle: Text(
-                s.hasAppUpdate
-                    ? '点击查看更新日志并一键下载安装 APK'
-                    : '已开启自动检查更新（每 6 小时静默检测一次）',
+                s.appUpdateDownloading
+                    ? (s.appUpdateDownloadSource.isNotEmpty
+                        ? '正在更新：${s.appUpdateDownloadSource}'
+                        : '正在下载新版本安装包…')
+                    : (s.hasAppUpdate
+                        ? (GrassBagNativeBridge.instance.isAndroidNative
+                            ? '点击查看更新日志并一键下载安装 APK'
+                            : '点击查看更新日志并前往发布页下载更新')
+                        : (GrassBagNativeBridge.instance.isAndroidNative
+                            ? '已开启自动检查更新（每 6 小时静默检测一次）'
+                            : '点击手动检查 GitHub Releases 最新版本')),
               ),
               trailing: s.checkingAppUpdate
                   ? GrassBagActivityIndicator(radius: 9, color: t.primary)
-                  : GrassBagSecondaryGlassButton(
-                      label: s.hasAppUpdate ? '去更新' : '检查更新',
-                      height: 32,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      tier: s.glassTier,
-                      insideGlass: true,
-                      accentForeground: s.hasAppUpdate,
-                      onTap: () {
-                        if (s.hasAppUpdate) {
-                          unawaited(showAppUpdateSheet(context, ref));
-                        } else {
-                          unawaited(() async {
-                            final res = await ctrl.checkForAppUpdate(manual: true);
-                            if (context.mounted &&
-                                res.ok &&
-                                res.release != null &&
-                                ref.read(appProvider).hasAppUpdate) {
-                              await showAppUpdateSheet(context, ref);
-                            }
-                          }());
-                        }
-                      },
+                  : GrassBagHitTarget(
+                      child: GrassBagSecondaryGlassButton(
+                        label: s.appUpdateDownloading
+                            ? '下载中…'
+                            : (s.hasAppUpdate ? '去更新' : '检查更新'),
+                        height: 36,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        tier: s.glassTier,
+                        insideGlass: true,
+                        accentForeground: s.hasAppUpdate,
+                        onTap: () {
+                          if (s.hasAppUpdate) {
+                            unawaited(showAppUpdateSheet(context, ref));
+                          } else {
+                            unawaited(() async {
+                              final res = await ctrl.checkForAppUpdate(manual: true);
+                              if (context.mounted &&
+                                  res.ok &&
+                                  res.release != null &&
+                                  ref.read(appProvider).hasAppUpdate) {
+                                await showAppUpdateSheet(context, ref);
+                              }
+                            }());
+                          }
+                        },
+                      ),
                     ),
               onTap: () {
                 if (s.hasAppUpdate) {
@@ -576,7 +596,7 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                     const SizedBox(height: 8),
                     GrassBagSecondaryGlassButton(
                       label: '取消下载',
-                      height: 34,
+                      height: 40,
                       tier: s.glassTier,
                       insideGlass: true,
                       onTap: ctrl.cancelAppUpdateDownload,
@@ -778,12 +798,43 @@ class _ReleaseNotesBlock extends StatelessWidget {
       } else if (tok.startsWith('[')) {
         final closeBracket = tok.indexOf('](');
         final label = closeBracket > 1 ? tok.substring(1, closeBracket) : tok;
-        spans.add(
-          TextSpan(
-            text: label,
-            style: base.copyWith(color: t.primary, fontWeight: FontWeight.w500),
-          ),
-        );
+        final rawUrl = (closeBracket > 1 && tok.endsWith(')'))
+            ? tok.substring(closeBracket + 2, tok.length - 1).trim()
+            : '';
+        final validHttp = rawUrl.startsWith('https://') || rawUrl.startsWith('http://');
+        if (validHttp) {
+          spans.add(
+            WidgetSpan(
+              alignment: PlaceholderAlignment.baseline,
+              baseline: TextBaseline.alphabetic,
+              child: Builder(
+                builder: (linkCtx) => GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    final container = ProviderScope.containerOf(linkCtx, listen: false);
+                    unawaited(container.read(appProvider.notifier).openExternalUrl(rawUrl));
+                  },
+                  child: Text(
+                    label,
+                    style: base.copyWith(
+                      color: t.primary,
+                      fontWeight: FontWeight.w500,
+                      decoration: TextDecoration.underline,
+                      decorationColor: t.primary.withValues(alpha: 0.45),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        } else {
+          spans.add(
+            TextSpan(
+              text: label,
+              style: base.copyWith(color: t.primary, fontWeight: FontWeight.w500),
+            ),
+          );
+        }
       } else {
         spans.add(TextSpan(text: tok));
       }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -30,27 +31,23 @@ SystemUiOverlayStyle _systemOverlayStyleFor(bool isDark) {
 
 bool _liquidGlassInitialized = false;
 
-void _ensureLiquidGlassInitialized({Duration delay = Duration.zero}) {
+void _ensureLiquidGlassInitialized({
+  GrassBagGlassTier tier = GrassBagGlassTier.liquid,
+}) {
   if (_liquidGlassInitialized) return;
   if (WidgetsBinding.instance is! WidgetsFlutterBinding) return;
   _liquidGlassInitialized = true;
-  if (delay <= Duration.zero) {
-    unawaited(
-      LiquidGlassWidgets.initialize(
-        warmUpMode: GlassWarmUpMode.auto,
-        enablePerformanceMonitor: false,
-      ).catchError((_) {}),
-    );
-  } else {
-    unawaited(
-      Future<void>.delayed(delay, () {
-        return LiquidGlassWidgets.initialize(
-          warmUpMode: GlassWarmUpMode.auto,
-          enablePerformanceMonitor: false,
-        ).catchError((_) {});
-      }),
-    );
-  }
+  // `LiquidGlassWidgets.initialize()` performs ONLY async `FragmentProgram.fromAsset()` disk I/O
+  // (zero GPU stall). Start it immediately without an artificial 200ms timer, and skip premium
+  // refraction shader warmup when the user is on the `frosted` tier!
+  final warmUpMode =
+      tier == GrassBagGlassTier.frosted ? GlassWarmUpMode.never : GlassWarmUpMode.auto;
+  unawaited(
+    LiquidGlassWidgets.initialize(
+      warmUpMode: warmUpMode,
+      enablePerformanceMonitor: false,
+    ).catchError((_) {}),
+  );
 }
 
 Future<void> main() async {
@@ -120,13 +117,10 @@ Future<void> main() async {
     GrassBagController.preloadedInitialHosts = preloadedHosts;
   }
 
-  // Only warm up Liquid Glass GLSL shaders when glass is enabled, and ALWAYS wait until
-  // AFTER Frame 0 finishes painting so the pure-Canvas kinetic logo opens at locked 120fps
-  // while Impeller shaders finish warming BEFORE GrassBagShell mounts behind the splash!
+  // Start async FragmentProgram asset loading immediately (pure non-blocking disk I/O, zero
+  // GPU stall) so shaders are already ready by the time GrassBagShell mounts!
   if (initialGlassTier != GrassBagGlassTier.solid) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _ensureLiquidGlassInitialized(delay: const Duration(milliseconds: 200));
-    });
+    _ensureLiquidGlassInitialized(tier: initialGlassTier);
   }
 
   runApp(
@@ -145,8 +139,35 @@ class GrassBagApp extends ConsumerStatefulWidget {
   ConsumerState<GrassBagApp> createState() => _GrassBagAppState();
 }
 
-class _GrassBagAppState extends ConsumerState<GrassBagApp> {
+class _GrassBagAppState extends ConsumerState<GrassBagApp>
+    with WidgetsBindingObserver {
   bool? _lastOverlayDark;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangePlatformBrightness() {
+    ref.read(appProvider.notifier).syncSystemBrightness(
+          ui.PlatformDispatcher.instance.platformBrightness,
+        );
+  }
+
+  @override
+  void didChangeAccessibilityFeatures() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
 
   void _syncSystemOverlay(bool isDark) {
     if (_lastOverlayDark == isDark) return;
@@ -163,20 +184,39 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp> {
         ref.watch(appProvider.select((s) => s.glassOpticalStrength));
     _syncSystemOverlay(isDark);
     if (glassTier != GrassBagGlassTier.solid && !_liquidGlassInitialized) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _ensureLiquidGlassInitialized();
-      });
+      _ensureLiquidGlassInitialized(tier: glassTier);
     }
 
-    final lightTokens = GrassBagTokens.resolve(accent, Brightness.light);
-    final darkTokens = GrassBagTokens.resolve(accent, Brightness.dark);
+    final accessibility = ui.PlatformDispatcher.instance.accessibilityFeatures;
+    final platformHighContrast = accessibility.highContrast;
+    final lightTokens = GrassBagTokens.resolve(
+      accent,
+      Brightness.light,
+      highContrast: platformHighContrast,
+    );
+    final darkTokens = GrassBagTokens.resolve(
+      accent,
+      Brightness.dark,
+      highContrast: platformHighContrast,
+    );
+    final activeTheme = (isDark ? darkTokens : lightTokens).toMaterialTheme();
     final overlayStyle = _systemOverlayStyleFor(isDark);
+    final reduceSystemMotion =
+        accessibility.disableAnimations || accessibility.reduceMotion;
 
     return GrassBagGlassTierScope(
       tier: glassTier,
       opticalStrength: glassOpticalStrength,
       child: LiquidGlassWidgets.wrap(
         brightnessResolver: Theme.maybeBrightnessOf,
+        adaptiveQuality: glassTier == GrassBagGlassTier.liquid && !kIsWeb,
+        adaptiveConfig: const GlassAdaptiveScopeConfig(
+          initialQuality: GlassQuality.premium,
+          maxQuality: GlassQuality.premium,
+          minQuality: GlassQuality.standard,
+          frostStep: true,
+          targetFrameMs: 12,
+        ),
         theme: GrassBagGlassConfig.themeDataFor(
           lightTokens,
           darkTokens,
@@ -189,33 +229,56 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp> {
             navigatorKey: grassBagNavigatorKey,
             title: 'GrassBag',
             debugShowCheckedModeBanner: false,
-            theme: lightTokens.toMaterialTheme(),
-            darkTheme: darkTokens.toMaterialTheme(),
+            theme: activeTheme,
+            darkTheme: activeTheme,
             themeMode: isDark ? ThemeMode.dark : ThemeMode.light,
-            themeAnimationDuration:
-                ui.PlatformDispatcher.instance.accessibilityFeatures.disableAnimations
-                    ? Duration.zero
-                    : const Duration(milliseconds: 220),
+            themeAnimationDuration: reduceSystemMotion
+                ? Duration.zero
+                : const Duration(milliseconds: 220),
             themeAnimationCurve: Curves.easeOutCubic,
             builder: (context, child) {
-              final highContrast = MediaQuery.highContrastOf(context);
-              final content = GlassAccessibilityScope(
-                child: GrassBagGlobalToastHost(
-                  child: child ?? const SizedBox.shrink(),
-                ),
-              );
-              if (!highContrast) return content;
-              // Route OS High Contrast / Reduce Transparency cleanly to `solid`
-              // BEFORE `AdaptiveGlass` runs its white-washing fallback slab on Dark mode!
-              return GrassBagGlassTierScope(
-                tier: GrassBagGlassTier.solid,
-                child: GlassTheme(
-                  data: GrassBagGlassConfig.themeDataFor(
-                    lightTokens,
-                    darkTokens,
-                    GrassBagGlassTier.solid,
-                  ),
-                  child: content,
+              return GlassAccessibilityScope(
+                child: Builder(
+                  builder: (ctx) {
+                    final a11y = GlassAccessibilityData.of(ctx);
+                    final highContrast = MediaQuery.highContrastOf(ctx);
+                    final forceSolid = highContrast || a11y.reduceTransparency;
+                    final host = GrassBagGlobalToastHost(
+                      child: child ?? const SizedBox.shrink(),
+                    );
+                    if (!forceSolid) return host;
+                    // Route OS High Contrast / Reduce Transparency cleanly to `solid`
+                    // BEFORE `AdaptiveGlass` runs its white-washing fallback slab on Dark mode,
+                    // and elevate token border/text contrast when High Contrast is active.
+                    final hcLight = GrassBagTokens.resolve(
+                      accent,
+                      Brightness.light,
+                      highContrast: highContrast,
+                    );
+                    final hcDark = GrassBagTokens.resolve(
+                      accent,
+                      Brightness.dark,
+                      highContrast: highContrast,
+                    );
+                    Widget wrapped = GrassBagGlassTierScope(
+                      tier: GrassBagGlassTier.solid,
+                      child: GlassTheme(
+                        data: GrassBagGlassConfig.themeDataFor(
+                          hcLight,
+                          hcDark,
+                          GrassBagGlassTier.solid,
+                        ),
+                        child: host,
+                      ),
+                    );
+                    if (highContrast && !platformHighContrast) {
+                      wrapped = Theme(
+                        data: (isDark ? hcDark : hcLight).toMaterialTheme(),
+                        child: wrapped,
+                      );
+                    }
+                    return wrapped;
+                  },
                 ),
               );
             },

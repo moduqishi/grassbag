@@ -49,30 +49,48 @@ function expandHomePath(p) {
   return trimmed;
 }
 
+const SAFE_REALPATH_CACHE = new Map(); // abs -> { ts, value }
+const SAFE_REALPATH_TTL_MS = 10_000;
+const SAFE_REALPATH_MAX = 512;
+
 function safeRealpath(p) {
   const expanded = expandHomePath(p);
   if (!expanded) return '';
   const abs = resolve(expanded);
+  const now = Date.now();
+  const cached = SAFE_REALPATH_CACHE.get(abs);
+  if (cached && (now - cached.ts) < SAFE_REALPATH_TTL_MS) {
+    return cached.value;
+  }
+  let resolved;
   try {
-    return realpathSync(abs);
+    resolved = realpathSync(abs);
   } catch {
     // Walk up until the deepest existing ancestor is realpath'd so non-existent paths beneath
     // a symlink pointing outside the workspace root cannot bypass containment checks.
     const trailing = [];
     let cur = abs;
+    resolved = abs;
     while (true) {
       const parent = dirname(cur);
-      if (parent === cur) return abs;
+      if (parent === cur) break;
       trailing.unshift(basename(cur));
       cur = parent;
       try {
         const realAncestor = realpathSync(cur);
-        return join(realAncestor, ...trailing);
+        resolved = join(realAncestor, ...trailing);
+        break;
       } catch (_ancestorMissing) {
         // Keep walking up until an existing ancestor directory is found.
       }
     }
   }
+  if (SAFE_REALPATH_CACHE.size >= SAFE_REALPATH_MAX) {
+    const firstKey = SAFE_REALPATH_CACHE.keys().next().value;
+    if (firstKey !== undefined) SAFE_REALPATH_CACHE.delete(firstKey);
+  }
+  SAFE_REALPATH_CACHE.set(abs, { ts: now, value: resolved });
+  return resolved;
 }
 
 function parseIntClamped(raw, fallback, min, max) {
@@ -1202,6 +1220,38 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
     sendJson(res, 200, { v: 1, preview: result });
   }, { domain: 'files' });
 
+  // Helper to list currently live/in-memory agent session IDs without resuming cold historical sessions.
+  const listLiveAgentIdsIfAvailable = () => {
+    const agents = ctx?.get?.('agents');
+    if (!agents || typeof agents !== 'object') return null;
+    try {
+      if (agents instanceof Map) {
+        return [...agents.keys()].map(String).filter(Boolean);
+      }
+      if (typeof agents.listActiveIds === 'function') {
+        const ids = agents.listActiveIds();
+        if (Array.isArray(ids)) return ids.map(String).filter(Boolean);
+      }
+      if (typeof agents.list === 'function') {
+        const list = agents.list();
+        if (Array.isArray(list)) {
+          return list
+            .map((a) => String(a?.id ?? a?.sessionId ?? a?.agentId ?? ''))
+            .filter(Boolean);
+        }
+      }
+      for (const mapKey of ['active', 'agents', 'sessions', 'instances', 'live']) {
+        const m = agents[mapKey];
+        if (m instanceof Map) {
+          return [...m.keys()].map(String).filter(Boolean);
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+
   // ---------------- Terminal ----------------
   router.get('/terminals', async (_req, res, { searchParams, peer }) => {
     const explicitSid = searchParams.get('sessionId') || searchParams.get('agentId');
@@ -1214,9 +1264,16 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
       sendJson(res, 200, { v: 1, terminals });
       return;
     }
-    const recentSids = await listRecentSessionIds(gateway, peer, 6);
+    const liveIds = listLiveAgentIdsIfAvailable();
+    const targetSids = liveIds !== null
+      ? liveIds.slice(0, 6)
+      : await listRecentSessionIds(gateway, peer, 6);
+    if (targetSids.length === 0) {
+      sendJson(res, 200, { v: 1, terminals: [] });
+      return;
+    }
     const settled = await Promise.allSettled(
-      recentSids.map(async (sid) => {
+      targetSids.map(async (sid) => {
         const list = await gateway.call('terminal/list', { sessionId: sid }, { peer });
         return (Array.isArray(list) ? list : []).map((t) => {
           if (t?.id) trackBounded(terminalSessionMap, String(t.id), sid);
@@ -1383,7 +1440,30 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
       sendJson(res, 200, { v: 1, jobs: [] });
       return;
     }
-    const sids = explicitSid ? [explicitSid] : await listRecentSessionIds(gateway, peer, 8);
+    if (!explicitSid) {
+      // Fast-path: check direct `ctx.jobs` service or live in-memory agents so cold-start Stage 2
+      // NEVER wakes up to 8 dormant historical sessions just to discover 0 running jobs!
+      const jobsSvc = ctx?.get?.('jobs');
+      if (jobsSvc && typeof jobsSvc.list === 'function') {
+        try {
+          const direct = await Promise.resolve(jobsSvc.list());
+          if (Array.isArray(direct)) {
+            sendJson(res, 200, { v: 1, jobs: direct });
+            return;
+          }
+        } catch {
+          // Fall through to agent/RPC path.
+        }
+      }
+    }
+    const liveIds = !explicitSid ? listLiveAgentIdsIfAvailable() : null;
+    const sids = explicitSid
+      ? [explicitSid]
+      : (liveIds !== null ? liveIds.slice(0, 8) : await listRecentSessionIds(gateway, peer, 8));
+    if (sids.length === 0) {
+      sendJson(res, 200, { v: 1, jobs: [] });
+      return;
+    }
     const settled = await Promise.allSettled(
       sids.map(async (sid) => {
         const frame = await readFirstStreamFrame(gateway, 'job/list', { request: { sessionId: sid } }, peer, 1200);

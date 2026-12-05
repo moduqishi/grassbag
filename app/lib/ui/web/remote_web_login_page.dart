@@ -614,15 +614,19 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
                                   child: IgnorePointer(
                                     child: ValueListenableBuilder<double>(
                                       valueListenable: _progress,
-                                      builder: (_, v, __) {
-                                        if (v <= 0 || v >= 0.99) return const SizedBox.shrink();
-                                        return GrassBagProgressBar(
-                                          value: v,
+                                      builder: (_, v, __) => AnimatedOpacity(
+                                        opacity: (v > 0 && v < 0.99) ? 1.0 : 0.0,
+                                        duration: GrassBagMotion.duration(
+                                          context,
+                                          const Duration(milliseconds: 160),
+                                        ),
+                                        child: GrassBagProgressBar(
+                                          value: v.clamp(0.0, 1.0),
                                           height: 2.5,
                                           color: t.primary,
                                           trackColor: Colors.transparent,
-                                        );
-                                      },
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -635,7 +639,7 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
                   ),
                 ],
               ),
-              const GrassBagToastOverlay(bottomOffset: 24),
+              GrassBagToastOverlay(bottomOffset: 24 + MediaQuery.viewPaddingOf(context).bottom),
             ],
           ),
         ),

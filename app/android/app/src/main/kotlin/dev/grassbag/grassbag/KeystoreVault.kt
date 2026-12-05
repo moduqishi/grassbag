@@ -20,8 +20,8 @@ import javax.crypto.spec.SecretKeySpec
 
 class KeystoreVault(ctx: Context) {
     private val appCtx = ctx.applicationContext
-    private val store = appCtx.getSharedPreferences("gb_vault_v1", Context.MODE_PRIVATE)
-    private val rng = SecureRandom()
+    private val store by lazy { appCtx.getSharedPreferences("gb_vault_v1", Context.MODE_PRIVATE) }
+    private val rng by lazy { SecureRandom() }
     @Volatile
     private var cachedKey: SecretKey? = null
 

@@ -56,14 +56,21 @@ class GbridgeClient {
   bool get isVanillaDirect => _vanilla != null;
 
   /// Reset pooled HTTP keep-alive sockets (e.g. after Wi-Fi <-> cellular network transitions).
-  void resetConnectionPool() => _transport.resetConnectionPool();
+  void resetConnectionPool() {
+    _transport.resetConnectionPool();
+    _vanilla?.invalidateAllCaches(clearUnsupported: true);
+  }
 
   /// Switch this client into zero-plugin direct stock DSH mode (`POST /api/*` + `WS /api/remote.mux`).
   Capabilities enableVanillaDirectMode({
     required String dshVersion,
     String? hostName,
+    dynamic initialSessionsRaw,
   }) {
-    if (_vanilla != null) return _vanilla!.buildCapabilities();
+    if (_vanilla != null) {
+      if (initialSessionsRaw != null) _vanilla!.seedInitialSessions(initialSessionsRaw);
+      return _vanilla!.buildCapabilities();
+    }
     final normalizer = VanillaDshNormalizer();
     late final VanillaDshAdapter adapter;
     final mux = VanillaDshMuxEngine(
@@ -85,6 +92,13 @@ class GbridgeClient {
       dshVersion: dshVersion,
       hostName: hostName,
     );
+    if (initialSessionsRaw != null) {
+      adapter.seedInitialSessions(initialSessionsRaw);
+    }
+    // Clear micro-caches & transient unsupported-domain flags whenever the mux reconnects!
+    mux.welcomes.listen((_) {
+      adapter.invalidateAllCaches(clearUnsupported: true);
+    });
     _vanillaMux = mux;
     _vanilla = adapter;
     _stream.attachVanillaMux(mux);
@@ -96,7 +110,8 @@ class GbridgeClient {
   // ---------------------------------------------------------------------------
   Future<bool> exchangeAuthToken([String? token]) => _transport.exchangeAuthToken(token);
 
-  Future<HostProbeResult> probeHost() => _bootstrap.probeHost();
+  Future<HostProbeResult> probeHost({bool includeBootstrap = false}) =>
+      _bootstrap.probeHost(includeBootstrap: includeBootstrap);
 
   Future<Capabilities> getCapabilities() async {
     final v = _vanilla;

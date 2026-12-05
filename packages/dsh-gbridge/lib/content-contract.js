@@ -20,6 +20,45 @@ const VALID_IMAGE_MEDIA_TYPES = new Set([
   'image/gif',
 ]);
 
+const IMAGE_EXT_BY_MEDIA_TYPE = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+export function normalizeImageMediaType(raw) {
+  const cleaned = String(raw || '').trim().toLowerCase().split(';')[0].trim();
+  if (cleaned === 'image/jpg') return 'image/jpeg';
+  if (VALID_IMAGE_MEDIA_TYPES.has(cleaned)) return cleaned;
+  return 'image/jpeg';
+}
+
+export function imageExtensionForMediaType(mediaType) {
+  return IMAGE_EXT_BY_MEDIA_TYPE[normalizeImageMediaType(mediaType)] || 'jpg';
+}
+
+export function toCanonicalImageAttachmentRef(ref) {
+  if (!ref || typeof ref !== 'object' || typeof ref.attachmentId !== 'string' || !ref.attachmentId) {
+    return null;
+  }
+  const out = {
+    attachmentId: ref.attachmentId,
+    mediaType: ref.mediaType,
+    bytes: ref.bytes,
+    width: ref.width,
+    height: ref.height,
+  };
+  if (ref.name !== undefined) out.name = ref.name;
+  if (ref.originalDimensions !== undefined && ref.originalDimensions !== null) {
+    out.originalDimensions = {
+      width: ref.originalDimensions.width,
+      height: ref.originalDimensions.height,
+    };
+  }
+  return out;
+}
+
 const FORBIDDEN_INLINE_IMAGE_KEYS = ['data', 'base64', 'mimeType', 'source', 'image'];
 
 function isPositiveSafeInt(v) {

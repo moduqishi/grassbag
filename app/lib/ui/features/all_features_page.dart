@@ -81,6 +81,7 @@ class AllFeaturesPage extends ConsumerWidget {
           glassTier: s.glassTier,
           hostsCount: s.hosts.length,
           pluginsCount: s.plugins.length,
+          installedPluginsCount: s.plugins.where((p) => !p.isHiddenCore && p.installed).length,
           presetsCount: s.presets.length,
           subagentsCount: s.subagents.length,
           schedulesCount: s.schedules.length,
@@ -89,6 +90,8 @@ class AllFeaturesPage extends ConsumerWidget {
           runningJobsCount: s.runningJobsCount,
           sduiCount: s.sduiSurfaces.length,
           workspaceDiffsCount: s.workspaceDiffs.length,
+          pendingInboxCount: s.pendingInboxCount,
+          liveCapabilities: s.liveCapabilities,
           connectionPhase: s.connectionPhase,
           activeHost: s.activeHost,
           hasLocalUpdates: s.localHost.hasLocalUpdates,
@@ -131,13 +134,14 @@ class AllFeaturesPage extends ConsumerWidget {
       ctrl.showToast(hint, tone: ToastTone.info);
     }
 
+    final isTabletLayout =
+        MediaQuery.sizeOf(context).width >= 840 && MediaQuery.sizeOf(context).height >= 480;
+
     void pushOrCall(VoidCallback? cb, WidgetBuilder builder) {
       if (cb != null) {
-        navigator.pop();
         cb();
       } else {
-        // Replace cleanly in one route transition (zero overlapping pop + push double-flash!).
-        navigator.pushReplacement(GrassBagPageRoute<void>(builder: builder));
+        navigator.push(GrassBagPageRoute<void>(builder: builder));
       }
     }
 
@@ -162,9 +166,9 @@ class AllFeaturesPage extends ConsumerWidget {
                 context,
                 ref,
                 onOpenJobs: () => pushOrCall(onOpenJobs, (_) => const JobsPage()),
-                onOpenHosts: () {
-                  navigator.pop();
-                  onOpenHosts();
+                onOpenHosts: onOpenHosts,
+                onNavigateToChat: () {
+                  if (navigator.canPop()) navigator.pop();
                 },
               );
             },
@@ -180,7 +184,9 @@ class AllFeaturesPage extends ConsumerWidget {
             badgeColor: t.primary,
             badgeBg: t.primarySoft,
             onTap: () {
-              navigator.pop();
+              if (isTabletLayout && navigator.canPop()) {
+                navigator.pop();
+              }
               onOpenSessionDetail();
             },
           ),
@@ -189,10 +195,7 @@ class AllFeaturesPage extends ConsumerWidget {
             color: t.isDark ? const Color(0xFF94A3B8) : const Color(0xFF3E5368),
             title: '终端',
             subtitle: '多标签 · 本地与远程命令行',
-            onTap: () {
-              navigator.pop();
-              onOpenTerminal();
-            },
+            onTap: onOpenTerminal,
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.arrow_branch,
@@ -215,10 +218,7 @@ class AllFeaturesPage extends ConsumerWidget {
             color: t.isDark ? const Color(0xFF45B9AA) : const Color(0xFF34766F),
             title: '官方网页版',
             subtitle: '一键免密进入完整 Web 端',
-            onTap: () {
-              navigator.pop();
-              onOpenWebUi();
-            },
+            onTap: onOpenWebUi,
           ),
         ],
       ),
@@ -330,10 +330,7 @@ class AllFeaturesPage extends ConsumerWidget {
             badgeBg: hostNeedsAttention
                 ? t.warnSoft
                 : (hostHasUpdate ? t.primarySoft : t.okSoft),
-            onTap: () {
-              navigator.pop();
-              onOpenHosts();
-            },
+            onTap: onOpenHosts,
           ),
           if (GrassBagNativeBridge.instance.isAndroidNative)
             _FeatureTileSpec(
@@ -344,10 +341,7 @@ class AllFeaturesPage extends ConsumerWidget {
               badgeText: phoneReady ? '已就绪' : '待开启',
               badgeColor: phoneReady ? t.ok : t.warn,
               badgeBg: phoneReady ? t.okSoft : t.warnSoft,
-              onTap: () {
-                navigator.pop();
-                onOpenPhoneControl();
-              },
+              onTap: onOpenPhoneControl,
             ),
         ],
       ),
@@ -363,67 +357,70 @@ class AllFeaturesPage extends ConsumerWidget {
     return GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: isWide ? 780 : double.infinity),
-                  child: CustomScrollView(
-                    physics: const BouncingScrollPhysics(
-                      parent: AlwaysScrollableScrollPhysics(),
-                    ),
-                    slivers: [
-                      SliverPadding(padding: EdgeInsets.only(top: topPad + 70)),
-                      for (var si = 0; si < sections.length; si++) ...[
-                        SliverPadding(
-                          padding: EdgeInsets.fromLTRB(20, si == 0 ? 4 : 18, 20, 8),
-                          sliver: SliverToBoxAdapter(
-                            child: Text(
-                              sections[si].title,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                letterSpacing: 0.1,
-                                color: t.text2,
+        body: GrassBagScrollProgressHost(
+          builder: (context, scrollProgress) => Stack(
+            children: [
+              Positioned.fill(
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: isWide ? 780 : double.infinity),
+                    child: CustomScrollView(
+                      physics: const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
+                      ),
+                      slivers: [
+                        SliverPadding(padding: EdgeInsets.only(top: topPad + 70)),
+                        for (var si = 0; si < sections.length; si++) ...[
+                          SliverPadding(
+                            padding: EdgeInsets.fromLTRB(20, si == 0 ? 4 : 18, 20, 8),
+                            sliver: SliverToBoxAdapter(
+                              child: Text(
+                                sections[si].title,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  letterSpacing: 0.1,
+                                  color: t.text2,
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                        SliverPadding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          sliver: SliverGrid(
-                            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                              crossAxisCount: isWide ? 4 : 2,
-                              mainAxisSpacing: 10,
-                              crossAxisSpacing: 10,
-                              mainAxisExtent: cardExtent,
-                            ),
-                            delegate: SliverChildBuilderDelegate(
-                              (_, i) => _FeatureGridCard(spec: sections[si].tiles[i]),
-                              childCount: sections[si].tiles.length,
+                          SliverPadding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            sliver: SliverGrid(
+                              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: isWide ? 4 : 2,
+                                mainAxisSpacing: 10,
+                                crossAxisSpacing: 10,
+                                mainAxisExtent: cardExtent,
+                              ),
+                              delegate: SliverChildBuilderDelegate(
+                                (_, i) => _FeatureGridCard(spec: sections[si].tiles[i]),
+                                childCount: sections[si].tiles.length,
+                              ),
                             ),
                           ),
-                        ),
+                        ],
+                        SliverPadding(padding: EdgeInsets.only(bottom: botPad + 28)),
                       ],
-                      SliverPadding(padding: EdgeInsets.only(bottom: botPad + 28)),
-                    ],
+                    ),
                   ),
                 ),
               ),
-            ),
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: GrassBagUnifiedHeader(
-                title: '全部功能',
-                tier: state.glassTier,
-                onBack: () => Navigator.of(context).pop(),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: GrassBagUnifiedHeader(
+                  title: '全部功能',
+                  tier: state.glassTier,
+                  scrollProgressListenable: scrollProgress,
+                  onBack: () => Navigator.of(context).pop(),
+                ),
               ),
-            ),
-            const GrassBagToastOverlay(bottomOffset: 28),
-          ],
+              const GrassBagToastOverlay(bottomOffset: 28),
+            ],
+          ),
         ),
       ),
     );
@@ -475,7 +472,7 @@ class _FeatureGridCard extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          fontSize: 10.5,
+                          fontSize: 11.0,
                           fontWeight: FontWeight.w600,
                           fontFeatures: const [FontFeature.tabularFigures()],
                           color: spec.badgeColor ?? t.text2,

@@ -119,6 +119,9 @@ class VanillaDshMuxEngine {
   }
 
   final Set<String> _settlingInteractionIds = <String>{};
+  final Set<GbridgeRawWebSocket> _throwawaySockets = <GbridgeRawWebSocket>{};
+  Completer<bool>? _livenessProbe;
+  bool _pendingImmediateReconnect = false;
 
   ({String? clientId, String eventId, String kind, String? sessionId, Map<String, dynamic> payload})?
       takePendingInteraction(String id) {
@@ -214,9 +217,9 @@ class VanillaDshMuxEngine {
         'payload': {'args': const <String, dynamic>{}},
       });
 
-      // 2) Wait briefly for `$events` ready frame, but never block connection if host peer is read-only.
+      // 2) Wait briefly for `$events` ready frame (up to 1.8s for WAN links) without blocking read-only peers.
       _handshakeTimer?.cancel();
-      _handshakeTimer = Timer(const Duration(milliseconds: 1400), () {
+      _handshakeTimer = Timer(const Duration(milliseconds: 1800), () {
         _handshakeTimer = null;
         if (epoch == _connEpoch && !welcomeCompleter.isCompleted) {
           _finishHandshake(epoch, welcomeCompleter);
@@ -226,7 +229,6 @@ class VanillaDshMuxEngine {
       final info = await welcomeCompleter.future.timeout(const Duration(seconds: 12));
       if (epoch != _connEpoch) return info;
       _reconnectAttempt = 0;
-      _lastInboundAtMs = DateTime.now().millisecondsSinceEpoch;
       _startIdleWatchdog(epoch);
 
       // 3) Re-open every subscribed channel not already opened by handshake listeners.
@@ -244,18 +246,25 @@ class VanillaDshMuxEngine {
         _closeCurrentSocket();
         final errText = err.toString().toLowerCase();
         final isAuthRejected = (err is GbridgeException && (err.status == 401 || err.status == 403)) ||
-            errText.contains('http status code: 401') ||
-            errText.contains('http status code: 403') ||
+            RegExp(r'http status code:\s*(401|403)\b').hasMatch(errText) ||
             errText.contains('unauthorized') ||
             errText.contains('forbidden');
         if (isAuthRejected) {
+          _pendingImmediateReconnect = false;
           _setPhase(ConnectionPhase.needsAuth);
         } else {
           final willReconnect = autoReconnect && !_manualDisconnect && !_disposed;
           if (willReconnect) {
             _setPhase(ConnectionPhase.reconnecting);
-            if (_reconnectTimer == null) _scheduleReconnect();
+            if (_pendingImmediateReconnect) {
+              _pendingImmediateReconnect = false;
+              _reconnectAttempt = 0;
+              _scheduleReconnect(immediate: true);
+            } else if (_reconnectTimer == null) {
+              _scheduleReconnect();
+            }
           } else {
+            _pendingImmediateReconnect = false;
             _setPhase(ConnectionPhase.error);
           }
         }
@@ -308,7 +317,9 @@ class VanillaDshMuxEngine {
     Map<String, dynamic> args, {
     Duration timeout = const Duration(seconds: 4),
   }) async {
-    if (_ws == null || _phase != ConnectionPhase.connected) {
+    // Reuse the primary multiplexed `/api/remote.mux` socket as soon as it is open
+    // (even while `$events` handshake is completing) to avoid spawning a second throwaway WS!
+    if (_ws == null) {
       // Open a short-lived mux connection if the main stream isn't connected yet.
       final deadline = DateTime.now().add(timeout);
       GbridgeRawWebSocket? tempWs;
@@ -322,6 +333,11 @@ class VanillaDshMuxEngine {
           timedOut = true;
           throw TimeoutException('oneshot socket open timed out');
         });
+        if (_disposed || _manualDisconnect) {
+          unawaited(tempWs.close().catchError((_) {}));
+          throw const GbridgeException(status: 0, code: 'gbridge/ws_closed', message: 'mux disposed');
+        }
+        _throwawaySockets.add(tempWs);
         final remaining = deadline.difference(DateTime.now());
         if (remaining <= Duration.zero) {
           throw TimeoutException('oneshot stream timed out before open');
@@ -348,7 +364,13 @@ class VanillaDshMuxEngine {
             if (!completer.isCompleted) completer.completeError(e);
           },
           onDone: () {
-            if (!completer.isCompleted) completer.complete(null);
+            if (!completer.isCompleted) {
+              completer.completeError(const GbridgeException(
+                status: 0,
+                code: 'gbridge/ws_closed',
+                message: 'throwaway mux socket closed before response',
+              ));
+            }
           },
         );
         tempWs.sendText(jsonEncode({
@@ -366,10 +388,14 @@ class VanillaDshMuxEngine {
           await sub.cancel();
         }
       } finally {
-        await tempWs?.close().catchError((_) {});
+        if (tempWs != null) {
+          _throwawaySockets.remove(tempWs);
+          await tempWs.close().catchError((_) {});
+        }
       }
     }
 
+    final usedWs = _ws;
     final sid = _nextStreamId('oneshot');
     final completer = Completer<dynamic>();
     _oneShotWaiters[sid] = completer;
@@ -382,8 +408,12 @@ class VanillaDshMuxEngine {
     try {
       return await completer.future.timeout(timeout);
     } finally {
-      _oneShotWaiters.remove(sid);
-      _send({'type': 'cancel', 'streamId': sid});
+      final stillRegistered = _oneShotWaiters.remove(sid) != null;
+      // Only send `cancel` if the stream did NOT already terminate cleanly via item/end/error
+      // AND we are still on the same underlying WebSocket!
+      if (stillRegistered && identical(_ws, usedWs)) {
+        _send({'type': 'cancel', 'streamId': sid});
+      }
     }
   }
 
@@ -450,7 +480,10 @@ class VanillaDshMuxEngine {
 
   void reconnectNow() {
     if (_disposed || _manualDisconnect) return;
-    if (_activeConnects > 0) return;
+    if (_activeConnects > 0) {
+      _pendingImmediateReconnect = true;
+      return;
+    }
     if (_phase == ConnectionPhase.connected && _ws != null) {
       unawaited(checkLiveness());
       return;
@@ -459,6 +492,7 @@ class VanillaDshMuxEngine {
         _phase == ConnectionPhase.reconnecting ||
         _phase == ConnectionPhase.disconnected ||
         _phase == ConnectionPhase.error) {
+      _pendingImmediateReconnect = false;
       _reconnectTimer?.cancel();
       _reconnectTimer = null;
       _reconnectAttempt = 0;
@@ -496,16 +530,33 @@ class VanillaDshMuxEngine {
       return false;
     }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    if (!force && nowMs - _lastInboundAtMs < 4000) return true;
+    if (!force && _lastInboundAtMs > 0 && nowMs - _lastInboundAtMs < 4000) return true;
     final epoch = _connEpoch;
+    final existing = _livenessProbe;
+    if (existing != null && !existing.isCompleted) {
+      final ok = await existing.future.timeout(timeout, onTimeout: () => false);
+      if (!ok && epoch == _connEpoch && !_disposed && !_manualDisconnect) {
+        _handleDisconnect(epoch);
+      }
+      return ok;
+    }
+    final probe = Completer<bool>();
+    _livenessProbe = probe;
     try {
       await readFirstStreamItem('workspace/follow', const {}, timeout: timeout);
+      if (identical(_livenessProbe, probe)) _livenessProbe = null;
+      if (!probe.isCompleted) probe.complete(true);
       return true;
     } catch (err) {
       // Only tear down on timeout or dead-socket errors; an RPC-level rejection means WS is alive!
       final isDead = err is TimeoutException ||
           (err is GbridgeException && (err.code == 'gbridge/ws_closed' || err.status == 0));
-      if (!isDead) return true;
+      if (identical(_livenessProbe, probe)) _livenessProbe = null;
+      if (!isDead) {
+        if (!probe.isCompleted) probe.complete(true);
+        return true;
+      }
+      if (!probe.isCompleted) probe.complete(false);
       if (epoch == _connEpoch && !_disposed && !_manualDisconnect) {
         _handleDisconnect(epoch);
       }
@@ -633,9 +684,10 @@ class VanillaDshMuxEngine {
         final pending = _pendingWelcome;
         if (pending != null && !pending.isCompleted) {
           _finishHandshake(epoch, pending);
-        } else if (epoch == _connEpoch && _phase == ConnectionPhase.connected && !_disposed && !_manualDisconnect) {
-          // `$events` closed unexpectedly while WS stays alive — clear stale interactions bound
-          // to the dead clientId and reopen so approvals/questions keep arriving cleanly.
+        }
+        // Always schedule `$events` reopen even if it closed/errored during initial handshake
+        // so approvals, user questions, and host notifications never stay permanently deaf!
+        if (epoch == _connEpoch && _phase == ConnectionPhase.connected && !_disposed && !_manualDisconnect) {
           final deadClientId = _eventsClientId;
           _eventsClientId = null;
           if (deadClientId != null && _pendingInteractions.isNotEmpty) {
@@ -1303,7 +1355,9 @@ class VanillaDshMuxEngine {
     if (ws == null) return;
     try {
       ws.sendText(jsonEncode(frame));
-    } catch (_) {}
+    } catch (_) {
+      _handleDisconnect(_connEpoch);
+    }
   }
 
   void _startIdleWatchdog(int epoch) {
@@ -1331,6 +1385,13 @@ class VanillaDshMuxEngine {
     _handshakeTimer = null;
     _eventsReopenTimer?.cancel();
     _eventsReopenTimer = null;
+    final probe = _livenessProbe;
+    _livenessProbe = null;
+    if (probe != null && !probe.isCompleted) probe.complete(false);
+    for (final tws in _throwawaySockets.toList(growable: false)) {
+      _throwawaySockets.remove(tws);
+      unawaited(tws.close().catchError((_) {}));
+    }
     _wsSub?.cancel();
     _wsSub = null;
     final old = _ws;
@@ -1392,11 +1453,16 @@ class VanillaDshMuxEngine {
     }
   }
 
-  void _scheduleReconnect() {
+  void _scheduleReconnect({bool immediate = false}) {
     _reconnectTimer?.cancel();
-    final baseMs = (700 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(700, 15000);
-    final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4; // +/- 20% jitter
-    final delayMs = (baseMs * jitterFactor).round().clamp(500, 18000);
+    final int delayMs;
+    if (immediate) {
+      delayMs = 0;
+    } else {
+      final baseMs = (700 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(700, 15000);
+      final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4; // +/- 20% jitter
+      delayMs = (baseMs * jitterFactor).round().clamp(500, 18000);
+    }
     _reconnectAttempt++;
     _reconnectTimer = Timer(Duration(milliseconds: delayMs), () {
       _reconnectTimer = null;

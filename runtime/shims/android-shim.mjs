@@ -100,44 +100,215 @@ if (isMainThread && process.env.NODE_COMPILE_CACHE) {
 }
 
 // 1. Ensure DNS servers stay populated and track `/etc/resolv.conf` changes across Wi-Fi/5G/VPN switches.
-let lastResolvMtimeMs = 0;
-function syncDnsFromResolvConf(force = false) {
+// Also monitor `/run/grassbag/net-gen` (atomically updated by Android ConnectivityManager / proxy toggle)
+// so `undici`'s global HTTP/TLS keep-alive pool is immediately recycled on Wi-Fi <-> 5G / VPN / proxy
+// handoffs — preventing `POST /v1/messages` LLM turns from picking up poisoned half-open sockets!
+let lastResolvKey = '';
+let lastNetGenKey = '';
+const NET_GEN_FILE = process.env.GBRIDGE_NET_GEN_FILE || '/run/grassbag/net-gen';
+// Node 24 (Undici v7) stores its live Agent on `undici.globalDispatcher.2` while keeping a v6
+// `Dispatcher1Wrapper` on `undici.globalDispatcher.1`; Node 20/22 (Undici v6) uses `.1` directly.
+const UNDICI_DISPATCHER_SYMS = [
+  Symbol.for('undici.globalDispatcher.2'),
+  Symbol.for('undici.globalDispatcher.1'),
+];
+let lastDispatcherResetAtMs = 0;
+
+function resetUndiciGlobalDispatcher(proxyInfo = null) {
+  const now = Date.now();
+  if (!proxyInfo && now - lastDispatcherResetAtMs < 400) return false;
+  lastDispatcherResetAtMs = now;
   try {
-    const fallback = (process.env.GBRIDGE_DNS_SERVERS || '223.5.5.5,8.8.8.8,1.1.1.1')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    let parsed = [];
-    try {
-      const st = fs.statSync('/etc/resolv.conf');
-      if (!force && st.mtimeMs === lastResolvMtimeMs) return;
-      lastResolvMtimeMs = st.mtimeMs;
-      const raw = fs.readFileSync('/etc/resolv.conf', 'utf8');
-      for (const line of raw.split('\n')) {
-        const m = /^\s*nameserver\s+([^\s#]+)/.exec(line);
-        if (!m) continue;
-        const ip = m[1].trim();
-        if (!ip || ip === '127.0.0.1' || ip === '127.0.0.53' || ip === '::1') continue;
-        if (ip.toLowerCase().startsWith('fe80:')) continue; // Unscoped IPv6 link-local is unroutable.
-        if (!parsed.includes(ip)) parsed.push(ip);
+    if (proxyInfo && typeof proxyInfo === 'object') {
+      const proxyUrl = typeof proxyInfo.proxyUrl === 'string' ? proxyInfo.proxyUrl.trim() : '';
+      const noProxy = typeof proxyInfo.noProxy === 'string' ? proxyInfo.noProxy.trim() : '';
+      if (proxyUrl) {
+        process.env.HTTP_PROXY = proxyUrl;
+        process.env.HTTPS_PROXY = proxyUrl;
+        process.env.http_proxy = proxyUrl;
+        process.env.https_proxy = proxyUrl;
+        process.env.NO_PROXY = noProxy || '127.0.0.1,localhost,::1';
+        process.env.no_proxy = process.env.NO_PROXY;
+        process.env.NODE_USE_ENV_PROXY = '1';
+      } else if (proxyInfo.proxyUrl === '') {
+        delete process.env.HTTP_PROXY;
+        delete process.env.HTTPS_PROXY;
+        delete process.env.http_proxy;
+        delete process.env.https_proxy;
       }
-    } catch {}
-    const effective = parsed.length > 0 ? parsed : fallback;
-    if (effective.length > 0) {
-      const current = dns.getServers();
-      const same = Array.isArray(current) &&
-        current.length === effective.length &&
-        current.every((v, idx) => v === effective[idx]);
-      if (!same) dns.setServers(effective);
     }
-  } catch {
-    // Ignore if runtime locks DNS resolver.
+    let targetSym = null;
+    let cur = null;
+    for (const sym of UNDICI_DISPATCHER_SYMS) {
+      const candidate = globalThis[sym];
+      if (candidate && typeof candidate === 'object') {
+        targetSym = sym;
+        cur = candidate;
+        break;
+      }
+    }
+    if (!cur || !targetSym) return false;
+    const Ctor = cur.constructor;
+    if (typeof Ctor === 'function') {
+      let next = null;
+      try {
+        next = new Ctor({
+          keepAliveTimeout: 15_000,
+          keepAliveMaxTimeout: 30_000,
+          connect: { timeout: 15_000 },
+        });
+      } catch {
+        try { next = new Ctor(); } catch {}
+      }
+      if (next && next !== cur) {
+        globalThis[targetSym] = next;
+        // Gracefully drain/close idle keep-alive sockets on the stale dispatcher without aborting in-flight streams!
+        try {
+          if (typeof cur.close === 'function') {
+            Promise.resolve(cur.close()).catch(() => {});
+          }
+        } catch {}
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
+function parseNetGenContent(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text);
+      return {
+        gen: String(parsed?.gen ?? text),
+        proxyUrl: typeof parsed?.proxyUrl === 'string' ? parsed.proxyUrl : undefined,
+        noProxy: typeof parsed?.noProxy === 'string' ? parsed.noProxy : undefined,
+      };
+    } catch {}
+  }
+  return { gen: text };
+}
+
+function syncNetGenSync(force = false) {
+  if (!isLocalAndroid && !process.env.GBRIDGE_NET_GEN_FILE) return false;
+  try {
+    const st = fs.statSync(NET_GEN_FILE);
+    const key = `${st.ino}:${st.mtimeMs}:${st.size}`;
+    if (!force && key === lastNetGenKey) return false;
+    const raw = fs.readFileSync(NET_GEN_FILE, 'utf8');
+    const hadPrev = lastNetGenKey.length > 0;
+    lastNetGenKey = key;
+    const info = parseNetGenContent(raw);
+    if (hadPrev || force || (info && typeof info.proxyUrl === 'string')) {
+      syncDnsFromResolvConf(true);
+      return resetUndiciGlobalDispatcher(info);
+    }
+  } catch {}
+  return false;
+}
+
+function syncNetGenAsync(force = false) {
+  if (!isLocalAndroid && !process.env.GBRIDGE_NET_GEN_FILE) return;
+  fs.promises.stat(NET_GEN_FILE)
+    .then((st) => {
+      const key = `${st.ino}:${st.mtimeMs}:${st.size}`;
+      if (!force && key === lastNetGenKey) return null;
+      return fs.promises.readFile(NET_GEN_FILE, 'utf8').then((raw) => ({ key, raw }));
+    })
+    .then((res) => {
+      if (!res) return;
+      const hadPrev = lastNetGenKey.length > 0;
+      lastNetGenKey = res.key;
+      const info = parseNetGenContent(res.raw);
+      if (hadPrev || force || (info && typeof info.proxyUrl === 'string')) {
+        syncDnsFromResolvConfAsync(true);
+        resetUndiciGlobalDispatcher(info);
+      }
+    })
+    .catch(() => {});
+}
+
+function applyDnsServersList(parsed) {
+  const fallback = (process.env.GBRIDGE_DNS_SERVERS || '223.5.5.5,8.8.8.8,1.1.1.1')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const effective = parsed.length > 0 ? parsed : fallback;
+  if (effective.length > 0) {
+    const current = dns.getServers();
+    const same = Array.isArray(current) &&
+      current.length === effective.length &&
+      current.every((v, idx) => v === effective[idx]);
+    if (!same) dns.setServers(effective);
   }
 }
-syncDnsFromResolvConf(true);
+function parseResolvConfText(raw) {
+  const parsed = [];
+  for (const line of raw.split('\n')) {
+    const m = /^\s*nameserver\s+([^\s#]+)/.exec(line);
+    if (!m) continue;
+    const ip = m[1].trim();
+    if (!ip || ip === '127.0.0.1' || ip === '127.0.0.53' || ip === '::1') continue;
+    if (ip.toLowerCase().startsWith('fe80:')) continue; // Unscoped IPv6 link-local is unroutable.
+    if (!parsed.includes(ip)) parsed.push(ip);
+  }
+  return parsed;
+}
+function syncDnsFromResolvConf(force = false) {
+  try {
+    let parsed = [];
+    let nextKey = '';
+    try {
+      const st = fs.statSync('/etc/resolv.conf');
+      nextKey = `${st.ino}:${st.mtimeMs}:${st.size}`;
+      if (!force && nextKey === lastResolvKey) return;
+      parsed = parseResolvConfText(fs.readFileSync('/etc/resolv.conf', 'utf8'));
+    } catch {}
+    // Commit `lastResolvKey` strictly AFTER `applyDnsServersList` succeeds so a transient
+    // `ERR_DNS_SET_SERVERS_FAILED` during an in-flight c-ares lookup retries on the next tick!
+    applyDnsServersList(parsed);
+    if (nextKey) lastResolvKey = nextKey;
+  } catch {
+    // Ignore if runtime locks DNS resolver; will retry on next poll.
+  }
+}
+function syncDnsFromResolvConfAsync(force = false) {
+  fs.promises.stat('/etc/resolv.conf')
+    .then((st) => {
+      const nextKey = `${st.ino}:${st.mtimeMs}:${st.size}`;
+      if (!force && nextKey === lastResolvKey) return null;
+      return fs.promises.readFile('/etc/resolv.conf', 'utf8').then((raw) => ({ nextKey, raw }));
+    })
+    .then((res) => {
+      if (!res) return;
+      try {
+        applyDnsServersList(parseResolvConfText(res.raw));
+        lastResolvKey = res.nextKey;
+      } catch {}
+    })
+    .catch(() => {
+      if (force) {
+        try { applyDnsServersList([]); } catch {}
+      }
+    });
+}
 if (isMainThread) {
-  const dnsTimer = setInterval(() => syncDnsFromResolvConf(false), 2500);
+  setImmediate(() => {
+    syncDnsFromResolvConfAsync(true);
+    syncNetGenAsync(false);
+  });
+  const dnsTimer = setInterval(() => {
+    syncDnsFromResolvConfAsync(false);
+    syncNetGenAsync(false);
+  }, 5000);
   dnsTimer.unref?.();
+} else {
+  setImmediate(() => {
+    syncDnsFromResolvConfAsync(true);
+    syncNetGenAsync(false);
+  });
 }
 
 // 1b. Resilient `globalThis.fetch` wrapper on Android local runtime:
@@ -207,16 +378,36 @@ if (isLocalAndroid && typeof globalThis.fetch === 'function' && process.env.GBRI
     return true;
   };
 
+  const PERMANENT_TLS_CODES = new Set([
+    'CERT_HAS_EXPIRED',
+    'CERT_NOT_YET_VALID',
+    'DEPTH_ZERO_SELF_SIGNED_CERT',
+    'SELF_SIGNED_CERT_IN_CHAIN',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+    'ERR_TLS_CERT_ALTNAME_INVALID',
+    'ERR_SSL_WRONG_VERSION_NUMBER',
+    'HOSTNAME_MISMATCH',
+  ]);
+
   const isRetryableTransportError = (err) => {
     if (!err || typeof err !== 'object') return false;
     if (err.name === 'AbortError' || err.name === 'TimeoutError') return false;
+    let sawGenericFetchFailed = false;
     let cur = err;
     for (let depth = 0; cur && depth < 5; depth++) {
       const code = typeof cur.code === 'string' ? cur.code : '';
+      if (code && PERMANENT_TLS_CODES.has(code)) return false;
       if (code && RETRYABLE_CODES.has(code)) return true;
       const msg = typeof cur.message === 'string' ? cur.message.toLowerCase() : '';
       if (
-        msg.includes('fetch failed') ||
+        msg.includes('certificate') ||
+        msg.includes('self signed') ||
+        msg.includes('altname') ||
+        msg.includes('wrong version number')
+      ) {
+        return false;
+      }
+      if (
         msg.includes('other side closed') ||
         msg.includes('socket hang up') ||
         msg.includes('econnreset') ||
@@ -226,14 +417,18 @@ if (isLocalAndroid && typeof globalThis.fetch === 'function' && process.env.GBRI
         msg.includes('ehostunreach') ||
         msg.includes('enetunreach') ||
         msg.includes('connect timeout') ||
-        msg.includes('tls') ||
-        msg.includes('unexpected eof')
+        msg.includes('unexpected eof') ||
+        msg.includes('tls connection was disconnected') ||
+        msg.includes('before secure tls connection was established')
       ) {
         return true;
       }
+      if (msg === 'fetch failed') {
+        sawGenericFetchFailed = true;
+      }
       cur = cur.cause;
     }
-    return false;
+    return sawGenericFetchFailed;
   };
 
   const sleepWithSignal = (ms, signal) => new Promise((resolve, reject) => {
@@ -284,6 +479,11 @@ if (isLocalAndroid && typeof globalThis.fetch === 'function' && process.env.GBRI
       SAFE_RETRY_METHODS.has(method) &&
       isBodyReplayable(input, init);
     const delaysMs = [350, 900, 1800];
+    // Before initiating an outbound non-loopback request (including POST LLM turns), check whether
+    // Android signalled a Wi-Fi/5G/VPN/proxy transition so we never pick a poisoned pooled socket!
+    if (urlStr && !isLoopbackUrl(urlStr)) {
+      syncNetGenSync(false);
+    }
     let attempt = 0;
     while (true) {
       try {
@@ -291,9 +491,10 @@ if (isLocalAndroid && typeof globalThis.fetch === 'function' && process.env.GBRI
         return await origFetch(input, effectiveInit);
       } catch (err) {
         if (isRetryableTransportError(err)) {
-          // Even for non-retryable methods (POST), refresh DNS immediately after a transport fault
-          // so the caller's own next request uses up-to-date resolvers after a Wi-Fi/5G handoff.
+          // Even for non-retryable methods (POST), refresh DNS AND recycle the stale undici pool
+          // immediately after a transport fault so the caller's next turn uses fresh sockets!
           syncDnsFromResolvConf(true);
+          resetUndiciGlobalDispatcher();
         }
         if (
           !canRetry ||
@@ -467,10 +668,10 @@ if (isMainThread && (process.env.GBRIDGE_ZOD_DEDUPE !== '0' || isDshBoot)) {
           try { return Math.trunc(origStat0.call(fs, fp).mtimeMs); } catch { return 0; }
         };
         const dshMt = safeMtime(pathJoin(bootSlotReal, 'node_modules/@deepseek-ai/dsh/package.json'));
-        const gbMt = safeMtime(pathJoin(bootSlotReal, 'dsh-gbridge/package.json'));
-        const patchMt = safeMtime(pathJoin(bootSlotReal, 'dsh-gbridge/cordis.patch.yml'));
         const rootPkgMt = safeMtime(pathJoin(bootSlotReal, 'package.json'));
-        bootSnapshotKey = `${bootSlotReal}|${dshMt}|${gbMt}|${patchMt}|${rootPkgMt}|${process.version}`;
+        // Scope snapshot key strictly to immutable DSH core slot (exclude `dsh-gbridge/` and
+        // `cordis.patch.yml` so APK gbridge updates & WebUI toggles never blow away the 830-module DSH cache!).
+        bootSnapshotKey = `${bootSlotReal}|${dshMt}|${rootPkgMt}|${process.version}`;
         bootSnapshotPath = process.env.GBRIDGE_BOOT_SNAPSHOT_FILE || pathJoin(cacheDir, 'gbridge-boot-snapshot-v1.bin');
         if (origExists0.call(fs, bootSnapshotPath)) {
           const raw = origReadFile0.call(fs, bootSnapshotPath);
@@ -479,7 +680,7 @@ if (isMainThread && (process.env.GBRIDGE_ZOD_DEDUPE !== '0' || isDshBoot)) {
             const bodyStart = 12 + headerLen;
             if (headerLen > 0 && bodyStart <= raw.length) {
               const header = JSON.parse(raw.subarray(12, bodyStart).toString('utf8'));
-              if (header && header.v === 1 && header.key === bootSnapshotKey && Array.isArray(header.modules)) {
+              if (header && (header.v === 1 || header.v === 2) && header.key === bootSnapshotKey && Array.isArray(header.modules)) {
                 let off = bodyStart;
                 const modMap = new Map();
                 let valid = true;
@@ -492,10 +693,26 @@ if (isMainThread && (process.env.GBRIDGE_ZOD_DEDUPE !== '0' || isDshBoot)) {
                   modMap.set(url, { format: fmt, source: raw.subarray(off, off + byteLen) });
                   off += byteLen;
                 }
+                let loadedManifests = null;
+                if (valid && header.v === 2 && Array.isArray(header.manifestSlices)) {
+                  // v2 stores manifest bytes raw in the binary body to avoid multi-MB JSON escaping/parse!
+                  loadedManifests = new Map();
+                  for (const entry of header.manifestSlices) {
+                    const [fp, byteLen] = entry;
+                    if (typeof fp !== 'string' || typeof byteLen !== 'number' || byteLen < 0 || off + byteLen > raw.length) {
+                      valid = false;
+                      break;
+                    }
+                    loadedManifests.set(fp, raw.subarray(off, off + byteLen));
+                    off += byteLen;
+                  }
+                } else if (valid && header.manifests && typeof header.manifests === 'object') {
+                  loadedManifests = header.manifests;
+                }
                 if (valid && off === raw.length && modMap.size > 0) {
                   snapModules = modMap;
                   snapResolves = new Map(Object.entries(header.resolves || {}));
-                  snapManifestsObj = header.manifests && typeof header.manifests === 'object' ? header.manifests : null;
+                  snapManifestsObj = loadedManifests;
                   bootSnapshotLoaded = true;
                   bootSnapshotActive = true;
                 }
@@ -549,16 +766,18 @@ if (isMainThread && (process.env.GBRIDGE_ZOD_DEDUPE !== '0' || isDshBoot)) {
               bootSnapshotActive &&
               recResolves &&
               inSlotParent &&
+              !parent.includes('/dsh-gbridge/') &&
               res?.url &&
               typeof res.url === 'string' &&
-              res.url.startsWith(rootUrlPrefix)
+              res.url.startsWith(rootUrlPrefix) &&
+              !res.url.includes('/dsh-gbridge/')
             ) {
               recResolves[parent + '\0' + specifier] = [res.url, res.format || ''];
             }
             return res;
           },
           load(url, context, nextLoad) {
-            if (bootSnapshotActive && snapModules && url.startsWith(rootUrlPrefix)) {
+            if (bootSnapshotActive && snapModules && url.startsWith(rootUrlPrefix) && !url.includes('/dsh-gbridge/')) {
               const hit = snapModules.get(url);
               if (hit !== undefined) {
                 return { format: hit.format, source: hit.source, shortCircuit: true };
@@ -569,6 +788,7 @@ if (isMainThread && (process.env.GBRIDGE_ZOD_DEDUPE !== '0' || isDshBoot)) {
               bootSnapshotActive &&
               recModules &&
               url.startsWith(rootUrlPrefix) &&
+              !url.includes('/dsh-gbridge/') &&
               res?.source != null &&
               (res.format === 'module' || res.format === 'commonjs' || res.format === 'json')
             ) {
@@ -594,16 +814,21 @@ function finalizeBootSnapshot(collectedManifests) {
   let pendingWrite = null;
   if (bootSnapshotActive && !bootSnapshotLoaded && bootSnapshotPath && bootSnapshotKey && recModules && recModules.size > 0) {
     const slotPrefix = bootSlotReal ? `${bootSlotReal}/` : '';
-    const manifestsToSave = Object.create(null);
+    const manifestSlices = [];
+    const manifestChunks = [];
     if (collectedManifests && slotPrefix) {
       for (const [k, v] of collectedManifests.entries()) {
         if (
           k.startsWith(slotPrefix) &&
           !k.startsWith('/opt/dsh-slots/current/') &&
-          (k.endsWith('/package.json') || k.endsWith('.yml') || k.endsWith('.yaml')) &&
-          v.length <= 128 * 1024
+          !k.includes('/dsh-gbridge/') &&
+          (k.endsWith('/package.json') || k.endsWith('.yml') || k.endsWith('.yaml'))
         ) {
-          manifestsToSave[k] = v;
+          const buf = Buffer.isBuffer(v) ? v : Buffer.from(String(v), 'utf8');
+          if (buf.length <= 128 * 1024) {
+            manifestSlices.push([k, buf.length]);
+            manifestChunks.push(buf);
+          }
         }
       }
     }
@@ -617,9 +842,9 @@ function finalizeBootSnapshot(collectedManifests) {
       path: bootSnapshotPath,
       key: bootSnapshotKey,
       resolves: recResolves || Object.create(null),
-      manifests: manifestsToSave,
+      manifestSlices,
       modEntries,
-      chunks,
+      chunks: [...chunks, ...manifestChunks],
     };
   }
   bootSnapshotActive = false;
@@ -638,25 +863,40 @@ function finalizeBootSnapshot(collectedManifests) {
       try {
         const hdrBuf = Buffer.from(
           JSON.stringify({
-            v: 1,
+            v: 2,
             key: pendingWrite.key,
             resolves: pendingWrite.resolves,
-            manifests: pendingWrite.manifests,
             modules: pendingWrite.modEntries,
+            manifestSlices: pendingWrite.manifestSlices,
           }),
           'utf8',
         );
         const lenBuf = Buffer.allocUnsafe(4);
         lenBuf.writeUInt32LE(hdrBuf.length, 0);
-        const payload = Buffer.concat([SNAPSHOT_MAGIC, lenBuf, hdrBuf, ...pendingWrite.chunks]);
+        const buffers = [SNAPSHOT_MAGIC, lenBuf, hdrBuf, ...pendingWrite.chunks];
         const tmpPath = `${pendingWrite.path}.tmp.${process.pid}`;
         if (process.env.GBRIDGE_BOOT_SNAPSHOT_SYNC_FLUSH === '1') {
           fs.mkdirSync(pathDirname(pendingWrite.path), { recursive: true });
-          fs.writeFileSync(tmpPath, payload);
+          const fd = fs.openSync(tmpPath, 'w');
+          try {
+            fs.writevSync(fd, buffers);
+          } finally {
+            fs.closeSync(fd);
+          }
           fs.renameSync(tmpPath, pendingWrite.path);
         } else {
           fs.promises.mkdir(pathDirname(pendingWrite.path), { recursive: true })
-            .then(() => fs.promises.writeFile(tmpPath, payload))
+            .then(async () => {
+              const fh = await fs.promises.open(tmpPath, 'w');
+              try {
+                // Write in vectored batches (avoids 32MB Buffer.concat spike and IOV_MAX limits).
+                for (let i = 0; i < buffers.length; i += 256) {
+                  await fh.writev(buffers.slice(i, i + 256));
+                }
+              } finally {
+                await fh.close();
+              }
+            })
             .then(() => fs.promises.rename(tmpPath, pendingWrite.path))
             .catch(() => {
               fs.promises.unlink(tmpPath).catch(() => {});
@@ -667,7 +907,7 @@ function finalizeBootSnapshot(collectedManifests) {
     if (process.env.GBRIDGE_BOOT_SNAPSHOT_SYNC_FLUSH === '1') {
       writeSnapshot();
     } else {
-      const wt = setTimeout(writeSnapshot, 2500);
+      const wt = setTimeout(writeSnapshot, 2000);
       wt.unref?.();
     }
   }
@@ -726,8 +966,11 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
         components.set(nmDir, nmDir);
 
         if (snapManifestsObj) {
-          for (const [k, v] of Object.entries(snapManifestsObj)) {
-            if (typeof k === 'string' && typeof v === 'string' && k.startsWith(slotReal)) {
+          const entries = snapManifestsObj instanceof Map
+            ? snapManifestsObj.entries()
+            : Object.entries(snapManifestsObj);
+          for (const [k, v] of entries) {
+            if (typeof k === 'string' && k.startsWith(slotReal) && (typeof v === 'string' || Buffer.isBuffer(v))) {
               manifests.set(k, v);
               components.set(k, k);
               const dir = pathDirname(k);
@@ -970,6 +1213,10 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
             if (typeof hit === 'string') {
               text = manifests.get(hit);
               if (text !== undefined) {
+                if (Buffer.isBuffer(text)) {
+                  text = text.toString('utf8');
+                  manifests.set(hit, text);
+                }
                 manifests.set(ps, text);
                 return text;
               }
@@ -982,6 +1229,10 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
               throw makeMissing(hit.code, 'open', ps);
             }
           } else {
+            if (Buffer.isBuffer(text)) {
+              text = text.toString('utf8');
+              manifests.set(ps, text);
+            }
             return text;
           }
         }
@@ -1030,6 +1281,20 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
       return Reflect.apply(origReaddir, this, arguments);
     }
 
+    const rawGraceMs = Number(process.env.GBRIDGE_BOOT_CACHE_GRACE_MS);
+    const bootCacheGraceMs = Number.isFinite(rawGraceMs) && rawGraceMs > 0 ? Math.min(rawGraceMs, 3000) : 0;
+    let graceTimer = null;
+    const finishBootCacheAndScheduleCompileFlush = () => {
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      uninstallBootCache();
+      // When compile cache is empty (Boot #1), flush earlier at [3.5s, 15s] so quick app exits
+      // still persist the V8 bytecode cache; on warm boots, keep a gentle [12s, 30s] cadence.
+      const delays = process.env.GBRIDGE_COMPILE_CACHE_EMPTY === '1' ? [3500, 15000] : [12000, 30000];
+      scheduleCompileCacheFlush(delays);
+    };
     const inspectBootOutput = (chunk) => {
       if (!active) return;
       const text =
@@ -1038,11 +1303,18 @@ if (isDshBoot && process.env.GBRIDGE_BOOT_CACHE !== '0') {
           : ArrayBuffer.isView(chunk)
             ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength).toString()
             : String(chunk);
+      if (text.includes('[gbridge] UDS endpoints ready')) {
+        finishBootCacheAndScheduleCompileFlush();
+        return;
+      }
       if (text.includes('?token=') || text.includes('dsh web:')) {
-        uninstallBootCache();
-        // Flush V8 compile cache ONLY after boot + initial Flutter hydration settle (never 600ms
-        // mid-boot, since `module.flushCompileCache()` is synchronous and freezes the event loop!).
-        scheduleCompileCacheFlush([12000, 30000]);
+        if (bootCacheGraceMs <= 0) {
+          finishBootCacheAndScheduleCompileFlush();
+        } else if (!graceTimer) {
+          // Keep GBSNAP01 active briefly while late plugins (`session-controller`, `llm-*`) finish mounting!
+          graceTimer = setTimeout(finishBootCacheAndScheduleCompileFlush, bootCacheGraceMs);
+          graceTimer.unref?.();
+        }
       }
     };
 

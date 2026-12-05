@@ -112,17 +112,17 @@ object TarGzExtractor {
                     when (typeFlag) {
                         'L' -> {
                             pendingLongName = readPayloadString(tar, rawSize)
-                            skipPadding(tar, rawSize)
+                            skipPadding(tar, rawSize, ioBuf)
                             continue
                         }
                         'K' -> {
                             pendingLongLink = readPayloadString(tar, rawSize)
-                            skipPadding(tar, rawSize)
+                            skipPadding(tar, rawSize, ioBuf)
                             continue
                         }
                         'x', 'g' -> {
                             val pax = parsePaxHeaders(readPayloadBytes(tar, rawSize))
-                            skipPadding(tar, rawSize)
+                            skipPadding(tar, rawSize, ioBuf)
                             if (typeFlag == 'x') {
                                 pax["path"]?.let { paxPath = it }
                                 pax["linkpath"]?.let { paxLinkPath = it }
@@ -154,8 +154,8 @@ object TarGzExtractor {
                     paxSize = null
 
                     if (effectiveName == null) {
-                        skipFully(tar, size)
-                        skipPadding(tar, size)
+                        skipFully(tar, size, ioBuf)
+                        skipPadding(tar, size, ioBuf)
                         continue
                     }
 
@@ -196,7 +196,7 @@ object TarGzExtractor {
                             if (!freshDir || (mode and 0xE00) != 0) {
                                 runCatching { Os.chmod(targetFile.absolutePath, (mode and 0xFFF) or 0x1C0) }
                             }
-                            skipFully(tar, size)
+                            skipFully(tar, size, ioBuf)
                         }
                         '2' -> {
                             verifyParentContained(targetFile, requireDirExists = true)
@@ -220,7 +220,7 @@ object TarGzExtractor {
                                         (symCanonPath != null && (p == symCanonPath || p.startsWith(symCanonPrefix!!)))
                                 )
                             }
-                            skipFully(tar, size)
+                            skipFully(tar, size, ioBuf)
                         }
                         '1' -> {
                             val linkRel = sanitizeRelativePath(effectiveLink)
@@ -239,7 +239,7 @@ object TarGzExtractor {
                                     deferredHardlinks.add(linkTarget to targetFile)
                                 }
                             }
-                            skipFully(tar, size)
+                            skipFully(tar, size, ioBuf)
                         }
                         '0', '\u0000' -> {
                             verifyParentContained(targetFile, requireDirExists = true)

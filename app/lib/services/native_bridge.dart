@@ -178,7 +178,14 @@ class NativeRuntimeStatus {
     bool? initialized,
     bool? engineRunning,
     String? engineState,
+    String? engineError,
+    bool clearEngineError = false,
     String? bridgeSocketPath,
+    String? bridgeHttpUrl,
+    String? dshWebUrl,
+    String? bridgeToken,
+    bool? udsReady,
+    bool? bridgeReady,
     String? dshVersion,
     String? executorMode,
     String? configuredExecutorMode,
@@ -190,7 +197,7 @@ class NativeRuntimeStatus {
       slotExtracted: slotExtracted,
       engineState: engineState ?? this.engineState,
       engineRunning: engineRunning ?? this.engineRunning,
-      engineError: engineError,
+      engineError: clearEngineError ? null : (engineError ?? this.engineError),
       activeSlot: activeSlot,
       lkgSlot: lkgSlot,
       canRollback: canRollback,
@@ -215,13 +222,13 @@ class NativeRuntimeStatus {
       homePath: homePath,
       homeSizeKb: homeSizeKb,
       bridgeSocketPath: bridgeSocketPath ?? this.bridgeSocketPath,
-      bridgeHttpUrl: bridgeHttpUrl,
-      dshWebUrl: dshWebUrl,
-      bridgeToken: bridgeToken,
+      bridgeHttpUrl: bridgeHttpUrl ?? this.bridgeHttpUrl,
+      dshWebUrl: dshWebUrl ?? this.dshWebUrl,
+      bridgeToken: bridgeToken ?? this.bridgeToken,
       phoneSocketPath: phoneSocketPath,
       droidSocketPath: droidSocketPath,
-      udsReady: udsReady,
-      bridgeReady: bridgeReady,
+      udsReady: udsReady ?? this.udsReady,
+      bridgeReady: bridgeReady ?? this.bridgeReady,
       sdcardMounted: sdcardMounted,
       useSystemProxy: useSystemProxy,
       installedToolkits: installedToolkits,
@@ -597,6 +604,15 @@ class GrassBagNativeBridge {
 
   Future<Map<String, dynamic>> restartLocalEngine() => _safeInvokeMap('runtime.restartEngine');
 
+  Future<Map<String, dynamic>> ensureLocalEngineHealthy({
+    String trigger = 'flutter',
+    bool allowRestart = true,
+  }) =>
+      _safeInvokeMap('runtime.ensureHealthy', {
+        'trigger': trigger,
+        'allowRestart': allowRestart,
+      });
+
   Future<Map<String, dynamic>> enableLocalWebUi() => _safeInvokeMap('runtime.enableLocalWebUi');
 
   Future<Map<String, dynamic>> cleanRuntimeCache() => _safeInvokeMap('runtime.cleanCache');
@@ -907,6 +923,7 @@ class GrassBagNativeBridge {
     int wakeLockMs = 0,
     bool? holdWifiLock,
     bool releaseWakeLock = false,
+    bool forceReleaseWakeLock = false,
   }) async {
     return (await _safeInvoke<bool>('service.start', {
           'title': title,
@@ -914,6 +931,7 @@ class GrassBagNativeBridge {
           if (wakeLockMs > 0) 'wakeLockMs': wakeLockMs,
           if (holdWifiLock != null) 'holdWifiLock': holdWifiLock,
           if (releaseWakeLock) 'releaseWakeLock': true,
+          if (forceReleaseWakeLock) 'forceReleaseWakeLock': true,
         })) ==
         true;
   }

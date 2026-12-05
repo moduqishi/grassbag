@@ -159,6 +159,9 @@ class DshGeneralSettingsView extends ConsumerWidget {
           presets: s.presets,
           activePresetId: s.activePresetId,
           autoFoldSteps: s.autoFoldSteps,
+          enterToSend: s.enterToSend,
+          codeBlockWrap: s.codeBlockWrap,
+          busyEnterMode: s.busyEnterMode,
           glassTier: s.glassTier,
         ),
       ),
@@ -217,7 +220,19 @@ class DshGeneralSettingsView extends ConsumerWidget {
                         color: tierOpt.risky ? t.warn : t.primary,
                       )
                     : null,
-                onTap: () => ctrl.setPermission(tierOpt.id),
+                onTap: () async {
+                  if (tierOpt.risky && state.activePermissionId != tierOpt.id) {
+                    final ok = await showGrassBagConfirmDialog(
+                      context,
+                      title: '切换到「${tierOpt.name}」高权限模式？',
+                      message: '该模式可能跳过敏感命令或文件写入的手动审批，请确认你信任当前对话与工作区操作。',
+                      confirmLabel: '确认开启',
+                      isDestructive: true,
+                    );
+                    if (!ok) return;
+                  }
+                  ctrl.setPermission(tierOpt.id);
+                },
               ),
           ],
         ),
@@ -241,11 +256,12 @@ class DshGeneralSettingsView extends ConsumerWidget {
                           : (t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E))),
                   size: 32,
                   iconSize: 15,
-                  filled: state.activePresetId == preset.id || preset.isDefault,
+                  filled: preset.isDefault,
                 ),
                 title: Text(
                   '${preset.name}'
                   '${preset.isDefault ? ' · 默认' : ''}'
+                  '${!preset.isDefault && state.activePresetId == preset.id ? ' · 当前对话' : ''}'
                   '${preset.bundled ? ' · 内置' : (preset.isLocal ? ' · 本地' : '')}'
                   '${preset.isBroken ? ' · 异常' : (preset.pendingRestart ? ' · 待重启' : '')}',
                   maxLines: 1,
@@ -262,7 +278,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
                 ),
                 trailing: preset.isBroken || preset.pendingRestart
                     ? Icon(CupertinoIcons.chevron_right, size: 15, color: preset.isBroken ? t.err : t.text3)
-                    : (state.activePresetId == preset.id
+                    : (preset.isDefault
                         ? Icon(CupertinoIcons.checkmark_circle_fill, size: 19, color: t.primary)
                         : null),
                 onTap: () {
@@ -328,12 +344,104 @@ class DshGeneralSettingsView extends ConsumerWidget {
           const SizedBox(height: 16),
         ],
 
-        // 4. Direct Switches (Session Log Upload + App Behavior)
+        // 4. Direct Input & Chat Interaction Controls
         GrassBagGroupedSection(
-          header: '日志与客户端行为',
+          header: '输入与对话交互',
           children: [
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.return_icon,
+                color: t.primary,
+                size: 30,
+                iconSize: 15,
+              ),
+              title: const Text('回车发送消息'),
+              subtitle: Text(
+                state.enterToSend
+                    ? '按回车直接发送（Shift+Enter 换行；手机键盘回车键变为「发送」）'
+                    : '按回车换行，适合编辑多行内容（Ctrl/⌘+Enter 快捷发送）',
+              ),
+              trailing: GrassBagGlassSwitch(
+                key: const ValueKey('setting-enter-to-send-switch'),
+                value: state.enterToSend,
+                tier: state.glassTier,
+                onChanged: (v) {
+                  ctrl.setEnterToSend(v, persistImmediately: true);
+                },
+              ),
+            ),
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(
+                icon: state.busyEnterMode == 'steer'
+                    ? CupertinoIcons.arrow_turn_down_right
+                    : CupertinoIcons.text_append,
+                color: t.primary,
+                size: 30,
+                iconSize: 14.5,
+              ),
+              title: const Text('生成中发送方式'),
+              subtitle: Text(
+                state.busyEnterMode == 'steer'
+                    ? '插话引导：在当前步骤间隙立即注入新指令'
+                    : '本轮后排队：等待当前回复结束后自动发送',
+              ),
+              trailing: GrassBagHitTarget(
+                child: SizedBox(
+                  width: 140,
+                  child: GrassBagSegmentedControl(
+                    key: const ValueKey('setting-busy-enter-mode-seg'),
+                    labels: const ['排队', '插话'],
+                    selectedIndex: state.busyEnterMode == 'steer' ? 1 : 0,
+                    tier: state.glassTier,
+                    height: 36,
+                    onSelected: (idx) {
+                      unawaited(ctrl.setBusyEnterMode(idx == 1 ? 'steer' : 'queue'));
+                    },
+                  ),
+                ),
+              ),
+            ),
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.text_alignleft,
+                color: t.dusk,
+                size: 30,
+                iconSize: 14.5,
+              ),
+              title: const Text('代码块默认自动换行'),
+              subtitle: const Text('窄屏阅读长命令或代码时免横向拖动，仍可单块切换'),
+              trailing: GrassBagGlassSwitch(
+                key: const ValueKey('setting-code-block-wrap-switch'),
+                value: state.codeBlockWrap,
+                tier: state.glassTier,
+                onChanged: (v) {
+                  ctrl.setCodeBlockWrap(v, persistImmediately: true);
+                },
+              ),
+            ),
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.rectangle_compress_vertical,
+                color: t.text2,
+                size: 30,
+                iconSize: 14.5,
+              ),
+              title: const Text('回复完成后自动折叠思考过程'),
+              subtitle: const Text('保持对话流清爽，随时可点开查看详细步骤'),
+              trailing: GrassBagGlassSwitch(
+                value: state.autoFoldSteps,
+                tier: state.glassTier,
+                onChanged: (v) => ctrl.setEngineFlags(autoFold: v),
+              ),
+            ),
             if (sessionLogNs != null)
               GrassBagListTile(
+                leading: GrassBagSquircleIcon(
+                  icon: CupertinoIcons.doc_text_fill,
+                  color: t.ok,
+                  size: 30,
+                  iconSize: 14.5,
+                ),
                 title: const Text('使用官方 API 时上传 Session Log'),
                 subtitle: const Text('帮助改进 DeepSeek 模型与产品体验'),
                 trailing: GrassBagGlassSwitch(
@@ -345,15 +453,6 @@ class DshGeneralSettingsView extends ConsumerWidget {
                       : null,
                 ),
               ),
-            GrassBagListTile(
-              title: const Text('回复完成后自动折叠思考过程'),
-              subtitle: const Text('保持对话流清爽，随时可点开查看详细步骤'),
-              trailing: GrassBagGlassSwitch(
-                value: state.autoFoldSteps,
-                tier: state.glassTier,
-                onChanged: (v) => ctrl.setEngineFlags(autoFold: v),
-              ),
-            ),
           ],
         ),
       ],
@@ -431,6 +530,9 @@ class DshWebSearchSettingsView extends ConsumerWidget {
             initialValues: webNs.value,
             tier: state.glassTier,
             readOnly: !webNs.writable || !state.isDshConnected,
+            readOnlyMessage: !state.isDshConnected
+                ? '当前主机未连接，恢复连接后即可修改保存。'
+                : null,
             dynamicOptions: buildDynamicSchemaOptions(state),
             submitLabel: '保存默认搜索与抓取引擎',
             showJsonToggle: false,
@@ -606,26 +708,33 @@ class DshMcpSettingsView extends ConsumerWidget {
                   ),
                   subtitle: Text(
                     '${mcp.transport} · ${mcp.toolsCount} 个工具${mcp.lastLatencyMs != null ? ' · ${mcp.lastLatencyMs}ms' : ''}',
-                    maxLines: 1,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
+                  onTap: () {
+                    ctrl.showToast(
+                      '${mcp.name}（${mcp.status}）· ${mcp.transport} · ${mcp.toolsCount} 个工具'
+                      '${mcp.lastLatencyMs != null ? ' · ${mcp.lastLatencyMs}ms' : ''}',
+                      tone: mcp.status == 'error' ? ToastTone.warn : ToastTone.info,
+                    );
+                  },
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       GrassBagSecondaryGlassButton(
-                        label: mcp.status == 'probing' ? '探测中' : '探测',
-                        height: 32,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        label: mcp.status == 'probing' ? '…' : '探测',
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
                         tier: state.glassTier,
                         insideGlass: true,
                         enabled: mcp.status != 'probing',
                         onTap: mcp.status == 'probing' ? null : () => ctrl.probeMcpServer(mcp.name),
                       ),
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 6),
                       GrassBagSecondaryGlassButton(
                         label: '重启',
-                        height: 32,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
                         tier: state.glassTier,
                         insideGlass: true,
                         enabled: mcp.status != 'probing',
@@ -659,6 +768,9 @@ class DshMcpSettingsView extends ConsumerWidget {
             initialValues: mcpNs.value,
             tier: state.glassTier,
             readOnly: !mcpNs.writable || !state.isDshConnected,
+            readOnlyMessage: !state.isDshConnected
+                ? '当前主机未连接，恢复连接后即可修改保存。'
+                : null,
             submitLabel: '保存 MCP 服务器配置',
             insideGlass: false,
             onSubmit: (vals) async {

@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { ignoreCleanupError } from './diagnostics.js';
 
 export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB for JSON bodies
 export const DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB for binary uploads
@@ -120,15 +121,29 @@ export function securityHeaders(extra = {}) {
 }
 
 export function sendJson(res, status, payload, extraHeaders = {}) {
-  if (res.writableEnded) return;
-  const body = payload === undefined ? '' : JSON.stringify(payload);
+  if (res.writableEnded || res.destroyed || res.headersSent) return;
+  let body = '';
+  if (payload !== undefined) {
+    try {
+      body = JSON.stringify(payload);
+    } catch {
+      body = JSON.stringify({
+        error: { code: 'gbridge/serialization_error', message: 'failed to serialize JSON response', retryable: false },
+      });
+      status = status >= 400 ? status : 500;
+    }
+  }
   const headers = securityHeaders({
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
     ...extraHeaders,
   });
-  res.writeHead(status, headers);
-  res.end(body);
+  try {
+    res.writeHead(status, headers);
+    res.end(body);
+  } catch (err) {
+    ignoreCleanupError(err);
+  }
 }
 
 const SAFE_MIME_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i;
@@ -153,21 +168,25 @@ export function sanitizeBinaryContentType(raw) {
 }
 
 export function sendBinary(res, status, buffer, contentType = 'application/octet-stream', extraHeaders = {}) {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed || res.headersSent) return;
   const data = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
   const safeType = sanitizeBinaryContentType(contentType);
-  res.writeHead(status, securityHeaders({
-    'content-type': safeType,
-    'content-length': data.length,
-    'content-disposition': 'attachment',
-    'content-security-policy': "default-src 'none'; sandbox",
-    ...extraHeaders,
-  }));
-  res.end(data);
+  try {
+    res.writeHead(status, securityHeaders({
+      'content-type': safeType,
+      'content-length': data.length,
+      'content-disposition': 'attachment',
+      'content-security-policy': "default-src 'none'; sandbox",
+      ...extraHeaders,
+    }));
+    res.end(data);
+  } catch (err) {
+    ignoreCleanupError(err);
+  }
 }
 
 export function sendError(res, error) {
-  if (res.writableEnded) return;
+  if (res.writableEnded || res.destroyed || res.headersSent) return;
   if (error instanceof GbridgeError) {
     const body = {
       error: {
@@ -177,7 +196,10 @@ export function sendError(res, error) {
         ...(error.details !== undefined ? { details: error.details } : {}),
       },
     };
-    sendJson(res, error.status, body, error.status === 413 ? { connection: 'close' } : {});
+    const extra = error.status === 413
+      ? { connection: 'close' }
+      : (error.status === 503 && error.code === 'gbridge/reloading' ? { 'retry-after': '1' } : {});
+    sendJson(res, error.status, body, extra);
     return;
   }
   const status = typeof error?.status === 'number' && error.status >= 400 && error.status <= 599 ? error.status : 500;
@@ -197,6 +219,7 @@ export function readRawBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
     const declaredLen = Number(req.headers?.['content-length']);
     if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
       reject(new GbridgeError(413, 'gbridge/payload_too_large', `request body exceeds ${maxBytes} bytes`));
+      req.on?.('error', ignoreCleanupError);
       req.resume?.();
       return;
     }
@@ -271,6 +294,9 @@ export function parseUrl(req, prefix = '/gbridge/v1') {
 export class Router {
   constructor() {
     this.routes = [];
+    // O(1) dispatch table for parameterless routes (e.g. /bootstrap, /models, /sessions, /presets).
+    this.staticRoutes = new Map(); // pathname -> Map<method, route>
+    this.dynamicRoutes = [];
   }
 
   add(method, pattern, handler, { domain = 'core' } = {}) {
@@ -285,7 +311,19 @@ export class Router {
       return seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     });
     const regex = new RegExp(`^/${regexParts.join('/')}$`);
-    this.routes.push({ method: upper, pattern, regex, paramNames, handler, domain });
+    const route = { method: upper, pattern, regex, paramNames, handler, domain };
+    this.routes.push(route);
+    if (paramNames.length === 0) {
+      const normPath = `/${parts.join('/')}`;
+      let byMethod = this.staticRoutes.get(normPath);
+      if (!byMethod) {
+        byMethod = new Map();
+        this.staticRoutes.set(normPath, byMethod);
+      }
+      if (!byMethod.has(upper)) byMethod.set(upper, route);
+    } else {
+      this.dynamicRoutes.push(route);
+    }
     return this;
   }
 
@@ -298,7 +336,15 @@ export class Router {
   match(method, pathname) {
     const upper = (method || 'GET').toUpperCase();
     const allowedMethods = new Set();
-    for (const route of this.routes) {
+    const staticHit = this.staticRoutes.get(pathname);
+    if (staticHit) {
+      const exact = staticHit.get(upper) ?? (upper === 'HEAD' ? staticHit.get('GET') : undefined);
+      if (exact) {
+        return { kind: 'match', route: exact, params: {} };
+      }
+      for (const m of staticHit.keys()) allowedMethods.add(m);
+    }
+    for (const route of this.dynamicRoutes) {
       const m = route.regex.exec(pathname);
       if (!m) continue;
       allowedMethods.add(route.method);
@@ -331,13 +377,16 @@ export function lanCookieNameForPort(port) {
 }
 
 export function admitRequest(req, { mode, ctx, bearerToken, lanPort } = {}) {
+  const headerToken = parseBearerToken(req);
   let queryToken = null;
-  try {
-    queryToken = new URL(req.url || '/', 'http://gbridge.local').searchParams.get('token');
-  } catch (_malformedUrl) {
-    queryToken = null;
+  if (!headerToken && typeof req.url === 'string' && req.url.includes('?')) {
+    try {
+      queryToken = new URL(req.url, 'http://gbridge.local').searchParams.get('token');
+    } catch (_malformedUrl) {
+      queryToken = null;
+    }
   }
-  const reqToken = parseBearerToken(req) ?? queryToken;
+  const reqToken = headerToken ?? queryToken;
   const resolveConnPeer = (conn) => {
     if (conn?.browserPeer && !conn.browserPeer.signal?.aborted) return conn.browserPeer;
     if (conn?.operator && !conn.operator.signal?.aborted) return conn.operator;

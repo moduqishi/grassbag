@@ -25,7 +25,12 @@ import {
   readLiveSessionQueue,
 } from '../inbox-queue.js';
 import { logSuppressed } from '../diagnostics.js';
-import { ensurePresetsReady } from '../preset-manager.js';
+
+let _presetManagerPromise = null;
+function loadPresetManager() {
+  if (!_presetManagerPromise) _presetManagerPromise = import('../preset-manager.js');
+  return _presetManagerPromise;
+}
 
 function isAttachmentWriteFailedError(err) {
   if (!err || typeof err !== 'object') return false;
@@ -389,6 +394,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     // 1. Even when `agentPreset` is omitted, `selectedDefault` may be a local preset (e.g. `lcs`).
     // 2. Waiting for `loader.await()` prevents cold-start `dsh-agent-loop` `this.ownership.signal`
     //    races when a user creates a chat within the first ~300ms after boot (0ms no-op once settled).
+    const { ensurePresetsReady } = await loadPresetManager();
     await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
 
     const created = await gateway.call('session/create', createArgs, { peer });
@@ -1255,7 +1261,10 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
   }, { domain: 'chat' });
 
   router.get('/permissions/catalog', async (_req, res, { peer }) => {
-    const catalog = await gateway.call('permissionPresets/catalog', {}, { peer });
+    const call = () => gateway.call('permissionPresets/catalog', {}, { peer });
+    const catalog = typeof gateway.callCoalesced === 'function'
+      ? await gateway.callCoalesced('permissionPresets/catalog', call)
+      : await call();
     sendJson(res, 200, { v: 1, catalog });
   }, { domain: 'chat' });
 

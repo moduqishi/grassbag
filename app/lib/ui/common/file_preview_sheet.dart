@@ -341,6 +341,11 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   bool _officeShowArchive = false;
   bool _officePreferPdf = false;
   bool _showBinaryHex = false;
+  bool _loadingEarlier = false;
+  bool _citedFlash = false;
+  Timer? _citeTimer;
+  double? _prettyJsonMaxLinePx;
+  double? _prettyXmlMaxLinePx;
   _RichViewMode _viewMode = _RichViewMode.source;
 
   // Search state
@@ -399,6 +404,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   void dispose() {
     _disposeImageStream();
     _flashTimer?.cancel();
+    _citeTimer?.cancel();
     _vScrollCtrl.dispose();
     _hScrollCtrl.dispose();
     _searchCtrl.dispose();
@@ -506,8 +512,10 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   void _prepareFormatViews({required bool setInitialRichMode}) {
     _prettyJsonText = null;
     _prettyJsonLines = null;
+    _prettyJsonMaxLinePx = null;
     _prettyXmlText = null;
     _prettyXmlLines = null;
+    _prettyXmlMaxLinePx = null;
     _csvRows = null;
 
     if (_fileKind == PreviewFileKind.json &&
@@ -516,7 +524,14 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       final formatted = prettyFormatJsonOrJsonl(_rawText, isJsonl: _isJsonlFile);
       if (formatted != null) {
         _prettyJsonText = formatted;
-        _prettyJsonLines = formatted.split('\n');
+        final lines = formatted.split('\n');
+        _prettyJsonLines = lines;
+        var maxPx = 160.0;
+        for (final line in lines) {
+          final px = estimateMonospaceLinePx(line, fontSize: 12.0);
+          if (px > maxPx) maxPx = px;
+        }
+        _prettyJsonMaxLinePx = maxPx.clamp(160.0, 9600.0);
       }
     } else if (_fileKind == PreviewFileKind.xml &&
         _rawText.trim().isNotEmpty &&
@@ -524,7 +539,14 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       final formatted = prettyFormatXml(_rawText);
       if (formatted != null) {
         _prettyXmlText = formatted;
-        _prettyXmlLines = formatted.split('\n');
+        final lines = formatted.split('\n');
+        _prettyXmlLines = lines;
+        var maxPx = 160.0;
+        for (final line in lines) {
+          final px = estimateMonospaceLinePx(line, fontSize: 12.0);
+          if (px > maxPx) maxPx = px;
+        }
+        _prettyXmlMaxLinePx = maxPx.clamp(160.0, 9600.0);
       }
     } else if (_fileKind == PreviewFileKind.csv && _rawText.trim().isNotEmpty) {
       final delimiter = detectCsvDelimiter(
@@ -544,16 +566,19 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
 
     if (setInitialRichMode) {
-      if (_fileKind == PreviewFileKind.text) {
-        _softWrap = true;
-      }
       if (widget.initialLine != null) {
-        // When jumping straight to `#L123`, always show line-numbered source code!
+        // When jumping straight to `#L123`, keep unwrapped line-numbered source code for exact landing!
+        _softWrap = false;
         _viewMode = _RichViewMode.source;
-      } else if (_supportsRichMode) {
-        _viewMode = _RichViewMode.rich;
       } else {
-        _viewMode = _RichViewMode.source;
+        if (_fileKind == PreviewFileKind.text) {
+          _softWrap = true;
+        }
+        if (_supportsRichMode) {
+          _viewMode = _RichViewMode.rich;
+        } else {
+          _viewMode = _RichViewMode.source;
+        }
       }
     }
   }
@@ -817,13 +842,20 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       if (_fileKind == PreviewFileKind.pdf) {
         final bytes = await ctrl.readWorkspaceFileBytes(targetPath);
         if (!mounted) return;
+        if (bytes == null || bytes.isEmpty) {
+          setState(() {
+            _loading = false;
+            _error = '无法读取该 PDF 文件（可能体积超出预览上限、权限不足或主机未连接）';
+          });
+          return;
+        }
         setState(() {
           _loading = false;
           _binary = true;
           _binaryBytes = bytes;
           _renderedPdfBytes = bytes;
-          _byteSize = bytes?.length;
-          _pdfPageCount = bytes != null ? _estimatePdfPages(bytes) : null;
+          _byteSize = bytes.length;
+          _pdfPageCount = _estimatePdfPages(bytes);
           _eof = true;
         });
         return;
@@ -853,11 +885,18 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
           _fileKind == PreviewFileKind.binary) {
         final bytes = await ctrl.readWorkspaceFileBytes(targetPath);
         if (!mounted) return;
+        if (bytes == null || bytes.isEmpty) {
+          setState(() {
+            _loading = false;
+            _error = '无法读取该文件（可能体积过大、权限不足或主机未连接）';
+          });
+          return;
+        }
         setState(() {
           _loading = false;
           _binary = true;
           _binaryBytes = bytes;
-          _byteSize = bytes?.length;
+          _byteSize = bytes.length;
           _eof = true;
         });
         return;
@@ -969,6 +1008,72 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
   }
 
+  Future<void> _loadEarlier() async {
+    if (_loadingEarlier || _firstLineNumber <= 1 || _resolvedPath.isEmpty) return;
+    final fetchStart = math.max(1, _firstLineNumber - 400);
+    final fetchCount = _firstLineNumber - fetchStart;
+    if (fetchCount <= 0) return;
+    setState(() => _loadingEarlier = true);
+    try {
+      final page = await ref.read(appProvider.notifier).readWorkspaceFilePage(
+            _resolvedPath,
+            offset: fetchStart,
+            limit: fetchCount,
+          );
+      if (!mounted) return;
+      final chunk = (page['text'] ?? '').toString();
+      if (page['error'] == true) {
+        setState(() => _loadingEarlier = false);
+        ref.read(appProvider.notifier).showToast(
+              chunk.isNotEmpty ? chunk : '加载上方内容失败',
+              tone: ToastTone.warn,
+            );
+        return;
+      }
+      final normChunk = chunk.replaceAll('\r\n', '\n');
+      final combined = normChunk.endsWith('\n') ? '$normChunk$_rawText' : '$normChunk\n$_rawText';
+      setState(() {
+        _loadingEarlier = false;
+        _firstLineNumber = fetchStart;
+        _ingestTextContent(combined, setInitialRichMode: false);
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loadingEarlier = false);
+      ref.read(appProvider.notifier).showToast(
+            '加载上方内容失败：${GrassBagController.formatReadableError(e)}',
+            tone: ToastTone.warn,
+          );
+    }
+  }
+
+  static String _inferMimeFromFilename(String name, {String fallback = 'application/octet-stream'}) {
+    final lower = name.trim().toLowerCase();
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.gif')) return 'image/gif';
+    if (lower.endsWith('.svg')) return 'image/svg+xml';
+    if (lower.endsWith('.pdf')) return 'application/pdf';
+    if (lower.endsWith('.docx')) {
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    }
+    if (lower.endsWith('.xlsx')) {
+      return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    }
+    if (lower.endsWith('.pptx')) {
+      return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    }
+    if (lower.endsWith('.zip')) return 'application/zip';
+    if (lower.endsWith('.mp4')) return 'video/mp4';
+    if (lower.endsWith('.mp3')) return 'audio/mpeg';
+    if (lower.endsWith('.wav')) return 'audio/wav';
+    if (lower.endsWith('.json') || lower.endsWith('.jsonl')) return 'application/json';
+    if (lower.endsWith('.md')) return 'text/markdown';
+    if (lower.endsWith('.csv')) return 'text/csv';
+    return fallback;
+  }
+
   List<String> get _activeCodeLines {
     if (_fileKind == PreviewFileKind.json &&
         _viewMode == _RichViewMode.rich &&
@@ -1040,12 +1145,16 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_vScrollCtrl.hasClients || _vScrollCtrl.positions.length != 1) return;
       final extent = _lineExtentFor(context);
-      final offset = math.max(0.0, (idx - 3) * extent);
-      _vScrollCtrl.animateTo(
-        offset.clamp(0.0, _vScrollCtrl.position.maxScrollExtent),
-        duration: const Duration(milliseconds: 260),
-        curve: Curves.easeOutCubic,
-      );
+      final offset = math.max(0.0, (idx - 3) * extent).clamp(0.0, _vScrollCtrl.position.maxScrollExtent);
+      if (GrassBagMotion.reduceMotion(context)) {
+        _vScrollCtrl.jumpTo(offset);
+      } else {
+        _vScrollCtrl.animateTo(
+          offset,
+          duration: const Duration(milliseconds: 260),
+          curve: Curves.easeOutCubic,
+        );
+      }
     });
   }
 
@@ -1071,9 +1180,9 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
   }
 
-  void _jumpToMatch(int cursorDelta) {
+  void _jumpToMatch(int cursorDelta, {bool haptic = true}) {
     if (_matchLineIndices.isEmpty) return;
-    HapticFeedback.selectionClick();
+    if (haptic) HapticFeedback.selectionClick();
     final next = (_activeMatchCursor + cursorDelta) % _matchLineIndices.length;
     setState(() {
       _activeMatchCursor = next < 0 ? next + _matchLineIndices.length : next;
@@ -1081,17 +1190,20 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     final lineIdx = _matchLineIndices[_activeMatchCursor];
     if (_vScrollCtrl.hasClients && _vScrollCtrl.positions.length == 1) {
       final extent = _lineExtentFor(context);
-      final offset = math.max(0.0, (lineIdx - 3) * extent);
-      _vScrollCtrl.animateTo(
-        offset.clamp(0.0, _vScrollCtrl.position.maxScrollExtent),
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeOutCubic,
-      );
+      final offset = math.max(0.0, (lineIdx - 3) * extent).clamp(0.0, _vScrollCtrl.position.maxScrollExtent);
+      if (GrassBagMotion.reduceMotion(context)) {
+        _vScrollCtrl.jumpTo(offset);
+      } else {
+        _vScrollCtrl.animateTo(
+          offset,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOutCubic,
+        );
+      }
     }
   }
 
   void _stepFontSize(double delta) {
-    HapticFeedback.selectionClick();
     setState(() {
       _fontSize = (_fontSize + delta).clamp(10.0, 18.0);
     });
@@ -1109,8 +1221,16 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   void _insertPathReference() {
     final refPath = _resolvedPath.isNotEmpty ? _resolvedPath : widget.source.name;
     if (refPath.isEmpty) return;
-    HapticFeedback.selectionClick();
-    ref.read(appProvider.notifier).insertComposerReference(refPath);
+    // Keep preview sheet clean and unobstructed: do not pop the soft keyboard underneath!
+    ref.read(appProvider.notifier).insertComposerReference(
+          refPath,
+          requestFocus: false,
+        );
+    _citeTimer?.cancel();
+    setState(() => _citedFlash = true);
+    _citeTimer = Timer(const Duration(milliseconds: 1600), () {
+      if (mounted) setState(() => _citedFlash = false);
+    });
   }
 
   void _insertSelectedCodeReference(String rawSelected) {
@@ -1176,6 +1296,8 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         _officePreferPdf = true;
         _officeShowArchive = false;
         _byteSize ??= pdfBytes.length;
+      } else if (_binaryBytes == null || _binaryBytes!.isEmpty) {
+        _error = '无法读取该 Office 文档且 PDF 转换不可用，请检查主机连接或文件权限';
       } else {
         _officePdfError = '主机未启用 Office 转 PDF 插件或当前为直连模式，仍可直接导出原文件';
       }
@@ -1204,7 +1326,6 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   }
 
   Future<void> _shareOrExport() async {
-    HapticFeedback.selectionClick();
     final ctrl = ref.read(appProvider.notifier);
     final baseName = (_resolvedPath.isNotEmpty
             ? _resolvedPath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty).lastOrNull
@@ -1212,7 +1333,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         widget.source.name;
 
     if (_imageBytes != null && _imageBytes!.isNotEmpty) {
-      final mime = widget.source.mimeType ?? 'image/png';
+      final mime = widget.source.mimeType ?? _inferMimeFromFilename(baseName, fallback: 'image/png');
       if (GrassBagNativeBridge.instance.isAndroidNative) {
         final ok = await GrassBagNativeBridge.instance.shareFileBytes(
           bytes: _imageBytes!,
@@ -1239,7 +1360,10 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       }
       if (binBytes != null && binBytes.isNotEmpty) {
         final mime = widget.source.mimeType ??
-            (_isPdfDocument ? 'application/pdf' : 'application/octet-stream');
+            _inferMimeFromFilename(
+              baseName,
+              fallback: _isPdfDocument ? 'application/pdf' : 'application/octet-stream',
+            );
         if (GrassBagNativeBridge.instance.isAndroidNative) {
           final ok = await GrassBagNativeBridge.instance.shareFileBytes(
             bytes: binBytes,
@@ -1321,7 +1445,6 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   Future<void> _saveImageToGallery() async {
     final bytes = _imageBytes;
     if (bytes == null || bytes.isEmpty || _savingImage) return;
-    HapticFeedback.selectionClick();
     setState(() => _savingImage = true);
     try {
       final ctrl = ref.read(appProvider.notifier);
@@ -1329,7 +1452,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
               ? _resolvedPath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty).lastOrNull
               : null) ??
           widget.source.name;
-      final mime = widget.source.mimeType ?? 'image/png';
+      final mime = widget.source.mimeType ?? _inferMimeFromFilename(baseName, fallback: 'image/png');
       if (GrassBagNativeBridge.instance.isAndroidNative) {
         final res = await GrassBagNativeBridge.instance.saveImageBytes(
           bytes: bytes,
@@ -1355,20 +1478,20 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
   }
 
-  WorkspaceDiffRecord? _findMatchingDiff(List<WorkspaceDiffRecord> diffs) {
+  WorkspaceDiffRecord? _findMatchingDiff(List<WorkspaceDiffRecord> diffs, String wsRoot) {
     if (diffs.isEmpty || _resolvedPath.isEmpty) return null;
-    final normTarget = _resolvedPath
-        .trim()
-        .replaceAll('\\', '/')
-        .replaceFirst(RegExp(r'^\./+'), '')
-        .replaceFirst(RegExp(r'^/+'), '');
+    final cleanRoot = wsRoot.trim().replaceAll('\\', '/').replaceFirst(RegExp(r'/+$'), '');
+    String normRel(String rawPath) {
+      var p = rawPath.trim().replaceAll('\\', '/');
+      if (cleanRoot.startsWith('/') && p.startsWith('$cleanRoot/')) {
+        p = p.substring(cleanRoot.length + 1);
+      }
+      return p.replaceFirst(RegExp(r'^\./+'), '').replaceFirst(RegExp(r'^/+'), '');
+    }
+
+    final normTarget = normRel(_resolvedPath);
     for (final d in diffs) {
-      final dp = d.path
-          .trim()
-          .replaceAll('\\', '/')
-          .replaceFirst(RegExp(r'^\./+'), '')
-          .replaceFirst(RegExp(r'^/+'), '');
-      if (dp == normTarget || normTarget.endsWith('/$dp') || dp.endsWith('/$normTarget')) {
+      if (normRel(d.path) == normTarget) {
         return d;
       }
     }
@@ -1380,7 +1503,12 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     final t = GrassBagTokens.of(context);
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
     final matchingDiff = ref.watch(
-      appProvider.select((s) => _findMatchingDiff(s.workspaceDiffs)),
+      appProvider.select(
+        (s) => _findMatchingDiff(
+          s.workspaceDiffs,
+          s.activeSession?.cwd ?? s.activeWorkspaceItem?.path ?? '',
+        ),
+      ),
     );
     final isImage = _fileKind == PreviewFileKind.rasterImage && _imageBytes != null;
     final isCodeLike = !isImage && !_binary && !_loading && _error == null;
@@ -1417,6 +1545,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         !(_officePreferPdf && _renderedPdfBytes != null && _renderedPdfBytes!.isNotEmpty) &&
         _hasNativeOfficePreview;
     final showingFontAdjustable = showingCodeLines ||
+        showingDiff ||
         showingMarkdownRich ||
         showingTextRich ||
         showingBinaryHex ||
@@ -1476,7 +1605,19 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                     : '复制路径'))
             : (showingDiff ? '复制 Diff' : (_eof ? '复制全部' : '复制已加载')));
 
-    return Column(
+    return PopScope(
+      canPop: !_showSearch,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _showSearch) {
+          setState(() {
+            _showSearch = false;
+            _searchQuery = '';
+            _searchCtrl.clear();
+            _recomputeSearchMatches();
+          });
+        }
+      },
+      child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         // ── Top compact glass toolbar ─────────────────────────────────────────
@@ -1534,7 +1675,6 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                       },
                       active: _viewMode == _RichViewMode.rich,
                       onTap: () {
-                        HapticFeedback.selectionClick();
                         setState(() {
                           _viewMode = _viewMode == _RichViewMode.rich
                               ? _RichViewMode.source
@@ -1553,7 +1693,6 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                       label: _officeShowArchive ? '返回文档' : '包内容',
                       active: _officeShowArchive,
                       onTap: () {
-                        HapticFeedback.selectionClick();
                         setState(() {
                           _officeShowArchive = !_officeShowArchive;
                           if (_officeShowArchive) _showBinaryHex = false;
@@ -1573,7 +1712,6 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                           : '转 PDF',
                       active: _officePreferPdf && _renderedPdfBytes != null,
                       onTap: () {
-                        HapticFeedback.selectionClick();
                         if (_renderedPdfBytes != null && _renderedPdfBytes!.isNotEmpty) {
                           setState(() {
                             _officePreferPdf = !_officePreferPdf;
@@ -1586,19 +1724,20 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                       },
                     ),
                   ],
-                  if (_binary &&
-                      _binaryBytes != null &&
-                      _binaryBytes!.isNotEmpty &&
-                      (_fileKind == PreviewFileKind.binary ||
-                          _fileKind == PreviewFileKind.archive ||
-                          _fileKind == PreviewFileKind.pdf)) ...[
+                  if (_showBinaryHex ||
+                      (_binary &&
+                          _binaryBytes != null &&
+                          _binaryBytes!.isNotEmpty &&
+                          (_fileKind == PreviewFileKind.binary ||
+                              _fileKind == PreviewFileKind.archive ||
+                              _fileKind == PreviewFileKind.pdf ||
+                              _fileKind == PreviewFileKind.office))) ...[
                     const SizedBox(width: 6),
                     _PreviewToolbarPill(
                       icon: CupertinoIcons.rectangle_grid_3x2,
                       label: _showBinaryHex ? '返回预览' : 'Hex 视图',
                       active: _showBinaryHex,
                       onTap: () {
-                        HapticFeedback.selectionClick();
                         setState(() => _showBinaryHex = !_showBinaryHex);
                       },
                     ),
@@ -1612,7 +1751,6 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                           : 'Diff +${matchingDiff.added} -${matchingDiff.removed}',
                       active: showingDiff,
                       onTap: () {
-                        HapticFeedback.selectionClick();
                         setState(() {
                           _viewMode = showingDiff
                               ? (_supportsRichMode ? _RichViewMode.rich : _RichViewMode.source)
@@ -1630,7 +1768,6 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                           : '查找',
                       active: _showSearch,
                       onTap: () {
-                        HapticFeedback.selectionClick();
                         setState(() {
                           _showSearch = !_showSearch;
                           if (!_showSearch) {
@@ -1652,7 +1789,6 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                       label: _softWrap ? '自动换行' : '单行',
                       active: _softWrap,
                       onTap: () {
-                        HapticFeedback.selectionClick();
                         setState(() => _softWrap = !_softWrap);
                       },
                     ),
@@ -1663,6 +1799,9 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                       fontSize: _fontSize,
                       onDecrease: () => _stepFontSize(-1.0),
                       onIncrease: () => _stepFontSize(1.0),
+                      onReset: (_fontSize - 12.0).abs() > 0.1
+                          ? () => setState(() => _fontSize = 12.0)
+                          : null,
                     ),
                   ],
                 ],
@@ -1681,7 +1820,9 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                   child: GrassBagTextField(
                     controller: _searchCtrl,
                     focusNode: _searchFocus,
-                    placeholder: '在文件中查找关键词…',
+                    placeholder: (!_eof || _firstLineNumber > 1)
+                        ? '在已加载行（第 $_firstLineNumber–${_firstLineNumber + math.max<int>(0, _activeCodeLines.length - 1)} 行）中查找…'
+                        : '在文件中查找关键词…',
                     insideGlass: true,
                     fontSize: 12.5,
                     padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
@@ -1713,7 +1854,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                         _recomputeSearchMatches();
                       });
                       if (_matchLineIndices.isNotEmpty) {
-                        _jumpToMatch(0);
+                        _jumpToMatch(0, haptic: false);
                       }
                     },
                     onSubmitted: (_) => _jumpToMatch(1),
@@ -1878,6 +2019,24 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
           ),
         ),
         GrassBagSmoothDisclosure(
+          expanded: isCodeLike && !showingDiff && _firstLineNumber > 1,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: GrassBagSecondaryGlassButton(
+              label: _loadingEarlier
+                  ? '正在加载上方行…'
+                  : '加载上方行（第 1–${_firstLineNumber - 1} 行）',
+              icon: CupertinoIcons.chevron_up,
+              height: 36,
+              tier: tier,
+              insideGlass: true,
+              accentForeground: true,
+              enabled: !_loadingEarlier,
+              onTap: _loadingEarlier ? null : _loadEarlier,
+            ),
+          ),
+        ),
+        GrassBagSmoothDisclosure(
           expanded: isCodeLike && !showingDiff && !_eof,
           child: Padding(
             padding: const EdgeInsets.only(top: 8),
@@ -1906,8 +2065,8 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
           children: [
             if (_resolvedPath.isNotEmpty) ...[
               GrassBagSecondaryGlassButton(
-                label: '引用',
-                icon: CupertinoIcons.at,
+                label: _citedFlash ? '已引用' : '引用',
+                icon: _citedFlash ? CupertinoIcons.checkmark : CupertinoIcons.at,
                 padding: const EdgeInsets.symmetric(horizontal: 11),
                 height: 38,
                 tier: tier,
@@ -1968,7 +2127,6 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                   onTap: (_loading || _error != null)
                       ? null
                       : () {
-                          HapticFeedback.selectionClick();
                           final copyText = _binary
                               ? (binaryCopyText ??
                                   (_resolvedPath.isNotEmpty ? _resolvedPath : widget.source.name))
@@ -1994,6 +2152,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
           ],
         ),
       ],
+    ),
     );
   }
 
@@ -2409,6 +2568,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
               controller: _vScrollCtrl,
               child: ListView.builder(
                 controller: _vScrollCtrl,
+                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 itemCount: lines.length,
                 physics: const BouncingScrollPhysics(),
@@ -2420,9 +2580,19 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
 
         // CRITICAL: SelectionArea is placed OUTSIDE horizontal SingleChildScrollView
         // so Android horizontal swipe NEVER gets stolen by SelectableRegion!
-        // Also compute exact width from longest line + gutter (zero phantom overflow on short files!).
+        // Place the vertical Scrollbar OUTSIDE the horizontal scroller so wide source files
+        // never push the vertical scrollbar off-screen!
+        final activeMaxLinePx = (_fileKind == PreviewFileKind.json &&
+                _viewMode == _RichViewMode.rich &&
+                _prettyJsonMaxLinePx != null)
+            ? _prettyJsonMaxLinePx!
+            : ((_fileKind == PreviewFileKind.xml &&
+                    _viewMode == _RichViewMode.rich &&
+                    _prettyXmlMaxLinePx != null)
+                ? _prettyXmlMaxLinePx!
+                : _maxLinePx);
         final fontScaleRatio = textScaler.scale(_fontSize) / 12.0;
-        final scaledMaxCodePx = (_maxLinePx * fontScaleRatio).clamp(160.0, 12000.0);
+        final scaledMaxCodePx = (activeMaxLinePx * fontScaleRatio).clamp(160.0, 12000.0);
         final contentW = math.max(availW, scaledMaxCodePx + gutterW + 36.0);
 
         return SelectionArea(
@@ -2431,19 +2601,21 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
           },
           contextMenuBuilder: codeMenuBuilder,
           child: Scrollbar(
-            controller: _hScrollCtrl,
-            notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
-            child: SingleChildScrollView(
+            controller: _vScrollCtrl,
+            notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+            child: Scrollbar(
               controller: _hScrollCtrl,
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              child: SizedBox(
-                width: contentW,
-                height: box.maxHeight,
-                child: Scrollbar(
-                  controller: _vScrollCtrl,
+              notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
+              child: SingleChildScrollView(
+                controller: _hScrollCtrl,
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                child: SizedBox(
+                  width: contentW,
+                  height: box.maxHeight,
                   child: ListView.builder(
                     controller: _vScrollCtrl,
+                    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                     padding: const EdgeInsets.symmetric(vertical: 8),
                     itemCount: lines.length,
                     itemExtent: lineExtent,
@@ -2507,26 +2679,29 @@ class _PreviewToolbarPill extends StatelessWidget {
       pressedScale: 0.94,
       enablePointerGlow: false,
       haptic: true,
-      child: GrassBagFresnelGlassSurface(
-        isPill: true,
-        innerWell: true,
-        interactive: false,
-        tintColor: active ? t.primarySoft : null,
-        padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 5),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 12, color: fg),
-            const SizedBox(width: 4.5),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 11.4,
-                fontWeight: FontWeight.w600,
-                color: fg,
+      child: GrassBagHitTarget(
+        minHeight: 40,
+        child: GrassBagFresnelGlassSurface(
+          isPill: true,
+          innerWell: true,
+          interactive: false,
+          tintColor: active ? t.primarySoft : null,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 12, color: fg),
+              const SizedBox(width: 4.5),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.4,
+                  fontWeight: FontWeight.w600,
+                  color: fg,
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -2708,15 +2883,18 @@ class _FontStepperPill extends StatelessWidget {
     required this.fontSize,
     required this.onDecrease,
     required this.onIncrease,
+    this.onReset,
   });
 
   final double fontSize;
   final VoidCallback onDecrease;
   final VoidCallback onIncrease;
+  final VoidCallback? onReset;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final isCustomSize = onReset != null;
     return GrassBagFresnelGlassSurface(
       isPill: true,
       innerWell: true,
@@ -2730,25 +2908,40 @@ class _FontStepperPill extends StatelessWidget {
             enablePointerGlow: false,
             haptic: true,
             onTap: onDecrease,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            child: GrassBagHitTarget(
+              minWidth: 36,
+              minHeight: 38,
               child: Text(
                 'A-',
                 style: TextStyle(
-                  fontSize: 11,
+                  fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                   color: fontSize > 10.0 ? t.text2 : t.text3.withValues(alpha: 0.4),
                 ),
               ),
             ),
           ),
-          Text(
-            '${fontSize.round()}',
-            style: TextStyle(
-              fontSize: 10.8,
-              fontWeight: FontWeight.w600,
-              fontFeatures: const [FontFeature.tabularFigures()],
-              color: t.text3,
+          Tooltip(
+            message: isCustomSize ? '点击重置为默认字号 (12)' : '当前默认字号 (12)',
+            child: GrassBagSpringTap(
+              enabled: isCustomSize,
+              pressedScale: 0.90,
+              enablePointerGlow: false,
+              haptic: true,
+              onTap: () => onReset?.call(),
+              child: GrassBagHitTarget(
+                minWidth: 28,
+                minHeight: 38,
+                child: Text(
+                  '${fontSize.round()}',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: isCustomSize ? FontWeight.w700 : FontWeight.w600,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: isCustomSize ? t.primary : t.text3,
+                  ),
+                ),
+              ),
             ),
           ),
           GrassBagSpringTap(
@@ -2757,12 +2950,13 @@ class _FontStepperPill extends StatelessWidget {
             enablePointerGlow: false,
             haptic: true,
             onTap: onIncrease,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+            child: GrassBagHitTarget(
+              minWidth: 36,
+              minHeight: 38,
               child: Text(
                 'A+',
                 style: TextStyle(
-                  fontSize: 11,
+                  fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                   color: fontSize < 18.0 ? t.text2 : t.text3.withValues(alpha: 0.4),
                 ),
@@ -2797,7 +2991,10 @@ class _MiniNavButton extends StatelessWidget {
         enabled: enabled,
         onTap: enabled ? onTap : () {},
         pressedScale: 0.9,
-        enablePointerGlow: false,
+        borderRadius: 999,
+        minHitWidth: 44,
+        minHitHeight: 44,
+        enablePointerGlow: true,
         child: GrassBagFresnelGlassSurface(
           isCircle: true,
           innerWell: true,
@@ -3276,7 +3473,7 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
     );
     final spans = <InlineSpan>[];
     final tokenRe = RegExp(
-      r'`([^`]+)`|\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|\*([^*]+)\*|\[([^\]]+)\]\(([^)]+)\)',
+      r'`([^`]+)`|\*\*([^*]+)\*\*|(?<![a-zA-Z0-9_])__([^_]+)__(?![a-zA-Z0-9_])|~~([^~]+)~~|\*([^*]+)\*|\[([^\]]+)\]\(([^)]+)\)',
     );
     var cursor = 0;
     for (final m in tokenRe.allMatches(text)) {

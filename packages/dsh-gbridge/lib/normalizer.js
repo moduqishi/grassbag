@@ -83,7 +83,7 @@ export function previewLine(text, maxChars = 160) {
 
 function tryParseJsonObject(val) {
   if (val && typeof val === 'object' && !Array.isArray(val)) return val;
-  if (typeof val !== 'string') return null;
+  if (typeof val !== 'string' || val.length > 65536) return null;
   const trimmed = val.trim();
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
   try {
@@ -512,37 +512,43 @@ export class SessionNormalizer {
       }
       bytes = Math.max(256, jsonLen * 2);
     }
+    let argsBytes = 0;
     if (normalizedRecord && normalizedRecord.args != null) {
-      let argsLen = 0;
-      if (typeof normalizedRecord.args === 'string') {
-        argsLen = normalizedRecord.args.length;
-        if (argsLen > MAX_SINGLE_TOOL_OUTPUT_CHARS) {
-          normalizedRecord = {
-            ...normalizedRecord,
-            args: `${normalizedRecord.args.slice(0, MAX_SINGLE_TOOL_OUTPUT_CHARS)}\n…[已截断，原始长度 ${argsLen} 字符]`,
-            truncated: true,
-          };
-          argsLen = normalizedRecord.args.length;
-        }
+      if (prevEntry && prevEntry.record?.args === normalizedRecord.args && typeof prevEntry.argsBytes === 'number') {
+        argsBytes = prevEntry.argsBytes;
       } else {
-        try {
-          const encodedArgs = JSON.stringify(normalizedRecord.args);
-          argsLen = encodedArgs ? encodedArgs.length : 0;
+        let argsLen = 0;
+        if (typeof normalizedRecord.args === 'string') {
+          argsLen = normalizedRecord.args.length;
           if (argsLen > MAX_SINGLE_TOOL_OUTPUT_CHARS) {
             normalizedRecord = {
               ...normalizedRecord,
-              args: `${encodedArgs.slice(0, MAX_SINGLE_TOOL_OUTPUT_CHARS)}\n…[已截断，原始长度 ${argsLen} 字符]`,
+              args: `${normalizedRecord.args.slice(0, MAX_SINGLE_TOOL_OUTPUT_CHARS)}\n…[已截断，原始长度 ${argsLen} 字符]`,
               truncated: true,
             };
             argsLen = normalizedRecord.args.length;
           }
-        } catch (_jsonErr) {
-          // Non-JSON-serializable tool args: keep default size estimate.
+        } else {
+          try {
+            const encodedArgs = JSON.stringify(normalizedRecord.args);
+            argsLen = encodedArgs ? encodedArgs.length : 0;
+            if (argsLen > MAX_SINGLE_TOOL_OUTPUT_CHARS) {
+              normalizedRecord = {
+                ...normalizedRecord,
+                args: `${encodedArgs.slice(0, MAX_SINGLE_TOOL_OUTPUT_CHARS)}\n…[已截断，原始长度 ${argsLen} 字符]`,
+                truncated: true,
+              };
+              argsLen = normalizedRecord.args.length;
+            }
+          } catch (_jsonErr) {
+            // Non-JSON-serializable tool args: keep default size estimate.
+          }
         }
+        argsBytes = argsLen * 2;
       }
-      bytes += argsLen * 2;
+      bytes += argsBytes;
     }
-    this.toolOutputs.set(key, { record: normalizedRecord, bytes });
+    this.toolOutputs.set(key, { record: normalizedRecord, bytes, argsBytes });
     this.toolOutputBytes += bytes;
     while (
       (this.toolOutputs.size > this.maxCachedToolOutputs || this.toolOutputBytes > this.maxCacheBytes) &&

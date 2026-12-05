@@ -96,9 +96,10 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
     return GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
+        body: GrassBagScrollProgressHost(
+          builder: (context, scrollProgress) => Stack(
+            children: [
+              Positioned.fill(
               child: Center(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: isWide ? 740 : double.infinity),
@@ -276,6 +277,7 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                 title: '诊断与扩展',
                 subtitle: activeView?.title ?? state.activeHost.name,
                 tier: state.glassTier,
+                scrollProgressListenable: scrollProgress,
                 onBack: () => Navigator.of(context).pop(),
                 trailing: GrassBagGlassCircleButton(
                   icon: CupertinoIcons.refresh,
@@ -288,6 +290,7 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
             ),
             const GrassBagToastOverlay(bottomOffset: 28),
           ],
+        ),
         ),
       ),
     );

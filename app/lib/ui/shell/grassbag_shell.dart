@@ -79,12 +79,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   final _composerHeightNotifier = ValueNotifier<double>(108.0);
   final _inChatSearchCtrl = TextEditingController();
   final _inChatSearchFocus = FocusNode();
+  final _shellShortcutFocus = FocusNode(debugLabel: 'grassbag-shell-shortcuts');
   bool _inChatSearchOpen = false;
   String _inChatSearchQuery = '';
   int _inChatSearchCursor = 0;
   final Map<String, GlobalKey> _turnItemKeys = <String, GlobalKey>{};
   String? _highlightedTurnId;
   Timer? _highlightClearTimer;
+  Timer? _inChatSearchDebounceTimer;
   String? _centerAnchorTurnId;
   DateTime? _lastBackPressedAt;
 
@@ -135,7 +137,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       vsync: this,
       value: 0.0,
       lowerBound: 0.0,
-      upperBound: 1.0,
+      upperBound: 1.06,
     );
     _drawerCtrl.addListener(_syncDrawerBackState);
     _scrollCtrl.onLargeStreamGrowth = _handleLargeStreamGrowth;
@@ -154,13 +156,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      // Pre-warm the offstage phone sidebar shortly AFTER Frame 0 paints so cold launch
-      // avoids building the full drawer widget tree on Frame 0 while keeping first swipe 120fps!
-      _phoneDrawerPrewarmTimer = Timer(const Duration(milliseconds: 350), () {
-        if (mounted && !_phoneDrawerMounted) {
-          setState(() => _phoneDrawerMounted = true);
-        }
-      });
+      if (!widget.isSplashCovered) {
+        _schedulePhoneDrawerPrewarm();
+      }
       final pendingUri = ref.read(appProvider.notifier).consumePendingPairDeepLink();
       if (pendingUri != null && pendingUri.isNotEmpty) {
         _dismissKeyboardAndPopovers();
@@ -172,6 +170,26 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         );
       }
     });
+  }
+
+  void _schedulePhoneDrawerPrewarm() {
+    if (_phoneDrawerMounted || _phoneDrawerPrewarmTimer != null) return;
+    // Defer offstage sidebar pre-warm until AFTER splash exit + initial frames settle
+    // so cold start never pays drawer layout/rebuilds during first paint!
+    _phoneDrawerPrewarmTimer = Timer(const Duration(milliseconds: 650), () {
+      _phoneDrawerPrewarmTimer = null;
+      if (mounted && !_phoneDrawerMounted && !widget.isSplashCovered) {
+        setState(() => _phoneDrawerMounted = true);
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant GrassBagShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isSplashCovered && !widget.isSplashCovered) {
+      _schedulePhoneDrawerPrewarm();
+    }
   }
 
   @override
@@ -200,8 +218,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     WidgetsBinding.instance.removeObserver(this);
     _phoneDrawerPrewarmTimer?.cancel();
     _highlightClearTimer?.cancel();
+    _inChatSearchDebounceTimer?.cancel();
     _inChatSearchCtrl.dispose();
     _inChatSearchFocus.dispose();
+    _shellShortcutFocus.dispose();
     _streamSettleTimer?.cancel();
     _streamChaseTicker?.dispose();
     _streamChaseTicker = null;
@@ -311,7 +331,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final pos = _scrollCtrl.position;
     final gap = pos.maxScrollExtent - pos.pixels;
     if (gap <= 0.6) return;
-    if (MediaQuery.disableAnimationsOf(context)) {
+    if (GrassBagMotion.reduceMotion(context)) {
       _scrollCtrl.chaseTo(pos.maxScrollExtent);
       return;
     }
@@ -388,8 +408,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
   }
 
-  void _animateDrawerTo(double target, {double velocity = 0.0}) {
+  void _animateDrawerTo(double target, {double velocity = 0.0, bool haptic = false}) {
     final clamped = target.clamp(0.0, 1.0);
+    if (haptic) {
+      GrassBagHaptics.selection();
+    }
     if (clamped > 0.5 && _composerFocus.hasFocus) {
       _composerFocus.unfocus();
     } else if (clamped < 0.5) {
@@ -400,13 +423,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         primary.unfocus();
       }
     }
-    if (mounted && MediaQuery.disableAnimationsOf(context)) {
+    if (mounted && GrassBagMotion.reduceMotion(context)) {
       _drawerCtrl.value = clamped;
       return;
     }
     // Critically damped (`bounce: 0.0`) so fast swipe-close NEVER rebounds past 0.0 and
     // flashes the drawer + backdrop scrim back on screen!
-    final spring = GlassSpring.smooth(
+    final spring = GrassBagMotion.smooth(
       duration: const Duration(milliseconds: 260),
     );
     final sim = SpringSimulation(
@@ -424,8 +447,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (_suggestionsOpenNotifier.value) _suggestionsOpenNotifier.value = false;
     if (_composerFocus.hasFocus) _composerFocus.unfocus();
     final primary = FocusManager.instance.primaryFocus;
-    if (primary != null && primary.hasFocus) {
+    if (primary != null && primary != _shellShortcutFocus && primary.hasFocus) {
       primary.unfocus();
+    }
+    // Keep non-editable shell focus inside CallbackShortcuts so Cmd/Ctrl+N/F/B/L/Esc
+    // remain active after tapping the chat canvas or closing drawers/sheets!
+    if (mounted && _shellShortcutFocus.canRequestFocus && !_shellShortcutFocus.hasFocus) {
+      _shellShortcutFocus.requestFocus();
     }
   }
 
@@ -467,11 +495,30 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final pos = _scrollCtrl.position;
     final target = pos.maxScrollExtent;
     final gap = (target - pos.pixels).abs();
-    if (gap < 1.5) return;
+    if (gap < 1.5) {
+      if (mounted && !_userScrolledAway) {
+        _syncStickToBottomLock();
+        if (ref.read(appProvider).isStreaming) {
+          _armStreamBottomPin(settleWindowMs: 260);
+        }
+      }
+      return;
+    }
 
     final gen = ++_programmaticScrollGen;
+    void finishPinIfAtBottom() {
+      if (!mounted || _userScrolledAway) return;
+      _syncStickToBottomLock();
+      if (ref.read(appProvider).isStreaming) {
+        _armStreamBottomPin(settleWindowMs: 260);
+      }
+    }
+
     void reanchorInitial(int remaining) {
-      if (remaining <= 0) return;
+      if (remaining <= 0) {
+        finishPinIfAtBottom();
+        return;
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted ||
             !_scrollCtrl.hasClients ||
@@ -490,11 +537,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             if (_programmaticScrollGen == gen) _isProgrammaticScroll = false;
           }
           reanchorInitial(remaining - 1);
+        } else {
+          finishPinIfAtBottom();
         }
       });
     }
 
-    if (animated && gap > 12.0 && !MediaQuery.disableAnimationsOf(context)) {
+    if (animated && gap > 12.0 && !GrassBagMotion.reduceMotion(context)) {
       _isProgrammaticScroll = true;
       _scrollCtrl
           .animateTo(
@@ -505,7 +554,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           .whenComplete(() {
             if (_programmaticScrollGen == gen) {
               _isProgrammaticScroll = false;
-              if (mounted) _syncStickToBottomLock();
+              finishPinIfAtBottom();
             }
           });
     } else {
@@ -518,10 +567,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         }
       }
       if (!animated) {
-        // Initial history open only: absorb 2 post-frame lazy sliver layouts cleanly.
+        // Initial history open only: absorb 2 post-frame lazy sliver layouts cleanly, then arm pin!
+        finishPinIfAtBottom();
         reanchorInitial(2);
-      } else if (mounted) {
-        _syncStickToBottomLock();
+      } else {
+        finishPinIfAtBottom();
       }
     }
   }
@@ -574,8 +624,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
   }
 
-  void _prefillComposer(String text) {
-    HapticFeedback.selectionClick();
+  void _prefillComposer(String text, {bool haptic = false}) {
+    if (haptic) {
+      GrassBagHaptics.selection();
+    }
     final existing = _composerCtrl.text.trim();
     final incoming = text.trim();
     if (existing.isNotEmpty && existing != incoming) {
@@ -639,7 +691,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   void _quoteIntoComposer(String rawExcerpt) {
     final trimmed = rawExcerpt.trim();
     if (trimmed.isEmpty) return;
-    HapticFeedback.selectionClick();
     ref.read(appProvider.notifier).insertComposerQuote(
           trimmed,
           showFeedbackToast: false,
@@ -688,6 +739,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
   void _closeInChatSearch() {
     if (!_inChatSearchOpen) return;
+    _inChatSearchDebounceTimer?.cancel();
     _inChatSearchFocus.unfocus();
     setState(() {
       _inChatSearchOpen = false;
@@ -698,29 +750,67 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _inChatSearchCtrl.clear();
   }
 
+  /// Auto-expands a collapsed process block & step when an in-chat search match occurs strictly
+  /// inside folded thinking/tool steps so the matched text is revealed immediately on jump!
+  void _revealMatchedStepIfNeeded(NormalizedTurn turn, String rawQuery) {
+    final q = rawQuery.trim().toLowerCase();
+    if (q.isEmpty) return;
+    final userHit = (turn.userMessage?.text.toLowerCase() ?? '').contains(q);
+    final answerHit = turn.assistantText.toLowerCase().contains(q);
+    if (userHit || answerHit) return;
+    final ctrl = ref.read(appProvider.notifier);
+    final snap = ref.read(appProvider);
+    for (final step in turn.steps) {
+      if (step is ReasoningStep &&
+          step.role != 'prose' &&
+          (step.text.toLowerCase().contains(q) ||
+              (step.translatedText?.toLowerCase().contains(q) ?? false))) {
+        if (!snap.expandedStepIds.contains(step.id)) {
+          ctrl.toggleStepExpanded(step.id);
+        }
+        return;
+      }
+      if (step is ToolStep &&
+          (step.name.toLowerCase().contains(q) ||
+              step.title.toLowerCase().contains(q) ||
+              step.summary.toLowerCase().contains(q))) {
+        if (!snap.expandedStepIds.contains(step.callId)) {
+          ctrl.toggleStepExpanded(step.callId);
+        }
+        return;
+      }
+    }
+  }
+
   void _jumpToTurnById(String turnId) {
     final turns = ref.read(appProvider).turns;
     final idx = turns.indexWhere((t) => t.turnId == turnId);
     if (idx < 0) return;
+    if (_inChatSearchOpen && _inChatSearchQuery.trim().isNotEmpty) {
+      _revealMatchedStepIfNeeded(turns[idx], _inChatSearchQuery);
+    }
     _userScrolledAway = true;
     _scrollCtrl.allowImeAnchor = false;
     _disarmStreamBottomPin();
     setState(() => _highlightedTurnId = turnId);
     _highlightClearTimer?.cancel();
-    _highlightClearTimer = Timer(const Duration(milliseconds: 2200), () {
-      if (mounted && _highlightedTurnId == turnId) {
-        setState(() => _highlightedTurnId = null);
-      }
-    });
+    // Keep search matches continuously highlighted while the in-chat search bar stays open!
+    if (!_inChatSearchOpen) {
+      _highlightClearTimer = Timer(const Duration(milliseconds: 2200), () {
+        if (mounted && _highlightedTurnId == turnId) {
+          setState(() => _highlightedTurnId = null);
+        }
+      });
+    }
     final targetStableKey = turns[idx].stableKey;
     final existingCtx = (_turnItemKeys[targetStableKey] ?? _turnItemKeys[turnId])?.currentContext;
     if (existingCtx != null && existingCtx.mounted) {
       unawaited(
         Scrollable.ensureVisible(
           existingCtx,
-          duration: const Duration(milliseconds: 260),
+          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 260)),
           curve: Curves.easeOutCubic,
-          alignment: 0.18,
+          alignment: 0.16,
         ),
       );
       return;
@@ -728,36 +818,79 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (!_scrollCtrl.hasClients || _scrollCtrl.positions.length != 1) return;
     final pos = _scrollCtrl.position;
     final ratio = turns.length <= 1 ? 1.0 : (idx / (turns.length - 1)).clamp(0.0, 1.0);
-    final est = pos.minScrollExtent + (pos.maxScrollExtent - pos.minScrollExtent) * ratio;
+    final initialEst = pos.minScrollExtent + (pos.maxScrollExtent - pos.minScrollExtent) * ratio;
     final gen = ++_programmaticScrollGen;
-    _isProgrammaticScroll = true;
-    unawaited(
-      _scrollCtrl
-          .animateTo(
-            est.clamp(pos.minScrollExtent, pos.maxScrollExtent),
-            duration: const Duration(milliseconds: 260),
-            curve: Curves.easeOutCubic,
-          )
-          .whenComplete(() {
-            if (gen != _programmaticScrollGen) return;
-            _isProgrammaticScroll = false;
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted || gen != _programmaticScrollGen) return;
-              final mountedCtx =
-                  (_turnItemKeys[targetStableKey] ?? _turnItemKeys[turnId])?.currentContext;
-              if (mountedCtx != null && mountedCtx.mounted) {
-                unawaited(
-                  Scrollable.ensureVisible(
-                    mountedCtx,
-                    duration: const Duration(milliseconds: 200),
-                    curve: Curves.easeOutCubic,
-                    alignment: 0.18,
-                  ),
-                );
+
+    void converge(int remainingPasses, double targetOffset, {required bool animateFirst}) {
+      if (!mounted || gen != _programmaticScrollGen || !_scrollCtrl.hasClients) return;
+      final livePos = _scrollCtrl.position;
+      final clamped = targetOffset.clamp(livePos.minScrollExtent, livePos.maxScrollExtent);
+      void afterMove() {
+        if (gen != _programmaticScrollGen) return;
+        _isProgrammaticScroll = false;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || gen != _programmaticScrollGen || !_scrollCtrl.hasClients) return;
+          final mountedCtx =
+              (_turnItemKeys[targetStableKey] ?? _turnItemKeys[turnId])?.currentContext;
+          if (mountedCtx != null && mountedCtx.mounted) {
+            unawaited(
+              Scrollable.ensureVisible(
+                mountedCtx,
+                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
+                curve: Curves.easeOutCubic,
+                alignment: 0.16,
+              ),
+            );
+            return;
+          }
+          if (remainingPasses <= 0) return;
+          // Measure nearest currently mounted turn index to step accurately across uneven-height turns!
+          final curTurns = ref.read(appProvider).turns;
+          int? nearestIdx;
+          int bestDist = 1 << 30;
+          for (var i = 0; i < curTurns.length; i++) {
+            final t = curTurns[i];
+            final ctx = (_turnItemKeys[t.stableKey] ?? _turnItemKeys[t.turnId])?.currentContext;
+            if (ctx != null && ctx.mounted) {
+              final d = (i - idx).abs();
+              if (d < bestDist) {
+                bestDist = d;
+                nearestIdx = i;
               }
-            });
-          }),
-    );
+            }
+          }
+          if (nearestIdx == null) return;
+          final curPos = _scrollCtrl.position;
+          final stepDir = idx > nearestIdx ? 1.0 : -1.0;
+          final stride = (curPos.viewportDimension * 0.85 * math.min(bestDist, 3)).clamp(180.0, 1800.0);
+          final nextOffset = (curPos.pixels + stepDir * stride)
+              .clamp(curPos.minScrollExtent, curPos.maxScrollExtent);
+          if ((nextOffset - curPos.pixels).abs() < 4.0) return;
+          converge(remainingPasses - 1, nextOffset, animateFirst: false);
+        });
+      }
+
+      _isProgrammaticScroll = true;
+      if (animateFirst && !GrassBagMotion.reduceMotion(context)) {
+        unawaited(
+          _scrollCtrl
+              .animateTo(
+                clamped,
+                duration: const Duration(milliseconds: 240),
+                curve: Curves.easeOutCubic,
+              )
+              .whenComplete(afterMove),
+        );
+      } else {
+        try {
+          _scrollCtrl.jumpTo(clamped);
+        } finally {
+          afterMove();
+        }
+      }
+    }
+
+    converge(4, initialEst, animateFirst: true);
   }
 
   void _stepInChatSearchMatch(int delta) {
@@ -770,86 +903,181 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _jumpToTurnById(matches[normalized]);
   }
 
-  void _showTurnOutlineSheet() {
-    final turns = ref.read(appProvider).turns;
-    final entries = <({int index, NormalizedTurn turn, String prompt})>[];
-    for (var i = 0; i < turns.length; i++) {
-      final t = turns[i];
-      final prompt = t.userMessage?.text.trim() ?? '';
-      if (prompt.isNotEmpty) {
-        entries.add((index: i, turn: t, prompt: prompt));
+  String? _findCurrentlyVisibleTurnId(List<NormalizedTurn> turns) {
+    final screenH = MediaQuery.sizeOf(context).height;
+    final targetY = screenH * 0.30;
+    String? bestId;
+    var bestDist = double.infinity;
+    for (final t in turns) {
+      final ctx = (_turnItemKeys[t.stableKey] ?? _turnItemKeys[t.turnId])?.currentContext;
+      if (ctx == null || !ctx.mounted) continue;
+      final box = ctx.findRenderObject();
+      if (box is! RenderBox || !box.hasSize || !box.attached) continue;
+      final top = box.localToGlobal(Offset.zero).dy;
+      final bottom = top + box.size.height;
+      if (bottom < 0 || top > screenH) continue;
+      final dist = (top - targetY).abs();
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestId = t.turnId;
       }
     }
-    if (entries.isEmpty) {
+    return bestId;
+  }
+
+  void _showTurnOutlineSheet() {
+    final initialSnap = ref.read(appProvider);
+    final hasAnyUserTurn = initialSnap.turns.any((t) => t.userMessage != null);
+    if (!hasAnyUserTurn) {
       ref.read(appProvider.notifier).showToast('当前对话暂无可跳转的提问记录', tone: ToastTone.info);
       return;
     }
+    final visibleTurnId = _findCurrentlyVisibleTurnId(initialSnap.turns);
     showGrassBagSheet(
       context,
       title: '提问大纲',
-      subtitle: '共 ${entries.length} 轮提问 · 轻点快速定位',
-      preferredHeight: math.min(460.0, 140.0 + entries.length * 58.0),
-      bodyBuilder: (sheetCtx) {
-        final t = GrassBagTokens.of(sheetCtx);
-        return ListView.separated(
-          shrinkWrap: true,
-          itemCount: entries.length,
-          separatorBuilder: (_, __) => Divider(height: 0.5, color: t.sep),
-          itemBuilder: (_, i) {
-            final item = entries[i];
-            final hasErr = item.turn.status == 'error';
-            final isLive = item.turn.isStreaming;
-            return GrassBagSpringTap(
-              onTap: () {
-                Navigator.of(sheetCtx).pop();
-                _jumpToTurnById(item.turn.turnId);
-              },
-              pressedScale: 0.98,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 24,
-                      height: 24,
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: hasErr ? t.errSoft : t.primarySoft,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        '${i + 1}',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w700,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                          color: hasErr ? t.err : t.primary,
+      subtitle: initialSnap.hasMoreTurns
+          ? '当前已加载 ${initialSnap.turns.length} 轮 · 轻点快速定位'
+          : '共 ${initialSnap.turns.length} 轮对话 · 轻点快速定位',
+      icon: CupertinoIcons.list_number,
+      expandable: true,
+      scrollableBody: false,
+      preferredHeight: math.min(500.0, 150.0 + initialSnap.turns.length * 58.0),
+      bodyBuilder: (sheetCtx) => Consumer(
+        builder: (sheetCtx, ref, _) {
+          final slice = ref.watch(
+            appProvider.select(
+              (s) => (
+                turns: s.turns,
+                hasMoreTurns: s.hasMoreTurns,
+                loadingOlderTurns: s.loadingOlderTurns,
+                glassTier: s.glassTier,
+              ),
+            ),
+          );
+          final t = GrassBagTokens.of(sheetCtx);
+          final entries = <({int index, NormalizedTurn turn, String prompt})>[];
+          for (var i = 0; i < slice.turns.length; i++) {
+            final turn = slice.turns[i];
+            final u = turn.userMessage;
+            if (u == null) continue;
+            final rawText = u.text.trim();
+            final label = rawText.isNotEmpty
+                ? rawText
+                : (u.attachments.isNotEmpty
+                    ? '[图片/附件 · ${u.attachments.length} 项]'
+                    : '[提问]');
+            entries.add((index: i, turn: turn, prompt: label));
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (slice.hasMoreTurns) ...[
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: GrassBagSecondaryGlassButton(
+                    label: slice.loadingOlderTurns ? '正在加载更早记录…' : '加载更早提问记录',
+                    icon: CupertinoIcons.arrow_up_circle,
+                    height: 36,
+                    tier: slice.glassTier,
+                    insideGlass: true,
+                    enabled: !slice.loadingOlderTurns,
+                    onTap: () => unawaited(_handleLoadOlderTurns()),
+                  ),
+                ),
+              ],
+              Expanded(
+                child: ListView.separated(
+                  physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+                  itemCount: entries.length,
+                  separatorBuilder: (_, __) => Divider(height: 0.5, color: t.sep),
+                  itemBuilder: (_, i) {
+                    final item = entries[i];
+                    final hasErr = item.turn.status == 'error';
+                    final isLive = item.turn.isStreaming;
+                    final isCurrent = visibleTurnId != null && item.turn.turnId == visibleTurnId;
+                    return GrassBagSpringTap(
+                      onTap: () {
+                        Navigator.of(sheetCtx).pop();
+                        _jumpToTurnById(item.turn.turnId);
+                      },
+                      pressedScale: 0.98,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 24,
+                              height: 24,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: hasErr
+                                    ? t.errSoft
+                                    : (isCurrent ? t.primary : t.primarySoft),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text(
+                                '${i + 1}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                  color: hasErr
+                                      ? t.err
+                                      : (isCurrent ? t.onPrimary : t.primary),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                item.prompt.replaceAll('\n', ' '),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  height: 1.32,
+                                  fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
+                                  color: t.text,
+                                ),
+                              ),
+                            ),
+                            if (isCurrent) ...[
+                              const SizedBox(width: 6),
+                              GrassBagFresnelGlassSurface(
+                                isPill: true,
+                                innerWell: true,
+                                tintColor: t.primarySoft,
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                                child: Text(
+                                  '当前',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.primary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                            if (isLive) ...[
+                              const SizedBox(width: 8),
+                              GrassBagStatusDot(color: t.primary, pulsing: true, size: 7),
+                            ] else if (hasErr) ...[
+                              const SizedBox(width: 8),
+                              Icon(CupertinoIcons.exclamationmark_circle_fill,
+                                  size: 14, color: t.err),
+                            ],
+                          ],
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        item.prompt.replaceAll('\n', ' '),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 13.5, height: 1.32, color: t.text),
-                      ),
-                    ),
-                    if (isLive) ...[
-                      const SizedBox(width: 8),
-                      GrassBagStatusDot(color: t.primary, pulsing: true, size: 7),
-                    ] else if (hasErr) ...[
-                      const SizedBox(width: 8),
-                      Icon(CupertinoIcons.exclamationmark_circle_fill, size: 14, color: t.err),
-                    ],
-                  ],
+                    );
+                  },
                 ),
               ),
-            );
-          },
-        );
-      },
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -869,6 +1097,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       originalText: txt,
       stashedDraft: stashedDraft,
       forkBeforeTurnId: forkBeforeTurnId,
+      isFirstTurn: idx == 0,
+      originalAttachmentCount: turn.userMessage?.attachments.length ?? 0,
       references: turn.userMessage?.references ?? const [],
     );
     _composerCtrl.value = TextEditingValue(
@@ -996,7 +1226,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final isPinned = !_userScrolledAway && _scrollCtrl.stickToBottom;
     final activelyChasing = _streamChaseTicker?.isActive == true;
     final hasLiveOrNewBelow = _hasNewBelowNotifier.value || ref.read(appProvider).isStreaming;
-    final showThreshold = (hasLiveOrNewBelow && _userScrolledAway) ? 36.0 : 120.0;
+    final showThreshold = (hasLiveOrNewBelow && _userScrolledAway) ? 56.0 : 120.0;
     final shouldShowBtn = distFromBottom > showThreshold &&
         !_isProgrammaticScroll &&
         (!isPinned || (!activelyChasing && distFromBottom > 120.0));
@@ -1028,7 +1258,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final isPinned = !_userScrolledAway && _scrollCtrl.stickToBottom;
     final activelyChasing = _streamChaseTicker?.isActive == true;
     final hasLiveOrNewBelow = _hasNewBelowNotifier.value || ref.read(appProvider).isStreaming;
-    final showThreshold = (hasLiveOrNewBelow && _userScrolledAway) ? 36.0 : 120.0;
+    final showThreshold = (hasLiveOrNewBelow && _userScrolledAway) ? 56.0 : 120.0;
     final shouldShowBtn = distFromBottom > showThreshold &&
         !_isProgrammaticScroll &&
         (!isPinned || (!activelyChasing && distFromBottom > 120.0));
@@ -1039,7 +1269,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   void _jumpBackToBottom() {
-    HapticFeedback.selectionClick();
     _scrollCtrl.cancelMomentumAndHold();
     _userScrolledAway = false;
     _upwardScrollAccum = 0.0;
@@ -1055,6 +1284,22 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
     _armStreamBottomPin(settleWindowMs: 280);
     _performScrollToBottom(animated: true, durationMs: 240);
+  }
+
+  void _refreshScrollToBottomVisibility() {
+    if (!mounted || !_scrollCtrl.hasClients || _scrollCtrl.positions.length != 1) return;
+    final pos = _scrollCtrl.position;
+    final distFromBottom = (pos.maxScrollExtent - pos.pixels).clamp(0.0, double.infinity);
+    final isPinned = !_userScrolledAway && _scrollCtrl.stickToBottom;
+    final activelyChasing = _streamChaseTicker?.isActive == true;
+    final hasLiveOrNewBelow = _hasNewBelowNotifier.value || ref.read(appProvider).isStreaming;
+    final showThreshold = (hasLiveOrNewBelow && _userScrolledAway) ? 56.0 : 120.0;
+    final shouldShowBtn = distFromBottom > showThreshold &&
+        !_isProgrammaticScroll &&
+        (!isPinned || (!activelyChasing && distFromBottom > 120.0));
+    if (shouldShowBtn != _showScrollToBottomNotifier.value) {
+      _showScrollToBottomNotifier.value = shouldShowBtn;
+    }
   }
 
   void _scheduleRestoreScrollOffset(double targetPixels) {
@@ -1080,10 +1325,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         final dist = (pos.maxScrollExtent - pos.pixels).clamp(0.0, double.infinity);
         _userScrolledAway = dist > 24.0;
         _scrollCtrl.allowImeAnchor = !_userScrolledAway;
-        final showBtn = dist > 120.0;
-        if (showBtn != _showScrollToBottomNotifier.value) {
-          _showScrollToBottomNotifier.value = showBtn;
+        if (_userScrolledAway && ref.read(appProvider).isStreaming && !_hasNewBelowNotifier.value) {
+          _hasNewBelowNotifier.value = true;
         }
+        _refreshScrollToBottomVisibility();
         if (remaining > 1 &&
             (targetPixels > pos.maxScrollExtent + 4.0 ||
                 targetPixels < pos.minScrollExtent - 4.0)) {
@@ -1099,21 +1344,21 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final s = ref.read(appProvider);
     // Double-tap guard: ignore second tap once the first prompt has already transitioned off empty state.
     if (!s.isEmptyChat || s.isStreaming) return;
-    HapticFeedback.lightImpact();
-    _composerFocus.unfocus();
     final ctrl = ref.read(appProvider.notifier);
     if (GrassBagNativeBridge.instance.isAndroidNative &&
         s.activeHost.isLocal &&
+        !s.isDshConnected &&
         !s.nativeRuntimeStatus.engineRunning) {
+      _prefillComposer(prompt);
       if (!s.nativeStatusHydrated ||
           s.nativeRuntimeStatus.engineState == 'starting' ||
           (s.runtimeProgressPct > 0 && s.runtimeProgressPct < 100)) {
-        ctrl.showToast('本机 DSH 引擎正在启动中，请稍候片刻…', tone: ToastTone.info);
+        ctrl.showToast('本机 DSH 引擎正在启动中，已为你填入输入框…', tone: ToastTone.info);
         return;
       }
       if (!s.nativeRuntimeStatus.initialized) {
         if (s.nativeRuntimeStatus.hasBundledRuntimePayloads) {
-          ctrl.showToast('正在一键部署本机运行环境…', tone: ToastTone.info);
+          ctrl.showToast('正在一键部署本机运行环境，已为你填入输入框…', tone: ToastTone.info);
         }
         unawaited(
           triggerLocalRuntimeBootstrapWithGuard(
@@ -1123,14 +1368,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           ),
         );
       } else {
-        ctrl.showToast('正在启动本机 DSH 引擎，请稍候片刻…', tone: ToastTone.info);
+        ctrl.showToast('正在启动本机 DSH 引擎，已为你填入输入框…', tone: ToastTone.info);
         ctrl.restartLocalEngine();
       }
       return;
     }
     if (!s.activeHost.isLocal &&
         (s.activeHost.needsAuth || s.connectionPhase == ConnectionPhase.needsAuth)) {
-      showRemoteHostAuthSheet(context, ref, s.activeHost);
+      _prefillComposer(prompt);
+      ctrl.showToast('已为你填入输入框，完成主机登录验证后即可发送', tone: ToastTone.info);
       return;
     }
     if (s.connectionPhase == ConnectionPhase.connecting ||
@@ -1141,30 +1387,22 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       return;
     }
     if (!s.isDshConnected) {
-      showHostQuickSheet(
-        context,
-        ref,
-        onOpenHostSettings: () => _openSettings(
-          initialSection: SettingsSection.hosts,
-          hostDetailId: s.activeHostId,
-        ),
-      );
-      ctrl.showToast('当前主机尚未连接，请先重连或切换主机', tone: ToastTone.warn);
+      _prefillComposer(prompt);
+      ctrl.showToast('已为你填入输入框，连接主机后即可发送', tone: ToastTone.info);
       return;
     }
     if (s.hydratingDomains) {
       _prefillComposer(prompt);
-      ctrl.showToast('正在同步模型与工作区列表，请稍候片刻…', tone: ToastTone.info);
+      ctrl.showToast('正在同步模型与工作区列表，已为你填入输入框', tone: ToastTone.info);
       return;
     }
     if (s.isDshConnected &&
         s.connectionPhase == ConnectionPhase.connected &&
         !s.hasAvailableModels &&
         !s.hydratingDomains) {
-      // Preserve the tapped suggestion in the composer so the user does not lose it after configuring a model!
+      // Preserve the tapped suggestion in the composer so the user can edit it and sees what's needed.
       _prefillComposer(prompt);
-      ctrl.showToast('请先登录 DeepSeek 或添加 API Key 模型渠道', tone: ToastTone.info);
-      _openSettings(initialSection: SettingsSection.model);
+      ctrl.showToast('已为你填入输入框，请先登录 DeepSeek 或添加 API Key 模型渠道', tone: ToastTone.info);
       return;
     }
     // Always prefill the composer uniformly so the user can review prompt, active workspace,
@@ -1216,8 +1454,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           onOpenTerminal: _openTerminal,
           onOpenWebUi: _openWebUi,
           onOpenHostDetail: (id) {
-            Navigator.of(context).pop();
-            _openSettings(initialSection: SettingsSection.hosts, hostDetailId: id);
+            Navigator.of(context).pushReplacement(
+              GrassBagPageRoute<void>(
+                builder: (_) => SettingsPage(
+                  initialSection: SettingsSection.hosts,
+                  initialHostDetailId: id,
+                  onOpenWebUi: _openWebUi,
+                ),
+              ),
+            );
           },
         ),
       ),
@@ -1372,8 +1617,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
     final active = appState.activeSession!;
     final isTab = _isTablet(context);
-    final media = MediaQuery.of(context);
-    final canDualPane = media.size.width >= 1080;
+    final canDualPane = MediaQuery.sizeOf(context).width >= 1080;
     final wbOpen =
         appState.tabletWorkbenchOpen && (canDualPane || !appState.tabletSidebarOpen);
     final multiHost = !host.isLocal || appState.hosts.length > 1;
@@ -1460,6 +1704,40 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               ),
             ),
           ),
+        ...() {
+          final quickSessions = appState.sessions
+              .where((s) => !s.archived && s.id != active.id)
+              .toList(growable: false)
+            ..sort((a, b) {
+              final aUrgent = (a.pendingApproval ? 2 : 0) + (a.running ? 1 : 0);
+              final bUrgent = (b.pendingApproval ? 2 : 0) + (b.running ? 1 : 0);
+              if (aUrgent != bUrgent) return bUrgent - aUrgent;
+              return (b.updatedAt ?? 0).compareTo(a.updatedAt ?? 0);
+            });
+          final topQuick = quickSessions.take(3).toList(growable: false);
+          return [
+            for (var qi = 0; qi < topQuick.length; qi++)
+              GrassBagContextMenuItem(
+                label: topQuick[qi].title,
+                subtitle: topQuick[qi].pendingApproval
+                    ? '等待确认 · 点击前往'
+                    : (topQuick[qi].running ? '正在生成 · 点击切换' : '最近对话 · 快速切换'),
+                icon: topQuick[qi].pendingApproval
+                    ? CupertinoIcons.exclamationmark_shield_fill
+                    : (topQuick[qi].running
+                        ? CupertinoIcons.bolt_fill
+                        : CupertinoIcons.chat_bubble_2),
+                accentColor: topQuick[qi].pendingApproval
+                    ? t.warn
+                    : (topQuick[qi].running ? t.primary : null),
+                badge: topQuick[qi].pendingApproval
+                    ? '待确认'
+                    : (topQuick[qi].running ? '生成中' : null),
+                dividerBefore: qi == 0,
+                onTap: () => ctrl.selectSession(topQuick[qi].id),
+              ),
+          ];
+        }(),
       ],
     );
   }
@@ -1550,6 +1828,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
       if (_prependedOlderCountNotifier.value != 0) {
         _prependedOlderCountNotifier.value = 0;
+      }
+      if (_topScrollEdgeProgress.value != 0.0) {
+        _topScrollEdgeProgress.value = 0.0;
+      }
+      if (_bottomScrollEdgeProgress.value != 0.0) {
+        _bottomScrollEdgeProgress.value = 0.0;
       }
     }
 
@@ -1724,8 +2008,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       if (prev != null && next != prev && ref.read(appProvider).turns.isNotEmpty) {
         if (!_userScrolledAway) {
           _syncStickToBottomLock();
-        } else if (!_hasNewBelowNotifier.value) {
-          _hasNewBelowNotifier.value = true;
+        } else {
+          if (!_hasNewBelowNotifier.value) {
+            _hasNewBelowNotifier.value = true;
+          }
+          _refreshScrollToBottomVisibility();
         }
       }
     });
@@ -1736,11 +2023,16 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     ref.listen<bool>(appProvider.select((s) => s.isStreaming), (prev, next) {
       if (next == true && !_userScrolledAway) {
         _armStreamBottomPin(settleWindowMs: 360);
+      } else if (next == true && _userScrolledAway) {
+        _refreshScrollToBottomVisibility();
       } else if (prev == true && next == false) {
         if (!_userScrolledAway) {
           _armStreamBottomPin(settleWindowMs: 360);
-        } else if (!_hasNewBelowNotifier.value) {
-          _hasNewBelowNotifier.value = true;
+        } else {
+          if (!_hasNewBelowNotifier.value) {
+            _hasNewBelowNotifier.value = true;
+          }
+          _refreshScrollToBottomVisibility();
         }
       }
     });
@@ -1789,6 +2081,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             hostDirectMode: host.directMode,
             hostOnline: host.online,
             hostAllowBadCerts: host.allowBadCertificates,
+            hostLastError: host.lastError,
             hostLastErrorCode: host.lastErrorCode,
             hostInstalling: host.installing,
             hostsCount: s.hosts.length,
@@ -1922,7 +2215,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             child: GestureDetector(
               behavior: HitTestBehavior.translucent,
               onTap: _handleCanvasTap,
-              child: _ChatCanvasArea(
+              child: GrassBagChatSearchScope(
+                query: _inChatSearchOpen ? _inChatSearchQuery : '',
+                activeTurnId: _highlightedTurnId,
+                child: _ChatCanvasArea(
               scrollCtrl: _scrollCtrl,
               baseListTopPad: baseListTopPad,
               topBannerHeightNotifier: _topBannerStackHeight,
@@ -1967,6 +2263,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               animatedTurnIds: _animatedTurnIds,
               onScrollNotification: _handleScrollNotification,
               onScrollMetricsNotification: _handleScrollMetricsNotification,
+              onEmptyScrollMetrics: _updateScrollEdgeProgress,
               onLoadOlderTurns: _handleLoadOlderTurns,
               onEmptySuggestionTap: _onEmptySuggestionTap,
               onOpenModelSettings: () => _openSettings(initialSection: SettingsSection.model),
@@ -1984,13 +2281,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               turnItemKeys: _turnItemKeys,
               highlightedTurnId: _highlightedTurnId,
             ),
+              ),
             ),
           ),
         ),
 
         // Left-edge swipe gesture zone on Phone placed BELOW floating Liquid Glass chrome:
-        // uses a narrow right-only drag recognizer (`18dp` strip) that stays clear of the live
-        // composer dock and disables cleanly while approval/question takeover cards are shown.
+        // uses a `52dp` right-only drag capture strip (clearing Android's `0..28dp` system
+        // gesture-nav back dead zone) and disables cleanly while approval/question takeover cards show.
         if (!isTab && !shellSlice.hasActiveTakeover)
           ValueListenableBuilder<double>(
             valueListenable: _composerHeightNotifier,
@@ -1998,7 +2296,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               top: topPad + 72,
               bottom: baseComposerBottom + compH + 16.0,
               left: 0,
-              width: 26,
+              width: 52,
               child: edgeChild!,
             ),
             child: RawGestureDetector(
@@ -2009,8 +2307,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                         _RightOnlyHorizontalDragGestureRecognizer>(
                   () => _RightOnlyHorizontalDragGestureRecognizer(),
                   (_RightOnlyHorizontalDragGestureRecognizer instance) {
+                    var crossedOpenThreshold = false;
                     instance
                       ..onStart = (_) {
+                        crossedOpenThreshold = false;
                         if (!_phoneDrawerMounted) {
                           _phoneDrawerPrewarmTimer?.cancel();
                           setState(() => _phoneDrawerMounted = true);
@@ -2023,10 +2323,21 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                           _phoneDrawerWidth,
                           math.max(220.0, screenSize.width - 48.0),
                         );
-                        final next = (_drawerCtrl.value + d.delta.dx / drawerW).clamp(0.0, 1.0);
+                        final rawDelta = d.delta.dx / drawerW;
+                        final cur = _drawerCtrl.value;
+                        final next = (cur >= 1.0 && rawDelta > 0)
+                            ? (cur + rawDelta * 0.18).clamp(0.0, 1.05)
+                            : (cur + rawDelta).clamp(0.0, 1.05);
                         if (!_drawerEdgeDragDismissed && d.delta.dx > 0 && next > 0.02) {
                           _drawerEdgeDragDismissed = true;
                           _dismissKeyboardAndPopovers();
+                        }
+                        final pastOpen = next > 0.35;
+                        if (pastOpen && !crossedOpenThreshold) {
+                          crossedOpenThreshold = true;
+                          GrassBagHaptics.selection();
+                        } else if (!pastOpen && crossedOpenThreshold) {
+                          crossedOpenThreshold = false;
                         }
                         _drawerCtrl.value = next;
                       }
@@ -2037,11 +2348,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                           math.max(220.0, screenSize.width - 48.0),
                         );
                         final v = d.velocity.pixelsPerSecond.dx / drawerW;
-                        if (v > 0.6 || (_drawerCtrl.value > 0.35 && v > -0.4)) {
-                          _animateDrawerTo(1.0, velocity: v);
-                        } else {
-                          _animateDrawerTo(0.0, velocity: v);
-                        }
+                        final open = v > 0.55 || (_drawerCtrl.value > 0.35 && v > -0.4);
+                        _animateDrawerTo(
+                          open ? 1.0 : 0.0,
+                          velocity: v,
+                          haptic: open && !crossedOpenThreshold,
+                        );
                       }
                       ..onCancel = () {
                         _drawerEdgeDragDismissed = false;
@@ -2072,8 +2384,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                         topPad: topPad,
                         extraHeight: bannerH > 0.5 ? bannerH + 10.0 : 0.0,
                         scrollProgress: 0.0,
-                        scrollProgressListenable:
-                            shellSlice.isEmptyChat ? null : _topScrollEdgeProgress,
+                        scrollProgressListenable: _topScrollEdgeProgress,
                       ),
                     ),
                   ),
@@ -2087,8 +2398,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       tier: shellSlice.glassTier,
                       baseComposerBottom: baseComposerBottom,
                       composerHeightNotifier: _composerHeightNotifier,
-                      scrollProgressListenable:
-                          shellSlice.isEmptyChat ? null : _bottomScrollEdgeProgress,
+                      scrollProgressListenable: _bottomScrollEdgeProgress,
                     ),
                   ),
                   // Transparent outside-tap barrier positioned BELOW floating top chrome & Phone-Control
@@ -2103,12 +2413,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                           if (!isPlusOpen && !isSuggOpen) return const SizedBox.shrink();
                           return Positioned.fill(
                             child: GestureDetector(
-                              behavior: HitTestBehavior.opaque,
+                              // Translucent + onTap-only so vertical chat drags pass straight through
+                              // to the CustomScrollView (which also dismisses popovers via ScrollStartNotification)
+                              // instead of stealing the first scroll gesture!
+                              behavior: HitTestBehavior.translucent,
                               onTap: () {
-                                if (isPlusOpen) _plusOpenNotifier.value = false;
-                                if (isSuggOpen) _suggestionsOpenNotifier.value = false;
-                              },
-                              onPanStart: (_) {
                                 if (isPlusOpen) _plusOpenNotifier.value = false;
                                 if (isSuggOpen) _suggestionsOpenNotifier.value = false;
                               },
@@ -2137,8 +2446,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 : 0.0;
                             final showInChatSearchBtn =
                                 !shellSlice.isEmptyChat && shellSlice.hasActiveSession;
-                            final rightChromeW = (showInChatSearchBtn ? 52.0 : 0.0) +
-                                (showTopRightBtn ? 54.0 : 0.0);
+                            final usePhoneTwinTrailing =
+                                !isTab && showInChatSearchBtn && showTopRightBtn;
+                            final rightChromeW = usePhoneTwinTrailing
+                                ? 92.0
+                                : (showInChatSearchBtn ? 52.0 : 0.0) +
+                                    (showTopRightBtn ? 54.0 : 0.0);
                             final showStackedHeader = !shellSlice.isEmptyChat &&
                                 (shellSlice.activeWorkspaceName.isNotEmpty ||
                                     !shellSlice.hostIsLocal ||
@@ -2427,68 +2740,170 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     MediaQuery.sizeOf(context).width >= 520 &&
                                     rightChromeW < leftChromeW)
                                   SizedBox(width: leftChromeW - rightChromeW),
-                                if (showInChatSearchBtn) ...[
+                                if (usePhoneTwinTrailing) ...[
+                                  // iOS 26 twin-action Liquid Glass capsule: unites Search + New Chat
+                                  // into 1 calm floating glass island, reclaiming +16..24dp for the
+                                  // centered Title Pill on compact phones!
                                   const SizedBox(width: 8),
-                                  SizedBox(
-                                    width: 44,
+                                  GrassBagGlass(
+                                    tier: shellSlice.glassTier,
+                                    borderRadius: 999,
+                                    useOwnLayer: false,
                                     height: 44,
-                                    child: Center(
-                                      child: GrassBagGlassCircleButton(
-                                        key: const ValueKey('top-inchat-search-btn'),
-                                        icon: CupertinoIcons.search,
-                                        iconSize: 19.5,
-                                        size: 44,
-                                        useOwnLayer: false,
-                                        tooltip: '搜索本对话',
-                                        tier: shellSlice.glassTier,
-                                        onTap: _inChatSearchOpen
-                                            ? _closeInChatSearch
-                                            : _openInChatSearch,
-                                      ),
+                                    padding: EdgeInsets.zero,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Tooltip(
+                                          message: _inChatSearchOpen ? '收起搜索' : '搜索本对话',
+                                          excludeFromSemantics: true,
+                                          child: Semantics(
+                                            button: true,
+                                            label: _inChatSearchOpen ? '收起搜索' : '搜索本对话',
+                                            child: GrassBagSpringTap(
+                                              key: const ValueKey('top-inchat-search-btn'),
+                                              pressedScale: 0.88,
+                                              borderRadius: 999,
+                                              haptic: true,
+                                              onTap: _inChatSearchOpen
+                                                  ? _closeInChatSearch
+                                                  : _openInChatSearch,
+                                              child: SizedBox(
+                                                width: 41.5,
+                                                height: 44,
+                                                child: Center(
+                                                  child: Icon(
+                                                    _inChatSearchOpen
+                                                        ? CupertinoIcons.xmark
+                                                        : CupertinoIcons.search,
+                                                    size: _inChatSearchOpen ? 16.5 : 18.5,
+                                                    color: _inChatSearchOpen
+                                                        ? t.primary
+                                                        : t.text,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        Container(
+                                          width: 0.6,
+                                          height: 18,
+                                          color: t.sep,
+                                        ),
+                                        GrassBagGlassLongPressTrigger(
+                                          tier: shellSlice.glassTier,
+                                          isCircle: true,
+                                          enabled: true,
+                                          onWillOpen: _dismissKeyboardAndPopovers,
+                                          menuBuilder: _buildNewChatLongPressMenu,
+                                          liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                            icon: CupertinoIcons.square_pencil,
+                                            iconSize: 19.0,
+                                            useOwnLayer: true,
+                                            tier: shellSlice.glassTier,
+                                            onTap: () {},
+                                          ),
+                                          child: Tooltip(
+                                            message: '新对话 · 长按更多方式',
+                                            excludeFromSemantics: true,
+                                            child: Semantics(
+                                              button: true,
+                                              label: '新对话',
+                                              child: GrassBagSpringTap(
+                                                key: ValueKey('top-right-$isTab'),
+                                                pressedScale: 0.88,
+                                                borderRadius: 999,
+                                                haptic: true,
+                                                onTap: () {
+                                                  _dismissKeyboardAndPopovers();
+                                                  ctrl.startNewChat();
+                                                },
+                                                child: SizedBox(
+                                                  width: 41.5,
+                                                  height: 44,
+                                                  child: Center(
+                                                    child: Icon(
+                                                      CupertinoIcons.square_pencil,
+                                                      size: 19.0,
+                                                      color: t.text,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                ],
-                                if (showTopRightBtn) ...[
-                                  const SizedBox(width: 10),
-                                  SizedBox(
-                                    width: 44,
-                                    height: 44,
-                                    child: GrassBagGlassLongPressTrigger(
-                                      tier: shellSlice.glassTier,
-                                      isCircle: true,
-                                      enabled: !isTab,
-                                      onWillOpen: _dismissKeyboardAndPopovers,
-                                      menuBuilder: _buildNewChatLongPressMenu,
-                                      liftedBuilder: (_) => GrassBagGlassCircleButton(
-                                        icon: CupertinoIcons.square_pencil,
-                                        iconSize: 20.0,
-                                        useOwnLayer: true,
-                                        tier: shellSlice.glassTier,
-                                        onTap: () {},
+                                ] else ...[
+                                  if (showInChatSearchBtn) ...[
+                                    const SizedBox(width: 8),
+                                    SizedBox(
+                                      width: 44,
+                                      height: 44,
+                                      child: Center(
+                                        child: GrassBagGlassCircleButton(
+                                          key: const ValueKey('top-inchat-search-btn'),
+                                          icon: _inChatSearchOpen
+                                              ? CupertinoIcons.xmark
+                                              : CupertinoIcons.search,
+                                          iconSize: _inChatSearchOpen ? 17.0 : 19.5,
+                                          iconColor: _inChatSearchOpen ? t.primary : null,
+                                          size: 44,
+                                          useOwnLayer: false,
+                                          tooltip: _inChatSearchOpen ? '收起搜索' : '搜索本对话',
+                                          tier: shellSlice.glassTier,
+                                          onTap: _inChatSearchOpen
+                                              ? _closeInChatSearch
+                                              : _openInChatSearch,
+                                        ),
                                       ),
-                                      child: GrassBagGlassCircleButton(
-                                        key: ValueKey('top-right-$isTab'),
-                                        icon: isTab
-                                            ? CupertinoIcons.sidebar_right
-                                            : CupertinoIcons.square_pencil,
-                                        iconSize: 20.0,
-                                        useOwnLayer: false,
-                                        tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
+                                    ),
+                                  ],
+                                  if (showTopRightBtn) ...[
+                                    const SizedBox(width: 10),
+                                    SizedBox(
+                                      width: 44,
+                                      height: 44,
+                                      child: GrassBagGlassLongPressTrigger(
                                         tier: shellSlice.glassTier,
-                                        onTap: () {
-                                          _dismissKeyboardAndPopovers();
-                                          if (isTab) {
-                                            if (!canDualPane && shellSlice.tabletSidebarOpen) {
-                                              ctrl.setTabletSidebarOpen(false);
+                                        isCircle: true,
+                                        enabled: !isTab,
+                                        onWillOpen: _dismissKeyboardAndPopovers,
+                                        menuBuilder: _buildNewChatLongPressMenu,
+                                        liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                          icon: CupertinoIcons.square_pencil,
+                                          iconSize: 20.0,
+                                          useOwnLayer: true,
+                                          tier: shellSlice.glassTier,
+                                          onTap: () {},
+                                        ),
+                                        child: GrassBagGlassCircleButton(
+                                          key: ValueKey('top-right-$isTab'),
+                                          icon: isTab
+                                              ? CupertinoIcons.sidebar_right
+                                              : CupertinoIcons.square_pencil,
+                                          iconSize: 20.0,
+                                          useOwnLayer: false,
+                                          tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
+                                          tier: shellSlice.glassTier,
+                                          onTap: () {
+                                            _dismissKeyboardAndPopovers();
+                                            if (isTab) {
+                                              if (!canDualPane && shellSlice.tabletSidebarOpen) {
+                                                ctrl.setTabletSidebarOpen(false);
+                                              }
+                                              ctrl.setTabletWorkbenchOpen(true);
+                                            } else {
+                                              ctrl.startNewChat();
                                             }
-                                            ctrl.setTabletWorkbenchOpen(true);
-                                          } else {
-                                            ctrl.startNewChat();
-                                          }
-                                        },
+                                          },
+                                        ),
                                       ),
                                     ),
-                                  ),
+                                  ],
                                 ],
                               ],
                             );
@@ -2535,21 +2950,44 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                   onChanged: (q) {
                                     final turns = ref.read(appProvider).turns;
                                     final matches = _computeInChatSearchMatchTurnIds(turns, q);
+                                    _inChatSearchDebounceTimer?.cancel();
                                     setState(() {
                                       _inChatSearchQuery = q;
                                       _inChatSearchCursor = 0;
+                                      if (matches.isEmpty) {
+                                        _highlightedTurnId = null;
+                                      }
                                     });
                                     if (matches.isNotEmpty) {
-                                      _jumpToTurnById(matches.first);
+                                      _inChatSearchDebounceTimer = Timer(
+                                        const Duration(milliseconds: 120),
+                                        () {
+                                          if (!mounted || !_inChatSearchOpen) return;
+                                          final liveMatches = _computeInChatSearchMatchTurnIds(
+                                            ref.read(appProvider).turns,
+                                            _inChatSearchQuery,
+                                          );
+                                          if (liveMatches.isNotEmpty) {
+                                            _jumpToTurnById(liveMatches.first);
+                                          }
+                                        },
+                                      );
                                     }
                                   },
                                   onStep: _stepInChatSearchMatch,
                                   onClose: _closeInChatSearch,
+                                  onLoadOlderTurns: _handleLoadOlderTurns,
                                   onLoadedOlderMatches: (matches) {
                                     if (!mounted) return;
-                                    setState(() => _inChatSearchCursor = 0);
-                                    if (matches.isNotEmpty) {
-                                      _jumpToTurnById(matches.first);
+                                    final prevId = _highlightedTurnId;
+                                    final keptIdx = prevId != null ? matches.indexOf(prevId) : -1;
+                                    if (keptIdx >= 0) {
+                                      setState(() => _inChatSearchCursor = keptIdx);
+                                    } else {
+                                      setState(() => _inChatSearchCursor = 0);
+                                      if (matches.isNotEmpty) {
+                                        _jumpToTurnById(matches.first);
+                                      }
                                     }
                                   },
                                 ),
@@ -2617,8 +3055,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                           haptic: true,
                                           onTap: ctrl.dismissAppUpdateBanner,
                                           child: SizedBox(
-                                            width: 36,
-                                            height: 36,
+                                            width: 44,
+                                            height: 44,
                                             child: Center(
                                               child: Icon(
                                                 CupertinoIcons.xmark,
@@ -2688,7 +3126,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     : isErr
                                         ? ((shellSlice.nativeEngineError?.isNotEmpty == true)
                                             ? shellSlice.nativeEngineError!
-                                            : '请重试启动或查看容器运行诊断日志')
+                                            : ((shellSlice.hostLastError?.isNotEmpty == true)
+                                                ? shellSlice.hostLastError!
+                                                : '请重试连接或查看容器运行诊断日志'))
                                         : isStopped
                                             ? '点击启动引擎即可继续在本机容器内对话'
                                             : (isRemoteThin
@@ -2793,14 +3233,20 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                         ? (isRemoteThin
                                             ? (shellSlice.nativeHasPartialDownload ? '继续下载' : '下载部署')
                                             : '一键部署')
-                                        : (isErr ? '重试启动' : '启动引擎'),
+                                        : (isErr
+                                            ? (shellSlice.nativeEngineState == 'running'
+                                                ? '重试连接'
+                                                : '重试启动')
+                                            : '启动引擎'),
                                     height: 34,
                                     padding: const EdgeInsets.symmetric(horizontal: 13),
                                     tier: shellSlice.glassTier,
                                     insideGlass: true,
                                     onTap: () => !shellSlice.nativeInitialized
                                         ? triggerLocalRuntimeBootstrapWithGuard(context, ref)
-                                        : ctrl.restartLocalEngine(),
+                                        : ((isErr && shellSlice.nativeEngineState == 'running')
+                                            ? ctrl.probeAndRefreshHost('local')
+                                            : ctrl.restartLocalEngine()),
                                   ),
                               ],
                             );
@@ -3081,6 +3527,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                   ),
                 ),
 
+                // Calm 1-tap recovery pill when WebSocket is reconnecting after network switch/sleep!
+                _ReconnectingRecoveryBannerPill(tier: shellSlice.glassTier),
+
                 // Compact background-session approval alert pill (isolated ConsumerWidget!)
                 _BackgroundApprovalBannerPill(tier: shellSlice.glassTier),
 
@@ -3211,15 +3660,18 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       child: GestureDetector(
                         onHorizontalDragStart: (_) => _drawerCtrl.stop(),
                         onHorizontalDragUpdate: (d) {
-                          _drawerCtrl.value =
-                              (_drawerCtrl.value + d.delta.dx / effectiveDrawerW).clamp(0.0, 1.0);
+                          final rawDelta = d.delta.dx / effectiveDrawerW;
+                          final cur = _drawerCtrl.value;
+                          _drawerCtrl.value = (cur >= 1.0 && rawDelta > 0)
+                              ? (cur + rawDelta * 0.18).clamp(0.0, 1.05)
+                              : (cur + rawDelta).clamp(0.0, 1.05);
                         },
                         onHorizontalDragEnd: (d) {
                           final vel = d.velocity.pixelsPerSecond.dx / effectiveDrawerW;
                           if (vel > 0.5) {
                             _animateDrawerTo(1.0, velocity: vel);
                           } else if (vel < -0.5 || _drawerCtrl.value < 0.65) {
-                            _animateDrawerTo(0.0, velocity: vel);
+                            _animateDrawerTo(0.0, velocity: vel, haptic: true);
                           } else {
                             _animateDrawerTo(1.0, velocity: vel);
                           }
@@ -3244,12 +3696,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 animation: _drawerCtrl,
                 child: RepaintBoundary(child: chatStage),
                 builder: (context, stageChild) {
-                  final v = _drawerCtrl.value.clamp(0.0, 1.0);
-                  final easedV = Curves.easeOutCubic.transform(v);
+                  final rawV = _drawerCtrl.value;
+                  final v = rawV.clamp(0.0, 1.0);
+                  final overshootPx = ((rawV - 1.0).clamp(0.0, 0.06)) * effectiveDrawerW * 0.45;
                   final drawerActive = v > 0.001;
                   final reduceMotion = GrassBagMotion.reduceMotion(context);
-                  final parallaxX = reduceMotion ? 0.0 : (14.0 * easedV);
-                  final stageScale = reduceMotion ? 1.0 : (1.0 - 0.024 * easedV);
+                  final parallaxX = reduceMotion ? 0.0 : (14.0 * v + overshootPx * 0.25);
+                  final stageScale = reduceMotion ? 1.0 : (1.0 - 0.024 * v);
 
                   // Apply compositor-only GPU spatial depth Transform OUTSIDE `RepaintBoundary(child: chatStage)`
                   // so the chat stage recedes gently in 3D depth while keeping 100% cached VRAM layers
@@ -3274,22 +3727,24 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       ),
 
                       if (drawerActive)
-                        // Interactive Backdrop Scrim with eased alpha curve
+                        // Interactive Backdrop Scrim tracking linear drawer progress (zero double-easing!)
                         Positioned.fill(
                           child: GestureDetector(
                             onTap: _closePhoneDrawer,
                             onHorizontalDragStart: (_) => _drawerCtrl.stop(),
                             onHorizontalDragUpdate: (d) {
-                              _drawerCtrl.value =
-                                  (_drawerCtrl.value + d.delta.dx / effectiveDrawerW)
-                                      .clamp(0.0, 1.0);
+                              final rawDelta = d.delta.dx / effectiveDrawerW;
+                              final cur = _drawerCtrl.value;
+                              _drawerCtrl.value = (cur >= 1.0 && rawDelta > 0)
+                                  ? (cur + rawDelta * 0.18).clamp(0.0, 1.05)
+                                  : (cur + rawDelta).clamp(0.0, 1.05);
                             },
                             onHorizontalDragEnd: (d) {
                               final vel = d.velocity.pixelsPerSecond.dx / effectiveDrawerW;
                               if (vel > 0.5) {
                                 _animateDrawerTo(1.0, velocity: vel);
                               } else if (vel < -0.5 || _drawerCtrl.value < 0.65) {
-                                _animateDrawerTo(0.0, velocity: vel);
+                                _animateDrawerTo(0.0, velocity: vel, haptic: true);
                               } else {
                                 _animateDrawerTo(1.0, velocity: vel);
                               }
@@ -3297,7 +3752,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             onHorizontalDragCancel: () =>
                                 _animateDrawerTo(_drawerCtrl.value > 0.5 ? 1.0 : 0.0),
                             child: ColoredBox(
-                              color: Colors.black.withValues(alpha: (t.isDark ? 0.48 : 0.30) * easedV),
+                              color: Colors.black.withValues(alpha: (t.isDark ? 0.48 : 0.30) * v),
                             ),
                           ),
                         ),
@@ -3315,7 +3770,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                           child: TickerMode(
                             enabled: drawerActive,
                             child: Transform.translate(
-                              offset: Offset(-effectiveDrawerW * (1.0 - v), 0),
+                              offset: Offset(
+                                -effectiveDrawerW * (1.0 - v) + (reduceMotion ? 0.0 : overshootPx),
+                                0,
+                              ),
                               child: cachedDrawer,
                             ),
                           ),
@@ -3411,10 +3869,74 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       },
       child: CallbackShortcuts(
       bindings: <ShortcutActivator, VoidCallback>{
-        const SingleActivator(LogicalKeyboardKey.keyN, meta: true): () => ctrl.startNewChat(),
-        const SingleActivator(LogicalKeyboardKey.keyN, control: true): () => ctrl.startNewChat(),
+        const SingleActivator(LogicalKeyboardKey.keyN, meta: true): () {
+          if (_inChatSearchOpen) _closeInChatSearch();
+          if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
+          ctrl.startNewChat();
+        },
+        const SingleActivator(LogicalKeyboardKey.keyN, control: true): () {
+          if (_inChatSearchOpen) _closeInChatSearch();
+          if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
+          ctrl.startNewChat();
+        },
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true): _openInChatSearch,
         const SingleActivator(LogicalKeyboardKey.keyF, control: true): _openInChatSearch,
+        const SingleActivator(LogicalKeyboardKey.keyB, meta: true): () {
+          if (isTab) {
+            ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
+          } else if (_drawerCtrl.value > 0.5) {
+            _closePhoneDrawer();
+          } else {
+            _openPhoneDrawer();
+          }
+        },
+        const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
+          if (isTab) {
+            ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
+          } else if (_drawerCtrl.value > 0.5) {
+            _closePhoneDrawer();
+          } else {
+            _openPhoneDrawer();
+          }
+        },
+        const SingleActivator(LogicalKeyboardKey.comma, meta: true): () => _openSettings(),
+        const SingleActivator(LogicalKeyboardKey.comma, control: true): () => _openSettings(),
+        const SingleActivator(LogicalKeyboardKey.keyL, meta: true): () {
+          if (!isTab && _drawerCtrl.value > 0.05) {
+            _closePhoneDrawer();
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) _composerFocus.requestFocus();
+            });
+          } else {
+            _composerFocus.requestFocus();
+          }
+        },
+        const SingleActivator(LogicalKeyboardKey.keyL, control: true): () {
+          if (!isTab && _drawerCtrl.value > 0.05) {
+            _closePhoneDrawer();
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) _composerFocus.requestFocus();
+            });
+          } else {
+            _composerFocus.requestFocus();
+          }
+        },
+        const SingleActivator(LogicalKeyboardKey.keyM, meta: true, shift: true): () {
+          _dismissKeyboardAndPopovers();
+          showModelSheet(
+            context,
+            ref,
+            onOpenModelSettings: () => _openSettings(initialSection: SettingsSection.model),
+          );
+        },
+        const SingleActivator(LogicalKeyboardKey.keyM, control: true, shift: true): () {
+          _dismissKeyboardAndPopovers();
+          showModelSheet(
+            context,
+            ref,
+            onOpenModelSettings: () => _openSettings(initialSection: SettingsSection.model),
+          );
+        },
         const SingleActivator(LogicalKeyboardKey.escape): () {
           // CRITICAL CJK IME guard: let Escape dismiss Pinyin/Kana candidate popups in ANY
           // focused text field (composer, drawer search, or in-chat search) before app actions!
@@ -3441,6 +3963,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _plusOpenNotifier.value = false;
           } else if (_editingContextNotifier.value != null) {
             _cancelEditingTurn();
+          } else if (isTab && effectiveTabWorkbenchOpen) {
+            ctrl.setTabletWorkbenchOpen(false);
           } else if (isTab && drawerVisible && _drawerBackHandler.value?.call() == true) {
             return;
           } else {
@@ -3458,7 +3982,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           }
         },
       },
-      child: GrassBagGlassPage(
+      child: Focus(
+        focusNode: _shellShortcutFocus,
+        autofocus: true,
+        canRequestFocus: true,
+        child: GrassBagGlassPage(
         child: Scaffold(
           backgroundColor: Colors.transparent,
           resizeToAvoidBottomInset: false,
@@ -3478,6 +4006,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             ),
           ),
         ),
+      ),
       ),
       ),
     );
@@ -3873,7 +4402,8 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
     final hasLargeSpringGap = _consecutiveStreamFrames < 2 &&
         _insetCtrl.isAnimating &&
         (rawKb - _insetNotifier.value).abs() > 16.0;
-    if (isNativeStream && !hasLargeSpringGap) {
+    final reduceMotion = mounted && GrassBagMotion.reduceMotion(context);
+    if (reduceMotion || (isNativeStream && !hasLargeSpringGap)) {
       if (_insetCtrl.isAnimating) {
         _insetCtrl.stop();
       }
@@ -3900,14 +4430,20 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
         : (rawKb <= 12.0 ? 0.0 : _openTarget);
     if ((nextOpenTarget - _openTarget).abs() > 0.01) {
       _openTarget = nextOpenTarget;
-      final sim = SpringSimulation(
-        _choreographySpring,
-        _openProgressNotifier.value,
-        nextOpenTarget,
-        _openCtrl.velocity.clamp(-6.0, 6.0),
-        tolerance: const Tolerance(distance: 0.002, velocity: 0.01),
-      );
-      _openCtrl.animateWith(sim);
+      if (reduceMotion) {
+        if (_openCtrl.isAnimating) _openCtrl.stop();
+        _openCtrl.value = nextOpenTarget;
+        _openProgressNotifier.value = nextOpenTarget;
+      } else {
+        final sim = SpringSimulation(
+          _choreographySpring,
+          _openProgressNotifier.value,
+          nextOpenTarget,
+          _openCtrl.velocity.clamp(-6.0, 6.0),
+          tolerance: const Tolerance(distance: 0.002, velocity: 0.01),
+        );
+        _openCtrl.animateWith(sim);
+      }
     }
   }
 
@@ -4034,10 +4570,10 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
         begin: Alignment.bottomCenter,
         end: Alignment.topCenter,
         colors: [
-          t.bgSolid.withValues(alpha: a(0)),
-          t.bgSolid.withValues(alpha: a(1)),
-          t.bgSolid.withValues(alpha: a(2)),
-          t.bgSolid.withValues(alpha: a(3)),
+          t.bgBottom.withValues(alpha: a(0)),
+          t.bgBottom.withValues(alpha: a(1)),
+          t.bgBottom.withValues(alpha: a(2)),
+          t.bgBottom.withValues(alpha: a(3)),
         ],
         stops: const [0.0, 0.42, 0.76, 1.0],
       ),
@@ -4081,10 +4617,11 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
     Widget buildWithInset(double kbInset) {
       final targetBottom = math.max(baseComposerBottom, kbInset + 8.0);
       final lift = (targetBottom - baseComposerBottom).clamp(0.0, double.infinity);
+      final maxScrimH = math.max(232.0, MediaQuery.sizeOf(context).height * 0.55);
       return ValueListenableBuilder<double>(
         valueListenable: composerHeightNotifier,
         builder: (_, compH, __) {
-          final restingH = baseComposerBottom + math.min(compH + 22.0, 232.0);
+          final restingH = baseComposerBottom + math.min(compH + 34.0, maxScrimH);
           return buildScrimBox(restingH, lift);
         },
       );
@@ -4189,6 +4726,7 @@ class _ChatCanvasArea extends ConsumerWidget {
     required this.animatedTurnIds,
     required this.onScrollNotification,
     required this.onScrollMetricsNotification,
+    required this.onEmptyScrollMetrics,
     required this.onLoadOlderTurns,
     required this.onEmptySuggestionTap,
     required this.onOpenModelSettings,
@@ -4225,6 +4763,7 @@ class _ChatCanvasArea extends ConsumerWidget {
   final Set<String> animatedTurnIds;
   final bool Function(ScrollNotification) onScrollNotification;
   final bool Function(ScrollMetricsNotification) onScrollMetricsNotification;
+  final ValueChanged<ScrollMetrics> onEmptyScrollMetrics;
   final Future<void> Function() onLoadOlderTurns;
   final ValueChanged<String> onEmptySuggestionTap;
   final VoidCallback onOpenModelSettings;
@@ -4678,73 +5217,81 @@ class _ChatCanvasArea extends ConsumerWidget {
                           baseComposerBottom: baseComposerBottom,
                           composerHeightNotifier: composerHeightNotifier,
                           hideCenterTitle: hideCenterTitle,
+                          onScrollMetrics: onEmptyScrollMetrics,
                           onSuggestionTap: onEmptySuggestionTap,
-                          onPrefillSuggestion: onPrefillPrompt,
+                          onPrefillSuggestion: onEmptySuggestionTap,
                           onOpenModelSettings: onOpenModelSettings,
                           onOpenHostSettings: onOpenHostSettings,
                           onOpenDiagnostics: onOpenDiagnostics,
                         )
                       : showEmptySelectedSession
-                          ? Center(
+                          ? Builder(
                               key: const ValueKey('empty-selected-session-stage'),
-                              child: Padding(
-                                padding: EdgeInsets.fromLTRB(
-                                  28,
-                                  listTopPad + 8,
-                                  28,
-                                  baseComposerBottom + 104,
-                                ),
-                                child: ConstrainedBox(
-                                  constraints: const BoxConstraints(maxWidth: 360),
-                                  child: GrassBagCard(
-                                    borderRadius: 22,
-                                    padding: const EdgeInsets.all(20),
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        GrassBagSquircleIcon(
-                                          icon: slice.isDshConnected
-                                              ? CupertinoIcons.chat_bubble_2_fill
-                                              : CupertinoIcons.wifi_slash,
-                                          color: slice.isDshConnected ? t.primary : t.text3,
-                                          size: 42,
-                                          iconSize: 20,
+                              builder: (emptyCtx) {
+                                final kbBottom = MediaQuery.viewInsetsOf(emptyCtx).bottom;
+                                return Center(
+                                  child: SingleChildScrollView(
+                                    physics: const BouncingScrollPhysics(),
+                                    padding: EdgeInsets.fromLTRB(
+                                      28,
+                                      listTopPad + 8,
+                                      28,
+                                      baseComposerBottom + 104 + kbBottom,
+                                    ),
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(maxWidth: 360),
+                                      child: GrassBagCard(
+                                        borderRadius: 22,
+                                        padding: const EdgeInsets.all(20),
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            GrassBagSquircleIcon(
+                                              icon: slice.isDshConnected
+                                                  ? CupertinoIcons.chat_bubble_2_fill
+                                                  : CupertinoIcons.wifi_slash,
+                                              color: slice.isDshConnected ? t.primary : t.text3,
+                                              size: 42,
+                                              iconSize: 20,
+                                            ),
+                                            const SizedBox(height: 12),
+                                            Text(
+                                              slice.isDshConnected ? '该对话尚无消息记录' : '离线未缓存此对话',
+                                              style: TextStyle(
+                                                fontSize: 15,
+                                                fontWeight: FontWeight.w600,
+                                                color: t.text,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 6),
+                                            Text(
+                                              slice.isDshConnected
+                                                  ? '直接发送消息即可继续此会话，或点击下方重新同步。'
+                                                  : '重新连接主机后将自动加载完整对话历史。',
+                                              textAlign: TextAlign.center,
+                                              style: TextStyle(
+                                                  fontSize: 12.5, height: 1.45, color: t.text3),
+                                            ),
+                                            const SizedBox(height: 14),
+                                            GrassBagSecondaryGlassButton(
+                                              label: slice.isDshConnected ? '重新同步' : '检查主机连接',
+                                              icon: slice.isDshConnected
+                                                  ? CupertinoIcons.refresh
+                                                  : CupertinoIcons.wifi,
+                                              height: 36,
+                                              tier: slice.glassTier,
+                                              insideGlass: true,
+                                              onTap: slice.isDshConnected
+                                                  ? ctrl.retryLoadActiveSession
+                                                  : onOpenHostSettings,
+                                            ),
+                                          ],
                                         ),
-                                        const SizedBox(height: 12),
-                                        Text(
-                                          slice.isDshConnected ? '该对话尚无消息记录' : '离线未缓存此对话',
-                                          style: TextStyle(
-                                            fontSize: 15,
-                                            fontWeight: FontWeight.w600,
-                                            color: t.text,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 6),
-                                        Text(
-                                          slice.isDshConnected
-                                              ? '直接发送消息即可继续此会话，或点击下方重新同步。'
-                                              : '重新连接主机后将自动加载完整对话历史。',
-                                          textAlign: TextAlign.center,
-                                          style: TextStyle(fontSize: 12.5, height: 1.45, color: t.text3),
-                                        ),
-                                        const SizedBox(height: 14),
-                                        GrassBagSecondaryGlassButton(
-                                          label: slice.isDshConnected ? '重新同步' : '检查主机连接',
-                                          icon: slice.isDshConnected
-                                              ? CupertinoIcons.refresh
-                                              : CupertinoIcons.wifi,
-                                          height: 36,
-                                          tier: slice.glassTier,
-                                          insideGlass: true,
-                                          onTap: slice.isDshConnected
-                                              ? ctrl.retryLoadActiveSession
-                                              : onOpenHostSettings,
-                                        ),
-                                      ],
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ),
+                                );
+                              },
                             )
                           : const SizedBox.shrink(key: ValueKey('stage-overlay-none')),
         ),
@@ -4828,14 +5375,25 @@ class _TurnListItem extends ConsumerWidget {
       return Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 680),
-          child: DecoratedBox(
+          child: AnimatedContainer(
             key: anchorKey,
-            decoration: isHighlighted
-                ? BoxDecoration(
-                    color: t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08),
-                    borderRadius: BorderRadius.circular(18),
-                  )
-                : const BoxDecoration(),
+            duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
+            curve: Curves.easeOutCubic,
+            padding: isHighlighted ? const EdgeInsets.all(4) : EdgeInsets.zero,
+            decoration: ShapeDecoration(
+              color: isHighlighted
+                  ? t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08)
+                  : Colors.transparent,
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(18),
+                side: isHighlighted
+                    ? BorderSide(
+                        color: t.primary.withValues(alpha: t.isDark ? 0.34 : 0.22),
+                        width: 0.9,
+                      )
+                    : BorderSide.none,
+              ),
+            ),
             child: turnView,
           ),
         ),
@@ -4866,6 +5424,7 @@ class _KeyboardAwareEmptyStage extends StatefulWidget {
     required this.baseComposerBottom,
     required this.composerHeightNotifier,
     required this.hideCenterTitle,
+    this.onScrollMetrics,
     required this.onSuggestionTap,
     this.onPrefillSuggestion,
     required this.onOpenModelSettings,
@@ -4878,6 +5437,7 @@ class _KeyboardAwareEmptyStage extends StatefulWidget {
   final double baseComposerBottom;
   final ValueNotifier<double> composerHeightNotifier;
   final bool hideCenterTitle;
+  final ValueChanged<ScrollMetrics>? onScrollMetrics;
   final ValueChanged<String> onSuggestionTap;
   final ValueChanged<String>? onPrefillSuggestion;
   final VoidCallback onOpenModelSettings;
@@ -4913,13 +5473,17 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
       // If user scrolled down on a compact screen before opening IME, glide gently back
       // to top so the hero always frames cleanly above the rising keyboard!
       if (_emptyScrollCtrl.hasClients && _emptyScrollCtrl.offset > 2.0) {
-        unawaited(
-          _emptyScrollCtrl.animateTo(
-            0.0,
-            duration: const Duration(milliseconds: 240),
-            curve: Curves.easeOutCubic,
-          ),
-        );
+        if (mounted && GrassBagMotion.reduceMotion(context)) {
+          _emptyScrollCtrl.jumpTo(0.0);
+        } else {
+          unawaited(
+            _emptyScrollCtrl.animateTo(
+              0.0,
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+            ),
+          );
+        }
       }
     }
     _wasKeyboardOpening = opening;
@@ -5018,30 +5582,46 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
             ? math.max(settledContentH, (settledVisibleH - 8.0).clamp(0.0, screenH))
             : settledContentH;
 
-        return SingleChildScrollView(
-          controller: _emptyScrollCtrl,
-          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-          physics: (!kIsWeb &&
-                  (defaultTargetPlatform == TargetPlatform.iOS ||
-                      defaultTargetPlatform == TargetPlatform.macOS))
-              ? const BouncingScrollPhysics()
-              : const ClampingScrollPhysics(),
-          padding: EdgeInsets.fromLTRB(
-            20,
-            effectiveTopPad,
-            20,
-            scrollBottomPad,
-          ),
-          child: SizedBox(
-            height: stageH,
-            width: double.infinity,
-            child: OverflowBox(
-              alignment: Alignment.topCenter,
-              minHeight: 0.0,
-              maxHeight: double.infinity,
-              child: Transform.translate(
-                offset: Offset(0, heroY),
-                child: cachedEmptyChild,
+        return NotificationListener<ScrollNotification>(
+          onNotification: (n) {
+            if (n.depth == 0 && n.metrics.axis == Axis.vertical) {
+              widget.onScrollMetrics?.call(n.metrics);
+            }
+            return false;
+          },
+          child: NotificationListener<ScrollMetricsNotification>(
+            onNotification: (n) {
+              if (n.depth == 0 && n.metrics.axis == Axis.vertical) {
+                widget.onScrollMetrics?.call(n.metrics);
+              }
+              return false;
+            },
+            child: SingleChildScrollView(
+              controller: _emptyScrollCtrl,
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              physics: (!kIsWeb &&
+                      (defaultTargetPlatform == TargetPlatform.iOS ||
+                          defaultTargetPlatform == TargetPlatform.macOS))
+                  ? const BouncingScrollPhysics()
+                  : const ClampingScrollPhysics(),
+              padding: EdgeInsets.fromLTRB(
+                20,
+                effectiveTopPad,
+                20,
+                scrollBottomPad,
+              ),
+              child: SizedBox(
+                height: stageH,
+                width: double.infinity,
+                child: OverflowBox(
+                  alignment: Alignment.topCenter,
+                  minHeight: 0.0,
+                  maxHeight: double.infinity,
+                  child: Transform.translate(
+                    offset: Offset(0, heroY),
+                    child: cachedEmptyChild,
+                  ),
+                ),
               ),
             ),
           ),
@@ -5118,22 +5698,35 @@ class _ActiveChatStageRevealState extends State<_ActiveChatStageReveal>
     with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl;
   late final CurvedAnimation _curve;
+  bool _didInitialReveal = false;
 
   @override
   void initState() {
     super.initState();
     _ctrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 210),
+      duration: const Duration(milliseconds: 220),
     );
-    _curve = CurvedAnimation(parent: _ctrl, curve: Curves.easeOutCubic);
-    _ctrl.forward(from: 0.0);
+    // Non-overlapping entry interval prevents outgoing empty-state hero from ghosting over
+    // the incoming first user bubble during the Empty -> Active transition.
+    _curve = CurvedAnimation(
+      parent: _ctrl,
+      curve: const Interval(0.24, 1.0, curve: Curves.easeOutCubic),
+    );
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (MediaQuery.disableAnimationsOf(context)) {
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
+    if (!_didInitialReveal) {
+      _didInitialReveal = true;
+      if (reduceMotion) {
+        _ctrl.value = 1.0;
+      } else {
+        _ctrl.forward(from: 0.0);
+      }
+    } else if (reduceMotion) {
       _ctrl.value = 1.0;
     }
   }
@@ -5142,7 +5735,7 @@ class _ActiveChatStageRevealState extends State<_ActiveChatStageReveal>
   void didUpdateWidget(covariant _ActiveChatStageReveal oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.sessionGen != widget.sessionGen) {
-      if (mounted && MediaQuery.disableAnimationsOf(context)) {
+      if (mounted && GrassBagMotion.reduceMotion(context)) {
         _ctrl.value = 1.0;
       } else {
         _ctrl.forward(from: 0.0);
@@ -5159,7 +5752,7 @@ class _ActiveChatStageRevealState extends State<_ActiveChatStageReveal>
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
     return AnimatedBuilder(
       animation: _curve,
       child: widget.child,
@@ -5227,11 +5820,11 @@ class _AnimatedTabletPaneState extends State<_AnimatedTabletPane>
     super.didUpdateWidget(oldWidget);
     if (oldWidget.open != widget.open) {
       final target = widget.open ? 1.0 : 0.0;
-      final reduceMotion = mounted && MediaQuery.disableAnimationsOf(context);
+      final reduceMotion = mounted && GrassBagMotion.reduceMotion(context);
       if (reduceMotion || (widget.snapClose && !widget.open)) {
         _ctrl.value = target;
       } else {
-        final spring = GlassSpring.smooth(duration: const Duration(milliseconds: 280));
+        final spring = GrassBagMotion.smooth(duration: const Duration(milliseconds: 280));
         _ctrl.animateWith(
           SpringSimulation(
             spring,
@@ -5326,41 +5919,70 @@ class _HeaderLiveSubtitle extends ConsumerWidget {
       if (showHostName && fallbackHostName.trim().isNotEmpty) fallbackHostName.trim(),
     ];
     final baseLabel = baseParts.isNotEmpty ? baseParts.join(' · ') : fallbackHostName;
-    final String label;
+    final String? statusSuffix;
     final Color color;
     if (slice.phase == ConnectionPhase.reconnecting) {
-      label = '$baseLabel · 重连中…';
+      statusSuffix = '重连中…';
       color = t.warn;
     } else if (slice.hasTakeover) {
-      label = '$baseLabel · 等待确认';
+      statusSuffix = '等待确认';
       color = t.warn;
     } else if (slice.isStopping) {
-      label = '$baseLabel · 停止中…';
+      statusSuffix = '停止中…';
       color = t.text2;
     } else if (slice.isStreaming) {
-      label = '$baseLabel · 生成中…';
+      statusSuffix = '生成中…';
       color = t.primary;
     } else {
-      label = baseLabel;
+      statusSuffix = null;
       color = hostIsLocal ? t.text2 : t.primary;
     }
+    final textStyle = TextStyle(
+      fontSize: 11.0,
+      fontWeight: FontWeight.w600,
+      height: 1.1,
+      color: color,
+    );
+    // Keep high-priority live status (等待确认 / 重连中… / 生成中…) strictly non-truncating on narrow phones
+    // while gracefully ellipsizing only the workspace/host prefix!
     return AnimatedSwitcher(
       duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
       switchInCurve: GrassBagMotion.nonOverlappingInCurve,
       switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
-      child: Text(
-        label,
-        key: ValueKey('$label|${color.toARGB32()}'),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        textScaler: textScaler,
-        style: TextStyle(
-          fontSize: 11.0,
-          fontWeight: FontWeight.w600,
-          height: 1.1,
-          color: color,
-        ),
-      ),
+      child: statusSuffix == null
+          ? Text(
+              baseLabel,
+              key: ValueKey('$baseLabel|${color.toARGB32()}'),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textScaler: textScaler,
+              style: textStyle,
+            )
+          : Row(
+              key: ValueKey('$baseLabel|$statusSuffix|${color.toARGB32()}'),
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (baseLabel.isNotEmpty) ...[
+                  Flexible(
+                    child: Text(
+                      baseLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textScaler: textScaler,
+                      style: textStyle,
+                    ),
+                  ),
+                  Text(' · ', textScaler: textScaler, style: textStyle),
+                ],
+                Text(
+                  statusSuffix,
+                  maxLines: 1,
+                  softWrap: false,
+                  textScaler: textScaler,
+                  style: textStyle,
+                ),
+              ],
+            ),
     );
   }
 }
@@ -5437,7 +6059,7 @@ class _HeaderLiveStatusChip extends ConsumerWidget {
                     maxLines: 1,
                     textScaler: textScaler,
                     style: TextStyle(
-                      fontSize: 10.5,
+                      fontSize: 11.0,
                       fontWeight: FontWeight.w600,
                       height: 1.1,
                       color: color,
@@ -5723,7 +6345,7 @@ class _DrawerButtonStatusBadge extends ConsumerWidget {
         child: Text(
           counts.pending > 9 ? '9+' : '${counts.pending}',
           style: const TextStyle(
-            fontSize: 9.5,
+            fontSize: 10.5,
             fontWeight: FontWeight.w700,
             color: Colors.white,
             height: 1.0,
@@ -5755,6 +6377,87 @@ class _DrawerButtonStatusBadge extends ConsumerWidget {
         ),
       ),
       child: badgeChild,
+    );
+  }
+}
+
+/// Compact dismissible top pill when a background session is blocked awaiting user approval.
+class _ReconnectingRecoveryBannerPill extends ConsumerWidget {
+  const _ReconnectingRecoveryBannerPill({required this.tier});
+
+  final GrassBagGlassTier tier;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final slice = ref.watch(
+      appProvider.select(
+        (s) => (
+          reconnecting: s.connectionPhase == ConnectionPhase.reconnecting,
+          hostId: s.activeHostId,
+          hostName: s.activeHost.name,
+        ),
+      ),
+    );
+    if (!slice.reconnecting) return const SizedBox.shrink();
+    final t = GrassBagTokens.of(context);
+    final ctrl = ref.read(appProvider.notifier);
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: GrassBagGlass(
+            key: const ValueKey('top-reconnecting-recovery-pill'),
+            tier: tier,
+            borderRadius: 999,
+            elevated: true,
+            interactiveGlow: false,
+            padding: const EdgeInsets.fromLTRB(12, 5, 6, 5),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                GrassBagStatusDot(color: t.warn, pulsing: true, size: 7.5),
+                const SizedBox(width: 7),
+                Flexible(
+                  child: Text(
+                    '与「${slice.hostName}」连接中断，正在重连…',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: t.text,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                GrassBagSpringTap(
+                  key: const ValueKey('top-reconnecting-now-btn'),
+                  pressedScale: 0.94,
+                  enablePointerGlow: false,
+                  haptic: true,
+                  onTap: () => unawaited(ctrl.probeAndRefreshHost(slice.hostId)),
+                  child: GrassBagFresnelGlassSurface(
+                    isPill: true,
+                    innerWell: true,
+                    interactive: true,
+                    tintColor: t.warnSoft,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+                    child: Text(
+                      '立即重连',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: t.warn,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -5822,7 +6525,7 @@ class _BackgroundApprovalBannerPillState
                   children: [
                     GrassBagGlassPillButton(
                       tier: widget.tier,
-                      height: 36,
+                      height: 40,
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       onTap: () => ref.read(appProvider.notifier).selectSession(bgPending.id),
                       child: Row(
@@ -5849,14 +6552,18 @@ class _BackgroundApprovalBannerPillState
                       ),
                     ),
                     const SizedBox(width: 6),
-                    GrassBagGlassCircleButton(
-                      tier: widget.tier,
-                      size: 34,
-                      iconSize: 12,
-                      icon: CupertinoIcons.xmark,
-                      iconColor: t.text2,
-                      tooltip: '暂不提示',
-                      onTap: () => setState(() => _dismissedIds.add(bgPending.id)),
+                    GrassBagHitTarget(
+                      minWidth: 44,
+                      minHeight: 44,
+                      child: GrassBagGlassCircleButton(
+                        tier: widget.tier,
+                        size: 38,
+                        iconSize: 13,
+                        icon: CupertinoIcons.xmark,
+                        iconColor: t.text2,
+                        tooltip: '暂不提示',
+                        onTap: () => setState(() => _dismissedIds.add(bgPending.id)),
+                      ),
                     ),
                   ],
                 ),
@@ -5879,6 +6586,7 @@ class _InChatSearchBar extends ConsumerWidget {
     required this.onChanged,
     required this.onStep,
     required this.onClose,
+    this.onLoadOlderTurns,
     this.onLoadedOlderMatches,
   });
 
@@ -5891,6 +6599,7 @@ class _InChatSearchBar extends ConsumerWidget {
   final ValueChanged<String> onChanged;
   final ValueChanged<int> onStep;
   final VoidCallback onClose;
+  final Future<void> Function()? onLoadOlderTurns;
   final ValueChanged<List<String>>? onLoadedOlderMatches;
 
   @override
@@ -5932,17 +6641,46 @@ class _InChatSearchBar extends ConsumerWidget {
               Icon(CupertinoIcons.search, size: 15, color: t.text3),
               const SizedBox(width: 8),
               Expanded(
-                child: CupertinoTextField(
-                  controller: controller,
-                  focusNode: focusNode,
-                  placeholder: placeholder,
-                  placeholderStyle: TextStyle(fontSize: 13, color: t.text3),
-                  style: TextStyle(fontSize: 13.5, color: t.text),
-                  decoration: const BoxDecoration(),
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  textInputAction: TextInputAction.search,
-                  onChanged: onChanged,
-                  onSubmitted: (_) => onStep(1),
+                child: Focus(
+                  canRequestFocus: false,
+                  skipTraversal: true,
+                  onKeyEvent: (_, event) {
+                    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+                      return KeyEventResult.ignored;
+                    }
+                    final composing = controller.value.composing;
+                    if (composing.isValid && !composing.isCollapsed) {
+                      return KeyEventResult.ignored;
+                    }
+                    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                      if (matches.isNotEmpty) onStep(-1);
+                      return KeyEventResult.handled;
+                    }
+                    if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+                      if (matches.isNotEmpty) onStep(1);
+                      return KeyEventResult.handled;
+                    }
+                    if (event is KeyDownEvent &&
+                        (event.logicalKey == LogicalKeyboardKey.enter ||
+                            event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
+                        HardwareKeyboard.instance.isShiftPressed) {
+                      if (matches.isNotEmpty) onStep(-1);
+                      return KeyEventResult.handled;
+                    }
+                    return KeyEventResult.ignored;
+                  },
+                  child: CupertinoTextField(
+                    controller: controller,
+                    focusNode: focusNode,
+                    placeholder: placeholder,
+                    placeholderStyle: TextStyle(fontSize: 13, color: t.text3),
+                    style: TextStyle(fontSize: 13.5, color: t.text),
+                    decoration: const BoxDecoration(),
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    textInputAction: TextInputAction.search,
+                    onChanged: onChanged,
+                    onSubmitted: (_) => onStep(1),
+                  ),
                 ),
               ),
               AnimatedSize(
@@ -5969,36 +6707,80 @@ class _InChatSearchBar extends ConsumerWidget {
                           ),
                           const SizedBox(width: 4),
                           Tooltip(
-                            message: '上一条匹配',
-                            child: GrassBagSpringTap(
-                              enabled: matches.isNotEmpty,
-                              onTap: () => onStep(-1),
-                              child: SizedBox(
-                                width: 30,
-                                height: 30,
-                                child: Center(
-                                  child: Icon(
-                                    CupertinoIcons.chevron_up,
-                                    size: 14,
-                                    color: matches.isEmpty ? t.text3.withValues(alpha: 0.4) : t.text2,
+                            message: '清空搜索词',
+                            excludeFromSemantics: true,
+                            child: Semantics(
+                              button: true,
+                              label: '清空搜索词',
+                              child: GrassBagSpringTap(
+                                haptic: true,
+                                enablePointerGlow: false,
+                                onTap: () {
+                                  controller.clear();
+                                  onChanged('');
+                                  focusNode.requestFocus();
+                                },
+                                child: SizedBox(
+                                  width: 36,
+                                  height: 44,
+                                  child: Center(
+                                    child: Icon(
+                                      CupertinoIcons.clear_circled_solid,
+                                      size: 15,
+                                      color: t.text3.withValues(alpha: 0.78),
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                           ),
                           Tooltip(
-                            message: '下一条匹配',
-                            child: GrassBagSpringTap(
+                            message: '上一条匹配（Shift+Enter）',
+                            excludeFromSemantics: true,
+                            child: Semantics(
+                              button: true,
                               enabled: matches.isNotEmpty,
-                              onTap: () => onStep(1),
-                              child: SizedBox(
-                                width: 30,
-                                height: 30,
-                                child: Center(
-                                  child: Icon(
-                                    CupertinoIcons.chevron_down,
-                                    size: 14,
-                                    color: matches.isEmpty ? t.text3.withValues(alpha: 0.4) : t.text2,
+                              label: '上一条匹配',
+                              child: GrassBagSpringTap(
+                                enabled: matches.isNotEmpty,
+                                haptic: true,
+                                enablePointerGlow: false,
+                                onTap: () => onStep(-1),
+                                child: SizedBox(
+                                  width: 44,
+                                  height: 44,
+                                  child: Center(
+                                    child: Icon(
+                                      CupertinoIcons.chevron_up,
+                                      size: 15,
+                                      color: matches.isEmpty ? t.text3.withValues(alpha: 0.4) : t.text2,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Tooltip(
+                            message: '下一条匹配（Enter）',
+                            excludeFromSemantics: true,
+                            child: Semantics(
+                              button: true,
+                              enabled: matches.isNotEmpty,
+                              label: '下一条匹配',
+                              child: GrassBagSpringTap(
+                                enabled: matches.isNotEmpty,
+                                haptic: true,
+                                enablePointerGlow: false,
+                                onTap: () => onStep(1),
+                                child: SizedBox(
+                                  width: 44,
+                                  height: 44,
+                                  child: Center(
+                                    child: Icon(
+                                      CupertinoIcons.chevron_down,
+                                      size: 15,
+                                      color: matches.isEmpty ? t.text3.withValues(alpha: 0.4) : t.text2,
+                                    ),
                                   ),
                                 ),
                               ),
@@ -6010,20 +6792,27 @@ class _InChatSearchBar extends ConsumerWidget {
               ),
               Tooltip(
                 message: '关闭搜索',
-                child: GrassBagSpringTap(
-                  onTap: onClose,
-                  child: SizedBox(
-                    width: 32,
-                    height: 32,
-                    child: Center(
-                      child: Icon(CupertinoIcons.xmark, size: 13.5, color: t.text2),
+                excludeFromSemantics: true,
+                child: Semantics(
+                  button: true,
+                  label: '关闭搜索',
+                  child: GrassBagSpringTap(
+                    haptic: true,
+                    enablePointerGlow: false,
+                    onTap: onClose,
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Center(
+                        child: Icon(CupertinoIcons.xmark, size: 14.5, color: t.text2),
+                      ),
                     ),
                   ),
                 ),
               ),
             ],
           ),
-          if (slice.hasMoreTurns || hasQuery) ...[
+          if (slice.hasMoreTurns) ...[
             Divider(height: 0.5, color: t.sep),
             Padding(
               padding: const EdgeInsets.fromLTRB(2, 5, 4, 3),
@@ -6048,7 +6837,11 @@ class _InChatSearchBar extends ConsumerWidget {
                       enablePointerGlow: false,
                       haptic: true,
                       onTap: () async {
-                        await ctrl.loadOlderTurns();
+                        if (onLoadOlderTurns != null) {
+                          await onLoadOlderTurns!();
+                        } else {
+                          await ctrl.loadOlderTurns();
+                        }
                         final updated = ref.read(appProvider).turns;
                         if (hasQuery) {
                           final nextMatches = computeMatches(updated, query);
@@ -6115,15 +6908,20 @@ class _PendingInboxBannerPill extends ConsumerWidget {
               s.activeQuestion != null ||
               s.activeCordisRequest != null,
           activePendingCount: s.activePendingInteractionCount,
+          bgApprovalBannerCount: s.sessions
+              .where((sess) => !sess.archived && sess.pendingApproval && sess.id != s.activeSessionId)
+              .length,
         ),
       ),
     );
     // Avoid duplicating when the ONLY pending item is already displayed inline in the composer
-    // (single active takeover card or inline offline-unsent strip).
+    // or directly surfaced by `_BackgroundApprovalBannerPill` right above us!
     final backgroundInteractions =
         (slice.pendingInteractions - (slice.hasActiveTakeover ? slice.activePendingCount : 0))
             .clamp(0, 999);
-    final actionableOutsideComposer = backgroundInteractions +
+    final uncoveredBackgroundInteractions =
+        (backgroundInteractions - slice.bgApprovalBannerCount).clamp(0, 999);
+    final actionableOutsideComposer = uncoveredBackgroundInteractions +
         slice.failedJobs +
         (slice.hasInlineUnsentStrip ? 0 : slice.unsentCount);
     if (actionableOutsideComposer <= 0) return const SizedBox.shrink();
@@ -6207,7 +7005,7 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
     final shouldRun = WidgetsBinding.instance is WidgetsFlutterBinding &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.of(context)?.isCurrent ?? true) &&
-        !MediaQuery.disableAnimationsOf(context);
+        !GrassBagMotion.reduceMotion(context);
     if (shouldRun && !_running) {
       _running = true;
       _ctrl.repeat(reverse: true);

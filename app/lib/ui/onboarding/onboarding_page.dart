@@ -50,6 +50,10 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
   bool _bootstrapping = false;
   bool _finishing = false;
   bool _expandRemoteCardWhenConnected = false;
+  bool _keepRemoteCardMounted = false;
+  bool _pendingDeepLinkConfirm = false;
+  int _deepLinkPairKeyGen = 0;
+  DateTime? _lastBackPressedAt;
   // Preserved across PageView step transitions so navigating Step 2 <-> Step 3 never wipes user input!
   String _savedRemoteInput = '';
   String _savedRemoteToken = '';
@@ -67,7 +71,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     _welcomeEntranceCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 920),
-    )..forward();
+    );
     _pageCtrl.addListener(_onPageScroll);
     if (!_isAndroidDevice) {
       _selectedMode = 1;
@@ -78,6 +82,46 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
           unawaited(ref.read(appProvider.notifier).refreshPermissionsOnly());
         }
       });
+    }
+    _keepRemoteCardMounted = !(!ref.read(appProvider).activeHost.isLocal &&
+        ref.read(appProvider).activeHost.isConnectedUsable);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final pendingUri = ref.read(appProvider).pendingPairDeepLinkUri;
+      if (pendingUri != null && pendingUri.trim().isNotEmpty) {
+        _consumeOnboardingDeepLink(pendingUri);
+      }
+    });
+  }
+
+  void _consumeOnboardingDeepLink(String uri) {
+    final clean = uri.trim();
+    if (clean.isEmpty) return;
+    ref.read(appProvider.notifier).consumePendingPairDeepLink();
+    setState(() {
+      _selectedMode = 1;
+      _savedRemoteInput = clean;
+      _savedRemoteToken = '';
+      _savedRemoteDiagnosis = null;
+      _pendingDeepLinkConfirm = true;
+      _expandRemoteCardWhenConnected = true;
+      _keepRemoteCardMounted = true;
+      _deepLinkPairKeyGen++;
+    });
+    if (_currentPage != 1) {
+      _goToPage(1);
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (GrassBagMotion.reduceMotion(context)) {
+      if (_welcomeEntranceCtrl.value < 1.0) {
+        _welcomeEntranceCtrl.value = 1.0;
+      }
+    } else if (_welcomeEntranceCtrl.status == AnimationStatus.dismissed) {
+      _welcomeEntranceCtrl.forward();
     }
   }
 
@@ -106,10 +150,14 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     super.dispose();
   }
 
-  void _goToPage(int index) {
+  void _goToPage(int index, {bool haptic = false}) {
     final target = index.clamp(0, 2);
-    HapticFeedback.selectionClick();
+    if (haptic) GrassBagHaptics.selection();
     FocusManager.instance.primaryFocus?.unfocus();
+    if (GrassBagMotion.reduceMotion(context)) {
+      _pageCtrl.jumpToPage(target);
+      return;
+    }
     _pageCtrl.animateToPage(
       target,
       duration: const Duration(milliseconds: 380),
@@ -119,7 +167,6 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
 
   Future<void> _startLocalBootstrap() async {
     if (_bootstrapping) return;
-    HapticFeedback.lightImpact();
     setState(() => _bootstrapping = true);
     try {
       await triggerLocalRuntimeBootstrapWithGuard(context, ref);
@@ -131,7 +178,6 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
   Future<void> _finishOnboarding() async {
     if (_finishing) return;
     setState(() => _finishing = true);
-    HapticFeedback.mediumImpact();
     try {
       final ctrl = ref.read(appProvider.notifier);
       ctrl.completeOnboarding();
@@ -213,11 +259,48 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
         (slice.connectionPhase == ConnectionPhase.bootstrapping ||
             (slice.runtimeProgressPct > 0 && slice.runtimeProgressPct < 100));
 
+    ref.listen<String?>(
+      appProvider.select((s) => s.pendingPairDeepLinkUri),
+      (prev, next) {
+        if (next != null && next.trim().isNotEmpty && next != prev && mounted) {
+          _consumeOnboardingDeepLink(next);
+        }
+      },
+    );
+
+    final guardFirstLaunchAndroidBack =
+        _currentPage == 0 && widget.isFirstLaunch && _isAndroidDevice;
+
     return PopScope(
-      canPop: _currentPage == 0,
+      canPop: _currentPage == 0 && !guardFirstLaunchAndroidBack,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _currentPage > 0) {
+        if (didPop) return;
+        if (_currentPage > 0) {
           _goToPage(_currentPage - 1);
+          return;
+        }
+        if (guardFirstLaunchAndroidBack) {
+          if (isBootstrappingNow) {
+            unawaited(() async {
+              final ok = await showGrassBagConfirmDialog(
+                context,
+                title: '本机容器仍在下载部署中',
+                message: '现在退出或跳过引导后，容器部署将继续在后台运行，你随时可在主界面查看进度。确认进入主界面吗？',
+                confirmLabel: '后台继续并进入',
+              );
+              if (ok && mounted) _finishOnboarding();
+            }());
+            return;
+          }
+          final now = DateTime.now();
+          if (_lastBackPressedAt == null ||
+              now.difference(_lastBackPressedAt!) > const Duration(seconds: 2)) {
+            _lastBackPressedAt = now;
+            ref.read(appProvider.notifier).showToast('再按一次返回退出 GrassBag', tone: ToastTone.info);
+          } else {
+            _lastBackPressedAt = null;
+            SystemNavigator.pop();
+          }
         }
       },
       child: Scaffold(
@@ -253,7 +336,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                     child: ConstrainedBox(
                       constraints: BoxConstraints(maxWidth: isWide ? 620 : double.infinity),
                       child: SizedBox(
-                        height: 40,
+                        height: 44,
                         child: GrassBagGlassBarLayer(
                           tier: slice.glassTier,
                           child: Stack(
@@ -264,27 +347,29 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                               if (_currentPage > 0)
                                 Align(
                                   alignment: Alignment.centerLeft,
-                                  child: GrassBagGlassPillButton(
-                                    tier: slice.glassTier,
-                                    height: 34,
-                                    useOwnLayer: false,
-                                    padding: const EdgeInsets.symmetric(horizontal: 11),
-                                    onTap: () => _goToPage(_currentPage - 1),
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(CupertinoIcons.chevron_back,
-                                            size: 14, color: t.text),
-                                        const SizedBox(width: 2),
-                                        Text(
-                                          '上一步',
-                                          style: TextStyle(
-                                            fontSize: 12.5,
-                                            fontWeight: FontWeight.w500,
-                                            color: t.text,
+                                  child: GrassBagHitTarget(
+                                    child: GrassBagGlassPillButton(
+                                      tier: slice.glassTier,
+                                      height: 36,
+                                      useOwnLayer: false,
+                                      padding: const EdgeInsets.symmetric(horizontal: 11),
+                                      onTap: () => _goToPage(_currentPage - 1),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(CupertinoIcons.chevron_back,
+                                              size: 14, color: t.text),
+                                          const SizedBox(width: 2),
+                                          Text(
+                                            '上一步',
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w500,
+                                              color: t.text,
+                                            ),
                                           ),
-                                        ),
-                                      ],
+                                        ],
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -294,42 +379,44 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                 valueListenable: _pageOffsetNotifier,
                                 builder: (_, offset, __) => _MorphingStepIndicator(
                                   pageOffset: offset,
-                                  onTapStep: _goToPage,
+                                  onTapStep: (idx) => _goToPage(idx, haptic: true),
                                 ),
                               ),
 
                                 // Right: Skip (first launch) or Close (replay)
                               Align(
                                 alignment: Alignment.centerRight,
-                                child: GrassBagGlassPillButton(
-                                  tier: slice.glassTier,
-                                  height: 34,
-                                  useOwnLayer: false,
-                                  padding: const EdgeInsets.symmetric(horizontal: 13),
-                                  onTap: () async {
-                                    if (widget.isFirstLaunch &&
-                                        _currentPage < 2 &&
-                                        isBootstrappingNow) {
-                                      final ok = await showGrassBagConfirmDialog(
-                                        context,
-                                        title: '本机容器仍在下载部署中',
-                                        message: '现在跳过引导后，容器部署将继续在后台运行，你随时可在主界面顶部查看进度。确认现在进入主界面吗？',
-                                        confirmLabel: '后台继续并进入',
-                                      );
-                                      if (!ok || !mounted) return;
-                                    }
-                                    _finishOnboarding();
-                                  },
-                                  child: Text(
-                                    _currentPage < 2
-                                        ? (widget.isFirstLaunch ? '跳过' : '关闭')
-                                        : '完成',
-                                    textScaler: MediaQuery.textScalerOf(context)
-                                        .clamp(maxScaleFactor: 1.2),
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: t.text2,
+                                child: GrassBagHitTarget(
+                                  child: GrassBagGlassPillButton(
+                                    tier: slice.glassTier,
+                                    height: 36,
+                                    useOwnLayer: false,
+                                    padding: const EdgeInsets.symmetric(horizontal: 13),
+                                    onTap: () async {
+                                      if (widget.isFirstLaunch &&
+                                          _currentPage < 2 &&
+                                          isBootstrappingNow) {
+                                        final ok = await showGrassBagConfirmDialog(
+                                          context,
+                                          title: '本机容器仍在下载部署中',
+                                          message: '现在跳过引导后，容器部署将继续在后台运行，你随时可在主界面顶部查看进度。确认现在进入主界面吗？',
+                                          confirmLabel: '后台继续并进入',
+                                        );
+                                        if (!ok || !mounted) return;
+                                      }
+                                      _finishOnboarding();
+                                    },
+                                    child: Text(
+                                      _currentPage < 2
+                                          ? (widget.isFirstLaunch ? '跳过' : '关闭')
+                                          : '完成',
+                                      textScaler: MediaQuery.textScalerOf(context)
+                                          .clamp(maxScaleFactor: 1.2),
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w500,
+                                        color: t.text2,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -666,10 +753,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       badge: localReady ? '已就绪' : (_isAndroidDevice ? '推荐' : null),
                       badgeOk: localReady,
                       selected: _selectedMode == 0,
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() => _selectedMode = 0);
-                      },
+                      onTap: () => setState(() => _selectedMode = 0),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -681,10 +765,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       badge: remoteConnected ? '已接入' : '免装插件',
                       badgeOk: remoteConnected,
                       selected: _selectedMode == 1,
-                      onTap: () {
-                        HapticFeedback.selectionClick();
-                        setState(() => _selectedMode = 1);
-                      },
+                      onTap: () => setState(() => _selectedMode = 1),
                     ),
                   ),
                 ],
@@ -692,7 +773,10 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               const SizedBox(height: 14),
 
               AnimatedSwitcher(
-                duration: const Duration(milliseconds: 240),
+                duration: GrassBagMotion.duration(
+                  context,
+                  const Duration(milliseconds: 240),
+                ),
                 switchInCurve: Curves.easeOutCubic,
                 switchOutCurve: Curves.easeInCubic,
                 child: _selectedMode == 0
@@ -960,12 +1044,17 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                               ),
                               if (_expandRemoteCardWhenConnected) const SizedBox(height: 10),
                             ],
-                            if (!remoteConnected || _expandRemoteCardWhenConnected)
+                            if (!remoteConnected ||
+                                _expandRemoteCardWhenConnected ||
+                                _keepRemoteCardMounted)
                               RemoteHostConnectCard(
+                                key: ValueKey('onboarding-remote-card-$_deepLinkPairKeyGen'),
                                 showHeader: false,
                                 connectImmediately: true,
+                                confirmBeforeConnect: _pendingDeepLinkConfirm,
                                 initiallyShowGuide: false,
-                                autoScanLan: !remoteConnected,
+                                autoScanLan: !remoteConnected && !_pendingDeepLinkConfirm,
+                                readyActionLabel: '继续配置模型',
                                 initialInput: _savedRemoteInput.isEmpty ? null : _savedRemoteInput,
                                 initialToken: _savedRemoteToken.isEmpty ? null : _savedRemoteToken,
                                 initialName: _savedRemoteName.isEmpty ? null : _savedRemoteName,
@@ -985,7 +1074,14 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                 onDiagnosisChanged: (diag) {
                                   _savedRemoteDiagnosis = diag;
                                 },
-                                onConnectedHost: (_) => _goToPage(2),
+                                onConnectedHost: (_) {
+                                  setState(() {
+                                    _pendingDeepLinkConfirm = false;
+                                    _expandRemoteCardWhenConnected = false;
+                                    _keepRemoteCardMounted = false;
+                                  });
+                                  _goToPage(2);
+                                },
                               ),
                           ],
                         ),
@@ -1438,45 +1534,73 @@ class _MorphingStepIndicator extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    return GrassBagFresnelGlassSurface(
-      isPill: true,
-      innerWell: true,
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 1),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: List.generate(3, (i) {
-          final dist = (pageOffset - i).abs().clamp(0.0, 1.0);
-          final active = 1.0 - dist;
-          final width = 7.0 + 21.0 * active;
-          final color = Color.lerp(
-            t.sepStrong,
-            t.primary,
-            active,
-          )!;
-          return GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () => onTapStep(i),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
-              child: Container(
-                width: width,
-                height: 6.5,
-                decoration: BoxDecoration(
-                  color: color,
-                  borderRadius: BorderRadius.circular(4),
-                  boxShadow: active > 0.5
-                      ? [
-                          BoxShadow(
-                            color: t.primary.withValues(alpha: 0.36 * active),
-                            blurRadius: 6,
-                          ),
-                        ]
-                      : null,
-                ),
+    return SizedBox(
+      height: 44,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          const Positioned(
+            left: 0,
+            right: 0,
+            child: IgnorePointer(
+              child: GrassBagFresnelGlassSurface(
+                isPill: true,
+                innerWell: true,
+                height: 22,
+                child: SizedBox.expand(),
               ),
             ),
-          );
-        }),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 9),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: List.generate(3, (i) {
+                final dist = (pageOffset - i).abs().clamp(0.0, 1.0);
+                final active = 1.0 - dist;
+                final width = 7.0 + 21.0 * active;
+                final color = Color.lerp(
+                  t.sepStrong,
+                  t.primary,
+                  active,
+                )!;
+                return Semantics(
+                  button: true,
+                  selected: dist < 0.5,
+                  label: '第 ${i + 1} 步',
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => onTapStep(i),
+                    child: SizedBox(
+                      height: 44,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 5),
+                        child: Center(
+                          child: Container(
+                            width: width,
+                            height: 6.5,
+                            decoration: BoxDecoration(
+                              color: color,
+                              borderRadius: BorderRadius.circular(4),
+                              boxShadow: active > 0.5
+                                  ? [
+                                      BoxShadow(
+                                        color: t.primary.withValues(alpha: 0.36 * active),
+                                        blurRadius: 6,
+                                      ),
+                                    ]
+                                  : null,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              }),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1507,7 +1631,7 @@ class _ModeChoiceCard extends StatelessWidget {
     final ambientTier = resolveAmbientGlassTier(context);
     final isSolid = ambientTier == GrassBagGlassTier.solid;
     final card = AnimatedContainer(
-      duration: const Duration(milliseconds: 200),
+      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
       curve: Curves.easeOutCubic,
       padding: const EdgeInsets.all(13),
       decoration: ShapeDecoration(
@@ -1703,6 +1827,7 @@ class _StaggeredEntrance extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (GrassBagMotion.reduceMotion(context)) return child;
     final interval = Interval(start, end, curve: Curves.easeOutCubic);
     return AnimatedBuilder(
       animation: controller,

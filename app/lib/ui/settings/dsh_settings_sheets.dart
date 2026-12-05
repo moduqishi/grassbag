@@ -383,10 +383,10 @@ class _ConfigSyncSheetBodyState extends ConsumerState<_ConfigSyncSheetBody> {
         if (preview != null) ...[
           const SizedBox(height: 8),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
             decoration: BoxDecoration(
               color: t.primary.withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(14),
               border: Border.all(color: t.primary.withValues(alpha: 0.22)),
             ),
             child: Column(
@@ -405,34 +405,36 @@ class _ConfigSyncSheetBodyState extends ConsumerState<_ConfigSyncSheetBody> {
                     style: TextStyle(fontSize: 11, color: t.warn, height: 1.3),
                   ),
                 ],
-                const SizedBox(height: 4),
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => setState(() => _replaceHosts = !_replaceHosts),
-                  child: Row(
-                    children: [
-                      Icon(
-                        _replaceHosts
-                            ? CupertinoIcons.checkmark_square_fill
-                            : CupertinoIcons.square,
-                        size: 15,
-                        color: _replaceHosts ? t.warn : t.text3,
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          '改为覆盖替换主机列表（清空未列出的远程主机与凭证）',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: _replaceHosts ? t.warn : t.text2,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
               ],
             ),
+          ),
+          const SizedBox(height: 8),
+          GrassBagSheetSection(
+            children: [
+              GrassBagListTile(
+                title: Text(
+                  '覆盖替换主机列表',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    color: _replaceHosts ? t.warn : t.text,
+                  ),
+                ),
+                subtitle: const Text('开启后将清空未列出的远程主机与凭证'),
+                trailing: GrassBagGlassSwitch(
+                  value: _replaceHosts,
+                  tier: tier,
+                  onChanged: (v) => setState(() => _replaceHosts = v),
+                ),
+              ),
+            ],
+          ),
+        ],
+        if (preview == null && _jsonCtrl.text.trim().isNotEmpty && _err == null) ...[
+          const SizedBox(height: 6),
+          Text(
+            'JSON 语法尚未有效，请检查引号、逗号或粘贴完整的配置快照',
+            style: TextStyle(fontSize: 11.5, color: t.warn),
           ),
         ],
         if (_err != null) ...[
@@ -454,27 +456,58 @@ class _ConfigSyncSheetBodyState extends ConsumerState<_ConfigSyncSheetBody> {
                 },
               ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 8),
             Expanded(
-              child: GrassBagPrimaryGlassButton(
-                label: _replaceHosts ? '替换并应用' : '合并应用',
-                icon: CupertinoIcons.square_arrow_down,
+              child: GrassBagSecondaryGlassButton(
+                label: '粘贴替换',
+                icon: CupertinoIcons.doc_on_clipboard,
                 tier: tier,
                 insideGlass: true,
-                onTap: () {
-                  final ok = ctrl.importConfigJson(
-                    _jsonCtrl.text,
-                    replaceHosts: _replaceHosts,
-                  );
-                  if (ok) {
-                    Navigator.of(context).pop();
-                  } else {
-                    setState(() => _err = '配置 JSON 格式无效，请检查语法后重试');
+                accentForeground: true,
+                onTap: () async {
+                  final data = await Clipboard.getData(Clipboard.kTextPlain);
+                  if (!mounted) return;
+                  final txt = data?.text?.trim() ?? '';
+                  if (txt.isEmpty) {
+                    ctrl.showToast('剪贴板为空', tone: ToastTone.info);
+                    return;
                   }
+                  setState(() {
+                    _jsonCtrl.text = txt;
+                    _err = null;
+                  });
                 },
               ),
             ),
           ],
+        ),
+        const SizedBox(height: 8),
+        GrassBagPrimaryGlassButton(
+          label: _replaceHosts ? '覆盖替换主机并应用' : '合并应用配置快照',
+          icon: CupertinoIcons.square_arrow_down,
+          tier: tier,
+          insideGlass: true,
+          onTap: () async {
+            if (_replaceHosts) {
+              final confirmed = await showGrassBagConfirmDialog(
+                context,
+                title: '覆盖替换全部远程主机？',
+                message: '此操作会移除快照中未列出的现有远程主机及其已保存凭证，无法恢复。确认继续吗？',
+                confirmLabel: '确认覆盖应用',
+                isDestructive: true,
+              );
+              if (!confirmed || !context.mounted) return;
+            }
+            final ok = ctrl.importConfigJson(
+              _jsonCtrl.text,
+              replaceHosts: _replaceHosts,
+            );
+            if (ok) {
+              if (context.mounted) Navigator.of(context).pop();
+            } else {
+              setState(() => _err = '配置 JSON 格式无效，请检查语法后重试');
+            }
+          },
         ),
       ],
     );

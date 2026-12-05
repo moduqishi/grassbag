@@ -243,10 +243,15 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         ..sort((a, b) {
           if (a == 'ungrouped') return 1;
           if (b == 'ungrouped') return -1;
+          final aList = grouped[a]!;
+          final bList = grouped[b]!;
+          final aHasPinned = aList.any((s) => s.pinned) ? 0 : 1;
+          final bHasPinned = bList.any((s) => s.pinned) ? 0 : 1;
+          if (aHasPinned != bHasPinned) return aHasPinned.compareTo(bHasPinned);
           final ea = groupLabels[a]!.$2 ? 0 : 1;
           final eb = groupLabels[b]!.$2 ? 0 : 1;
           if (ea != eb) return ea.compareTo(eb);
-          return maxUpdated(grouped[b]!).compareTo(maxUpdated(grouped[a]!));
+          return maxUpdated(bList).compareTo(maxUpdated(aList));
         });
 
       for (final k in orderedKeys) {
@@ -302,6 +307,10 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
             activeSessionId != _lastAutoExpandedSessionId &&
             _collapsedGroups.remove(key)) {
           _lastAutoExpandedSessionId = activeSessionId;
+          final hostKey = _lastHostId;
+          if (hostKey != null) {
+            _persistedCollapsedByHost[hostKey] = Set<String>.of(_collapsedGroups);
+          }
         }
         final collapsed = q.isEmpty && _collapsedGroups.contains(key);
         var pendingCnt = 0;
@@ -411,55 +420,81 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     showRenameSessionSheet(context, ref, s);
   }
 
-  void _openSessionActionsSheet(BuildContext context, ChatSessionItem s, {Offset? anchor}) {
+  GrassBagLongPressMenuSpec _buildSessionActionsSpec(
+    BuildContext context,
+    ChatSessionItem s,
+  ) {
     final ctrl = ref.read(appProvider.notifier);
+    return GrassBagLongPressMenuSpec(
+      headerTitle: s.title,
+      items: [
+        GrassBagContextMenuItem(
+          label: s.pinned ? '取消置顶' : '置顶对话',
+          icon: s.pinned ? CupertinoIcons.pin_slash_fill : CupertinoIcons.pin_fill,
+          selected: s.pinned,
+          onTap: () => ctrl.togglePinSession(s.id),
+        ),
+        GrassBagContextMenuItem(
+          label: '重命名',
+          icon: CupertinoIcons.pencil,
+          onTap: () async {
+            await Future<void>.delayed(const Duration(milliseconds: 90));
+            if (!mounted || !context.mounted) return;
+            _openRenameSheet(context, s);
+          },
+        ),
+        GrassBagContextMenuItem(
+          label: s.archived ? '取消归档' : '归档对话',
+          icon: CupertinoIcons.archivebox_fill,
+          onTap: () => ctrl.toggleArchiveSession(s.id),
+        ),
+        GrassBagContextMenuItem(
+          label: '多选批量管理',
+          icon: CupertinoIcons.checkmark_circle,
+          onTap: () {
+            setState(() {
+              if (!_multiSelectMode) {
+                _collapsedBeforeMultiSelect = Set<String>.of(_collapsedGroups);
+                _collapsedGroups.clear();
+                _collapsedGroupsVersion++;
+                _multiSelectMode = true;
+              }
+              _selectedIds.add(s.id);
+            });
+          },
+        ),
+        GrassBagContextMenuItem(
+          label: '删除对话',
+          icon: CupertinoIcons.trash_fill,
+          destructive: true,
+          dividerBefore: true,
+          onTap: () async {
+            await Future<void>.delayed(const Duration(milliseconds: 90));
+            if (!mounted || !context.mounted) return;
+            final ok = await showGrassBagConfirmDialog(
+              context,
+              title: '删除「${s.title}」？',
+              message: '删除后该对话历史将从当前 DSH 主机移除，不可恢复。',
+              confirmLabel: '删除',
+              isDestructive: true,
+            );
+            if (ok) ctrl.deleteSessionsBatch({s.id});
+          },
+        ),
+      ],
+    );
+  }
+
+  void _openSessionActionsSheet(BuildContext context, ChatSessionItem s, {Offset? anchor}) {
     final tier = ref.read(appProvider).glassTier;
+    final spec = _buildSessionActionsSpec(context, s);
     unawaited(
       showGrassBagGlassContextMenu(
         context,
         tier: tier,
         globalAnchor: anchor,
-        headerTitle: s.title,
-        items: [
-          GrassBagContextMenuItem(
-            label: s.pinned ? '取消置顶' : '置顶对话',
-            icon: s.pinned ? CupertinoIcons.pin_slash_fill : CupertinoIcons.pin_fill,
-            selected: s.pinned,
-            onTap: () => ctrl.togglePinSession(s.id),
-          ),
-          GrassBagContextMenuItem(
-            label: '重命名',
-            icon: CupertinoIcons.pencil,
-            onTap: () async {
-              await Future<void>.delayed(const Duration(milliseconds: 90));
-              if (!mounted || !context.mounted) return;
-              _openRenameSheet(context, s);
-            },
-          ),
-          GrassBagContextMenuItem(
-            label: s.archived ? '取消归档' : '归档对话',
-            icon: CupertinoIcons.archivebox_fill,
-            onTap: () => ctrl.toggleArchiveSession(s.id),
-          ),
-          GrassBagContextMenuItem(
-            label: '删除对话',
-            icon: CupertinoIcons.trash_fill,
-            destructive: true,
-            dividerBefore: true,
-            onTap: () async {
-              await Future<void>.delayed(const Duration(milliseconds: 90));
-              if (!mounted || !context.mounted) return;
-              final ok = await showGrassBagConfirmDialog(
-                context,
-                title: '删除「${s.title}」？',
-                message: '删除后该对话历史将从当前 DSH 主机移除，不可恢复。',
-                confirmLabel: '删除',
-                isDestructive: true,
-              );
-              if (ok) ctrl.deleteSessionsBatch({s.id});
-            },
-          ),
-        ],
+        headerTitle: spec.headerTitle,
+        items: spec.items,
       ),
     );
   }
@@ -593,14 +628,18 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                     onTap: () {
                       FocusScope.of(context).unfocus();
                       if (_listScrollCtrl.hasClients && _listScrollCtrl.offset > 2.0) {
-                        HapticFeedback.selectionClick();
-                        unawaited(
-                          _listScrollCtrl.animateTo(
-                            0.0,
-                            duration: const Duration(milliseconds: 240),
-                            curve: Curves.easeOutCubic,
-                          ),
-                        );
+                        GrassBagHaptics.selection();
+                        if (GrassBagMotion.reduceMotion(context)) {
+                          _listScrollCtrl.jumpTo(0.0);
+                        } else {
+                          unawaited(
+                            _listScrollCtrl.animateTo(
+                              0.0,
+                              duration: const Duration(milliseconds: 240),
+                              curve: Curves.easeOutCubic,
+                            ),
+                          );
+                        }
                       }
                     },
                     behavior: HitTestBehavior.opaque,
@@ -683,14 +722,19 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                     child: GrassBagSpringTap(
                       onTap: () => ctrl.setTabletSidebarOpen(false),
                       pressedScale: 0.88,
+                      enablePointerGlow: false,
                       haptic: true,
-                      child: GrassBagFresnelGlassSurface(
-                        isCircle: true,
-                        innerWell: true,
-                        width: 32,
-                        height: 32,
-                        alignment: Alignment.center,
-                        child: Icon(CupertinoIcons.sidebar_left, size: 15.5, color: t.text2),
+                      child: GrassBagHitTarget(
+                        minWidth: 44,
+                        minHeight: 44,
+                        child: GrassBagFresnelGlassSurface(
+                          isCircle: true,
+                          innerWell: true,
+                          width: 32,
+                          height: 32,
+                          alignment: Alignment.center,
+                          child: Icon(CupertinoIcons.sidebar_left, size: 15.5, color: t.text2),
+                        ),
                       ),
                     ),
                   ),
@@ -745,36 +789,25 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 _ => f.label,
               };
             }
-            return LayoutBuilder(
-              builder: (_, box) {
-                return ShaderMask(
-                  blendMode: BlendMode.dstIn,
-                  shaderCallback: (bounds) => const LinearGradient(
-                    begin: Alignment.centerLeft,
-                    end: Alignment.centerRight,
-                    colors: [Colors.white, Colors.white, Colors.transparent],
-                    stops: [0.0, 0.88, 1.0],
-                  ).createShader(bounds),
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    physics: const BouncingScrollPhysics(),
-                    padding: const EdgeInsets.fromLTRB(14, 0, 24, 8),
-                    child: Row(
-                      children: [
-                        for (final f in SessionFilter.values) ...[
-                          _FilterChipPill(
-                            label: chipLabel(f),
-                            active: state.filter == f,
-                            showWarnDot: f == SessionFilter.pending && hasPending && state.filter != f,
-                            onTap: () => ctrl.setFilter(f),
-                          ),
-                          if (f != SessionFilter.values.last) const SizedBox(width: 4.5),
-                        ],
-                      ],
+            // Zero-saveLayer horizontal filter strip (replaces unconditional ShaderMask that clipped
+            // the trailing "已归档" chip even at scroll end!).
+            return SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+              child: Row(
+                children: [
+                  for (final f in SessionFilter.values) ...[
+                    _FilterChipPill(
+                      label: chipLabel(f),
+                      active: state.filter == f,
+                      showWarnDot: f == SessionFilter.pending && hasPending && state.filter != f,
+                      onTap: () => ctrl.setFilter(f),
                     ),
-                  ),
-                );
-              },
+                    if (f != SessionFilter.values.last) const SizedBox(width: 5),
+                  ],
+                ],
+              ),
             );
           },
         ),
@@ -895,14 +928,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             : SessionGroupMode.workspace,
                       ),
                       child: SizedBox(
-                        width: 34,
-                        height: 38,
+                        width: 42,
+                        height: 40,
                         child: Center(
                           child: Icon(
                             state.sessionGroupMode == SessionGroupMode.workspace
                                 ? CupertinoIcons.folder
                                 : CupertinoIcons.clock,
-                            size: 15,
+                            size: 16,
                             color: t.primary,
                           ),
                         ),
@@ -930,56 +963,15 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         }
                       }),
                       child: SizedBox(
-                        width: 34,
-                        height: 38,
+                        width: 42,
+                        height: 40,
                         child: Center(
                           child: Icon(
                             _multiSelectMode
                                 ? CupertinoIcons.checkmark_circle_fill
                                 : CupertinoIcons.checkmark_circle,
-                            size: 15,
+                            size: 16,
                             color: _multiSelectMode ? t.primary : t.text2,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                  Tooltip(
-                    message: '刷新当前主机对话列表',
-                    child: GrassBagSpringTap(
-                      pressedScale: 0.9,
-                      haptic: true,
-                      onTap: () {
-                        if (!state.loadingSessions) ctrl.refreshSessionsList();
-                      },
-                      child: SizedBox(
-                        width: 34,
-                        height: 38,
-                        child: Center(
-                          child: state.loadingSessions
-                              ? GrassBagActivityIndicator(radius: 6.5, color: t.primary)
-                              : Icon(CupertinoIcons.refresh, size: 14.5, color: t.text2),
-                        ),
-                      ),
-                    ),
-                  ),
-                  Tooltip(
-                    message: '打开终端',
-                    child: GrassBagSpringTap(
-                      pressedScale: 0.9,
-                      haptic: true,
-                      onTap: () {
-                        widget.onCloseDrawer?.call();
-                        widget.onOpenTerminal();
-                      },
-                      child: SizedBox(
-                        width: 34,
-                        height: 38,
-                        child: Center(
-                          child: Icon(
-                            CupertinoIcons.chevron_left_slash_chevron_right,
-                            size: 14.5,
-                            color: t.text2,
                           ),
                         ),
                       ),
@@ -1093,10 +1085,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                               final ids = Set<String>.of(_selectedIds);
                               final targetArchived = state.filter != SessionFilter.archived;
                               ctrl.archiveSessionsBatch(ids, archived: targetArchived);
-                              setState(() {
-                                _selectedIds.clear();
-                                _multiSelectMode = false;
-                              });
+                              setState(_exitMultiSelectRestoringCollapsed);
                             },
                             child: GrassBagFresnelGlassSurface(
                               isPill: true,
@@ -1123,10 +1112,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                               );
                               if (!ok || !mounted) return;
                               ctrl.deleteSessionsBatch(ids);
-                              setState(() {
-                                _selectedIds.clear();
-                                _multiSelectMode = false;
-                              });
+                              setState(_exitMultiSelectRestoringCollapsed);
                             },
                             child: GrassBagFresnelGlassSurface(
                               isPill: true,
@@ -1138,6 +1124,26 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             ),
                           ),
                         ],
+                        GrassBagSpringTap(
+                          key: const ValueKey('drawer-multiselect-cancel-btn'),
+                          enablePointerGlow: false,
+                          haptic: true,
+                          onTap: () => setState(_exitMultiSelectRestoringCollapsed),
+                          child: GrassBagFresnelGlassSurface(
+                            isPill: true,
+                            innerWell: true,
+                            interactive: false,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            child: Text(
+                              '完成',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.text2,
+                              ),
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   ],
@@ -1278,10 +1284,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         ),
 
         // Grouped Sessions List (always keeps CustomScrollView + pull-to-refresh + keyboard dismiss;
-        // zero ShaderMask saveLayer and zero opaque top band over translucent Liquid Glass!)
+        // subtle scroll-coupled top hairline separator without any ShaderMask saveLayer!)
         Expanded(
-          child: CustomScrollView(
-                controller: _listScrollCtrl,
+          child: GrassBagScrollProgressHost(
+            threshold: 18.0,
+            builder: (ctx, listScrollProgress) => Stack(
+              children: [
+                CustomScrollView(
+                  controller: _listScrollCtrl,
                 key: PageStorageKey<String>(
                   'sessions-drawer-${state.activeHostId}-${state.sessionGroupMode.name}',
                 ),
@@ -1644,8 +1654,10 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 const SizedBox(width: 6),
                                 Tooltip(
                                   message: '在「${item.title}」新建对话',
-                                  child: GestureDetector(
-                                    behavior: HitTestBehavior.opaque,
+                                  child: GrassBagSpringTap(
+                                    pressedScale: 0.86,
+                                    enablePointerGlow: false,
+                                    haptic: true,
                                     onTap: () {
                                       ctrl.startNewChat(
                                         workspace: (item.dirPath != null && item.dirPath!.isNotEmpty)
@@ -1655,13 +1667,13 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                       widget.onCloseDrawer?.call();
                                     },
                                     child: SizedBox(
-                                      width: 38,
-                                      height: 36,
+                                      width: 40,
+                                      height: 40,
                                       child: Center(
                                         child: Icon(
                                           CupertinoIcons.plus,
-                                          size: 14,
-                                          color: t.text3,
+                                          size: 14.5,
+                                          color: t.text2,
                                         ),
                                       ),
                                     ),
@@ -1697,6 +1709,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                       multiSelectMode: _multiSelectMode,
                       selected: _selectedIds.contains(s.id),
                       onTap: () {
+                        GrassBagHaptics.selection();
                         if (_multiSelectMode) {
                           setState(() {
                             if (!_selectedIds.add(s.id)) _selectedIds.remove(s.id);
@@ -1708,6 +1721,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                       },
                       onTogglePin: () => ctrl.togglePinSession(s.id),
                       onMoreActions: (anchor) => _openSessionActionsSheet(context, s, anchor: anchor),
+                      glassTier: state.glassTier,
+                      longPressMenuBuilder: (ctx) => _buildSessionActionsSpec(ctx, s),
                     );
                       },
                     ),
@@ -1724,6 +1739,25 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                   ),
                 ],
               ),
+                Positioned(
+                  top: 0,
+                  left: 14,
+                  right: 14,
+                  child: IgnorePointer(
+                    child: ValueListenableBuilder<double>(
+                      valueListenable: listScrollProgress,
+                      builder: (_, p, __) => p <= 0.01
+                          ? const SizedBox.shrink()
+                          : Container(
+                              height: 0.6,
+                              color: t.sep.withValues(alpha: p.clamp(0.0, 1.0)),
+                            ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
 
         // Airy De-Boxed Borderless Footer Tray (dsh-Go × macOS craft!)
@@ -1933,6 +1967,8 @@ class _SessionListRow extends StatefulWidget {
     required this.onTap,
     required this.onTogglePin,
     required this.onMoreActions,
+    this.glassTier = GrassBagGlassTier.liquid,
+    this.longPressMenuBuilder,
     this.snippet,
     this.searchQuery = '',
     this.workspaceLabel = '',
@@ -1950,6 +1986,8 @@ class _SessionListRow extends StatefulWidget {
   final VoidCallback onTap;
   final VoidCallback onTogglePin;
   final ValueChanged<Offset?> onMoreActions;
+  final GrassBagGlassTier glassTier;
+  final GrassBagLongPressMenuSpec? Function(BuildContext context)? longPressMenuBuilder;
   final bool multiSelectMode;
   final bool selected;
 
@@ -2075,7 +2113,23 @@ class _SessionListRowState extends State<_SessionListRow> {
         );
       }
       if (s.running) {
-        return GrassBagStatusDot(size: 8, color: t.ok, pulsing: true);
+        return GrassBagFresnelGlassSurface(
+          isPill: true,
+          innerWell: true,
+          tintColor: t.primarySoft,
+          padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              GrassBagStatusDot(size: 6, color: t.primary, pulsing: true),
+              const SizedBox(width: 4),
+              Text(
+                '生成中',
+                style: TextStyle(fontSize: 10, fontWeight: FontWeight.w600, color: t.primary),
+              ),
+            ],
+          ),
+        );
       }
       if (s.unread) {
         return Container(
@@ -2267,12 +2321,12 @@ class _SessionListRowState extends State<_SessionListRow> {
                                 widget.onMoreActions(anchor);
                               },
                               child: SizedBox(
-                                width: 34,
-                                height: 38,
+                                width: 40,
+                                height: 40,
                                 child: Center(
                                   child: Icon(
                                     CupertinoIcons.ellipsis,
-                                    size: 15,
+                                    size: 15.5,
                                     color: (widget.active || _hovered)
                                         ? t.text2
                                         : t.text3.withValues(alpha: 0.76),
@@ -2291,61 +2345,56 @@ class _SessionListRowState extends State<_SessionListRow> {
       ],
     );
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 1.5),
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapDown: (_) => _schedulePress(),
-          onTapUp: (_) => _clearPress(),
-          onTapCancel: _clearPress,
-          onTap: () {
-            _flashOnQuickTap();
-            widget.onTap();
-          },
-          onLongPressStart: widget.multiSelectMode
-              ? null
-              : (d) {
-                  _clearPress();
-                  HapticFeedback.mediumImpact();
-                  widget.onMoreActions(d.globalPosition);
-                },
-          onSecondaryTapDown: widget.multiSelectMode
-              ? null
-              : (d) => widget.onMoreActions(d.globalPosition),
-          child: ValueListenableBuilder<bool>(
-            valueListenable: _pressed,
-            child: rowContent,
-            builder: (_, pressed, child) => AnimatedScale(
-              scale: pressed && !MediaQuery.disableAnimationsOf(context) ? 0.985 : 1.0,
-              duration: GrassBagMotion.duration(context, const Duration(milliseconds: 110)),
-              curve: Curves.easeOutCubic,
-              child: Stack(
-                alignment: Alignment.centerLeft,
-                children: [
-                  AnimatedContainer(
-                    duration: GrassBagMotion.duration(context, const Duration(milliseconds: 120)),
-                    curve: Curves.easeOutCubic,
-                    constraints: BoxConstraints(minHeight: showSnippet ? 54 : 44),
-                    padding: EdgeInsets.fromLTRB(
-                      13,
-                      showSnippet ? 7 : 0,
-                      11,
-                      showSnippet ? 7 : 0,
-                    ),
-                    decoration: ShapeDecoration(
-                      // Always provide a 2-stop LinearGradient so AnimatedContainer -> ShapeDecoration.lerp
-                      // never trips `!(color != null && gradient != null)` when switching active sessions.
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: highlighted
-                            ? [
-                                t.primary.withValues(alpha: t.isDark ? 0.25 : 0.16),
-                                t.primary.withValues(alpha: t.isDark ? 0.11 : 0.07),
+    final useScrubMenu = !widget.multiSelectMode && widget.longPressMenuBuilder != null;
+    final rowCard = GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: (_) => _schedulePress(),
+      onTapUp: (_) => _clearPress(),
+      onTapCancel: _clearPress,
+      onTap: () {
+        _flashOnQuickTap();
+        widget.onTap();
+      },
+      onLongPressStart: (widget.multiSelectMode || useScrubMenu)
+          ? null
+          : (d) {
+              _clearPress();
+              GrassBagHaptics.boundary();
+              widget.onMoreActions(d.globalPosition);
+            },
+      onSecondaryTapDown: (widget.multiSelectMode || useScrubMenu)
+          ? null
+          : (d) => widget.onMoreActions(d.globalPosition),
+      child: ValueListenableBuilder<bool>(
+        valueListenable: _pressed,
+        child: rowContent,
+        builder: (_, pressed, child) => AnimatedScale(
+          scale: pressed && !GrassBagMotion.reduceMotion(context) ? 0.985 : 1.0,
+          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 110)),
+          curve: Curves.easeOutCubic,
+          child: Stack(
+            alignment: Alignment.centerLeft,
+            children: [
+              AnimatedContainer(
+                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 120)),
+                curve: Curves.easeOutCubic,
+                constraints: BoxConstraints(minHeight: showSnippet ? 54 : 44),
+                padding: EdgeInsets.fromLTRB(
+                  13,
+                  showSnippet ? 7 : 0,
+                  11,
+                  showSnippet ? 7 : 0,
+                ),
+                decoration: ShapeDecoration(
+                  // Always provide a 2-stop LinearGradient so AnimatedContainer -> ShapeDecoration.lerp
+                  // never trips `!(color != null && gradient != null)` when switching active sessions.
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: highlighted
+                        ? [
+                            t.primary.withValues(alpha: t.isDark ? 0.25 : 0.16),
+                            t.primary.withValues(alpha: t.isDark ? 0.11 : 0.07),
                               ]
                             : [
                                 pressed ? t.fill2 : (_hovered ? t.fill1 : Colors.transparent),
@@ -2395,7 +2444,23 @@ class _SessionListRowState extends State<_SessionListRow> {
               ),
             ),
           ),
-        ),
+        );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 1.5),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: useScrubMenu
+            ? GrassBagGlassLongPressTrigger(
+                tier: widget.glassTier,
+                anticipationBorderRadius: 13.0,
+                onWillOpen: _clearPress,
+                menuBuilder: widget.longPressMenuBuilder!,
+                child: rowCard,
+              )
+            : rowCard,
       ),
     );
   }

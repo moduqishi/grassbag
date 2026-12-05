@@ -120,7 +120,60 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
         GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light);
   }
 
-  static GrassBagTokens resolve(GrassBagAccent accent, Brightness brightness) {
+  static GrassBagTokens resolve(
+    GrassBagAccent accent,
+    Brightness brightness, {
+    bool highContrast = false,
+  }) {
+    final base = _resolveBase(accent, brightness);
+    if (!highContrast) return base;
+    // Apple HIG Increase Contrast token elevation: stronger hairline borders, firmer fills,
+    // and boosted secondary/tertiary text luminance while preserving brand hue harmony.
+    return GrassBagTokens(
+      isDark: base.isDark,
+      accent: base.accent,
+      bgTop: base.bgTop,
+      bgBottom: base.bgBottom,
+      glowTopRight: base.glowTopRight,
+      glowBottomLeft: base.glowBottomLeft,
+      bgSolid: base.bgSolid,
+      bgGrouped: base.bgGrouped,
+      sidebarDocked: base.sidebarDocked,
+      sidebarDrawerTop: base.sidebarDrawerTop,
+      sidebarDrawerBottom: base.sidebarDrawerBottom,
+      card: base.cardSolid,
+      cardSolid: base.cardSolid,
+      fill1: base.isDark ? const Color(0x28FFFFFF) : const Color(0x24162E42),
+      fill2: base.isDark ? const Color(0x38FFFFFF) : const Color(0x34162E42),
+      sep: base.isDark ? const Color(0x42FFFFFF) : const Color(0x4A162E42),
+      sepStrong: base.isDark ? const Color(0x66FFFFFF) : const Color(0x6E162E42),
+      text: base.text,
+      text2: Color.lerp(base.text2, base.text, 0.35)!,
+      text3: Color.lerp(base.text3, base.text, 0.45)!,
+      primary: base.primary,
+      primaryHi: base.primaryHi,
+      onPrimary: base.onPrimary,
+      primarySoft: base.primary.withValues(alpha: base.isDark ? 0.32 : 0.24),
+      userBubble: base.userBubble,
+      ok: base.ok,
+      okSoft: base.ok.withValues(alpha: base.isDark ? 0.30 : 0.22),
+      warn: base.warn,
+      warnSoft: base.warn.withValues(alpha: base.isDark ? 0.32 : 0.24),
+      err: base.err,
+      errSoft: base.err.withValues(alpha: base.isDark ? 0.30 : 0.22),
+      dusk: base.dusk,
+      duskSoft: base.dusk.withValues(alpha: base.isDark ? 0.30 : 0.22),
+      codeBg: base.codeBg,
+      codeBar: base.codeBar,
+      codeFg: base.codeFg,
+      feather: base.feather,
+      glassTint: base.cardSolid,
+      sheetTop: base.cardSolid,
+      sheetBottom: base.bgSolid,
+    );
+  }
+
+  static GrassBagTokens _resolveBase(GrassBagAccent accent, Brightness brightness) {
     final dark = brightness == Brightness.dark;
     if (!dark) {
       return switch (accent) {
@@ -128,7 +181,7 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
             isDark: false,
             accent: GrassBagAccent.teal,
             bgTop: Color(0xFFEAF3FC),
-            bgBottom: Color(0xFFE7EFFA),
+            bgBottom: Color(0xFFDFECF9),
             glowTopRight: Color(0x7890C5EC),
             glowBottomLeft: Color(0x66B9C9EC),
             bgSolid: Color(0xFFF2F6FC),
@@ -338,9 +391,9 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
             isDark: false,
             accent: GrassBagAccent.graphite,
             bgTop: Color(0xFFECEEF1),
-            bgBottom: Color(0xFFE9ECEF),
-            glowTopRight: Color(0x28B8BEC8),
-            glowBottomLeft: Color(0x22C8CDD6),
+            bgBottom: Color(0xFFE3E7EC),
+            glowTopRight: Color(0x469BA8BC),
+            glowBottomLeft: Color(0x3CB0BACB),
             bgSolid: Color(0xFFECEEF1),
             bgGrouped: Color(0xFFE8EAEE),
             sidebarDocked: Color(0xC6EAECF0),
@@ -639,11 +692,11 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
     };
   }
 
-  static final Map<(GrassBagAccent, bool, int, int), ThemeData> _materialThemeCache =
-      <(GrassBagAccent, bool, int, int), ThemeData>{};
+  static final Map<(GrassBagAccent, bool, int, int, int), ThemeData> _materialThemeCache =
+      <(GrassBagAccent, bool, int, int, int), ThemeData>{};
 
   ThemeData toMaterialTheme() {
-    final cacheKey = (accent, isDark, primary.toARGB32(), bgSolid.toARGB32());
+    final cacheKey = (accent, isDark, primary.toARGB32(), bgSolid.toARGB32(), sepStrong.toARGB32());
     final cached = _materialThemeCache[cacheKey];
     if (cached != null) return cached;
     final brightness = isDark ? Brightness.dark : Brightness.light;
@@ -713,13 +766,13 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
       dialogTheme: DialogThemeData(
         backgroundColor: cardSolid,
         surfaceTintColor: Colors.transparent,
-        shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(26)),
+        shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(34)),
       ),
       bottomSheetTheme: BottomSheetThemeData(
         backgroundColor: sheetTop,
         surfaceTintColor: Colors.transparent,
         shape: const RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
         ),
       ),
       // Eliminate harsh Material 90-degree rectangular splash/highlight boxes on tap & long-press.
@@ -769,7 +822,7 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
       ),
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
-          TargetPlatform.android: PredictiveBackPageTransitionsBuilder(),
+          TargetPlatform.android: CupertinoPageTransitionsBuilder(),
           TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
           TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
         },
@@ -908,13 +961,14 @@ class _AtmosphericSilkPainter extends CustomPainter {
     // 2. Sculpted aurora depth — derive ALL orb & ribbon hues strictly from each palette's
     //    calibrated `glowTopRight` & `glowBottomLeft` tokens so Graphite stays 100% pure
     //    monochrome and Amber/Moss stay warm/botanical with zero dark-grey or purple blotches!
-    final topGlowAlpha = (glowTopRight.a * (isDark ? 1.02 : 1.18)).clamp(0.0, isDark ? 0.42 : 0.56);
-    final topSecondaryAlpha = (glowTopRight.a * (isDark ? 0.44 : 0.54)).clamp(0.0, 0.28);
-    final midGlowAlpha = (glowTopRight.a * (isDark ? 0.36 : 0.54)).clamp(0.0, 0.28);
-    final botGlowAlpha = (glowBottomLeft.a * (isDark ? 1.06 : 1.54)).clamp(0.0, 0.74);
-    final botSecondaryAlpha = (glowBottomLeft.a * (isDark ? 0.44 : 0.64)).clamp(0.0, 0.30);
+    final longestSide = w > h ? w : h;
+    final topGlowAlpha = (glowTopRight.a * (isDark ? 1.18 : 1.32)).clamp(0.0, isDark ? 0.52 : 0.68);
+    final topSecondaryAlpha = (glowTopRight.a * (isDark ? 0.48 : 0.58)).clamp(0.0, 0.32);
+    final midGlowAlpha = (glowTopRight.a * (isDark ? 0.40 : 0.56)).clamp(0.0, 0.30);
+    final botGlowAlpha = (glowBottomLeft.a * (isDark ? 1.14 : 1.58)).clamp(0.0, 0.78);
+    final botSecondaryAlpha = (glowBottomLeft.a * (isDark ? 0.48 : 0.66)).clamp(0.0, 0.32);
     final topOrbCenter = Offset(w * 0.82, h * 0.13);
-    final topOrbRadius = (w > h ? w : h) * 0.50;
+    final topOrbRadius = longestSide * 0.50;
     canvas.drawCircle(
       topOrbCenter,
       topOrbRadius,
@@ -930,7 +984,7 @@ class _AtmosphericSilkPainter extends CustomPainter {
     );
 
     final midOrbCenter = Offset(w * 0.14, h * 0.48);
-    final midOrbRadius = (w > h ? w : h) * 0.44;
+    final midOrbRadius = longestSide * 0.44;
     canvas.drawCircle(
       midOrbCenter,
       midOrbRadius,
@@ -946,7 +1000,7 @@ class _AtmosphericSilkPainter extends CustomPainter {
     );
 
     final botOrbCenter = Offset(w * 0.20, h * 0.90);
-    final botOrbRadius = (w > h ? w : h) * 0.48;
+    final botOrbRadius = longestSide * 0.48;
     canvas.drawCircle(
       botOrbCenter,
       botOrbRadius,
@@ -961,10 +1015,11 @@ class _AtmosphericSilkPainter extends CustomPainter {
         ).createShader(Rect.fromCircle(center: botOrbCenter, radius: botOrbRadius)),
     );
 
-    // 3. Seamless luminous atmospheric light pools (zero hard-edged Bezier stripe seams!)
-    //    so high-IOR curved Liquid Glass lenses refract silky, living luminance depth.
-    final topCausticCenter = Offset(w * 0.24, h * 0.16);
-    final topCausticRadius = (w > h ? w : h) * 0.42;
+    // 3. Tighter off-axis luminous focal silk pools positioned right behind the floating top
+    //    nav chrome (y ≈ 0.08h) and bottom composer dock (y ≈ 0.88h) so paraxial bevels refract
+    //    unmistakable living luminance & color depth even on sparse or empty screens!
+    final topCausticCenter = Offset(w * 0.30, h * 0.09);
+    final topCausticRadius = longestSide * 0.28;
     canvas.drawCircle(
       topCausticCenter,
       topCausticRadius,
@@ -973,19 +1028,19 @@ class _AtmosphericSilkPainter extends CustomPainter {
         ..shader = RadialGradient(
           colors: [
             (isDark ? glowTopRight : Colors.white).withValues(
-              alpha: isDark ? (glowTopRight.a * 0.22).clamp(0.0, 0.10) : 0.42,
+              alpha: isDark ? (glowTopRight.a * 0.44).clamp(0.0, 0.20) : 0.56,
             ),
             glowTopRight.withValues(
-              alpha: (glowTopRight.a * (isDark ? 0.10 : 0.16)).clamp(0.0, 0.12),
+              alpha: (glowTopRight.a * (isDark ? 0.18 : 0.22)).clamp(0.0, 0.18),
             ),
             Colors.transparent,
           ],
-          stops: const [0.0, 0.48, 1.0],
+          stops: const [0.0, 0.46, 1.0],
         ).createShader(Rect.fromCircle(center: topCausticCenter, radius: topCausticRadius)),
     );
 
-    final botCausticCenter = Offset(w * 0.78, h * 0.84);
-    final botCausticRadius = (w > h ? w : h) * 0.44;
+    final botCausticCenter = Offset(w * 0.74, h * 0.87);
+    final botCausticRadius = longestSide * 0.30;
     canvas.drawCircle(
       botCausticCenter,
       botCausticRadius,
@@ -994,14 +1049,14 @@ class _AtmosphericSilkPainter extends CustomPainter {
         ..shader = RadialGradient(
           colors: [
             glowBottomLeft.withValues(
-              alpha: (glowBottomLeft.a * (isDark ? 0.26 : 0.34)).clamp(0.0, 0.22),
+              alpha: (glowBottomLeft.a * (isDark ? 0.42 : 0.44)).clamp(0.0, 0.28),
             ),
             glowTopRight.withValues(
-              alpha: (glowTopRight.a * (isDark ? 0.12 : 0.16)).clamp(0.0, 0.10),
+              alpha: (glowTopRight.a * (isDark ? 0.18 : 0.22)).clamp(0.0, 0.16),
             ),
             Colors.transparent,
           ],
-          stops: const [0.0, 0.50, 1.0],
+          stops: const [0.0, 0.48, 1.0],
         ).createShader(Rect.fromCircle(center: botCausticCenter, radius: botCausticRadius)),
     );
   }

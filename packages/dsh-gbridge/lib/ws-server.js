@@ -68,7 +68,14 @@ export class GbridgeWsConnection extends EventEmitter {
     this._fragChunks = [];
     this._fragBytes = 0;
 
-    socket.setNoDelay(true);
+    socket.setTimeout?.(0);
+    socket.setNoDelay?.(true);
+    if (typeof socket.remoteAddress === 'string' && socket.remoteAddress.length > 0) {
+      // Enable TCP keep-alive for LAN/WAN sockets so dead NAT/mobile flows surface promptly.
+      try { socket.setKeepAlive?.(true, 30_000); } catch {
+        // Ignore on Unix domain sockets / non-TCP streams that do not support SO_KEEPALIVE.
+      }
+    }
     socket.on('data', (chunk) => this._onData(chunk));
     socket.on('error', (err) => {
       if (!this.closed) this.emit('error', err);
@@ -245,6 +252,7 @@ export class GbridgeWsConnection extends EventEmitter {
         this.close(code, reason);
       } else if (opcode === OP_PING) {
         this.pong(payload);
+        this.emit('ping', payload);
       } else if (opcode === OP_PONG) {
         this.emit('pong', payload);
       } else {

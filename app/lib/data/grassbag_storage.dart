@@ -1,9 +1,22 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/native_bridge.dart';
+
+Object? _decodeJsonTopLevel(String raw) => jsonDecode(raw);
+
+Future<Object?> _decodeJsonOffUiIfLarge(String raw) async {
+  // Offload multi-tens-of-KB JSON cache parsing (e.g. multi-MB offline_history_v1.json)
+  // onto a background isolate on real native runtimes so Flutter Frame 0/1 stays locked at 120fps!
+  if (raw.length > 32 * 1024 && !kIsWeb && WidgetsBinding.instance is WidgetsFlutterBinding) {
+    return compute(_decodeJsonTopLevel, raw);
+  }
+  return jsonDecode(raw);
+}
 
 /// Persistent local store backed by `SharedPreferences` for tiny cold-start prefs/hosts
 /// and dedicated Android file storage (`filesDir/gb_cache/*.json`) for large caches
@@ -189,7 +202,7 @@ class GrassBagStorage {
       final fileRaw = await native.readCacheJson(_kOfflineHistoryFile);
       if (fileRaw != null && fileRaw.isNotEmpty) {
         try {
-          final decoded = jsonDecode(fileRaw);
+          final decoded = await _decodeJsonOffUiIfLarge(fileRaw);
           if (decoded is Map<String, dynamic>) return decoded;
         } catch (_) {}
       }
@@ -202,7 +215,7 @@ class GrassBagStorage {
       }
       if (legacyRaw == null || legacyRaw.isEmpty) return <String, dynamic>{};
       try {
-        final decoded = jsonDecode(legacyRaw);
+        final decoded = await _decodeJsonOffUiIfLarge(legacyRaw);
         if (decoded is Map<String, dynamic>) {
           unawaited(() async {
             final moved = await native.writeCacheJson(_kOfflineHistoryFile, legacyRaw);
@@ -219,7 +232,7 @@ class GrassBagStorage {
     final raw = p?.getString(_kOfflineHistoryKey);
     if (raw == null || raw.isEmpty) return <String, dynamic>{};
     try {
-      final decoded = jsonDecode(raw);
+      final decoded = await _decodeJsonOffUiIfLarge(raw);
       return decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
     } catch (_) {
       return <String, dynamic>{};
@@ -252,8 +265,17 @@ class GrassBagStorage {
       final raw = await native.readCacheJson(_kStartupSnapshotFile);
       if (raw != null && raw.isNotEmpty) {
         try {
-          final decoded = jsonDecode(raw);
-          if (decoded is Map<String, dynamic>) return decoded;
+          final decoded = await _decodeJsonOffUiIfLarge(raw);
+          if (decoded is Map<String, dynamic>) {
+            // Scrub any legacy SharedPreferences copy so `FlutterSharedPreferences.xml` stays tiny!
+            unawaited(() async {
+              final p = await _prefs();
+              if (p != null && p.containsKey(_kStartupSnapshotKey)) {
+                await p.remove(_kStartupSnapshotKey);
+              }
+            }());
+            return decoded;
+          }
         } catch (_) {}
       }
     }
@@ -261,8 +283,19 @@ class GrassBagStorage {
     final raw = p?.getString(_kStartupSnapshotKey);
     if (raw == null || raw.isEmpty) return <String, dynamic>{};
     try {
-      final decoded = jsonDecode(raw);
-      return decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
+      final decoded = await _decodeJsonOffUiIfLarge(raw);
+      if (decoded is Map<String, dynamic>) {
+        if (native.isAndroidNative) {
+          unawaited(() async {
+            final moved = await native.writeCacheJson(_kStartupSnapshotFile, raw);
+            if (moved) {
+              await p?.remove(_kStartupSnapshotKey);
+            }
+          }());
+        }
+        return decoded;
+      }
+      return <String, dynamic>{};
     } catch (_) {
       return <String, dynamic>{};
     }
@@ -273,7 +306,13 @@ class GrassBagStorage {
     final native = GrassBagNativeBridge.instance;
     if (native.isAndroidNative) {
       final ok = await native.writeCacheJson(_kStartupSnapshotFile, encoded);
-      if (ok) return;
+      if (ok) {
+        final p = await _prefs();
+        if (p != null && p.containsKey(_kStartupSnapshotKey)) {
+          await p.remove(_kStartupSnapshotKey);
+        }
+        return;
+      }
     }
     final p = await _prefs();
     if (p == null) return;

@@ -138,7 +138,10 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
           glassTier: s.glassTier,
           isLocalHost: s.activeHost.isLocal,
           isDshConnected: s.isDshConnected,
-          hasModels: s.routableProviders.isNotEmpty || s.hasAvailableModels,
+          connectionPhase: s.connectionPhase,
+          localEngineState: s.nativeRuntimeStatus.engineState,
+          localInitialized: s.nativeRuntimeStatus.initialized,
+          hasModels: s.routableProviders.isNotEmpty && s.effectiveActiveModelEntry != null,
           perms: s.nativePermissions,
           phoneConfirmHighRisk: s.phoneConfirmHighRisk,
           phoneAutoReturn: s.phoneAutoReturn,
@@ -376,70 +379,107 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: GrassBagPrimaryGlassButton(
-                            label: canRunDemo
-                                ? '实操试一试'
-                                : (!slice.isLocalHost
-                                    ? '切回本机'
-                                    : (!slice.isDshConnected ? '本机连接中…' : '去配置模型')),
-                            icon: canRunDemo
-                                ? CupertinoIcons.play_fill
-                                : (!slice.isLocalHost
-                                    ? CupertinoIcons.arrow_2_circlepath
-                                    : CupertinoIcons.slider_horizontal_3),
-                            height: 38,
-                            tier: slice.glassTier,
-                            insideGlass: true,
-                            enabled: canRunDemo || !slice.isLocalHost || slice.isDshConnected,
-                            onTap: canRunDemo
-                                ? () {
-                                    Navigator.of(context).popUntil((route) => route.isFirst);
-                                    unawaited(
-                                      ctrl.sendPrompt(
-                                        '请用手机操控打开计算器或时钟确认屏幕画面，操作完成后告诉我结果',
-                                      ),
-                                    );
-                                  }
-                                : (!slice.isLocalHost
-                                    ? () => unawaited(ctrl.switchHost('local'))
-                                    : (slice.isDshConnected
-                                        ? () {
-                                            if (widget.onOpenModelSettings != null) {
-                                              widget.onOpenModelSettings!();
-                                              return;
-                                            }
-                                            Navigator.of(context).push(
-                                              GrassBagPageRoute<void>(
-                                                builder: (routeCtx) => SettingsPage(
-                                                  initialSection: SettingsSection.model,
-                                                  onOpenWebUi: () => Navigator.of(routeCtx).push(
-                                                    GrassBagPageRoute<void>(
-                                                      builder: (_) => const OfficialWebPage(),
+                    Builder(
+                      builder: (_) {
+                        final localConnecting = slice.isLocalHost &&
+                            !slice.isDshConnected &&
+                            slice.localInitialized &&
+                            slice.localEngineState != 'error' &&
+                            (slice.connectionPhase == ConnectionPhase.connecting ||
+                                slice.connectionPhase == ConnectionPhase.bootstrapping);
+                        final localNeedsStart =
+                            slice.isLocalHost && !slice.isDshConnected && !localConnecting;
+                        return Row(
+                          children: [
+                            Expanded(
+                              child: GrassBagPrimaryGlassButton(
+                                label: canRunDemo
+                                    ? '实操试一试'
+                                    : (!slice.isLocalHost
+                                        ? '切回本机'
+                                        : (localConnecting
+                                            ? '本机连接中…'
+                                            : (localNeedsStart
+                                                ? (slice.localInitialized ? '启动本机引擎' : '部署本机环境')
+                                                : '去配置模型'))),
+                                icon: canRunDemo
+                                    ? CupertinoIcons.play_fill
+                                    : (!slice.isLocalHost
+                                        ? CupertinoIcons.arrow_2_circlepath
+                                        : (localNeedsStart
+                                            ? CupertinoIcons.power
+                                            : CupertinoIcons.slider_horizontal_3)),
+                                height: 38,
+                                tier: slice.glassTier,
+                                insideGlass: true,
+                                enabled: canRunDemo ||
+                                    !slice.isLocalHost ||
+                                    localNeedsStart ||
+                                    slice.isDshConnected,
+                                onTap: canRunDemo
+                                    ? () {
+                                        ctrl.startNewChat();
+                                        Navigator.of(context).popUntil((route) => route.isFirst);
+                                        unawaited(
+                                          ctrl.sendPrompt(
+                                            '请用手机操控打开计算器或时钟确认屏幕画面，操作完成后告诉我结果',
+                                          ),
+                                        );
+                                      }
+                                    : (!slice.isLocalHost
+                                        ? () => unawaited(ctrl.switchHost('local'))
+                                        : (localNeedsStart
+                                            ? () => Navigator.of(context).push(
+                                                  GrassBagPageRoute<void>(
+                                                    builder: (routeCtx) => SettingsPage(
+                                                      initialSection: SettingsSection.local,
+                                                      onOpenWebUi: () => Navigator.of(routeCtx).push(
+                                                        GrassBagPageRoute<void>(
+                                                          builder: (_) => const OfficialWebPage(),
+                                                        ),
+                                                      ),
                                                     ),
                                                   ),
-                                                ),
-                                              ),
-                                            );
-                                          }
-                                        : null)),
-                          ),
-                        ),
-                        const SizedBox(width: 9),
-                        Expanded(
-                          child: GrassBagSecondaryGlassButton(
-                            label: '预览悬浮岛',
-                            icon: CupertinoIcons.sparkles,
-                            height: 38,
-                            tier: slice.glassTier,
-                            insideGlass: true,
-                            accentForeground: true,
-                            onTap: () => unawaited(ctrl.previewPhoneOverlay(mode: 'interactive')),
-                          ),
-                        ),
-                      ],
+                                                )
+                                            : (slice.isDshConnected
+                                                ? () {
+                                                    if (widget.onOpenModelSettings != null) {
+                                                      widget.onOpenModelSettings!();
+                                                      return;
+                                                    }
+                                                    Navigator.of(context).push(
+                                                      GrassBagPageRoute<void>(
+                                                        builder: (routeCtx) => SettingsPage(
+                                                          initialSection: SettingsSection.model,
+                                                          onOpenWebUi: () =>
+                                                              Navigator.of(routeCtx).push(
+                                                            GrassBagPageRoute<void>(
+                                                              builder: (_) =>
+                                                                  const OfficialWebPage(),
+                                                            ),
+                                                          ),
+                                                        ),
+                                                      ),
+                                                    );
+                                                  }
+                                                : null))),
+                              ),
+                            ),
+                            const SizedBox(width: 9),
+                            Expanded(
+                              child: GrassBagSecondaryGlassButton(
+                                label: '预览悬浮岛',
+                                icon: CupertinoIcons.sparkles,
+                                height: 38,
+                                tier: slice.glassTier,
+                                insideGlass: true,
+                                accentForeground: true,
+                                onTap: () => unawaited(ctrl.previewPhoneOverlay(mode: 'interactive')),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
                     ),
                     if (!canRunDemo) ...[
                       const SizedBox(height: 8),
@@ -447,7 +487,9 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                         !slice.isLocalHost
                             ? '提示：当前为远程主机，切回「本机引擎」即可直接体验自然语言实操。'
                             : (!slice.isDshConnected
-                                ? '提示：等待本机 DSH 引擎连接就绪后即可直接发起实操。'
+                                ? (slice.localInitialized
+                                    ? '提示：本机 DSH 引擎未连接，点击上方按钮即可启动或查看本机环境状态。'
+                                    : '提示：请先部署并启动本机 DSH 环境后再体验自然语言实操。')
                                 : '提示：配置可用模型后即可发起自然语言手机实操。'),
                         style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
                       ),
@@ -572,18 +614,20 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                     enablePointerGlow: false,
                     haptic: true,
                     onTap: () => _showProtectedRulesSheet(context, slice.glassTier),
-                    child: GrassBagFresnelGlassSurface(
-                      isPill: true,
-                      innerWell: true,
-                      interactive: true,
-                      tintColor: t.primarySoft,
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                      child: Text(
-                        '规则详情',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: t.primary,
+                    child: GrassBagHitTarget(
+                      child: GrassBagFresnelGlassSurface(
+                        isPill: true,
+                        innerWell: true,
+                        interactive: true,
+                        tintColor: t.primarySoft,
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                        child: Text(
+                          '规则详情',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: t.primary,
+                          ),
                         ),
                       ),
                     ),
@@ -611,46 +655,58 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 },
               ),
               const SizedBox(height: 8),
-              if (polIdx == 2) ...[
-                GrassBagFresnelGlassSurface(
-                  borderRadius: 12,
-                  innerWell: true,
-                  tintColor: t.warnSoft,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.only(top: 1.5),
-                        child: Icon(
-                          CupertinoIcons.exclamationmark_triangle_fill,
-                          size: 13.5,
-                          color: t.warn,
+              AnimatedSwitcher(
+                duration: GrassBagMotion.duration(
+                  context,
+                  const Duration(milliseconds: 180),
+                ),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                child: polIdx == 2
+                    ? GrassBagFresnelGlassSurface(
+                        key: const ValueKey('policy-desc-always'),
+                        borderRadius: 12,
+                        innerWell: true,
+                        tintColor: t.warnSoft,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1.5),
+                              child: Icon(
+                                CupertinoIcons.exclamationmark_triangle_fill,
+                                size: 13.5,
+                                color: t.warn,
+                              ),
+                            ),
+                            const SizedBox(width: 7),
+                            Expanded(
+                              child: Text(
+                                '高自动化模式：日常应用将免弹窗直接执行；银行、支付、系统设置与密码框仍永久受硬安全隔离保护。',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  height: 1.38,
+                                  fontWeight: FontWeight.w500,
+                                  color: t.warn,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                      ),
-                      const SizedBox(width: 7),
-                      Expanded(
+                      )
+                    : Align(
+                        key: ValueKey('policy-desc-$polIdx'),
+                        alignment: Alignment.centerLeft,
                         child: Text(
-                          '高自动化模式：日常应用将免弹窗直接执行；银行、支付、系统设置与密码框仍永久受硬安全隔离保护。',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            height: 1.38,
-                            fontWeight: FontWeight.w500,
-                            color: t.warn,
-                          ),
+                          switch (polIdx) {
+                            0 => '每次点击或打开应用前在屏幕下方弹出液态玻璃确认卡，可单步放行或升级为「本轮允许」。',
+                            _ => '确认一次后本轮对话内流畅连续执行，但银行/支付/密码框与微信敏感操作仍强制拦截确认。',
+                          },
+                          style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
                         ),
                       ),
-                    ],
-                  ),
-                ),
-              ] else
-                Text(
-                  switch (polIdx) {
-                    0 => '每次点击或打开应用前在屏幕下方弹出液态玻璃确认卡，可单步放行或升级为「本轮允许」。',
-                    _ => '确认一次后本轮对话内流畅连续执行，但银行/支付/密码框与微信敏感操作仍强制拦截确认。',
-                  },
-                  style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
-                ),
+              ),
               const SizedBox(height: 10),
               GrassBagListTile(
                 contentPadding: EdgeInsets.zero,
@@ -760,21 +816,33 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
             GrassBagListTile(
               leading: GrassBagSquircleIcon(
                 icon: CupertinoIcons.battery_100,
-                color: perms.batteryOptIgnored ? t.ok : t.warn,
+                color: (perms.batteryOptIgnored && !perms.backgroundRestricted) ? t.ok : t.warn,
                 size: 30,
                 iconSize: 15,
-                filled: perms.batteryOptIgnored,
+                filled: perms.batteryOptIgnored && !perms.backgroundRestricted,
               ),
               title: const Text('稳定：忽略电池优化'),
               subtitle: Text(
-                perms.batteryOptIgnored ? '已允许后台保活' : '防止切换第三方 App 时后台断联或无法自动返回',
+                perms.backgroundRestricted
+                    ? '当前受系统后台限制，请设为无限制以防切应用断联'
+                    : (perms.batteryOptIgnored
+                        ? '已允许后台保活'
+                        : '防止切换第三方 App 时后台断联或无法自动返回'),
               ),
               trailing: _StatusChip(
-                label: perms.batteryOptIgnored ? '已允许' : '去设置',
-                fg: perms.batteryOptIgnored ? t.ok : t.text2,
-                bg: perms.batteryOptIgnored ? t.okSoft : t.fill1,
+                label: perms.backgroundRestricted
+                    ? '受限·去解除'
+                    : (perms.batteryOptIgnored ? '已允许' : '去设置'),
+                fg: (perms.batteryOptIgnored && !perms.backgroundRestricted) ? t.ok : t.warn,
+                bg: (perms.batteryOptIgnored && !perms.backgroundRestricted)
+                    ? t.okSoft
+                    : t.warnSoft,
               ),
-              onTap: () => native.openPermissionSettings('battery'),
+              onTap: () => native.openPermissionSettings(
+                (perms.backgroundRestricted || perms.batteryOptIgnored)
+                    ? 'oem_keepalive'
+                    : 'battery',
+              ),
             ),
             GrassBagListTile(
               leading: GrassBagSquircleIcon(

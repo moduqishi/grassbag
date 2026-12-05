@@ -20,10 +20,13 @@ const VERSION_TABLE_M = [
   [346, 26, 4, 43, 1, 44, [6, 28, 50]],
 ];
 
-// Precompute GF(256) exp/log tables with primitive polynomial 0x11d.
-const GF_EXP = new Uint8Array(512);
-const GF_LOG = new Uint8Array(256);
-{
+// Lazily precompute GF(256) exp/log tables with primitive polynomial 0x11d on first QR encode.
+let GF_EXP = null;
+let GF_LOG = null;
+function ensureGfTables() {
+  if (GF_EXP) return;
+  GF_EXP = new Uint8Array(512);
+  GF_LOG = new Uint8Array(256);
   let x = 1;
   for (let i = 0; i < 255; i++) {
     GF_EXP[i] = x;
@@ -38,6 +41,7 @@ const GF_LOG = new Uint8Array(256);
 
 function gfMul(a, b) {
   if (a === 0 || b === 0) return 0;
+  ensureGfTables();
   return GF_EXP[GF_LOG[a] + GF_LOG[b]];
 }
 
@@ -45,6 +49,7 @@ const rsGenCache = new Map();
 function rsGeneratorPoly(degree) {
   let poly = rsGenCache.get(degree);
   if (poly) return poly;
+  ensureGfTables();
   poly = [1];
   for (let i = 0; i < degree; i++) {
     const next = new Array(poly.length + 1).fill(0);

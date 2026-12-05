@@ -1,7 +1,15 @@
-import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
+import {
+  imageExtensionForMediaType,
+  normalizeImageMediaType,
+  toCanonicalImageAttachmentRef,
+} from './content-contract.js';
 import { ignoreCleanupError } from './diagnostics.js';
+
+export { imageExtensionForMediaType, normalizeImageMediaType, toCanonicalImageAttachmentRef };
 
 const zlibConstants = zlib.constants;
 function requireZstdFn(name) {
@@ -16,55 +24,9 @@ const zstdDecompressSync = (...args) => requireZstdFn('zstdDecompressSync')(...a
 
 const ZSTD_MAGIC = 0xFD2FB528;
 
-const SUPPORTED_IMAGE_MEDIA_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'image/gif',
-]);
-
-const EXT_BY_MEDIA_TYPE = {
-  'image/jpeg': 'jpg',
-  'image/png': 'png',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-};
-
 const ZSTD_CHECKSUM_OPTIONS = (zlibConstants && typeof zlibConstants.ZSTD_c_checksumFlag === 'number')
   ? { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
   : undefined;
-
-export function normalizeImageMediaType(raw) {
-  const cleaned = String(raw || '').trim().toLowerCase().split(';')[0].trim();
-  if (cleaned === 'image/jpg') return 'image/jpeg';
-  if (SUPPORTED_IMAGE_MEDIA_TYPES.has(cleaned)) return cleaned;
-  return 'image/jpeg';
-}
-
-export function imageExtensionForMediaType(mediaType) {
-  return EXT_BY_MEDIA_TYPE[normalizeImageMediaType(mediaType)] || 'jpg';
-}
-
-export function toCanonicalImageAttachmentRef(ref) {
-  if (!ref || typeof ref !== 'object' || typeof ref.attachmentId !== 'string' || !ref.attachmentId) {
-    return null;
-  }
-  const out = {
-    attachmentId: ref.attachmentId,
-    mediaType: ref.mediaType,
-    bytes: ref.bytes,
-    width: ref.width,
-    height: ref.height,
-  };
-  if (ref.name !== undefined) out.name = ref.name;
-  if (ref.originalDimensions !== undefined && ref.originalDimensions !== null) {
-    out.originalDimensions = {
-      width: ref.originalDimensions.width,
-      height: ref.originalDimensions.height,
-    };
-  }
-  return out;
-}
 
 /**
  * RFC 8878 structural scanner for DSH's concatenated multi-frame Zstandard session logs
@@ -245,11 +207,19 @@ async function repairJsonlChunk(text, filePath, { attachments, logger }) {
  * Preserves multi-frame Zstandard boundaries and checksums bit-for-bit on unaffected frames.
  */
 export async function repairSessionFile(filePath, { attachments, logger } = {}) {
-  if (!filePath || !existsSync(filePath)) {
+  if (!filePath) {
     return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
   }
+  let rawBytes;
+  try {
+    rawBytes = await readFile(filePath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
+    }
+    throw err;
+  }
   const isZstd = filePath.endsWith('.zstd');
-  const rawBytes = readFileSync(filePath);
   if (rawBytes.length === 0) {
     return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
   }
@@ -312,10 +282,10 @@ export async function repairSessionFile(filePath, { attachments, logger } = {}) 
 
   const tmpPath = `${filePath}.gbridge-repair.${process.pid}.tmp`;
   try {
-    writeFileSync(tmpPath, outBytes);
-    renameSync(tmpPath, filePath);
+    await writeFile(tmpPath, outBytes);
+    await rename(tmpPath, filePath);
   } catch (err) {
-    try { unlinkSync(tmpPath); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
+    await unlink(tmpPath).catch(ignoreCleanupError);
     throw err;
   }
 
@@ -325,21 +295,21 @@ export async function repairSessionFile(filePath, { attachments, logger } = {}) 
   return { changed: true, repairedBlocks, fallbackBlocks };
 }
 
-function collectSessionLogFiles(rootDir, maxDepth = 3) {
+async function collectSessionLogFiles(rootDir, maxDepth = 3) {
   const found = [];
-  if (!rootDir || !existsSync(rootDir)) return found;
-  const walk = (dir, depth) => {
+  if (!rootDir) return found;
+  const walk = async (dir, depth) => {
     if (depth > maxDepth) return;
     let entries;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      entries = await readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const ent of entries) {
       const full = join(dir, ent.name);
       if (ent.isDirectory()) {
-        walk(full, depth + 1);
+        await walk(full, depth + 1);
       } else if (
         ent.isFile() &&
         (ent.name === 'session.v4.jsonl.zstd' ||
@@ -350,7 +320,7 @@ function collectSessionLogFiles(rootDir, maxDepth = 3) {
       }
     }
   };
-  walk(rootDir, 0);
+  await walk(rootDir, 0);
   return found;
 }
 
@@ -380,7 +350,7 @@ export async function repairLegacyInlineImageSessions({ dshHome, attachments, lo
     return { scannedFiles: 0, filesRepaired: 0, repairedBlocks: 0, fallbackBlocks: 0, skipped: true };
   }
   const sessionsRoot = dshHome ? join(dshHome, 'sessions') : '';
-  const files = collectSessionLogFiles(sessionsRoot, 3);
+  const files = await collectSessionLogFiles(sessionsRoot, 3);
   let filesRepaired = 0;
   let repairedBlocks = 0;
   let fallbackBlocks = 0;
@@ -406,7 +376,7 @@ export async function repairLegacyInlineImageSessions({ dshHome, attachments, lo
   if (dshHome && failedFiles === 0) {
     try {
       const stamp = legacyInlineImageRepairStampPath(dshHome);
-      writeFileSync(
+      await writeFile(
         stamp,
         JSON.stringify({
           version: 1,

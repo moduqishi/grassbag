@@ -179,6 +179,10 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         (s) => (
           plugins: s.plugins,
           dynamicCount: s.dynamicCordis.length,
+          activeInstallRequestId: s.activeInstallRequestId,
+          activeInstallState: s.activeInstallState,
+          activeInstallLogCount: s.activeInstallLogs.length,
+          pendingBuildCount: s.pendingBuildPackages.length,
           tabPayload: switch (_tab) {
             0 => (s.plugins, s.sduiSurfaces, s.dshNamespaces),
             1 => (
@@ -189,10 +193,6 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                 s.activeMarketIndexUrl,
                 s.marketCategories,
                 s.marketNextOffset,
-                s.activeInstallRequestId,
-                s.activeInstallState,
-                s.activeInstallLogs.length,
-                s.pendingBuildPackages.length,
               ),
             _ => s.dynamicCordis,
           },
@@ -218,9 +218,10 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
     return GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
+        body: GrassBagScrollProgressHost(
+          builder: (context, scrollProgress) => Stack(
+            children: [
+              Positioned.fill(
               child: Center(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: isWide ? 740 : double.infinity),
@@ -318,6 +319,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                     ? '$enabledCount 已启用 · $uiPluginCount 个带界面'
                     : '$enabledCount 个已启用',
                 tier: state.glassTier,
+                scrollProgressListenable: scrollProgress,
                 onBack: () => Navigator.of(context).pop(),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -364,6 +366,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
             ),
             const GrassBagToastOverlay(bottomOffset: 28),
           ],
+        ),
         ),
       ),
     );
@@ -423,41 +426,20 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         ],
 
         // 3. Search & filter chips
-        GrassBagCard(
-          borderRadius: 14,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-          child: Row(
-            children: [
-              Icon(CupertinoIcons.search, size: 16, color: t.text3),
-              const SizedBox(width: 8),
-              Expanded(
-                child: TextField(
-                  controller: _installedSearchCtrl,
-                  onChanged: (v) {
-                    _filterTimer?.cancel();
-                    _filterTimer = Timer(const Duration(milliseconds: 120), () {
-                      if (mounted) setState(() => _installedQuery = v);
-                    });
-                  },
-                  style: TextStyle(fontSize: 14, color: t.text),
-                  decoration: InputDecoration(
-                    hintText: '搜索已安装插件、包名或说明…',
-                    hintStyle: TextStyle(color: t.text3, fontSize: 14),
-                    border: InputBorder.none,
-                    isDense: true,
-                  ),
-                ),
-              ),
-              if (_installedQuery.isNotEmpty)
-                GestureDetector(
-                  onTap: () {
-                    _installedSearchCtrl.clear();
-                    setState(() => _installedQuery = '');
-                  },
-                  child: Icon(CupertinoIcons.clear_circled_solid, size: 17, color: t.text3),
-                ),
-            ],
-          ),
+        GrassBagGlassSearchBar(
+          controller: _installedSearchCtrl,
+          tier: state.glassTier,
+          placeholder: '搜索已安装插件、包名或说明…',
+          onChanged: (v) {
+            _filterTimer?.cancel();
+            if (v.isEmpty) {
+              setState(() => _installedQuery = '');
+              return;
+            }
+            _filterTimer = Timer(const Duration(milliseconds: 120), () {
+              if (mounted) setState(() => _installedQuery = v);
+            });
+          },
         ),
         const SizedBox(height: 10),
         SingleChildScrollView(
@@ -559,7 +541,9 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                     onTap: () => setState(() => _showMoreOptional = !_showMoreOptional),
                   ),
                   GrassBagSmoothDisclosure(
-                    expanded: _showMoreOptional,
+                    expanded: _showMoreOptional ||
+                        _installedQuery.trim().isNotEmpty ||
+                        _installedFilter != 'all',
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -596,11 +580,15 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
             children: [
               Icon(CupertinoIcons.macwindow, size: 14, color: t.primary),
               const SizedBox(width: 6),
-              Text(
-                '有界面的插件 · 一键打开交互面板',
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text2),
+              Expanded(
+                child: Text(
+                  '有界面的插件 · 一键打开交互面板',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text2),
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               GestureDetector(
                 onTap: () => Navigator.of(context).push(
                   GrassBagPageRoute<void>(
@@ -960,45 +948,22 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
             Row(
               children: [
                 Expanded(
-                  child: GrassBagCard(
-                    borderRadius: 14,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-                    child: Row(
-                      children: [
-                        Icon(CupertinoIcons.search, size: 16, color: t.text3),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: TextField(
-                            controller: _marketSearchCtrl,
-                            textInputAction: TextInputAction.search,
-                            onSubmitted: (v) => unawaited(_runMarketSearch(v)),
-                            onChanged: (v) {
-                              setState(() => _marketQuery = v);
-                              _searchTimer?.cancel();
-                              _searchTimer = Timer(const Duration(milliseconds: 380), () {
-                                if (mounted) unawaited(_runMarketSearch(v));
-                              });
-                            },
-                            style: TextStyle(fontSize: 14, color: t.text),
-                            decoration: InputDecoration(
-                              hintText: '搜索插件市场（关键词、作者或包名）…',
-                              hintStyle: TextStyle(color: t.text3, fontSize: 14),
-                              border: InputBorder.none,
-                              isDense: true,
-                            ),
-                          ),
-                        ),
-                        if (_marketQuery.isNotEmpty)
-                          GestureDetector(
-                            onTap: () {
-                              _marketSearchCtrl.clear();
-                              setState(() => _marketQuery = '');
-                              unawaited(_runMarketSearch(''));
-                            },
-                            child: Icon(CupertinoIcons.clear_circled_solid, size: 17, color: t.text3),
-                          ),
-                      ],
-                    ),
+                  child: GrassBagGlassSearchBar(
+                    controller: _marketSearchCtrl,
+                    tier: state.glassTier,
+                    placeholder: '搜索插件市场（关键词、作者或包名）…',
+                    onSubmitted: (v) => unawaited(_runMarketSearch(v)),
+                    onChanged: (v) {
+                      setState(() => _marketQuery = v);
+                      _searchTimer?.cancel();
+                      if (v.isEmpty) {
+                        unawaited(_runMarketSearch(''));
+                        return;
+                      }
+                      _searchTimer = Timer(const Duration(milliseconds: 380), () {
+                        if (mounted) unawaited(_runMarketSearch(v));
+                      });
+                    },
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -1073,10 +1038,10 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         ),
       ),
       if (state.searchingMarket && state.marketPlugins.isEmpty)
-        const SliverToBoxAdapter(
+        SliverToBoxAdapter(
           child: Padding(
-            padding: EdgeInsets.symmetric(vertical: 40),
-            child: Center(child: CupertinoActivityIndicator()),
+            padding: const EdgeInsets.symmetric(vertical: 40),
+            child: Center(child: GrassBagActivityIndicator(radius: 10, color: t.primary)),
           ),
         )
       else if (state.marketPlugins.isEmpty)
@@ -1188,10 +1153,10 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                 ),
                 const SizedBox(width: 8),
                 if (item.installing)
-                  const SizedBox(
+                  SizedBox(
                     width: 24,
                     height: 24,
-                    child: CupertinoActivityIndicator(),
+                    child: Center(child: GrassBagActivityIndicator(radius: 8, color: t.primary)),
                   )
                 else if (canUpdate)
                   GrassBagPrimaryGlassButton(
@@ -1333,7 +1298,11 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
           Row(
             children: [
               if (running)
-                const SizedBox(width: 16, height: 16, child: CupertinoActivityIndicator(radius: 8))
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: Center(child: GrassBagActivityIndicator(radius: 7.5, color: t.primary)),
+                )
               else
                 Icon(
                   failed || needsBuild
@@ -1365,11 +1334,19 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                   onTap: () => unawaited(ctrl.cancelActivePluginInstall()),
                 )
               else
-                CupertinoButton(
-                  padding: EdgeInsets.zero,
-                  minimumSize: const Size(24, 24),
-                  onPressed: ctrl.clearActivePluginInstall,
-                  child: Text('收起', style: TextStyle(fontSize: 12, color: t.text3)),
+                Semantics(
+                  button: true,
+                  label: '收起安装日志',
+                  child: GrassBagSpringTap(
+                    haptic: true,
+                    enablePointerGlow: false,
+                    onTap: ctrl.clearActivePluginInstall,
+                    child: GrassBagHitTarget(
+                      minWidth: 44,
+                      minHeight: 44,
+                      child: Text('收起', style: TextStyle(fontSize: 12.5, color: t.text3)),
+                    ),
+                  ),
                 ),
             ],
           ),
@@ -1387,6 +1364,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                 reverse: true,
                 child: SelectableText(
                   state.activeInstallLogs.join('\n'),
+                  contextMenuBuilder: buildGrassBagEditableContextMenu,
                   style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: t.text2, height: 1.4),
                 ),
               ),
@@ -1661,7 +1639,8 @@ class _CustomInstallPluginBodyState extends ConsumerState<_CustomInstallPluginBo
         );
     if (!mounted) return;
     setState(() => _installing = false);
-    if (ok) Navigator.of(context).pop();
+    final needsApproval = ref.read(appProvider).pendingBuildPackages.isNotEmpty;
+    if (ok || needsApproval) Navigator.of(context).pop();
   }
 
   @override
@@ -1924,9 +1903,9 @@ class _MarketPluginDetailSheetBodyState extends ConsumerState<_MarketPluginDetai
         Divider(height: 0.6, color: t.sep),
         const SizedBox(height: 12),
         if (_loading)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 28),
-            child: Center(child: CupertinoActivityIndicator()),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 28),
+            child: Center(child: GrassBagActivityIndicator(radius: 10, color: t.primary)),
           )
         else if (_detail != null && _detail!.hasMarkdown)
           PluginReadmeMarkdownView(markdown: _detail!.markdown)
@@ -2058,11 +2037,19 @@ class _MarketIndexesSheetBodyState extends ConsumerState<_MarketIndexesSheetBody
                       style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text),
                     ),
                   ),
-                  CupertinoButton(
-                    padding: EdgeInsets.zero,
-                    minimumSize: const Size(28, 28),
-                    onPressed: () => setState(() => _urls.removeAt(i)),
-                    child: Icon(CupertinoIcons.minus_circle_fill, size: 18, color: t.err),
+                  Semantics(
+                    button: true,
+                    label: '移除索引源',
+                    child: GrassBagSpringTap(
+                      haptic: true,
+                      enablePointerGlow: false,
+                      onTap: () => setState(() => _urls.removeAt(i)),
+                      child: GrassBagHitTarget(
+                        minWidth: 44,
+                        minHeight: 44,
+                        child: Icon(CupertinoIcons.minus_circle_fill, size: 19, color: t.err),
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -2110,9 +2097,9 @@ class _PluginInventorySheetBodyState extends ConsumerState<_PluginInventorySheet
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     if (_loading) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 36),
-        child: Center(child: CupertinoActivityIndicator()),
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 36),
+        child: Center(child: GrassBagActivityIndicator(radius: 10, color: t.primary)),
       );
     }
     if (_items.isEmpty) {

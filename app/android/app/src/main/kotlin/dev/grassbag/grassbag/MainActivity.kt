@@ -120,7 +120,7 @@ class MainActivity : FlutterActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applySavedLaunchSurfaceTheme()
-        PhoneOverlayController.getInstance(applicationContext).onConfigurationChanged()
+        PhoneOverlayController.peekInstance()?.onConfigurationChanged()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {

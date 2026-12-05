@@ -89,6 +89,7 @@ class GbridgeStreamClient {
   Stream<ConnectionPhase> get phases => _phaseController.stream;
   Stream<WelcomeInfo> get welcomes => _welcomeController.stream;
   ConnectionPhase get phase => ConnectionPhase.disconnected;
+  WelcomeInfo? get lastWelcome => null;
   int get lastSeq => 0;
 
   void attachVanillaMux(VanillaDshMuxEngine? engine) {}

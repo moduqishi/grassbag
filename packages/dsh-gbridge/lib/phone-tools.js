@@ -3,9 +3,10 @@ import { existsSync } from 'node:fs';
 import {
   imageExtensionForMediaType,
   normalizeImageMediaType,
+  sanitizeToolContentBlocks,
   toCanonicalImageAttachmentRef,
-} from './session-image-repair.js';
-import { sanitizeToolContentBlocks, validateToolContentBlock } from './content-contract.js';
+  validateToolContentBlock,
+} from './content-contract.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 
 const PHONE_TOOL_DEFS = [
@@ -205,6 +206,13 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
   let lastReportedTurns = 0;
   let lastReportedJobs = 0;
 
+  // Cancel any deferred `active: false` keepalive release scheduled by a previous instance during Cordis reload!
+  const pendingDisposeMap = globalThis[Symbol.for('grassbag.phone.disposeRelease')];
+  if (pendingDisposeMap?.has?.(socketPath)) {
+    clearTimeout(pendingDisposeMap.get(socketPath));
+    pendingDisposeMap.delete(socketPath);
+  }
+
   const isTerminalJobStatus = (rawStatus) => {
     const s = String(rawStatus || '').trim().toLowerCase();
     return s === 'completed' ||
@@ -251,8 +259,9 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
             trackedActiveJobs.delete(jid);
           }
         }
-        // Reconcile any tracked job IDs removed from the live service registry as finished.
-        if (typeof jobsSvc?.list === 'function' && seenFromService.size > 0) {
+        // Reconcile any tracked job IDs removed from the live service registry as finished
+        // (including when `jobsSvc.list()` returns `[]` after the final running job completes!).
+        if (typeof jobsSvc?.list === 'function') {
           for (const tracked of [...trackedActiveJobs]) {
             if (!seenFromService.has(tracked)) {
               trackedActiveJobs.delete(tracked);
@@ -281,7 +290,10 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
     }
   };
 
+  let keepaliveRetryTimer = null;
+  let phoneStateDisposed = false;
   const syncKeepaliveState = (reason = '', { force = false } = {}) => {
+    if (phoneStateDisposed) return false;
     const activeTurns = activeTurnBySession.size;
     const activeJobs = countActiveJobs();
     const active = activeTurns > 0 || activeJobs > 0;
@@ -292,58 +304,128 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
     if (!force && !changed) return false;
     // On heartbeat ticks when nothing is active anymore, still emit once if previously active to release locks.
     if (!active && !lastReportedActive && !changed) return false;
-    lastReportedActive = active;
-    lastReportedTurns = activeTurns;
-    lastReportedJobs = activeJobs;
+    if (keepaliveRetryTimer) {
+      clearTimeout(keepaliveRetryTimer);
+      keepaliveRetryTimer = null;
+    }
     callDaemon('/v1/keepalive', {
       active,
       activeTurns,
       activeJobs,
       ...(reason ? { reason } : {}),
-    }, undefined, 8_000).catch(() => {});
+    }, undefined, 8_000)
+      .then(() => {
+        // Commit reported state strictly AFTER Android PhoneControlDaemon acknowledges it!
+        lastReportedActive = active;
+        lastReportedTurns = activeTurns;
+        lastReportedJobs = activeJobs;
+      })
+      .catch((err) => {
+        logSuppressed(logger, 'phone-tools', err, { level: 'debug', detail: `keepalive sync (${reason || 'state'}) failed, retrying` });
+        if (!phoneStateDisposed && !keepaliveRetryTimer) {
+          keepaliveRetryTimer = setTimeout(() => {
+            keepaliveRetryTimer = null;
+            syncKeepaliveState('retry', { force: true });
+          }, 2_000);
+          keepaliveRetryTimer.unref?.();
+        }
+      });
     return true;
   };
 
-  const callDaemon = (path, payload, signal, timeoutMs = 195_000) => new Promise((resolve, reject) => {
+  const IDEMPOTENT_DAEMON_PATHS = new Set([
+    '/v1/keepalive',
+    '/v1/turn-end',
+    '/v1/status',
+    '/v1/screenshot',
+    '/v1/ui-tree',
+    '/v1/apps',
+  ]);
+
+  const callDaemonOnce = (path, payload, signal, timeoutMs = 195_000) => new Promise((resolve, reject) => {
     const body = JSON.stringify(payload);
+    let settled = false;
+    const finishOk = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     const req = httpRequest({
       socketPath,
       path,
       method: 'POST',
+      agent: false, // PhoneControlDaemon is strictly one-shot `Connection: close`; never reuse globalAgent sockets!
       timeout: timeoutMs,
       headers: {
         'content-type': 'application/json',
         'content-length': Buffer.byteLength(body),
+        connection: 'close',
         authorization: `Bearer ${token}`,
       },
       signal,
     }, (res) => {
       const chunks = [];
-      res.on('error', reject);
+      res.on('error', finishErr);
       res.on('data', (c) => chunks.push(c));
+      res.on('close', () => {
+        if (!settled && !res.complete) {
+          const err = new Error('phone_daemon_aborted');
+          err.code = 'ECONNRESET';
+          finishErr(err);
+        }
+      });
       res.on('end', () => {
         const text = Buffer.concat(chunks).toString('utf8');
         try {
           const json = text ? JSON.parse(text) : {};
-          if (res.statusCode >= 200 && res.statusCode < 300) resolve(json);
+          if (res.statusCode >= 200 && res.statusCode < 300) finishOk(json);
           else if (res.statusCode === 403 && json && typeof json === 'object') {
             // Return structured SafetyGate block/cancel response cleanly to the model
             // instead of throwing an unhandled error or deadlocking DSH approval!
-            resolve(json);
+            finishOk(json);
           } else {
-            reject(new Error(json?.reason || json?.error?.message || `phone daemon HTTP ${res.statusCode}`));
+            finishErr(new Error(json?.reason || json?.error?.message || `phone daemon HTTP ${res.statusCode}`));
           }
         } catch {
-          reject(new Error(`phone daemon returned non-JSON HTTP ${res.statusCode}`));
+          finishErr(new Error(`phone daemon returned non-JSON HTTP ${res.statusCode}`));
         }
       });
     });
     req.on('timeout', () => {
       req.destroy(new Error('phone_daemon_timeout'));
     });
-    req.on('error', reject);
+    req.on('error', finishErr);
     req.end(body);
   });
+
+  const callDaemon = async (path, payload, signal, timeoutMs = 195_000) => {
+    const retryDelays = [80, 200, 500];
+    const isIdempotent = IDEMPOTENT_DAEMON_PATHS.has(path);
+    let lastErr;
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
+        return await callDaemonOnce(path, payload, signal, timeoutMs);
+      } catch (err) {
+        lastErr = err;
+        if (signal?.aborted || attempt >= retryDelays.length) throw err;
+        const code = String(err?.code || '').toUpperCase();
+        // ENOENT / ECONNREFUSED always happen before the daemon receives the request (safe for any path).
+        const preDeliveryRetry = code === 'ENOENT' || code === 'ECONNREFUSED';
+        const idempotentReset = isIdempotent && (code === 'ECONNRESET' || code === 'EPIPE');
+        if (!preDeliveryRetry && !idempotentReset) throw err;
+        await new Promise((r) => {
+          const t = setTimeout(r, retryDelays[attempt]);
+          t.unref?.();
+        });
+      }
+    }
+    throw lastErr;
+  };
 
   const resolveSessionPermissionPreset = (execCtx) => {
     try {
@@ -615,22 +697,40 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
     notifyJobState,
     syncKeepalive: syncKeepaliveState,
     dispose() {
+      phoneStateDisposed = true;
       if (keepaliveTimer) {
         clearInterval(keepaliveTimer);
         keepaliveTimer = null;
       }
+      if (keepaliveRetryTimer) {
+        clearTimeout(keepaliveRetryTimer);
+        keepaliveRetryTimer = null;
+      }
+      const hadActive = lastReportedActive;
       activeTurnBySession.clear();
       trackedActiveJobs.clear();
-      if (lastReportedActive) {
-        lastReportedActive = false;
-        lastReportedTurns = 0;
-        lastReportedJobs = 0;
-        callDaemon('/v1/keepalive', {
-          active: false,
-          activeTurns: 0,
-          activeJobs: 0,
-          reason: 'dispose',
-        }, undefined, 8_000).catch(() => {});
+      lastReportedActive = false;
+      lastReportedTurns = 0;
+      lastReportedJobs = 0;
+      if (hadActive) {
+        // Delay sending `active: false` briefly so a Cordis hot-reload doesn't kill Android
+        // WakeLock/WifiLock mid-turn; if a fresh `mountPhoneTools` mounts within 3s, it cancels this!
+        const pendingMap = (globalThis[Symbol.for('grassbag.phone.disposeRelease')] ??= new Map());
+        const prevTimer = pendingMap.get(socketPath);
+        if (prevTimer) clearTimeout(prevTimer);
+        const timer = setTimeout(() => {
+          pendingMap.delete(socketPath);
+          callDaemon('/v1/keepalive', {
+            active: false,
+            activeTurns: 0,
+            activeJobs: 0,
+            reason: 'dispose',
+          }, undefined, 8_000).catch((err) => {
+            logSuppressed(logger, 'phone-tools', err, { level: 'debug', detail: 'deferred dispose keepalive release failed' });
+          });
+        }, 3_000);
+        timer.unref?.();
+        pendingMap.set(socketPath, timer);
       }
       phoneActiveSessions.clear();
       for (const fn of disposers) {

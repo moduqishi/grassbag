@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { registerMetaDomain } from '../lib/domains/meta.js';
 import { registerSystemDomain } from '../lib/domains/system.js';
+import { registerWorkspaceDomain } from '../lib/domains/workspace.js';
 
 function createMiniRouter() {
   const routes = [];
@@ -216,4 +217,171 @@ test('GET /bootstrap never stalls on slow public-internet session/modelCatalog a
     if (prevBudget === undefined) delete process.env.GBRIDGE_BOOTSTRAP_MODELS_BUDGET_MS;
     else process.env.GBRIDGE_BOOTSTRAP_MODELS_BUDGET_MS = prevBudget;
   }
+});
+
+test('GET /bootstrap SWR serves warm cached models fast, suppresses unchanged models.changed, and publishes on real diff', async () => {
+  const prevHome = process.env.DSH_HOME;
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gbridge-swr-models-'));
+  process.env.DSH_HOME = tmpHome;
+  try {
+    // Seed populated disk cache as produced by a previous session
+    const cachedModels = {
+      v: 1,
+      savedAt: Date.now(),
+      catalog: {
+        groups: [{ id: 'deepseek-official', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek' }] }],
+      },
+      providers: [],
+      configurable: [],
+    };
+    fs.writeFileSync(path.join(tmpHome, '.gbridge-models-cache.json'), JSON.stringify(cachedModels));
+
+    const router = createMiniRouter();
+    let resolveLiveModels = null;
+    const published = [];
+    const gateway = {
+      has: (ep) => ['session/list', 'session/modelCatalog', 'account/getState'].includes(ep),
+      listEndpoints: () => ['session/list', 'session/modelCatalog', 'account/getState'],
+      call: async (ep) => {
+        if (ep === 'session/list') return [{ sessionId: 's1', title: 'Warm', cwd: '/root/workspace' }];
+        if (ep === 'account/getState') return { phase: 'signed-in' };
+        if (ep === 'session/modelCatalog') {
+          return new Promise((resolve) => { resolveLiveModels = resolve; });
+        }
+        return [];
+      },
+    };
+    const ctx = { get: () => undefined, logger: { debug() {}, warn() {} } };
+    const hub = {
+      clients: new Set(),
+      pendingInteractions: new Map(),
+      upstreamStreams: new Map(),
+      publish(ch, ev, data) { published.push({ ch, ev, data }); },
+    };
+    const sdui = { register() {}, listSurfaces: () => [] };
+    registerMetaDomain(router, {
+      ctx,
+      gateway,
+      hub,
+      sdui,
+      bridgeVersion: '0.2.0',
+      bootId: 'boot-swr-1',
+      phoneState: { active: true },
+      isLocalAndroid: true,
+    });
+
+    const route = router.find('GET', '/bootstrap');
+    const t0 = Date.now();
+    const res1 = createFakeRes();
+    await route.handler({}, res1, { searchParams: new URLSearchParams(), peer: null, mode: 'uds' });
+    const elapsed1 = Date.now() - t0;
+
+    assert.equal(res1.statusCode, 200);
+    assert.ok(elapsed1 < 250, `expected SWR /bootstrap to return in ~20ms, took ${elapsed1}ms`);
+    const body1 = JSON.parse(res1.body);
+    assert.equal(body1.modelsOk, true);
+    assert.notEqual(body1.modelsDeferred, true);
+    assert.equal(body1.models?.catalog?.groups?.[0]?.id, 'deepseek-official');
+
+    // Live refresh resolves with identical catalog -> must NOT spam `models.changed`!
+    resolveLiveModels({
+      groups: [{ id: 'deepseek-official', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek' }] }],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(published.filter((p) => p.ev === 'models.changed').length, 0);
+
+    // Second /bootstrap where live refresh actually adds a new model -> MUST publish `models.changed`!
+    resolveLiveModels = null;
+    const res2 = createFakeRes();
+    await route.handler({}, res2, { searchParams: new URLSearchParams(), peer: null, mode: 'uds' });
+    assert.equal(res2.statusCode, 200);
+    resolveLiveModels({
+      groups: [{
+        id: 'deepseek-official',
+        name: 'DeepSeek',
+        models: [
+          { id: 'deepseek-chat', name: 'DeepSeek' },
+          { id: 'deepseek-reasoner', name: 'DeepSeek R1' },
+        ],
+      }],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(published.filter((p) => p.ev === 'models.changed').length, 1);
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevHome;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('GET /plugins/client-modules awaits async client-UI enrichment without TypeError', async () => {
+  const router = createMiniRouter();
+  const gateway = {
+    has: (ep) => ep === 'pluginManager/listBundles',
+    call: async (ep) => {
+      if (ep === 'pluginManager/listBundles') {
+        return [
+          { name: '@deepseek-ai/dsh-demo-ui', enabled: true, official: true, meta: { title: 'Demo UI' } },
+        ];
+      }
+      return [];
+    },
+  };
+  const sdui = {
+    listSurfaces: () => [{ id: 'demo.surface', pluginName: '@deepseek-ai/dsh-demo-ui' }],
+  };
+  registerSystemDomain(router, {
+    ctx: { get: () => undefined },
+    gateway,
+    sdui,
+    isLocalAndroid: true,
+  });
+
+  const route = router.find('GET', '/plugins/client-modules');
+  assert.ok(route);
+  const res = createFakeRes();
+  await route.handler({}, res, { searchParams: new URLSearchParams(), peer: null });
+  assert.equal(res.statusCode, 200);
+  const body = JSON.parse(res.body);
+  assert.equal(body.v, 1);
+  assert.ok(Array.isArray(body.plugins));
+  assert.equal(body.plugins.length, 1);
+  assert.equal(body.plugins[0].name, '@deepseek-ai/dsh-demo-ui');
+  assert.deepEqual(body.plugins[0].sduiViewIds, ['demo.surface']);
+});
+
+test('GET /jobs cold-boot fast-path returns [] immediately when 0 live agents exist without waking dormant sessions', async () => {
+  const router = createMiniRouter();
+  const rpcCalls = [];
+  const gateway = {
+    has: (ep) => ep === 'job/list' || ep === 'session/list',
+    call: async (ep) => {
+      rpcCalls.push(ep);
+      return [{ sessionId: 'dormant-1' }];
+    },
+    openStream: async function* (ep) {
+      rpcCalls.push(`stream:${ep}`);
+      yield { jobs: [] };
+    },
+  };
+  const ctx = {
+    get: (name) => {
+      // Simulate live `agents` registry with 0 active in-memory sessions on cold boot
+      if (name === 'agents') return new Map();
+      return undefined;
+    },
+  };
+  registerWorkspaceDomain(router, { ctx, gateway, isLocalAndroid: true });
+
+  const route = router.find('GET', '/jobs');
+  assert.ok(route);
+  const res = createFakeRes();
+  await route.handler({}, res, { searchParams: new URLSearchParams(), peer: null });
+  assert.equal(res.statusCode, 200);
+  const body = JSON.parse(res.body);
+  assert.deepEqual(body.jobs, []);
+  assert.deepEqual(rpcCalls, [], 'cold-boot GET /jobs must not wake dormant sessions via session/list or job/list');
 });

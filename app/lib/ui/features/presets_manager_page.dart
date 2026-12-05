@@ -77,13 +77,16 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
     final bundledPresets = filtered.where((p) => p.bundled).toList(growable: false);
     final otherPresets = filtered.where((p) => !p.isLocal || p.bundled).toList(growable: false);
     final hasPendingRestart = slice.presets.any((p) => p.pendingRestart);
+    final connected = slice.connectionPhase == ConnectionPhase.connected;
+    final isDirectMode = slice.isDirectMode;
 
     return GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
+        body: GrassBagScrollProgressHost(
+          builder: (context, scrollProgress) => Stack(
+            children: [
+              Positioned.fill(
               child: Center(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: isWide ? 720 : double.infinity),
@@ -154,36 +157,11 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
 
                               // Search box when >= 4 presets
                               if (slice.presets.length >= 4) ...[
-                                GrassBagCard(
-                                  borderRadius: 14,
-                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-                                  child: Row(
-                                    children: [
-                                      Icon(CupertinoIcons.search, size: 16, color: t.text3),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: TextField(
-                                          controller: _searchCtrl,
-                                          onChanged: (v) => setState(() => _query = v),
-                                          style: TextStyle(fontSize: 14, color: t.text),
-                                          decoration: InputDecoration(
-                                            hintText: '筛选预设名称、ID 或描述…',
-                                            hintStyle: TextStyle(color: t.text3, fontSize: 14),
-                                            border: InputBorder.none,
-                                            isDense: true,
-                                          ),
-                                        ),
-                                      ),
-                                      if (_query.isNotEmpty)
-                                        GestureDetector(
-                                          onTap: () {
-                                            _searchCtrl.clear();
-                                            setState(() => _query = '');
-                                          },
-                                          child: Icon(CupertinoIcons.clear_circled_solid, size: 17, color: t.text3),
-                                        ),
-                                    ],
-                                  ),
+                                GrassBagGlassSearchBar(
+                                  controller: _searchCtrl,
+                                  tier: slice.glassTier,
+                                  placeholder: '筛选预设名称、ID 或描述…',
+                                  onChanged: (v) => setState(() => _query = v),
                                 ),
                                 const SizedBox(height: 14),
                               ],
@@ -197,18 +175,48 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                 dividerIndent: 60,
                                 children: localPresets.isEmpty
                                     ? [
-                                        GrassBagListTile(
-                                          leading: GrassBagSquircleIcon(
-                                            icon: CupertinoIcons.tray_arrow_down_fill,
-                                            color: t.primary,
-                                            size: 34,
-                                            iconSize: 16,
+                                        if (_query.trim().isNotEmpty)
+                                          GrassBagListTile(
+                                            leading: GrassBagSquircleIcon(
+                                              icon: CupertinoIcons.search,
+                                              color: t.text3,
+                                              size: 34,
+                                              iconSize: 16,
+                                            ),
+                                            title: Text(
+                                              '未找到包含「${_query.trim()}」的本地预设',
+                                              style: TextStyle(fontWeight: FontWeight.w600, color: t.text2),
+                                            ),
+                                            subtitle: const Text('轻点清除搜索条件'),
+                                            onTap: () {
+                                              _searchCtrl.clear();
+                                              setState(() => _query = '');
+                                            },
+                                          )
+                                        else
+                                          GrassBagListTile(
+                                            leading: GrassBagSquircleIcon(
+                                              icon: CupertinoIcons.tray_arrow_down_fill,
+                                              color: t.primary,
+                                              size: 34,
+                                              iconSize: 16,
+                                            ),
+                                            title: Text('还没有本地预设', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                                            subtitle: const Text('点击导入本地 .zip / .yml / .md 预设包或新建自定义预设'),
+                                            showChevron: true,
+                                            onTap: () {
+                                              if (!connected || isDirectMode) {
+                                                ctrl.showToast(
+                                                  !connected
+                                                      ? '请先连接到主机后再导入本地预设'
+                                                      : '直连模式暂不支持导入预设，请安装连接助手',
+                                                  tone: ToastTone.warn,
+                                                );
+                                                return;
+                                              }
+                                              showImportPresetSheet(context, ref);
+                                            },
                                           ),
-                                          title: Text('还没有本地预设', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-                                          subtitle: const Text('点击导入本地 .zip / .yml / .md 预设包或新建自定义预设'),
-                                          showChevron: true,
-                                          onTap: () => showImportPresetSheet(context, ref),
-                                        ),
                                       ]
                                     : [
                                         for (final p in localPresets)
@@ -263,6 +271,7 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                     ? '${slice.presets.length} 个预设 · ${localPresets.length} 个本地'
                     : '${slice.presets.length} 个预设 · ${localPresets.length} 个本地 · ${bundledPresets.length} 个内置',
                 tier: slice.glassTier,
+                scrollProgressListenable: scrollProgress,
                 onBack: () => Navigator.of(context).pop(),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -272,7 +281,18 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                       tooltip: '导入本地预设',
                       tier: slice.glassTier,
                       useOwnLayer: false,
-                      onTap: () => showImportPresetSheet(context, ref),
+                      onTap: () {
+                        if (!connected || isDirectMode) {
+                          ctrl.showToast(
+                            !connected
+                                ? '请先连接到主机后再导入本地预设'
+                                : '直连模式暂不支持导入预设，请安装连接助手',
+                            tone: ToastTone.warn,
+                          );
+                          return;
+                        }
+                        showImportPresetSheet(context, ref);
+                      },
                     ),
                     const SizedBox(width: 8),
                     GrassBagGlassCircleButton(
@@ -280,7 +300,18 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                       tooltip: '新建本地预设',
                       tier: slice.glassTier,
                       useOwnLayer: false,
-                      onTap: () => showEditLocalPresetSheet(context, ref),
+                      onTap: () {
+                        if (!connected || isDirectMode) {
+                          ctrl.showToast(
+                            !connected
+                                ? '请先连接到主机后再新建本地预设'
+                                : '直连模式暂不支持新建预设，请安装连接助手',
+                            tone: ToastTone.warn,
+                          );
+                          return;
+                        }
+                        showEditLocalPresetSheet(context, ref);
+                      },
                     ),
                   ],
                 ),
@@ -288,6 +319,7 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
             ),
             const GrassBagToastOverlay(bottomOffset: 28),
           ],
+        ),
         ),
       ),
     );
@@ -599,9 +631,9 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
     final d = _detail;
 
     if (_loading) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 48),
-        child: Center(child: CupertinoActivityIndicator()),
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 48),
+        child: Center(child: GrassBagActivityIndicator(radius: 10, color: t.primary)),
       );
     }
 
@@ -772,14 +804,25 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                 style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: t.text),
               ),
               const Spacer(),
-              CupertinoButton(
-                padding: EdgeInsets.zero,
-                minimumSize: const Size(24, 24),
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: persona));
-                  ctrl.showToast('已复制人设提示词');
-                },
-                child: Text('复制', style: TextStyle(fontSize: 12.5, color: t.primary)),
+              Semantics(
+                button: true,
+                label: '复制人设提示词',
+                child: GrassBagSpringTap(
+                  haptic: true,
+                  enablePointerGlow: false,
+                  onTap: () {
+                    Clipboard.setData(ClipboardData(text: persona));
+                    ctrl.showToast('已复制人设提示词');
+                  },
+                  child: GrassBagHitTarget(
+                    minWidth: 44,
+                    minHeight: 40,
+                    child: Text(
+                      '复制',
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.primary),
+                    ),
+                  ),
+                ),
               ),
             ],
           ),
@@ -795,6 +838,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
             child: SingleChildScrollView(
               child: SelectableText(
                 persona,
+                contextMenuBuilder: buildGrassBagEditableContextMenu,
                 style: TextStyle(fontSize: 12.5, color: t.text, height: 1.45),
               ),
             ),
@@ -839,33 +883,53 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
         if (yaml.trim().isNotEmpty) ...[
           Row(
             children: [
-              GestureDetector(
+              GrassBagSpringTap(
+                haptic: true,
+                enablePointerGlow: false,
                 onTap: () => setState(() => _showYaml = !_showYaml),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      _showYaml ? CupertinoIcons.chevron_down : CupertinoIcons.chevron_right,
-                      size: 14,
-                      color: t.text2,
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      '原始 YAML 配置 (${yaml.split('\n').length} 行)',
-                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: t.text),
-                    ),
-                  ],
+                child: GrassBagHitTarget(
+                  minHeight: 40,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      AnimatedRotation(
+                        turns: _showYaml ? 0.25 : 0.0,
+                        duration: GrassBagMotion.duration(context, GrassBagMotion.disclosureDuration),
+                        curve: Curves.easeOutCubic,
+                        child: Icon(
+                          CupertinoIcons.chevron_right,
+                          size: 14,
+                          color: t.text2,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '原始 YAML 配置 (${yaml.split('\n').length} 行)',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: t.text),
+                      ),
+                    ],
+                  ),
                 ),
               ),
               const Spacer(),
-              CupertinoButton(
-                padding: EdgeInsets.zero,
-                minimumSize: const Size(24, 24),
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: yaml));
-                  ctrl.showToast('已复制预设 YAML');
-                },
-                child: Text('复制 YAML', style: TextStyle(fontSize: 12.5, color: t.primary)),
+              Semantics(
+                button: true,
+                label: '复制 YAML',
+                child: GrassBagSpringTap(
+                  haptic: true,
+                  enablePointerGlow: false,
+                  onTap: () {
+                    Clipboard.setData(ClipboardData(text: yaml));
+                    ctrl.showToast('已复制预设 YAML');
+                  },
+                  child: GrassBagHitTarget(
+                    minHeight: 40,
+                    child: Text(
+                      '复制 YAML',
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.primary),
+                    ),
+                  ),
+                ),
               ),
             ],
           ),
@@ -884,6 +948,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                 child: SingleChildScrollView(
                   child: SelectableText(
                     yaml,
+                    contextMenuBuilder: buildGrassBagEditableContextMenu,
                     style: TextStyle(
                       fontFamily: 'monospace',
                       fontSize: 11.5,
@@ -903,18 +968,31 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
 
 /// Modal sheet for importing a local preset file (`.zip`, `.tgz`, `.yml`, `.json`, `.md`) or pasted content.
 void showImportPresetSheet(BuildContext context, WidgetRef ref) {
+  final dirty = ValueNotifier<bool>(false);
   showGrassBagSheet<void>(
     context,
     title: '导入本地预设',
     subtitle: '支持 DSH 导出 .zip / .tgz、cordis.patch.yml、.json 及 .md 提示词',
     icon: CupertinoIcons.tray_arrow_down_fill,
+    expandable: true,
     preferredHeight: 540,
-    bodyBuilder: (sheetCtx) => const _ImportPresetSheetBody(),
-  );
+    onWillDismiss: () async {
+      if (!dirty.value || !context.mounted) return true;
+      return showGrassBagConfirmDialog(
+        context,
+        title: '放弃未导入的预设内容？',
+        message: '关闭后已选择的文件或粘贴内容将不会保留。',
+        confirmLabel: '放弃并关闭',
+        isDestructive: true,
+      );
+    },
+    bodyBuilder: (sheetCtx) => _ImportPresetSheetBody(dirtyNotifier: dirty),
+  ).whenComplete(dirty.dispose);
 }
 
 class _ImportPresetSheetBody extends ConsumerStatefulWidget {
-  const _ImportPresetSheetBody();
+  const _ImportPresetSheetBody({this.dirtyNotifier});
+  final ValueNotifier<bool>? dirtyNotifier;
 
   @override
   ConsumerState<_ImportPresetSheetBody> createState() => _ImportPresetSheetBodyState();
@@ -947,6 +1025,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
       return;
     }
     setState(() => _picked = picked);
+    widget.dirtyNotifier?.value = true;
   }
 
   Future<void> _submit() async {
@@ -968,7 +1047,10 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
       );
       if (!mounted) return;
       setState(() => _busy = false);
-      if (res != null) Navigator.of(context).pop();
+      if (res != null) {
+        widget.dirtyNotifier?.value = false;
+        Navigator.of(context).pop();
+      }
     } else {
       final raw = _pasteCtrl.text.trim();
       if (raw.isEmpty) {
@@ -986,7 +1068,10 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
       );
       if (!mounted) return;
       setState(() => _busy = false);
-      if (res != null) Navigator.of(context).pop();
+      if (res != null) {
+        widget.dirtyNotifier?.value = false;
+        Navigator.of(context).pop();
+      }
     }
   }
 
@@ -1005,109 +1090,112 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
           onSelected: (i) => setState(() => _mode = i),
         ),
         const SizedBox(height: 14),
-        if (_mode == 0) ...[
-          GestureDetector(
-            onTap: _busy ? null : _pickFile,
-            child: Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                color: _picked != null ? t.primarySoft : t.fill2,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(
-                  color: _picked != null ? t.primary.withValues(alpha: 0.45) : t.sep,
-                  width: 1,
-                ),
-              ),
-              child: Row(
-                children: [
-                  GrassBagSquircleIcon(
-                    icon: _picked != null
-                        ? CupertinoIcons.doc_checkmark_fill
-                        : CupertinoIcons.folder_badge_plus,
-                    color: t.primary,
-                    size: 40,
-                    iconSize: 20,
-                    filled: _picked != null,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          _picked != null ? _picked!.name : '点击选择本地预设文件',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: t.text),
+        GrassBagDirectionalTabSwitcher(
+          direction: _mode == 1 ? 1 : -1,
+          child: _mode == 0
+              ? KeyedSubtree(
+                  key: const ValueKey('import-preset-file'),
+                  child: GrassBagSpringTap(
+                    enabled: !_busy,
+                    haptic: true,
+                    pressedScale: 0.985,
+                    borderRadius: 16,
+                    onTap: _pickFile,
+                    child: Container(
+                      padding: const EdgeInsets.all(16),
+                      decoration: BoxDecoration(
+                        color: _picked != null ? t.primarySoft : t.fill2,
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: _picked != null ? t.primary.withValues(alpha: 0.45) : t.sep,
+                          width: 1,
                         ),
-                        const SizedBox(height: 3),
-                        Text(
-                          _picked != null
-                              ? '${(_picked!.size / 1024).toStringAsFixed(1)} KB · 点击重新选择'
-                              : '支持 .zip / .tgz / .yml / .yaml / .json / .md',
-                          style: TextStyle(fontSize: 12.5, color: t.text2),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ] else ...[
-          Row(
-            children: [
-              Text('内容格式：', style: TextStyle(fontSize: 12.5, color: t.text2)),
-              const SizedBox(width: 8),
-              for (final fmt in const [
-                ('prompt-inject.md', '人设 Markdown'),
-                ('preset.insert.yml', 'DSH YAML'),
-                ('preset.json', 'JSON'),
-              ]) ...[
-                GestureDetector(
-                  onTap: () => setState(() => _pasteFormat = fmt.$1),
-                  child: Container(
-                    margin: const EdgeInsets.only(right: 6),
-                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: _pasteFormat == fmt.$1 ? t.primary : t.fill2,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      fmt.$2,
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: _pasteFormat == fmt.$1 ? t.onPrimary : t.text2,
+                      ),
+                      child: Row(
+                        children: [
+                          GrassBagSquircleIcon(
+                            icon: _picked != null
+                                ? CupertinoIcons.doc_checkmark_fill
+                                : CupertinoIcons.folder_badge_plus,
+                            color: t.primary,
+                            size: 40,
+                            iconSize: 20,
+                            filled: _picked != null,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  _picked != null ? _picked!.name : '点击选择本地预设文件',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: t.text),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  _picked != null
+                                      ? '${(_picked!.size / 1024).toStringAsFixed(1)} KB · 点击重新选择'
+                                      : '支持 .zip / .tgz / .yml / .yaml / .json / .md',
+                                  style: TextStyle(fontSize: 12.5, color: t.text2),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
+                )
+              : Column(
+                  key: const ValueKey('import-preset-paste'),
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text('内容格式：', style: TextStyle(fontSize: 12.5, color: t.text2)),
+                        for (final fmt in const [
+                          ('prompt-inject.md', '人设 Markdown'),
+                          ('preset.insert.yml', 'DSH YAML'),
+                          ('preset.json', 'JSON'),
+                        ])
+                          GrassBagFilterChip(
+                            label: fmt.$2,
+                            selected: _pasteFormat == fmt.$1,
+                            fontSize: 11.5,
+                            onTap: () => setState(() => _pasteFormat = fmt.$1),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      decoration: BoxDecoration(
+                        color: t.fill2,
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: t.sep, width: 0.6),
+                      ),
+                      child: TextField(
+                        controller: _pasteCtrl,
+                        maxLines: 6,
+                        minLines: 4,
+                        style: TextStyle(fontSize: 13, color: t.text, height: 1.4),
+                        decoration: InputDecoration(
+                          hintText: '粘贴人设提示词原文、preset-*.insert.yml 或 JSON…',
+                          hintStyle: TextStyle(color: t.text3, fontSize: 13),
+                          border: InputBorder.none,
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
-            ],
-          ),
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: t.fill2,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: t.sep, width: 0.6),
-            ),
-            child: TextField(
-              controller: _pasteCtrl,
-              maxLines: 6,
-              minLines: 4,
-              style: TextStyle(fontSize: 13, color: t.text, height: 1.4),
-              decoration: InputDecoration(
-                hintText: '粘贴人设提示词原文、preset-*.insert.yml 或 JSON…',
-                hintStyle: TextStyle(color: t.text3, fontSize: 13),
-                border: InputBorder.none,
-                isDense: true,
-              ),
-            ),
-          ),
-        ],
+        ),
         const SizedBox(height: 12),
         Row(
           children: [
@@ -1179,6 +1267,7 @@ void showEditLocalPresetSheet(
   final title = isEdit
       ? '编辑本地预设'
       : (cloneFrom != null ? '克隆为本地预设' : '新建本地预设');
+  final dirty = ValueNotifier<bool>(false);
   showGrassBagSheet<void>(
     context,
     title: title,
@@ -1186,16 +1275,36 @@ void showEditLocalPresetSheet(
         ? '修改人设提示词或 Cordis 配置并立即保存'
         : '基于标准 DSH 能力模板构建你的专属智能体预设',
     icon: CupertinoIcons.pencil_circle_fill,
+    expandable: true,
     preferredHeight: 620,
-    bodyBuilder: (sheetCtx) => _EditLocalPresetBody(existing: existing, cloneFrom: cloneFrom),
-  );
+    onWillDismiss: () async {
+      if (!dirty.value || !context.mounted) return true;
+      return showGrassBagConfirmDialog(
+        context,
+        title: '放弃未保存的预设修改？',
+        message: '你已编辑该预设的名称、人设提示词或 YAML 配置，离开后修改将会丢失。',
+        confirmLabel: '放弃修改',
+        isDestructive: true,
+      );
+    },
+    bodyBuilder: (sheetCtx) => _EditLocalPresetBody(
+      existing: existing,
+      cloneFrom: cloneFrom,
+      dirtyNotifier: dirty,
+    ),
+  ).whenComplete(dirty.dispose);
 }
 
 class _EditLocalPresetBody extends ConsumerStatefulWidget {
-  const _EditLocalPresetBody({this.existing, this.cloneFrom});
+  const _EditLocalPresetBody({
+    this.existing,
+    this.cloneFrom,
+    this.dirtyNotifier,
+  });
 
   final PresetDetail? existing;
   final PresetDetail? cloneFrom;
+  final ValueNotifier<bool>? dirtyNotifier;
 
   @override
   ConsumerState<_EditLocalPresetBody> createState() => _EditLocalPresetBodyState();
@@ -1210,6 +1319,9 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
   bool _advancedYaml = false;
   bool _setAsDefault = false;
   bool _busy = false;
+
+  late final String _initialPersona;
+  late final String _initialRawYaml;
 
   bool get _isEdit => widget.existing != null;
 
@@ -1226,9 +1338,17 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
     _idCtrl = TextEditingController(text: defaultId);
     _nameCtrl = TextEditingController(text: defaultName);
     _descCtrl = TextEditingController(text: src?.desc ?? '');
-    _personaCtrl = TextEditingController(text: src?.personaPrefix ?? '');
-    _rawYamlCtrl = TextEditingController(text: src?.rawPatchYaml ?? src?.content ?? '');
+    _initialPersona = src?.personaPrefix ?? '';
+    _initialRawYaml = src?.rawPatchYaml ?? src?.content ?? '';
+    _personaCtrl = TextEditingController(text: _initialPersona);
+    _rawYamlCtrl = TextEditingController(text: _initialRawYaml);
     _setAsDefault = widget.existing?.isDefault ?? false;
+    void markDirty() => widget.dirtyNotifier?.value = true;
+    _idCtrl.addListener(markDirty);
+    _nameCtrl.addListener(markDirty);
+    _descCtrl.addListener(markDirty);
+    _personaCtrl.addListener(markDirty);
+    _rawYamlCtrl.addListener(markDirty);
   }
 
   @override
@@ -1293,7 +1413,10 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
     }
     if (!mounted) return;
     setState(() => _busy = false);
-    if (res != null) Navigator.of(context).pop();
+    if (res != null) {
+      widget.dirtyNotifier?.value = false;
+      Navigator.of(context).pop();
+    }
   }
 
   @override
@@ -1339,20 +1462,51 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
             ),
             const Spacer(),
             if (!_advancedYaml)
-              CupertinoButton(
-                padding: EdgeInsets.zero,
-                minimumSize: const Size(24, 24),
-                onPressed: _importPromptFile,
-                child: Text('从 .md 载入', style: TextStyle(fontSize: 12, color: t.primary)),
+              GrassBagSpringTap(
+                haptic: true,
+                enablePointerGlow: false,
+                onTap: _importPromptFile,
+                child: GrassBagHitTarget(
+                  minHeight: 40,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: Text(
+                      '从 .md 载入',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
+                    ),
+                  ),
+                ),
               ),
-            const SizedBox(width: 10),
-            CupertinoButton(
-              padding: EdgeInsets.zero,
-              minimumSize: const Size(24, 24),
-              onPressed: () => setState(() => _advancedYaml = !_advancedYaml),
-              child: Text(
-                _advancedYaml ? '返回可视化编辑' : '高级 YAML',
-                style: TextStyle(fontSize: 12, color: t.text2),
+            const SizedBox(width: 6),
+            GrassBagSpringTap(
+              haptic: true,
+              enablePointerGlow: false,
+              onTap: () async {
+                final curDirty = _advancedYaml
+                    ? _rawYamlCtrl.text != _initialRawYaml
+                    : _personaCtrl.text != _initialPersona;
+                if (curDirty) {
+                  final ok = await showGrassBagConfirmDialog(
+                    context,
+                    title: _advancedYaml ? '切换回可视化编辑？' : '切换到高级 YAML 模式？',
+                    message: _advancedYaml
+                        ? '保存可视化模式时将仅提交人设提示词，不会包含你刚才在高级 YAML 中的修改。'
+                        : '保存高级 YAML 模式时将直接提交 YAML 源码，不会自动合并你刚才修改的人设提示词。',
+                    confirmLabel: '确认切换',
+                  );
+                  if (!ok || !mounted) return;
+                }
+                setState(() => _advancedYaml = !_advancedYaml);
+              },
+              child: GrassBagHitTarget(
+                minHeight: 40,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: Text(
+                    _advancedYaml ? '返回可视化编辑' : '高级 YAML',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text2),
+                  ),
+                ),
               ),
             ),
           ],
@@ -1369,6 +1523,10 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
             controller: _advancedYaml ? _rawYamlCtrl : _personaCtrl,
             maxLines: 8,
             minLines: 5,
+            autocorrect: !_advancedYaml,
+            enableSuggestions: !_advancedYaml,
+            smartQuotesType: _advancedYaml ? SmartQuotesType.disabled : SmartQuotesType.enabled,
+            smartDashesType: _advancedYaml ? SmartDashesType.disabled : SmartDashesType.enabled,
             style: TextStyle(
               fontFamily: _advancedYaml ? 'monospace' : null,
               fontSize: _advancedYaml ? 12 : 13,

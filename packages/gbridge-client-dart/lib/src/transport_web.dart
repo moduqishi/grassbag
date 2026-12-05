@@ -650,15 +650,20 @@ class GbridgeStreamClient {
       });
       _muxPhasesSub = engine.phases.listen(_setPhase);
       _muxWelcomesSub = engine.welcomes.listen((w) {
+        _lastWelcome = w;
+        _lastBootId = w.bootId;
         if (!_welcomeController.isClosed) _welcomeController.add(w);
       });
     }
   }
 
+  WelcomeInfo? _lastWelcome;
+
   Stream<StreamFrame> get frames => _framesController.stream;
   Stream<ConnectionPhase> get phases => _phaseController.stream;
   Stream<WelcomeInfo> get welcomes => _welcomeController.stream;
   ConnectionPhase get phase => _phase;
+  WelcomeInfo? get lastWelcome => _lastWelcome;
   String? get lastBootId => _lastBootId;
   int get lastSeq => _lastSeq;
   Set<String> get subscribedChannels => Set.unmodifiable(_channels);
@@ -992,6 +997,7 @@ class GbridgeStreamClient {
     final frame = StreamFrame.fromJson(parsed);
     if (frame.op == 'welcome') {
       final welcome = WelcomeInfo.fromJson(parsed);
+      _lastWelcome = welcome;
       final isSameBoot = _lastBootId != null && _lastBootId == welcome.bootId;
       _lastBootId = welcome.bootId;
       if (!isSameBoot || !welcome.resumed) {

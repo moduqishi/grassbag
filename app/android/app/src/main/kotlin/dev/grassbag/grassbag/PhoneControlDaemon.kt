@@ -57,7 +57,11 @@ class PhoneControlDaemon(
         if (isNull(key)) fallback else optString(key, fallback)
 
     fun start(): Boolean = synchronized(lifecycleLock) {
-        if (running.get()) return true
+        if (running.get() && socketFile.exists()) return true
+        if (running.get()) {
+            // Socket file vanished while accept loop was running; tear down and rebind cleanly.
+            runCatching { stop() }
+        }
         var bindSocket: LocalSocket? = null
         return try {
             val exec = if (pool.isShutdown || pool.isTerminated) {

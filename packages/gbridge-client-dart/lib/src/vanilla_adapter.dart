@@ -40,6 +40,29 @@ class VanillaDshAdapter {
     _inFlightReads.remove(key);
   }
 
+  /// Clear all short-TTL read caches & in-flight dedup entries (e.g. on reconnect or network handoff)
+  /// so post-reconnect reads never coalesce onto stale/hung requests or pre-restart data.
+  void invalidateAllCaches({bool clearUnsupported = false}) {
+    for (final k in <String>{..._readCache.keys, ..._inFlightReads.keys, ..._cacheGen.keys}) {
+      _cacheGen[k] = (_cacheGen[k] ?? 0) + 1;
+    }
+    _readCache.clear();
+    _inFlightReads.clear();
+    if (clearUnsupported) {
+      _unsupportedDomains.clear();
+    }
+  }
+
+  static bool _isSchemaMismatchError(Object err) {
+    if (err is! GbridgeException) return false;
+    return err.status == 400 ||
+        err.status == 404 ||
+        err.status == 422 ||
+        err.code.toLowerCase().contains('arguments-invalid') ||
+        err.code.toLowerCase().contains('invalid_argument') ||
+        err.message.toLowerCase().contains('invalid arguments');
+  }
+
   Future<T> _cachedRead<T>(String key, Future<T> Function() loader) {
     final now = DateTime.now();
     final cached = _readCache[key];
@@ -66,12 +89,24 @@ class VanillaDshAdapter {
     return future.then((v) => v as T);
   }
 
+  void seedInitialSessions(dynamic raw) {
+    if (raw == null) return;
+    _readCache['session/list'] = (
+      expiresAt: DateTime.now().add(const Duration(seconds: 5)),
+      value: raw,
+    );
+  }
+
   void _invalidateCachesForMutation(String method) {
     if (method.startsWith('workspace/') ||
         method == 'session/create' ||
+        method == 'session/fork' ||
+        method == 'session/prompt' ||
+        method == 'session/cancel' ||
         method == 'session/rename' ||
         method == 'session/delete') {
       _invalidateCacheKey('workspace/follow');
+      _invalidateCacheKey('session/list');
     }
     if (method.startsWith('settings/') && method != 'settings/describe') {
       _invalidateCacheKey('settings/describe');
@@ -298,14 +333,30 @@ class VanillaDshAdapter {
     String? workspaceId,
     bool includeArchived = false,
   }) async {
-    final raw = await rpc('session/list', const {'_request': <String, dynamic>{}}).catchError(
-      (_) => rpc('session/list', const <String, dynamic>{}),
-    );
+    // Run `session/list` (reusing probe cache when fresh!) and `workspace/follow` in parallel.
+    final results = await Future.wait<dynamic>([
+      _cachedRead<dynamic>(
+        'session/list',
+        () async {
+          try {
+            return await rpc('session/list', const {'_request': <String, dynamic>{}});
+          } catch (err) {
+            if (!_isSchemaMismatchError(err)) rethrow;
+            return rpc('session/list', const <String, dynamic>{});
+          }
+        },
+      ),
+      _readWorkspaceSnapshot(),
+    ]);
+    final raw = results[0];
     final map = _asMap(raw);
     final rawItems = _asList(map['items'] ?? map['sessions'] ?? raw);
 
-    // Enrich pinned/archived/workspace mapping from `workspace/follow` when available.
-    final wsSnap = await _readWorkspaceSnapshot();
+    final wsSnap = results[1] as ({
+      List<Map<String, dynamic>> workspaces,
+      Set<String> archivedIds,
+      Set<String> pinnedIds,
+    });
     final archivedSet = wsSnap.archivedIds;
     final pinnedSet = wsSnap.pinnedIds;
     final sessionToWs = <String, ({String id, String name})>{};
@@ -472,38 +523,45 @@ class VanillaDshAdapter {
       else if (before != null && before.isNotEmpty)
         'cursor': before,
     };
-    dynamic pageRaw;
-    try {
-      pageRaw = await rpc('session/page', {'request': req});
-    } on GbridgeException catch (e) {
-      if (e.status == 404 || e.code.contains('arguments-invalid')) {
-        pageRaw = await rpc('session/events', {
-          'request': {
-            'address': {'kind': 'session', 'sessionId': sessionId},
-            if (beforeSeq != null)
-              'beforeSeq': beforeSeq
-            else if (before != null && before.isNotEmpty)
-              'cursor': before,
-          },
-        });
-      } else {
+    Future<dynamic> loadPage() async {
+      try {
+        return await rpc('session/page', {'request': req});
+      } on GbridgeException catch (e) {
+        if (e.status == 404 || e.code.contains('arguments-invalid')) {
+          return rpc('session/events', {
+            'request': {
+              'address': {'kind': 'session', 'sessionId': sessionId},
+              if (beforeSeq != null)
+                'beforeSeq': beforeSeq
+              else if (before != null && before.isNotEmpty)
+                'cursor': before,
+            },
+          });
+        }
         rethrow;
       }
     }
-    final pageMap = _asMap(pageRaw);
-    final rawRecords = _asList(pageMap['records'] ?? pageMap['events'] ?? pageMap['items']);
-    final normalizedJson = normalizer.normalizeEvents(sessionId, rawRecords);
-    final turns = normalizedJson.map(NormalizedTurn.fromJson).toList(growable: false);
 
-    Map<String, dynamic> projections = const {};
-    if (withProjections) {
+    Future<Map<String, dynamic>> loadProjections() async {
+      if (!withProjections) return const {};
       try {
         final projRaw = await rpc('session/projections', {
           'request': {'sessionId': sessionId},
         });
-        projections = _asMap(projRaw);
-      } catch (_) {}
+        return _asMap(projRaw);
+      } catch (_) {
+        return const {};
+      }
     }
+
+    // Fetch turns page and projections concurrently (saves 1 full WAN RTT per session load!).
+    final pageAndProj = await Future.wait<dynamic>([loadPage(), loadProjections()]);
+    final pageRaw = pageAndProj[0];
+    final projections = pageAndProj[1] as Map<String, dynamic>;
+    final pageMap = _asMap(pageRaw);
+    final rawRecords = _asList(pageMap['records'] ?? pageMap['events'] ?? pageMap['items']);
+    final normalizedJson = normalizer.normalizeEvents(sessionId, rawRecords);
+    final turns = normalizedJson.map(NormalizedTurn.fromJson).toList(growable: false);
 
     int? oldestSeq;
     if (turns.isNotEmpty && turns.first.seqStart > 0) {
@@ -854,9 +912,16 @@ class VanillaDshAdapter {
       res = await rpc('goals/get', {'agentId': sessionId});
     } catch (_) {
       // Cold sessions reject `goals/get` with GOAL_AGENT_NOT_LIVE; read durable `values.goal` projection!
-      final proj = await rpc('session/projections', {
-        'request': {'sessionId': sessionId},
-      }).catchError((_) => rpc('session/projections', {'sessionId': sessionId}).catchError((_) => null));
+      dynamic proj;
+      try {
+        proj = await rpc('session/projections', {
+          'request': {'sessionId': sessionId},
+        });
+      } catch (err) {
+        if (_isSchemaMismatchError(err)) {
+          proj = await rpc('session/projections', {'sessionId': sessionId}).catchError((_) => null);
+        }
+      }
       final projMap = _asMap(proj);
       final vals = projMap['values'] is Map ? _asMap(projMap['values']) : projMap;
       res = vals['goal'];
@@ -1156,6 +1221,13 @@ class VanillaDshAdapter {
         'workspace/follow',
         () async {
           final frame = await mux.readFirstStreamItem('workspace/follow', const {});
+          if (frame == null) {
+            throw const GbridgeException(
+              status: 0,
+              code: 'gbridge/empty_workspace_snapshot',
+              message: 'workspace/follow closed without snapshot',
+            );
+          }
           final m = _asMap(frame);
           final val = m['value'] is Map ? _asMap(m['value']) : m;
           final rawList = _asList(val['items'] ?? val['workspaces'] ?? m['items'] ?? frame);
@@ -2201,9 +2273,16 @@ class VanillaDshAdapter {
   }
 
   Future<Map<String, dynamic>> listSchedules() async {
-    final res = await rpc('schedule/catalog', const {}).catchError(
-      (_) => rpc('schedule/list', const {'request': <String, dynamic>{}}).catchError((_) => const <dynamic>[]),
-    );
+    dynamic res;
+    try {
+      res = await rpc('schedule/catalog', const {});
+    } catch (err) {
+      if (_isSchemaMismatchError(err)) {
+        res = await rpc('schedule/list', const {'request': <String, dynamic>{}}).catchError((_) => const <dynamic>[]);
+      } else {
+        res = const <dynamic>[];
+      }
+    }
     final list = res is List ? res : _asList(_asMap(res)['items'] ?? _asMap(res)['schedules']);
     return {'v': 1, 'schedules': list};
   }
@@ -2317,7 +2396,8 @@ class VanillaDshAdapter {
         'request': {'id': scheduleId},
       });
       return {'v': 1, 'ok': true, 'result': res};
-    } catch (_) {
+    } catch (err) {
+      if (!_isSchemaMismatchError(err)) rethrow;
       final res = await rpc('schedule/edit', {
         'request': {'id': scheduleId, 'action': 'delete'},
       });

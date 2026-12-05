@@ -1019,7 +1019,7 @@ const kEmptyTips = <String>[
   '输入 @ 可快速引用工作区文件，输入 / 唤起快捷指令',
   '在对话中点击顶部标题可随时查看 6 栏工作台：文件、改动、终端、进度、轨迹与子代理',
   '在「设置 → 主机与环境」可局域网扫描、直连远程并一键安装助手组件',
-  '点击输入框右下角圆环，可随时查看并一键精简上下文',
+  '点击输入框底部圆环，可随时查看并一键精简上下文',
   '终端支持多标签后台常驻，切回对话继续聊也不会断线',
 ];
 
@@ -1049,6 +1049,15 @@ class ComposerExternalInsert {
   final bool insertIntoText;
   final bool requestFocus;
 }
+
+/// Default Enter-to-send behavior per platform when user hasn't explicitly overridden it:
+/// Desktop/Web defaults to `true` (Enter sends, Shift+Enter newline);
+/// Mobile (Android/iOS) defaults to `false` (multiline newline, toggleable in Settings & Composer).
+bool get defaultEnterToSendForPlatform =>
+    kIsWeb ||
+    defaultTargetPlatform == TargetPlatform.macOS ||
+    defaultTargetPlatform == TargetPlatform.windows ||
+    defaultTargetPlatform == TargetPlatform.linux;
 
 @immutable
 class GrassBagAppState {
@@ -1203,6 +1212,9 @@ class GrassBagAppState {
     this.safetyPolicy = 'ask',
     this.safetyAudit = const [],
     this.autoFoldSteps = true,
+    this.enterToSendOverride,
+    this.codeBlockWrap = false,
+    this.recentModelKeys = const [],
     this.useSystemProxy = false,
     this.onboardingCompleted = true,
     this.nativeRuntimeStatus = const NativeRuntimeStatus(),
@@ -1381,7 +1393,21 @@ class GrassBagAppState {
   final String safetyPolicy;
   final List<Map<String, dynamic>> safetyAudit;
   final bool autoFoldSteps;
+  final bool? enterToSendOverride;
+  final bool codeBlockWrap;
+  final List<String> recentModelKeys;
   final bool useSystemProxy;
+
+  /// Effective Enter-to-send mode: honors explicit user setting across all platforms,
+  /// otherwise follows platform default (`true` on Desktop/Web, `false` on Mobile).
+  bool get enterToSend => enterToSendOverride ?? defaultEnterToSendForPlatform;
+
+  /// Active sending behavior while the assistant is streaming (`'steer'` or `'queue'`).
+  String get busyEnterMode {
+    final convNs = dshNamespaces.where((n) => n.ns == 'ui-conversation').firstOrNull;
+    final raw = convNs?.value['busyEnter']?.toString().trim().toLowerCase();
+    return raw == 'steer' ? 'steer' : 'queue';
+  }
   final bool onboardingCompleted;
   final NativeRuntimeStatus nativeRuntimeStatus;
   final NativePermissionsStatus nativePermissions;
@@ -1431,7 +1457,7 @@ class GrassBagAppState {
     if (pendingOutbox.isEmpty) return 0;
     var count = 0;
     for (final o in pendingOutbox) {
-      if (o.hostId == activeHostId && o.status != 'sending') count++;
+      if (o.hostId == activeHostId && o.status != 'sending' && o.status != 'restored') count++;
     }
     return count;
   }
@@ -1439,7 +1465,7 @@ class GrassBagAppState {
   List<PendingOutboxItem> get unsentOutboxForActiveHost => pendingOutbox.isEmpty
       ? const []
       : pendingOutbox
-          .where((o) => o.hostId == activeHostId && o.status != 'sending')
+          .where((o) => o.hostId == activeHostId && o.status != 'sending' && o.status != 'restored')
           .toList(growable: false);
 
   int get pendingInboxCount =>
@@ -1986,6 +2012,10 @@ class GrassBagAppState {
     String? safetyPolicy,
     List<Map<String, dynamic>>? safetyAudit,
     bool? autoFoldSteps,
+    bool? enterToSendOverride,
+    bool clearEnterToSendOverride = false,
+    bool? codeBlockWrap,
+    List<String>? recentModelKeys,
     bool? useSystemProxy,
     bool? onboardingCompleted,
     NativeRuntimeStatus? nativeRuntimeStatus,
@@ -2195,6 +2225,11 @@ class GrassBagAppState {
       safetyPolicy: safetyPolicy ?? this.safetyPolicy,
       safetyAudit: safetyAudit ?? this.safetyAudit,
       autoFoldSteps: autoFoldSteps ?? this.autoFoldSteps,
+      enterToSendOverride: clearEnterToSendOverride
+          ? null
+          : (enterToSendOverride ?? this.enterToSendOverride),
+      codeBlockWrap: codeBlockWrap ?? this.codeBlockWrap,
+      recentModelKeys: recentModelKeys ?? this.recentModelKeys,
       useSystemProxy: useSystemProxy ?? this.useSystemProxy,
       onboardingCompleted: onboardingCompleted ?? this.onboardingCompleted,
       nativeRuntimeStatus: nativeRuntimeStatus ?? this.nativeRuntimeStatus,
@@ -2251,7 +2286,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Timer? _hostSessionsRefreshTimer;
   Timer? _domainRefreshTimer;
   Timer? _domainRetryTimer;
+  Timer? _modelsRefreshTimer;
+  Timer? _presetsRefreshTimer;
+  Timer? _stage2HydrateTimer;
+  Completer<void>? _stage2HydrateCompleter;
   Timer? _reconnectGraceTimer;
+  Timer? _localEscalationTimer;
+  Timer? _localConnectRetryTimer;
+  int _localConnectRecoveryRound = 0;
   Timer? _drawerSearchTimer;
   Timer? _accountPollTimer;
   Timer? _persistPrefsTimer;
@@ -2310,10 +2352,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   bool _startingAppUpdateDownload = false;
   bool _compactingContext = false;
   bool _bootstrappingLocal = false;
+  bool _restartingLocalEngine = false;
   bool _connectingLocalAndroid = false;
   bool _hadInitialWelcome = false;
   bool _userNavigatedSinceHostBind = false;
   int? _connectingLocalGen;
+  int _localConnectAttemptSeq = 0;
+  String? _localConnectParamsKey;
+  Future<void>? _localConnectFuture;
+  String? _boundLocalToken;
+  String? _boundLocalSocketPath;
+  bool _boundLocalIsUnix = false;
   String? _activeSignInAttemptId;
   GbridgeClient? _liveClient;
   GbridgeClient? _bootstrapClient;
@@ -2430,7 +2479,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (curId == target.id.trim().toLowerCase() && state.modelEffort == target.zhLabel) {
       return;
     }
-    await setModel(
+    final ok = await setModel(
       m.name,
       m.shortLabel,
       provider: m.providerId,
@@ -2439,7 +2488,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       effort: target.zhLabel,
       silent: true,
     );
-    showToast('思考深度：${target.zhLabel}', tone: ToastTone.info);
+    if (ok) {
+      showToast('思考深度：${target.zhLabel}', tone: ToastTone.info);
+    }
   }
 
   /// One-tap cycling of thinking effort for the active reasoning model from the composer pill.
@@ -2451,7 +2502,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         .toLowerCase();
     final idx = m.efforts.indexWhere((e) => e.id.trim().toLowerCase() == curId);
     final nextOpt = m.efforts[(idx + 1) % m.efforts.length];
-    await setModel(
+    final ok = await setModel(
       m.name,
       m.shortLabel,
       provider: m.providerId,
@@ -2460,7 +2511,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       effort: nextOpt.zhLabel,
       silent: true,
     );
-    showToast('思考深度：${nextOpt.zhLabel}', tone: ToastTone.info);
+    if (ok) {
+      showToast('思考深度：${nextOpt.zhLabel}', tone: ToastTone.info);
+    }
   }
 
   int _composerInsertSeq = 0;
@@ -2570,6 +2623,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     selectSession(pid);
   }
   DateTime? _lastWarnToastAt;
+  String? _lastToastText;
+  ToastTone? _lastToastTone;
+  DateTime? _lastToastAt;
   final Map<String, Map<String, dynamic>> _toolDetailCache = {};
   final Map<String, PendingInteraction> _pendingInteractionsById = {};
   String? _preferredInteractionId;
@@ -2651,7 +2707,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _lastStreamActivityMs = DateTime.now().millisecondsSinceEpoch;
         return;
       }
-      if (state.sendStage == SendStage.uploadingAttachments) {
+      if (state.sendStage == SendStage.uploadingAttachments ||
+          (state.phoneLiveActive && state.phoneLivePaused)) {
+        _lastStreamActivityMs = DateTime.now().millisecondsSinceEpoch;
         return;
       }
       final tail = state.turns.isNotEmpty ? state.turns.last : null;
@@ -2663,18 +2721,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final stallThresholdMs = hasRunningTool ? 60000 : 25000;
       final probeCooldownMs = _stallProbeCount == 0
           ? 0
-          : (_stallProbeCount == 1 ? 20000 : 30000);
+          : (_stallProbeCount == 1
+              ? 20000
+              : (_stallProbeCount < 4 ? 30000 : 45000));
       final sid = state.activeSessionId;
       final client = _liveClient;
       if (idleMs >= probeThresholdMs &&
-          _stallProbeCount < 4 &&
           (nowMs - _lastStallProbeMs) >= probeCooldownMs &&
           client != null &&
           sid != null &&
           !sid.startsWith('pending-session-')) {
         _stallProbeCount++;
         _lastStallProbeMs = nowMs;
-        unawaited(client.stream.checkLiveness(force: true));
+        if (client.stream.phase != ConnectionPhase.connected) {
+          client.stream.reconnectNow();
+        } else {
+          client.stream.subscribe('session:$sid', force: true);
+          unawaited(client.stream.checkLiveness(force: true));
+        }
         unawaited(() async {
           await refreshSessionsList(silent: true);
           if (!mounted || state.activeSessionId != sid) return;
@@ -2699,17 +2763,36 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   /// Manual 1-tap resync triggered from the calm inline "响应较慢 · 同步状态" badge.
-  Future<void> syncStalledStream() async {
+  Future<void> syncStalledStream({bool showFeedback = false}) async {
     final client = _liveClient;
     final sid = state.activeSessionId;
     _lastStreamActivityMs = DateTime.now().millisecondsSinceEpoch;
     _stallProbeCount = 0;
     _lastStallProbeMs = 0;
-    if (state.streamStalled) {
-      state = state.copyWith(streamStalled: false);
+    if (client == null) {
+      if (state.streamStalled) {
+        state = state.copyWith(streamStalled: false);
+      }
+      await probeAndRefreshHost(state.activeHostId);
+      if (showFeedback && mounted) {
+        showToast(
+          state.isDshConnected ? '连接已恢复' : '当前仍未连接到主机，请检查网络或主机状态',
+          tone: state.isDshConnected ? ToastTone.ok : ToastTone.warn,
+        );
+      }
+      return;
     }
-    if (client == null || sid == null || sid.startsWith('pending-session-')) return;
-    unawaited(client.stream.checkLiveness(force: true));
+    if (sid == null || sid.startsWith('pending-session-')) {
+      if (state.streamStalled) {
+        state = state.copyWith(streamStalled: false);
+      }
+      return;
+    }
+    if (client.stream.phase != ConnectionPhase.connected) {
+      client.stream.reconnectNow();
+    } else {
+      unawaited(client.stream.checkLiveness(force: true));
+    }
     client.stream.subscribe('session:$sid', force: true);
     await refreshSessionsList(silent: true);
     if (!mounted || state.activeSessionId != sid) return;
@@ -2718,6 +2801,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       jumpToBottomOnLoad: false,
       authoritativeSync: true,
     );
+    if (!mounted || state.activeSessionId != sid) return;
+    if (state.streamStalled) {
+      state = state.copyWith(streamStalled: false);
+    }
+    if (showFeedback) {
+      if (!state.isStreaming) {
+        showToast('已同步最新回复状态', tone: ToastTone.ok);
+      } else {
+        showToast('已同步，模型仍在处理中', tone: ToastTone.info);
+      }
+    }
   }
 
   static final RegExp _trailingAttachmentTagRe = RegExp(
@@ -2751,6 +2845,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   bool _lastPermissionsRefreshSucceeded = true;
   bool get lastPermissionsRefreshSucceeded => _lastPermissionsRefreshSucceeded;
   Future<void>? _inFlightNativeStatus;
+  int? _inFlightNativeStatusGen;
   int _nativeStatusSeq = 0;
   int _dshUpdateCheckSeq = 0;
   static const String _disconnectedSaveError = '主机连接已断开或切换，本次保存未完成，请重连后重试';
@@ -2796,9 +2891,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         detail: '',
       );
     }
-    final hasPendingInteraction = s.pendingApprovalInteractionId != null ||
+    final hasPendingInteraction = s.pendingInteractions.isNotEmpty ||
+        s.activePendingInteractionCount > 0 ||
+        s.pendingApprovalInteractionId != null ||
         s.activeQuestion != null ||
         s.activeCordisRequest != null;
+    final hasActiveInstall = s.containerToolkits.any((t) => t.installing) ||
+        (s.activeInstallRequestId != null &&
+            s.activeInstallState != 'succeeded' &&
+            s.activeInstallState != 'failed' &&
+            s.activeInstallState != 'cancelled');
     final activeTasks = s.runningJobsCount + runningSessionsCount;
     final activeHost = s.hosts.where((h) => h.id == s.activeHostId).firstOrNull ??
         (s.hosts.isNotEmpty ? s.hosts.first : null);
@@ -2816,12 +2918,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         detail: '$stepPart$appPart后台保活与连接守护中',
       );
     }
-    if (s.isStreaming) {
+    if (s.isStreaming || s.sendStage != SendStage.idle) {
       return (
         managedByBootstrap: false,
         shouldRun: true,
         needsWakeLock: true,
-        title: 'GrassBag 正在生成回复',
+        title: s.sendStage == SendStage.uploadingAttachments
+            ? 'GrassBag 正在上传附件'
+            : 'GrassBag 正在生成回复',
         detail: '$hostLabel · 保持后台连接与流式输出',
       );
     }
@@ -2832,6 +2936,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         needsWakeLock: true,
         title: 'GrassBag 等待你的授权确认',
         detail: '$hostLabel · 连接保活中，点击返回确认',
+      );
+    }
+    if (hasActiveInstall) {
+      return (
+        managedByBootstrap: false,
+        shouldRun: true,
+        needsWakeLock: true,
+        title: 'GrassBag 正在安装组件',
+        detail: '$hostLabel · 保持后台网络连接与安装进度',
       );
     }
     if (activeTasks > 0) {
@@ -2873,13 +2986,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   void _syncAndroidKeepaliveIfNeeded(GrassBagAppState prev, GrassBagAppState next) {
     final relevantChanged = prev.isStreaming != next.isStreaming ||
+        prev.sendStage != next.sendStage ||
         prev.phoneLiveActive != next.phoneLiveActive ||
         prev.phoneLiveSteps != next.phoneLiveSteps ||
         prev.phoneLiveApp != next.phoneLiveApp ||
         !identical(prev.jobs, next.jobs) ||
+        !identical(prev.pendingInteractions, next.pendingInteractions) ||
+        prev.activePendingInteractionCount != next.activePendingInteractionCount ||
         prev.pendingApprovalInteractionId != next.pendingApprovalInteractionId ||
         prev.activeQuestion != next.activeQuestion ||
         prev.activeCordisRequest != next.activeCordisRequest ||
+        prev.activeInstallRequestId != next.activeInstallRequestId ||
+        prev.activeInstallState != next.activeInstallState ||
+        !identical(prev.containerToolkits, next.containerToolkits) ||
         prev.appUpdateDownloading != next.appUpdateDownloading ||
         prev.nativeRuntimeStatus.engineState != next.nativeRuntimeStatus.engineState ||
         prev.nativeRuntimeStatus.engineRunning != next.nativeRuntimeStatus.engineRunning ||
@@ -2890,7 +3009,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _syncAndroidKeepalive();
   }
 
-  void _syncAndroidKeepalive({bool force = false}) {
+  void _syncAndroidKeepalive({
+    bool force = false,
+    bool preserveNativeGrace = false,
+  }) {
     final native = GrassBagNativeBridge.instance;
     if (!native.isAndroidNative || !mounted) return;
     final plan = computeAndroidKeepalivePlan(
@@ -2914,7 +3036,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       return;
     }
-    final sig = '${plan.needsWakeLock}|${plan.title}|${plan.detail}';
+    final effectiveReleaseWakeLock = !plan.needsWakeLock && !preserveNativeGrace;
+    final sig = '${plan.needsWakeLock}|$effectiveReleaseWakeLock|${plan.title}|${plan.detail}';
     if (!plan.needsWakeLock) {
       _keepaliveRenewTimer?.cancel();
       _keepaliveRenewTimer = null;
@@ -2929,10 +3052,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             text: plan.detail,
             wakeLockMs: plan.needsWakeLock ? 10 * 60 * 1000 : 0,
             holdWifiLock: plan.needsWakeLock,
-            releaseWakeLock: !plan.needsWakeLock,
+            releaseWakeLock: effectiveReleaseWakeLock,
           )
           .then((ok) {
-            if (!mounted || !ok) return;
+            if (!mounted) return;
+            if (!ok) {
+              if (_lastKeepaliveSig == sig) {
+                _lastKeepaliveSig = '';
+              }
+              return;
+            }
             final latestPlan = computeAndroidKeepalivePlan(
               state,
               runningSessionsCount: _cachedRunningSessionsCount,
@@ -2946,6 +3075,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 }
                 _syncAndroidKeepalive(force: true);
               });
+            }
+          })
+          .catchError((_) {
+            if (_lastKeepaliveSig == sig) {
+              _lastKeepaliveSig = '';
             }
           }),
     );
@@ -3061,9 +3195,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  /// Hydrates read-only cached sessions & turns for [hostId] into memory so switching hosts
-  /// or launching offline preserves recent conversation history for browsing.
-  List<ChatSessionItem> _hydrateOfflineCacheForHost(String hostId) {
+  /// Hydrates read-only cached sessions for [hostId] into memory.
+  /// Decodes turns lazily on demand (only eagerly decoding [eagerSessionId]) so cold launch
+  /// never blocks Frame 1 deserializing 8 dormant conversations!
+  List<ChatSessionItem> _hydrateOfflineCacheForHost(
+    String hostId, {
+    String? eagerSessionId,
+  }) {
     final bucket = _offlineHistoryByHost[hostId];
     final rawSessions = bucket?['sessions'];
     if (rawSessions is! Map || rawSessions.isEmpty) return const [];
@@ -3073,18 +3211,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final m = Map<String, dynamic>.from(entry.value as Map);
       final sid = m['id']?.toString() ?? entry.key.toString();
       if (sid.isEmpty) continue;
-      final rawTurns = m['turns'];
-      if (rawTurns is List) {
-        final decoded = <NormalizedTurn>[];
-        for (final rt in rawTurns) {
-          if (rt is Map) {
-            final parsed = _decodeOfflineTurn(Map<String, dynamic>.from(rt));
-            if (parsed != null) decoded.add(parsed);
-          }
-        }
-        if (decoded.isNotEmpty) {
-          _sessionTurnsMemory.putIfAbsent(sid, () => decoded);
-        }
+      if (eagerSessionId != null && sid == eagerSessionId) {
+        _decodeOfflineTurnsForSessionMap(sid, m);
       }
       items.add(
         ChatSessionItem(
@@ -3100,6 +3228,67 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     items.sort((a, b) => (b.updatedAt ?? 0).compareTo(a.updatedAt ?? 0));
     return items;
+  }
+
+  void _decodeOfflineTurnsForSessionMap(String sid, Map<dynamic, dynamic> m) {
+    if (_sessionTurnsMemory.containsKey(sid)) return;
+    final rawTurns = m['turns'];
+    if (rawTurns is! List || rawTurns.isEmpty) return;
+    final decoded = <NormalizedTurn>[];
+    for (final rt in rawTurns) {
+      if (rt is Map) {
+        final parsed = _decodeOfflineTurn(Map<String, dynamic>.from(rt));
+        if (parsed != null) decoded.add(parsed);
+      }
+    }
+    if (decoded.isNotEmpty) {
+      _sessionTurnsMemory.putIfAbsent(sid, () => decoded);
+    }
+  }
+
+  void _ensureOfflineTurnsLoadedForSession(String hostId, String sessionId) {
+    if (sessionId.isEmpty || _sessionTurnsMemory.containsKey(sessionId)) return;
+    final bucket = _offlineHistoryByHost[hostId];
+    final rawSessions = bucket?['sessions'];
+    if (rawSessions is! Map) return;
+    final entry = rawSessions[sessionId];
+    if (entry is Map) {
+      _decodeOfflineTurnsForSessionMap(sessionId, entry);
+      return;
+    }
+    for (final val in rawSessions.values) {
+      if (val is Map && val['id']?.toString() == sessionId) {
+        _decodeOfflineTurnsForSessionMap(sessionId, val);
+        return;
+      }
+    }
+  }
+
+  void _tryPreviewCachedLastSession({List<ChatSessionItem>? fallbackSessions}) {
+    if (!mounted || _liveClient != null || _userNavigatedSinceHostBind) return;
+    if (state.activeSessionId != null) return;
+    final effectiveSessions = state.sessions.isNotEmpty
+        ? state.sessions
+        : (fallbackSessions ?? const <ChatSessionItem>[]);
+    if (effectiveSessions.isEmpty) return;
+    final savedCtx = _hostContexts[state.activeHostId];
+    final savedOrigin = savedCtx?['lastHostOrigin']?.toString().trim().toLowerCase() ?? '';
+    final curOrigin = _hostOriginKey(state.activeHostId);
+    final originMatches = savedOrigin.isEmpty || curOrigin.isEmpty || savedOrigin == curOrigin;
+    final savedSid = originMatches ? (savedCtx?['lastSessionId']?.toString().trim() ?? '') : '';
+    if (savedSid.isEmpty || !effectiveSessions.any((s) => s.id == savedSid)) return;
+    if (getComposerDraftForActiveHost().trim().isNotEmpty) return;
+    _ensureOfflineTurnsLoadedForSession(state.activeHostId, savedSid);
+    final savedCachedTurns = _sessionTurnsMemory[savedSid] ?? const <NormalizedTurn>[];
+    if (savedCachedTurns.isEmpty) return;
+    _turnReducer.replaceAll(savedCachedTurns);
+    state = state.copyWith(
+      sessions: effectiveSessions,
+      activeSessionId: savedSid,
+      turns: savedCachedTurns,
+      loadingSession: false,
+      sessionJumpSignal: state.sessionJumpSignal + 1,
+    );
   }
 
   List<Map<String, dynamic>> get pendingOutboxEntries =>
@@ -3130,16 +3319,30 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void restoreOutboxEntryToDraft(PendingOutboxItem item) {
+    final targetHostId = item.hostId.isNotEmpty ? item.hostId : state.activeHostId;
     final targetSid = item.sessionId.isEmpty ? null : item.sessionId;
     if (item.hostId.isNotEmpty &&
         item.hostId != state.activeHostId &&
         state.hosts.any((h) => h.id == item.hostId)) {
       unawaited(switchHost(item.hostId));
     }
-    if (targetSid != null && targetSid != state.activeSessionId) {
+    if (targetSid == null) {
+      if (state.activeSessionId != null) {
+        startNewChat();
+      }
+    } else if (targetSid != state.activeSessionId) {
       selectSession(targetSid);
     }
-    setComposerDraftForScope(item.hostId.isNotEmpty ? item.hostId : state.activeHostId, targetSid, item.text);
+    final existing = getComposerDraftForScope(targetHostId, targetSid).trim();
+    final incoming = item.text.trim();
+    final merged = (existing.isEmpty || existing == incoming)
+        ? item.text
+        : '$existing\n$incoming';
+    setComposerDraftForScope(targetHostId, targetSid, merged);
+    _clearOutboxEntry(item.id);
+    if (state.unsentOutboxForActiveHost.isEmpty && state.offlineUnsentNotice != null) {
+      state = state.copyWith(clearOfflineUnsentNotice: true);
+    }
     bumpDraftHydratedSignal();
     showToast('已将未发送消息恢复到输入框', tone: ToastTone.info);
   }
@@ -3178,6 +3381,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (_pendingOutbox.length != before) {
       _syncOutboxState();
       unawaited(GrassBagStorage.instance.savePendingOutbox(List<Map<String, dynamic>>.from(_pendingOutbox)));
+    } else if (state.pendingOutbox.any((o) => o.id == id)) {
+      state = state.copyWith(
+        pendingOutbox: state.pendingOutbox.where((o) => o.id != id).toList(growable: false),
+      );
     }
   }
 
@@ -3208,16 +3415,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _pendingOutbox.removeWhere((e) => e['id'] == entryId);
         dirty = true;
       } else if (entry['status'] != 'restored' && entryText.isNotEmpty) {
-        final curDraft = getComposerDraftForScope(hostId, sessionId);
-        if (curDraft.trim().isEmpty) {
+        final curDraft = getComposerDraftForScope(hostId, sessionId).trim();
+        if (curDraft.isEmpty) {
           setComposerDraftForScope(hostId, sessionId, entryText);
           if (state.activeHostId == hostId && state.activeSessionId == sessionId) {
             bumpDraftHydratedSignal();
           }
+          entry['status'] = 'restored';
+          dirty = true;
+          restoredAny = true;
+        } else if (_userTextsMatch(entryText, curDraft)) {
+          entry['status'] = 'restored';
+          dirty = true;
         }
-        entry['status'] = 'restored';
-        dirty = true;
-        restoredAny = true;
       }
     }
     if (dirty) {
@@ -3520,6 +3730,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         p?['onboardingCompleted'] is bool ? p!['onboardingCompleted'] as bool : false;
     final initialAutoFold =
         p?['autoFoldSteps'] is bool ? p!['autoFoldSteps'] as bool : true;
+    final bool? initialEnterToSend =
+        p?['enterToSend'] is bool ? p!['enterToSend'] as bool : null;
+    final initialCodeBlockWrap =
+        p?['codeBlockWrap'] is bool ? p!['codeBlockWrap'] as bool : false;
+    final initialRecentModels = (p?['recentModelKeys'] is List)
+        ? (p!['recentModelKeys'] as List)
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .take(4)
+            .toList(growable: false)
+        : const <String>[];
     final initialGroupMode = SessionGroupMode.values.firstWhere(
       (m) => m.name == p?['sessionGroupMode']?.toString(),
       orElse: () => SessionGroupMode.workspace,
@@ -3562,6 +3783,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       glassTier: initialTier,
       glassOpticalStrength: initialOpticalStrength,
       autoFoldSteps: initialAutoFold,
+      enterToSendOverride: initialEnterToSend,
+      codeBlockWrap: initialCodeBlockWrap,
+      recentModelKeys: initialRecentModels,
       sessionGroupMode: initialGroupMode,
       skippedAppUpdateVersion: initialSkippedVer,
       onboardingCompleted: initialOnboarding,
@@ -3592,6 +3816,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) {
     final trimmed = text.trim();
     if (trimmed.isEmpty && state.pendingAttachments.isEmpty) return;
+    // Prevent cold-start Stage 0a auto-restore from hijacking a New-Chat boot-deferred send
+    // into an older session before `_flushBootDeferredSendsIfReady` drains it!
+    _userNavigatedSinceHostBind = true;
     _bootDeferredSends.add((
       hostId: state.activeHostId,
       sessionId: state.activeSessionId,
@@ -3606,16 +3833,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (_bootDeferredSends.isEmpty || _liveClient == null || !mounted) return;
     final items = List.of(_bootDeferredSends);
     _bootDeferredSends.clear();
-    for (final item in items) {
-      if (item.hostId != state.activeHostId) continue;
-      unawaited(
-        sendPrompt(
+    unawaited(() async {
+      for (final item in items) {
+        if (!mounted || _liveClient == null) break;
+        if (item.hostId != state.activeHostId) continue;
+        if (item.sessionId == null) {
+          if (state.activeSessionId != null) {
+            startNewChat();
+          }
+        } else if (item.sessionId != state.activeSessionId) {
+          selectSession(item.sessionId!);
+        }
+        await sendPrompt(
           item.text,
           mode: item.mode,
           references: item.references,
-        ),
-      );
-    }
+        );
+      }
+    }());
   }
 
   void _scheduleSaveStartupSnapshot({
@@ -3940,10 +4175,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             });
           }
         } else if (evt.type == 'engine_state') {
-          unawaited(refreshNativeStatus(connectGen: _hostConnectGen));
+          unawaited(refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true));
         } else if (evt.type == 'accessibility_state') {
-          unawaited(refreshPermissionsOnly());
-        } else if (evt.type == 'network_changed') {
+          final connected = evt.data['connected'];
+          if (connected is! bool || connected != state.nativePermissions.accessibilityEnabled) {
+            unawaited(refreshPermissionsOnly());
+          }
+        } else if (evt.type == 'network_changed' || evt.type == 'network.changed') {
+          clearDiscoveredLanHosts();
           unawaited(_refreshDeviceLocalIps());
           final live = _liveClient;
           if (!state.activeHost.isLocal) {
@@ -3969,13 +4208,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
           }
         } else if (evt.type == 'engine_web_url') {
-          unawaited(refreshNativeStatus(skipAutoConnect: true, forceFresh: true));
+          final webUrl = evt.data['dshWebUrl']?.toString() ?? '';
+          if (webUrl.isNotEmpty && webUrl != state.nativeRuntimeStatus.dshWebUrl) {
+            state = state.copyWith(
+              nativeRuntimeStatus: state.nativeRuntimeStatus.copyWith(dshWebUrl: webUrl),
+            );
+          }
         } else if (evt.type == 'engine_ready') {
           final sock = evt.data['bridgeSocketPath']?.toString() ?? '';
           final httpUrl = evt.data['bridgeHttpUrl']?.toString() ?? 'http://127.0.0.1:13080';
+          final dshWebUrl = evt.data['dshWebUrl']?.toString() ?? '';
           final token = evt.data['bridgeToken']?.toString() ?? '';
           final dshVer = evt.data['dshVersion']?.toString() ?? '';
           final execMode = evt.data['executorMode']?.toString() ?? '';
+          final udsReady = evt.data['udsReady'] != false;
+          // Invalidate any stale in-flight `getRuntimeStatus()` snapshot from before `engine_ready`.
+          _nativeStatusSeq++;
+          _autoStartRequestedGen = -1;
+          _localConnectRecoveryRound = 0;
           // Optimistically mark native runtime running right when `engine_ready` fires so
           // splash & local connect never stall waiting for a redundant `runtime.status` Binder round-trip!
           state = state.copyWith(
@@ -3984,14 +4234,45 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               initialized: true,
               engineRunning: true,
               engineState: 'running',
+              clearEngineError: true,
+              udsReady: udsReady,
+              bridgeReady: true,
               bridgeSocketPath: sock.isNotEmpty ? sock : state.nativeRuntimeStatus.bridgeSocketPath,
+              bridgeHttpUrl: httpUrl.isNotEmpty ? httpUrl : state.nativeRuntimeStatus.bridgeHttpUrl,
+              dshWebUrl: dshWebUrl.isNotEmpty ? dshWebUrl : state.nativeRuntimeStatus.dshWebUrl,
+              bridgeToken: token.isNotEmpty ? token : state.nativeRuntimeStatus.bridgeToken,
               dshVersion: dshVer.isNotEmpty ? dshVer : state.nativeRuntimeStatus.dshVersion,
               executorMode: execMode.isNotEmpty ? execMode : state.nativeRuntimeStatus.executorMode,
             ),
           );
-          unawaited(refreshNativeStatus(skipAutoConnect: true, forceFresh: true));
           if (state.activeHost.isLocal && token.isNotEmpty) {
-            unawaited(_connectLocalAndroidEngine(sock, httpUrl, token, gen: _hostConnectGen));
+            final tokenChanged = _boundLocalToken != null && _boundLocalToken != token;
+            final socketChanged = sock.isNotEmpty &&
+                _boundLocalSocketPath != null &&
+                _boundLocalSocketPath != sock;
+            final canUpgradeTcpToUds = udsReady &&
+                sock.isNotEmpty &&
+                !_boundLocalIsUnix &&
+                !state.isStreaming &&
+                !state.phoneLiveActive;
+            final liveUnhealthy = _liveClient == null ||
+                _liveClient!.stream.phase != ConnectionPhase.connected ||
+                state.connectionPhase != ConnectionPhase.connected;
+            if (tokenChanged || socketChanged || canUpgradeTcpToUds || liveUnhealthy) {
+              unawaited(
+                _connectLocalAndroidEngine(
+                  sock,
+                  httpUrl,
+                  token,
+                  gen: _hostConnectGen,
+                  udsReady: udsReady,
+                  forceRebind: tokenChanged ||
+                      socketChanged ||
+                      canUpgradeTcpToUds ||
+                      (_liveClient != null && liveUnhealthy),
+                ),
+              );
+            }
           }
         } else if (evt.type == 'phone_handoff') {
           final reason = (evt.data['message']?.toString() ?? '').trim();
@@ -4063,10 +4344,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (uri.isNotEmpty) {
             enqueuePairDeepLink(uri);
           }
-        } else if (evt.type == 'network.changed') {
-          clearDiscoveredLanHosts();
         }
-      });
+      },
+        onError: (Object _) {},
+        onDone: () {
+          _nativeSub = null;
+          GrassBagNativeBridge.instance.resetEventStream();
+        },
+      );
     } catch (_) {
       // Headless unit test without initialized ServicesBinding
     }
@@ -4090,38 +4375,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           );
         }
       }
-      // Always populate `_sessionTurnsMemory` from offline turn cache even when `startup_snapshot_v1`
-      // already hydrated `state.sessions` — AND immediately restore the last open session's cached
-      // turns on Frame 1 while the local engine finishes booting in the background!
-      final cached = _hydrateOfflineCacheForHost(state.activeHostId);
+      final savedSidHint = _hostContexts[state.activeHostId]?['lastSessionId']?.toString().trim();
+      final cached = _hydrateOfflineCacheForHost(
+        state.activeHostId,
+        eagerSessionId: savedSidHint,
+      );
       if (mounted && _liveClient == null) {
-        final effectiveSessions = state.sessions.isNotEmpty ? state.sessions : cached;
-        final savedCtx = _hostContexts[state.activeHostId];
-        final savedOrigin = savedCtx?['lastHostOrigin']?.toString().trim().toLowerCase() ?? '';
-        final curOrigin = _hostOriginKey(state.activeHostId);
-        final originMatches = savedOrigin.isEmpty || curOrigin.isEmpty || savedOrigin == curOrigin;
-        final savedSid = originMatches ? (savedCtx?['lastSessionId']?.toString().trim() ?? '') : '';
-        final savedCachedTurns = savedSid.isNotEmpty
-            ? (_sessionTurnsMemory[savedSid] ?? const <NormalizedTurn>[])
-            : const <NormalizedTurn>[];
-        final shouldPreviewLastSession = !_userNavigatedSinceHostBind &&
-            state.activeSessionId == null &&
-            savedSid.isNotEmpty &&
-            savedCachedTurns.isNotEmpty &&
-            effectiveSessions.any((s) => s.id == savedSid) &&
-            getComposerDraftForActiveHost().trim().isEmpty;
-        if (shouldPreviewLastSession) {
-          _turnReducer.replaceAll(savedCachedTurns);
-          state = state.copyWith(
-            sessions: effectiveSessions,
-            activeSessionId: savedSid,
-            turns: savedCachedTurns,
-            loadingSession: false,
-            sessionJumpSignal: state.sessionJumpSignal + 1,
-          );
-        } else if (cached.isNotEmpty && state.sessions.isEmpty) {
+        if (cached.isNotEmpty && state.sessions.isEmpty) {
           state = state.copyWith(sessions: cached);
         }
+        _tryPreviewCachedLastSession(fallbackSessions: cached);
       }
     }
     if (savedOutbox != null && savedOutbox.isNotEmpty) {
@@ -4196,11 +4459,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
 
-    // 2. Load heavy offline history, pending outbox, and device LAN IPs off the critical connect path!
+    // 2. Load heavy offline history, pending outbox, and launch intents off the critical connect path!
     unawaited(_hydrateBackgroundCachesAsync());
     if (isAndroid) {
-      unawaited(_refreshDeviceLocalIps());
-      unawaited(_loadInstalledAppVersion());
       unawaited(() async {
         final launchPayload = await native.takePendingNotification();
         if (launchPayload != null && launchPayload.isNotEmpty && mounted) {
@@ -4214,6 +4475,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
 
     // 3. Await ONLY tiny critical metadata (prefs & hosts are zero-wait when preloaded in `main()`!).
+    //    If `main()` already knows the active host is remote, overlap Android Keystore `vault.getBatch`
+    //    right here at t=0ms instead of serializing it after storage loads!
+    final preloadedRemoteActiveId = (!state.activeHost.isLocal && preloadedInitialPrefs != null)
+        ? state.activeHostId
+        : null;
+    final earlyActiveSecretsFuture = preloadedRemoteActiveId != null
+        ? native.getSecretsBatch([
+            'host_token_$preloadedRemoteActiveId',
+            'host_cookie_$preloadedRemoteActiveId',
+          ])
+        : null;
+
     final storage = GrassBagStorage.instance;
     final loaded = await Future.wait<Object?>([
       preloadedInitialPrefs != null ? Future.value(preloadedInitialPrefs) : storage.loadPrefs(),
@@ -4306,10 +4579,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           .firstOrNull;
       Map<String, String?> activeSecrets = const {};
       if (activeRemoteCandidate != null) {
-        activeSecrets = await native.getSecretsBatch([
-          'host_token_${activeRemoteCandidate.id}',
-          'host_cookie_${activeRemoteCandidate.id}',
-        ]);
+        if (earlyActiveSecretsFuture != null && activeRemoteCandidate.id == preloadedRemoteActiveId) {
+          activeSecrets = await earlyActiveSecretsFuture;
+        } else {
+          activeSecrets = await native.getSecretsBatch([
+            'host_token_${activeRemoteCandidate.id}',
+            'host_cookie_${activeRemoteCandidate.id}',
+          ]);
+        }
       }
       if (!mounted) return;
       final parsed = <ManagedHost>[];
@@ -4394,6 +4671,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           nextActiveIsRemote &&
           _liveClient == null &&
           state.connectionPhase == ConnectionPhase.disconnected;
+      if (prefs?['isDark'] is bool) {
+        _hasExplicitThemePref = true;
+      }
       state = state.copyWith(
         isDark: prefs?['isDark'] is bool ? prefs!['isDark'] as bool : state.isDark,
         accent: accentName != null
@@ -4415,6 +4695,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         autoFoldSteps: prefs?['autoFoldSteps'] is bool
             ? prefs!['autoFoldSteps'] as bool
             : state.autoFoldSteps,
+        enterToSendOverride: (!_userEditedEnterToSend && prefs?['enterToSend'] is bool)
+            ? prefs!['enterToSend'] as bool
+            : state.enterToSendOverride,
+        codeBlockWrap: (!_userEditedCodeBlockWrap && prefs?['codeBlockWrap'] is bool)
+            ? prefs!['codeBlockWrap'] as bool
+            : state.codeBlockWrap,
+        recentModelKeys: (state.recentModelKeys.isEmpty && prefs?['recentModelKeys'] is List)
+            ? (prefs!['recentModelKeys'] as List)
+                .map((e) => e.toString().trim())
+                .where((e) => e.isNotEmpty)
+                .take(4)
+                .toList(growable: false)
+            : state.recentModelKeys,
         useSystemProxy: prefs?['useSystemProxy'] is bool
             ? prefs!['useSystemProxy'] as bool
             : state.useSystemProxy,
@@ -4452,27 +4745,47 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     // Hydrate warm UI preview (cached recent sessions, workspaces, models & signed-in status)
     // immediately on Frame 1 while live DSH boots/connects in the background!
-    if (!userSwitchedDuringHydrate && _liveClient == null && state.sessions.isEmpty) {
+    // NOTE: Do NOT guard on `state.sessions.isEmpty` — `_hydrateBackgroundCachesAsync()` can
+    // populate `sessions` first, and we STILL need `modelGroups`, `workspaces`, and `accountSignedIn`
+    // from `startup_snapshot_v1` so the splash fast-path and composer model pill are immediately warm!
+    if (!userSwitchedDuringHydrate && _liveClient == null) {
       final snap = _readStartupSnapshotForHost(state.activeHostId);
       if (snap != null) {
         state = state.copyWith(
-          sessions: snap.sessions.isNotEmpty ? snap.sessions : state.sessions,
-          workspaces: snap.workspaces.isNotEmpty ? snap.workspaces : state.workspaces,
-          activeWorkspace: snap.activeWorkspace.isNotEmpty
+          sessions: (state.sessions.isEmpty && snap.sessions.isNotEmpty)
+              ? snap.sessions
+              : state.sessions,
+          workspaces: (state.workspaces.isEmpty && snap.workspaces.isNotEmpty)
+              ? snap.workspaces
+              : state.workspaces,
+          activeWorkspace: (state.activeWorkspace.isEmpty && snap.activeWorkspace.isNotEmpty)
               ? snap.activeWorkspace
               : state.activeWorkspace,
-          modelGroups: snap.modelGroups.isNotEmpty ? snap.modelGroups : state.modelGroups,
-          routableProviders: snap.routableProviders.isNotEmpty
+          modelGroups: (state.modelGroups.isEmpty && snap.modelGroups.isNotEmpty)
+              ? snap.modelGroups
+              : state.modelGroups,
+          routableProviders: (state.routableProviders.isEmpty && snap.routableProviders.isNotEmpty)
               ? snap.routableProviders
               : state.routableProviders,
-          activeModelProvider: snap.activeModelProvider.isNotEmpty
-              ? snap.activeModelProvider
-              : state.activeModelProvider,
-          activeModelId: snap.activeModelId.isNotEmpty ? snap.activeModelId : state.activeModelId,
-          modelName: snap.modelName.isNotEmpty ? snap.modelName : state.modelName,
-          modelShort: snap.modelShort.isNotEmpty ? snap.modelShort : state.modelShort,
-          modelEffortId: snap.modelEffortId.isNotEmpty ? snap.modelEffortId : state.modelEffortId,
-          modelEffort: snap.modelEffort.isNotEmpty ? snap.modelEffort : state.modelEffort,
+          activeModelProvider:
+              (state.activeModelProvider.isEmpty && snap.activeModelProvider.isNotEmpty)
+                  ? snap.activeModelProvider
+                  : state.activeModelProvider,
+          activeModelId: (state.activeModelId.isEmpty && snap.activeModelId.isNotEmpty)
+              ? snap.activeModelId
+              : state.activeModelId,
+          modelName: (state.modelGroups.isEmpty && snap.modelName.isNotEmpty)
+              ? snap.modelName
+              : state.modelName,
+          modelShort: (state.modelGroups.isEmpty && snap.modelShort.isNotEmpty)
+              ? snap.modelShort
+              : state.modelShort,
+          modelEffortId: (state.modelEffortId.isEmpty && snap.modelEffortId.isNotEmpty)
+              ? snap.modelEffortId
+              : state.modelEffortId,
+          modelEffort: (state.modelEffort.isEmpty && snap.modelEffort.isNotEmpty)
+              ? snap.modelEffort
+              : state.modelEffort,
           accountSnapshot: (snap.accountSignedIn && state.accountSnapshot == null)
               ? const <String, dynamic>{
                   'fast': true,
@@ -4482,6 +4795,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               : state.accountSnapshot,
         );
       }
+      // If offline history already loaded before `_hostContexts` was ready, restore active session preview now!
+      _tryPreviewCachedLastSession();
     }
 
     // Hydrate inactive remote hosts' Keystore secrets in ONE background batch IPC!
@@ -4491,11 +4806,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     if (!mounted) return;
     if (isAndroid) {
-      _syncNativeThemePalette();
+      // `main()` already called `syncThemeMode()` with exact preloaded prefs; only sync again if
+      // prefs weren't preloaded in `main()`.
+      if (preloadedInitialPrefs == null) {
+        _syncNativeThemePalette();
+      }
       if (userSwitchedDuringHydrate) {
         if (earlyNativeStatusFuture == null) {
           unawaited(refreshNativeStatus(skipAutoConnect: true));
         }
+        unawaited(_refreshDeviceLocalIps());
+        unawaited(_loadInstalledAppVersion());
         return;
       }
       final bootGen = _hostConnectGen;
@@ -4514,6 +4835,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           loadingSessions: state.sessions.isEmpty,
         );
         unawaited(_tryConnectLiveHost(state.activeHost, gen: bootGen));
+      }
+      if (mounted) {
+        // Non-Frame-0 utility IPCs run strictly after critical storage/Keystore/connect dispatch.
+        unawaited(_refreshDeviceLocalIps());
+        unawaited(_loadInstalledAppVersion());
       }
     } else if (kIsWeb) {
       _scheduleSilentAppUpdateCheck();
@@ -4663,7 +4989,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (_persistPrefsTimer != null) _persistPrefs(immediate: true);
     if (_persistHostsTimer != null) _persistHosts(immediate: true);
     if (GrassBagNativeBridge.instance.isAndroidNative) {
-      _syncAndroidKeepalive(force: true);
+      // Preserve Android's native 120s app-switch & 90s post-turn grace locks while transitioning.
+      _syncAndroidKeepalive(force: true, preserveNativeGrace: true);
     }
   }
 
@@ -4675,7 +5002,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (_persistPrefsTimer != null) _persistPrefs(immediate: true);
     if (_persistHostsTimer != null) _persistHosts(immediate: true);
     if (GrassBagNativeBridge.instance.isAndroidNative) {
-      _syncAndroidKeepalive(force: true);
+      _syncAndroidKeepalive(force: true, preserveNativeGrace: true);
     }
   }
 
@@ -4700,45 +5027,70 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // while strictly respecting an explicit user Stop action (`_userStoppedLocalEngine`).
     if (!_userStoppedLocalEngine) {
       _autoStartRequestedGen = -1;
+      _localConnectRecoveryRound = 0;
     }
     unawaited(_refreshDeviceLocalIps());
-    if (GrassBagNativeBridge.instance.isAndroidNative) {
+    final native = GrassBagNativeBridge.instance;
+    if (native.isAndroidNative) {
       _syncAndroidKeepalive(force: true);
       // refreshNativeStatus already fetches runtime + permissions + safety in a single parallel batch!
-      unawaited(refreshNativeStatus(connectGen: _hostConnectGen));
+      unawaited(refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true));
     }
     final client = _liveClient;
     if (client != null) {
-      // Avoid forcibly closing in-flight remote HTTP sockets during transient overlays or brief switches!
+      // Avoid forcibly closing in-flight HTTP sockets during transient overlays or brief switches,
+      // while still flushing stale keep-alive pools after sustained mobile Doze/backgrounding.
       final activeTaskRunning = state.isStreaming || state.phoneLiveActive;
-      final shouldResetRemotePool = wasActuallyBackgrounded &&
-          !state.activeHost.isLocal &&
-          (activeTaskRunning ? bgMs >= 15000 : bgMs >= 3000);
-      if (shouldResetRemotePool) {
+      final shouldResetPool = wasActuallyBackgrounded &&
+          (state.activeHost.isLocal
+              ? bgMs >= 10000
+              : (activeTaskRunning ? bgMs >= 15000 : bgMs >= 3000));
+      if (shouldResetPool) {
         client.resetConnectionPool();
       }
       if (client.stream.phase != ConnectionPhase.connected) {
         client.stream.reconnectNow();
+        if (state.activeHost.isLocal && native.isAndroidNative && !_userStoppedLocalEngine) {
+          unawaited(() async {
+            await native.ensureLocalEngineHealthy(
+              trigger: 'resume_disconnected',
+              allowRestart: true,
+            );
+            if (!mounted || !state.activeHost.isLocal) return;
+            await refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true);
+          }());
+        }
         return;
       }
       // On pure transient overlays (`!wasActuallyBackgrounded`), skip redundant liveness/10-RPC churn!
       if (!wasActuallyBackgrounded) return;
       final alive = await client.stream.checkLiveness(
         timeout: const Duration(milliseconds: 2500),
+        force: bgMs >= 1500,
       );
       if (!mounted || !_isStillLive(client)) return;
       if (!alive) {
-        // Bypass the 4s silent reconnect grace window when resume explicitly detected a dead socket!
+        // Bypass the 4s silent reconnect grace window when resume explicitly detected a dead socket,
+        // unless the stream already recovered while we awaited the probe!
         _reconnectGraceTimer?.cancel();
         _reconnectGraceTimer = null;
-        if (state.connectionPhase == ConnectionPhase.connected) {
+        if (state.connectionPhase == ConnectionPhase.connected &&
+            client.stream.phase != ConnectionPhase.connected) {
           state = state.copyWith(
             connectionPhase: ConnectionPhase.reconnecting,
             streamStalled: state.isStreaming ? true : state.streamStalled,
           );
         }
-        if (!state.activeHost.isLocal) {
-          client.resetConnectionPool();
+        client.resetConnectionPool();
+        if (state.activeHost.isLocal && native.isAndroidNative && !_userStoppedLocalEngine) {
+          unawaited(() async {
+            await native.ensureLocalEngineHealthy(
+              trigger: 'resume_dead_ws',
+              allowRestart: true,
+            );
+            if (!mounted || !state.activeHost.isLocal) return;
+            await refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true);
+          }());
         }
         return;
       }
@@ -4760,11 +5112,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           );
         }
       }
-    } else if (!state.activeHost.isLocal &&
+    } else if (((!state.activeHost.isLocal) ||
+            (!native.isAndroidNative && state.activeHost.address.startsWith('http'))) &&
         !state.activeHost.needsAuth &&
         state.connectionPhase != ConnectionPhase.connecting &&
         state.connectionPhase != ConnectionPhase.needsAuth) {
-      // Auto-reconnect remote host after returning from background or network handoff
+      // Auto-reconnect HTTP host after returning from background or network handoff
       // (skip when calmly waiting for user to paste token / authorize!).
       final gen = ++_hostConnectGen;
       state = state.copyWith(
@@ -4812,11 +5165,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!mounted) return;
       unawaited(
         GrassBagStorage.instance.savePrefs({
-          'isDark': state.isDark,
+          if (_hasExplicitThemePref) 'isDark': state.isDark,
           'accent': state.accent.name,
           'glassTier': state.glassTier.name,
           'glassOpticalStrength': state.glassOpticalStrength,
           'autoFoldSteps': state.autoFoldSteps,
+          if (state.enterToSendOverride != null) 'enterToSend': state.enterToSendOverride,
+          'codeBlockWrap': state.codeBlockWrap,
+          if (state.recentModelKeys.isNotEmpty) 'recentModelKeys': state.recentModelKeys,
           'useSystemProxy': state.useSystemProxy,
           'safetyPolicy': state.safetyPolicy,
           'phoneConfirmHighRisk': state.phoneConfirmHighRisk,
@@ -4887,9 +5243,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (!skipAutoConnect) {
       _pendingAutoConnectRequested = true;
     }
-    if (_inFlightNativeStatus != null && !forceFresh && !awaitPermissions) {
+    final canCoalesce = _inFlightNativeStatus != null &&
+        !forceFresh &&
+        !awaitPermissions &&
+        (connectGen == null || connectGen == _inFlightNativeStatusGen);
+    if (canCoalesce) {
       return _inFlightNativeStatus!;
     }
+    _inFlightNativeStatusGen = connectGen;
     final fut = _refreshNativeStatusImpl(
       connectGen: connectGen,
       skipAutoConnect: skipAutoConnect,
@@ -4899,6 +5260,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     fut.whenComplete(() {
       if (identical(_inFlightNativeStatus, fut)) {
         _inFlightNativeStatus = null;
+        _inFlightNativeStatusGen = null;
       }
     });
     return fut;
@@ -4911,34 +5273,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) async {
     final seq = ++_nativeStatusSeq;
     final native = GrassBagNativeBridge.instance;
-    // Kick off permissions + safety in parallel off the critical local-engine connect path so
-    // cold-start local UDS connection never waits behind 6+ Android Binder permission IPCs!
-    final permsAndSafetyFuture = Future.wait<Object?>([
-      native.getPermissionsStatus(),
-      native.getSafetyStatus(),
-    ]);
+    // Reuse coalesced `refreshPermissionsOnly()` off the critical local-engine connect path so
+    // concurrent `accessibility_state` / `runtime.status` calls share ONE permission IPC batch!
+    final permsFuture = refreshPermissionsOnly();
     final rt = await native.getRuntimeStatus();
     if (!mounted || seq != _nativeStatusSeq) return;
     if (awaitPermissions) {
-      final extraRes = await permsAndSafetyFuture;
-      final perms = extraRes[0] as NativePermissionsStatus?;
-      final safety = extraRes[1] as Map<String, dynamic>?;
-      _lastPermissionsRefreshSucceeded =
-          !native.isAndroidNative || (perms != null && safety != null);
+      await permsFuture;
       if (!mounted || seq != _nativeStatusSeq) return;
-      _applyPermissionsAndSafetySnapshot(perms, safety);
     } else {
-      // Apply permissions & safety asynchronously as soon as their IPCs settle (or immediately if already done).
-      unawaited(
-        permsAndSafetyFuture.then((extraRes) {
-          final perms = extraRes[0] as NativePermissionsStatus?;
-          final safety = extraRes[1] as Map<String, dynamic>?;
-          _lastPermissionsRefreshSucceeded =
-              !native.isAndroidNative || (perms != null && safety != null);
-          if (!mounted || seq != _nativeStatusSeq) return;
-          _applyPermissionsAndSafetySnapshot(perms, safety);
-        }),
-      );
+      unawaited(permsFuture);
     }
     if (connectGen != null && connectGen != _hostConnectGen) return;
     final shouldAutoConnect = !skipAutoConnect || _pendingAutoConnectRequested;
@@ -5057,11 +5401,34 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               rt.bridgeHttpUrl,
               rt.bridgeToken,
               gen: gen,
+              udsReady: rt.udsReady,
             ),
           );
         }
       } else if (rt.engineRunning && _liveClient != null) {
-        if (state.loadingSessions &&
+        final tokenRotated = rt.bridgeToken.isNotEmpty &&
+            _boundLocalToken != null &&
+            _boundLocalToken != rt.bridgeToken;
+        final socketChanged = rt.bridgeSocketPath.isNotEmpty &&
+            _boundLocalSocketPath != null &&
+            _boundLocalSocketPath != rt.bridgeSocketPath;
+        final udsLostWhileOnUds = _boundLocalIsUnix && !rt.udsReady;
+        final needsLocalRebind = tokenRotated ||
+            socketChanged ||
+            udsLostWhileOnUds ||
+            _liveClient!.stream.phase == ConnectionPhase.needsAuth;
+        if (needsLocalRebind && rt.bridgeToken.isNotEmpty) {
+          unawaited(
+            _connectLocalAndroidEngine(
+              rt.bridgeSocketPath,
+              rt.bridgeHttpUrl,
+              rt.bridgeToken,
+              gen: gen,
+              udsReady: rt.udsReady,
+              forceRebind: true,
+            ),
+          );
+        } else if (state.loadingSessions &&
             state.connectionPhase == ConnectionPhase.connected &&
             !state.hydratingDomains) {
           state = state.copyWith(loadingSessions: false);
@@ -5076,6 +5443,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           state = state.copyWith(
             connectionPhase: ConnectionPhase.connecting,
             loadingSessions: true,
+            isStreaming: false,
+            isStopping: false,
+            sendStage: SendStage.idle,
+            streamStalled: false,
           );
           unawaited(() async {
             try {
@@ -5117,17 +5488,32 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
         } else if (state.loadingSessions ||
             state.hydratingDomains ||
+            state.isStreaming ||
+            state.isStopping ||
+            state.sendStage != SendStage.idle ||
+            state.streamStalled ||
             state.connectionPhase != ConnectionPhase.disconnected) {
           state = state.copyWith(
             loadingSessions: false,
             hydratingDomains: false,
+            isStreaming: false,
+            isStopping: false,
+            sendStage: SendStage.idle,
+            streamStalled: false,
             connectionPhase: ConnectionPhase.disconnected,
           );
         }
       } else if (rt.engineState == 'starting') {
+        if (_liveClient != null) {
+          _detachLiveClientsSync();
+        }
         state = state.copyWith(
           connectionPhase: ConnectionPhase.connecting,
           loadingSessions: true,
+          isStreaming: false,
+          isStopping: false,
+          sendStage: SendStage.idle,
+          streamStalled: false,
         );
       } else if (!rt.engineRunning) {
         if (_liveClient != null) {
@@ -5136,6 +5522,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         state = state.copyWith(
           loadingSessions: false,
           hydratingDomains: false,
+          isStreaming: false,
+          isStopping: false,
+          sendStage: SendStage.idle,
+          streamStalled: false,
           connectionPhase: rt.engineState == 'error'
               ? ConnectionPhase.error
               : ConnectionPhase.disconnected,
@@ -5149,83 +5539,196 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String httpUrl,
     String token, {
     int? gen,
+    bool udsReady = true,
+    bool forceRebind = false,
   }) async {
     final targetGen = gen ?? _hostConnectGen;
-    // Deduplicate strictly by host generation so `engine_ready` and `refreshNativeStatus`
-    // can never race each other even if one carries an empty socketPath!
-    if (_connectingLocalAndroid && _connectingLocalGen == targetGen) return;
-    if (_liveClient != null && state.activeHost.isLocal && state.connectionPhase == ConnectionPhase.connected) {
+    final paramsKey = '$targetGen|$socketPath|$httpUrl|$token|$udsReady';
+    // Identical concurrent callers (e.g. `engine_ready` + `refreshNativeStatus` or
+    // `ensureLocalWebUiReady`) share the in-flight Future, while newer parameters or
+    // `forceRebind` cleanly supersede any stale attempt.
+    if (!forceRebind &&
+        _connectingLocalAndroid &&
+        _connectingLocalGen == targetGen &&
+        _localConnectParamsKey == paramsKey &&
+        _localConnectFuture != null) {
+      return _localConnectFuture!;
+    }
+    if (!forceRebind &&
+        _liveClient != null &&
+        state.activeHost.isLocal &&
+        state.connectionPhase == ConnectionPhase.connected &&
+        _liveClient!.stream.phase == ConnectionPhase.connected &&
+        (_boundLocalToken == null || _boundLocalToken == token) &&
+        (!udsReady || _boundLocalIsUnix || socketPath.isEmpty)) {
       return;
     }
+    _localConnectRetryTimer?.cancel();
+    _localConnectRetryTimer = null;
+    final attemptSeq = ++_localConnectAttemptSeq;
     _connectingLocalAndroid = true;
     _connectingLocalGen = targetGen;
+    _localConnectParamsKey = paramsKey;
 
-    Object? lastError;
-    const retryDelaysMs = [0, 450, 1000];
-    try {
-      for (var attempt = 0; attempt < retryDelaysMs.length; attempt++) {
-        if (retryDelaysMs[attempt] > 0) {
-          await Future<void>.delayed(Duration(milliseconds: retryDelaysMs[attempt]));
-        }
-        if (!mounted || targetGen != _hostConnectGen || !state.activeHost.isLocal) return;
-
-        // Prefer 0600 UDS across retries (giving Cordis reload brief grace) before TCP loopback fallback.
-        if (socketPath.isNotEmpty) {
-          final ok = await _connectUnixBridge(socketPath, token, gen: targetGen);
-          if (ok || targetGen != _hostConnectGen) return;
-          if (attempt == 0) {
-            await Future<void>.delayed(const Duration(milliseconds: 280));
-            if (!mounted || targetGen != _hostConnectGen || !state.activeHost.isLocal) return;
-            final okRetry = await _connectUnixBridge(socketPath, token, gen: targetGen);
-            if (okRetry || targetGen != _hostConnectGen) return;
+    Future<void> run() async {
+      Object? lastError;
+      const retryDelaysMs = [0, 220, 600];
+      try {
+        for (var attempt = 0; attempt < retryDelaysMs.length; attempt++) {
+          if (retryDelaysMs[attempt] > 0) {
+            await Future<void>.delayed(Duration(milliseconds: retryDelaysMs[attempt]));
           }
-        }
-
-        GbridgeClient? client;
-        try {
-          _detachLiveClientsSync(preserveLocalConnectLock: true);
-          if (!mounted || targetGen != _hostConnectGen || !state.activeHost.isLocal) return;
-          client = GbridgeClient(
-            HostEndpoint.http(baseUri: Uri.parse(httpUrl), token: token),
-            timeout: const Duration(seconds: 20),
-          );
-          final loaded = await _fetchBootstrapOrCapabilities(client);
-          if (!mounted || targetGen != _hostConnectGen || !state.activeHost.isLocal) {
-            await client.dispose();
+          if (!mounted ||
+              targetGen != _hostConnectGen ||
+              attemptSeq != _localConnectAttemptSeq ||
+              !state.activeHost.isLocal) {
             return;
           }
-          await _bindFullLiveClient(
-            client,
-            'local',
-            loaded.caps,
-            gen: targetGen,
-            preloadedBootstrap: loaded.bootstrap,
-          );
+
+          // Prefer 0600 UDS when ready (giving Cordis reload brief grace) before TCP loopback fallback.
+          if (socketPath.isNotEmpty && (udsReady || attempt > 0)) {
+            final ok = await _connectUnixBridge(
+              socketPath,
+              token,
+              gen: targetGen,
+              attemptSeq: attemptSeq,
+            );
+            if (ok ||
+                targetGen != _hostConnectGen ||
+                attemptSeq != _localConnectAttemptSeq) {
+              return;
+            }
+            if (attempt == 0 && udsReady) {
+              await Future<void>.delayed(const Duration(milliseconds: 120));
+              if (!mounted ||
+                  targetGen != _hostConnectGen ||
+                  attemptSeq != _localConnectAttemptSeq ||
+                  !state.activeHost.isLocal) {
+                return;
+              }
+              final okRetry = await _connectUnixBridge(
+                socketPath,
+                token,
+                gen: targetGen,
+                attemptSeq: attemptSeq,
+              );
+              if (okRetry ||
+                  targetGen != _hostConnectGen ||
+                  attemptSeq != _localConnectAttemptSeq) {
+                return;
+              }
+            }
+          }
+
+          GbridgeClient? client;
+          try {
+            if (!mounted ||
+                targetGen != _hostConnectGen ||
+                attemptSeq != _localConnectAttemptSeq ||
+                !state.activeHost.isLocal) {
+              return;
+            }
+            _detachLiveClientsSync(preserveLocalConnectLock: true);
+            client = GbridgeClient(
+              HostEndpoint.http(baseUri: Uri.parse(httpUrl), token: token),
+              timeout: const Duration(seconds: 8),
+            );
+            WelcomeInfo? preconnectedWelcome;
+            final earlyWsFuture = client.stream
+                .connect()
+                .then<WelcomeInfo?>((w) {
+                  preconnectedWelcome = w;
+                  return w;
+                })
+                .catchError((_) => null);
+            final loaded = await _fetchBootstrapOrCapabilities(client);
+            if (!mounted ||
+                targetGen != _hostConnectGen ||
+                attemptSeq != _localConnectAttemptSeq ||
+                !state.activeHost.isLocal) {
+              await client.dispose();
+              return;
+            }
+            final wsReadyNow = preconnectedWelcome != null ||
+                client.stream.phase == ConnectionPhase.connected;
+            _boundLocalToken = token;
+            _boundLocalSocketPath = socketPath;
+            _boundLocalIsUnix = false;
+            _localConnectRecoveryRound = 0;
+            await _bindFullLiveClient(
+              client,
+              'local',
+              loaded.caps,
+              gen: targetGen,
+              alreadyConnected: wsReadyNow,
+              initialWelcome: preconnectedWelcome ?? client.stream.lastWelcome,
+              pendingWsConnect: wsReadyNow ? null : earlyWsFuture,
+              preloadedBootstrap: loaded.bootstrap,
+            );
+            return;
+          } catch (e) {
+            lastError = e;
+            await client?.dispose();
+          }
+        }
+
+        if (!mounted ||
+            targetGen != _hostConnectGen ||
+            attemptSeq != _localConnectAttemptSeq ||
+            !state.activeHost.isLocal) {
           return;
-        } catch (e) {
-          lastError = e;
-          await client?.dispose();
+        }
+        state = state.copyWith(
+          loadingSessions: false,
+          hydratingDomains: false,
+          connectionPhase: ConnectionPhase.error,
+          hosts: [
+            for (final h in state.hosts)
+              h.isLocal
+                  ? h.copyWith(online: false, bridged: false, lastError: formatReadableError(lastError))
+                  : h,
+          ],
+        );
+        // Bounded background self-heal if native engine still runs (e.g. slow Cordis reload or
+        // transient socket/token rotation right after boot).
+        if (GrassBagNativeBridge.instance.isAndroidNative &&
+            !_userStoppedLocalEngine &&
+            _localConnectRecoveryRound < 3) {
+          final round = ++_localConnectRecoveryRound;
+          final delayMs = round == 1 ? 1500 : (round == 2 ? 3500 : 7000);
+          _localConnectRetryTimer?.cancel();
+          _localConnectRetryTimer = Timer(Duration(milliseconds: delayMs), () {
+            _localConnectRetryTimer = null;
+            if (!mounted ||
+                targetGen != _hostConnectGen ||
+                !state.activeHost.isLocal ||
+                _liveClient != null ||
+                _userStoppedLocalEngine) {
+              return;
+            }
+            unawaited(() async {
+              await GrassBagNativeBridge.instance.ensureLocalEngineHealthy(
+                trigger: 'connect_retry_$round',
+                allowRestart: round >= 2,
+              );
+              if (!mounted || targetGen != _hostConnectGen || !state.activeHost.isLocal) return;
+              await refreshNativeStatus(connectGen: targetGen, forceFresh: true);
+            }());
+          });
+        }
+      } finally {
+        if (_localConnectAttemptSeq == attemptSeq) {
+          _connectingLocalAndroid = false;
+          _connectingLocalGen = null;
+          _localConnectParamsKey = null;
+          _localConnectFuture = null;
         }
       }
-
-      if (!mounted || targetGen != _hostConnectGen || !state.activeHost.isLocal) return;
-      state = state.copyWith(
-        loadingSessions: false,
-        hydratingDomains: false,
-        connectionPhase: ConnectionPhase.error,
-        hosts: [
-          for (final h in state.hosts)
-            h.isLocal
-                ? h.copyWith(online: false, bridged: false, lastError: formatReadableError(lastError))
-                : h,
-        ],
-      );
-    } finally {
-      if (_connectingLocalGen == targetGen) {
-        _connectingLocalAndroid = false;
-        _connectingLocalGen = null;
-      }
     }
+
+    final fut = run();
+    _localConnectFuture = fut;
+    return fut;
   }
 
   Future<void> bootstrapLocalRuntime() async {
@@ -5338,7 +5841,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
     await native.stopLocalEngine();
-    await refreshNativeStatus(skipAutoConnect: true);
+    await refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
     if (!mounted) return;
     showToast('本机 DSH 引擎已停止', tone: ToastTone.info);
   }
@@ -5620,21 +6123,34 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   void showToast(String text, {ToastTone tone = ToastTone.ok, String? detail}) {
     if (!mounted) return;
+    final now = DateTime.now();
+    // Deduplicate rapid identical toasts within 1.2s so retries/listeners never flicker the pill.
+    if (state.toast != null &&
+        _lastToastText == text &&
+        _lastToastTone == tone &&
+        _lastToastAt != null &&
+        now.difference(_lastToastAt!) < const Duration(milliseconds: 1200)) {
+      return;
+    }
     final isUrgentCurrent =
         state.toast?.tone == ToastTone.error || state.toast?.tone == ToastTone.warn;
     final isUrgentIncoming = tone == ToastTone.error || tone == ToastTone.warn;
-    // Never let a lower-priority informational or background success toast wipe a fresh error/warning toast!
-    if (!isUrgentIncoming &&
+    // Never let a lower-priority informational toast wipe a fresh error/warning toast,
+    // while still honoring explicit user action confirmations (`ToastTone.ok`, e.g., Copy/Pin).
+    if (tone == ToastTone.info &&
         isUrgentCurrent &&
         _lastWarnToastAt != null &&
-        DateTime.now().difference(_lastWarnToastAt!) < const Duration(milliseconds: 2200)) {
+        now.difference(_lastWarnToastAt!) < const Duration(milliseconds: 2200)) {
       return;
     }
     if (isUrgentIncoming) {
-      _lastWarnToastAt = DateTime.now();
+      _lastWarnToastAt = now;
     } else if (!isUrgentCurrent) {
       _lastWarnToastAt = null;
     }
+    _lastToastText = text;
+    _lastToastTone = tone;
+    _lastToastAt = now;
     _toastTimer?.cancel();
     final id = ++_toastSeq;
     state = state.copyWith(
@@ -5670,7 +6186,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(
       recentErrors: nextErrors.length > 30 ? nextErrors.sublist(0, 30) : nextErrors,
     );
-    final shortToast = error != null ? '$summary：${detail.split('\n').first}' : summary;
+    String shortToast = summary;
+    if (error != null) {
+      final classified = classifyReadableError(detail);
+      if (classified.title.isNotEmpty && classified.title != '请求未完成') {
+        shortToast = summary.contains(classified.title)
+            ? summary
+            : '$summary · ${classified.title}';
+      } else {
+        final firstLine = detail.split('\n').first.trim();
+        if (firstLine.isNotEmpty &&
+            !firstLine.contains('Exception:') &&
+            !firstLine.contains('HTTP 5') &&
+            firstLine.length <= 42) {
+          shortToast = '$summary：$firstLine';
+        }
+      }
+    }
     showToast(shortToast, tone: ToastTone.error, detail: detail);
   }
 
@@ -5695,15 +6227,30 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         accentPrimary: tokens.primary.toARGB32(),
         accentHi: tokens.primaryHi.toARGB32(),
         bgSolid: tokens.bgSolid.toARGB32(),
+        followSystemTheme: !_hasExplicitThemePref,
         activeHostId: state.activeHostId,
       ),
     );
   }
 
+  bool _hasExplicitThemePref = preloadedInitialPrefs?['isDark'] is bool;
+
   void setDark(bool dark) {
-    if (state.isDark == dark) return;
+    _hasExplicitThemePref = true;
+    if (state.isDark == dark) {
+      _persistPrefs();
+      return;
+    }
     state = state.copyWith(isDark: dark);
     _persistPrefs();
+    _syncNativeThemePalette(isDark: dark);
+  }
+
+  void syncSystemBrightness(Brightness brightness) {
+    if (_hasExplicitThemePref) return;
+    final dark = brightness == Brightness.dark;
+    if (state.isDark == dark) return;
+    state = state.copyWith(isDark: dark);
     _syncNativeThemePalette(isDark: dark);
   }
 
@@ -5715,6 +6262,53 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   bool _userEditedGlassOpticalStrength = false;
+  bool _userEditedEnterToSend = false;
+  bool _userEditedCodeBlockWrap = false;
+
+  void setEnterToSend(bool enabled, {bool persistImmediately = false}) {
+    _userEditedEnterToSend = true;
+    final changed = state.enterToSendOverride != enabled;
+    if (changed) {
+      state = state.copyWith(enterToSendOverride: enabled);
+    }
+    if (changed || persistImmediately) {
+      _persistPrefs(immediate: persistImmediately);
+    }
+  }
+
+  void setCodeBlockWrap(bool enabled, {bool persistImmediately = false}) {
+    _userEditedCodeBlockWrap = true;
+    final changed = state.codeBlockWrap != enabled;
+    if (changed) {
+      state = state.copyWith(codeBlockWrap: enabled);
+    }
+    if (changed || persistImmediately) {
+      _persistPrefs(immediate: persistImmediately);
+    }
+  }
+
+  void _recordRecentModelKey(String providerId, String modelId) {
+    final m = modelId.trim();
+    if (m.isEmpty) return;
+    final key = '${providerId.trim()}::$m';
+    final next = <String>[
+      key,
+      for (final existing in state.recentModelKeys)
+        if (existing != key) existing,
+    ].take(4).toList(growable: false);
+    if (next.length == state.recentModelKeys.length) {
+      var same = true;
+      for (var i = 0; i < next.length; i++) {
+        if (next[i] != state.recentModelKeys[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    state = state.copyWith(recentModelKeys: next);
+    _persistPrefs();
+  }
 
   void setGlassTier(GrassBagGlassTier tier) {
     if (state.glassTier == tier) return;
@@ -6066,6 +6660,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (needsUnreadClear && target != null) {
       target = target.copyWith(unread: false);
     }
+    _ensureOfflineTurnsLoadedForSession(state.activeHostId, sessionId);
     final rawCachedTurns = _sessionTurnsMemory[sessionId] ?? const <NormalizedTurn>[];
     // If a cached session finished in the background (`target?.running == false`), don't render
     // a stale live streaming cursor while the fresh authoritative bundle loads!
@@ -6340,36 +6935,65 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                     : prev,
               );
             } else {
-              // Stock DSH `session/page` defaults a persisted `user/message` (whose `assistant/message`
-              // & `turn/end` haven't been persisted yet) to `status: 'completed'`. Never let an empty
-              // or regressive HTTP snapshot wipe live WebSocket streaming progress!
-              final sessionStillRunning = targetSession?.running == true ||
+              // Read live post-await session running state (never stale pre-await snapshot!) so a
+              // completed turn never stays stuck spinning after WS `session.status (running: false)`.
+              final sessionStillRunning =
                   state.sessions.any((s) => s.id == sessionId && s.running);
-              final freshSubstantive = fresh.assistantText.length >= prev.assistantText.length &&
-                  mergedSteps.length >= prev.steps.length &&
-                  (fresh.assistantText.isNotEmpty ||
-                      mergedSteps.isNotEmpty ||
-                      prev.assistantText.isEmpty && prev.steps.isEmpty);
-              final freshHasSubstantiveCompletion = fresh.status == 'completed' &&
-                  (fresh.usage != null ||
-                      fresh.deliverables.isNotEmpty ||
-                      (!sessionStillRunning && freshSubstantive) ||
-                      (authoritativeSync &&
-                          freshSubstantive &&
-                          !mergedSteps.any((s) => s is ToolStep && s.status == 'running')));
-              final freshTerminalAuthoritative = fresh.status == 'error' ||
-                  fresh.status == 'cancelled' ||
-                  fresh.status == 'interrupted' ||
-                  freshHasSubstantiveCompletion;
-              effectiveTurns.add(
-                freshTerminalAuthoritative
-                    ? fresh.copyWith(
-                        stableKey: prev.stableKey,
-                        steps: mergedSteps,
-                        userMessage: mergedUser,
-                      )
-                    : prev,
-              );
+              if (authoritativeSync && !sessionStillRunning) {
+                // Authoritative sync confirms the session is no longer running: NEVER leave the
+                // UI wedged in `isStreaming: true` forever even if persisted text was empty or a
+                // tool step missed its `tool.end` frame!
+                final finalizedSteps = [
+                  for (final step in mergedSteps)
+                    (step is ToolStep && step.status == 'running')
+                        ? step.copyWith(
+                            status: 'cancelled',
+                            summary: step.summary.isNotEmpty
+                                ? step.summary
+                                : '连接中断，工具执行状态已结束',
+                          )
+                        : step,
+                ];
+                final bestText = fresh.assistantText.length >= prev.assistantText.length
+                    ? fresh.assistantText
+                    : prev.assistantText;
+                final resolvedStatus = fresh.status == 'streaming' ? 'completed' : fresh.status;
+                effectiveTurns.add(
+                  fresh.copyWith(
+                    stableKey: prev.stableKey,
+                    status: resolvedStatus,
+                    assistantText: bestText,
+                    steps: finalizedSteps,
+                    userMessage: mergedUser,
+                  ),
+                );
+              } else {
+                final hasRunningToolStep =
+                    mergedSteps.any((s) => s is ToolStep && s.status == 'running');
+                final freshSubstantive = fresh.assistantText.length >= prev.assistantText.length &&
+                    mergedSteps.length >= prev.steps.length &&
+                    (fresh.assistantText.isNotEmpty ||
+                        mergedSteps.isNotEmpty ||
+                        prev.assistantText.isEmpty && prev.steps.isEmpty);
+                final freshHasSubstantiveCompletion = fresh.status == 'completed' &&
+                    (fresh.usage != null ||
+                        fresh.deliverables.isNotEmpty ||
+                        (!sessionStillRunning && freshSubstantive) ||
+                        (authoritativeSync && freshSubstantive && !hasRunningToolStep));
+                final freshTerminalAuthoritative = fresh.status == 'error' ||
+                    fresh.status == 'cancelled' ||
+                    fresh.status == 'interrupted' ||
+                    freshHasSubstantiveCompletion;
+                effectiveTurns.add(
+                  freshTerminalAuthoritative
+                      ? fresh.copyWith(
+                          stableKey: prev.stableKey,
+                          steps: mergedSteps,
+                          userMessage: mergedUser,
+                        )
+                      : prev,
+                );
+              }
             }
           } else {
             final unchangedCompleted = !fresh.isStreaming &&
@@ -6538,6 +7162,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final effectiveIsStreaming = effectiveTurns.isNotEmpty && effectiveTurns.last.isStreaming;
       if (!effectiveIsStreaming) {
         _disarmStreamWatchdog();
+      } else if (_streamWatchdogTimer == null) {
+        _armStreamWatchdog();
       }
 
       _cacheSessionTurns(sessionId, effectiveTurns);
@@ -6854,6 +7480,58 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         ));
       }
     }
+  }
+
+  /// Lightweight deferred session metadata sync (goals, slash commands, jobs ONLY — skips
+  /// duplicate `getSessionTurns`, `listSkills`, `listMessageFeedback`, AND skips spawning
+  /// `git status` / `fileTree` scans until the user actually opens Workbench!).
+  Future<void> _syncSessionWorkbenchOnly(GbridgeClient client, String sessionId) async {
+    if (!mounted || !identical(_liveClient, client) || state.activeSessionId != sessionId) return;
+    try {
+      final results = await Future.wait<Map<String, dynamic>>([
+        client.getSessionGoals(sessionId).catchError((_) => const <String, dynamic>{}),
+        client.listCommands(sessionId: sessionId).catchError((_) => const <String, dynamic>{}),
+        client.listJobs(sessionId: sessionId).catchError((_) => const <String, dynamic>{}),
+      ]);
+      if (!mounted || !identical(_liveClient, client) || state.activeSessionId != sessionId) return;
+      final goalResp = results[0];
+      final cmdResp = results[1];
+      final jobsResp = results[2];
+
+      final parsedGoals = _parseGoalsResponse(goalResp);
+      final parsedCommands = _parseSlashCommandsResponse(cmdResp);
+      final parsedJobs = _parseJobsResponse(jobsResp, fallbackSessionId: sessionId);
+
+      final mergedCommands = parsedCommands.isEmpty
+          ? state.slashCommands
+          : [
+              ...parsedCommands,
+              for (final existing in state.slashCommands)
+                if (existing.command.startsWith('/skill:') &&
+                    !parsedCommands.any((c) => c.command == existing.command))
+                  existing,
+            ];
+      final nextSlashCommands = parsedCommands.isNotEmpty &&
+              !_slashCommandsEqual(mergedCommands, state.slashCommands)
+          ? mergedCommands
+          : state.slashCommands;
+      final nextGoals = (parsedGoals.isNotEmpty || goalResp.containsKey('goal'))
+          ? (listEquals(parsedGoals, state.goals) ? state.goals : parsedGoals)
+          : state.goals;
+      final nextJobs = (parsedJobs.isNotEmpty || jobsResp.containsKey('jobs'))
+          ? (listEquals(parsedJobs, state.jobs) ? state.jobs : parsedJobs)
+          : state.jobs;
+
+      if (!identical(nextSlashCommands, state.slashCommands) ||
+          !identical(nextGoals, state.goals) ||
+          !identical(nextJobs, state.jobs)) {
+        state = state.copyWith(
+          slashCommands: nextSlashCommands,
+          goals: nextGoals,
+          jobs: nextJobs,
+        );
+      }
+    } catch (_) {}
   }
 
   Future<void> _syncSessionSkillsAndFeedback(GbridgeClient client, String sessionId) async {
@@ -7338,19 +8016,28 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<void> refreshWorkspaceDiffs({bool silent = false, String? scope}) async {
-    final effectiveScope = scope ?? state.activeDiffScope;
-    if (effectiveScope != state.activeDiffScope) {
+    final prevScope = state.activeDiffScope;
+    final effectiveScope = scope ?? prevScope;
+    if (effectiveScope != prevScope) {
       state = state.copyWith(activeDiffScope: effectiveScope);
     }
     final client = _liveClient;
     if (client == null) {
+      if (effectiveScope != prevScope) {
+        state = state.copyWith(activeDiffScope: prevScope);
+      }
       if (!silent) showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
       return;
     }
     final targetSid = state.activeSessionId;
     final targetWs = state.activeWorkspace;
     final wsScope = _resolveWorkspaceFileScope();
-    if (wsScope.scopeId.isEmpty) return;
+    if (wsScope.scopeId.isEmpty) {
+      if (effectiveScope != prevScope) {
+        state = state.copyWith(activeDiffScope: prevScope);
+      }
+      return;
+    }
     final seq = ++_wsDiffSeq;
     try {
       final resp = await client.getWorkspaceFileChanges(
@@ -7380,6 +8067,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           state.activeSessionId != targetSid ||
           state.activeWorkspace != targetWs) {
         return;
+      }
+      if (effectiveScope != prevScope) {
+        state = state.copyWith(activeDiffScope: prevScope);
       }
       if (!silent) showToast('刷新改动失败：${formatReadableError(e)}', tone: ToastTone.warn);
     }
@@ -9391,7 +10081,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
   }
 
-  Future<void> setModel(
+  Future<bool> setModel(
     String name,
     String short, {
     String? provider,
@@ -9403,7 +10093,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     if (client == null) {
       if (!silent) showToast('请先连接到运行中的 DSH 主机后再切换模型', tone: ToastTone.warn);
-      return;
+      return false;
     }
     var nextProvider = (provider ?? state.activeModelProvider).trim();
     var nextModelId = (modelId ?? state.activeModelId).trim();
@@ -9418,7 +10108,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         resolvedShort = fallback.shortLabel;
       } else {
         if (!silent) showToast('请先在模型配置中添加并选择一个可用模型', tone: ToastTone.warn);
-        return;
+        return false;
       }
     }
 
@@ -9473,6 +10163,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       modelEffort: nextEffortLabel,
       modelEffortId: nextEffortId,
     );
+    _recordRecentModelKey(nextProvider, nextModelId);
     final selectionPayload = <String, dynamic>{
       if (nextProvider.isNotEmpty) 'provider': nextProvider,
       'model': nextModelId,
@@ -9487,7 +10178,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         // `settings/mutate` on `agent-default-model` immediately after, which would
         // collide with the bumped revision (`SettingsConflictError`)!
         await client.selectModel(sid, selectionPayload);
-        if (!_isStillLive(client) || myGen != _modelSelectionGen) return;
+        if (!_isStillLive(client) || myGen != _modelSelectionGen) return false;
         _updateCachedDefaultModelNamespace(
           provider: nextProvider,
           modelId: nextModelId,
@@ -9516,7 +10207,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           clientOverride: client,
           shouldProceed: () => myGen == _modelSelectionGen,
         );
-        if (!_isStillLive(client) || myGen != _modelSelectionGen) return;
+        if (!_isStillLive(client) || myGen != _modelSelectionGen) return false;
         if (err != null) {
           state = state.copyWith(
             activeModelProvider: prevProvider,
@@ -9526,7 +10217,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             modelEffort: prevEffort,
             modelEffortId: prevEffortId,
           );
-          return;
+          return false;
         }
       }
       // Re-assert user's confirmed choice in case any background hydrate finished during await.
@@ -9548,8 +10239,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           nextEffortLabel.isNotEmpty ? '已切换到 $resolvedName · 思考$nextEffortLabel' : '已切换到 $resolvedName',
         );
       }
+      return true;
     } catch (e) {
-      if (!_isStillLive(client) || myGen != _modelSelectionGen) return;
+      if (!_isStillLive(client) || myGen != _modelSelectionGen) return false;
       state = state.copyWith(
         activeModelProvider: prevProvider,
         activeModelId: prevModelId,
@@ -9559,6 +10251,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         modelEffortId: prevEffortId,
       );
       showError('切换模型失败', error: e);
+      return false;
     } finally {
       _inFlightModelSelections = (_inFlightModelSelections - 1).clamp(0, 9999);
     }
@@ -10112,7 +10805,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final resp = await client.listJobs(sessionId: state.activeSessionId);
       if (!mounted || !identical(_liveClient, client)) return;
       final parsed = _parseJobsResponse(resp, fallbackSessionId: state.activeSessionId);
-      state = state.copyWith(jobs: parsed);
+      final existingById = {for (final j in state.jobs) j.id: j};
+      final merged = [
+        for (final j in parsed)
+          (j.outputLines.isEmpty && (existingById[j.id]?.outputLines.isNotEmpty ?? false))
+              ? j.copyWith(outputLines: existingById[j.id]!.outputLines)
+              : j,
+      ];
+      state = state.copyWith(jobs: merged);
       if (!silent) {
         showToast(parsed.isEmpty ? '当前暂无运行中的后台任务' : '已刷新后台任务（${parsed.length} 个）', tone: ToastTone.info);
       }
@@ -10589,23 +11289,57 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
       return false;
     }
+    final inMarket = state.marketPlugins.any((p) => p.name == name);
+    if (inMarket) {
+      state = state.copyWith(
+        marketPlugins: [
+          for (final p in state.marketPlugins)
+            p.name == name ? p.copyWith(installing: true) : p,
+        ],
+      );
+    }
     try {
       final resp = await client.updatePluginBundle(name, version: version);
       if (!_isStillLive(client)) return false;
       final inner = resp['result'] is Map ? resp['result'] as Map : resp;
       final appState = inner['application']?.toString() ?? '';
       await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
-      if (_isStillLive(client)) {
-        showToast(
-          appState == 'restart-required'
-              ? '已更新 $name，重启主机后生效'
-              : '已更新插件 $name',
-          tone: ToastTone.ok,
+      if (!_isStillLive(client)) return false;
+      if (state.marketPlugins.any((p) => p.name == name)) {
+        final refreshed = state.plugins.where((p) => p.id == name || p.name == name).firstOrNull;
+        state = state.copyWith(
+          marketPlugins: [
+            for (final p in state.marketPlugins)
+              p.name == name
+                  ? p.copyWith(
+                      installing: false,
+                      installed: true,
+                      installStatus: 'installed',
+                      installedVersion: refreshed?.version ?? (version != 'latest' ? version : p.version),
+                    )
+                  : p,
+          ],
         );
       }
+      showToast(
+        appState == 'restart-required'
+            ? '已更新 $name，重启主机后生效'
+            : '已更新插件 $name',
+        tone: ToastTone.ok,
+      );
       return true;
     } catch (e) {
-      if (_isStillLive(client)) showError('更新插件 $name 失败', error: e);
+      if (_isStillLive(client)) {
+        if (state.marketPlugins.any((p) => p.name == name)) {
+          state = state.copyWith(
+            marketPlugins: [
+              for (final p in state.marketPlugins)
+                p.name == name ? p.copyWith(installing: false) : p,
+            ],
+          );
+        }
+        showError('更新插件 $name 失败', error: e);
+      }
       return false;
     }
   }
@@ -10798,6 +11532,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
       if (_isStillLive(client)) {
+        if (state.marketPlugins.any((p) => p.name == spec || spec.startsWith('${p.name}@'))) {
+          state = state.copyWith(
+            marketPlugins: [
+              for (final p in state.marketPlugins)
+                (p.name == spec || spec.startsWith('${p.name}@'))
+                    ? p.copyWith(
+                        installing: false,
+                        installed: true,
+                        installStatus: 'installed',
+                        installedVersion: p.version,
+                      )
+                    : p,
+            ],
+          );
+        }
         showToast('已安装插件 $spec$note', tone: ToastTone.ok);
       }
       return true;
@@ -10821,6 +11570,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       if (pendingBuilds.isEmpty) {
         showError('安装插件 $spec 失败', error: e);
+      } else {
+        showToast('该插件包含待批准构建脚本，请在插件中心进度卡片中确认允许', tone: ToastTone.warn);
       }
       return false;
     } finally {
@@ -12049,31 +12800,49 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> restartLocalEngine() async {
     final native = GrassBagNativeBridge.instance;
-    showToast('正在重启本机 DSH 引擎…', tone: ToastTone.info);
     if (native.isAndroidNative) {
-      final isLocalActive = state.activeHost.isLocal;
-      final gen = isLocalActive ? ++_hostConnectGen : null;
-      _userStoppedLocalEngine = false;
-      _autoStartRequestedGen = -1;
-      if (isLocalActive) {
-        _detachLiveClientsSync();
-        if (mounted) {
-          state = state.copyWith(connectionPhase: ConnectionPhase.connecting);
+      if (_restartingLocalEngine) {
+        showToast('本机引擎正在重启中，请稍候…', tone: ToastTone.info);
+        return;
+      }
+      _restartingLocalEngine = true;
+      showToast('正在重启本机 DSH 引擎…', tone: ToastTone.info);
+      try {
+        final isLocalActive = state.activeHost.isLocal;
+        final gen = isLocalActive ? ++_hostConnectGen : null;
+        _userStoppedLocalEngine = false;
+        _autoStartRequestedGen = -1;
+        _localConnectRecoveryRound = 0;
+        if (isLocalActive) {
+          _detachLiveClientsSync();
+          if (mounted) {
+            state = state.copyWith(
+              connectionPhase: ConnectionPhase.connecting,
+              loadingSessions: true,
+              isStreaming: false,
+              isStopping: false,
+              sendStage: SendStage.idle,
+              streamStalled: false,
+            );
+          }
         }
+        final res = await native.restartLocalEngine();
+        await refreshNativeStatus(connectGen: gen, forceFresh: true);
+        final logs = await native.getEngineLogs();
+        if (!mounted) return;
+        if (state.activeHost.isLocal) {
+          state = state.copyWith(engineLogs: logs);
+        }
+        showToast(
+          res['ok'] == true ? '本机 Ubuntu + DSH 引擎已重启并就绪' : '重启失败：${res['error'] ?? '请检查容器状态'}',
+          tone: res['ok'] == true ? ToastTone.ok : ToastTone.warn,
+        );
+      } finally {
+        _restartingLocalEngine = false;
       }
-      final res = await native.restartLocalEngine();
-      await refreshNativeStatus(connectGen: gen);
-      final logs = await native.getEngineLogs();
-      if (!mounted) return;
-      if (state.activeHost.isLocal) {
-        state = state.copyWith(engineLogs: logs);
-      }
-      showToast(
-        res['ok'] == true ? '本机 Ubuntu + DSH 引擎已重启并就绪' : '重启失败：${res['error'] ?? '请检查容器状态'}',
-        tone: res['ok'] == true ? ToastTone.ok : ToastTone.warn,
-      );
       return;
     }
+    showToast('正在重启本机 DSH 引擎…', tone: ToastTone.info);
     await Future<void>.delayed(const Duration(milliseconds: 500));
     showToast('本机引擎已重启完成');
   }
@@ -12198,13 +12967,40 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final isActive = target.id == state.activeHostId;
     showToast('正在探测 ${target.name}…', tone: ToastTone.info);
     if (target.isLocal && !target.address.startsWith('http') && !kIsWeb) {
-      if (isActive && _liveClient == null) {
+      final native = GrassBagNativeBridge.instance;
+      if (isActive && _liveClient != null) {
+        final alive = await _liveClient!.stream
+            .checkLiveness(timeout: const Duration(milliseconds: 2000), force: true)
+            .catchError((_) => false);
+        if (!mounted) return;
+        if (alive && state.connectionPhase == ConnectionPhase.connected) {
+          await refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
+          if (!mounted) return;
+          if (_liveClient != null && state.nativeRuntimeStatus.engineRunning) {
+            await refreshSessionsList(silent: true);
+            showToast('本机 DSH v${state.localHost.dshVersion} · 连接助手 v${state.localHost.helperVersion ?? '0.1.0'} 运行正常');
+            return;
+          }
+        }
+      }
+      if (isActive) {
         state = state.copyWith(
           connectionPhase: ConnectionPhase.connecting,
           loadingSessions: true,
         );
       }
-      await refreshNativeStatus(connectGen: isActive ? ++_hostConnectGen : null);
+      if (native.isAndroidNative) {
+        await native.ensureLocalEngineHealthy(
+          trigger: 'manual_probe',
+          allowRestart: !_userStoppedLocalEngine,
+        );
+        if (!mounted) return;
+      }
+      final gen = isActive ? ++_hostConnectGen : null;
+      if (isActive && _liveClient != null) {
+        _detachLiveClientsSync();
+      }
+      await refreshNativeStatus(connectGen: gen, forceFresh: true);
       if (!mounted) return;
       final rt = state.nativeRuntimeStatus;
       if (!rt.initialized) {
@@ -12221,6 +13017,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       if (!rt.engineRunning) {
         showToast('正在启动本机 DSH 引擎，请稍候…', tone: ToastTone.info);
+        return;
+      }
+      if (isActive && _localConnectFuture != null) {
+        await _localConnectFuture!.catchError((_) {});
+        if (!mounted) return;
+      }
+      if (isActive && _liveClient == null) {
+        showError(
+          '本机 DSH 连接未就绪',
+          error: state.localHost.lastError ?? rt.engineError ?? '请尝试重启本机引擎或查看日志',
+        );
         return;
       }
       if (isActive && _liveClient != null) {
@@ -12347,6 +13154,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         'glassTier': state.glassTier.name,
         'glassOpticalStrength': state.glassOpticalStrength,
         'autoFoldSteps': state.autoFoldSteps,
+        if (state.enterToSendOverride != null) 'enterToSend': state.enterToSendOverride,
+        'codeBlockWrap': state.codeBlockWrap,
         'useSystemProxy': state.useSystemProxy,
         'safetyPolicy': state.safetyPolicy,
         'phoneConfirmHighRisk': state.phoneConfirmHighRisk,
@@ -12448,6 +13257,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           autoFoldSteps: prefs['autoFoldSteps'] is bool
               ? prefs['autoFoldSteps'] as bool
               : state.autoFoldSteps,
+          enterToSendOverride: prefs['enterToSend'] is bool
+              ? prefs['enterToSend'] as bool
+              : state.enterToSendOverride,
+          codeBlockWrap: prefs['codeBlockWrap'] is bool
+              ? prefs['codeBlockWrap'] as bool
+              : state.codeBlockWrap,
           useSystemProxy: nextUseProxy,
           safetyPolicy: nextSafetyPolicy,
           phoneConfirmHighRisk: nextConfirmHighRisk,
@@ -13368,7 +14183,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool includePendingAttachments = true,
     List<ComposerAttachment>? explicitAttachments,
   }) async {
-    final trimmed = text.trim();
+    final rawTrimmed = text.trim();
+    // Normalize leading full-width Chinese slash `／` so `／plan` / `／compact` execute identically to `/plan`.
+    final trimmed = rawTrimmed.startsWith('／') ? '/${rawTrimmed.substring(1)}' : rawTrimmed;
     final hasExplicitAttachments = explicitAttachments != null && explicitAttachments.isNotEmpty;
     final hasAttachments =
         hasExplicitAttachments || (includePendingAttachments && state.pendingAttachments.isNotEmpty);
@@ -13724,7 +14541,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               ...state.sessions,
             ]
           : [
-              for (final s in state.sessions) s.id == sessionId ? s.copyWith(running: true) : s,
+              for (final s in state.sessions)
+                s.id == sessionId
+                    ? s.copyWith(running: true, updatedAt: nowMs, group: '今天')
+                    : s,
             ];
 
       final nextTurns = [...settledPrevTurns, initialTurn];
@@ -14004,6 +14824,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         if (prepared == null) {
           final onTarget = state.activeSessionId == sessionId;
+          if (!hasExplicitAttachments && attached.isNotEmpty) {
+            if (onTarget) {
+              final curIds = state.pendingAttachments.map((a) => a.id).toSet();
+              final restored = [
+                for (final a in attached)
+                  if (!curIds.contains(a.id)) a,
+                ...state.pendingAttachments,
+              ];
+              state = state.copyWith(pendingAttachments: restored);
+            } else {
+              final scopeKey = _attachmentsScopeKey(state.activeHostId, sessionId);
+              final prevMem = _sessionAttachmentsMemory[scopeKey] ?? const <ComposerAttachment>[];
+              final curIds = prevMem.map((a) => a.id).toSet();
+              _sessionAttachmentsMemory[scopeKey] = List<ComposerAttachment>.unmodifiable([
+                for (final a in attached)
+                  if (!curIds.contains(a.id)) a,
+                ...prevMem,
+              ]);
+            }
+          }
           if (onTarget) {
             _turnReducer.replaceAll(prevTurnsSnapshot);
             _disarmStreamWatchdog();
@@ -14132,6 +14972,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             errorMessage: errDetail,
           );
           final onTarget = state.activeSessionId == sessionId;
+          if (!hasExplicitAttachments && attached.isNotEmpty) {
+            if (onTarget) {
+              final curIds = state.pendingAttachments.map((a) => a.id).toSet();
+              final restored = [
+                for (final a in attached)
+                  if (!curIds.contains(a.id)) a,
+                ...state.pendingAttachments,
+              ];
+              state = state.copyWith(pendingAttachments: restored);
+            } else {
+              final scopeKey = _attachmentsScopeKey(state.activeHostId, sessionId);
+              final prevMem = _sessionAttachmentsMemory[scopeKey] ?? const <ComposerAttachment>[];
+              final curIds = prevMem.map((a) => a.id).toSet();
+              _sessionAttachmentsMemory[scopeKey] = List<ComposerAttachment>.unmodifiable([
+                for (final a in attached)
+                  if (!curIds.contains(a.id)) a,
+                ...prevMem,
+              ]);
+            }
+          }
           if (onTarget) {
             _disarmStreamWatchdog();
             // Single source of truth on send failure: ChatComposerDock restores the exact prompt
@@ -14207,6 +15067,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             errorMessage: formatReadableError(e),
           );
           final onTarget = state.activeSessionId == sessionId;
+          if (!hasExplicitAttachments && attached.isNotEmpty) {
+            if (onTarget) {
+              final curIds = state.pendingAttachments.map((a) => a.id).toSet();
+              final restored = [
+                for (final a in attached)
+                  if (!curIds.contains(a.id)) a,
+                ...state.pendingAttachments,
+              ];
+              state = state.copyWith(pendingAttachments: restored);
+            } else {
+              final scopeKey = _attachmentsScopeKey(state.activeHostId, sessionId);
+              final prevMem = _sessionAttachmentsMemory[scopeKey] ?? const <ComposerAttachment>[];
+              final curIds = prevMem.map((a) => a.id).toSet();
+              _sessionAttachmentsMemory[scopeKey] = List<ComposerAttachment>.unmodifiable([
+                for (final a in attached)
+                  if (!curIds.contains(a.id)) a,
+                ...prevMem,
+              ]);
+            }
+          }
           showError('发送消息失败（已保留草稿）', error: e);
           if (onTarget) {
             _disarmStreamWatchdog();
@@ -14939,31 +15819,33 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final backup = _pendingInteractionsById[interactionId];
     if (backup == null) return false;
     final client = _liveClient;
+    if (client == null) {
+      showToast('当前未连接主机，请等待重连后再处理审批', tone: ToastTone.warn);
+      return false;
+    }
     final mutSeq = ++_interactionMutationSeq;
     _pendingInteractionsById.remove(interactionId);
     _recomputeVisibleInteractions();
-    if (client != null) {
-      try {
-        await client.respondInteraction(interactionId, decision: action);
-        if (!_isStillLive(client)) return false;
-      } catch (e) {
-        if (!_isStillLive(client)) return false;
-        if (_isInteractionAlreadySettledError(e)) {
-          unawaited(
-            GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$interactionId'),
-          );
-          showToast('该审批请求已在其他端处理或已过期', tone: ToastTone.info);
-          return true;
-        }
-        if (_interactionMutationSeq == mutSeq &&
-            !_pendingInteractionsById.containsKey(interactionId)) {
-          _interactionMutationSeq++;
-          _pendingInteractionsById[interactionId] = backup;
-          _recomputeVisibleInteractions();
-        }
-        showError('提交审批决定失败', error: e);
-        return false;
+    try {
+      await client.respondInteraction(interactionId, decision: action);
+      if (!_isStillLive(client)) return false;
+    } catch (e) {
+      if (!_isStillLive(client)) return false;
+      if (_isInteractionAlreadySettledError(e)) {
+        unawaited(
+          GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$interactionId'),
+        );
+        showToast('该审批请求已在其他端处理或已过期', tone: ToastTone.info);
+        return true;
       }
+      if (_interactionMutationSeq == mutSeq &&
+          !_pendingInteractionsById.containsKey(interactionId)) {
+        _interactionMutationSeq++;
+        _pendingInteractionsById[interactionId] = backup;
+        _recomputeVisibleInteractions();
+      }
+      showError('提交审批决定失败', error: e);
+      return false;
     }
     unawaited(
       GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$interactionId'),
@@ -15180,8 +16062,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _domainRefreshTimer = null;
     _domainRetryTimer?.cancel();
     _domainRetryTimer = null;
+    _modelsRefreshTimer?.cancel();
+    _modelsRefreshTimer = null;
+    _presetsRefreshTimer?.cancel();
+    _presetsRefreshTimer = null;
+    _stage2HydrateTimer?.cancel();
+    _stage2HydrateTimer = null;
+    final pendingStage2 = _stage2HydrateCompleter;
+    _stage2HydrateCompleter = null;
+    if (pendingStage2 != null && !pendingStage2.isCompleted) {
+      pendingStage2.complete();
+    }
     _reconnectGraceTimer?.cancel();
     _reconnectGraceTimer = null;
+    _localEscalationTimer?.cancel();
+    _localEscalationTimer = null;
+    _localConnectRetryTimer?.cancel();
+    _localConnectRetryTimer = null;
     _reconnectStreamCheckTimer?.cancel();
     _reconnectStreamCheckTimer = null;
     _hydrationGen++;
@@ -15214,9 +16111,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _cancelledSendRunIds.addAll(_activeSendRunIdBySession.values);
       _activeSendRunIdBySession.clear();
     }
+    _boundLocalToken = null;
+    _boundLocalSocketPath = null;
+    _boundLocalIsUnix = false;
     if (!preserveLocalConnectLock) {
       _connectingLocalAndroid = false;
       _connectingLocalGen = null;
+      _localConnectParamsKey = null;
+      _localConnectFuture = null;
+      _localConnectRecoveryRound = 0;
     }
     _sessionTurnsMemory.clear();
     _sessionPaginationMemory.clear();
@@ -15302,8 +16205,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         incomingOriginOk ? (incomingCtx?['sidebarWorkspaceFilter'] as String?) : null;
     final restoredFilter =
         (restoredFilterRaw != null && restoredFilterRaw.isNotEmpty) ? restoredFilterRaw : null;
-    final offlineCachedSessions =
-        incomingOriginOk ? _hydrateOfflineCacheForHost(hostId) : const <ChatSessionItem>[];
+    final incomingSidHint =
+        incomingOriginOk ? (incomingCtx?['lastSessionId']?.toString().trim()) : null;
+    final offlineCachedSessions = incomingOriginOk
+        ? _hydrateOfflineCacheForHost(hostId, eagerSessionId: incomingSidHint)
+        : const <ChatSessionItem>[];
+    final snap = incomingOriginOk ? _readStartupSnapshotForHost(hostId) : null;
+    final initialSessions = (snap != null && snap.sessions.isNotEmpty)
+        ? snap.sessions
+        : offlineCachedSessions;
 
     state = state.copyWith(
       activeHostId: hostId,
@@ -15320,7 +16230,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       clearOfflineUnsentNotice: true,
       pendingInteractions: const [],
       clearLiveCapabilities: true,
-      clearAccountSnapshot: true,
+      accountSnapshot: (snap != null && snap.accountSignedIn)
+          ? const <String, dynamic>{
+              'fast': true,
+              'cached': true,
+              'state': {'phase': 'signed-in'},
+            }
+          : null,
+      clearAccountSnapshot: snap == null || !snap.accountSignedIn,
       clearUpdateCheck: true,
       clearTurnsNextCursor: true,
       clearSessionLoadError: true,
@@ -15338,27 +16255,27 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       speechConfigured: false,
       accountSigningIn: false,
       turnProcessOpen: !state.autoFoldSteps,
-      activeWorkspace: '',
+      activeWorkspace: snap?.activeWorkspace ?? '',
       activePresetId: 'standard',
       activePermissionId: 'workspace-write',
       planMode: false,
       slashCommands: kDefaultSlashCommands,
-      activeModelProvider: '',
-      activeModelId: '',
-      modelName: '未连接模型',
-      modelShort: '未连接',
-      modelEffort: '',
-      modelEffortId: '',
+      activeModelProvider: snap?.activeModelProvider ?? '',
+      activeModelId: snap?.activeModelId ?? '',
+      modelName: (snap != null && snap.modelName.isNotEmpty) ? snap.modelName : '未连接模型',
+      modelShort: (snap != null && snap.modelShort.isNotEmpty) ? snap.modelShort : '未连接',
+      modelEffort: snap?.modelEffort ?? '',
+      modelEffortId: snap?.modelEffortId ?? '',
       presets: kPresetOptions,
       permissionTiers: kPermissionTiers,
       searchQuery: '',
       searchSnippets: const {},
       filter: SessionFilter.all,
-      sessions: offlineCachedSessions,
-      loadingSessions: offlineCachedSessions.isEmpty,
+      sessions: initialSessions,
+      loadingSessions: initialSessions.isEmpty,
       hydratingDomains: true,
       initialDomainsHydrated: false,
-      workspaces: const [],
+      workspaces: snap?.workspaces ?? const [],
       turns: const [],
       turnFeedback: const {},
       stepTranslations: const {},
@@ -15382,8 +16299,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       schedules: const [],
       marketPlugins: const [],
       dynamicCordis: const [],
-      modelGroups: const [],
-      routableProviders: const [],
+      modelGroups: snap?.modelGroups ?? const [],
+      routableProviders: snap?.routableProviders ?? const [],
       providerCredentials: const [],
       dshNamespaces: const [],
       dshSettingsSections: const [],
@@ -15435,9 +16352,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         unawaited(refreshEngineLogs());
       }
       if (awaitConnect) {
-        await refreshNativeStatus(connectGen: gen);
+        await refreshNativeStatus(connectGen: gen, forceFresh: true);
       } else {
-        unawaited(refreshNativeStatus(connectGen: gen));
+        unawaited(refreshNativeStatus(connectGen: gen, forceFresh: true));
       }
     } else {
       state = state.copyWith(
@@ -15481,14 +16398,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return (caps: caps, bootstrap: null);
   }
 
-  Future<bool> _connectUnixBridge(String socketPath, String token, {int? gen}) async {
+  Future<bool> _connectUnixBridge(
+    String socketPath,
+    String token, {
+    int? gen,
+    int? attemptSeq,
+  }) async {
     GbridgeClient? client;
     try {
+      if (!mounted ||
+          (gen != null && gen != _hostConnectGen) ||
+          (attemptSeq != null && attemptSeq != _localConnectAttemptSeq) ||
+          !state.activeHost.isLocal) {
+        return false;
+      }
       _detachLiveClientsSync(preserveLocalConnectLock: true);
-      if (!mounted || (gen != null && gen != _hostConnectGen)) return false;
       client = GbridgeClient(
         HostEndpoint.unix(socketPath: socketPath, token: token),
-        timeout: const Duration(seconds: 25),
+        timeout: const Duration(seconds: 8),
       );
       // Overlap WebSocket `/gbridge/v1/stream` handshake with `GET /gbridge/v1/bootstrap`
       // so WS `welcome` arrives in parallel instead of adding a sequential RTT on cold boot!
@@ -15498,18 +16425,25 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         return w;
       }).catchError((_) => null);
       final loaded = await _fetchBootstrapOrCapabilities(client);
-      if (!mounted || (gen != null && gen != _hostConnectGen) || !state.activeHost.isLocal) {
+      if (!mounted ||
+          (gen != null && gen != _hostConnectGen) ||
+          (attemptSeq != null && attemptSeq != _localConnectAttemptSeq) ||
+          !state.activeHost.isLocal) {
         await client.dispose();
         return false;
       }
       final wsReadyNow = preconnectedWelcome != null || client.stream.phase == ConnectionPhase.connected;
+      _boundLocalToken = token;
+      _boundLocalSocketPath = socketPath;
+      _boundLocalIsUnix = true;
+      _localConnectRecoveryRound = 0;
       await _bindFullLiveClient(
         client,
         'local',
         loaded.caps,
         gen: gen,
         alreadyConnected: wsReadyNow,
-        initialWelcome: preconnectedWelcome,
+        initialWelcome: preconnectedWelcome ?? client.stream.lastWelcome,
         pendingWsConnect: wsReadyNow ? null : wsConnectFuture,
         preloadedBootstrap: loaded.bootstrap,
       );
@@ -16114,7 +17048,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       }
 
-      var probe = await stagingClient.probeHost();
+      var probe = await stagingClient.probeHost(includeBootstrap: true);
       if (probe is HostProbeNeedsAuth &&
           !probe.isPairingCodeExpired &&
           !exchangedTokenThisAttempt &&
@@ -16138,7 +17072,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             cancelled: true,
           );
         }
-        probe = await stagingClient.probeHost();
+        probe = await stagingClient.probeHost(includeBootstrap: true);
       }
       final liveCookie = stagingClient.transport.cookieHeader?.trim();
       if (liveCookie != null && liveCookie.isNotEmpty) {
@@ -16183,17 +17117,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       passedPreflight = true;
       final isDirect = probe is HostProbeVanillaDirect;
       final Capabilities caps;
+      Map<String, dynamic>? preloadedBootstrap;
       if (probe is HostProbeFull) {
         caps = probe.capabilities;
+        preloadedBootstrap = probe.bootstrapPayload;
       } else {
+        final directProbe = probe as HostProbeVanillaDirect;
         caps = stagingClient.enableVanillaDirectMode(
-          dshVersion: (probe as HostProbeVanillaDirect).dshVersion,
+          dshVersion: directProbe.dshVersion,
           hostName: resolvedName,
+          initialSessionsRaw: directProbe.initialSessionsRaw,
         );
       }
 
       // Stage 3: Verify BOTH real-time WebSocket handshake AND sessions list BEFORE
-      // ever saving or switching activeHostId!
+      // ever saving or switching activeHostId! Reuse `/bootstrap` sessions when already verified.
       onStageChanged?.call(PairingStage.openingSession, computerName: resolvedName);
       final welcome = await stagingClient.stream.connect().timeout(const Duration(seconds: 12));
       if (cancelled()) {
@@ -16210,7 +17148,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       }
 
-      final liveSessions = await stagingClient.listSessions().timeout(const Duration(seconds: 12));
+      final bootSessionsOk = preloadedBootstrap != null &&
+          preloadedBootstrap['sessionsOk'] == true &&
+          preloadedBootstrap['sessions'] is List;
+      final liveSessions = bootSessionsOk
+          ? (preloadedBootstrap['sessions'] as List)
+              .whereType<Map>()
+              .map((m) => SessionSummary.fromJson(Map<String, dynamic>.from(m)))
+              .toList(growable: false)
+          : await stagingClient.listSessions().timeout(const Duration(seconds: 12));
       if (cancelled()) {
         return RemoteConnectOutcome(
           diagnosis: RemoteHostDiagnosis(
@@ -16250,6 +17196,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           latencyLabel: latLabel,
           initialWelcome: welcome,
           preloadedSessions: liveSessions,
+          preloadedBootstrap: preloadedBootstrap,
         );
       } else {
         // Saved without switching: mark host metadata verified and dispose staging client.
@@ -16372,6 +17319,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required String latencyLabel,
     required WelcomeInfo initialWelcome,
     required List<SessionSummary> preloadedSessions,
+    Map<String, dynamic>? preloadedBootstrap,
   }) async {
     final hostId = target.id;
     final isSameHostReconnect = state.activeHostId == hostId;
@@ -16507,6 +17455,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       alreadyConnected: true,
       initialWelcome: initialWelcome,
       hasPreloadedSessions: true,
+      preloadedBootstrap: preloadedBootstrap,
     );
   }
 
@@ -16693,6 +17642,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     GbridgeClient? client;
     var handedOff = false;
     try {
+      if (!mounted || targetGen != _hostConnectGen) return;
       await _disconnectLiveClients();
       if (!mounted || targetGen != _hostConnectGen) return;
       final addr = _normalizeHttpAddress(host);
@@ -16728,18 +17678,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         allowBadCertificates: host.allowBadCertificates,
         onCookieUpdated: (c) => _persistHostCookie(host.id, c),
       );
-      var exchangedTokenThisAttempt = false;
-      if (!host.hasSavedCookie && token != null && token.isNotEmpty) {
-        exchangedTokenThisAttempt = true;
-        try {
-          await client.exchangeAuthToken(token);
-        } catch (_) {}
-      }
-      var probe = await client.probeHost();
-      // If a stale DSH cookie failed auth while we hold a token, evict only stale DSH auth cookies
-      // (preserving reverse-proxy SSO cookies) and retry token exchange once!
+      // Single-RTT remote boot: hit `/gbridge/v1/bootstrap` directly with Bearer / saved cookie!
+      // Only spend a cookie-exchange RTT if the host returns 401 (cookie-only stock DSH / stale cookie).
+      var probe = await client.probeHost(includeBootstrap: true);
       if (probe is HostProbeNeedsAuth &&
-          !exchangedTokenThisAttempt &&
+          !probe.isPairingCodeExpired &&
           token != null &&
           token.isNotEmpty) {
         if (!mounted || targetGen != _hostConnectGen) return;
@@ -16748,7 +17691,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           await client.exchangeAuthToken(token);
         } catch (_) {}
         if (!mounted || targetGen != _hostConnectGen) return;
-        probe = await client.probeHost();
+        probe = await client.probeHost(includeBootstrap: true);
       }
       sw.stop();
       final latLabel = '${sw.elapsedMilliseconds.clamp(1, 99999)}ms';
@@ -16765,12 +17708,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           isDirect: false,
           latencyLabel: latLabel,
           restoreLastSession: restoreLastSession,
+          preloadedBootstrap: probe.bootstrapPayload,
         );
       } else if (probe is HostProbeVanillaDirect) {
         // ZERO-PLUGIN FULL DIRECT MODE against stock `dsh web`!
         final directCaps = client.enableVanillaDirectMode(
           dshVersion: probe.dshVersion,
           hostName: host.name,
+          initialSessionsRaw: probe.initialSessionsRaw,
         );
         handedOff = true;
         await _bindFullLiveClient(
@@ -16905,12 +17850,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     _liveClient = client;
-    _hadInitialWelcome = alreadyConnected && initialWelcome != null;
-    if (alreadyConnected && initialWelcome != null) {
+    if (hostId == 'local') {
+      _autoStartRequestedGen = -1;
+      _localConnectRecoveryRound = 0;
+    }
+    final syncedWelcome = initialWelcome ?? client.stream.lastWelcome;
+    final effectiveAlreadyConnected = alreadyConnected ||
+        client.stream.phase == ConnectionPhase.connected ||
+        syncedWelcome != null;
+    _hadInitialWelcome = syncedWelcome != null;
+    if (syncedWelcome != null) {
       _interactionMutationSeq++;
       _pendingInteractionsById
         ..clear()
-        ..addEntries(initialWelcome.pendingInteractions.map((item) => MapEntry(item.id, item)));
+        ..addEntries(syncedWelcome.pendingInteractions.map((item) => MapEntry(item.id, item)));
       _recomputeVisibleInteractions();
     }
     final hostEnvLabel = caps.host.isLocalAndroid
@@ -16927,7 +17880,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(
       activeHostId: hostId,
       liveCapabilities: caps,
-      connectionPhase: alreadyConnected ? ConnectionPhase.connected : ConnectionPhase.connecting,
+      connectionPhase:
+          effectiveAlreadyConnected ? ConnectionPhase.connected : ConnectionPhase.connecting,
       loadingSessions: !hasPreloadedSessions,
       hydratingDomains: true,
       initialDomainsHydrated: false,
@@ -16968,9 +17922,36 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _phaseSub = client.stream.phases.listen((phase) {
       if (!mounted || !identical(_liveClient, client)) return;
       final prev = state.connectionPhase;
+      final isLocalAndroid =
+          hostId == 'local' && GrassBagNativeBridge.instance.isAndroidNative;
       if (phase == ConnectionPhase.needsAuth) {
         _reconnectGraceTimer?.cancel();
         _reconnectGraceTimer = null;
+        if (isLocalAndroid) {
+          // Local Android token is managed natively: never trap the user on a remote auth sheet!
+          state = state.copyWith(
+            connectionPhase: ConnectionPhase.reconnecting,
+            hosts: [
+              for (final h in state.hosts)
+                h.id == hostId
+                    ? h.copyWith(
+                        online: false,
+                        lastErrorCode: 'local_token_refresh',
+                        lastError: '正在同步本机引擎凭证并重连…',
+                      )
+                    : h,
+            ],
+          );
+          unawaited(() async {
+            await GrassBagNativeBridge.instance.ensureLocalEngineHealthy(
+              trigger: 'local_needs_auth',
+              allowRestart: false,
+            );
+            if (!mounted || !state.activeHost.isLocal) return;
+            await refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true);
+          }());
+          return;
+        }
         state = state.copyWith(
           connectionPhase: phase,
           loadingSessions: false,
@@ -16983,7 +17964,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       bridged: false,
                       directMode: false,
                       lastErrorCode: 'needs_auth',
-                      lastError: '远程会话认证已失效，请重新输入 Token 或网页登录',
+                      lastError: hostId == 'local'
+                          ? '本机 DSH 认证已失效，请重新输入 Token'
+                          : '远程会话认证已失效，请重新输入 Token 或网页登录',
                     )
                   : h,
           ],
@@ -16993,6 +17976,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (phase == ConnectionPhase.connected) {
         _reconnectGraceTimer?.cancel();
         _reconnectGraceTimer = null;
+        _localEscalationTimer?.cancel();
+        _localEscalationTimer = null;
         final curHost = state.hosts.where((h) => h.id == hostId).firstOrNull;
         final needsOnlineRestore = curHost != null && !curHost.online;
         state = state.copyWith(
@@ -17011,15 +17996,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 ]
               : state.hosts,
         );
-      } else if (phase == ConnectionPhase.reconnecting && prev == ConnectionPhase.connected) {
+      } else if (phase == ConnectionPhase.reconnecting &&
+          (prev == ConnectionPhase.connected ||
+              (prev == ConnectionPhase.connecting && !_hadInitialWelcome))) {
         // Absorb brief WS blips (e.g. post-boot Cordis profile hot-reload, phone-control app switch,
         // or Android foreground resume) so the top status dot and chat stream NEVER flash offline!
+        if (isLocalAndroid) {
+          _armLocalReconnectEscalation(client);
+        }
         _reconnectGraceTimer?.cancel();
-        final graceMs = (state.phoneLiveActive || state.isStreaming) ? 4000 : 2200;
+        final graceMs = (state.phoneLiveActive || state.isStreaming)
+            ? 4000
+            : (prev == ConnectionPhase.connecting ? 2500 : 2200);
         _reconnectGraceTimer = Timer(Duration(milliseconds: graceMs), () {
           if (!mounted || !identical(_liveClient, client)) return;
           if (client.stream.phase == ConnectionPhase.reconnecting &&
-              state.connectionPhase == ConnectionPhase.connected) {
+              (state.connectionPhase == ConnectionPhase.connected ||
+                  state.connectionPhase == ConnectionPhase.connecting)) {
             state = state.copyWith(
               connectionPhase: ConnectionPhase.reconnecting,
               hosts: [
@@ -17033,6 +18026,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       } else {
         _reconnectGraceTimer?.cancel();
         _reconnectGraceTimer = null;
+        if (isLocalAndroid &&
+            (phase == ConnectionPhase.reconnecting ||
+                phase == ConnectionPhase.error ||
+                phase == ConnectionPhase.disconnected)) {
+          _armLocalReconnectEscalation(client);
+        }
         final isLost = phase == ConnectionPhase.disconnected || phase == ConnectionPhase.error;
         state = state.copyWith(
           connectionPhase: phase,
@@ -17048,6 +18047,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       }
     });
+    // Close the broadcast-stream race: if `pendingWsConnect` ALREADY transitioned
+    // `client.stream.phase` to `connected` before `_phaseSub` attached, reconcile immediately!
+    if (client.stream.phase == ConnectionPhase.connected &&
+        state.connectionPhase != ConnectionPhase.connected) {
+      state = state.copyWith(connectionPhase: ConnectionPhase.connected);
+    }
     _welcomeSub = client.stream.welcomes.listen((welcome) {
       if (!mounted || !identical(_liveClient, client)) return;
       final isReconnect = _hadInitialWelcome;
@@ -17099,11 +18104,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             if (state.isStreaming &&
                 state.activeSessionId == checkSid &&
                 _lastStreamActivityMs == activityBefore) {
-              unawaited(_syncLiveSessionBundle(
-                checkSid,
-                jumpToBottomOnLoad: false,
-                authoritativeSync: true,
-              ));
+              unawaited(() async {
+                await refreshSessionsList(silent: true);
+                if (!mounted || !identical(_liveClient, client) || state.activeSessionId != checkSid) {
+                  return;
+                }
+                await _syncLiveSessionBundle(
+                  checkSid,
+                  jumpToBottomOnLoad: false,
+                  authoritativeSync: true,
+                );
+              }());
             }
           });
         }
@@ -17113,48 +18124,103 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!mounted || !identical(_liveClient, client)) return;
       _handleLiveStreamFrame(client, frame);
     });
-    if (alreadyConnected) {
-      client.stream.subscribe('host');
-      final activeSid = state.activeSessionId;
-      if (activeSid != null && !activeSid.startsWith('pending-session-')) {
-        client.stream.subscribe('session:$activeSid');
-      }
-    } else if (pendingWsConnect != null) {
-      unawaited(
-        pendingWsConnect.then((welcome) {
-          if (!mounted || !identical(_liveClient, client)) return;
-          if (welcome != null) {
-            client.stream.subscribe('host');
-            final activeSid = state.activeSessionId;
-            if (activeSid != null && !activeSid.startsWith('pending-session-')) {
-              client.stream.subscribe('session:$activeSid');
-            }
-          } else {
-            unawaited(
-              client.stream.connect().then((_) {
-                if (!mounted || !identical(_liveClient, client)) return;
-                client.stream.subscribe('host');
-                final activeSid = state.activeSessionId;
-                if (activeSid != null && !activeSid.startsWith('pending-session-')) {
-                  client.stream.subscribe('session:$activeSid');
-                }
-              }).catchError((_) {}),
-            );
-          }
-        }).catchError((_) {}),
-      );
-    } else {
-      unawaited(
-        client.stream.connect().then((_) {
-          if (!mounted || !identical(_liveClient, client)) return;
-          client.stream.subscribe('host');
-          final activeSid = state.activeSessionId;
-          if (activeSid != null && !activeSid.startsWith('pending-session-')) {
-            client.stream.subscribe('session:$activeSid');
-          }
-        }).catchError((_) {}),
-      );
+    // Register desired subscriptions SYNCHRONOUSLY before awaiting `connect()` so the stream
+    // client replays them immediately upon `welcome` with zero missed frames in the gap!
+    client.stream.subscribe('host');
+    final activeSid = state.activeSessionId;
+    if (activeSid != null && !activeSid.startsWith('pending-session-')) {
+      client.stream.subscribe('session:$activeSid');
     }
+    if (!effectiveAlreadyConnected) {
+      if (pendingWsConnect != null) {
+        unawaited(
+          pendingWsConnect.then<void>((welcome) {
+            if (!mounted || !identical(_liveClient, client)) return;
+            if (welcome == null && client.stream.phase != ConnectionPhase.connected) {
+              unawaited(client.stream.connect().then<void>((_) {}, onError: (_) {}));
+            }
+          }, onError: (_) {}),
+        );
+      } else {
+        unawaited(client.stream.connect().then<void>((_) {}, onError: (_) {}));
+      }
+    }
+  }
+
+  /// Bounded 3-step self-healing escalation for the Android local container when its
+  /// WebSocket stays disconnected/reconnecting:
+  /// 1) 3s -> refresh native status (picks up rotated token, socket path, or process exit)
+  /// 2) 6s -> probe native health (no restart) + force-rebind UDS/TCP transport failover
+  /// 3) 14s -> ask native RuntimeController to heal/restart if unhealthy (subject to its 3/5min budget)
+  void _armLocalReconnectEscalation(GbridgeClient client) {
+    if (_localEscalationTimer != null || !GrassBagNativeBridge.instance.isAndroidNative) {
+      return;
+    }
+    void scheduleStep(int step, Duration delay) {
+      _localEscalationTimer?.cancel();
+      _localEscalationTimer = Timer(delay, () {
+        _localEscalationTimer = null;
+        if (!mounted ||
+            !identical(_liveClient, client) ||
+            !state.activeHost.isLocal ||
+            client.stream.phase == ConnectionPhase.connected) {
+          return;
+        }
+        unawaited(() async {
+          final native = GrassBagNativeBridge.instance;
+          if (step == 1) {
+            await refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true);
+            if (!mounted ||
+                !identical(_liveClient, client) ||
+                client.stream.phase == ConnectionPhase.connected) {
+              return;
+            }
+            scheduleStep(2, const Duration(seconds: 3));
+          } else if (step == 2) {
+            await native.ensureLocalEngineHealthy(
+              trigger: 'reconnect_escalation',
+              allowRestart: false,
+            );
+            if (!mounted ||
+                !identical(_liveClient, client) ||
+                client.stream.phase == ConnectionPhase.connected) {
+              return;
+            }
+            final status = await native.getRuntimeStatus();
+            if (!mounted ||
+                !identical(_liveClient, client) ||
+                client.stream.phase == ConnectionPhase.connected) {
+              return;
+            }
+            if (status != null &&
+                status.engineRunning &&
+                status.bridgeToken.isNotEmpty) {
+              // Force-rebind trying the freshest UDS/TCP endpoints so a broken UDS socket
+              // transparently fails over to TCP loopback (or vice versa).
+              await _connectLocalAndroidEngine(
+                status.bridgeSocketPath,
+                status.bridgeHttpUrl,
+                status.bridgeToken,
+                gen: _hostConnectGen,
+                udsReady: status.udsReady && !_boundLocalIsUnix,
+                forceRebind: true,
+              );
+              return;
+            }
+            scheduleStep(3, const Duration(seconds: 8));
+          } else if (step == 3) {
+            await native.ensureLocalEngineHealthy(
+              trigger: 'reconnect_escalation_heal',
+              allowRestart: !_userStoppedLocalEngine,
+            );
+            if (!mounted || !state.activeHost.isLocal) return;
+            await refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true);
+          }
+        }());
+      });
+    }
+
+    scheduleStep(1, const Duration(seconds: 3));
   }
 
   List<ChatSessionItem> _mapSessionSummaries(List<SessionSummary> liveSessions) {
@@ -17272,6 +18338,27 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
       }
       _recomputeVisibleInteractions();
+      // If the active session is no longer running on the server while UI still thinks it's
+      // streaming (e.g. `turn.completed` dropped during a brief WS hiccup), schedule an
+      // authoritative bundle sync to finalize cleanly instead of spinning forever.
+      final activeSid = state.activeSessionId;
+      if (state.isStreaming &&
+          state.sendStage == SendStage.idle &&
+          activeSid != null &&
+          !activeSid.startsWith('pending-session-') &&
+          !_syncingSessionBundleIds.contains(activeSid)) {
+        final serverSess = effectiveSessions.where((s) => s.id == activeSid).firstOrNull;
+        final idleMs = DateTime.now().millisecondsSinceEpoch - _lastStreamActivityMs;
+        if (serverSess != null && !serverSess.running && idleMs >= 1500) {
+          unawaited(
+            _syncLiveSessionBundle(
+              activeSid,
+              jumpToBottomOnLoad: false,
+              authoritativeSync: true,
+            ),
+          );
+        }
+      }
       if (!silent) {
         showToast(
           '已刷新「${state.activeHost.name}」的对话列表（${mappedSessions.length} 条）',
@@ -17723,14 +18810,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       _flushBootDeferredSendsIfReady();
 
+      // Never abort Wave 1 / Stage 2 mid-flight with a full `_hydrateLiveDomains()` storm when
+      // models are still warming up: arm ONLY a lightweight `_refreshModelsOnly()` fallback!
       if (needsModelWarmupRetry) {
-        _domainRetryTimer?.cancel();
-        _domainRetryTimer = Timer(const Duration(milliseconds: 350), () {
+        _modelsRefreshTimer?.cancel();
+        _modelsRefreshTimer = Timer(const Duration(milliseconds: 750), () {
+          _modelsRefreshTimer = null;
           if (mounted &&
               identical(_liveClient, client) &&
               myHydrateGen == _hydrationGen &&
               (state.modelGroups.isEmpty || modelsDeferredFromBootstrap)) {
-            unawaited(_hydrateLiveDomains(client, attempt: 1));
+            unawaited(_refreshModelsOnly(client));
           }
         });
       }
@@ -17740,18 +18830,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         Future<void>.delayed(const Duration(milliseconds: 550), () {
           if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
           if (state.activeSessionId == targetWbSid) {
-            unawaited(_syncLiveSessionBundle(
-              targetWbSid,
-              jumpToBottomOnLoad: false,
-              includeWorkbench: true,
-            ));
+            // Sync ONLY lightweight session metadata (goals, commands, jobs) without re-fetching
+            // turns/skills/feedback or spawning `git status` before Workbench is opened!
+            unawaited(_syncSessionWorkbenchOnly(client, targetWbSid));
           }
         });
       }
 
-      // Refresh remote DeepSeek profile + balance off the critical launch path (after splash lifts)
-      // and defer workspace file/git scan so `git status` never steals CPU during cold boot!
-      if (accountResp['fast'] == true) {
+      // Refresh remote DeepSeek profile + balance off the critical launch path ONLY when not signed out!
+      final fastAccountPhase = (accountResp['state'] is Map)
+          ? (accountResp['state'] as Map)['phase']?.toString().toLowerCase() ?? ''
+          : '';
+      if (accountResp['fast'] == true && fastAccountPhase != 'signed-out') {
         unawaited(
           client.getAccount().then((fullAcct) {
             if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
@@ -17769,15 +18859,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }).catchError((_) {}),
         );
       }
-      if (shouldDeferWorkspaceScan) {
-        Future<void>.delayed(const Duration(milliseconds: 450), () {
-          if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
-          if (state.activeSessionId == null && state.workspaces.isNotEmpty) {
-            unawaited(loadWorkspaceDirectory(path: '.'));
-            unawaited(refreshWorkspaceDiffs(silent: true));
-          }
-        });
-      }
+      // Note: Do NOT eagerly spawn `fileTree` + `git status` on cold boot (`shouldDeferWorkspaceScan`);
+      // Workbench loads directory & git diffs on demand when opened!
+      assert(shouldDeferWorkspaceScan || !shouldDeferWorkspaceScan);
 
       // Wave 1 (Settings schema, manifest, presets, permissions — zero contention with Wave 0!)
       final coreResults = await wave1Future;
@@ -17896,9 +18980,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       state = next;
 
       // Yield briefly on initial cold boot before firing non-critical Stage 2 RPCs so active
-      // session turns & WebSocket `hello` never contend with 10 background catalog requests!
+      // session turns & WebSocket `hello` never contend with background catalog requests!
       if (attempt == 0) {
-        await Future<void>.delayed(const Duration(milliseconds: 220));
+        _stage2HydrateTimer?.cancel();
+        final prevStage2 = _stage2HydrateCompleter;
+        if (prevStage2 != null && !prevStage2.isCompleted) {
+          prevStage2.complete();
+        }
+        final wait = Completer<void>();
+        _stage2HydrateCompleter = wait;
+        _stage2HydrateTimer = Timer(const Duration(milliseconds: 400), () {
+          _stage2HydrateTimer = null;
+          if (!wait.isCompleted) wait.complete();
+        });
+        await wait.future;
+        if (identical(_stage2HydrateCompleter, wait)) {
+          _stage2HydrateCompleter = null;
+        }
         if (!mounted || !identical(_liveClient, client) || myHydrateGen != _hydrationGen) return;
       }
 
@@ -17917,15 +19015,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final preloadedConfigurable = modelsResp['configurable'];
       final preloadedProviders = modelsResp['providers'];
       final hasPreloadedProviders = preloadedConfigurable is List && preloadedConfigurable.isNotEmpty;
+      final skipPendingHttp = _hadInitialWelcome;
       final extResults = await Future.wait([
         client.listSduiSurfaces().catchError((_) {
           sduiFailed = true;
           return const <SduiSurfaceMeta>[];
         }),
-        client.listPendingInteractions().catchError((_) {
-          pendingFailed = true;
-          return const <PendingInteraction>[];
-        }),
+        skipPendingHttp
+            ? Future<List<PendingInteraction>>.value(const <PendingInteraction>[])
+            : client.listPendingInteractions().catchError((_) {
+                pendingFailed = true;
+                return const <PendingInteraction>[];
+              }),
         client.listPluginBundles().catchError((_) {
           bundlesFailed = true;
           return const <String, dynamic>{};
@@ -18181,7 +19282,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // Preserve live interactions in Direct Mode (mux `$events` is authoritative) and
       // never wipe interactions that arrived over WS while Stage 2 was in flight!
       final isDirectClient = client.isVanillaDirect;
-      if (!isDirectClient && !pendingFailed) {
+      if (!isDirectClient && !pendingFailed && !skipPendingHttp) {
         // Only apply Stage-2 HTTP interaction snapshot if no local resolve/WS interaction
         // mutation happened while Stage 2 was in flight — otherwise the stale HTTP snapshot
         // would resurrect an approval/question the user already resolved!
@@ -19163,10 +20264,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           type == 'session.stream_end' || type == 'session.stream_error';
       if (isSubStreamDisruption) {
         _scheduleSessionStreamResubscribe(client, activeSid, reason: type);
-        unawaited(_syncLiveSessionBundle(activeSid, jumpToBottomOnLoad: false));
-        if (type == 'session.stream_error') {
-          return;
-        }
+        unawaited(
+          _syncLiveSessionBundle(
+            activeSid,
+            jumpToBottomOnLoad: false,
+            authoritativeSync: true,
+          ),
+        );
+        // Never let a transient sub-stream EOF/error prematurely terminate an active turn;
+        // authoritative HTTP calibration determines true turn completion.
+        return;
       } else {
         if (_sessionStreamRetryCount.containsKey(activeSid)) {
           _sessionStreamRetryCount.remove(activeSid);
@@ -19305,12 +20412,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         unawaited(loadPluginMarketIndexes(silent: true));
       } else if (type.startsWith('plugins.')) {
         unawaited(_refreshInstalledPluginsOnly(alsoRefreshPresets: true));
+      } else if (type == 'models.updated' || type == 'models.changed') {
+        _scheduleModelsRefresh();
+      } else if (type == 'presets.changed') {
+        _schedulePresetsRefresh();
       } else if (type == 'settings.updated' ||
-          type == 'models.updated' ||
-          type == 'models.changed' ||
           type == 'credentials.updated' ||
           type == 'auth.notice' ||
-          type == 'presets.changed' ||
           type == 'commands.changed') {
         _scheduleLiveDomainsRefresh();
       } else if (type == 'goal.changed') {
@@ -19497,6 +20605,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         status.bridgeHttpUrl,
         status.bridgeToken,
         gen: gen,
+        udsReady: status.udsReady,
+        forceRebind: true,
       );
     }
     return mounted && gen == _hostConnectGen && _liveClient != null;
@@ -19974,6 +21084,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String hostId,
     String token, {
     bool awaitConnect = false,
+    bool? clearSessionCookie,
   }) async {
     final raw = token.trim();
     // Allow pasting an entire `dsh web: http://.../?token=...` line OR QR JSON directly into the token sheet!
@@ -20009,11 +21120,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _stashPendingAttachmentsForScope(hostId, state.activeSessionId);
       _stashQueuedMessagesForScope(hostId, state.activeSessionId);
     }
+    final shouldClearCookie = clearSessionCookie ?? cleanToken.isNotEmpty;
     final updated = target.copyWith(
       address: nextAddr,
       token: cleanToken.isEmpty ? null : cleanToken,
       clearToken: cleanToken.isEmpty,
-      clearSessionCookie: true,
+      clearSessionCookie: shouldClearCookie,
       clearLastError: true,
     );
     state = state.copyWith(
@@ -20027,9 +21139,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     } else {
       unawaited(GrassBagNativeBridge.instance.deleteSecret('host_token_$hostId'));
     }
-    unawaited(GrassBagNativeBridge.instance.deleteSecret('host_cookie_$hostId'));
+    if (shouldClearCookie) {
+      unawaited(GrassBagNativeBridge.instance.deleteSecret('host_cookie_$hostId'));
+    }
     if (state.activeHostId == hostId) {
-      _liveClient?.transport.setCookieHeader(null);
+      if (shouldClearCookie) {
+        _liveClient?.transport.setCookieHeader(null);
+      }
       showToast('已更新访问令牌，正在重新连接 ${updated.name}…', tone: ToastTone.info);
       await switchHost(
         hostId,
@@ -20218,7 +21334,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         await _disconnectLiveClients();
       }
       final res = await native.upgradeAbSlot(version: local.dshLatest);
-      await refreshNativeStatus(connectGen: gen);
+      await refreshNativeStatus(connectGen: gen, forceFresh: true);
       if (!mounted) return;
       final ok = res['ok'] == true;
       if (!ok) {
@@ -20268,7 +21384,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         await _disconnectLiveClients();
       }
       final res = await GrassBagNativeBridge.instance.rollbackLkg();
-      await refreshNativeStatus(connectGen: gen);
+      await refreshNativeStatus(connectGen: gen, forceFresh: true);
       if (!mounted) return;
       if (res['ok'] != true) {
         showError('回滚上一版本失败', error: res['error'] ?? '备用 LKG 槽位未初始化');
@@ -20592,6 +21708,203 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
+  void _scheduleModelsRefresh() {
+    _modelsRefreshTimer?.cancel();
+    _modelsRefreshTimer = Timer(const Duration(milliseconds: 250), () {
+      _modelsRefreshTimer = null;
+      final client = _liveClient;
+      if (!mounted || client == null) return;
+      unawaited(_refreshModelsOnly(client));
+    });
+  }
+
+  void _schedulePresetsRefresh() {
+    _presetsRefreshTimer?.cancel();
+    _presetsRefreshTimer = Timer(const Duration(milliseconds: 250), () {
+      _presetsRefreshTimer = null;
+      if (!mounted || _liveClient == null) return;
+      unawaited(refreshPresets(silent: true));
+    });
+  }
+
+  /// Targeted model catalog refresh (`GET /models` ONLY) that NEVER bumps `_hydrationGen`
+  /// or triggers a 19-request full `_hydrateLiveDomains()` storm!
+  Future<void> _refreshModelsOnly(GbridgeClient client) async {
+    if (!mounted || !identical(_liveClient, client)) return;
+    final startModelGen = _modelSelectionGen;
+    try {
+      final modelsResp = await client.getModels();
+      if (!mounted || !identical(_liveClient, client)) return;
+      final rawCatalog = modelsResp['catalog'];
+      if (rawCatalog is! Map<String, dynamic>) return;
+
+      final routable = (rawCatalog['routableProviders'] as List<dynamic>?)
+              ?.map((e) => e.toString())
+              .toList(growable: false) ??
+          const <String>[];
+      final routableSet = routable.toSet();
+      final groups = <ModelCatalogGroup>[];
+      final rawGroups = rawCatalog['groups'];
+      if (rawGroups is List) {
+        for (final g in rawGroups) {
+          if (g is! Map) continue;
+          final gid = g['id']?.toString() ?? '';
+          final gname = g['name']?.toString() ?? gid;
+          final rawModels = g['models'];
+          final entries = <ModelCatalogEntry>[];
+          if (rawModels is List) {
+            for (final m in rawModels) {
+              if (m is! Map) continue;
+              final mid = m['id']?.toString() ?? '';
+              if (mid.isEmpty) continue;
+              final mname = m['name']?.toString() ?? mid;
+              final reasoning = m['reasoning'];
+              final efforts = <ModelEffortOption>[];
+              var defEffort = '';
+              if (reasoning is Map) {
+                if (reasoning['efforts'] is List) {
+                  for (final ef in reasoning['efforts'] as List) {
+                    if (ef is Map) {
+                      efforts.add(ModelEffortOption.fromJson(Map<String, dynamic>.from(ef)));
+                    }
+                  }
+                }
+                final rawDef = reasoning['defaultEffort']?.toString().trim() ?? '';
+                if (efforts.isNotEmpty) {
+                  defEffort = rawDef.isNotEmpty ? rawDef : efforts.first.id;
+                }
+              }
+              final rawInput = m['input'] ?? m['inputModalities'];
+              final modalities = rawInput is List && rawInput.isNotEmpty
+                  ? rawInput.map((e) => e.toString()).toList(growable: false)
+                  : const <String>['text'];
+              entries.add(
+                ModelCatalogEntry(
+                  id: mid,
+                  name: mname,
+                  providerId: gid,
+                  providerName: gname,
+                  description: m['description']?.toString() ?? '',
+                  efforts: efforts,
+                  defaultEffort: defEffort,
+                  contextWindow: (m['contextWindow'] as num?)?.toInt(),
+                  maxTokens: (m['maxTokens'] as num?)?.toInt(),
+                  inputModalities: modalities,
+                ),
+              );
+            }
+          }
+          if (entries.isNotEmpty) {
+            groups.add(
+              ModelCatalogGroup(
+                id: gid,
+                name: gname,
+                models: entries,
+                routable: routableSet.isEmpty || routableSet.contains(gid),
+              ),
+            );
+          }
+        }
+      }
+
+      var next = state.copyWith(
+        modelGroups: groups,
+        routableProviders: routable,
+      );
+      final defObj = rawCatalog['default'];
+      final defProv = defObj is Map ? (defObj['provider']?.toString().trim() ?? '') : '';
+      final defModelId = defObj is Map ? (defObj['model']?.toString().trim() ?? '') : '';
+      final rawDefEff = defObj is Map ? (defObj['reasoningEffort']?.toString().trim() ?? '') : '';
+
+      if (groups.isEmpty) {
+        next = next.copyWith(
+          activeModelProvider: '',
+          activeModelId: '',
+          modelName: '未配置模型',
+          modelShort: '未配置',
+          modelEffortId: '',
+          modelEffort: '',
+        );
+      } else {
+        final userUpdatedInFlight =
+            _modelSelectionGen != startModelGen || _inFlightModelSelections > 0;
+        final candProv = userUpdatedInFlight
+            ? state.activeModelProvider
+            : (defProv.isNotEmpty ? defProv : state.activeModelProvider);
+        final candModelId = userUpdatedInFlight
+            ? state.activeModelId
+            : (defModelId.isNotEmpty ? defModelId : state.activeModelId);
+        final candEff = userUpdatedInFlight ? state.modelEffortId : rawDefEff;
+
+        ModelCatalogEntry? findInGroups(String prov, String mid) {
+          if (mid.isEmpty) return null;
+          for (final g in groups) {
+            if (prov.isNotEmpty && g.id != prov) continue;
+            for (final m in g.models) {
+              if (m.id == mid) return m;
+            }
+          }
+          if (prov.isNotEmpty) {
+            for (final g in groups) {
+              for (final m in g.models) {
+                if (m.id == mid) return m;
+              }
+            }
+          }
+          return null;
+        }
+
+        final matched = findInGroups(candProv, candModelId) ??
+            (groups.where((g) => g.routable && g.models.isNotEmpty).firstOrNull ?? groups.first)
+                .models
+                .first;
+
+        var resolvedEff = '';
+        if (matched.efforts.isNotEmpty) {
+          if (candEff.isNotEmpty) {
+            final opt = matched.efforts
+                .where((e) => e.id.toLowerCase() == candEff.toLowerCase())
+                .firstOrNull;
+            if (opt != null) resolvedEff = opt.id;
+          }
+          if (resolvedEff.isEmpty) {
+            resolvedEff = matched.defaultEffort.isNotEmpty
+                ? matched.defaultEffort
+                : matched.efforts.first.id;
+          }
+        }
+
+        next = next.copyWith(
+          activeModelProvider: matched.providerId,
+          activeModelId: matched.id,
+          modelName: matched.name,
+          modelShort: matched.shortLabel,
+          modelEffortId: resolvedEff,
+          modelEffort: _effortIdToZhLabel(resolvedEff),
+        );
+      }
+      state = next;
+      if (state.modelGroups.isNotEmpty) {
+        _scheduleSaveStartupSnapshot(
+          hostId: state.activeHostId,
+          hostOrigin: _hostOriginKey(state.activeHostId),
+          sessions: state.sessions,
+          workspaces: state.workspaces,
+          activeWorkspace: state.activeWorkspace,
+          modelGroups: state.modelGroups,
+          routableProviders: state.routableProviders,
+          activeModelProvider: state.activeModelProvider,
+          activeModelId: state.activeModelId,
+          modelName: state.modelName,
+          modelShort: state.modelShort,
+          modelEffortId: state.modelEffortId,
+          modelEffort: state.modelEffort,
+          accountSignedIn: state.isAccountSignedIn,
+        );
+      }
+    } catch (_) {}
+  }
+
   void _scheduleLiveDomainsRefresh() {
     _domainRefreshTimer?.cancel();
     _domainRefreshTimer = Timer(const Duration(milliseconds: 500), () {
@@ -20763,6 +22076,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
+  final Map<String, String> _verifiedApkSha256ByKey = <String, String>{};
+
+  Future<void> openExternalUrl(String url) => _openExternalLink(url);
+
   Future<void> downloadAndInstallAppUpdate({bool forceRedownload = false}) async {
     final release = state.appUpdateInfo;
     if (release == null) {
@@ -20793,39 +22110,99 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
 
-    String? expectedSha256;
-    try {
-      expectedSha256 = await _appUpdateService.resolveExpectedApkSha256(
-        release,
-        customMirrorUrl: customMirror.isNotEmpty ? customMirror : null,
-      );
-    } catch (e) {
-      if (!mounted) return;
-      state = state.copyWith(appUpdateError: '获取发布校验信息失败：$e');
-      showToast('无法校验安装包 SHA-256 摘要，已中止自动安装', tone: ToastTone.warn);
-      return;
-    }
-    if (!mounted) return;
-
+    // Acquire re-entrancy lock & show immediate progress BEFORE any network await so taps
+    // never hang silently for 12s+ on direct GitHub checksum fetches or fire duplicate runs!
     if (state.appUpdateDownloading || _startingAppUpdateDownload) return;
     _startingAppUpdateDownload = true;
+    _appUpdateDownloadCancelled = false;
+    _appUpdateDownloadAbort = null;
+
+    String? expectedSha256;
     String? updatesDir;
     try {
-      // Reuse already-downloaded APK ONLY when it matches the exact target release versionKey
-      // AND passes native SHA-256 + packageName + signing certificate verification!
       if (forceRedownload && state.appUpdateLocalApkPath != null) {
         state = state.copyWith(clearAppUpdateLocalApkPath: true);
       }
       final existingPath = state.appUpdateLocalApkPath;
-      if (!forceRedownload &&
+      final cachedSha = _verifiedApkSha256ByKey[safeKey];
+      final hasMatchingLocalApk = !forceRedownload &&
           existingPath != null &&
           existingPath.isNotEmpty &&
-          existingPath.endsWith('grassbag-$safeKey.apk')) {
+          existingPath.endsWith('grassbag-$safeKey.apk');
+
+      // Fast offline path: reuse cached verified SHA-256 for already-downloaded APK immediately!
+      if (hasMatchingLocalApk && cachedSha != null && cachedSha.isNotEmpty) {
         final installRes = await GrassBagNativeBridge.instance.installApk(
           existingPath,
+          expectedSha256: cachedSha,
+        );
+        if (!mounted) return;
+        if (installRes == 'started') {
+          showToast('已通过完整性与签名校验，正在拉起系统安装器', tone: ToastTone.ok);
+          return;
+        }
+        if (installRes == 'permission_required') {
+          showToast('请先开启「允许安装未知来源应用」，返回后点击立即安装', tone: ToastTone.warn);
+          return;
+        }
+        state = state.copyWith(clearAppUpdateLocalApkPath: true);
+      }
+
+      state = state.copyWith(
+        appUpdateDownloading: true,
+        appUpdateDownloadProgress: -1.0,
+        appUpdateDownloadBytes: 0,
+        appUpdateTotalBytes: release.apkSizeBytes ?? 0,
+        appUpdateDownloadSource: '正在校验发布摘要…',
+        clearAppUpdateError: true,
+      );
+
+      try {
+        expectedSha256 = await _appUpdateService.resolveExpectedApkSha256(
+          release,
+          customMirrorUrl: customMirror.isNotEmpty ? customMirror : null,
+        );
+      } catch (e) {
+        if (!mounted) return;
+        state = state.copyWith(
+          appUpdateDownloading: false,
+          appUpdateDownloadSource: '',
+          clearAppUpdateDownloadProgress: true,
+          appUpdateError: '获取发布校验信息失败：$e',
+        );
+        showToast('无法校验安装包 SHA-256 摘要，已中止自动安装', tone: ToastTone.warn);
+        return;
+      }
+      if (!mounted || _appUpdateDownloadCancelled) {
+        if (mounted) {
+          state = state.copyWith(
+            appUpdateDownloading: false,
+            appUpdateDownloadSource: '',
+            clearAppUpdateDownloadProgress: true,
+          );
+        }
+        return;
+      }
+      if (expectedSha256 != null && expectedSha256.isNotEmpty) {
+        _verifiedApkSha256ByKey[safeKey] = expectedSha256;
+      }
+
+      // Reuse already-downloaded APK when matching & verified (e.g. cold restart after download).
+      final curExistingPath = state.appUpdateLocalApkPath;
+      if (!forceRedownload &&
+          curExistingPath != null &&
+          curExistingPath.isNotEmpty &&
+          curExistingPath.endsWith('grassbag-$safeKey.apk')) {
+        final installRes = await GrassBagNativeBridge.instance.installApk(
+          curExistingPath,
           expectedSha256: expectedSha256,
         );
         if (!mounted) return;
+        state = state.copyWith(
+          appUpdateDownloading: false,
+          appUpdateDownloadSource: '',
+          clearAppUpdateDownloadProgress: true,
+        );
         if (installRes == 'started') {
           showToast('已通过完整性与签名校验，正在拉起系统安装器', tone: ToastTone.ok);
           return;
@@ -20840,6 +22217,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       updatesDir = await GrassBagNativeBridge.instance.getUpdatesCacheDir();
       if (!mounted) return;
       if (updatesDir == null || updatesDir.isEmpty) {
+        state = state.copyWith(
+          appUpdateDownloading: false,
+          appUpdateDownloadSource: '',
+          clearAppUpdateDownloadProgress: true,
+        );
         await _openExternalLink(preferredBrowserUrl);
         return;
       }
@@ -20847,9 +22229,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _startingAppUpdateDownload = false;
     }
 
+    if (_appUpdateDownloadCancelled) {
+      state = state.copyWith(
+        appUpdateDownloading: false,
+        appUpdateDownloadSource: '',
+        clearAppUpdateDownloadProgress: true,
+      );
+      return;
+    }
+
     final destPath = '$updatesDir/grassbag-$safeKey.apk';
-    _appUpdateDownloadCancelled = false;
-    _appUpdateDownloadAbort = null;
     _lastDownloadProgressEmit = null;
     state = state.copyWith(
       appUpdateDownloading: true,
@@ -20932,7 +22321,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         };
         showToast(msg, tone: ToastTone.warn);
       } else {
-        showToast('拉起安装器失败，已为你保留安装包，可尝试重新下载或前往 Release 页面安装', tone: ToastTone.warn);
+        showToast('拉起安装器失败，已为你保留安装包，可尝试重新下载或点击「发布页」手动安装', tone: ToastTone.warn);
       }
     } on AppUpdateDownloadCancelledException {
       _appUpdateDownloadAbort = null;
@@ -20967,7 +22356,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _hostSessionsRefreshTimer?.cancel();
     _domainRefreshTimer?.cancel();
     _domainRetryTimer?.cancel();
+    _modelsRefreshTimer?.cancel();
+    _presetsRefreshTimer?.cancel();
+    _stage2HydrateTimer?.cancel();
+    if (_stage2HydrateCompleter != null && !_stage2HydrateCompleter!.isCompleted) {
+      _stage2HydrateCompleter!.complete();
+    }
     _reconnectGraceTimer?.cancel();
+    _localEscalationTimer?.cancel();
+    _localConnectRetryTimer?.cancel();
     _drawerSearchTimer?.cancel();
     _accountPollTimer?.cancel();
     // Flush pending debounced persistence writes BEFORE cancelling timers on dispose!

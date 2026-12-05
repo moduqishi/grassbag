@@ -103,11 +103,15 @@ class _JobsPageState extends ConsumerState<JobsPage> {
   }
 
   void _openLaunchSheet(BuildContext context) {
+    if (!ref.read(appProvider).isDshConnected) {
+      ref.read(appProvider.notifier).showToast('当前未连接主机，无法启动后台命令', tone: ToastTone.warn);
+      return;
+    }
     var hasDraft = false;
     showGrassBagSheet<void>(
       context,
       title: '启动后台命令',
-      subtitle: '在当前工作区常驻执行并实时收集标准输出',
+      subtitle: '将通过当前对话的助手在工作区后台执行命令并收集输出',
       onWillDismiss: () async {
         if (!hasDraft || !context.mounted) return true;
         return showGrassBagConfirmDialog(
@@ -126,17 +130,20 @@ class _JobsPageState extends ConsumerState<JobsPage> {
 
   @override
   Widget build(BuildContext context) {
-    ref.listen<String>(appProvider.select((s) => s.activeHostId), (prev, next) {
-      if (prev != null && prev != next && mounted) {
-        for (final entry in _subscribedJobs.entries) {
-          _ctrl.unsubscribeJobStream(entry.key, sessionId: entry.value);
+    ref.listen<String>(
+      appProvider.select((s) => '${s.activeHostId}:${s.activeSessionId}'),
+      (prev, next) {
+        if (prev != null && prev != next && mounted) {
+          for (final entry in _subscribedJobs.entries) {
+            _ctrl.unsubscribeJobStream(entry.key, sessionId: entry.value);
+          }
+          _subscribedJobs.clear();
+          _expandedIds.clear();
+          _collapsedIds.clear();
+          unawaited(_ctrl.refreshJobs(silent: true));
         }
-        _subscribedJobs.clear();
-        _expandedIds.clear();
-        _collapsedIds.clear();
-        unawaited(_ctrl.refreshJobs(silent: true));
-      }
-    });
+      },
+    );
     ref.listen<ConnectionPhase>(appProvider.select((s) => s.connectionPhase), (prev, next) {
       if (prev != ConnectionPhase.connected && next == ConnectionPhase.connected && mounted) {
         // After a reconnect the underlying client changed, so clear stale subscription
@@ -178,9 +185,10 @@ class _JobsPageState extends ConsumerState<JobsPage> {
     return GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
+        body: GrassBagScrollProgressHost(
+          builder: (context, scrollProgress) => Stack(
+            children: [
+              Positioned.fill(
               child: Center(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: isWide ? 720 : double.infinity),
@@ -363,6 +371,7 @@ class _JobsPageState extends ConsumerState<JobsPage> {
                 title: '后台任务',
                 subtitle: '${running.length} 项运行中',
                 tier: state.glassTier,
+                scrollProgressListenable: scrollProgress,
                 onBack: () => Navigator.of(context).pop(),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -388,6 +397,7 @@ class _JobsPageState extends ConsumerState<JobsPage> {
             ),
             const GrassBagToastOverlay(bottomOffset: 28),
           ],
+        ),
         ),
       ),
     );
@@ -627,7 +637,7 @@ class _JobCard extends StatelessWidget {
             expanded: expanded,
             child: Padding(
               padding: const EdgeInsets.only(top: 10),
-              child: _JobLogConsole(lines: job.outputLines),
+              child: _JobLogConsole(lines: job.outputLines, running: isRunning),
             ),
           ),
         ],
@@ -637,8 +647,9 @@ class _JobCard extends StatelessWidget {
 }
 
 class _JobLogConsole extends StatefulWidget {
-  const _JobLogConsole({required this.lines});
+  const _JobLogConsole({required this.lines, this.running = true});
   final List<String> lines;
+  final bool running;
 
   @override
   State<_JobLogConsole> createState() => _JobLogConsoleState();
@@ -729,7 +740,7 @@ class _JobLogConsoleState extends State<_JobLogConsole> {
             ? Align(
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  '（等待输出…）',
+                  widget.running ? '（等待输出…）' : '（该任务无标准输出）',
                   style: TextStyle(
                     fontSize: 11.5,
                     height: 1.48,
@@ -995,7 +1006,7 @@ class _LaunchJobSheetBodyState extends ConsumerState<_LaunchJobSheetBody> {
                 tier: tier,
                 insideGlass: true,
                 enabled: !_submitting,
-                onTap: _submitting ? null : () => Navigator.of(context).pop(),
+                onTap: _submitting ? null : () => unawaited(Navigator.of(context).maybePop()),
               ),
             ),
             const SizedBox(width: 10),

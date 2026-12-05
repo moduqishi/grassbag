@@ -33,6 +33,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
   bool _readingClipboard = false;
   bool _lifecycleResumed = true;
   bool _cameraHasError = false;
+  bool _reduceMotion = false;
   GrassBagAccent? _cachedAccent;
   GrassBagTokens? _cachedDarkTokens;
   ThemeData? _cachedDarkTheme;
@@ -43,7 +44,8 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
     final shouldRun = _lifecycleResumed &&
         !_handled &&
         !_analyzingImage &&
-        !_cameraHasError;
+        !_cameraHasError &&
+        !_reduceMotion;
     if (shouldRun) {
       if (!_beamCtrl.isAnimating) {
         _beamCtrl.repeat(reverse: true);
@@ -73,7 +75,17 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
     _beamCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 2200),
-    )..repeat(reverse: true);
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextReduce = GrassBagMotion.reduceMotion(context);
+    if (_reduceMotion != nextReduce) {
+      _reduceMotion = nextReduce;
+    }
+    _syncBeamTicker();
   }
 
   @override
@@ -86,7 +98,15 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
         state == AppLifecycleState.hidden) {
       unawaited(_scannerCtrl.stop().catchError((_) {}));
     } else if (state == AppLifecycleState.resumed && !_analyzingImage) {
-      unawaited(_scannerCtrl.start().catchError((_) {}));
+      if (_cameraHasError) {
+        unawaited(() async {
+          await _scannerCtrl.stop().catchError((_) {});
+          if (!mounted || _handled) return;
+          await _scannerCtrl.start().catchError((_) {});
+        }());
+      } else {
+        unawaited(_scannerCtrl.start().catchError((_) {}));
+      }
     }
   }
 
@@ -118,7 +138,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
       if (parsed != null) {
         _handled = true;
         _syncBeamTicker();
-        HapticFeedback.mediumImpact();
+        GrassBagHaptics.confirm();
         Navigator.of(context).pop<String>(raw);
         return;
       }
@@ -195,7 +215,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
         return;
       }
       _handled = true;
-      HapticFeedback.selectionClick();
+      GrassBagHaptics.selection();
       Navigator.of(context).pop<String>(text);
     } finally {
       _readingClipboard = false;
@@ -251,7 +271,8 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                     errorBuilder: (ctx, err) {
                       final isDenied = err.errorCode == MobileScannerErrorCode.permissionDenied;
                       return Center(
-                        child: Padding(
+                        child: SingleChildScrollView(
+                          physics: const BouncingScrollPhysics(),
                           padding: EdgeInsets.fromLTRB(
                             24,
                             pad.top + 68,
@@ -372,8 +393,8 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                       ),
                     ),
 
-                  // Animated luminous scan beam inside the viewfinder square:
-                  if (!hasCameraError)
+                  // Animated luminous scan beam inside the viewfinder square (hidden under Reduce Motion):
+                  if (!hasCameraError && !_reduceMotion)
                     Center(
                       child: Transform.translate(
                         offset: const Offset(0, -26.0),
@@ -433,7 +454,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                           icon: CupertinoIcons.chevron_left,
                           tooltip: '返回',
                           tier: tier,
-                          size: 42,
+                          size: 44,
                           iconSize: 19,
                           iconColor: Colors.white,
                           tintColor: Colors.black.withValues(alpha: 0.46),
@@ -464,20 +485,17 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                             icon: torchOn ? CupertinoIcons.bolt_fill : CupertinoIcons.bolt,
                             tooltip: torchOn ? '关闭闪光灯' : '开启闪光灯',
                             tier: tier,
-                            size: 42,
+                            size: 44,
                             iconSize: 18,
                             iconColor: torchOn ? const Color(0xFFFDE68A) : Colors.white,
                             tintColor: torchOn
                                 ? const Color(0x52D97706)
                                 : Colors.black.withValues(alpha: 0.46),
                             platformViewBackdrop: true,
-                            onTap: () {
-                              HapticFeedback.selectionClick();
-                              _toggleTorch();
-                            },
+                            onTap: _toggleTorch,
                           )
                         else
-                          const SizedBox(width: 42, height: 42),
+                          const SizedBox(width: 44, height: 44),
                       ],
                     ),
                   ),
@@ -492,7 +510,10 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 200),
+                          duration: GrassBagMotion.duration(
+                            context,
+                            const Duration(milliseconds: 200),
+                          ),
                           switchInCurve: Curves.easeOutCubic,
                           switchOutCurve: Curves.easeInCubic,
                           child: _hintMessage != null
@@ -563,7 +584,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                       child: GrassBagSecondaryGlassButton(
                                         label: _analyzingImage ? '识别中…' : '相册选图',
                                         icon: CupertinoIcons.photo,
-                                        height: 40,
+                                        height: 44,
                                         tier: tier,
                                         insideGlass: true,
                                         onTap: _analyzingImage ? null : _scanFromGallery,
@@ -575,7 +596,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                     child: GrassBagPrimaryGlassButton(
                                       label: '粘贴配对链接',
                                       icon: CupertinoIcons.doc_on_clipboard,
-                                      height: 40,
+                                      height: 44,
                                       tier: tier,
                                       insideGlass: true,
                                       onTap: _useClipboardFallback,

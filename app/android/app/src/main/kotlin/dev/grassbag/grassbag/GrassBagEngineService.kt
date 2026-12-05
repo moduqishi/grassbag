@@ -110,6 +110,7 @@ class GrassBagEngineService : Service() {
         mainHandler.removeCallbacks(wifiReleaseRunnable)
         mainHandler.removeCallbacks(nativeRenewRunnable)
         wakeLockUntilMs = 0L
+        nativeGraceUntilMs = 0L
         runCatching { if (lock?.isHeld == true) lock?.release() }
         runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
     }
@@ -133,11 +134,20 @@ class GrassBagEngineService : Service() {
         }
     }
 
-    private fun applyLockState(holdWakeLockMs: Long, holdWifiLock: Boolean, releaseWakeLock: Boolean) {
+    private fun applyLockState(
+        holdWakeLockMs: Long,
+        holdWifiLock: Boolean,
+        releaseWakeLock: Boolean,
+        nativeGraceLock: Boolean = false,
+        forceReleaseWakeLock: Boolean = false
+    ) {
         val nowMs = SystemClock.elapsedRealtime()
         if (holdWakeLockMs > 0L) {
             val clamped = holdWakeLockMs.coerceIn(60_000L, 20 * 60 * 1000L)
             wakeLockUntilMs = maxOf(wakeLockUntilMs, nowMs + clamped)
+            if (nativeGraceLock) {
+                nativeGraceUntilMs = maxOf(nativeGraceUntilMs, nowMs + clamped)
+            }
             val effectiveDuration = (wakeLockUntilMs - nowMs).coerceAtLeast(clamped)
             runCatching { lock?.acquire(effectiveDuration) }
             if (holdWifiLock) {
@@ -150,10 +160,18 @@ class GrassBagEngineService : Service() {
                 mainHandler.postDelayed(wifiReleaseRunnable, effectiveDuration + 1000L)
             }
             scheduleNativeRenewalIfNeeded()
+        } else if (forceReleaseWakeLock) {
+            releaseLocks()
         } else if (releaseWakeLock || nowMs >= wakeLockUntilMs) {
-            // Never release CPU/Wi-Fi locks while DSH or SafetyGate still has active native work!
+            // Never release CPU/Wi-Fi locks while DSH or SafetyGate still has active native work,
+            // OR while a native 120s app-switch / 90s post-turn grace window is still protecting
+            // background sockets from Android OEM freezer & Doze!
             if (hasNativeActiveWork()) {
                 renewLocksForNativeWork()
+            } else if (!forceReleaseWakeLock && nowMs < nativeGraceUntilMs) {
+                val remaining = (nativeGraceUntilMs - nowMs).coerceAtLeast(1000L)
+                mainHandler.removeCallbacks(wifiReleaseRunnable)
+                mainHandler.postDelayed(wifiReleaseRunnable, remaining + 1000L)
             } else {
                 releaseLocks()
             }
@@ -165,7 +183,9 @@ class GrassBagEngineService : Service() {
         detail: String,
         holdWakeLockMs: Long,
         holdWifiLock: Boolean,
-        releaseWakeLock: Boolean
+        releaseWakeLock: Boolean,
+        nativeGraceLock: Boolean = false,
+        forceReleaseWakeLock: Boolean = false
     ) {
         mainHandler.post {
             if (!serviceActive.get() || activeInstance !== this) return@post
@@ -175,7 +195,7 @@ class GrassBagEngineService : Service() {
                 val mgr = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 runCatching { mgr?.notify(FG_NOTIF_ID, buildNotification(heading, detail)) }
             }
-            applyLockState(holdWakeLockMs, holdWifiLock, releaseWakeLock)
+            applyLockState(holdWakeLockMs, holdWifiLock, releaseWakeLock, nativeGraceLock, forceReleaseWakeLock)
         }
     }
 
@@ -193,6 +213,8 @@ class GrassBagEngineService : Service() {
         val holdWakeLockMs = intent.getLongExtra(KEY_WAKELOCK_MS, 0L)
         val holdWifiLock = intent.getBooleanExtra(KEY_WIFI_LOCK, holdWakeLockMs > 0L)
         val releaseWakeLock = intent.getBooleanExtra(KEY_RELEASE_WAKELOCK, false)
+        val nativeGraceLock = intent.getBooleanExtra(KEY_NATIVE_GRACE_LOCK, false)
+        val forceReleaseWakeLock = intent.getBooleanExtra(KEY_FORCE_RELEASE_WAKELOCK, false)
 
         val needsForegroundCall = !serviceActive.get() ||
             (action != ACTION_STOP && (heading != lastHeading || detail != lastDetail))
@@ -254,8 +276,18 @@ class GrassBagEngineService : Service() {
         pendingStop.set(false)
         serviceActive.set(true)
         startRequested.set(true)
-        applyLockState(holdWakeLockMs, holdWifiLock, releaseWakeLock)
+        applyLockState(holdWakeLockMs, holdWifiLock, releaseWakeLock, nativeGraceLock, forceReleaseWakeLock)
         return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // When the user swipes GrassBag away from Recents, stop the foreground service cleanly if
+        // neither active native work nor a running local engine needs background survival; otherwise
+        // keep the FGS alive so active turns/downloads/jobs finish cleanly.
+        if (!hasNativeActiveWork() && !RuntimeController.peekOwnsForegroundService()) {
+            stop(applicationContext)
+        }
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
@@ -293,6 +325,8 @@ class GrassBagEngineService : Service() {
         private const val KEY_WAKELOCK_MS = "wakelock_ms"
         private const val KEY_WIFI_LOCK = "wifi_lock"
         private const val KEY_RELEASE_WAKELOCK = "release_wakelock"
+        private const val KEY_NATIVE_GRACE_LOCK = "native_grace_lock"
+        private const val KEY_FORCE_RELEASE_WAKELOCK = "force_release_wakelock"
         private const val KEY_GEN = "gen"
         private const val ACTION_STOP = "dev.grassbag.grassbag.ACTION_STOP_ENGINE_SVC"
         private const val NATIVE_RENEW_INTERVAL_MS = 4 * 60 * 1000L
@@ -310,6 +344,8 @@ class GrassBagEngineService : Service() {
         private var activeInstance: GrassBagEngineService? = null
         @Volatile
         private var wakeLockUntilMs: Long = 0L
+        @Volatile
+        private var nativeGraceUntilMs: Long = 0L
         @Volatile
         private var lastNativeWorkHeartbeatMs: Long = 0L
 
@@ -369,7 +405,8 @@ class GrassBagEngineService : Service() {
                     heading = "GrassBag 本机引擎运行中",
                     detail = "本机 DSH 服务已就绪$suffix · 后台待命保活",
                     wakeLockMs = 90_000L,
-                    holdWifiLock = true
+                    holdWifiLock = true,
+                    nativeGraceLock = true
                 )
             }
         }
@@ -382,11 +419,11 @@ class GrassBagEngineService : Service() {
 
         private fun isProcessForeground(ctx: Context): Boolean {
             return runCatching {
-                val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
+                val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
                 val myPid = android.os.Process.myPid()
-                val proc = am.runningAppProcesses?.firstOrNull { it.pid == myPid } ?: return true
-                proc.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
-            }.getOrDefault(true)
+                val proc = am.runningAppProcesses?.firstOrNull { it.pid == myPid } ?: return false
+                proc.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+            }.getOrDefault(false)
         }
 
         private fun canStartForegroundServiceFromBackground(ctx: Context): Boolean {
@@ -397,14 +434,25 @@ class GrassBagEngineService : Service() {
             if (pm != null && runCatching { pm.isIgnoringBatteryOptimizations(ctx.packageName) }.getOrDefault(false)) {
                 return true
             }
-            if (runCatching { Settings.canDrawOverlays(ctx) }.getOrDefault(false)) {
-                return true
+            val canOverlay = runCatching { Settings.canDrawOverlays(ctx) }.getOrDefault(false)
+            if (canOverlay) {
+                // On Android 14+ (API 34+), SYSTEM_ALERT_WINDOW only exempts background FGS start
+                // while a visible overlay window is actively shown.
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    return true
+                }
+                if (PhoneOverlayController.peekInstance()?.isHudVisible() == true) {
+                    return true
+                }
             }
             return false
         }
 
+        private val channelsRegistered = AtomicBoolean(false)
+
         fun registerChannels(ctx: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            if (!channelsRegistered.compareAndSet(false, true)) return
             val mgr = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (mgr.getNotificationChannel(ENGINE_CH) == null) {
                 mgr.createNotificationChannel(
@@ -428,7 +476,9 @@ class GrassBagEngineService : Service() {
             detail: String,
             wakeLockMs: Long = 0L,
             releaseWakeLock: Boolean = false,
-            holdWifiLock: Boolean = wakeLockMs > 0L
+            holdWifiLock: Boolean = wakeLockMs > 0L,
+            nativeGraceLock: Boolean = false,
+            forceReleaseWakeLock: Boolean = false
         ) {
             synchronized(stateLock) {
                 registerChannels(ctx)
@@ -438,7 +488,7 @@ class GrassBagEngineService : Service() {
                 if (serviceActive.get() && live != null && !pendingStop.get()) {
                     pendingStop.set(false)
                     startRequested.set(true)
-                    live.updateInProcess(heading, detail, wakeLockMs, holdWifiLock, releaseWakeLock)
+                    live.updateInProcess(heading, detail, wakeLockMs, holdWifiLock, releaseWakeLock, nativeGraceLock, forceReleaseWakeLock)
                     return
                 }
                 val fg = isProcessForeground(ctx)
@@ -456,14 +506,12 @@ class GrassBagEngineService : Service() {
                     putExtra(KEY_WAKELOCK_MS, wakeLockMs)
                     putExtra(KEY_WIFI_LOCK, holdWifiLock)
                     putExtra(KEY_RELEASE_WAKELOCK, releaseWakeLock)
+                    putExtra(KEY_NATIVE_GRACE_LOCK, nativeGraceLock)
+                    putExtra(KEY_FORCE_RELEASE_WAKELOCK, forceReleaseWakeLock)
                 }
                 startRequested.set(true)
                 runCatching {
-                    if (serviceActive.get() && (fg || Build.VERSION.SDK_INT < Build.VERSION_CODES.O)) {
-                        ctx.startService(svcIntent)
-                    } else if (serviceActive.get()) {
-                        ctx.startService(svcIntent)
-                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (!serviceActive.get() || !fg)) {
                         ctx.startForegroundService(svcIntent)
                     } else {
                         ctx.startService(svcIntent)

@@ -25,61 +25,64 @@ class PermissionsCenterPage extends ConsumerWidget {
     return GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
-              child: RefreshIndicator.adaptive(
-                edgeOffset: topPad + 86,
-                onRefresh: () => ref.read(appProvider.notifier).refreshNativeStatus(
-                      skipAutoConnect: true,
-                      forceFresh: true,
-                      awaitPermissions: true,
-                    ),
-                child: SingleChildScrollView(
-                  physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-                  padding: EdgeInsets.fromLTRB(16, topPad + 86, 16, 40 + botPad),
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(maxWidth: isWide ? 720 : double.infinity),
-                      child: const PermissionsCenterView(),
+        body: GrassBagScrollProgressHost(
+          builder: (context, scrollProgress) => Stack(
+            children: [
+              Positioned.fill(
+                child: RefreshIndicator.adaptive(
+                  edgeOffset: topPad + 86,
+                  onRefresh: () => ref.read(appProvider.notifier).refreshNativeStatus(
+                        skipAutoConnect: true,
+                        forceFresh: true,
+                        awaitPermissions: true,
+                      ),
+                  child: SingleChildScrollView(
+                    physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+                    padding: EdgeInsets.fromLTRB(16, topPad + 86, 16, 40 + botPad),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: isWide ? 720 : double.infinity),
+                        child: const PermissionsCenterView(),
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: GrassBagUnifiedHeader(
-                title: '权限管理',
-                subtitle: '统一管理无障碍、存储、保活与通知授权',
-                tier: tier,
-                onBack: () => Navigator.of(context).pop(),
-                trailing: GrassBagGlassCircleButton(
-                  icon: CupertinoIcons.refresh,
-                  tooltip: '重新检测所有权限',
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: GrassBagUnifiedHeader(
+                  title: '权限管理',
+                  subtitle: '统一管理无障碍、存储、保活与通知授权',
                   tier: tier,
-                  useOwnLayer: false,
-                  onTap: () async {
-                    final ctrl = ref.read(appProvider.notifier);
-                    await ctrl.refreshNativeStatus(
-                      skipAutoConnect: true,
-                      forceFresh: true,
-                      awaitPermissions: true,
-                    );
-                    if (!context.mounted) return;
-                    final permsOk = ctrl.lastPermissionsRefreshSucceeded;
-                    ctrl.showToast(
-                      permsOk ? '已刷新系统权限与安全状态' : '部分系统权限或安全状态查询失败，已保留原状态',
-                      tone: permsOk ? ToastTone.info : ToastTone.warn,
-                    );
-                  },
+                  scrollProgressListenable: scrollProgress,
+                  onBack: () => Navigator.of(context).pop(),
+                  trailing: GrassBagGlassCircleButton(
+                    icon: CupertinoIcons.refresh,
+                    tooltip: '重新检测所有权限',
+                    tier: tier,
+                    useOwnLayer: false,
+                    onTap: () async {
+                      final ctrl = ref.read(appProvider.notifier);
+                      await ctrl.refreshNativeStatus(
+                        skipAutoConnect: true,
+                        forceFresh: true,
+                        awaitPermissions: true,
+                      );
+                      if (!context.mounted) return;
+                      final permsOk = ctrl.lastPermissionsRefreshSucceeded;
+                      ctrl.showToast(
+                        permsOk ? '已刷新系统权限与安全状态' : '部分系统权限或安全状态查询失败，已保留原状态',
+                        tone: permsOk ? ToastTone.info : ToastTone.warn,
+                      );
+                    },
+                  ),
                 ),
               ),
-            ),
-            const GrassBagToastOverlay(bottomOffset: 24),
-          ],
+              GrassBagToastOverlay(bottomOffset: 24 + botPad),
+            ],
+          ),
         ),
       ),
     );
@@ -159,7 +162,7 @@ void showRestrictedSettingsGuideSheet(BuildContext context, GrassBagGlassTier ti
                     label: '1. 应用信息',
                     icon: CupertinoIcons.info_circle,
                     padding: const EdgeInsets.symmetric(horizontal: 10),
-                    height: 38,
+                    height: 42,
                     tier: tier,
                     insideGlass: true,
                     onTap: () => native.openPermissionSettings('app_details'),
@@ -171,7 +174,7 @@ void showRestrictedSettingsGuideSheet(BuildContext context, GrassBagGlassTier ti
                     label: '2. 前往无障碍',
                     icon: CupertinoIcons.hand_draw_fill,
                     padding: const EdgeInsets.symmetric(horizontal: 10),
-                    height: 38,
+                    height: 42,
                     tier: tier,
                     insideGlass: true,
                     onTap: () => native.openPermissionSettings('accessibility'),
@@ -184,7 +187,7 @@ void showRestrictedSettingsGuideSheet(BuildContext context, GrassBagGlassTier ti
               GrassBagSecondaryGlassButton(
                 label: '3. 关闭电池优化（推荐）',
                 icon: CupertinoIcons.battery_100,
-                height: 38,
+                height: 42,
                 tier: tier,
                 insideGlass: true,
                 accentForeground: true,
@@ -298,7 +301,8 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
 
     final grantedCount = perms.grantedCoreCount;
     final needsRetoggle = perms.accessibilityNeedsRetoggle;
-    final coreReady = perms.accessibilityEnabled && perms.batteryOptIgnored && !needsRetoggle;
+    final batteryReady = perms.batteryOptIgnored && !perms.backgroundRestricted;
+    final coreReady = perms.accessibilityEnabled && batteryReady && !needsRetoggle;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -348,7 +352,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                       ],
                     ),
                   ),
-                  if (coreReady && !needsRetoggle && perms.batteryOptIgnored) ...[
+                  if (coreReady && !needsRetoggle && batteryReady) ...[
                     const SizedBox(width: 8),
                     _PermBadge(label: '核心就绪', bg: t.okSoft, fg: t.ok),
                   ],
@@ -362,7 +366,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 trackColor: t.fill1,
               ),
               GrassBagSmoothDisclosure(
-                expanded: needsRetoggle || !perms.accessibilityEnabled || !perms.batteryOptIgnored,
+                expanded: needsRetoggle || !perms.accessibilityEnabled || !batteryReady,
                 duration: const Duration(milliseconds: 220),
                 child: Padding(
                   padding: const EdgeInsets.only(top: 12),
@@ -402,7 +406,11 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                                 tier: tier,
                                 insideGlass: true,
                                 accentForeground: true,
-                                onTap: () => native.openPermissionSettings('battery'),
+                                onTap: () => native.openPermissionSettings(
+                (perms.backgroundRestricted || perms.batteryOptIgnored)
+                    ? 'oem_keepalive'
+                    : 'battery',
+              ),
                               ),
                   ),
                 ),
@@ -453,7 +461,11 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       tier: tier,
                       insideGlass: true,
-                      onTap: () => native.openPermissionSettings('battery'),
+                      onTap: () => native.openPermissionSettings(
+                (perms.backgroundRestricted || perms.batteryOptIgnored)
+                    ? 'oem_keepalive'
+                    : 'battery',
+              ),
                     ),
                 ],
               ),
@@ -573,7 +585,11 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 fg: (perms.batteryOptIgnored && !perms.backgroundRestricted) ? t.ok : t.warn,
                 actionable: !perms.batteryOptIgnored || perms.backgroundRestricted,
               ),
-              onTap: () => native.openPermissionSettings('battery'),
+              onTap: () => native.openPermissionSettings(
+                (perms.backgroundRestricted || perms.batteryOptIgnored)
+                    ? 'oem_keepalive'
+                    : 'battery',
+              ),
             ),
             GrassBagListTile(
               leading: GrassBagSquircleIcon(

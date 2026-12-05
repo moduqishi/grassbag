@@ -61,7 +61,8 @@ enum SettingsSection {
 /// "Base URL", "备份", "电池", "Token" or "深色" always locates the right Settings section.
 const Map<SettingsSection, String> kSettingsSearchAliases = {
   SettingsSection.account: 'deepseek 账号 登录 余额 充值 account balance sign in',
-  SettingsSection.general: '通用 对话 权限 审批 预设 角色 折叠 字体 字号 preset permission language locale font',
+  SettingsSection.general:
+      '通用 对话 权限 审批 预设 角色 折叠 字体 字号 回车 发送 换行 输入 插话 排队 代码块 preset permission language locale font enter send keyboard wrap',
   SettingsSection.model: '模型 渠道 中转 聚合 base url api key 密钥 openai claude gemini deepseek 思考深度 model provider',
   SettingsSection.webSearch: '联网 搜索 抓取 网页 web search fetch tavily brave exa',
   SettingsSection.agentRuntime: '子代理 子智能体 并发 循环 终端 沙箱 subagent sandbox bash loop',
@@ -69,7 +70,8 @@ const Map<SettingsSection, String> kSettingsSearchAliases = {
   SettingsSection.plugins: '插件 市场 扩展 模块 cordis plugin market',
   SettingsSection.hosts: '主机 远程 本机 容器 引擎 更新 局域网 代理 proxy 镜像 下载源 mirror 备份 backup 缓存 槽位 分区 token 证书 桌面端 ubuntu dsh proot tawcroot',
   SettingsSection.local: '本机 容器 更新 备份 代理 镜像 下载源 mirror 缓存 槽位 分区 ubuntu dsh proot tawcroot backup proxy',
-  SettingsSection.appearance: '外观 主题 深色 浅色 夜间 液态 玻璃 配色 dark light glass theme accent',
+  SettingsSection.appearance:
+      '外观 主题 深色 浅色 夜间 液态 玻璃 液态玻璃 折射 色散 磨砂 纯色 光学 配色 dark light glass theme accent liquid frosted solid refraction dispersion',
   SettingsSection.permissions: '权限 无障碍 受限设置 电池 保活 悬浮窗 存储 sdcard 麦克风 通知 shizuku accessibility battery overlay storage',
   SettingsSection.phone: '操控 手机 自动化 安全护栏 急停 无障碍 safetygate phone control accessibility',
   SettingsSection.diagnostics: '诊断 日志 报错 告警 接口 模块 源码 log error diagnostics schema sdui',
@@ -211,7 +213,22 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           ? (detailHost.isLocal ? '本机环境' : detailHost.name)
           : _selected.title;
 
-      return GrassBagGlassPage(
+      return ValueListenableBuilder<String>(
+        valueListenable: _queryNotifier,
+        builder: (_, activeQuery, __) {
+          final canPopDirect = _hostDetailId == null && activeQuery.isEmpty;
+          return PopScope(
+            canPop: canPopDirect,
+            onPopInvokedWithResult: (didPop, _) {
+              if (didPop) return;
+              if (_hostDetailId != null) {
+                setState(() => _hostDetailId = null);
+              } else if (_queryNotifier.value.isNotEmpty) {
+                _searchCtrl.clear();
+                _queryNotifier.value = '';
+              }
+            },
+            child: GrassBagGlassPage(
         child: Scaffold(
           backgroundColor: Colors.transparent,
           body: Stack(
@@ -266,19 +283,21 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             child: Row(
                               children: [
                                 if (detailHost != null && _selected == SettingsSection.hosts) ...[
-                                  GrassBagGlassCircleButton(
-                                    icon: CupertinoIcons.chevron_back,
-                                    size: 36,
-                                    iconSize: 17,
-                                    tier: state.glassTier,
-                                    onTap: () {
-                                      setState(() {
-                                        _paneDirection = -1;
-                                        _hostDetailId = null;
-                                      });
-                                    },
+                                  GrassBagHitTarget(
+                                    child: GrassBagGlassCircleButton(
+                                      icon: CupertinoIcons.chevron_back,
+                                      size: 40,
+                                      iconSize: 17,
+                                      tier: state.glassTier,
+                                      onTap: () {
+                                        setState(() {
+                                          _paneDirection = -1;
+                                          _hostDetailId = null;
+                                        });
+                                      },
+                                    ),
                                   ),
-                                  const SizedBox(width: 10),
+                                  const SizedBox(width: 8),
                                 ],
                                 Expanded(
                                   child: GrassBagDirectionalTabSwitcher(
@@ -297,6 +316,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                     ),
                                   ),
                                 ),
+                                if (_selected == SettingsSection.permissions)
+                                  GrassBagGlassCircleButton(
+                                    icon: CupertinoIcons.refresh,
+                                    tooltip: '重新检测所有权限',
+                                    tier: state.glassTier,
+                                    onTap: () => unawaited(
+                                      ref.read(appProvider.notifier).refreshPermissionsOnly(),
+                                    ),
+                                  ),
                               ],
                             ),
                           ),
@@ -347,47 +375,66 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   ),
                 ],
               ),
-              const GrassBagToastOverlay(bottomOffset: 28),
+              GrassBagToastOverlay(bottomOffset: 28 + MediaQuery.viewPaddingOf(context).bottom),
             ],
           ),
         ),
+        ),
+      );
+        },
       );
     }
 
     // Phone Single-Column Settings: scrolled content passes directly beneath the floating
-    // Liquid Glass header pills for live refraction, while GrassBagUnifiedHeader caps the status bar.
+    // Liquid Glass header pills for live refraction, while GrassBagUnifiedHeader reveals its
+    // compact title smoothly as the large Apple Settings title scrolls up.
     final topPad = MediaQuery.viewPaddingOf(context).top;
-    return GrassBagGlassPage(
-      child: Scaffold(
-        backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
-              child: ValueListenableBuilder<String>(
-                valueListenable: _queryNotifier,
-                builder: (_, query, __) => _SettingsNavList(
-                  isSplit: false,
-                  selected: _selected,
-                  query: query,
-                  searchCtrl: _searchCtrl,
-                  topInsetPadding: topPad + 78,
-                  onQueryChanged: (q) => _queryNotifier.value = q,
-                  onSelect: _selectSection,
-                ),
+    final botPad = MediaQuery.viewPaddingOf(context).bottom;
+    return ValueListenableBuilder<String>(
+      valueListenable: _queryNotifier,
+      builder: (_, activeQuery, __) => PopScope(
+        canPop: activeQuery.isEmpty,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop && _queryNotifier.value.isNotEmpty) {
+            _searchCtrl.clear();
+            _queryNotifier.value = '';
+          }
+        },
+        child: GrassBagGlassPage(
+          child: Scaffold(
+            backgroundColor: Colors.transparent,
+            body: GrassBagScrollProgressHost(
+              builder: (context, scrollProgress) => Stack(
+                children: [
+                  Positioned.fill(
+                    child: _SettingsNavList(
+                      isSplit: false,
+                      selected: _selected,
+                      query: activeQuery,
+                      searchCtrl: _searchCtrl,
+                      topInsetPadding: topPad + 66,
+                      scrollProgressListenable: scrollProgress,
+                      onQueryChanged: (q) => _queryNotifier.value = q,
+                      onSelect: _selectSection,
+                    ),
+                  ),
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: GrassBagUnifiedHeader(
+                      title: '设置',
+                      tier: state.glassTier,
+                      scrollProgressListenable: scrollProgress,
+                      revealTitleOnScroll: true,
+                      onBack: () => Navigator.of(context).pop(),
+                    ),
+                  ),
+                  GrassBagToastOverlay(bottomOffset: 28 + botPad),
+                ],
               ),
             ),
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: GrassBagUnifiedHeader(
-                title: '设置',
-                tier: state.glassTier,
-                onBack: () => Navigator.of(context).pop(),
-              ),
-            ),
-            const GrassBagToastOverlay(bottomOffset: 28),
-          ],
+          ),
         ),
       ),
     );
@@ -458,62 +505,76 @@ class _PhoneSettingsSubpageState extends ConsumerState<_PhoneSettingsSubpage> {
       child: GrassBagGlassPage(
         child: Scaffold(
           backgroundColor: Colors.transparent,
-          body: Stack(
-            children: [
-              Positioned.fill(
-                child: GrassBagDirectionalTabSwitcher(
-                  direction: _drillDir,
-                  duration: const Duration(milliseconds: 180),
-                  child: SingleChildScrollView(
-                    key: PageStorageKey('phone-settings-${widget.section.name}-${_hostDetailId ?? ''}'),
-                    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                    physics: const BouncingScrollPhysics(
-                      parent: AlwaysScrollableScrollPhysics(),
-                    ),
-                    padding: EdgeInsets.fromLTRB(16, topPad + 78, 16, 44 + botPad),
-                    child: _SettingsDetailBody(
-                      section: widget.section,
-                      hostDetailId: _hostDetailId,
-                      onSelectHostDetail: _setHostDetailId,
-                      onHostRemoved: () => _setHostDetailId(null),
-                      onOpenSection: (sec) {
-                        if (sec == SettingsSection.webui) {
-                          widget.onOpenWebUi();
-                          return;
-                        }
-                        Navigator.of(context).push(
-                          GrassBagPageRoute<void>(
-                            builder: (_) => _PhoneSettingsSubpage(
-                              section: sec,
-                              initialHostDetailId: sec == SettingsSection.local ? 'local' : null,
-                              onOpenWebUi: widget.onOpenWebUi,
+          body: GrassBagScrollProgressHost(
+            builder: (context, scrollProgress) => Stack(
+              children: [
+                Positioned.fill(
+                  child: GrassBagDirectionalTabSwitcher(
+                    direction: _drillDir,
+                    duration: const Duration(milliseconds: 180),
+                    child: SingleChildScrollView(
+                      key: PageStorageKey('phone-settings-${widget.section.name}-${_hostDetailId ?? ''}'),
+                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                      physics: const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
+                      ),
+                      padding: EdgeInsets.fromLTRB(16, topPad + 78, 16, 44 + botPad),
+                      child: _SettingsDetailBody(
+                        section: widget.section,
+                        hostDetailId: _hostDetailId,
+                        onSelectHostDetail: _setHostDetailId,
+                        onHostRemoved: () => _setHostDetailId(null),
+                        onOpenSection: (sec) {
+                          if (sec == SettingsSection.webui) {
+                            widget.onOpenWebUi();
+                            return;
+                          }
+                          Navigator.of(context).push(
+                            GrassBagPageRoute<void>(
+                              builder: (_) => _PhoneSettingsSubpage(
+                                section: sec,
+                                initialHostDetailId: sec == SettingsSection.local ? 'local' : null,
+                                onOpenWebUi: widget.onOpenWebUi,
+                              ),
                             ),
-                          ),
-                        );
-                      },
-                      onOpenWebUi: widget.onOpenWebUi,
+                          );
+                        },
+                        onOpenWebUi: widget.onOpenWebUi,
+                      ),
                     ),
                   ),
                 ),
-              ),
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: GrassBagUnifiedHeader(
-                  title: title,
-                  tier: state.glassTier,
-                  onBack: () {
-                    if (_hostDetailId != null && widget.section == SettingsSection.hosts) {
-                      _setHostDetailId(null);
-                    } else {
-                      Navigator.of(context).pop();
-                    }
-                  },
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: GrassBagUnifiedHeader(
+                    title: title,
+                    tier: state.glassTier,
+                    scrollProgressListenable: scrollProgress,
+                    trailing: widget.section == SettingsSection.permissions
+                        ? GrassBagGlassCircleButton(
+                            icon: CupertinoIcons.refresh,
+                            tooltip: '重新检测所有权限',
+                            tier: state.glassTier,
+                            useOwnLayer: false,
+                            onTap: () => unawaited(
+                              ref.read(appProvider.notifier).refreshPermissionsOnly(),
+                            ),
+                          )
+                        : null,
+                    onBack: () {
+                      if (_hostDetailId != null && widget.section == SettingsSection.hosts) {
+                        _setHostDetailId(null);
+                      } else {
+                        Navigator.of(context).pop();
+                      }
+                    },
+                  ),
                 ),
-              ),
-              const GrassBagToastOverlay(bottomOffset: 28),
-            ],
+                GrassBagToastOverlay(bottomOffset: 28 + botPad),
+              ],
+            ),
           ),
         ),
       ),
@@ -528,6 +589,7 @@ class _SettingsNavList extends ConsumerWidget {
     required this.query,
     required this.searchCtrl,
     this.topInsetPadding = 6,
+    this.scrollProgressListenable,
     required this.onQueryChanged,
     required this.onSelect,
   });
@@ -537,6 +599,7 @@ class _SettingsNavList extends ConsumerWidget {
   final String query;
   final TextEditingController searchCtrl;
   final double topInsetPadding;
+  final ValueListenable<double>? scrollProgressListenable;
   final ValueChanged<String> onQueryChanged;
   final ValueChanged<SettingsSection> onSelect;
 
@@ -623,9 +686,12 @@ class _SettingsNavList extends ConsumerWidget {
             final total = liveCount > cfgCount ? liveCount : cfgCount;
             return total > 0 ? '$total 个服务' : '未配置';
           }(),
-        SettingsSection.plugins => state.plugins.isEmpty
-            ? '插件市场'
-            : '已启用 ${state.plugins.where((p) => p.enabled).length} 个',
+        SettingsSection.plugins => () {
+            final installed = state.plugins.where((p) => !p.isHiddenCore && p.installed);
+            if (installed.isEmpty) return '插件市场';
+            final enabledCount = installed.where((p) => p.enabled).length;
+            return '已启用 $enabledCount 个';
+          }(),
         _ => '',
       };
     }
@@ -830,6 +896,13 @@ class _SettingsNavList extends ConsumerWidget {
         40 + MediaQuery.viewPaddingOf(context).bottom,
       ),
       children: [
+        if (!isSplit) ...[
+          GrassBagLargeScrollTitle(
+            title: '设置',
+            scrollProgressListenable: scrollProgressListenable,
+          ),
+          const SizedBox(height: 10),
+        ],
         // Layer-1 Fresnel search capsule inside scrolling ListView (zero scrolling GPU readback!)
         GrassBagGlassSearchBar(
           controller: searchCtrl,
@@ -920,7 +993,7 @@ class _SettingsNavList extends ConsumerWidget {
                                 style: TextStyle(
                                   fontSize: 12,
                                   fontFeatures: const [FontFeature.tabularFigures()],
-                                  color: t.text2,
+                                  color: GrassBagTokens.of(context).text2,
                                 ),
                               ),
                             ],
@@ -1174,7 +1247,12 @@ class _SettingsDetailBody extends ConsumerWidget {
                 s.containerToolkits,
                 s.useSystemProxy,
               ),
-            SettingsSection.appearance => (s.isDark, s.accent, s.glassTier),
+            SettingsSection.appearance => (
+                s.isDark,
+                s.accent,
+                s.glassTier,
+                s.glassOpticalStrength,
+              ),
             SettingsSection.diagnostics => (
                 s.liveCapabilities,
                 s.dshNamespaces,
@@ -1437,7 +1515,13 @@ class _SettingsDetailBody extends ConsumerWidget {
                         icon: CupertinoIcons.refresh,
                         tier: state.glassTier,
                         insideGlass: true,
-                        onTap: ctrl.refreshAccount,
+                        onTap: () {
+                          if (!state.isDshConnected) {
+                            ctrl.showToast('当前未连接主机，无法刷新账号与渠道状态', tone: ToastTone.warn);
+                            return;
+                          }
+                          unawaited(ctrl.refreshAccount());
+                        },
                       ),
                     ],
                   ),
@@ -1545,13 +1629,14 @@ class _SettingsDetailBody extends ConsumerWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             // Interactive Live Liquid Glass Studio Diorama:
-            // Smooth feathered optical prism stage + live interactive & draggable GPU glass pills!
+            // Unified Impeller SDF metaball glass stage + live tier & optical strength studio!
             _InteractiveGlassDiorama(
               accent: state.accent,
               glassTier: state.glassTier,
               opticalStrength: state.glassOpticalStrength,
               isDark: state.isDark,
               tierHint: tierHint,
+              onSelectTier: ctrl.setGlassTier,
               onCycleAccent: () {
                 final vals = GrassBagAccent.values;
                 final nextIdx = (vals.indexOf(state.accent) + 1) % vals.length;
@@ -1618,90 +1703,111 @@ class _SettingsDetailBody extends ConsumerWidget {
                                 pressedScale: 0.94,
                                 enablePointerGlow: false,
                                 haptic: true,
-                                child: AnimatedContainer(
-                                  duration: const Duration(milliseconds: 200),
-                                  curve: Curves.easeOutCubic,
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
-                                  decoration: ShapeDecoration(
-                                    color: selected
-                                        ? accT.primary.withValues(alpha: t.isDark ? 0.22 : 0.12)
-                                        : Colors.transparent,
-                                    shape: RoundedSuperellipseBorder(
-                                      borderRadius: BorderRadius.circular(14),
+                                child: CustomPaint(
+                                  foregroundPainter: selected
+                                      ? GrassBagFresnelRimPainter(
+                                          isDark: t.isDark,
+                                          borderRadius: 14,
+                                          accent: accT.primary,
+                                          tinted: true,
+                                          paintTopSheen: false,
+                                          strokeWidth: 0.9,
+                                        )
+                                      : null,
+                                  child: AnimatedContainer(
+                                    duration: GrassBagMotion.duration(
+                                      context,
+                                      const Duration(milliseconds: 200),
                                     ),
-                                  ),
-                                  child: Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    children: [
-                                      AnimatedContainer(
-                                        duration: GrassBagMotion.duration(
-                                          context,
-                                          const Duration(milliseconds: 200),
-                                        ),
-                                        curve: Curves.easeOutCubic,
-                                        width: 22,
-                                        height: 22,
-                                        decoration: BoxDecoration(
-                                          color: swatch,
-                                          shape: BoxShape.circle,
-                                          boxShadow: selected
-                                              ? [
-                                                  BoxShadow(
-                                                    color: swatch.withValues(alpha: 0.38),
-                                                    blurRadius: 8,
-                                                    offset: const Offset(0, 2),
-                                                  ),
-                                                ]
-                                              : null,
-                                        ),
-                                        child: AnimatedSwitcher(
-                                          duration: GrassBagMotion.duration(
-                                            context,
-                                            const Duration(milliseconds: 170),
-                                          ),
-                                          switchInCurve: Curves.easeOutBack,
-                                          switchOutCurve: Curves.easeInCubic,
-                                          transitionBuilder: (child, anim) => FadeTransition(
-                                            opacity: anim,
-                                            child: ScaleTransition(
-                                              scale: Tween<double>(begin: 0.65, end: 1.0)
-                                                  .animate(anim),
-                                              child: child,
-                                            ),
-                                          ),
-                                          child: selected
-                                              ? Icon(
-                                                  CupertinoIcons.checkmark_alt,
-                                                  key: const ValueKey('sw-chk'),
-                                                  size: 12,
-                                                  color: swatch.computeLuminance() > 0.38
-                                                      ? const Color(0xFF0E1117)
-                                                      : Colors.white,
-                                                )
-                                              : const SizedBox.shrink(key: ValueKey('sw-none')),
-                                        ),
+                                    curve: Curves.easeOutCubic,
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+                                    decoration: ShapeDecoration(
+                                      color: selected
+                                          ? accT.primary.withValues(alpha: t.isDark ? 0.22 : 0.12)
+                                          : Colors.transparent,
+                                      shape: RoundedSuperellipseBorder(
+                                        borderRadius: BorderRadius.circular(14),
                                       ),
-                                      const SizedBox(width: 7),
-                                      Flexible(
-                                        child: AnimatedDefaultTextStyle(
+                                    ),
+                                    child: Row(
+                                      mainAxisAlignment: MainAxisAlignment.center,
+                                      children: [
+                                        AnimatedContainer(
                                           duration: GrassBagMotion.duration(
                                             context,
-                                            const Duration(milliseconds: 180),
+                                            const Duration(milliseconds: 200),
                                           ),
                                           curve: Curves.easeOutCubic,
-                                          style: TextStyle(
-                                            fontSize: 13,
-                                            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                                            color: selected ? accT.primary : t.text,
+                                          width: 22,
+                                          height: 22,
+                                          decoration: BoxDecoration(
+                                            color: swatch,
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: t.isDark
+                                                  ? Colors.white.withValues(alpha: 0.18)
+                                                  : Colors.black.withValues(alpha: 0.10),
+                                              width: 0.65,
+                                            ),
+                                            boxShadow: selected
+                                                ? [
+                                                    BoxShadow(
+                                                      color: swatch.withValues(alpha: 0.38),
+                                                      blurRadius: 8,
+                                                      offset: const Offset(0, 2),
+                                                    ),
+                                                  ]
+                                                : null,
                                           ),
-                                          child: Text(
-                                            acc.label,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
+                                          child: AnimatedSwitcher(
+                                            duration: GrassBagMotion.duration(
+                                              context,
+                                              const Duration(milliseconds: 170),
+                                            ),
+                                            switchInCurve: Curves.easeOutBack,
+                                            switchOutCurve: Curves.easeInCubic,
+                                            transitionBuilder: (child, anim) => FadeTransition(
+                                              opacity: anim,
+                                              child: ScaleTransition(
+                                                scale: Tween<double>(begin: 0.65, end: 1.0)
+                                                    .animate(anim),
+                                                child: child,
+                                              ),
+                                            ),
+                                            child: selected
+                                                ? Icon(
+                                                    CupertinoIcons.checkmark_alt,
+                                                    key: const ValueKey('sw-chk'),
+                                                    size: 12,
+                                                    color: swatch.computeLuminance() > 0.38
+                                                        ? const Color(0xFF0E1117)
+                                                        : Colors.white,
+                                                  )
+                                                : const SizedBox.shrink(key: ValueKey('sw-none')),
                                           ),
                                         ),
-                                      ),
-                                    ],
+                                        const SizedBox(width: 7),
+                                        Flexible(
+                                          child: AnimatedDefaultTextStyle(
+                                            duration: GrassBagMotion.duration(
+                                              context,
+                                              const Duration(milliseconds: 180),
+                                            ),
+                                            curve: Curves.easeOutCubic,
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                                              color: selected ? accT.primary : t.text,
+                                            ),
+                                            child: Text(
+                                              acc.label,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                 ),
                               ),
@@ -1712,42 +1818,6 @@ class _SettingsDetailBody extends ConsumerWidget {
                     ),
                   ],
                 ],
-              ),
-            ),
-            const SizedBox(height: 18),
-            Padding(
-              padding: const EdgeInsets.only(left: 12, bottom: 4),
-              child: Text(
-                '玻璃质感档位',
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text3),
-              ),
-            ),
-            // Real Kyant0 Liquid Glass segmented control directly over canvas!
-            GrassBagSegmentedControl(
-              labels: [for (final tier in GrassBagGlassTier.values) tier.label],
-              selectedIndex: GrassBagGlassTier.values.indexOf(state.glassTier),
-              tier: state.glassTier,
-              height: 42,
-              onSelected: (idx) => ctrl.setGlassTier(GrassBagGlassTier.values[idx]),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(left: 12, right: 12, top: 6),
-              child: AnimatedSwitcher(
-                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                child: Align(
-                  key: ValueKey(state.glassTier),
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    switch (state.glassTier) {
-                      GrassBagGlassTier.liquid => '通透液态玻璃：开启完整实时光学折射、色散与镜面高光（可在上方滑块调节强度）',
-                      GrassBagGlassTier.frosted => '轻柔磨砂：均衡 GPU 功耗与半透明通透层次，无折射色散，适合日常续航',
-                      GrassBagGlassTier.solid => '纯色简约：零实时模糊开销，极致清晰对比度与省电表现',
-                    },
-                    style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
-                  ),
-                ),
               ),
             ),
           ],
@@ -2187,6 +2257,7 @@ class _InteractiveGlassDiorama extends StatefulWidget {
     required this.opticalStrength,
     required this.isDark,
     required this.tierHint,
+    required this.onSelectTier,
     required this.onCycleAccent,
     required this.onToggleDark,
     required this.onOpticalStrengthChanged,
@@ -2198,6 +2269,7 @@ class _InteractiveGlassDiorama extends StatefulWidget {
   final double opticalStrength;
   final bool isDark;
   final String tierHint;
+  final ValueChanged<GrassBagGlassTier> onSelectTier;
   final VoidCallback onCycleAccent;
   final VoidCallback onToggleDark;
   final ValueChanged<double> onOpticalStrengthChanged;
@@ -2215,6 +2287,8 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
   late final Listenable _dragMerged;
   double _rawDragX = 0.0;
   double _rawDragY = 0.0;
+  bool _previewChatScene = false;
+  double? _lastSliderVal;
 
   static double _rubberClamp(double v, double minSoft, double maxSoft) {
     if (v >= minSoft && v <= maxSoft) return v;
@@ -2304,7 +2378,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                     HapticFeedback.selectionClick();
                     _rawDragX = _dragX.value;
                     _rawDragY = _dragY.value;
-                    if (!MediaQuery.disableAnimationsOf(context)) {
+                    if (!GrassBagMotion.reduceMotion(context)) {
                       _pressLift.animateTo(1.0);
                     }
                   };
@@ -2342,7 +2416,8 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                 ),
               )
             : AdaptiveGlass(
-                useOwnLayer: true,
+                useOwnLayer: false,
+                clipExpansion: const EdgeInsets.all(14),
                 quality: GrassBagGlassConfig.chromeQualityFor(widget.glassTier),
                 settings: prismSettings,
                 shape: const LiquidRoundedSuperellipse(borderRadius: 22),
@@ -2390,104 +2465,223 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
       ),
     );
 
-    final pills = Column(
+    // Unify ALL three diorama glass shapes (top-left pill, top-right theme button, and
+    // bottom draggable prism lens) inside ONE shared `GrassBagGlassBarLayer(blendAmount: 22.0)`
+    // so dragging the bottom lens upward into the top pills genuinely melts & bridges via real
+    // Impeller SDF metaball smooth-union!
+    final pillsContent = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        // Batch top diorama controls into ONE shared GrassBagGlassBarLayer (1 GPU pass, zero overlap!)
-        GrassBagGlassBarLayer(
-          tier: widget.glassTier,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Flexible(
-                child: Tooltip(
-                  message: '轻点切换主题色',
-                  child: GrassBagGlassPillButton(
-                    tier: widget.glassTier,
-                    height: 36,
-                    useOwnLayer: false,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    onTap: widget.onCycleAccent,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(CupertinoIcons.sparkles, size: 14, color: t.primary),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(
-                            '${widget.accent.label} · ${widget.glassTier == GrassBagGlassTier.solid ? '纯色质感' : '${widget.glassTier.label}玻璃'}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: -0.15,
-                              color: t.text,
-                            ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Flexible(
+              child: Tooltip(
+                message: '轻点切换主题色',
+                child: GrassBagGlassPillButton(
+                  tier: widget.glassTier,
+                  height: 36,
+                  useOwnLayer: false,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  onTap: widget.onCycleAccent,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(CupertinoIcons.sparkles, size: 14, color: t.primary),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          '${widget.accent.label} · ${widget.glassTier == GrassBagGlassTier.solid ? '纯色质感' : '${widget.glassTier.label}玻璃'}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.15,
+                            color: t.text,
                           ),
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
-              GrassBagGlassCircleButton(
-                tier: widget.glassTier,
-                size: 36,
-                iconSize: 16,
-                useOwnLayer: false,
-                icon: widget.isDark
-                    ? CupertinoIcons.moon_stars_fill
-                    : CupertinoIcons.sun_max_fill,
-                iconColor: t.primary,
-                tooltip: widget.isDark ? '切换浅色' : '切换深色',
-                onTap: widget.onToggleDark,
-              ),
-            ],
-          ),
+            ),
+            const SizedBox(width: 8),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                GrassBagGlassCircleButton(
+                  tier: widget.glassTier,
+                  size: 36,
+                  iconSize: 15,
+                  useOwnLayer: false,
+                  icon: _previewChatScene
+                      ? CupertinoIcons.sparkles
+                      : CupertinoIcons.doc_text,
+                  iconColor: t.text2,
+                  tooltip: _previewChatScene ? '切回光学棱镜背景' : '预览对话与代码清晰度',
+                  onTap: () => setState(() => _previewChatScene = !_previewChatScene),
+                ),
+                const SizedBox(width: 8),
+                GrassBagGlassCircleButton(
+                  tier: widget.glassTier,
+                  size: 36,
+                  iconSize: 16,
+                  useOwnLayer: false,
+                  icon: widget.isDark
+                      ? CupertinoIcons.moon_stars_fill
+                      : CupertinoIcons.sun_max_fill,
+                  iconColor: t.primary,
+                  tooltip: widget.isDark ? '切换浅色' : '切换深色',
+                  onTap: widget.onToggleDark,
+                ),
+              ],
+            ),
+          ],
         ),
         draggableLensCard,
       ],
+    );
+
+    final pills = GrassBagGlassBarLayer(
+      tier: widget.glassTier,
+      blendAmount: 22.0,
+      settingsOverride: isLiquid ? prismSettings : null,
+      child: pillsContent,
     );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         RepaintBoundary(
-          child: ClipRSuperellipse(
-            borderRadius: BorderRadius.circular(28),
-            child: SizedBox(
-              height: 184,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  TweenAnimationBuilder<double>(
-                    duration: GrassBagMotion.duration(
-                      context,
-                      const Duration(milliseconds: 220),
-                    ),
-                    curve: Curves.easeOutCubic,
-                    tween: Tween<double>(end: widget.isDark ? 1.0 : 0.0),
-                    builder: (_, darkProgress, __) => CustomPaint(
-                      painter: _DioramaOpticsBackdropPainter(
-                        darkProgress: darkProgress,
-                        bgTop: t.bgTop,
-                        bgSolid: t.bgSolid,
-                        bgBottom: t.bgBottom,
-                        primary: t.primary,
-                        primaryHi: t.primaryHi,
-                        dusk: t.dusk,
-                        ok: t.ok,
+          child: CustomPaint(
+            foregroundPainter: isSolid
+                ? null
+                : GrassBagFresnelRimPainter(
+                    isDark: t.isDark,
+                    borderRadius: 28,
+                    accent: t.primaryHi,
+                    paintTopSheen: false,
+                  ),
+            child: ClipRSuperellipse(
+              borderRadius: BorderRadius.circular(28),
+              child: SizedBox(
+                height: 190,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    TweenAnimationBuilder<double>(
+                      duration: GrassBagMotion.duration(
+                        context,
+                        const Duration(milliseconds: 220),
+                      ),
+                      curve: Curves.easeOutCubic,
+                      tween: Tween<double>(end: widget.isDark ? 1.0 : 0.0),
+                      builder: (_, darkProgress, __) => CustomPaint(
+                        painter: _DioramaOpticsBackdropPainter(
+                          darkProgress: darkProgress,
+                          bgTop: t.bgTop,
+                          bgSolid: t.bgSolid,
+                          bgBottom: t.bgBottom,
+                          primary: t.primary,
+                          primaryHi: t.primaryHi,
+                          dusk: t.dusk,
+                          ok: t.ok,
+                        ),
                       ),
                     ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.all(14),
-                    child: pills,
-                  ),
-                ],
+                    AnimatedOpacity(
+                      opacity: _previewChatScene ? 1.0 : 0.0,
+                      duration: GrassBagMotion.duration(
+                        context,
+                        const Duration(milliseconds: 200),
+                      ),
+                      child: IgnorePointer(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 48, 16, 14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                                  decoration: ShapeDecoration(
+                                    color: t.userBubble,
+                                    shape: RoundedSuperellipseBorder(
+                                      borderRadius: BorderRadius.circular(14),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    '请对比液态玻璃在代码与正文上的折射层次',
+                                    style: TextStyle(fontSize: 11.5, color: t.text),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                                decoration: ShapeDecoration(
+                                  color: t.codeBg,
+                                  shape: RoundedSuperellipseBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                    side: BorderSide(color: t.sep, width: 0.5),
+                                  ),
+                                ),
+                                child: Text(
+                                  'const glass = LiquidGlassSettings(ior: 1.24, frost: 14);\n// 拖动下方胶囊即可实时检验边缘折射与融球效果',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 10.8,
+                                    height: 1.45,
+                                    color: t.codeFg,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: pills,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        // Glass Tier selector directly below Diorama so switching tiers never causes layout jump!
+        GrassBagSegmentedControl(
+          labels: [for (final tier in GrassBagGlassTier.values) tier.label],
+          selectedIndex: GrassBagGlassTier.values.indexOf(widget.glassTier),
+          tier: widget.glassTier,
+          height: 42,
+          onSelected: (idx) => widget.onSelectTier(GrassBagGlassTier.values[idx]),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(left: 12, right: 12, top: 6),
+          child: AnimatedSwitcher(
+            duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            child: Align(
+              key: ValueKey(widget.glassTier),
+              alignment: Alignment.centerLeft,
+              child: Text(
+                switch (widget.glassTier) {
+                  GrassBagGlassTier.liquid => '通透液态玻璃：开启完整实时光学折射、色散、SDF 融球与镜面高光（拖动上方棱镜可实时预览）',
+                  GrassBagGlassTier.frosted => '轻柔磨砂：均衡 GPU 功耗与半透明通透层次，无折射色散，适合日常续航',
+                  GrassBagGlassTier.solid => '纯色简约：零实时模糊开销，极致清晰对比度与省电表现',
+                },
+                style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
               ),
             ),
           ),
@@ -2521,25 +2715,27 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                         GrassBagSpringTap(
                           key: const ValueKey('glass-optical-strength-reset'),
                           onTap: () {
-                            HapticFeedback.selectionClick();
                             widget.onOpticalStrengthChangeEnd(
                               GrassBagGlassConfig.defaultOpticalStrength,
                             );
                           },
                           pressedScale: 0.94,
                           enablePointerGlow: false,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-                            decoration: ShapeDecoration(
-                              color: t.fill1,
-                              shape: const StadiumBorder(),
-                            ),
-                            child: Text(
-                              '恢复默认',
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w600,
-                                color: t.text2,
+                          haptic: true,
+                          child: GrassBagHitTarget(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                              decoration: ShapeDecoration(
+                                color: t.fill1,
+                                shape: const StadiumBorder(),
+                              ),
+                              child: Text(
+                                '恢复默认',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: GrassBagTokens.of(context).text2,
+                                ),
                               ),
                             ),
                           ),
@@ -2560,7 +2756,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '全局实时生效并自动保存 · 可拖动上方棱镜预览边缘色散',
+                    '全局实时生效并自动保存 · 可向上拖动棱镜感受液态融球与色散',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 11, color: t.text3),
@@ -2572,8 +2768,21 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                     min: 0.0,
                     max: 1.0,
                     tier: widget.glassTier,
-                    onChanged: widget.onOpticalStrengthChanged,
-                    onChangeEnd: widget.onOpticalStrengthChangeEnd,
+                    onChanged: (v) {
+                      final prev = _lastSliderVal;
+                      if (prev != null) {
+                        const def = GrassBagGlassConfig.defaultOpticalStrength;
+                        if ((prev < def && v >= def) || (prev > def && v <= def)) {
+                          GrassBagHaptics.selection();
+                        }
+                      }
+                      _lastSliderVal = v;
+                      widget.onOpticalStrengthChanged(v);
+                    },
+                    onChangeEnd: (v) {
+                      _lastSliderVal = null;
+                      widget.onOpticalStrengthChangeEnd(v);
+                    },
                   ),
                 ],
               ),
@@ -3011,7 +3220,20 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                         tier: tier,
                         insideGlass: true,
                         enabled: !host.updatingDsh,
-                        onTap: host.updatingDsh ? null : ctrl.upgradeLocalDsh,
+                        onTap: host.updatingDsh
+                            ? null
+                            : () async {
+                                final ok = await showGrassBagConfirmDialog(
+                                  context,
+                                  title: '更新本机 DSH 至 v${host.dshLatest}？',
+                                  message: '更新过程将暂时停止并重启本机引擎，进行中的会话会被中断。确认现在更新吗？',
+                                  confirmLabel: '开始更新',
+                                  isDestructive: true,
+                                );
+                                if (ok) {
+                                  unawaited(ctrl.upgradeLocalDsh());
+                                }
+                              },
                       )
                     : GrassBagSecondaryGlassButton(
                         label: !isCurrent
@@ -3221,20 +3443,51 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   ),
                   onTap: () => showRuntimeMirrorSheet(context, ref),
                 ),
-                GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
-                    icon: CupertinoIcons.folder_fill,
-                    color: t.ok,
-                    size: 34,
-                    iconSize: 16,
-                  ),
-                  title: const Text('访问手机存储 (/sdcard)'),
-                  subtitle: const Text('允许读写手机下载与文档目录'),
-                  trailing: GrassBagGlassSwitch(
-                    value: host.sdcardMounted,
-                    tier: tier,
-                    onChanged: (_) => ctrl.toggleSdcardMounted(),
-                  ),
+                Builder(
+                  builder: (_) {
+                    final needsStoragePerm = GrassBagNativeBridge.instance.isAndroidNative &&
+                        !appState.nativePermissions.allFilesGranted;
+                    return GrassBagListTile(
+                      leading: GrassBagSquircleIcon(
+                        icon: CupertinoIcons.folder_fill,
+                        color: (host.sdcardMounted && needsStoragePerm) ? t.warn : t.ok,
+                        size: 34,
+                        iconSize: 16,
+                      ),
+                      title: const Text('访问手机存储 (/sdcard)'),
+                      subtitle: Text(
+                        (host.sdcardMounted && needsStoragePerm)
+                            ? '已开启挂载，但尚未授予系统「所有文件访问权限」，点击前往授权'
+                            : '允许读写手机下载与文档目录',
+                        style: (host.sdcardMounted && needsStoragePerm)
+                            ? TextStyle(color: t.warn)
+                            : null,
+                      ),
+                      trailing: GrassBagGlassSwitch(
+                        value: host.sdcardMounted,
+                        tier: tier,
+                        onChanged: (next) async {
+                          ctrl.toggleSdcardMounted();
+                          if (next && needsStoragePerm && context.mounted) {
+                            final go = await showGrassBagConfirmDialog(
+                              context,
+                              title: '需要授予系统存储权限',
+                              message: 'Android 11 及以上系统必须授予「所有文件访问权限」，容器内的 /sdcard 才能读写下载与文档目录。现在去授权吗？',
+                              confirmLabel: '前往系统设置',
+                            );
+                            if (go) {
+                              unawaited(GrassBagNativeBridge.instance.openPermissionSettings('storage'));
+                            }
+                          }
+                        },
+                      ),
+                      onTap: (host.sdcardMounted && needsStoragePerm)
+                          ? () => unawaited(
+                                GrassBagNativeBridge.instance.openPermissionSettings('storage'),
+                              )
+                          : null,
+                    );
+                  },
                 ),
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(
@@ -3512,6 +3765,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       ],
                     ),
                   ),
+                  const SizedBox(width: 8),
                   _SmallPill(
                     label: host.isConnectedUsable
                         ? '${host.bridged ? '增强' : '直连'} · ${host.latency}'
@@ -3892,8 +4146,16 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   }
                 },
               ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        GrassBagGroupedSection(
+          children: [
             GrassBagListTile(
-              title: Text('移除此远程主机', style: TextStyle(color: t.err)),
+              title: Text(
+                '移除此远程主机',
+                style: TextStyle(color: t.err, fontWeight: FontWeight.w500),
+              ),
               onTap: () async {
                 final ok = await showGrassBagConfirmDialog(
                   context,
@@ -4075,237 +4337,291 @@ class _BackupPassphraseSheetBodyState extends ConsumerState<_BackupPassphraseShe
           }),
         ),
         const SizedBox(height: 12),
-        if (_tab == 0) ...[
-          GrassBagTextField(
-            controller: _passCtrl,
-            obscureText: _obscure,
-            autofocus: true,
-            insideGlass: true,
-            textInputAction: TextInputAction.next,
-            placeholder: '输入至少 6 位加密口令…',
-            fontSize: 14,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            hasError: _err != null,
-            suffix: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => setState(() => _obscure = !_obscure),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                child: Icon(
-                  _obscure ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
-                  size: 17,
-                  color: st.text3,
-                ),
-              ),
-            ),
-            onChanged: (_) {
-              if (_err != null) setState(() => _err = null);
-            },
-            onSubmitted: (_) => _confirmFocus.requestFocus(),
-          ),
-          const SizedBox(height: 10),
-          GrassBagTextField(
-            controller: _confirmCtrl,
-            focusNode: _confirmFocus,
-            obscureText: _obscure,
-            insideGlass: true,
-            textInputAction: TextInputAction.done,
-            placeholder: '再次输入口令以防输错…',
-            fontSize: 14,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            hasError: _err != null,
-            onChanged: (_) {
-              if (_err != null) setState(() => _err = null);
-            },
-            onSubmitted: (_) => unawaited(_submitExport()),
-          ),
-          if (_exportResult != null) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(11),
-              decoration: BoxDecoration(
-                color: st.fill1,
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '已归档 ${_exportResult!['includedCount']} 个文件'
-                    '${((_exportResult!['skippedCount'] as num?)?.toInt() ?? 0) > 0 ? ' · 跳过 ${_exportResult!['skippedCount']} 项' : ' · 零遗漏'}',
-                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: st.text),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '保存位置（应用专属下载目录）：${_exportResult!['path']}',
-                    style: TextStyle(fontSize: 11, color: st.text3),
-                  ),
-                  if (skippedItems.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      '被跳过条目（超限/非普通文件）：',
-                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: st.warn),
-                    ),
-                    for (final item in skippedItems.take(5))
-                      Text(
-                        '• ${item['path']} (${item['reason']})',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 11, color: st.text2),
-                      ),
-                  ],
-                  const SizedBox(height: 8),
-                  GrassBagSecondaryGlassButton(
-                    label: '分享 / 另存到系统目录或云盘',
-                    icon: CupertinoIcons.share,
-                    height: 36,
-                    tier: tier,
+        GrassBagDirectionalTabSwitcher(
+          direction: _tab == 0 ? -1 : 1,
+          duration: const Duration(milliseconds: 180),
+          child: KeyedSubtree(
+            key: ValueKey('backup-tab-$_tab'),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_tab == 0) ...[
+                  GrassBagTextField(
+                    controller: _passCtrl,
+                    obscureText: _obscure,
+                    autofocus: true,
                     insideGlass: true,
-                    onTap: _shareExportedFile,
-                  ),
-                ],
-              ),
-            ),
-          ],
-          if (_err != null) ...[
-            const SizedBox(height: 6),
-            Text(_err!, style: TextStyle(fontSize: 12, color: st.err)),
-          ],
-          const SizedBox(height: 12),
-          GrassBagPrimaryGlassButton(
-            label: _busy ? '正在校验与加密归档…' : '立即加密归档',
-            tier: tier,
-            insideGlass: true,
-            enabled: !_busy,
-            onTap: () => unawaited(_submitExport()),
-          ),
-        ] else ...[
-          if (_backups.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 12),
-              child: Text(
-                '应用下载目录暂无 .gbag.enc 加密备份，请先在「加密导出」中创建备份。',
-                style: TextStyle(fontSize: 12.5, color: st.text3),
-              ),
-            )
-          else ...[
-            for (final b in _backups.take(4))
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: GrassBagSpringTap(
-                  onTap: () => setState(() {
-                    _selectedBackupPath = b['path']?.toString();
-                    _previewResult = null;
-                    _err = null;
-                  }),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                    decoration: BoxDecoration(
-                      color: _selectedBackupPath == b['path']?.toString()
-                          ? st.primarySoft
-                          : st.fill1,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          _selectedBackupPath == b['path']?.toString()
-                              ? CupertinoIcons.checkmark_circle_fill
-                              : CupertinoIcons.doc_fill,
-                          size: 16,
-                          color: _selectedBackupPath == b['path']?.toString()
-                              ? st.primary
-                              : st.text3,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Text(
-                            b['filename']?.toString() ?? '',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: st.text),
+                    textInputAction: TextInputAction.next,
+                    placeholder: '输入至少 6 位加密口令…',
+                    fontSize: 14,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    hasError: _err != null,
+                    suffix: GrassBagSpringTap(
+                      pressedScale: 0.88,
+                      enablePointerGlow: false,
+                      haptic: true,
+                      onTap: () => setState(() => _obscure = !_obscure),
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Center(
+                          child: Icon(
+                            _obscure ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
+                            size: 17,
+                            color: st.text3,
                           ),
                         ),
-                        Text(
-                          '${(((b['bytes'] as num?)?.toInt() ?? 0) / 1024).toStringAsFixed(1)} KB',
-                          style: TextStyle(fontSize: 11, color: st.text3),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            const SizedBox(height: 6),
-            GrassBagTextField(
-              controller: _restorePassCtrl,
-              obscureText: _obscure,
-              insideGlass: true,
-              placeholder: '输入该备份的解密口令…',
-              fontSize: 14,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              hasError: _err != null,
-              onChanged: (_) {
-                if (_err != null || _previewResult != null) {
-                  setState(() {
-                    _err = null;
-                    _previewResult = null;
-                  });
-                }
-              },
-            ),
-            if (_previewResult != null) ...[
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.all(11),
-                decoration: BoxDecoration(
-                  color: _previewResult!['integrityOk'] == true ? st.okSoft : st.errSoft,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      _previewResult!['integrityOk'] == true
-                          ? 'SHA-256 完整性校验通过 · 可恢复 ${_previewResult!['includedCount']} 个文件'
-                          : '完整性校验失败，已禁止恢复！',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w600,
-                        color: _previewResult!['integrityOk'] == true ? st.ok : st.err,
                       ),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '范围：${_previewResult!['scope']} · 解压体积 ${(((_previewResult!['totalBytes'] as num?)?.toInt() ?? 0) / 1024).toStringAsFixed(1)} KB',
-                      style: TextStyle(fontSize: 11, color: st.text2),
+                    onChanged: (_) {
+                      if (_err != null) setState(() => _err = null);
+                    },
+                    onSubmitted: (_) => _confirmFocus.requestFocus(),
+                  ),
+                  const SizedBox(height: 10),
+                  GrassBagTextField(
+                    controller: _confirmCtrl,
+                    focusNode: _confirmFocus,
+                    obscureText: _obscure,
+                    insideGlass: true,
+                    textInputAction: TextInputAction.done,
+                    placeholder: '再次输入口令以防输错…',
+                    fontSize: 14,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    hasError: _err != null,
+                    onChanged: (_) {
+                      if (_err != null) setState(() => _err = null);
+                    },
+                    onSubmitted: (_) => unawaited(_submitExport()),
+                  ),
+                  if (_exportResult != null) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.all(11),
+                      decoration: BoxDecoration(
+                        color: st.fill1,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '已归档 ${_exportResult!['includedCount']} 个文件'
+                            '${((_exportResult!['skippedCount'] as num?)?.toInt() ?? 0) > 0 ? ' · 跳过 ${_exportResult!['skippedCount']} 项' : ' · 零遗漏'}',
+                            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: st.text),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '保存位置（应用专属下载目录）：${_exportResult!['path']}',
+                            style: TextStyle(fontSize: 11, color: st.text3),
+                          ),
+                          if (skippedItems.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              '被跳过条目（超限/非普通文件）：',
+                              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: st.warn),
+                            ),
+                            for (final item in skippedItems.take(5))
+                              Text(
+                                '• ${item['path']} (${item['reason']})',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 11, color: st.text2),
+                              ),
+                          ],
+                          const SizedBox(height: 8),
+                          GrassBagSecondaryGlassButton(
+                            label: '分享 / 另存到系统目录或云盘',
+                            icon: CupertinoIcons.share,
+                            height: 40,
+                            tier: tier,
+                            insideGlass: true,
+                            onTap: _shareExportedFile,
+                          ),
+                        ],
+                      ),
                     ),
                   ],
-                ),
-              ),
-            ],
-            if (_err != null) ...[
-              const SizedBox(height: 6),
-              Text(_err!, style: TextStyle(fontSize: 12, color: st.err)),
-            ],
-            const SizedBox(height: 12),
-            if (_previewResult == null || _previewResult!['integrityOk'] != true)
-              GrassBagPrimaryGlassButton(
-                label: _busy ? '正在解密校验…' : '解密预览并校验完整性',
-                tier: tier,
-                insideGlass: true,
-                enabled: !_busy,
-                onTap: () => unawaited(_previewSelectedBackup()),
-              )
-            else
-              GrassBagPrimaryGlassButton(
-                label: _busy ? '正在恢复并重启引擎…' : '确认覆盖恢复 .dsh 数据',
-                tier: tier,
-                insideGlass: true,
-                enabled: !_busy,
-                onTap: () => unawaited(_confirmRestore()),
-              ),
-          ],
-        ],
+                  if (_err != null) ...[
+                    const SizedBox(height: 6),
+                    Text(_err!, style: TextStyle(fontSize: 12, color: st.err)),
+                  ],
+                  const SizedBox(height: 12),
+                  GrassBagPrimaryGlassButton(
+                    label: _busy ? '正在校验与加密归档…' : '立即加密归档',
+                    tier: tier,
+                    insideGlass: true,
+                    enabled: !_busy,
+                    onTap: () => unawaited(_submitExport()),
+                  ),
+                ] else ...[
+                  if (_backups.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Text(
+                        '应用下载目录暂无 .gbag.enc 加密备份，请先在「加密导出」中创建备份。',
+                        style: TextStyle(fontSize: 12.5, color: st.text3),
+                      ),
+                    )
+                  else ...[
+                    for (final b in _backups)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: GrassBagSpringTap(
+                          haptic: true,
+                          onTap: () => setState(() {
+                            _selectedBackupPath = b['path']?.toString();
+                            _previewResult = null;
+                            _err = null;
+                          }),
+                          child: Container(
+                            constraints: const BoxConstraints(minHeight: 44),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: _selectedBackupPath == b['path']?.toString()
+                                  ? st.primarySoft
+                                  : st.fill1,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  _selectedBackupPath == b['path']?.toString()
+                                      ? CupertinoIcons.checkmark_circle_fill
+                                      : CupertinoIcons.doc_fill,
+                                  size: 16,
+                                  color: _selectedBackupPath == b['path']?.toString()
+                                      ? st.primary
+                                      : st.text3,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    b['filename']?.toString() ?? '',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: st.text),
+                                  ),
+                                ),
+                                Text(
+                                  '${(((b['bytes'] as num?)?.toInt() ?? 0) / 1024).toStringAsFixed(1)} KB',
+                                  style: TextStyle(fontSize: 11, color: st.text3),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    const SizedBox(height: 6),
+                    GrassBagTextField(
+                      controller: _restorePassCtrl,
+                      obscureText: _obscure,
+                      insideGlass: true,
+                      placeholder: '输入该备份的解密口令…',
+                      fontSize: 14,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      textInputAction: TextInputAction.done,
+                      hasError: _err != null,
+                      suffix: GrassBagSpringTap(
+                        pressedScale: 0.88,
+                        enablePointerGlow: false,
+                        haptic: true,
+                        onTap: () => setState(() => _obscure = !_obscure),
+                        child: SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: Center(
+                            child: Icon(
+                              _obscure ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
+                              size: 17,
+                              color: st.text3,
+                            ),
+                          ),
+                        ),
+                      ),
+                      onChanged: (_) {
+                        if (_err != null || _previewResult != null) {
+                          setState(() {
+                            _err = null;
+                            _previewResult = null;
+                          });
+                        }
+                      },
+                      onSubmitted: (_) {
+                        if (!_busy) unawaited(_previewSelectedBackup());
+                      },
+                    ),
+                    if (_previewResult != null) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.all(11),
+                        decoration: BoxDecoration(
+                          color: _previewResult!['integrityOk'] == true ? st.okSoft : st.errSoft,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _previewResult!['integrityOk'] == true
+                                  ? 'SHA-256 完整性校验通过 · 可恢复 ${_previewResult!['includedCount']} 个文件'
+                                  : '完整性校验失败，已禁止恢复！',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: _previewResult!['integrityOk'] == true ? st.ok : st.err,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '范围：${_previewResult!['scope']} · 解压体积 ${(((_previewResult!['totalBytes'] as num?)?.toInt() ?? 0) / 1024).toStringAsFixed(1)} KB',
+                              style: TextStyle(fontSize: 11, color: st.text2),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                    if (_err != null) ...[
+                      const SizedBox(height: 6),
+                      Text(_err!, style: TextStyle(fontSize: 12, color: st.err)),
+                    ],
+                    const SizedBox(height: 12),
+                    if (_previewResult == null || _previewResult!['integrityOk'] != true)
+                      GrassBagPrimaryGlassButton(
+                        label: _busy ? '正在解密校验…' : '解密预览并校验完整性',
+                        tier: tier,
+                        insideGlass: true,
+                        enabled: !_busy,
+                        onTap: () => unawaited(_previewSelectedBackup()),
+                      )
+                    else
+                      GrassBagSecondaryGlassButton(
+                        label: _busy ? '正在恢复并重启引擎…' : '确认覆盖恢复 .dsh 数据',
+                        icon: CupertinoIcons.exclamationmark_triangle_fill,
+                        tier: tier,
+                        insideGlass: true,
+                        destructive: true,
+                        enabled: !_busy,
+                        onTap: () async {
+                          final ok = await showGrassBagConfirmDialog(
+                            context,
+                            title: '覆盖当前 .dsh 数据并恢复？',
+                            message: '此操作会用所选备份覆盖本机 /root/.dsh 内的配置与历史记录并重启引擎，无法撤销。',
+                            confirmLabel: '确认覆盖恢复',
+                            isDestructive: true,
+                          );
+                          if (ok && mounted) {
+                            unawaited(_confirmRestore());
+                          }
+                        },
+                      ),
+                  ],
+                ],
+              ],
+            ),
+          ),
+        ),
       ],
     );
   }
@@ -4322,6 +4638,7 @@ class _HostTokenSheetBody extends ConsumerStatefulWidget {
 class _HostTokenSheetBodyState extends ConsumerState<_HostTokenSheetBody> {
   late final TextEditingController _tokenCtrl;
   bool _obscureToken = true;
+  bool _saving = false;
   String? _err;
 
   @override
@@ -4367,24 +4684,73 @@ class _HostTokenSheetBodyState extends ConsumerState<_HostTokenSheetBody> {
     });
   }
 
-  void _save() {
+  Future<void> _save() async {
+    if (_saving) return;
     final raw = _tokenCtrl.text.trim();
-    if (raw.isNotEmpty) {
-      final parsed = parseRemoteHostInput(raw);
-      if (parsed?.token != null && parsed!.token!.isNotEmpty) {
-        Navigator.of(context).pop();
-        ref.read(appProvider.notifier).updateHostToken(widget.host.id, raw);
-        return;
-      }
-      if (_looksLikePlainUrl(raw)) {
-        setState(() {
-          _err = '检测到普通网址（缺少 ?token=... 参数），请粘贴包含 token 的启动链接或纯令牌字符串';
-        });
-        return;
-      }
+    final existingToken = (widget.host.token ?? '').trim();
+    // Never wipe a saved 30-day session cookie if the user merely opened & closed an empty token sheet!
+    if (raw.isEmpty && existingToken.isEmpty) {
+      Navigator.of(context).pop();
+      return;
     }
-    Navigator.of(context).pop();
-    ref.read(appProvider.notifier).updateHostToken(widget.host.id, raw);
+    if (raw.isEmpty && existingToken.isNotEmpty) {
+      final ok = await showGrassBagConfirmDialog(
+        context,
+        title: '清空保存的访问令牌？',
+        message: widget.host.hasSavedCookie
+            ? '清空令牌后将保留已保存的 30 天免密 Cookie；如需彻底退出授权可从主机菜单清除凭证。'
+            : '清空后重连该主机将需要重新扫码、粘贴链接或网页登录。',
+        confirmLabel: '清空令牌',
+        isDestructive: true,
+      );
+      if (!ok || !mounted) return;
+      setState(() => _saving = true);
+      try {
+        await ref.read(appProvider.notifier).updateHostToken(
+              widget.host.id,
+              '',
+              clearSessionCookie: false,
+            );
+        if (mounted) Navigator.of(context).pop();
+      } finally {
+        if (mounted) setState(() => _saving = false);
+      }
+      return;
+    }
+    final parsed = parseRemoteHostInput(raw);
+    final hasValidToken = parsed?.token != null && parsed!.token!.isNotEmpty;
+    if (!hasValidToken && _looksLikePlainUrl(raw)) {
+      setState(() {
+        _err = '检测到普通网址（缺少 ?token=... 参数），请粘贴包含 token 的启动链接或纯令牌字符串';
+      });
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _err = null;
+    });
+    try {
+      await ref.read(appProvider.notifier).updateHostToken(
+            widget.host.id,
+            raw,
+            awaitConnect: true,
+          );
+      if (!mounted) return;
+      final latest =
+          ref.read(appProvider).hosts.where((h) => h.id == widget.host.id).firstOrNull;
+      if (latest != null && latest.isConnectedUsable) {
+        Navigator.of(context).pop();
+      } else {
+        setState(() {
+          final errMsg = latest?.lastError?.trim();
+          _err = (errMsg != null && errMsg.isNotEmpty)
+              ? errMsg
+              : '令牌验证未通过或主机不可达，请检查令牌是否正确';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   @override
@@ -4421,9 +4787,9 @@ class _HostTokenSheetBodyState extends ConsumerState<_HostTokenSheetBody> {
             ),
           ),
           onChanged: (_) {
-            if (_err != null) setState(() => _err = null);
+            setState(() => _err = null);
           },
-          onSubmitted: (_) => _save(),
+          onSubmitted: (_) => unawaited(_save()),
         ),
         if (_err != null) ...[
           const SizedBox(height: 6),
@@ -4453,11 +4819,17 @@ class _HostTokenSheetBodyState extends ConsumerState<_HostTokenSheetBody> {
             const SizedBox(width: 10),
             Expanded(
               child: GrassBagPrimaryGlassButton(
-                label: '保存并连接',
+                label: _saving
+                    ? '验证中…'
+                    : (_tokenCtrl.text.trim().isEmpty &&
+                            (widget.host.token ?? '').trim().isNotEmpty
+                        ? '清空令牌'
+                        : '保存并连接'),
                 icon: CupertinoIcons.checkmark_alt,
                 tier: tier,
                 insideGlass: true,
-                onTap: _save,
+                enabled: !_saving,
+                onTap: _saving ? null : () => unawaited(_save()),
               ),
             ),
           ],

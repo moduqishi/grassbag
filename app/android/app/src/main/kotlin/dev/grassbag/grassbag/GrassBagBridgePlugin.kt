@@ -123,6 +123,10 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     @Volatile
     private var pendingPairLinkUri: String? = null
     @Volatile
+    private var cachedVersionInfo: Map<String, Any>? = null
+    @Volatile
+    private var cachedShizukuInstalled: Boolean? = null
+    @Volatile
     private var lastObservedNetworkHandle: Long? = null
     private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private val runtimeListener: (String, Map<String, Any?>) -> Unit = { type, payload ->
@@ -287,6 +291,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private fun replayCurrentRuntimeSnapshot(rt: RuntimeController) {
         if (detached || eventSink == null) return
         val snap = rt.currentEngineStateEvent()
+        if (snap["state"] == "running" && rt.isEngineAlive()) {
+            // Prewarm finished before Flutter attached to EventChannel: replay `engine_ready`
+            // directly so Dart connects immediately without an extra `runtime.status` round-trip!
+            sendEvent("engine_ready", rt.currentEngineReadyEvent())
+            return
+        }
         sendEvent("engine_state", snap)
     }
 
@@ -333,7 +343,15 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     fun notifyForegroundResumed() {
         if (detached) return
+        cachedShizukuInstalled = null
         emitAccessibilityStateIfChanged(force = false)
+        // Throttled off-UI native container health check on resume so hung Node or missing
+        // `bridge.sock` self-heals immediately without waiting for manual restart.
+        runtime?.let { rt ->
+            runBg {
+                runCatching { rt.ensureLocalEngineHealthy(trigger = "resume", throttled = true) }
+            }
+        }
         // Re-check slightly after resume because OEM AccessibilityManagerService may finish
         // `onServiceConnected()` 150-350ms after the user navigates back from System Settings.
         mainHandler.postDelayed({
@@ -437,6 +455,18 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             }
             "runtime.restartEngine" -> withRuntime(result) { rt ->
                 rt.restartEngine { res ->
+                    replySafe(result) { it.success(res) }
+                }
+            }
+            "runtime.ensureHealthy" -> {
+                val trigger = call.argument<String>("trigger") ?: "flutter"
+                val allowRestart = call.argument<Boolean>("allowRestart") ?: true
+                withRuntime(result) { rt ->
+                    val res = rt.ensureLocalEngineHealthy(
+                        trigger = trigger,
+                        throttled = false,
+                        allowRestart = allowRestart
+                    )
                     replySafe(result) { it.success(res) }
                 }
             }
@@ -705,7 +735,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "safety.status" -> {
                 runBg(result) {
                     val snap = SafetyGate.statusSnapshot().toMutableMap()
-                    snap["hudVisible"] = PhoneOverlayController.getInstance(activity.applicationContext).isHudVisible()
+                    snap["hudVisible"] = PhoneOverlayController.peekInstance()?.isHudVisible() == true
                     replySafe(result) { it.success(snap) }
                 }
             }
@@ -840,16 +870,6 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val accentHi = call.argument<Number>("accentHi")?.toLong()?.toInt()
                 val bgSolid = call.argument<Number>("bgSolid")?.toLong()?.toInt()
                 val activeHostId = call.argument<String>("activeHostId")?.trim()
-                val editor = activity.applicationContext
-                    .getSharedPreferences("gb_native_ui_v1", Context.MODE_PRIVATE)
-                    .edit()
-                    .putBoolean("isDark", isDark)
-                    .putBoolean("followSystemTheme", followSystemTheme)
-                if (accentPrimary != null) editor.putInt("accentPrimary", accentPrimary)
-                if (accentHi != null) editor.putInt("accentHi", accentHi)
-                if (bgSolid != null) editor.putInt("bgSolid", bgSolid)
-                if (!activeHostId.isNullOrEmpty()) editor.putString("activeHostId", activeHostId)
-                editor.apply()
                 val resolvedBg = bgSolid ?: if (isDark) 0xFF192130.toInt() else 0xFFEDF4FB.toInt()
                 mainHandler.post {
                     runCatching {
@@ -862,7 +882,30 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         }
                     }
                 }
-                PhoneOverlayController.getInstance(activity.applicationContext).refreshVisualPreferences()
+                // Persist prefs & refresh active overlay off the Android UI thread; skip disk write when unchanged
+                // and avoid cold-loading 4,600-line PhoneOverlayController when no overlay is active!
+                runBg {
+                    val sp = activity.applicationContext.getSharedPreferences("gb_native_ui_v1", Context.MODE_PRIVATE)
+                    val changed =
+                        !sp.contains("isDark") ||
+                            sp.getBoolean("isDark", !isDark) != isDark ||
+                            sp.getBoolean("followSystemTheme", !followSystemTheme) != followSystemTheme ||
+                            (accentPrimary != null && (!sp.contains("accentPrimary") || sp.getInt("accentPrimary", 0) != accentPrimary)) ||
+                            (accentHi != null && (!sp.contains("accentHi") || sp.getInt("accentHi", 0) != accentHi)) ||
+                            (bgSolid != null && (!sp.contains("bgSolid") || sp.getInt("bgSolid", 0) != bgSolid)) ||
+                            (!activeHostId.isNullOrEmpty() && sp.getString("activeHostId", null) != activeHostId)
+                    if (changed) {
+                        val editor = sp.edit()
+                            .putBoolean("isDark", isDark)
+                            .putBoolean("followSystemTheme", followSystemTheme)
+                        if (accentPrimary != null) editor.putInt("accentPrimary", accentPrimary)
+                        if (accentHi != null) editor.putInt("accentHi", accentHi)
+                        if (bgSolid != null) editor.putInt("bgSolid", bgSolid)
+                        if (!activeHostId.isNullOrEmpty()) editor.putString("activeHostId", activeHostId)
+                        editor.apply()
+                    }
+                    PhoneOverlayController.peekInstance()?.refreshVisualPreferences()
+                }
                 replySafe(result) { it.success(true) }
             }
             "app.syncActiveHost" -> {
@@ -884,6 +927,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val wakeLockMs = call.argument<Number>("wakeLockMs")?.toLong() ?: 0L
                 val holdWifiLock = call.argument<Boolean>("holdWifiLock") ?: (wakeLockMs > 0L)
                 val releaseWakeLock = call.argument<Boolean>("releaseWakeLock") ?: false
+                val forceReleaseWakeLock = call.argument<Boolean>("forceReleaseWakeLock") ?: false
                 runBg(result) {
                     GrassBagEngineService.startOrUpdate(
                         ctx = activity.applicationContext,
@@ -891,7 +935,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         detail = text,
                         wakeLockMs = wakeLockMs,
                         releaseWakeLock = releaseWakeLock,
-                        holdWifiLock = holdWifiLock
+                        holdWifiLock = holdWifiLock,
+                        forceReleaseWakeLock = forceReleaseWakeLock
                     )
                     replySafe(result) { it.success(true) }
                 }
@@ -1307,36 +1352,43 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 }
             }
             "app.getVersion" -> {
-                val info = runCatching {
-                    val pm = activity.packageManager
-                    val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        pm.getPackageInfo(
-                            activity.packageName,
-                            android.content.pm.PackageManager.PackageInfoFlags.of(0),
-                        )
-                    } else {
-                        @Suppress("DEPRECATION")
-                        pm.getPackageInfo(activity.packageName, 0)
-                    }
-                    val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        pkgInfo.longVersionCode
-                    } else {
-                        @Suppress("DEPRECATION")
-                        pkgInfo.versionCode.toLong()
-                    }
-                    mapOf(
-                        "versionName" to (pkgInfo.versionName ?: "0.1.0"),
-                        "buildNumber" to versionCode.toInt(),
-                        "packageName" to activity.packageName,
-                    )
-                }.getOrElse {
-                    mapOf(
-                        "versionName" to "0.1.0",
-                        "buildNumber" to 1,
-                        "packageName" to activity.packageName,
-                    )
+                cachedVersionInfo?.let { cached ->
+                    replySafe(result) { it.success(cached) }
+                    return
                 }
-                replySafe(result) { it.success(info) }
+                runBg(result) {
+                    val info = runCatching {
+                        val pm = activity.packageManager
+                        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            pm.getPackageInfo(
+                                activity.packageName,
+                                android.content.pm.PackageManager.PackageInfoFlags.of(0),
+                            )
+                        } else {
+                            @Suppress("DEPRECATION")
+                            pm.getPackageInfo(activity.packageName, 0)
+                        }
+                        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            pkgInfo.longVersionCode
+                        } else {
+                            @Suppress("DEPRECATION")
+                            pkgInfo.versionCode.toLong()
+                        }
+                        mapOf(
+                            "versionName" to (pkgInfo.versionName ?: "0.1.0"),
+                            "buildNumber" to versionCode.toInt(),
+                            "packageName" to activity.packageName,
+                        )
+                    }.getOrElse {
+                        mapOf(
+                            "versionName" to "0.1.0",
+                            "buildNumber" to 1,
+                            "packageName" to activity.packageName,
+                        )
+                    }
+                    cachedVersionInfo = info
+                    replySafe(result) { it.success(info) }
+                }
             }
             "app.getUpdatesDir" -> {
                 val dir = File(activity.cacheDir, "updates").apply { mkdirs() }
@@ -1520,10 +1572,10 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         val a11yRunning = GrassBagAccessibilityService.isRunning()
         val a11ySystemBound = GrassBagAccessibilityService.isSystemServiceActive(ctx)
         val a11ySettingOn = GrassBagAccessibilityService.isSettingEnabled(ctx, precheckedSystemBound = a11ySystemBound)
-        val shizukuInstalled = runCatching {
+        val shizukuInstalled = cachedShizukuInstalled ?: runCatching {
             ctx.packageManager.getPackageInfo("moe.shizuku.privileged.api", 0)
             true
-        }.getOrDefault(false)
+        }.getOrDefault(false).also { cachedShizukuInstalled = it }
         return mapOf(
             "accessibilityEnabled" to a11yRunning,
             "accessibilitySettingEnabled" to a11ySettingOn,

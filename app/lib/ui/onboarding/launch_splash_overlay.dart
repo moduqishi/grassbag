@@ -4,7 +4,6 @@ import 'dart:ui' show PathMetric;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../services/native_bridge.dart';
@@ -698,23 +697,45 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   late final CurvedAnimation _exitCurve;
   _GateStage? _pendingExitStage;
   bool _shellMounted = false;
+  bool _shellWarmedUp = false;
   bool _exitingSplash = false;
   bool _logoAssembled = false;
   bool _allowManualSkip = false;
+  bool _initialHasWarmSnapshot = false;
   Duration? _armedHoldBudget;
-  int _splashElapsedMs = 0;
-  Timer? _splashElapsedTimer;
+  final Stopwatch _splashWatch = Stopwatch();
   Timer? _shellMountTimer;
   Timer? _skipUnlockTimer;
   Timer? _maxHoldTimer;
   Timer? _dismissTimer;
 
+  static bool _hasWarmSnapshot(GrassBagAppState s) =>
+      s.sessions.isNotEmpty || s.modelGroups.isNotEmpty;
+
+  void _mountShellForWarmup() {
+    if (_shellMounted) return;
+    setState(() => _shellMounted = true);
+    // Allow 1 warm frame to populate layout & GPU shaders underneath the opaque splash,
+    // then move `GrassBagShell` offstage until `_exitingSplash` so long cold boots spend
+    // 0ms rasterizing an invisible widget tree!
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _stage == _GateStage.splash && !_exitingSplash && !_shellWarmedUp) {
+        setState(() => _shellWarmedUp = true);
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
+    final initial = ref.read(appProvider);
+    final isReturning = initial.onboardingCompleted ||
+        initial.nativeRuntimeStatus.initialized ||
+        initial.hosts.any((h) => !h.isLocal);
+    _initialHasWarmSnapshot = isReturning && _hasWarmSnapshot(initial);
     _exitCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 160),
+      duration: Duration(milliseconds: _initialHasWarmSnapshot ? 120 : 140),
     )..addStatusListener((status) {
         if (status == AnimationStatus.completed && mounted && _exitingSplash) {
           final target = _pendingExitStage ?? _GateStage.ready;
@@ -729,10 +750,6 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
       parent: _exitCtrl,
       curve: Curves.easeOutCubic,
     );
-    final initial = ref.read(appProvider);
-    final isReturning = initial.onboardingCompleted ||
-        initial.nativeRuntimeStatus.initialized ||
-        initial.hosts.any((h) => !h.isLocal);
 
     if (widget.skipLaunchAnimation) {
       _shellMounted = true;
@@ -748,41 +765,32 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     }
 
     _stage = _GateStage.splash;
+    _splashWatch.start();
     // CRITICAL COLD-START 120FPS & ZERO-FLASH CHOREOGRAPHY:
     // On Android, `GrassBagApplication.onCreate` ALREADY started booting the local Ubuntu + DSH
     // engine on a native background thread BEFORE `MainActivity` & Flutter even started!
     // Render ONLY the pure-Canvas kinetic logo assembly on Frame 0 (zero GLSL shaders -> OS splash
-    // lifts immediately and the crisp 860ms logo assembly plays at rock-solid 120fps!). Once the
-    // logo locks in (`_onLogoAssembled`), mount `GrassBagShell` invisibly underneath to warm up
-    // Liquid Glass shaders while the splash absorbs container boot + DSH connect + model/session
-    // hydration cleanly, then cross-dissolves directly onto a 100% ready Home screen with ZERO
-    // transitional error flashes!
+    // lifts immediately at 120fps). Once the logo locks in (`_onLogoAssembled`), mount `GrassBagShell`
+    // underneath to warm up Liquid Glass shaders while the splash absorbs container boot + DSH connect,
+    // OR exit immediately in <=450ms when a Startup Snapshot is already hydrated!
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      // Allow impatient returning users to tap through after 900ms if cold container boot is still
+      // Allow impatient returning users to tap through after 450ms if cold container boot is still
       // running (never unlock manual skip during first-launch onboarding beat).
-      _skipUnlockTimer = Timer(const Duration(milliseconds: 900), () {
+      _skipUnlockTimer = Timer(const Duration(milliseconds: 450), () {
         if (mounted && !_isOnboardingDecisionPending() && !_shouldShowOnboarding()) {
           setState(() => _allowManualSkip = true);
         }
       });
       // Safety fallback: ensure shell mounts invisibly under splash for returning users once
-      // the 460ms logo animation finishes so Home layout & shaders are pre-warmed before exit!
-      _shellMountTimer = Timer(const Duration(milliseconds: 500), () {
+      // the kinetic logo animation finishes so Home layout & shaders are pre-warmed before exit!
+      _shellMountTimer = Timer(Duration(milliseconds: _initialHasWarmSnapshot ? 300 : 500), () {
         if (mounted &&
             !_shellMounted &&
             !_isOnboardingDecisionPending() &&
             !_shouldShowOnboarding()) {
-          setState(() => _shellMounted = true);
+          _mountShellForWarmup();
         }
-      });
-      _splashElapsedTimer ??= Timer.periodic(const Duration(milliseconds: 200), (_) {
-        if (!mounted || _stage != _GateStage.splash || _exitingSplash) {
-          _splashElapsedTimer?.cancel();
-          _splashElapsedTimer = null;
-          return;
-        }
-        _splashElapsedMs += 200;
       });
       _armMaxHoldTimer(ref.read(appProvider));
     });
@@ -794,19 +802,19 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
       s,
       userStoppedLocalEngine: ctrl.userStoppedLocalEngine,
     );
-    // When a returning local Android user already has a full Startup Snapshot v2 hydrated on
-    // Frame 1 (cached sessions + model catalog), cap the splash hold at 1.5s so even cold/PRoot
-    // launches reveal an immediately usable Home screen in <= 1.5s while DSH finishes seamlessly!
-    final hasFullSnapshot = s.sessions.isNotEmpty && s.modelGroups.isNotEmpty;
-    if (hasFullSnapshot && budget > const Duration(milliseconds: 1500)) {
-      budget = const Duration(milliseconds: 1500);
+    // When a returning user already has a warm Startup Snapshot hydrated (cached sessions OR
+    // cached model catalog), cap the splash hold at 450ms so even cold/PRoot launches reveal
+    // an immediately usable Home screen in <= 0.5s while DSH finishes seamlessly in background!
+    final hasWarmSnapshot = _hasWarmSnapshot(s);
+    if (hasWarmSnapshot && budget > const Duration(milliseconds: 450)) {
+      budget = const Duration(milliseconds: 450);
     }
     if (_maxHoldTimer != null && _armedHoldBudget == budget) return;
     _armedHoldBudget = budget;
     _maxHoldTimer?.cancel();
     final remaining = GrassBagAppGate.computeRemainingHoldDuration(
       budget,
-      Duration(milliseconds: _splashElapsedMs),
+      _splashWatch.elapsed,
     );
     if (remaining == Duration.zero) {
       _maxHoldTimer = null;
@@ -820,7 +828,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
 
   @override
   void dispose() {
-    _splashElapsedTimer?.cancel();
+    _splashWatch.stop();
     _shellMountTimer?.cancel();
     _skipUnlockTimer?.cancel();
     _maxHoldTimer?.cancel();
@@ -855,6 +863,18 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   void _onLogoAssembled() {
     if (!mounted || _stage != _GateStage.splash) return;
     _logoAssembled = true;
+    // Wait a bounded grace window for Android native status hydration if OS Reduce Motion
+    // snapped logo assembly on Frame 1 before the native channel could reply!
+    if (_isOnboardingDecisionPending()) {
+      _armMaxHoldTimer(ref.read(appProvider));
+      final reduced = MediaQuery.disableAnimationsOf(context);
+      _dismissTimer?.cancel();
+      _dismissTimer = Timer(
+        Duration(milliseconds: reduced ? 680 : 160),
+        _beginSplashExit,
+      );
+      return;
+    }
     // On first launch, mount OnboardingPage DIRECTLY under the splash (NEVER mount GrassBagShell!)
     // so the splash cross-dissolves seamlessly into Onboarding with ZERO home-screen flash!
     if (_shouldShowOnboarding()) {
@@ -863,22 +883,22 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
       return;
     }
     // On returning launch, mount GrassBagShell invisibly underneath to warm up Liquid Glass shaders
-    // while holding the breathing emblem until container + DSH + models + sessions settle!
+    // while holding the breathing emblem until container + DSH + models + sessions settle
+    // (or exit immediately if Startup Snapshot is already ready!).
     if (!_shellMounted) {
-      setState(() => _shellMounted = true);
+      _mountShellForWarmup();
     }
     final s = ref.read(appProvider);
     _armMaxHoldTimer(s);
-    if (_isStartupHydrationSettled(s)) {
+    if (_isStartupHydrationSettled(s) || _hasWarmSnapshot(s)) {
       _dismissTimer?.cancel();
-      _dismissTimer = Timer(const Duration(milliseconds: 16), _beginSplashExit);
+      _beginSplashExit();
     }
   }
 
   void _beginSplashExit() {
     if (!mounted || _stage != _GateStage.splash || _exitingSplash) return;
-    _splashElapsedTimer?.cancel();
-    _splashElapsedTimer = null;
+    _splashWatch.stop();
     _shellMountTimer?.cancel();
     _skipUnlockTimer?.cancel();
     _maxHoldTimer?.cancel();
@@ -908,7 +928,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     // Watch full startup readiness while splash is visible so we dissolve right when
     // container + DSH + sessions + models + DeepSeek auth are 100% live!
     if (_stage == _GateStage.splash) {
-      ref.listen<(ConnectionPhase, String, bool, bool, bool, bool, bool, bool)>(
+      ref.listen<(ConnectionPhase, String, bool, bool, bool, bool, bool, bool, bool)>(
         appProvider.select(
           (s) => (
             s.connectionPhase,
@@ -918,6 +938,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
             s.nativeStatusHydrated,
             s.hydratingDomains,
             s.loadingSessions,
+            s.sessions.isNotEmpty,
             s.initialDomainsHydrated ||
                 s.dshNamespaces.isNotEmpty ||
                 s.modelGroups.isNotEmpty ||
@@ -929,19 +950,21 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
           final currentState = ref.read(appProvider);
           _armMaxHoldTimer(currentState);
           if (!_logoAssembled) return;
+          if (_isOnboardingDecisionPending()) return;
           if (_shouldShowOnboarding()) {
+            // Cancel any longer Reduce-Motion grace timer (680ms) before arming crisp 160ms onboarding exit!
+            _dismissTimer?.cancel();
+            _dismissTimer = Timer(const Duration(milliseconds: 160), _beginSplashExit);
             return;
           }
           // Returning user status just hydrated (e.g. initialized container on upgrade):
           // cancel any pending onboarding exit timer and mount GrassBagShell underneath!
           _dismissTimer?.cancel();
           if (!_shellMounted) {
-            setState(() {
-              _shellMounted = true;
-            });
+            _mountShellForWarmup();
           }
-          if (_isStartupHydrationSettled(currentState)) {
-            _dismissTimer = Timer(const Duration(milliseconds: 16), _beginSplashExit);
+          if (_isStartupHydrationSettled(currentState) || _hasWarmSnapshot(currentState)) {
+            _beginSplashExit();
           }
         },
       );
@@ -953,11 +976,15 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     return Stack(
       children: [
         // Main shell mounts ONLY for returning users (or after onboarding completes);
-        // mute all tickers while completely covered by the opaque brand splash!
+        // mute all tickers while covered, and move Offstage after 1 warm-up frame so long
+        // cold boots spend 0ms rasterizing an invisible widget tree behind the opaque splash!
         if (_shellMounted)
-          TickerMode(
-            enabled: !showSplash,
-            child: GrassBagShell(isSplashCovered: showSplash),
+          Offstage(
+            offstage: showSplash && !_exitingSplash && _shellWarmedUp,
+            child: TickerMode(
+              enabled: !showSplash,
+              child: GrassBagShell(isSplashCovered: showSplash),
+            ),
           ),
 
         // Full-screen First-Launch Onboarding Experience (mounted BEFORE splash fades out -> zero flash!
@@ -994,6 +1021,7 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
                   exiting: _exitingSplash,
                   exitProgress: _exitCurve,
                   allowTapSkip: _allowManualSkip,
+                  logoDuration: Duration(milliseconds: _initialHasWarmSnapshot ? 260 : 460),
                   onLogoAssembled: _onLogoAssembled,
                   onTapSkip: _beginSplashExit,
                 ),
@@ -1010,6 +1038,7 @@ class _GrassBagSplashLayer extends ConsumerWidget {
     required this.exiting,
     required this.exitProgress,
     required this.allowTapSkip,
+    required this.logoDuration,
     required this.onLogoAssembled,
     required this.onTapSkip,
   });
@@ -1017,6 +1046,7 @@ class _GrassBagSplashLayer extends ConsumerWidget {
   final bool exiting;
   final Animation<double> exitProgress;
   final bool allowTapSkip;
+  final Duration logoDuration;
   final VoidCallback onLogoAssembled;
   final VoidCallback onTapSkip;
 
@@ -1091,8 +1121,12 @@ class _GrassBagSplashLayer extends ConsumerWidget {
       statusReady = false;
     }
 
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
     final fadeOutAnim = Tween<double>(begin: 1.0, end: 0.0).animate(exitProgress);
-    final scaleOutAnim = Tween<double>(begin: 1.0, end: 1.04).animate(exitProgress);
+    final scaleOutAnim = Tween<double>(
+      begin: 1.0,
+      end: reduceMotion ? 1.0 : 1.04,
+    ).animate(exitProgress);
 
     return Material(
       type: MaterialType.transparency,
@@ -1100,7 +1134,7 @@ class _GrassBagSplashLayer extends ConsumerWidget {
         behavior: HitTestBehavior.opaque,
         onTap: allowTapSkip
             ? () {
-                HapticFeedback.selectionClick();
+                GrassBagHaptics.selection();
                 onTapSkip();
               }
             : null,
@@ -1122,19 +1156,22 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                     children: [
                       GrassBagAnimatedLogo(
                         size: 118,
-                        duration: const Duration(milliseconds: 460),
+                        duration: reduceMotion ? Duration.zero : logoDuration,
                         paused: exiting,
                         onAssembled: onLogoAssembled,
                       ),
                       const SizedBox(height: 18),
                       TweenAnimationBuilder<double>(
-                        tween: Tween(begin: 0.0, end: 1.0),
-                        duration: const Duration(milliseconds: 380),
+                        tween: Tween(begin: reduceMotion ? 1.0 : 0.0, end: 1.0),
+                        duration: GrassBagMotion.duration(
+                          context,
+                          const Duration(milliseconds: 380),
+                        ),
                         curve: const Interval(0.25, 1.0, curve: Curves.easeOutCubic),
                         builder: (context, v, child) => GrassBagControlledOpacity(
                           opacity: v,
                           child: Transform.translate(
-                            offset: Offset(0, (1.0 - v) * 14.0),
+                            offset: Offset(0, reduceMotion ? 0.0 : (1.0 - v) * 14.0),
                             child: child,
                           ),
                         ),
@@ -1150,13 +1187,16 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                       ),
                       const SizedBox(height: 12),
                       TweenAnimationBuilder<double>(
-                        tween: Tween(begin: 0.0, end: 1.0),
-                        duration: const Duration(milliseconds: 440),
+                        tween: Tween(begin: reduceMotion ? 1.0 : 0.0, end: 1.0),
+                        duration: GrassBagMotion.duration(
+                          context,
+                          const Duration(milliseconds: 440),
+                        ),
                         curve: const Interval(0.35, 1.0, curve: Curves.easeOutCubic),
                         builder: (context, v, child) => GrassBagControlledOpacity(
                           opacity: v,
                           child: Transform.translate(
-                            offset: Offset(0, (1.0 - v) * 10.0),
+                            offset: Offset(0, reduceMotion ? 0.0 : (1.0 - v) * 10.0),
                             child: child,
                           ),
                         ),
@@ -1168,10 +1208,16 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                             tintColor: statusReady ? t.okSoft : null,
                             child: AnimatedSize(
-                              duration: const Duration(milliseconds: 200),
+                              duration: GrassBagMotion.duration(
+                                context,
+                                const Duration(milliseconds: 200),
+                              ),
                               curve: Curves.easeOutCubic,
                               child: AnimatedSwitcher(
-                                duration: const Duration(milliseconds: 180),
+                                duration: GrassBagMotion.duration(
+                                  context,
+                                  const Duration(milliseconds: 180),
+                                ),
                                 child: Row(
                                   key: ValueKey('$statusReady:$isStaticTagline:$statusText'),
                                   mainAxisSize: MainAxisSize.min,
@@ -1221,20 +1267,35 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                   bottom: MediaQuery.viewPaddingOf(context).bottom + 24,
                   child: Center(
                     child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 260),
+                      duration: GrassBagMotion.duration(
+                        context,
+                        const Duration(milliseconds: 260),
+                      ),
                       child: allowTapSkip
-                          ? GrassBagFresnelGlassSurface(
+                          ? Semantics(
                               key: const ValueKey('splash_skip_cue'),
-                              isPill: true,
-                              innerWell: true,
-                              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 5),
-                              child: Text(
-                                '先进入主页（后台继续启动）',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w500,
-                                  letterSpacing: 0.3,
-                                  color: t.text2,
+                              button: true,
+                              label: '先进入主页，后台继续启动',
+                              child: GrassBagSpringTap(
+                                onTap: onTapSkip,
+                                pressedScale: 0.94,
+                                enablePointerGlow: false,
+                                haptic: true,
+                                child: GrassBagHitTarget(
+                                  child: GrassBagFresnelGlassSurface(
+                                    isPill: true,
+                                    innerWell: true,
+                                    padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
+                                    child: Text(
+                                      '先进入主页（后台继续启动）',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w500,
+                                        letterSpacing: 0.3,
+                                        color: t.text2,
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
                             )

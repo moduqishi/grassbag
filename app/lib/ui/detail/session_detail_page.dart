@@ -15,6 +15,7 @@ import '../common/grassbag_sheets.dart';
 import '../common/preview_highlight_utils.dart';
 import '../features/jobs_page.dart';
 import '../features/subagents_page.dart';
+import '../terminal/terminal_page.dart';
 
 export '../common/file_preview_sheet.dart' show showWorkspaceFilePreviewSheet;
 
@@ -61,11 +62,32 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
   bool _loadingTerminals = false;
   int _diffLoadSeq = 0;
   int _termLoadSeq = 0;
+  int _fileLoadSeq = 0;
   List<Map<String, dynamic>> _liveTerminals = const [];
   bool _loadingFiles = false;
+  String? _loadingDirPath;
+  bool _exportingSession = false;
+  final ScrollController _breadcrumbScrollCtrl = ScrollController();
+
+  void _scrollBreadcrumbsToEnd({bool animate = true}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_breadcrumbScrollCtrl.hasClients) return;
+      final max = _breadcrumbScrollCtrl.position.maxScrollExtent;
+      if (animate && !GrassBagMotion.reduceMotion(context)) {
+        unawaited(
+          _breadcrumbScrollCtrl.animateTo(
+            max,
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+          ),
+        );
+      } else {
+        _breadcrumbScrollCtrl.jumpTo(max);
+      }
+    });
+  }
 
   static const _tabLabels = ['文件', '改动', '终端', '进度', '轨迹', '子代理'];
-  late final List<GlobalKey> _tabChipKeys = List.generate(_tabLabels.length, (_) => GlobalKey());
 
   Future<bool> _refreshFiles({String? path}) async {
     final s = ref.read(appProvider);
@@ -73,15 +95,29 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
         (_dirStack.isNotEmpty
             ? _dirStack.last.path
             : (s.workspaceCurrentPath.isEmpty ? '.' : s.workspaceCurrentPath));
-    if (mounted) setState(() => _loadingFiles = true);
+    final seq = ++_fileLoadSeq;
+    if (mounted) {
+      setState(() {
+        _loadingFiles = true;
+        _loadingDirPath = path;
+      });
+    }
     try {
       final ok = await ref.read(appProvider.notifier).loadWorkspaceDirectory(path: targetPath);
-      if (ok && mounted && _dirStack.isNotEmpty) {
+      if (ok && mounted && seq == _fileLoadSeq && _dirStack.isNotEmpty) {
         setState(() => _dirStack.clear());
+      }
+      if (ok && mounted && seq == _fileLoadSeq) {
+        _scrollBreadcrumbsToEnd(animate: false);
       }
       return ok;
     } finally {
-      if (mounted) setState(() => _loadingFiles = false);
+      if (mounted && seq == _fileLoadSeq) {
+        setState(() {
+          _loadingFiles = false;
+          _loadingDirPath = null;
+        });
+      }
     }
   }
 
@@ -178,6 +214,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
   @override
   void dispose() {
     _scrollCtrl.dispose();
+    _breadcrumbScrollCtrl.dispose();
     _todoCtrl.dispose();
     _fileFilterCtrl.dispose();
     super.dispose();
@@ -216,27 +253,18 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      final chipCtx = _tabChipKeys[i].currentContext;
-      if (chipCtx != null) {
-        Scrollable.ensureVisible(
-          chipCtx,
-          alignment: 0.5,
-          duration: const Duration(milliseconds: 180),
-          curve: Curves.easeOutCubic,
-        );
-      }
       if (_scrollCtrl.hasClients) {
         final target = (_tabScrollOffsets[i] ?? 0.0).clamp(
           0.0,
           _scrollCtrl.position.maxScrollExtent,
         );
         if ((_scrollCtrl.offset - target).abs() > 1.0) {
-          if (MediaQuery.disableAnimationsOf(context)) {
+          if (GrassBagMotion.reduceMotion(context)) {
             _scrollCtrl.jumpTo(target);
           } else {
             _scrollCtrl.animateTo(
               target,
-              duration: const Duration(milliseconds: 170),
+              duration: GrassBagMotion.duration(context, const Duration(milliseconds: 170)),
               curve: Curves.easeOutCubic,
             );
           }
@@ -252,6 +280,27 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       unawaited(_refreshDiffs(ref.read(appProvider).activeDiffScope, silent: true));
     } else if (i == 2) {
       unawaited(_refreshTerminals());
+    }
+  }
+
+  Future<void> _refreshActiveTab() async {
+    final s = ref.read(appProvider);
+    final ctrl = ref.read(appProvider.notifier);
+    switch (_tab) {
+      case 0:
+        await _refreshFiles(path: s.workspaceCurrentPath.isEmpty ? '.' : s.workspaceCurrentPath);
+      case 1:
+        await _refreshDiffs(s.activeDiffScope);
+      case 2:
+        await Future.wait([
+          _refreshTerminals(),
+          ctrl.refreshJobs(silent: true),
+        ]);
+      case 3:
+      case 4:
+        await ctrl.probeAndRefreshHost(s.activeHostId);
+      case 5:
+        await ctrl.refreshSubagentsOnly();
     }
   }
 
@@ -307,8 +356,11 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       appProvider.select((s) => '${s.activeHostId}:${s.activeSessionId}:${s.activeWorkspace}'),
       (prev, next) {
         if (prev != null && prev != next && mounted) {
+          _fileFilterCtrl.clear();
           setState(() {
             _dirStack.clear();
+            _fileFilterQuery = '';
+            _collapsedDiffPaths.clear();
             _tabScrollOffsets.clear();
             _liveTerminals = const [];
             _showAllTimelineSteps = false;
@@ -498,6 +550,13 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       ],
     );
 
+    final listBody = RefreshIndicator.adaptive(
+      edgeOffset: widget.isTabletPane ? 0 : topPad + 72,
+      color: t.primary,
+      onRefresh: _refreshActiveTab,
+      child: body,
+    );
+
     if (widget.isTabletPane) {
       return Container(
         width: 348,
@@ -527,48 +586,52 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                       pressedScale: 0.94,
                       enablePointerGlow: false,
                       haptic: true,
-                      child: GrassBagFresnelGlassSurface(
-                        isPill: true,
-                        innerWell: true,
-                        interactive: true,
-                        tintColor: t.primarySoft,
-                        height: 34,
-                        padding: const EdgeInsets.symmetric(horizontal: 11),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              CupertinoIcons.chevron_left_slash_chevron_right,
-                              size: 14,
-                              color: t.primary,
-                            ),
-                            const SizedBox(width: 5),
-                            Text(
-                              '终端',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
+                      child: GrassBagHitTarget(
+                        child: GrassBagFresnelGlassSurface(
+                          isPill: true,
+                          innerWell: true,
+                          interactive: true,
+                          tintColor: t.primarySoft,
+                          height: 34,
+                          padding: const EdgeInsets.symmetric(horizontal: 11),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                CupertinoIcons.chevron_left_slash_chevron_right,
+                                size: 14,
                                 color: t.primary,
                               ),
-                            ),
-                          ],
+                              const SizedBox(width: 5),
+                              Text(
+                                '终端',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: t.primary,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 4),
                     Tooltip(
                       message: '收起工作台',
                       child: GrassBagSpringTap(
                         onTap: () => widget.onClose?.call(),
                         pressedScale: 0.88,
                         haptic: true,
-                        child: GrassBagFresnelGlassSurface(
-                          isCircle: true,
-                          innerWell: true,
-                          width: 36,
-                          height: 36,
-                          alignment: Alignment.center,
-                          child: Icon(CupertinoIcons.sidebar_right, size: 17, color: t.primary),
+                        child: GrassBagHitTarget(
+                          child: GrassBagFresnelGlassSurface(
+                            isCircle: true,
+                            innerWell: true,
+                            width: 36,
+                            height: 36,
+                            alignment: Alignment.center,
+                            child: Icon(CupertinoIcons.sidebar_right, size: 17, color: t.primary),
+                          ),
                         ),
                       ),
                     ),
@@ -577,45 +640,80 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               ),
             ),
             Expanded(
-              child: body,
+              child: listBody,
             ),
           ],
         ),
       );
     }
 
-    return GrassBagGlassPage(
-      child: Scaffold(
-        backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
-              child: body,
-            ),
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: GrassBagUnifiedHeader(
-                title: '对话详情',
-                subtitle: state.activeWorkspaceDisplayName.isNotEmpty
-                    ? '${host.name} · ${state.activeWorkspaceDisplayName}'
-                    : host.name,
-                tier: state.glassTier,
-                onBack: () => Navigator.of(context).pop(),
-                trailing: GrassBagGlassCircleButton(
-                  icon: CupertinoIcons.chevron_left_slash_chevron_right,
-                  tooltip: '打开终端',
-                  iconSize: 18,
-                  iconColor: t.primary,
-                  tier: state.glassTier,
-                  useOwnLayer: false,
-                  onTap: widget.onOpenTerminal,
+    final canUnwindFilesOnBack = _tab == 0 &&
+        (_fileFilterQuery.isNotEmpty ||
+            _dirStack.isNotEmpty ||
+            state.workspaceCurrentPath.isNotEmpty);
+    void unwindOrPop() {
+      if (canUnwindFilesOnBack) {
+        if (_fileFilterQuery.isNotEmpty) {
+          _fileFilterCtrl.clear();
+          setState(() => _fileFilterQuery = '');
+          return;
+        }
+        if (_dirStack.isNotEmpty) {
+          setState(() => _dirStack.removeLast());
+          return;
+        }
+        final rel = state.workspaceCurrentPath;
+        if (rel.isNotEmpty) {
+          final idx = rel.lastIndexOf('/');
+          final parent = idx > 0 ? rel.substring(0, idx) : '.';
+          unawaited(_refreshFiles(path: parent));
+          return;
+        }
+      }
+      Navigator.of(context).pop();
+    }
+    return PopScope(
+      canPop: !canUnwindFilesOnBack,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        unwindOrPop();
+      },
+      child: GrassBagGlassPage(
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: GrassBagScrollProgressHost(
+            builder: (context, scrollProgress) => Stack(
+              children: [
+                Positioned.fill(
+                  child: listBody,
                 ),
-              ),
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: GrassBagUnifiedHeader(
+                    title: '对话详情',
+                    subtitle: state.activeWorkspaceDisplayName.isNotEmpty
+                        ? '${host.name} · ${state.activeWorkspaceDisplayName}'
+                        : host.name,
+                    tier: state.glassTier,
+                    scrollProgressListenable: scrollProgress,
+                    onBack: unwindOrPop,
+                    trailing: GrassBagGlassCircleButton(
+                      icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                      tooltip: '打开终端',
+                      iconSize: 18,
+                      iconColor: t.primary,
+                      tier: state.glassTier,
+                      useOwnLayer: false,
+                      onTap: widget.onOpenTerminal,
+                    ),
+                  ),
+                ),
+                GrassBagToastOverlay(bottomOffset: 28 + botPad),
+              ],
             ),
-            GrassBagToastOverlay(bottomOffset: 28 + MediaQuery.paddingOf(context).bottom),
-          ],
+          ),
         ),
       ),
     );
@@ -647,7 +745,15 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       for (final turn in state.turns) ...turn.deliverables,
     ];
 
+    void clearFileFilter() {
+      if (_fileFilterQuery.isNotEmpty || _fileFilterCtrl.text.isNotEmpty) {
+        _fileFilterCtrl.clear();
+        _fileFilterQuery = '';
+      }
+    }
+
     void goParent() {
+      clearFileFilter();
       if (_dirStack.isNotEmpty) {
         setState(() => _dirStack.removeLast());
         return;
@@ -668,31 +774,27 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                 n.path.toLowerCase().contains(filterQ))
             .toList(growable: false);
 
-    // Cross-reference Git modified files so the Files tab highlights modified items!
+    // Cross-reference Git modified files with exact workspace-relative path matching
+    // (never fuzzy suffix matching, so root README.md/pubspec.yaml never inherits subpackage diffs!).
+    final wsRootNorm = rawRoot
+        .trim()
+        .replaceAll('\\', '/')
+        .replaceFirst(RegExp(r'/+$'), '');
+    String normRelPath(String rawPath) {
+      var p = rawPath.trim().replaceAll('\\', '/');
+      if (wsRootNorm.startsWith('/') && p.startsWith('$wsRootNorm/')) {
+        p = p.substring(wsRootNorm.length + 1);
+      }
+      return p.replaceFirst(RegExp(r'^\./+'), '').replaceFirst(RegExp(r'^/+'), '');
+    }
+
     final diffByNormPath = <String, WorkspaceDiffRecord>{};
     for (final d in state.workspaceDiffs) {
-      final norm = d.path
-          .trim()
-          .replaceAll('\\', '/')
-          .replaceFirst(RegExp(r'^\./+'), '')
-          .replaceFirst(RegExp(r'^/+'), '');
-      diffByNormPath[norm] = d;
+      diffByNormPath[normRelPath(d.path)] = d;
     }
     WorkspaceDiffRecord? diffForNode(WorkspaceFileNode node) {
       if (node.isDir || diffByNormPath.isEmpty) return null;
-      final norm = node.path
-          .trim()
-          .replaceAll('\\', '/')
-          .replaceFirst(RegExp(r'^\./+'), '')
-          .replaceFirst(RegExp(r'^/+'), '');
-      final exact = diffByNormPath[norm];
-      if (exact != null) return exact;
-      for (final entry in diffByNormPath.entries) {
-        if (norm.endsWith('/${entry.key}') || entry.key.endsWith('/$norm')) {
-          return entry.value;
-        }
-      }
-      return null;
+      return diffByNormPath[normRelPath(node.path)];
     }
 
     final relSegs = relPath.split('/').where((s) => s.isNotEmpty).toList();
@@ -708,6 +810,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             children: [
               Expanded(
                 child: SingleChildScrollView(
+                  controller: _breadcrumbScrollCtrl,
                   scrollDirection: Axis.horizontal,
                   physics: const BouncingScrollPhysics(),
                   child: Row(
@@ -716,6 +819,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                       GrassBagSpringTap(
                         pressedScale: 0.95,
                         onTap: () {
+                          clearFileFilter();
                           if (_dirStack.isNotEmpty) setState(() => _dirStack.clear());
                           if (relPath.isNotEmpty) unawaited(_refreshFiles(path: '.'));
                         },
@@ -865,7 +969,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             ),
           ),
         ],
-        if (currentNodes.length > 3 || _fileFilterQuery.isNotEmpty)
+        if (state.isDshConnected || currentNodes.length > 3 || _fileFilterQuery.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: GrassBagTextField(
@@ -978,7 +1082,32 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                               PreviewFileKind.binary => t.text3,
                               _ => t.dusk,
                             };
-                      return GrassBagListTile(
+                      void openNode() {
+                        if (node.isDir) {
+                          if (_fileFilterQuery.isNotEmpty) {
+                            _fileFilterCtrl.clear();
+                            _fileFilterQuery = '';
+                          }
+                          if (node.children.isNotEmpty) {
+                            setState(() => _dirStack.add(node));
+                            _scrollBreadcrumbsToEnd();
+                          } else {
+                            unawaited(_refreshFiles(path: node.path));
+                          }
+                        } else {
+                          _openFilePreview(context, node);
+                        }
+                      }
+
+                      void citeNodePath() {
+                        ref.read(appProvider.notifier).insertComposerReference(node.path);
+                        if (MediaQuery.sizeOf(context).width < 840 &&
+                            Navigator.of(context).canPop()) {
+                          Navigator.of(context).pop();
+                        }
+                      }
+
+                      final tile = GrassBagListTile(
                         leading: GrassBagSquircleIcon(
                           icon: node.isDir
                               ? CupertinoIcons.folder_fill
@@ -1002,31 +1131,56 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             if (nodeDiff != null) ...[
-                              GrassBagFresnelGlassSurface(
-                                isPill: true,
-                                innerWell: true,
-                                tintColor: nodeDiff.summary == '新增'
-                                    ? t.okSoft
-                                    : (nodeDiff.summary == '已删除' ? t.errSoft : t.warnSoft),
-                                padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
-                                child: Text(
-                                  nodeDiff.summary == '新增'
-                                      ? 'A +${nodeDiff.added}'
-                                      : (nodeDiff.summary == '已删除'
-                                          ? 'D -${nodeDiff.removed}'
-                                          : 'M +${nodeDiff.added}'),
-                                  style: TextStyle(
-                                    fontFamily: 'monospace',
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: nodeDiff.summary == '新增'
-                                        ? t.ok
-                                        : (nodeDiff.summary == '已删除' ? t.err : t.warn),
+                              Tooltip(
+                                message: '点击直接查看此文件 Diff',
+                                child: GrassBagSpringTap(
+                                  pressedScale: 0.90,
+                                  borderRadius: 999,
+                                  minHitHeight: 40,
+                                  enablePointerGlow: false,
+                                  haptic: true,
+                                  onTap: () => showDiffSheet(
+                                    context,
+                                    nodeDiff.path,
+                                    record: nodeDiff,
+                                  ),
+                                  child: GrassBagFresnelGlassSurface(
+                                    isPill: true,
+                                    innerWell: true,
+                                    interactive: true,
+                                    tintColor: nodeDiff.summary == '新增'
+                                        ? t.okSoft
+                                        : (nodeDiff.summary == '已删除' ? t.errSoft : t.warnSoft),
+                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                                    child: Text(
+                                      nodeDiff.summary == '新增'
+                                          ? 'A +${nodeDiff.added}'
+                                          : (nodeDiff.summary == '已删除'
+                                              ? 'D -${nodeDiff.removed}'
+                                              : (nodeDiff.added > 0 && nodeDiff.removed > 0
+                                                  ? 'M +${nodeDiff.added} -${nodeDiff.removed}'
+                                                  : (nodeDiff.removed > 0
+                                                      ? 'M -${nodeDiff.removed}'
+                                                      : 'M +${nodeDiff.added}'))),
+                                      style: TextStyle(
+                                        fontFamily: 'monospace',
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: nodeDiff.summary == '新增'
+                                            ? t.ok
+                                            : (nodeDiff.summary == '已删除' ? t.err : t.warn),
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
                               const SizedBox(width: 4),
                             ],
+                            if (_loadingFiles && _loadingDirPath == node.path)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 4),
+                                child: GrassBagActivityIndicator(radius: 7, color: t.primary),
+                              ),
                             if (!node.isDir)
                               Tooltip(
                                 message: '引用到输入框',
@@ -1034,19 +1188,10 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                   pressedScale: 0.88,
                                   enablePointerGlow: false,
                                   haptic: true,
-                                  onTap: () {
-                                    HapticFeedback.selectionClick();
-                                    ref
-                                        .read(appProvider.notifier)
-                                        .insertComposerReference(node.path);
-                                    if (MediaQuery.sizeOf(context).width < 840 &&
-                                        Navigator.of(context).canPop()) {
-                                      Navigator.of(context).pop();
-                                    }
-                                  },
+                                  onTap: citeNodePath,
                                   child: SizedBox(
-                                    width: 30,
-                                    height: 30,
+                                    width: 44,
+                                    height: 44,
                                     child: Center(
                                       child: Icon(
                                         CupertinoIcons.at,
@@ -1060,21 +1205,61 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                           ],
                         ),
                         showChevron: true,
-                        onTap: () {
-                          if (node.isDir) {
-                            if (_fileFilterQuery.isNotEmpty) {
-                              _fileFilterCtrl.clear();
-                              _fileFilterQuery = '';
-                            }
-                            if (node.children.isNotEmpty) {
-                              setState(() => _dirStack.add(node));
-                            } else {
-                              unawaited(_refreshFiles(path: node.path));
-                            }
-                          } else {
-                            _openFilePreview(context, node);
-                          }
-                        },
+                        onTap: openNode,
+                      );
+
+                      return GrassBagGlassLongPressTrigger(
+                        tier: state.glassTier,
+                        anticipationBorderRadius: 16.0,
+                        liftedBuilder: (_) => Material(
+                          color: t.isDark
+                              ? t.cardSolid.withValues(alpha: 0.92)
+                              : Colors.white.withValues(alpha: 0.96),
+                          borderRadius: BorderRadius.circular(16),
+                          child: tile,
+                        ),
+                        menuBuilder: (_) => GrassBagLongPressMenuSpec(
+                          headerTitle: node.isDir ? '${node.name}/' : node.name,
+                          headerSubtitle: node.path,
+                          items: [
+                            GrassBagContextMenuItem(
+                              label: node.isDir ? '打开目录' : '预览文件',
+                              icon: node.isDir
+                                  ? CupertinoIcons.folder_open
+                                  : CupertinoIcons.doc_text_search,
+                              onTap: openNode,
+                            ),
+                            if (nodeDiff != null)
+                              GrassBagContextMenuItem(
+                                label: '查看改动 (Diff)',
+                                subtitle: '+${nodeDiff.added}  -${nodeDiff.removed}',
+                                icon: CupertinoIcons.doc_text_viewfinder,
+                                accentColor: t.warn,
+                                onTap: () => showDiffSheet(
+                                  context,
+                                  nodeDiff.path,
+                                  record: nodeDiff,
+                                ),
+                              ),
+                            GrassBagContextMenuItem(
+                              label: '引用到输入框',
+                              subtitle: '@${node.path}',
+                              icon: CupertinoIcons.at,
+                              accentColor: t.primary,
+                              onTap: citeNodePath,
+                            ),
+                            GrassBagContextMenuItem(
+                              label: '复制路径',
+                              icon: CupertinoIcons.doc_on_doc,
+                              dividerBefore: true,
+                              onTap: () {
+                                Clipboard.setData(ClipboardData(text: node.path));
+                                ctrl.showToast('已复制路径', tone: ToastTone.ok);
+                              },
+                            ),
+                          ],
+                        ),
+                        child: tile,
                       );
                     }(),
                 ],
@@ -1543,23 +1728,25 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                           Row(
                             mainAxisAlignment: MainAxisAlignment.end,
                             children: [
-                              GrassBagSpringTap(
-                                pressedScale: 0.95,
-                                haptic: true,
-                                onTap: () => showWorkspaceFilePreviewSheet(context, path: diff.path),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                                  child: Text(
-                                    '完整文件',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w600,
-                                      color: t.text2,
+                              if (diff.summary != '已删除') ...[
+                                GrassBagSpringTap(
+                                  pressedScale: 0.95,
+                                  haptic: true,
+                                  onTap: () => showWorkspaceFilePreviewSheet(context, path: diff.path),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                                    child: Text(
+                                      '完整文件',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.text2,
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
-                              const SizedBox(width: 6),
+                                const SizedBox(width: 6),
+                              ],
                               GrassBagSpringTap(
                                 pressedScale: 0.95,
                                 haptic: true,
@@ -1734,7 +1921,21 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                           style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
                         ),
                         subtitle: Text(cwd.isNotEmpty ? '$cwd · $statusZh' : '$termId · $statusZh'),
-                        onTap: widget.onOpenTerminal,
+                        onTap: () {
+                          if (termId.isNotEmpty) {
+                            Navigator.of(context).push(
+                              GrassBagPageRoute<void>(
+                                builder: (_) => TerminalPage(
+                                  initialTerminalId: termId,
+                                  initialSessionId: state.activeSessionId,
+                                  initialTitle: title,
+                                ),
+                              ),
+                            );
+                          } else {
+                            widget.onOpenTerminal();
+                          }
+                        },
                         trailing: termId.isNotEmpty
                             ? GrassBagSpringTap(
                                 enablePointerGlow: false,
@@ -1776,13 +1977,22 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
           children: [
             for (final j in state.jobs.take(3))
               () {
-                final isRunning = j.status.toLowerCase() == 'running';
+                final st = j.status.toLowerCase();
+                final isRunning = st == 'running';
+                final isFailed = st == 'failed' || st == 'error' || st.contains('fail');
+                final isKilled = st == 'killed' || st == 'cancelled' || st == 'canceled';
+                final statusLabel = isFailed ? '失败' : (isKilled ? '已终止' : '完成');
+                final statusColor = isFailed ? t.err : (isKilled ? t.warn : t.text3);
                 return GrassBagListTile(
                   leading: GrassBagSquircleIcon(
                     icon: isRunning
                         ? CupertinoIcons.waveform_path_ecg
-                        : CupertinoIcons.checkmark_alt,
-                    color: isRunning ? t.ok : t.text3,
+                        : (isFailed
+                            ? CupertinoIcons.exclamationmark_triangle_fill
+                            : (isKilled
+                                ? CupertinoIcons.stop_circle
+                                : CupertinoIcons.checkmark_alt)),
+                    color: isRunning ? t.ok : statusColor,
                     size: 32,
                     iconSize: 15,
                   ),
@@ -1822,7 +2032,14 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                             ),
                           ),
                         )
-                      : Text('完成', style: TextStyle(fontSize: 11.5, color: t.text3)),
+                      : Text(
+                          statusLabel,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: isFailed ? FontWeight.w600 : FontWeight.w400,
+                            color: statusColor,
+                          ),
+                        ),
                 );
               }(),
             GrassBagListTile(
@@ -3091,19 +3308,45 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             ),
             GrassBagListTile(
               title: const Text('导出对话 Markdown', style: TextStyle(fontSize: 14)),
-              showChevron: true,
-              onTap: () => ctrl.exportActiveSession(),
+              subtitle: state.activeSession == null
+                  ? Text('发送首条消息后即可导出', style: TextStyle(fontSize: 11.5, color: t.text3))
+                  : null,
+              showChevron: state.activeSession != null,
+              onTap: state.activeSession == null
+                  ? () => ctrl.showToast('当前为新建空白对话，发送消息后即可导出', tone: ToastTone.info)
+                  : () => ctrl.exportActiveSession(),
             ),
             GrassBagListTile(
-              title: const Text('导出完整会话归档 (ZIP)', style: TextStyle(fontSize: 14)),
+              title: Text(
+                _exportingSession ? '正在打包会话归档…' : '导出完整会话归档 (ZIP)',
+                style: const TextStyle(fontSize: 14),
+              ),
               subtitle: Text(
-                host.directMode
-                    ? '直连模式暂不支持 ZIP，请安装连接助手或使用 Markdown 导出'
-                    : '打包完整对话、附件与分支记录',
+                state.activeSession == null
+                    ? '发送首条消息后即可导出归档'
+                    : (host.directMode
+                        ? '直连模式暂不支持 ZIP，请安装连接助手或使用 Markdown 导出'
+                        : '打包完整对话、附件与分支记录'),
                 style: TextStyle(fontSize: 11.5, color: t.text3),
               ),
-              showChevron: !host.directMode,
-              onTap: () => unawaited(ctrl.exportActiveSessionZip()),
+              trailing: _exportingSession
+                  ? GrassBagActivityIndicator(radius: 8, color: t.primary)
+                  : null,
+              showChevron: !_exportingSession && !host.directMode && state.activeSession != null,
+              onTap: _exportingSession
+                  ? null
+                  : () async {
+                      if (state.activeSession == null) {
+                        ctrl.showToast('当前为新建空白对话，发送消息后即可导出', tone: ToastTone.info);
+                        return;
+                      }
+                      setState(() => _exportingSession = true);
+                      try {
+                        await ctrl.exportActiveSessionZip();
+                      } finally {
+                        if (mounted) setState(() => _exportingSession = false);
+                      }
+                    },
             ),
             GrassBagListTile(
               title: const Text('在官方网页版中打开', style: TextStyle(fontSize: 14)),

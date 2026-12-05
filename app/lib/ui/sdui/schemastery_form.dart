@@ -671,6 +671,7 @@ class SchemasteryForm extends StatefulWidget {
     this.secretPaths = const [],
     this.submitLabel = '保存配置',
     this.readOnly = false,
+    this.readOnlyMessage,
     this.dynamicOptions = const {},
     this.availableModels = const [],
     this.showJsonToggle = true,
@@ -689,6 +690,7 @@ class SchemasteryForm extends StatefulWidget {
   final List<String> secretPaths;
   final String submitLabel;
   final bool readOnly;
+  final String? readOnlyMessage;
 
   /// Keyed by `'ns.field'` or `'field'` (e.g. `'web.searchProvider'`).
   final Map<String, List<SchemaDynamicOption>> dynamicOptions;
@@ -866,6 +868,17 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     return widget.dynamicOptions[fullKey] ?? widget.dynamicOptions[path.join('.')];
   }
 
+  void _clearBranchErrors(List<String> path) {
+    final prefix = path.join('.');
+    if (prefix.isEmpty) {
+      _fieldErrors.clear();
+      _pendingFieldErrors.clear();
+      return;
+    }
+    _fieldErrors.removeWhere((k, _) => k == prefix || k.startsWith('$prefix.'));
+    _pendingFieldErrors.removeWhere((k, _) => k == prefix || k.startsWith('$prefix.'));
+  }
+
   Future<void> _handleSave() async {
     if (_saving || widget.readOnly) return;
     FocusManager.instance.primaryFocus?.unfocus();
@@ -940,14 +953,14 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (widget.readOnly)
-          const Padding(
-            padding: EdgeInsets.only(bottom: 12),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
             child: GrassBagStatusBanner(
               tone: GrassBagBannerTone.warn,
               icon: CupertinoIcons.lock_fill,
-              message: '当前部署将此配置设为只读，仅支持查看。',
+              message: widget.readOnlyMessage ?? '当前部署将此配置设为只读，仅支持查看。',
               borderRadius: 14,
-              padding: EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
             ),
           ),
 
@@ -998,12 +1011,25 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
           const SizedBox(height: 12),
         ],
 
-        if (_jsonMode || !hasStructured)
-          _buildRawJsonEditor(context)
-        else if (isRootOneOf)
-          ..._buildRootOneOfFields(context, rootVariants)
-        else
-          ..._buildStructuredFields(context, props as Map<String, dynamic>),
+        GrassBagDirectionalTabSwitcher(
+          direction: (_jsonMode || !hasStructured) ? 1 : -1,
+          duration: const Duration(milliseconds: 175),
+          child: KeyedSubtree(
+            key: ValueKey('schema-editor-mode-${_jsonMode || !hasStructured}'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_jsonMode || !hasStructured)
+                  _buildRawJsonEditor(context)
+                else if (isRootOneOf)
+                  ..._buildRootOneOfFields(context, rootVariants)
+                else
+                  ..._buildStructuredFields(context, props as Map<String, dynamic>),
+              ],
+            ),
+          ),
+        ),
 
         if (_saveError != null) ...[
           const SizedBox(height: 12),
@@ -1398,7 +1424,10 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                             strokeWidth: curStr == opt.value ? 1.0 : 0.75,
                           ),
                     child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 160),
+                      duration: GrassBagMotion.duration(
+                        context,
+                        const Duration(milliseconds: 160),
+                      ),
                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                       decoration: ShapeDecoration(
                         color: widget.tier == GrassBagGlassTier.solid
@@ -1827,6 +1856,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                       enabled: !widget.readOnly,
                       onTap: () {
                         if (widget.readOnly || !isAltConst) return;
+                        _clearBranchErrors(path);
                         _writePath(path, buildDefaultValueForSchema(schema));
                       },
                     ),
@@ -1837,6 +1867,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                         enabled: !widget.readOnly,
                         onTap: () {
                           if (widget.readOnly) return;
+                          _clearBranchErrors(path);
                           _writePath(path, c);
                         },
                       ),
@@ -2105,6 +2136,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                         }
                       }
                     }
+                    _clearBranchErrors(path);
                     _writePath(path, nextMap);
                   },
                 ),
@@ -2592,8 +2624,16 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                               label: '删除「${entry.key}」',
                               child: GestureDetector(
                                 behavior: HitTestBehavior.opaque,
-                                onTap: () {
+                                onTap: () async {
                                   HapticFeedback.selectionClick();
+                                  final ok = await showGrassBagConfirmDialog(
+                                    context,
+                                    title: '删除配置项「${entry.key}」？',
+                                    message: '移除后点击底部「保存配置」即生效。',
+                                    confirmLabel: '删除',
+                                    isDestructive: true,
+                                  );
+                                  if (!ok || !mounted) return;
                                   final rawCur = _readRawPath(path);
                                   final next = rawCur is Map
                                       ? Map<String, dynamic>.from(rawCur)
@@ -2787,6 +2827,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
       context,
       title: title,
       subtitle: subtitle ?? '编辑子配置属性',
+      expandable: true,
       onWillDismiss: () async {
         if (!nestedDirty || !context.mounted) return true;
         return showGrassBagConfirmDialog(
@@ -3388,7 +3429,12 @@ class _QuickAddKeyValueInputState extends State<_QuickAddKeyValueInput> {
   void _submit() {
     final k = _kCtrl.text.trim();
     final v = _vCtrl.text.trim();
-    if (k.isEmpty) return;
+    if (k.isEmpty) {
+      if (v.isNotEmpty) {
+        setState(() => _err = '请先输入键名');
+      }
+      return;
+    }
     final err = widget.onAdd(k, v);
     if (err == null) {
       _kCtrl.clear();

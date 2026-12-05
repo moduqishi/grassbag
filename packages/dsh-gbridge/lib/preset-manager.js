@@ -21,11 +21,23 @@ import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, extname, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deflateRawSync } from 'node:zlib';
 
-import { listArchiveFile, readArchiveEntry } from './archive-inspector.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 import { GbridgeError } from './http-util.js';
+
+let _archiveInspectorPromise = null;
+function loadArchiveInspector() {
+  if (!_archiveInspectorPromise) _archiveInspectorPromise = import('./archive-inspector.js');
+  return _archiveInspectorPromise;
+}
+
+let _deflateRawSync = null;
+function getDeflateRawSync() {
+  if (!_deflateRawSync) {
+    _deflateRawSync = createRequire(import.meta.url)('node:zlib').deflateRawSync;
+  }
+  return _deflateRawSync;
+}
 
 const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
 const MAX_ARCHIVE_FILE_BYTES = 4 * 1024 * 1024;
@@ -35,10 +47,20 @@ const PROTECTED_PRESET_IDS = new Set(['standard', 'readonly']);
 
 // Module-level map of live hot-registered preset disposers (for non-HMR runtimes like Android slim mode)
 const livePresetDisposers = new Map();
+const bundledPresetsCache = new Map(); // rootDir -> { ts, items }
+const localBundlesCache = new Map(); // rootDir -> { ts, items }
+const LOCAL_BUNDLES_CACHE_TTL_MS = 10_000;
+
+function invalidateLocalPresetBundlesCache(rootDir = null) {
+  if (rootDir) localBundlesCache.delete(rootDir);
+  else localBundlesCache.clear();
+}
 
 // ---------------- Zero-dependency PKZIP writer ----------------
 
-const CRC32_TABLE = (() => {
+let _crc32Table = null;
+function getCrc32Table() {
+  if (_crc32Table) return _crc32Table;
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
     let c = i;
@@ -47,13 +69,15 @@ const CRC32_TABLE = (() => {
     }
     table[i] = c >>> 0;
   }
+  _crc32Table = table;
   return table;
-})();
+}
 
 function crc32(buf) {
+  const table = getCrc32Table();
   let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
-    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    c = table[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   }
   return (c ^ 0xffffffff) >>> 0;
 }
@@ -85,7 +109,7 @@ export function buildZipBuffer(entries) {
     let method = 0;
     let dataBuf = rawBuf;
     if (rawBuf.length >= 32) {
-      const deflated = deflateRawSync(rawBuf, { level: 6 });
+      const deflated = getDeflateRawSync()(rawBuf, { level: 6 });
       if (deflated.length < rawBuf.length) {
         method = 8;
         dataBuf = deflated;
@@ -349,6 +373,10 @@ async function readBundledPresetDefinition(dir, contentHash, logger = null) {
 export async function listBundledPresets(logger = null) {
   const root = getBundledPresetsDir();
   if (!root || !existsSync(root)) return [];
+  const cached = bundledPresetsCache.get(root);
+  if (cached && (Date.now() - cached.ts) < 60_000) {
+    return cached.items;
+  }
   let dirents = [];
   try {
     dirents = await readdir(root, { withFileTypes: true });
@@ -356,40 +384,42 @@ export async function listBundledPresets(logger = null) {
     logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'readdir bundled presets failed' });
     return [];
   }
-  const result = [];
-  for (const d of dirents) {
-    if (!d.isDirectory()) continue;
-    const dir = join(root, d.name);
-    const pkgPath = join(dir, 'package.json');
-    if (!existsSync(pkgPath)) continue;
-    try {
-      const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
-      const seed = pkg?.grassbagPreset;
-      if (!seed || seed.bundled !== true) continue;
-      const patchRel = String(pkg?.dsh?.bundle?.patch || './cordis.patch.yml').replace(/^\.\//, '');
-      const patchPath = join(dir, patchRel);
-      if (!existsSync(patchPath)) continue;
-      const patchYaml = await readFile(patchPath, 'utf8');
-      const contentHash = sha256OfText(patchYaml);
-      const meta = parsePresetYamlMeta(patchYaml);
-      const id = sanitizePresetId(seed.id || meta.id || d.name);
-      result.push({
-        id,
-        dir,
-        revision: Number.isFinite(Number(seed.bundledRev)) ? Number(seed.bundledRev) : 1,
-        bundleName: String(pkg.name || bundleNameForPresetId(id)),
-        name: String(seed.name || meta.name || id),
-        description: String(seed.description ?? meta.description ?? ''),
-        setAsDefault: seed.setAsDefault === true,
-        origin: String(seed.bundledFrom || d.name),
-        patchYaml,
-        contentHash,
-        definition: await readBundledPresetDefinition(dir, contentHash, logger),
-      });
-    } catch (err) {
-      logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `failed to read bundled preset ${d.name}` });
-    }
-  }
+  const items = await Promise.all(
+    dirents.filter((d) => d.isDirectory()).map(async (d) => {
+      const dir = join(root, d.name);
+      const pkgPath = join(dir, 'package.json');
+      try {
+        const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+        const seed = pkg?.grassbagPreset;
+        if (!seed || seed.bundled !== true) return null;
+        const patchRel = String(pkg?.dsh?.bundle?.patch || './cordis.patch.yml').replace(/^\.\//, '');
+        const patchPath = join(dir, patchRel);
+        const patchYaml = await readFile(patchPath, 'utf8');
+        const contentHash = sha256OfText(patchYaml);
+        const meta = parsePresetYamlMeta(patchYaml);
+        const id = sanitizePresetId(seed.id || meta.id || d.name);
+        return {
+          id,
+          dir,
+          revision: Number.isFinite(Number(seed.bundledRev)) ? Number(seed.bundledRev) : 1,
+          bundleName: String(pkg.name || bundleNameForPresetId(id)),
+          name: String(seed.name || meta.name || id),
+          description: String(seed.description ?? meta.description ?? ''),
+          setAsDefault: seed.setAsDefault === true,
+          origin: String(seed.bundledFrom || d.name),
+          patchYaml,
+          contentHash,
+          definition: await readBundledPresetDefinition(dir, contentHash, logger),
+        };
+      } catch (err) {
+        if (err?.code === 'ENOENT') return null;
+        logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `failed to read bundled preset ${d.name}` });
+        return null;
+      }
+    }),
+  );
+  const result = items.filter(Boolean);
+  bundledPresetsCache.set(root, { ts: Date.now(), items: result });
   return result;
 }
 
@@ -524,8 +554,55 @@ async function seedBundledPresets({ ctx, gateway = null, hub = null, peer = null
       continue;
     }
 
-    // install / upgrade / adopt all go through the full materialize pipeline so the preset is
-    // written to disk, live-registered, and (when needed) installed via `pluginManager/installBundle`.
+    // Zero-write fast-path for already-seeded bundled presets: avoid destructive `rm -rf` + copy
+    // and avoid emitting spurious `presets.changed` events on every warm boot!
+    if (
+      plan.action === 'adopt' &&
+      local?.grassbagPreset?.bundled === true &&
+      local.grassbagPreset.contentHash === bundled.contentHash &&
+      Number(local.grassbagPreset.bundledRev || 0) === bundled.revision
+    ) {
+      try {
+        let liveVisible = livePresetDisposers.has(bundled.id);
+        let restartRequired = false;
+        if (!liveVisible) {
+          const liveReg = await registerLocalPresetLive(ctx, bundled.id, local.rawPatchYaml, logger, bundled.definition);
+          liveVisible = Boolean(liveReg.registered || liveReg.alreadyRegisteredByBundle);
+          restartRequired = !liveVisible && Boolean(liveReg.alreadyRegisteredByBundle);
+        }
+        const prev = stateEntry || {};
+        if (
+          prev.revision !== bundled.revision ||
+          prev.hash !== bundled.contentHash ||
+          prev.state !== 'adopted' ||
+          prev.liveVisible !== liveVisible ||
+          prev.removedAt != null
+        ) {
+          state.presets[bundled.id] = {
+            ...prev,
+            revision: bundled.revision,
+            hash: bundled.contentHash,
+            state: 'adopted',
+            name: bundled.name,
+            appliedAt: prev.appliedAt || new Date().toISOString(),
+            removedAt: null,
+            removedRev: null,
+            liveVisible,
+            pendingRestart: restartRequired,
+            bundleName: local.bundleName || bundled.bundleName,
+          };
+          stateDirty = true;
+        }
+        summary.adopted.push(bundled.id);
+        if (!liveVisible && !gateway) summary.incomplete = true;
+        continue;
+      } catch (err) {
+        logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: `fast adopt fallback for ${bundled.id}` });
+      }
+    }
+
+    // install / upgrade / un-adopted legacy adopt go through the full materialize pipeline so the
+    // preset is written to disk, live-registered, and (when needed) installed via `pluginManager/installBundle`.
     try {
       const result = await materializeAndInstallPreset({
         ctx,
@@ -790,6 +867,8 @@ export async function disposeAllLiveLocalPresets() {
   bundledPresetsSeedPromise = null;
   hostLoaderSettled = false;
   hostLoaderSettledPromise = null;
+  bundledPresetsCache.clear();
+  localBundlesCache.clear();
   for (const id of ids) {
     await unregisterLocalPresetLive(id);
   }
@@ -837,7 +916,16 @@ export async function ensureHostLoaderSettled(ctx, { timeoutMs = 4000, logger = 
  */
 export async function ensurePresetsReady({ ctx, gateway = null, hub = null, peer = null, logger = null } = {}) {
   const log = logger ?? ctx?.logger ?? null;
+  if (hostLoaderSettled && bundledPresetsSeeded && liveLocalPresetsSynced) return;
+  // Overlap immutable bundled-preset + local-preset disk reads with DSH root loader settle.
+  const prewarmDisk = (!bundledPresetsSeeded || !liveLocalPresetsSynced) && ctx
+    ? Promise.all([
+        listBundledPresets(log).catch(() => []),
+        scanLocalPresetBundles(getPresetsRoot(ctx), log).catch(() => []),
+      ])
+    : null;
   await ensureHostLoaderSettled(ctx, { logger: log });
+  if (prewarmDisk) await prewarmDisk;
   await ensureBundledPresetsSeeded({ ctx, gateway, hub, peer, logger: log }).catch((err) => {
     logSuppressed(log, 'preset-manager', err, { level: 'debug', detail: 'ensurePresetsReady bundled seeding failed' });
   });
@@ -1672,46 +1760,61 @@ async function readBasePresetYaml(gateway, peer, basePresetId = 'standard', logg
   return null;
 }
 
-async function scanLocalPresetBundles(rootDir, logger = null) {
-  const result = [];
-  if (!existsSync(rootDir)) return result;
+async function scanLocalPresetBundles(rootDir, logger = null, { fresh = false } = {}) {
+  if (!fresh) {
+    const cached = localBundlesCache.get(rootDir);
+    if (cached && (Date.now() - cached.ts) < LOCAL_BUNDLES_CACHE_TTL_MS) {
+      return cached.items;
+    }
+  }
   let dirents = [];
   try {
     dirents = await readdir(rootDir, { withFileTypes: true });
   } catch (err) {
-    logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'readdir grassbag-presets failed' });
-    return result;
-  }
-  for (const d of dirents) {
-    if (!d.isDirectory()) continue;
-    const dir = join(rootDir, d.name);
-    const pkgPath = join(dir, 'package.json');
-    if (!existsSync(pkgPath)) continue;
-    try {
-      const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
-      const patchRel = pkg?.dsh?.bundle?.patch || './cordis.patch.yml';
-      const patchPath = join(dir, patchRel.replace(/^\.\//, ''));
-      const patchYaml = existsSync(patchPath) ? await readFile(patchPath, 'utf8') : '';
-      const meta = parsePresetYamlMeta(patchYaml);
-      const id = sanitizePresetId(pkg?.grassbagPreset?.id || meta.id || d.name);
-      result.push({
-        id,
-        dir,
-        bundleName: String(pkg.name || bundleNameForPresetId(id)),
-        version: String(pkg.version || '1.0.0'),
-        name: meta.name || pkg?.grassbagPreset?.name || id,
-        description: meta.description || pkg.description || '',
-        order: meta.order,
-        personaPrefix: meta.personaPrefix,
-        personaSuffix: meta.personaSuffix,
-        plugins: meta.plugins,
-        rawPatchYaml: patchYaml,
-        grassbagPreset: pkg.grassbagPreset || { id, managedBy: 'grassbag' },
-      });
-    } catch (err) {
-      logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `failed to read local preset ${d.name}` });
+    if (err?.code !== 'ENOENT') {
+      logSuppressed(logger, 'preset-manager', err, { level: 'debug', detail: 'readdir grassbag-presets failed' });
     }
+    return [];
   }
+  const items = await Promise.all(
+    dirents.filter((d) => d.isDirectory()).map(async (d) => {
+      const dir = join(rootDir, d.name);
+      const pkgPath = join(dir, 'package.json');
+      try {
+        const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
+        const patchRel = pkg?.dsh?.bundle?.patch || './cordis.patch.yml';
+        const patchPath = join(dir, patchRel.replace(/^\.\//, ''));
+        let patchYaml = '';
+        try {
+          patchYaml = await readFile(patchPath, 'utf8');
+        } catch (patchErr) {
+          if (patchErr?.code !== 'ENOENT') throw patchErr;
+        }
+        const meta = parsePresetYamlMeta(patchYaml);
+        const id = sanitizePresetId(pkg?.grassbagPreset?.id || meta.id || d.name);
+        return {
+          id,
+          dir,
+          bundleName: String(pkg.name || bundleNameForPresetId(id)),
+          version: String(pkg.version || '1.0.0'),
+          name: meta.name || pkg?.grassbagPreset?.name || id,
+          description: meta.description || pkg.description || '',
+          order: meta.order,
+          personaPrefix: meta.personaPrefix,
+          personaSuffix: meta.personaSuffix,
+          plugins: meta.plugins,
+          rawPatchYaml: patchYaml,
+          grassbagPreset: pkg.grassbagPreset || { id, managedBy: 'grassbag' },
+        };
+      } catch (err) {
+        if (err?.code === 'ENOENT') return null;
+        logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `failed to read local preset ${d.name}` });
+        return null;
+      }
+    }),
+  );
+  const result = items.filter(Boolean);
+  localBundlesCache.set(rootDir, { ts: Date.now(), items: result });
   return result;
 }
 
@@ -1817,6 +1920,7 @@ async function materializeAndInstallPreset({
   } finally {
     await rm(stagingDir, { recursive: true, force: true }).catch(ignoreCleanupError);
   }
+  invalidateLocalPresetBundlesCache(rootDir);
 
   // 1) Fast, offline, zero-restart live registration via Cordis `agentPresets.register`
   const effectiveBundleName = bundleName || bundleNameForPresetId(presetId);
@@ -2000,6 +2104,7 @@ export async function importPresetPackage({ ctx, gateway, hub, peer, body }) {
     const archivePath = join(tmpDir, `upload${archiveExt}`);
     try {
       await writeFile(archivePath, rawBuffer);
+      const { listArchiveFile, readArchiveEntry } = await loadArchiveInspector();
       const listing = await listArchiveFile(archivePath, { maxEntries: 500 });
       const fileEntries = (listing.entries || []).filter(
         (e) => !e.isDir && !e.path.startsWith('__MACOSX/') && !basename(e.path).startsWith('._'),
@@ -2291,10 +2396,16 @@ function parseJsonPresetObject(jsonText, fallbackStem) {
 
 export async function listPresetsEnriched({ ctx, gateway, peer }) {
   const logger = ctx?.logger;
+  const coalesced = (key, fn) =>
+    typeof gateway?.callCoalesced === 'function' ? gateway.callCoalesced(key, fn) : fn();
   const [liveRes, localBundles, bundlesRes, settingsRes] = await Promise.allSettled([
-    gateway?.has?.('agentPresets/list') ? gateway.call('agentPresets/list', {}, { peer }) : { presets: [] },
+    gateway?.has?.('agentPresets/list')
+      ? coalesced('agentPresets/list', () => gateway.call('agentPresets/list', {}, { peer }))
+      : { presets: [] },
     scanLocalPresetBundles(getPresetsRoot(ctx), logger),
-    gateway?.has?.('pluginManager/listBundles') ? gateway.call('pluginManager/listBundles', {}, { peer }) : [],
+    gateway?.has?.('pluginManager/listBundles')
+      ? coalesced('pluginManager/listBundles', () => gateway.call('pluginManager/listBundles', {}, { peer }))
+      : [],
     gateway?.has?.('settings/read') ? gateway.call('settings/read', { ns: 'agent-preset-registry' }, { peer }) : null,
   ]);
 
@@ -2641,6 +2752,7 @@ export async function deleteLocalPreset({ ctx, gateway, hub, peer, presetId }) {
 
   if (local?.dir) {
     await rm(local.dir, { recursive: true, force: true }).catch(ignoreCleanupError);
+    invalidateLocalPresetBundlesCache(getPresetsRoot(ctx));
   }
 
   // If this preset ships with GrassBag, remember the user removed it so boot seeding does not

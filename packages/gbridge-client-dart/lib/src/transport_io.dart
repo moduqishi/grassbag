@@ -30,6 +30,7 @@ class GbridgeHttpTransport {
   late HttpClient _client;
   String? _cookieHeader;
   Future<bool>? _authExchangeFuture;
+  bool _authExchangeAttempted = false;
   bool _closed = false;
 
   String? get cookieHeader => _cookieHeader;
@@ -48,6 +49,7 @@ class GbridgeHttpTransport {
   void setCookieHeader(String? cookie) {
     final trimmed = cookie?.trim();
     _cookieHeader = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+    _authExchangeAttempted = false;
     if (_cookieHeader != null) {
       onCookieUpdated?.call(_cookieHeader!);
     }
@@ -58,7 +60,13 @@ class GbridgeHttpTransport {
     bool allowBadCertificates = false,
   }) {
     final client = HttpClient();
-    client.idleTimeout = const Duration(seconds: 30);
+    // Keep client idle timeout strictly below stock Node.js's 5s default `keepAliveTimeout`
+    // so pooled sockets close cleanly from the client side instead of racing server EOF!
+    client.idleTimeout = const Duration(seconds: 4);
+    client.connectionTimeout = endpoint.isUnixSocket
+        ? const Duration(seconds: 5)
+        : const Duration(seconds: 12);
+    client.maxConnectionsPerHost = endpoint.isUnixSocket ? 8 : 6;
     final baseUri = endpoint.baseUri;
     if (allowBadCertificates && !endpoint.isUnixSocket && baseUri != null) {
       final targetHost = baseUri.host.toLowerCase();
@@ -69,6 +77,8 @@ class GbridgeHttpTransport {
           host.toLowerCase() == targetHost && port == targetPort;
     }
     if (endpoint.isUnixSocket) {
+      // Never route Unix Domain Socket `http://localhost/...` traffic through env HTTP_PROXY!
+      client.findProxy = (_) => 'DIRECT';
       final addr = InternetAddress(
         endpoint.unixSocketPath!,
         type: InternetAddressType.unix,
@@ -150,6 +160,9 @@ class GbridgeHttpTransport {
       }
 
       _lastAuthErrorCode = null;
+      if (tokenOverride == null) {
+        _authExchangeAttempted = true;
+      }
       final pairCode = endpoint.pairCode?.trim();
       final rootQuery = <String, String>{
         'token': token,
@@ -215,6 +228,7 @@ class GbridgeHttpTransport {
     }
     final next = kept.join('; ');
     _cookieHeader = next.isEmpty ? null : next;
+    _authExchangeAttempted = false;
     onCookieUpdated?.call(next);
   }
 
@@ -254,6 +268,41 @@ class GbridgeHttpTransport {
           return;
         }
         if (!completer.isCompleted) completer.complete(req);
+      },
+      onError: (Object err, StackTrace st) {
+        timer.cancel();
+        if (!completer.isCompleted) completer.completeError(err, st);
+      },
+    );
+    return completer.future;
+  }
+
+  Future<HttpClientResponse> _closeRequestWithTimeout(HttpClientRequest req, Duration budget) {
+    final completer = Completer<HttpClientResponse>();
+    var timedOut = false;
+    final effectiveBudget = budget > const Duration(milliseconds: 250)
+        ? budget
+        : const Duration(milliseconds: 250);
+    final timer = Timer(effectiveBudget, () {
+      timedOut = true;
+      try {
+        req.abort();
+      } catch (_) {}
+      if (!completer.isCompleted) {
+        completer.completeError(TimeoutException('HTTP response headers timed out', effectiveBudget));
+      }
+    });
+    req.close().then(
+      (res) {
+        timer.cancel();
+        if (timedOut || _closed) {
+          // Cancel any late response stream so the socket never leaks back into limbo!
+          try {
+            unawaited(res.listen((_) {}).cancel().catchError((_) {}));
+          } catch (_) {}
+          return;
+        }
+        if (!completer.isCompleted) completer.complete(res);
       },
       onError: (Object err, StackTrace st) {
         timer.cancel();
@@ -319,24 +368,29 @@ class GbridgeHttpTransport {
   Future<String?> probeDshSseVersion({Duration timeout = const Duration(seconds: 4)}) async {
     if (_closed || endpoint.isUnixSocket) return null;
     HttpClientRequest? req;
+    final deadline = DateTime.now().add(timeout);
+    Duration rem() {
+      final d = deadline.difference(DateTime.now());
+      return d > const Duration(milliseconds: 200) ? d : const Duration(milliseconds: 200);
+    }
     try {
       final uri = endpoint.resolveHttpUri('/plugins/events');
-      req = await _openUrlWithTimeout('GET', uri, timeout);
+      req = await _openUrlWithTimeout('GET', uri, rem());
       req.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
-      final res = await req.close().timeout(timeout);
+      final res = await _closeRequestWithTimeout(req, rem());
       if (res.statusCode != 200) {
-        unawaited(res.drain<void>().catchError((_) {}));
+        unawaited(_drainResponseWithTimeout(res, const Duration(milliseconds: 500)).catchError((_) {}));
         return null;
       }
       final ct = (res.headers.contentType?.mimeType ?? '').toLowerCase();
       if (!ct.contains('event-stream')) {
-        unawaited(res.drain<void>().catchError((_) {}));
+        unawaited(_drainResponseWithTimeout(res, const Duration(milliseconds: 500)).catchError((_) {}));
         return null;
       }
       final completer = Completer<String?>();
       final buf = StringBuffer();
       late StreamSubscription<String> sub;
-      final timer = Timer(timeout, () {
+      final timer = Timer(rem(), () {
         if (!completer.isCompleted) completer.complete('dsh');
         unawaited(sub.cancel().catchError((_) {}));
       });
@@ -490,6 +544,21 @@ class GbridgeHttpTransport {
     return addedLiveCookie;
   }
 
+  int _computeReloadWaitMs(int reloadRetryAttempt, String? retryAfter) {
+    final delaysMs = endpoint.isUnixSocket
+        ? const <int>[100, 220, 420, 750, 1200]
+        : const <int>[220, 450, 800, 1300];
+    final base = delaysMs[reloadRetryAttempt.clamp(0, delaysMs.length - 1)];
+    final retryAfterSec = int.tryParse(retryAfter ?? '');
+    // Keep progressive backoff on UDS so `Retry-After: 1` doesn't defeat fast initial retries,
+    // and add +/- 20% jitter to avoid thundering-herd retries across concurrent requests.
+    final raw = (retryAfterSec != null && retryAfterSec > 0 && !endpoint.isUnixSocket)
+        ? math.max(base, (retryAfterSec * 1000).clamp(200, 1500))
+        : base;
+    final jitter = 0.8 + GbridgeStreamClient._jitterRng.nextDouble() * 0.4;
+    return (raw * jitter).round().clamp(80, 2000);
+  }
+
   Future<Map<String, dynamic>> requestJson(
     String method,
     String path, {
@@ -500,25 +569,22 @@ class GbridgeHttpTransport {
   }) async {
     final usedCookie = _cookieHeader;
     final res = await _send(method, path, query: query, jsonBody: body);
-    if (_shouldRetry503(res, method) && reloadRetryAttempt < 4) {
+    final maxReloadAttempts = endpoint.isUnixSocket ? 5 : 4;
+    if (_shouldRetry503(res, method) && reloadRetryAttempt < maxReloadAttempts) {
       // Absorb transient post-boot Cordis profile hot-reloads (`503 gbridge/reloading`)
       // without failing initial model/session/workspace hydration!
-      final retryAfterSec = int.tryParse(res.retryAfter ?? '');
-      const delaysMs = <int>[220, 420, 700, 1100];
-      final waitMs = retryAfterSec != null && retryAfterSec > 0
-          ? (retryAfterSec * 1000).clamp(200, 1500)
-          : delaysMs[reloadRetryAttempt];
-      await Future<void>.delayed(Duration(milliseconds: waitMs));
-      if (!_closed) {
-        return requestJson(
-          method,
-          path,
-          query: query,
-          body: body,
-          retryAuth: retryAuth,
-          reloadRetryAttempt: reloadRetryAttempt + 1,
-        );
+      await Future<void>.delayed(Duration(milliseconds: _computeReloadWaitMs(reloadRetryAttempt, res.retryAfter)));
+      if (_closed) {
+        throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
       }
+      return requestJson(
+        method,
+        path,
+        query: query,
+        body: body,
+        retryAuth: retryAuth,
+        reloadRetryAttempt: reloadRetryAttempt + 1,
+      );
     }
     if (res.statusCode == 401 && retryAuth && !endpoint.isUnixSocket && (endpoint.token?.isNotEmpty ?? false)) {
       if (_cookieHeader != null && _cookieHeader != usedCookie) {
@@ -568,26 +634,26 @@ class GbridgeHttpTransport {
       rawBody: bodyBytes,
       contentType: contentType,
     );
-    if (_shouldRetry503(res, method) && reloadRetryAttempt < 4) {
-      final retryAfterSec = int.tryParse(res.retryAfter ?? '');
-      const delaysMs = <int>[220, 420, 700, 1100];
-      final waitMs = retryAfterSec != null && retryAfterSec > 0
-          ? (retryAfterSec * 1000).clamp(200, 1500)
-          : delaysMs[reloadRetryAttempt];
-      await Future<void>.delayed(Duration(milliseconds: waitMs));
-      if (!_closed) {
-        return requestBytes(
-          method,
-          path,
-          query: query,
-          bodyBytes: bodyBytes,
-          contentType: contentType,
-          retryAuth: retryAuth,
-          reloadRetryAttempt: reloadRetryAttempt + 1,
-        );
+    final maxReloadAttempts = endpoint.isUnixSocket ? 5 : 4;
+    if (_shouldRetry503(res, method) && reloadRetryAttempt < maxReloadAttempts) {
+      await Future<void>.delayed(Duration(milliseconds: _computeReloadWaitMs(reloadRetryAttempt, res.retryAfter)));
+      if (_closed) {
+        throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
       }
+      return requestBytes(
+        method,
+        path,
+        query: query,
+        bodyBytes: bodyBytes,
+        contentType: contentType,
+        retryAuth: retryAuth,
+        reloadRetryAttempt: reloadRetryAttempt + 1,
+      );
     }
-    if (res.statusCode == 401 && retryAuth && !endpoint.isUnixSocket && (endpoint.token?.isNotEmpty ?? false)) {
+    if ((res.statusCode == 401 || (res.statusCode >= 300 && res.statusCode < 400)) &&
+        retryAuth &&
+        !endpoint.isUnixSocket &&
+        (endpoint.token?.isNotEmpty ?? false)) {
       if (_cookieHeader != null && _cookieHeader != usedCookie) {
         return requestBytes(
           method,
@@ -615,6 +681,13 @@ class GbridgeHttpTransport {
         evictDshAuthCookies();
       }
     }
+    if (res.statusCode >= 300 && res.statusCode < 400) {
+      throw GbridgeException(
+        status: res.statusCode,
+        code: 'gbridge/html_response',
+        message: '目标重定向至登录认证页 (HTTP ${res.statusCode})',
+      );
+    }
     if (res.statusCode >= 400) {
       _throwResponseError(res);
     }
@@ -622,22 +695,26 @@ class GbridgeHttpTransport {
   }
 
   /// Lightweight probe run only after a WebSocket upgrade fails with 302/redirect or
-  /// "was not upgraded to websocket", distinguishing reverse-proxy SSO login walls
-  /// (Cloudflare Access / Authelia / 401 / 403) from transient 502/503 restarts.
+  /// an unknown non-101 status, distinguishing reverse-proxy SSO login walls
+  /// (Cloudflare Access / Authelia / 401 / 403) from transient 502/503/504 restarts.
   Future<bool> _probeWsUpgradeAuthRedirect(String wsPath) async {
     if (_closed || endpoint.isUnixSocket) return false;
     HttpClientRequest? req;
+    final deadline = DateTime.now().add(const Duration(seconds: 4));
+    Duration rem() {
+      final d = deadline.difference(DateTime.now());
+      return d > const Duration(milliseconds: 200) ? d : const Duration(milliseconds: 200);
+    }
     try {
       final probeUri = endpoint.resolveHttpUri(wsPath);
-      const budget = Duration(seconds: 4);
-      req = await _openUrlWithTimeout('GET', probeUri, budget);
+      req = await _openUrlWithTimeout('GET', probeUri, rem());
       req.followRedirects = false;
       buildAuthHeaders().forEach(req.headers.set);
-      final res = await req.close().timeout(budget);
+      final res = await _closeRequestWithTimeout(req, rem());
       final status = res.statusCode;
       final location = (res.headers.value(HttpHeaders.locationHeader) ?? '').toLowerCase();
       final ct = (res.headers.contentType?.mimeType ?? '').toLowerCase();
-      unawaited(res.drain<void>().catchError((_) {}));
+      unawaited(_drainResponseWithTimeout(res, const Duration(milliseconds: 500)).catchError((_) {}));
       if (status == 401 || status == 403) return true;
       if (status == 302 || status == 303 || status == 307 || status == 308) {
         return location.isNotEmpty;
@@ -654,8 +731,26 @@ class GbridgeHttpTransport {
     }
   }
 
+  static bool _isTransientWsHttpStatus(int? status) =>
+      status == 408 ||
+      status == 429 ||
+      status == 500 ||
+      status == 502 ||
+      status == 503 ||
+      status == 504 ||
+      status == 404 ||
+      status == 426;
+
   Future<WebSocket> openWebSocket(String path) async {
-    if (!endpoint.isUnixSocket && (_cookieHeader == null || _cookieHeader!.isEmpty) && (endpoint.token?.isNotEmpty ?? false)) {
+    // `/gbridge/v1/stream` accepts `Authorization: Bearer` directly on WS upgrade, avoiding a
+    // blocking cookie-exchange round-trip! For stock DSH `/api/remote.mux`, exchange at most once
+    // upfront when no cookie is cached yet (401/302 fallback still retries below if needed).
+    final isGbridgeWs = path.startsWith('/gbridge/');
+    if (!endpoint.isUnixSocket &&
+        !isGbridgeWs &&
+        !_authExchangeAttempted &&
+        (_cookieHeader == null || _cookieHeader!.isEmpty) &&
+        (endpoint.token?.isNotEmpty ?? false)) {
       await exchangeAuthToken();
     }
     final wsUri = endpoint.resolveWsUri(path);
@@ -664,13 +759,17 @@ class GbridgeHttpTransport {
       return await _connectWsWithTimeout(wsUri, buildAuthHeaders(), timeout);
     } on WebSocketException catch (e) {
       WebSocketException lastWsErr = e;
-      final initialMsgLower = e.message.toLowerCase();
-      final isLikelyWsAuthFailure = initialMsgLower.contains('http status code: 401') ||
-          initialMsgLower.contains('http status code: 403') ||
-          initialMsgLower.contains('http status code: 302') ||
-          initialMsgLower.contains('http status code: 303') ||
-          usedCookie == null ||
-          usedCookie.isEmpty;
+      // Dart's `WebSocketException.httpStatusCode` carries the exact HTTP status (NEVER inside `e.message`!).
+      final initialStatus = e.httpStatusCode;
+      final isTransientInitial = _isTransientWsHttpStatus(initialStatus);
+      final isLikelyWsAuthFailure = !isTransientInitial &&
+          (initialStatus == 401 ||
+              initialStatus == 403 ||
+              initialStatus == 302 ||
+              initialStatus == 303 ||
+              initialStatus == 307 ||
+              initialStatus == 308 ||
+              (initialStatus == null && (usedCookie == null || usedCookie.isEmpty)));
       if (!endpoint.isUnixSocket &&
           isLikelyWsAuthFailure &&
           (endpoint.token?.isNotEmpty ?? false)) {
@@ -685,13 +784,17 @@ class GbridgeHttpTransport {
           evictDshAuthCookies();
         }
       }
-      final msgLower = lastWsErr.message.toLowerCase();
+      final lastStatus = lastWsErr.httpStatusCode;
+      // NEVER probe redirect/HTML auth walls on transient 502/503/504/500/429 server restarts!
       if (!endpoint.isUnixSocket &&
-          (msgLower.contains('http status code: 302') ||
-              msgLower.contains('http status code: 303') ||
-              msgLower.contains('http status code: 307') ||
-              msgLower.contains('http status code: 308') ||
-              msgLower.contains('was not upgraded to websocket'))) {
+          !_isTransientWsHttpStatus(lastStatus) &&
+          (lastStatus == 301 ||
+              lastStatus == 302 ||
+              lastStatus == 303 ||
+              lastStatus == 307 ||
+              lastStatus == 308 ||
+              lastStatus == 200 ||
+              lastStatus == null)) {
         final authRequired = await _probeWsUpgradeAuthRedirect(path);
         if (authRequired) {
           throw const GbridgeException(
@@ -754,6 +857,22 @@ class GbridgeHttpTransport {
     return completer.future;
   }
 
+  static bool _isRetryableStaleSocketError(Object err) {
+    if (err is HttpException) {
+      final lower = err.message.toLowerCase();
+      return lower.contains('connection closed before full header') ||
+          lower.contains('connection closed while receiving data') ||
+          lower.contains('connection reset');
+    }
+    if (err is SocketException) {
+      final lower = '${err.message} ${err.osError?.message ?? ''}'.toLowerCase();
+      return lower.contains('broken pipe') ||
+          lower.contains('connection reset') ||
+          lower.contains('software caused connection abort');
+    }
+    return false;
+  }
+
   Future<_RawHttpResponse> _send(
     String method,
     String path, {
@@ -761,6 +880,7 @@ class GbridgeHttpTransport {
     Object? jsonBody,
     Uint8List? rawBody,
     String? contentType,
+    bool forceFreshConnection = false,
   }) async {
     if (_closed) {
       throw const GbridgeException(
@@ -769,11 +889,17 @@ class GbridgeHttpTransport {
         message: 'transport is closed',
       );
     }
+    final upperMethod = method.toUpperCase();
+    final isIdempotent = upperMethod == 'GET' || upperMethod == 'HEAD' || upperMethod == 'OPTIONS';
     final uri = endpoint.resolveHttpUri(path, query);
     final deadline = DateTime.now().add(timeout);
     final req = await _openUrlWithTimeout(method, uri, timeout);
     try {
       req.followRedirects = false;
+      if (forceFreshConnection) {
+        req.persistentConnection = false;
+        req.headers.set(HttpHeaders.connectionHeader, 'close');
+      }
       req.headers.set(HttpHeaders.acceptHeader, 'application/json, application/octet-stream');
       for (final entry in buildAuthHeaders().entries) {
         req.headers.set(entry.key, entry.value);
@@ -794,7 +920,10 @@ class GbridgeHttpTransport {
       }
 
       final remClose = deadline.difference(DateTime.now());
-      final res = await req.close().timeout(remClose > Duration.zero ? remClose : const Duration(milliseconds: 500));
+      final res = await _closeRequestWithTimeout(
+        req,
+        remClose > Duration.zero ? remClose : const Duration(milliseconds: 500),
+      );
       _captureCookies(_safeCookies(res), res.headers[HttpHeaders.setCookieHeader]);
       final remRead = deadline.difference(DateTime.now());
       final bytes = await _readResponseBytes(
@@ -807,10 +936,23 @@ class GbridgeHttpTransport {
         bytes: bytes,
         retryAfter: res.headers.value(HttpHeaders.retryAfterHeader),
       );
-    } catch (_) {
+    } catch (err) {
       try {
         req.abort();
       } catch (_) {}
+      // Transparently retry ONCE on a fresh non-pooled socket when an idempotent read hits a
+      // closing server keep-alive socket (EPIPE / ECONNRESET / Connection closed before header)!
+      if (isIdempotent && !forceFreshConnection && !_closed && _isRetryableStaleSocketError(err)) {
+        return _send(
+          method,
+          path,
+          query: query,
+          jsonBody: jsonBody,
+          rawBody: rawBody,
+          contentType: contentType,
+          forceFreshConnection: true,
+        );
+      }
       rethrow;
     }
   }
@@ -947,11 +1089,18 @@ class _IoRawWebSocket implements GbridgeRawWebSocket {
 
   @override
   Future<void> close([int? code, String? reason]) async {
-    await _sub?.cancel();
-    _sub = null;
     try {
-      await _ws.close(code ?? WebSocketStatus.normalClosure, reason ?? 'closed');
+      _ws.pingInterval = null;
     } catch (_) {}
+    try {
+      await _ws
+          .close(code ?? WebSocketStatus.normalClosure, reason ?? 'closed')
+          .timeout(const Duration(milliseconds: 300), onTimeout: () => null);
+    } catch (_) {}
+    try {
+      await _sub?.cancel().timeout(const Duration(milliseconds: 150), onTimeout: () {});
+    } catch (_) {}
+    _sub = null;
     if (!_messages.isClosed) await _messages.close();
     if (!_done.isCompleted) _done.complete();
   }
@@ -1002,17 +1151,23 @@ class GbridgeStreamClient {
   Timer? _heartbeatTimer;
   Timer? _pongTimeoutTimer;
   Completer<bool>? _livenessProbe;
+  String? _livenessProbeId;
+  bool _livenessProbeRequirePong = false;
 
   ConnectionPhase _phase = ConnectionPhase.disconnected;
+  WelcomeInfo? _lastWelcome;
   String? _lastBootId;
   int _lastSeq = 0;
   int _lastAckedSeq = 0;
+  int _pendingReplayRemaining = 0;
+  int _pendingReplayTargetSeq = 0;
   int _reconnectAttempt = 0;
   int _connEpoch = 0;
   int _lastInboundAtMs = 0;
   int _missedHeartbeats = 0;
   bool _disposed = false;
   bool _manualDisconnect = false;
+  bool _pendingImmediateReconnect = false;
   Completer<WelcomeInfo>? _pendingWelcome;
 
   VanillaDshMuxEngine? _vanillaMux;
@@ -1040,6 +1195,8 @@ class GbridgeStreamClient {
       });
       _muxPhasesSub = engine.phases.listen(_setPhase);
       _muxWelcomesSub = engine.welcomes.listen((w) {
+        _lastWelcome = w;
+        _lastBootId = w.bootId;
         if (!_welcomeController.isClosed) _welcomeController.add(w);
       });
     }
@@ -1049,6 +1206,7 @@ class GbridgeStreamClient {
   Stream<ConnectionPhase> get phases => _phaseController.stream;
   Stream<WelcomeInfo> get welcomes => _welcomeController.stream;
   ConnectionPhase get phase => _phase;
+  WelcomeInfo? get lastWelcome => _lastWelcome;
   String? get lastBootId => _lastBootId;
   int get lastSeq => _lastSeq;
   Set<String> get subscribedChannels => Set.unmodifiable(_channels);
@@ -1060,12 +1218,17 @@ class GbridgeStreamClient {
     _pongTimeoutTimer = null;
     final probe = _livenessProbe;
     _livenessProbe = null;
+    _livenessProbeId = null;
+    _livenessProbeRequirePong = false;
     if (probe != null && !probe.isCompleted) probe.complete(false);
     _wsSub?.cancel();
     _wsSub = null;
     final old = _ws;
     _ws = null;
     if (old != null) {
+      try {
+        old.pingInterval = null;
+      } catch (_) {}
       unawaited(old.close().catchError((_) {}));
     }
   }
@@ -1153,22 +1316,30 @@ class GbridgeStreamClient {
         _connEpoch++;
         _pendingWelcome = null;
         _closeCurrentSocket();
+        final wsStatus = err is WebSocketException ? err.httpStatusCode : null;
         final errText = err.toString().toLowerCase();
         final isAuthRejected = (err is GbridgeException && (err.status == 401 || err.status == 403)) ||
-            errText.contains('http status code: 401') ||
-            errText.contains('http status code: 403') ||
-            errText.contains('401') && errText.contains('websocket') ||
-            errText.contains('403') && errText.contains('websocket') ||
-            errText.contains('unauthorized') ||
-            errText.contains('forbidden');
+            (wsStatus == 401 || wsStatus == 403) ||
+            (wsStatus == null &&
+                (RegExp(r'http status code:\s*(401|403)\b').hasMatch(errText) ||
+                    errText.contains('unauthorized') ||
+                    errText.contains('forbidden')));
         if (isAuthRejected) {
+          _pendingImmediateReconnect = false;
           _setPhase(ConnectionPhase.needsAuth);
         } else {
           final willReconnect = autoReconnect && !_manualDisconnect && !_disposed;
           if (willReconnect) {
             _setPhase(ConnectionPhase.reconnecting);
-            if (_reconnectTimer == null) _scheduleReconnect();
+            if (_pendingImmediateReconnect) {
+              _pendingImmediateReconnect = false;
+              _reconnectAttempt = 0;
+              _scheduleReconnect(immediate: true);
+            } else if (_reconnectTimer == null) {
+              _scheduleReconnect();
+            }
           } else {
+            _pendingImmediateReconnect = false;
             _setPhase(ConnectionPhase.error);
           }
         }
@@ -1239,7 +1410,12 @@ class GbridgeStreamClient {
       return;
     }
     if (_disposed || _manualDisconnect) return;
-    if (_activeConnects > 0) return;
+    if (_activeConnects > 0) {
+      // Remember that the caller wants an immediate retry if the in-flight connect aborts
+      // (e.g. right after `resetConnectionPool()` on Android Wi-Fi <-> 5G handoff!).
+      _pendingImmediateReconnect = true;
+      return;
+    }
     if (_phase == ConnectionPhase.connected && _ws != null) {
       unawaited(checkLiveness());
       return;
@@ -1248,6 +1424,7 @@ class GbridgeStreamClient {
         _phase == ConnectionPhase.reconnecting ||
         _phase == ConnectionPhase.disconnected ||
         _phase == ConnectionPhase.error) {
+      _pendingImmediateReconnect = false;
       _reconnectTimer?.cancel();
       _reconnectTimer = null;
       _reconnectAttempt = 0;
@@ -1296,24 +1473,40 @@ class GbridgeStreamClient {
         (DateTime.now().millisecondsSinceEpoch - _lastInboundAtMs) < 2500) {
       return true;
     }
-    // Coalesce concurrent probes so a second caller never orphans & times out an active probe!
+    final epoch = _connEpoch;
+    // Coalesce concurrent probes; if this caller's shorter timeout expires while still on the
+    // same epoch, tear down cleanly so UI never desynchronizes into permanent `reconnecting`!
     final existingProbe = _livenessProbe;
     if (existingProbe != null && !existingProbe.isCompleted) {
-      return existingProbe.future.timeout(timeout, onTimeout: () => false);
+      final ok = await existingProbe.future.timeout(timeout, onTimeout: () => false);
+      if (!ok && epoch == _connEpoch && !_disposed && !_manualDisconnect) {
+        _handleDisconnect(epoch);
+      }
+      return ok;
     }
-    final epoch = _connEpoch;
     final completer = Completer<bool>();
+    final probeId = 'liveness-${DateTime.now().microsecondsSinceEpoch}';
     _livenessProbe = completer;
-    sendPing('liveness-${DateTime.now().millisecondsSinceEpoch}');
+    _livenessProbeId = probeId;
+    _livenessProbeRequirePong = force;
+    sendPing(probeId);
     try {
       final ok = await completer.future.timeout(timeout, onTimeout: () => false);
-      if (identical(_livenessProbe, completer)) _livenessProbe = null;
+      if (identical(_livenessProbe, completer)) {
+        _livenessProbe = null;
+        _livenessProbeId = null;
+        _livenessProbeRequirePong = false;
+      }
       if (!ok && epoch == _connEpoch && !_disposed && !_manualDisconnect) {
         _handleDisconnect(epoch);
       }
       return ok;
     } catch (_) {
-      if (identical(_livenessProbe, completer)) _livenessProbe = null;
+      if (identical(_livenessProbe, completer)) {
+        _livenessProbe = null;
+        _livenessProbeId = null;
+        _livenessProbeRequirePong = false;
+      }
       return false;
     }
   }
@@ -1324,11 +1517,6 @@ class GbridgeStreamClient {
     _missedHeartbeats = 0;
     _pongTimeoutTimer?.cancel();
     _pongTimeoutTimer = null;
-    final probe = _livenessProbe;
-    if (probe != null && !probe.isCompleted) {
-      _livenessProbe = null;
-      probe.complete(true);
-    }
     Map<String, dynamic> parsed;
     try {
       final decoded = jsonDecode(raw);
@@ -1339,18 +1527,38 @@ class GbridgeStreamClient {
     }
 
     final frame = StreamFrame.fromJson(parsed);
+    final probe = _livenessProbe;
+    if (probe != null && !probe.isCompleted) {
+      final expectedId = _livenessProbeId;
+      final isMatchingPong = frame.op == 'pong' &&
+          (expectedId == null || parsed['id'] == null || parsed['id'].toString() == expectedId);
+      // For `force: true` resume probes, require the actual echoed `pong` so stale buffered OS
+      // socket frames cannot falsely pass liveness on a half-open connection!
+      if (!_livenessProbeRequirePong || isMatchingPong) {
+        _livenessProbe = null;
+        _livenessProbeId = null;
+        _livenessProbeRequirePong = false;
+        probe.complete(true);
+      }
+    }
     if (frame.op == 'welcome') {
       final welcome = WelcomeInfo.fromJson(parsed);
+      _lastWelcome = welcome;
       final isSameBoot = _lastBootId != null && _lastBootId == welcome.bootId;
       _lastBootId = welcome.bootId;
+      _pendingReplayRemaining = 0;
+      _pendingReplayTargetSeq = 0;
       if (!isSameBoot || !welcome.resumed) {
         _lastSeq = welcome.currentSeq;
         _lastAckedSeq = _lastSeq;
       } else if (welcome.replayedCount == 0 && welcome.currentSeq > _lastSeq) {
         _lastSeq = welcome.currentSeq;
+      } else if (welcome.replayedCount > 0 && welcome.currentSeq > _lastSeq) {
+        _pendingReplayRemaining = welcome.replayedCount;
+        _pendingReplayTargetSeq = welcome.currentSeq;
       }
-      _setPhase(ConnectionPhase.connected);
-      // Re-send any channels subscribed or unsubscribed during the in-flight `hello -> welcome` window!
+      // Reconcile channels subscribed/unsubscribed during `hello -> welcome` BEFORE notifying
+      // `_setPhase(ConnectionPhase.connected)` so phase listeners never trigger duplicate `sub` frames!
       for (final ch in _channels) {
         if (!_sentHelloChannels.contains(ch)) {
           _sendJson({'op': 'sub', 'channel': ch});
@@ -1362,6 +1570,7 @@ class GbridgeStreamClient {
         }
       }
       _sentHelloChannels = Set<String>.of(_channels);
+      _setPhase(ConnectionPhase.connected);
       if (!_welcomeController.isClosed) _welcomeController.add(welcome);
       final pending = _pendingWelcome;
       if (pending != null && !pending.isCompleted) {
@@ -1374,6 +1583,13 @@ class GbridgeStreamClient {
 
     if (frame.seq != null && frame.seq! > _lastSeq) {
       _lastSeq = frame.seq!;
+      if (_pendingReplayRemaining > 0) {
+        _pendingReplayRemaining--;
+        if (_pendingReplayRemaining == 0 && _pendingReplayTargetSeq > _lastSeq) {
+          _lastSeq = _pendingReplayTargetSeq;
+          _pendingReplayTargetSeq = 0;
+        }
+      }
       if (_lastSeq - _lastAckedSeq >= 20) {
         _lastAckedSeq = _lastSeq;
         _sendJson({'op': 'ack', 'seq': _lastSeq});
@@ -1406,12 +1622,20 @@ class GbridgeStreamClient {
             return;
           }
           _missedHeartbeats++;
-          // Require 2 consecutive missed heartbeats before tearing down the socket so brief
-          // Android background timer coalescing or phone-control confirmation waits never drop!
+          // Require 2 consecutive missed heartbeats before tearing down the socket, arming a
+          // crisp 5s follow-up pong timer on retry so blackholed sockets drop in ~26s (not 52s!).
           if (_missedHeartbeats >= 2) {
             _handleDisconnect(epoch);
           } else {
             sendPing('retry-${DateTime.now().millisecondsSinceEpoch}');
+            _pongTimeoutTimer?.cancel();
+            _pongTimeoutTimer = Timer(const Duration(seconds: 5), () {
+              if (epoch != _connEpoch || _phase != ConnectionPhase.connected) return;
+              final sinceRetry = DateTime.now().millisecondsSinceEpoch - _lastInboundAtMs;
+              if (sinceRetry >= 5000) {
+                _handleDisconnect(epoch);
+              }
+            });
           }
         });
       }
@@ -1451,11 +1675,21 @@ class GbridgeStreamClient {
     }
   }
 
-  void _scheduleReconnect() {
+  void _scheduleReconnect({bool immediate = false}) {
     _reconnectTimer?.cancel();
-    final baseMs = (600 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(600, 15000);
-    final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4; // +/- 20% jitter
-    final delayMs = (baseMs * jitterFactor).round().clamp(450, 18000);
+    final isLocalUds = _transport.endpoint.isUnixSocket;
+    final int delayMs;
+    if (immediate) {
+      delayMs = 0;
+    } else {
+      final baseMs = isLocalUds
+          ? (150 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(150, 3000)
+          : (600 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(600, 15000);
+      final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4; // +/- 20% jitter
+      delayMs = isLocalUds
+          ? (baseMs * jitterFactor).round().clamp(120, 3600)
+          : (baseMs * jitterFactor).round().clamp(450, 18000);
+    }
     _reconnectAttempt++;
     _reconnectTimer = Timer(Duration(milliseconds: delayMs), () {
       _reconnectTimer = null;
@@ -1474,9 +1708,15 @@ class GbridgeStreamClient {
   void _sendJson(Map<String, dynamic> payload) {
     final ws = _ws;
     if (ws == null) return;
+    if (ws.readyState != WebSocket.open) {
+      _handleDisconnect(_connEpoch);
+      return;
+    }
     try {
       ws.add(jsonEncode(payload));
-    } catch (_) {}
+    } catch (_) {
+      _handleDisconnect(_connEpoch);
+    }
   }
 
   void _setPhase(ConnectionPhase next) {
@@ -1525,6 +1765,9 @@ class GbridgeStreamClient {
       );
     } catch (_) {}
     if (oldWs != null) {
+      try {
+        oldWs.pingInterval = null;
+      } catch (_) {}
       try {
         await oldWs
             .close(WebSocketStatus.normalClosure, 'client disconnect')

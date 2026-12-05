@@ -119,6 +119,54 @@ class SduiNodeRenderer extends StatelessWidget {
   Widget _buildRow(BuildContext context) {
     final gap = _parseFiniteDouble(node['gap'], fallback: 10.0).clamp(0.0, 64.0).toDouble();
     final items = _children();
+    if (items.length >= 3) {
+      return LayoutBuilder(
+        builder: (ctx, box) {
+          if (box.maxWidth.isFinite && box.maxWidth < 480) {
+            final colW = (box.maxWidth - gap) / 2;
+            return Wrap(
+              spacing: gap,
+              runSpacing: gap,
+              children: [
+                for (final item in items)
+                  SizedBox(
+                    width: colW,
+                    child: SduiNodeRenderer(
+                      node: item,
+                      tier: tier,
+                      onAction: onAction,
+                      onCopied: onCopied,
+                      depth: depth + 1,
+                    ),
+                  ),
+              ],
+            );
+          }
+          final equalHeightCards = items.every((c) {
+            final type = c['type']?.toString();
+            return type == 'metric' || type == 'card' || type == 'section';
+          });
+          final row = Row(
+            crossAxisAlignment: equalHeightCards ? CrossAxisAlignment.stretch : CrossAxisAlignment.start,
+            children: [
+              for (var i = 0; i < items.length; i++) ...[
+                if (i > 0) SizedBox(width: gap),
+                Expanded(
+                  child: SduiNodeRenderer(
+                    node: items[i],
+                    tier: tier,
+                    onAction: onAction,
+                    onCopied: onCopied,
+                    depth: depth + 1,
+                  ),
+                ),
+              ],
+            ],
+          );
+          return equalHeightCards ? IntrinsicHeight(child: row) : row;
+        },
+      );
+    }
     final equalHeightCards = items.length >= 2 &&
         items.every((c) {
           final type = c['type']?.toString();
@@ -189,12 +237,40 @@ class SduiNodeRenderer extends StatelessWidget {
         } else if (tok.startsWith('[')) {
           final sep = tok.indexOf('](');
           final label = sep > 1 ? tok.substring(1, sep) : tok;
-          spans.add(
-            TextSpan(
-              text: label,
-              style: base.copyWith(color: t.primary, fontWeight: FontWeight.w500),
-            ),
-          );
+          final rawUrl = (sep > 1 && tok.endsWith(')'))
+              ? tok.substring(sep + 2, tok.length - 1).trim()
+              : '';
+          if (rawUrl.startsWith('https://') || rawUrl.startsWith('http://')) {
+            spans.add(
+              WidgetSpan(
+                alignment: PlaceholderAlignment.baseline,
+                baseline: TextBaseline.alphabetic,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    Clipboard.setData(ClipboardData(text: rawUrl));
+                    onCopied?.call('已复制链接：$rawUrl');
+                  },
+                  child: Text(
+                    label,
+                    style: base.copyWith(
+                      color: t.primary,
+                      fontWeight: FontWeight.w500,
+                      decoration: TextDecoration.underline,
+                      decorationColor: t.primary.withValues(alpha: 0.45),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          } else {
+            spans.add(
+              TextSpan(
+                text: label,
+                style: base.copyWith(color: t.primary, fontWeight: FontWeight.w500),
+              ),
+            );
+          }
         } else {
           spans.add(TextSpan(text: tok));
         }
@@ -973,7 +1049,10 @@ class _SduiCardSectionState extends State<_SduiCardSection> {
                     if (collapsible)
                       AnimatedRotation(
                         turns: _collapsed ? 0.0 : 0.5,
-                        duration: const Duration(milliseconds: 180),
+                        duration: GrassBagMotion.duration(
+                          context,
+                          GrassBagMotion.disclosureDuration,
+                        ),
                         curve: Curves.easeOutCubic,
                         child: Icon(
                           CupertinoIcons.chevron_down,
@@ -985,10 +1064,8 @@ class _SduiCardSectionState extends State<_SduiCardSection> {
                 ),
               ),
             ),
-          AnimatedSize(
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.topCenter,
+          GrassBagSmoothDisclosure(
+            expanded: !_collapsed && children.isNotEmpty,
             child: (!_collapsed && children.isNotEmpty)
                 ? Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1036,6 +1113,7 @@ class _SduiTabsNode extends StatefulWidget {
 
 class _SduiTabsNodeState extends State<_SduiTabsNode> {
   int _idx = 0;
+  int _prevIdx = 0;
 
   @override
   Widget build(BuildContext context) {
@@ -1052,17 +1130,24 @@ class _SduiTabsNodeState extends State<_SduiTabsNode> {
           labels: [for (final it in items) it['label']?.toString() ?? ''],
           selectedIndex: safeIdx,
           tier: widget.tier,
-          onSelected: (i) => setState(() => _idx = i),
+          onSelected: (i) => setState(() {
+            _prevIdx = _idx;
+            _idx = i;
+          }),
         ),
         const SizedBox(height: 12),
         if (child != null)
-          SduiNodeRenderer(
-            key: ValueKey('sdui-tab-$safeIdx'),
-            node: child,
-            tier: widget.tier,
-            onAction: widget.onAction,
-            onCopied: widget.onCopied,
-            depth: widget.depth + 1,
+          GrassBagDirectionalTabSwitcher(
+            direction: safeIdx >= _prevIdx ? 1 : -1,
+            duration: const Duration(milliseconds: 175),
+            child: SduiNodeRenderer(
+              key: ValueKey('sdui-tab-$safeIdx'),
+              node: child,
+              tier: widget.tier,
+              onAction: widget.onAction,
+              onCopied: widget.onCopied,
+              depth: widget.depth + 1,
+            ),
           ),
       ],
     );

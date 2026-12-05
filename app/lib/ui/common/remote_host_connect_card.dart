@@ -42,6 +42,7 @@ class RemoteHostConnectCard extends ConsumerStatefulWidget {
     this.initialName,
     this.initialAllowBadCerts = false,
     this.initialDiagnosis,
+    this.readyActionLabel,
     this.onDraftChanged,
     this.onDiagnosisChanged,
   });
@@ -99,6 +100,9 @@ class RemoteHostConnectCard extends ConsumerStatefulWidget {
   /// Optional prefilled diagnosis from an earlier attempt.
   final RemoteHostDiagnosis? initialDiagnosis;
 
+  /// Optional override label for the primary button on the verified Ready card.
+  final String? readyActionLabel;
+
   /// Notifies parent when the user edits address/token/name/TLS flags so state survives step switches.
   final void Function({
     required String address,
@@ -129,6 +133,8 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
   int _cliOsTab = 0; // 0: macOS, 1: Windows, 2: Linux
   bool _allowBadCerts = false;
   bool _allowInsecurePublicHttp = false;
+  bool _tokenManuallyEdited = false;
+  String? _lastParsedHost;
   bool _obscureToken = true;
   bool _explicitEmptyScan = false;
   bool _awaitingDeepLinkConfirm = false;
@@ -309,6 +315,9 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
     }
     setState(() {
       if (addrChanged) _capturedCookie = null;
+      _allowInsecurePublicHttp = false;
+      _tokenManuallyEdited = false;
+      _lastParsedHost = parsed.address;
       _selectedLanAddr = null;
       _awaitingDeepLinkConfirm = false;
       _verifiedHost = null;
@@ -428,7 +437,23 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
     });
 
     final ctrl = ref.read(appProvider.notifier);
-    final tokenText = _tokenCtrl.text.trim();
+    // Prefer an embedded token/pairCode in a freshly pasted URL over any stale cached _tokenCtrl!
+    final embeddedToken = parsed?.token?.trim();
+    final embeddedPairCode = parsed?.pairCode?.trim();
+    if (embeddedToken != null && embeddedToken.isNotEmpty && !_tokenManuallyEdited) {
+      if (_tokenCtrl.text.trim() != embeddedToken) {
+        _tokenCtrl.text = embeddedToken;
+      }
+    }
+    if (embeddedPairCode != null && embeddedPairCode.isNotEmpty) {
+      _pairCode = embeddedPairCode;
+    }
+    if (parsed != null) {
+      _lastParsedHost = parsed.address;
+    }
+    final tokenText = (embeddedToken != null && embeddedToken.isNotEmpty && !_tokenManuallyEdited)
+        ? embeddedToken
+        : _tokenCtrl.text.trim();
 
     final outcome = await ctrl.connectRemoteInput(
       raw,
@@ -486,7 +511,10 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
         _capturedCookie = null;
         _tokenCtrl.clear();
         _pairCode = null;
+        _tokenManuallyEdited = false;
       }
+      _allowInsecurePublicHttp = false;
+      _lastParsedHost = h.address;
       _selectedLanAddr = h.address;
       _awaitingDeepLinkConfirm = false;
       _verifiedHost = null;
@@ -620,6 +648,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
             host: _verifiedHost!,
             sessionCount: _verifiedSessionCount,
             message: diag?.message ?? '实时连接与会话列表已就绪，可以开始对话。',
+            actionLabel: widget.readyActionLabel ?? '打开会话',
             tier: slice.glassTier,
             onOpenSession: () {
               final host = _verifiedHost!;
@@ -675,6 +704,9 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                       _pairCode = null;
                       _capturedCookie = null;
                       _selectedLanAddr = null;
+                      _allowInsecurePublicHttp = false;
+                      _tokenManuallyEdited = false;
+                      _lastParsedHost = null;
                       setState(() {
                         _stage = PairingStage.idle;
                         _setDiagnosisState(null);
@@ -730,7 +762,24 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                 );
               },
             ),
-            onChanged: (_) {
+            onChanged: (v) {
+              _allowInsecurePublicHttp = false;
+              final parsed = parseRemoteHostInput(v.trim());
+              final embeddedTok = parsed?.token?.trim();
+              final embeddedPair = parsed?.pairCode?.trim();
+              final hostChanged = parsed != null &&
+                  _lastParsedHost != null &&
+                  parsed.address.toLowerCase() != _lastParsedHost!.toLowerCase();
+              if (embeddedTok != null && embeddedTok.isNotEmpty) {
+                _tokenCtrl.text = embeddedTok;
+                _tokenManuallyEdited = false;
+              } else if (hostChanged || (embeddedPair != null && embeddedPair.isNotEmpty)) {
+                _tokenCtrl.clear();
+                _tokenManuallyEdited = false;
+              }
+              if (parsed != null) {
+                _lastParsedHost = parsed.address;
+              }
               _emitDraftChanged();
               if (_diagnosis != null ||
                   _capturedCookie != null ||
@@ -739,12 +788,14 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                 setState(() {
                   _capturedCookie = null;
                   _selectedLanAddr = null;
-                  _pairCode = null;
+                  _pairCode = embeddedPair;
                   _stage = PairingStage.idle;
                   _setDiagnosisState(null);
                 });
               } else {
-                setState(() {});
+                setState(() {
+                  _pairCode = embeddedPair;
+                });
               }
             },
             onSubmitted: (_) => _connectNow(),
@@ -901,6 +952,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                     fontSize: 13,
                     padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
                     onChanged: (_) {
+                      _tokenManuallyEdited = true;
                       _emitDraftChanged();
                       if (_diagnosis != null) {
                         setState(() {
@@ -1050,158 +1102,188 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
               ],
             ),
             const SizedBox(height: 11),
-            if (_guideTab == 0) ...[
-              const _CompactStepRow(
-                step: '1',
-                text: '已安装助手：在电脑端 DSH Desktop 左侧栏点开「手机连接」，直接扫描屏幕上的二维码。',
-              ),
-              const SizedBox(height: 8),
-              const _CompactStepRow(
-                step: '2',
-                text: '还没装助手：在电脑浏览器打开简短指南，按「插件 → 添加插件 → 手机连接」三步完成（复制按钮都在电脑页上）。',
-              ),
-              const SizedBox(height: 10),
-              GrassBagSecondaryGlassButton(
-                key: const ValueKey('pair-copy-desktop-guide-btn'),
-                label: '复制电脑端操作指南链接',
-                icon: CupertinoIcons.compass,
-                height: 38,
-                tier: tier,
-                insideGlass: true,
-                accentForeground: true,
-                onTap: () => _copyText(
-                  RemoteHostConnectCard.desktopShortGuideUrl,
-                  '已复制指南链接，发到电脑浏览器打开即可一键复制安装',
-                ),
-              ),
-              const SizedBox(height: 6),
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => setState(() => _showDesktopAdvancedCopy = !_showDesktopAdvancedCopy),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        _showDesktopAdvancedCopy
-                            ? CupertinoIcons.chevron_down
-                            : CupertinoIcons.chevron_right,
-                        size: 11,
-                        color: t.text3,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '或者直接复制插件包地址 / AI 安装指令',
-                        style: TextStyle(fontSize: 11.5, color: t.text3),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              if (_showDesktopAdvancedCopy) ...[
-                const SizedBox(height: 6),
-                Row(
+            GrassBagDirectionalTabSwitcher(
+              direction: _guideTab == 0 ? -1 : 1,
+              duration: const Duration(milliseconds: 170),
+              child: KeyedSubtree(
+                key: ValueKey('pair-guide-body-$_guideTab'),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '复制插件包地址',
-                        icon: CupertinoIcons.link,
-                        height: 34,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                    if (_guideTab == 0) ...[
+                      const _CompactStepRow(
+                        step: '1',
+                        text: '已安装助手：在电脑端 DSH Desktop 左侧栏点开「手机连接」，直接扫描屏幕上的二维码。',
+                      ),
+                      const SizedBox(height: 8),
+                      const _CompactStepRow(
+                        step: '2',
+                        text: '还没装助手：在电脑浏览器打开简短指南，按「插件 → 添加插件 → 手机连接」三步完成（复制按钮都在电脑页上）。',
+                      ),
+                      const SizedBox(height: 10),
+                      GrassBagSecondaryGlassButton(
+                        key: const ValueKey('pair-copy-desktop-guide-btn'),
+                        label: '复制电脑端操作指南链接',
+                        icon: CupertinoIcons.compass,
+                        height: 40,
                         tier: tier,
                         insideGlass: true,
+                        accentForeground: true,
                         onTap: () => _copyText(
-                          kOfficialGbridgeAcceleratedUrl,
-                          '已复制插件包 .tgz 地址',
+                          RemoteHostConnectCard.desktopShortGuideUrl,
+                          '已复制指南链接，发到电脑浏览器打开即可一键复制安装',
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '复制 AI 指令',
-                        icon: CupertinoIcons.sparkles,
-                        height: 34,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        tier: tier,
-                        insideGlass: true,
-                        onTap: () => _copyText(
-                          RemoteHostConnectCard.desktopGuiPrompt,
-                          '已复制 AI 安装指令',
+                      const SizedBox(height: 4),
+                      GrassBagSpringTap(
+                        enablePointerGlow: false,
+                        haptic: true,
+                        onTap: () => setState(() => _showDesktopAdvancedCopy = !_showDesktopAdvancedCopy),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 40),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              AnimatedRotation(
+                                turns: _showDesktopAdvancedCopy ? 0.25 : 0.0,
+                                duration: GrassBagMotion.duration(
+                                  context,
+                                  GrassBagMotion.disclosureDuration,
+                                ),
+                                curve: Curves.easeOutCubic,
+                                child: Icon(
+                                  CupertinoIcons.chevron_right,
+                                  size: 11,
+                                  color: t.text3,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                '或者直接复制插件包地址 / AI 安装指令',
+                                style: TextStyle(fontSize: 11.5, color: t.text3),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-              ],
-            ] else ...[
-              const _CompactStepRow(
-                step: '1',
-                text: '直接找到电脑终端打印的 `http://<局域网IP>:<端口>/?token=...` 启动链接（免装任何插件）。',
-              ),
-              const SizedBox(height: 7),
-              const _CompactStepRow(
-                step: '2',
-                text: '把链接发到手机，点上方「粘贴连接链接」即可直接打开电脑会话（自动保持 30 天登录态）。',
-              ),
-              const SizedBox(height: 8),
-              GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => setState(() => _showCliCommands = !_showCliCommands),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        _showCliCommands
-                            ? CupertinoIcons.chevron_down
-                            : CupertinoIcons.chevron_right,
-                        size: 11,
-                        color: t.primary,
+                      GrassBagSmoothDisclosure(
+                        expanded: _showDesktopAdvancedCopy,
+                        child: _showDesktopAdvancedCopy
+                            ? Padding(
+                                padding: const EdgeInsets.only(top: 4),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: GrassBagSecondaryGlassButton(
+                                        label: '复制插件包地址',
+                                        icon: CupertinoIcons.link,
+                                        height: 38,
+                                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                                        tier: tier,
+                                        insideGlass: true,
+                                        onTap: () => _copyText(
+                                          kOfficialGbridgeAcceleratedUrl,
+                                          '已复制插件包 .tgz 地址',
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: GrassBagSecondaryGlassButton(
+                                        label: '复制 AI 指令',
+                                        icon: CupertinoIcons.sparkles,
+                                        height: 38,
+                                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                                        tier: tier,
+                                        insideGlass: true,
+                                        onTap: () => _copyText(
+                                          RemoteHostConnectCard.desktopGuiPrompt,
+                                          '已复制 AI 安装指令',
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            : const SizedBox.shrink(),
                       ),
-                      const SizedBox(width: 4),
-                      Text(
-                        _showCliCommands ? '收起局域网启动命令' : '链接是 127.0.0.1？查看局域网启动命令',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w500,
-                          color: t.primary,
+                    ] else ...[
+                      const _CompactStepRow(
+                        step: '1',
+                        text: '直接找到电脑终端打印的 `http://<局域网IP>:<端口>/?token=...` 启动链接（免装任何插件）。',
+                      ),
+                      const SizedBox(height: 7),
+                      const _CompactStepRow(
+                        step: '2',
+                        text: '把链接发到手机，点上方「粘贴连接链接」即可直接打开电脑会话（自动保持 30 天登录态）。',
+                      ),
+                      const SizedBox(height: 4),
+                      GrassBagSpringTap(
+                        enablePointerGlow: false,
+                        haptic: true,
+                        onTap: () => setState(() => _showCliCommands = !_showCliCommands),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 40),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              AnimatedRotation(
+                                turns: _showCliCommands ? 0.25 : 0.0,
+                                duration: GrassBagMotion.duration(
+                                  context,
+                                  GrassBagMotion.disclosureDuration,
+                                ),
+                                curve: Curves.easeOutCubic,
+                                child: Icon(
+                                  CupertinoIcons.chevron_right,
+                                  size: 11,
+                                  color: t.primary,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                _showCliCommands ? '收起局域网启动命令' : '链接是 127.0.0.1？查看局域网启动命令',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: t.primary,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
+                      ),
+                      GrassBagSmoothDisclosure(
+                        expanded: _showCliCommands,
+                        child: _showCliCommands
+                            ? Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    GrassBagSegmentedControl(
+                                      labels: const ['macOS', 'Windows', 'Linux'],
+                                      selectedIndex: _cliOsTab,
+                                      tier: tier,
+                                      height: 34,
+                                      onSelected: (idx) => setState(() => _cliOsTab = idx),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    _CommandCopyRow(
+                                      label: _currentCliCommand.$1,
+                                      command: _currentCliCommand.$2,
+                                      onCopy: (cmd) => _copyText(cmd, '已复制启动命令到剪贴板'),
+                                    ),
+                                  ],
+                                ),
+                              )
+                            : const SizedBox.shrink(),
                       ),
                     ],
-                  ),
-                ),
-              ),
-              if (_showCliCommands) ...[
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    for (final (idx, osName) in [
-                      (0, 'macOS'),
-                      (1, 'Windows'),
-                      (2, 'Linux'),
-                    ]) ...[
-                      if (idx > 0) const SizedBox(width: 6),
-                      Expanded(
-                        child: _OsChip(
-                          label: osName,
-                          selected: _cliOsTab == idx,
-                          onTap: () => setState(() => _cliOsTab = idx),
-                        ),
-                      ),
-                    ],
                   ],
                 ),
-                const SizedBox(height: 8),
-                _CommandCopyRow(
-                  label: _currentCliCommand.$1,
-                  command: _currentCliCommand.$2,
-                  onCopy: (cmd) => _copyText(cmd, '已复制启动命令到剪贴板'),
-                ),
-              ],
-            ],
+              ),
+            ),
           ],
         ),
       ],
@@ -1289,13 +1371,33 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           insideGlass: true,
           onTap: _connectNow,
         );
-        secondaryRow = GrassBagSecondaryGlassButton(
-          label: '修改连接链接',
-          icon: CupertinoIcons.pencil,
-          height: 34,
-          tier: tier,
-          insideGlass: true,
-          onTap: _focusReplaceLink,
+        secondaryRow = Row(
+          children: [
+            if (_supportsQrScan) ...[
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  label: '重新扫码',
+                  icon: CupertinoIcons.qrcode_viewfinder,
+                  height: 34,
+                  tier: tier,
+                  insideGlass: true,
+                  accentForeground: true,
+                  onTap: _scanQrCode,
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
+            Expanded(
+              child: GrassBagSecondaryGlassButton(
+                label: '修改连接链接',
+                icon: CupertinoIcons.pencil,
+                height: 34,
+                tier: tier,
+                insideGlass: true,
+                onTap: _focusReplaceLink,
+              ),
+            ),
+          ],
         );
       case RemoteDiagnosisKind.htmlLoginPage:
         primaryCta = GrassBagPrimaryGlassButton(
@@ -1401,7 +1503,7 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
       case RemoteDiagnosisKind.invalidAddress:
         primaryCta = GrassBagPrimaryGlassButton(
           key: const ValueKey('pair-failure-primary-cta'),
-          label: _supportsQrScan ? '扫码或粘贴链接' : '粘贴连接链接',
+          label: _supportsQrScan ? '扫电脑二维码' : '粘贴连接链接',
           icon: _supportsQrScan
               ? CupertinoIcons.qrcode_viewfinder
               : CupertinoIcons.doc_on_clipboard,
@@ -1410,6 +1512,17 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           insideGlass: true,
           onTap: _supportsQrScan ? _scanQrCode : _pasteFromClipboard,
         );
+        if (_supportsQrScan) {
+          secondaryRow = GrassBagSecondaryGlassButton(
+            label: '粘贴新链接',
+            icon: CupertinoIcons.doc_on_clipboard,
+            height: 34,
+            tier: tier,
+            insideGlass: true,
+            accentForeground: true,
+            onTap: _pasteFromClipboard,
+          );
+        }
       case RemoteDiagnosisKind.untrustedHost:
       case RemoteDiagnosisKind.unreachable:
       case RemoteDiagnosisKind.readyGbridge:
@@ -1425,30 +1538,76 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           insideGlass: true,
           onTap: diag.isLoopbackTarget ? _focusReplaceLink : _connectNow,
         );
-        secondaryRow = Row(
-          children: [
-            Expanded(
-              child: GrassBagSecondaryGlassButton(
-                label: '修改地址',
-                icon: CupertinoIcons.pencil,
-                height: 34,
-                tier: tier,
-                insideGlass: true,
-                onTap: _focusReplaceLink,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: GrassBagSecondaryGlassButton(
-                label: _showGuide ? '已展开说明' : '查看连接引导',
-                icon: CupertinoIcons.question_circle,
-                height: 34,
-                tier: tier,
-                insideGlass: true,
-                onTap: () => setState(() => _showGuide = true),
-              ),
-            ),
-          ],
+        secondaryRow = LayoutBuilder(
+          builder: (context, constraints) {
+            final guideBtn = GrassBagSecondaryGlassButton(
+              label: _showGuide ? '已展开说明' : '查看连接引导',
+              icon: CupertinoIcons.question_circle,
+              height: 38,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              tier: tier,
+              insideGlass: true,
+              onTap: () => setState(() => _showGuide = true),
+            );
+            final editBtn = GrassBagSecondaryGlassButton(
+              label: '修改地址',
+              icon: CupertinoIcons.pencil,
+              height: 38,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              tier: tier,
+              insideGlass: true,
+              onTap: _focusReplaceLink,
+            );
+            if (_supportsQrScan && constraints.maxWidth < 340) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: GrassBagSecondaryGlassButton(
+                          label: '重新扫码',
+                          icon: CupertinoIcons.qrcode_viewfinder,
+                          height: 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          tier: tier,
+                          insideGlass: true,
+                          accentForeground: true,
+                          onTap: _scanQrCode,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(child: editBtn),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  guideBtn,
+                ],
+              );
+            }
+            return Row(
+              children: [
+                if (_supportsQrScan) ...[
+                  Expanded(
+                    child: GrassBagSecondaryGlassButton(
+                      label: '重新扫码',
+                      icon: CupertinoIcons.qrcode_viewfinder,
+                      height: 38,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      tier: tier,
+                      insideGlass: true,
+                      accentForeground: true,
+                      onTap: _scanQrCode,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+                Expanded(child: editBtn),
+                const SizedBox(width: 8),
+                Expanded(child: guideBtn),
+              ],
+            );
+          },
         );
     }
 
@@ -1734,6 +1893,7 @@ class _PairingReadyCard extends StatelessWidget {
     required this.host,
     required this.sessionCount,
     required this.message,
+    this.actionLabel = '打开会话',
     required this.tier,
     required this.onOpenSession,
   });
@@ -1741,6 +1901,7 @@ class _PairingReadyCard extends StatelessWidget {
   final ManagedHost host;
   final int? sessionCount;
   final String message;
+  final String actionLabel;
   final GrassBagGlassTier tier;
   final VoidCallback onOpenSession;
 
@@ -1792,7 +1953,7 @@ class _PairingReadyCard extends StatelessWidget {
           const SizedBox(height: 12),
           GrassBagPrimaryGlassButton(
             key: const ValueKey('pair-open-session-btn'),
-            label: '打开会话',
+            label: actionLabel,
             icon: CupertinoIcons.chat_bubble_2_fill,
             height: 44,
             tier: tier,
@@ -2014,58 +2175,22 @@ class _GuideSegmentPill extends StatelessWidget {
       enablePointerGlow: false,
       haptic: true,
       onTap: onTap,
-      child: GrassBagFresnelGlassSurface(
-        borderRadius: 10,
-        innerWell: !selected,
-        elevated: selected,
-        interactive: true,
-        tintColor: selected ? t.primarySoft : null,
-        padding: const EdgeInsets.symmetric(vertical: 7.5),
-        alignment: Alignment.center,
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 11.5,
-            fontWeight: FontWeight.w600,
-            color: selected ? t.primary : t.text2,
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _OsChip extends StatelessWidget {
-  const _OsChip({
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    return GrassBagSpringTap(
-      enablePointerGlow: false,
-      haptic: true,
-      onTap: onTap,
-      child: GrassBagFresnelGlassSurface(
-        borderRadius: 9,
-        innerWell: !selected,
-        interactive: true,
-        tintColor: selected ? t.primary : null,
-        padding: const EdgeInsets.symmetric(vertical: 7.5),
-        alignment: Alignment.center,
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w600,
-            color: selected ? t.onPrimary : t.text2,
+      child: GrassBagHitTarget(
+        child: GrassBagFresnelGlassSurface(
+          borderRadius: 11,
+          innerWell: !selected,
+          elevated: selected,
+          interactive: true,
+          tintColor: selected ? t.primarySoft : null,
+          padding: const EdgeInsets.symmetric(vertical: 8.5),
+          alignment: Alignment.center,
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: selected ? t.primary : t.text2,
+            ),
           ),
         ),
       ),

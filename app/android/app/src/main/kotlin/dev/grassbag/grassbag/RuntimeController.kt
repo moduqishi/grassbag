@@ -31,6 +31,7 @@ import java.security.MessageDigest
 import java.util.Collections
 import java.util.LinkedList
 import java.util.TimeZone
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
@@ -58,14 +59,26 @@ class BundledApkAssetSource(private val ctx: Context) : RuntimeAssetSource {
     private var manifestChecked = false
     @Volatile
     private var cachedHasPayloads: Boolean? = null
+    @Volatile
+    private var cachedRuntimeAssetNames: Set<String>? = null
 
     fun hasBundledAssets(): Boolean {
         if (!manifestChecked) loadManifest()
         return cachedManifestText != null
     }
 
+    private fun runtimeAssetNames(): Set<String> {
+        cachedRuntimeAssetNames?.let { return it }
+        val names = runCatching { ctx.assets.list("runtime")?.toSet() ?: emptySet() }.getOrDefault(emptySet())
+        cachedRuntimeAssetNames = names
+        return names
+    }
+
     fun hasAsset(relPath: String): Boolean {
         if (relPath.isBlank()) return false
+        if (relPath.startsWith("runtime/") && relPath.indexOf('/', 8) < 0) {
+            return runtimeAssetNames().contains(relPath.substring(8))
+        }
         return runCatching {
             ctx.assets.open(relPath).use { true }
         }.getOrDefault(false)
@@ -80,12 +93,18 @@ class BundledApkAssetSource(private val ctx: Context) : RuntimeAssetSource {
         cachedHasPayloads?.let { return it }
         val manifest = loadManifest()
         val arts = manifest?.optJSONObject("artifacts")
-        val baseAsset = arts?.optJSONObject("baseRootfs")?.optString("asset", "") ?: ""
-        val engineAsset = arts?.optJSONObject("engineInit")?.optString("asset", "") ?: ""
-        val present = baseAsset.isNotBlank() &&
-            engineAsset.isNotBlank() &&
-            hasAsset(baseAsset) &&
-            hasAsset(engineAsset)
+        val baseObj = arts?.optJSONObject("baseRootfs")
+        val engineObj = arts?.optJSONObject("engineInit")
+        val present = if (baseObj?.optString("delivery") == "remote" || engineObj?.optString("delivery") == "remote") {
+            false
+        } else {
+            val baseAsset = baseObj?.optString("asset", "") ?: ""
+            val engineAsset = engineObj?.optString("asset", "") ?: ""
+            baseAsset.isNotBlank() &&
+                engineAsset.isNotBlank() &&
+                hasAsset(baseAsset) &&
+                hasAsset(engineAsset)
+        }
         cachedHasPayloads = present
         return present
     }
@@ -233,9 +252,23 @@ class RuntimeController private constructor(
 
     private val listeners = CopyOnWriteArraySet<(String, Map<String, Any?>) -> Unit>()
     private val worker = Executors.newCachedThreadPool()
+    private val fgsExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "grassbag-fgs").apply { isDaemon = true }
+    }
     private val toolkitExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "grassbag-toolkit").apply { isDaemon = true }
     }
+    private val netGenCounter = AtomicInteger(0)
+    private val runtimeStateEpoch = AtomicLong(0L)
+    private val healthCheckInFlight = AtomicBoolean(false)
+    private val adoptedMonitorRunning = AtomicBoolean(false)
+    private val keepFgsAcrossStop = AtomicBoolean(false)
+    @Volatile
+    private var lastHealthProbeAtMs: Long = 0L
+    @Volatile
+    private var lastResolvWriteKey: String = ""
+    @Volatile
+    private var lastNetGenKey: String = ""
     private val activeToolkitInstalls = java.util.concurrent.atomic.AtomicInteger(0)
     private val upgradeInProgress = AtomicBoolean(false)
     private val bootstrapRunning = AtomicBoolean(false)
@@ -336,6 +369,14 @@ class RuntimeController private constructor(
     private var cachedDnsAtMs: Long = 0L
     @Volatile
     private var ptySupportedCache: Boolean? = null
+    @Volatile
+    private var cachedCanBindDevPts: Boolean? = null
+    @Volatile
+    private var lastObservedNetHandle: Long? = null
+    @Volatile
+    private var lastEngineBootMs: Long = 0L
+    @Volatile
+    private var lastEngineEndpointsCount: Int = 0
     @Volatile
     private var activeExecutorUsed: String? = null
     @Volatile
@@ -458,7 +499,25 @@ class RuntimeController private constructor(
             "state" to effective,
             "error" to lastEngineError,
             "dshWebUrl" to (dshWebUrl ?: "http://127.0.0.1:$LOCAL_DSH_PORT"),
-            "udsReady" to (alive && effective == "running" && bridgeSocket.exists())
+            "udsReady" to (alive && effective == "running" && bridgeSocket.exists()),
+            "stateEpoch" to runtimeStateEpoch.get()
+        )
+    }
+
+    fun currentEngineReadyEvent(): Map<String, Any?> {
+        val ver = lastCapabilitiesDshVersion ?: readMeta().optString("dshVersion", "0.2.2-rc.5")
+        val exec = activeExecutorUsed ?: effectiveExecutorMode()
+        return mapOf(
+            "bridgeSocketPath" to bridgeSocket.absolutePath,
+            "bridgeHttpUrl" to "http://127.0.0.1:$LOCAL_DSH_PORT",
+            "dshWebUrl" to (dshWebUrl ?: "http://127.0.0.1:$LOCAL_DSH_PORT"),
+            "bridgeToken" to bridgeToken,
+            "dshVersion" to ver,
+            "executorMode" to exec,
+            "bootMs" to lastEngineBootMs,
+            "endpointsCount" to lastEngineEndpointsCount,
+            "udsReady" to bridgeSocket.exists(),
+            "stateEpoch" to runtimeStateEpoch.get()
         )
     }
 
@@ -539,14 +598,21 @@ class RuntimeController private constructor(
                 heading = "GrassBag 本机引擎运行中",
                 detail = "DSH $ver ($exec) · 后台保活中",
                 wakeLockMs = 120_000L,
-                holdWifiLock = true
+                holdWifiLock = true,
+                nativeGraceLock = true
             )
         }
     }
 
     private fun emit(type: String, payload: Map<String, Any?>) {
+        val stamped = if (type == "engine_state" || type == "engine_ready") {
+            val epoch = runtimeStateEpoch.incrementAndGet()
+            if (payload.containsKey("stateEpoch")) payload else payload + ("stateEpoch" to epoch)
+        } else {
+            payload
+        }
         for (l in listeners) {
-            runCatching { l(type, payload) }
+            runCatching { l(type, stamped) }
         }
     }
 
@@ -601,13 +667,19 @@ class RuntimeController private constructor(
                     }
                 }
             }
+            // Also persist newly minted tokens back to KeystoreVault off the constructor lock as durable backup.
+            worker.execute {
+                runCatching { vault.putSecret(PACKED_LOCAL_TOKENS_KEY, json) }
+            }
         }
         bridgeToken = bTok!!
         phoneDaemon = PhoneControlDaemon(ctx, phoneSocket, pTok!!, ::emit)
         droidDaemon = DroidBridgeDaemon(ctx, droidSocket, dTok!!)
-        // Start local sockets, SafetyGate, and ConnectivityManager callback concurrently off the
-        // `synchronized(RuntimeController)` constructor lock so `getInstance()` returns ASAP!
+        // Start local UDS daemons FIRST off the constructor lock so sockets are ready before
+        // DSH spawns, followed by SafetyGate & ConnectivityManager callback!
         worker.execute {
+            runCatching { phoneDaemon.start() }
+            runCatching { droidDaemon.start() }
             runCatching {
                 SafetyGate.init(ctx)
                 SafetyGate.addEmergencyStopListener { sessionIds ->
@@ -615,8 +687,34 @@ class RuntimeController private constructor(
                 }
             }
             runCatching { registerNetworkDnsWatcher() }
-            runCatching { phoneDaemon.start() }
-            runCatching { droidDaemon.start() }
+        }
+    }
+
+    private fun writeNetGenFile(reason: String) {
+        if (!runRoot.isDirectory) return
+        runCatching {
+            val useProxy = runCatching { readMeta().optBoolean("useSystemProxy", false) }.getOrDefault(false)
+            val proxyInfo = if (useProxy) resolveSystemProxyInfo() else null
+            val proxyUrl = proxyInfo?.first ?: ""
+            val noProxy = proxyInfo?.second ?: "127.0.0.1,localhost,::1"
+            val gen = netGenCounter.incrementAndGet()
+            val payload = JSONObject()
+                .put("gen", gen)
+                .put("reason", reason)
+                .put("proxyUrl", proxyUrl)
+                .put("noProxy", noProxy)
+                .put("ts", System.currentTimeMillis())
+                .toString()
+            val key = "$proxyUrl|$noProxy|$reason"
+            lastNetGenKey = key
+            val target = File(runRoot, "net-gen")
+            val tmp = File(runRoot, "net-gen.tmp.${Thread.currentThread().id}")
+            tmp.writeText(payload, Charsets.UTF_8)
+            runCatching { Os.chmod(tmp.absolutePath, 0x180) }
+            runCatching { Os.rename(tmp.absolutePath, target.absolutePath) }.onFailure {
+                target.writeText(payload, Charsets.UTF_8)
+                runCatching { tmp.delete() }
+            }
         }
     }
 
@@ -625,26 +723,63 @@ class RuntimeController private constructor(
         if (!networkCallbackRegistered.compareAndSet(false, true)) return
         runCatching {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            fun notifyNetworkChanged() {
+            val initialActive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) cm.activeNetwork?.networkHandle else null
+            if (initialActive != null) {
+                lastObservedNetHandle = initialActive
+            }
+            fun notifyNetworkChanged(reason: String) {
+                writeNetGenFile(reason)
                 val now = System.currentTimeMillis()
                 val prev = lastNetworkNotifyMs.get()
                 if (now - prev >= 500L && lastNetworkNotifyMs.compareAndSet(prev, now)) {
-                    emit("network_changed", mapOf("ts" to now))
+                    emit("network_changed", mapOf("ts" to now, "reason" to reason))
                 }
             }
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) network.networkHandle else null
+                    val prevHandle = lastObservedNetHandle
+                    val switched = prevHandle != null && handle != null && prevHandle != handle
+                    if (handle != null) {
+                        lastObservedNetHandle = handle
+                    }
+                    // If app started offline (prevHandle == -1L from onLost or null when offline),
+                    // treat first online network arrival as a real handoff!
+                    val recoveredFromOffline = prevHandle == -1L
+                    if (!switched && !recoveredFromOffline && cachedDnsServers != null) return
                     cachedDnsAtMs = 0L
                     worker.execute {
                         refreshContainerDns(forceFresh = true)
-                        notifyNetworkChanged()
+                        if (switched || recoveredFromOffline) {
+                            notifyNetworkChanged(if (recoveredFromOffline) "online_recovered" else "network_switched")
+                        }
                     }
                 }
-                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+
+                override fun onLost(network: Network) {
+                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) network.networkHandle else null
+                    if (handle == null || lastObservedNetHandle == handle) {
+                        lastObservedNetHandle = -1L
+                    }
                     cachedDnsAtMs = 0L
                     worker.execute {
-                        refreshContainerDns(forceFresh = true)
-                        notifyNetworkChanged()
+                        notifyNetworkChanged("network_lost")
+                    }
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    val handle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) network.networkHandle else null
+                    val prevHandle = lastObservedNetHandle
+                    val switched = prevHandle != null && handle != null && prevHandle != handle
+                    if (handle != null) {
+                        lastObservedNetHandle = handle
+                    }
+                    worker.execute {
+                        // Reuse the `linkProperties` argument directly (0 extra ConnectivityManager Binder IPC!).
+                        val dnsChanged = refreshContainerDnsFromLinkProperties(linkProperties)
+                        if (switched || dnsChanged) {
+                            notifyNetworkChanged(if (switched) "link_switched" else "dns_or_proxy_changed")
+                        }
                     }
                 }
             }
@@ -713,30 +848,60 @@ class RuntimeController private constructor(
         }
     }
 
+    private fun buildPrioritizedDnsList(systemAddrs: Iterable<java.net.InetAddress>?): List<String> {
+        val ipv4 = LinkedHashSet<String>()
+        val ipv6 = LinkedHashSet<String>()
+        systemAddrs?.forEach { addr ->
+            if (addr.isLoopbackAddress || addr.isLinkLocalAddress) return@forEach
+            val host = addr.hostAddress?.substringBefore('%')?.trim() ?: return@forEach
+            if (host.isEmpty() || host == "127.0.0.1" || host == "::1" || host.startsWith("fe80:", ignoreCase = true)) {
+                return@forEach
+            }
+            if (host.contains(':')) ipv6.add(host) else ipv4.add(host)
+        }
+        // glibc's `/etc/resolv.conf` strictly obeys MAXNS = 3: put up to 2 system resolvers (IPv4 first)
+        // plus 1 reliable public fallback in the first 3 slots so unreachable carrier/IPv6 resolvers
+        // NEVER crowd out the fallback!
+        val prioritized = LinkedHashSet<String>()
+        for (s in ipv4) {
+            if (prioritized.size >= 2) break
+            prioritized.add(s)
+        }
+        for (s in ipv6) {
+            if (prioritized.size >= 2) break
+            prioritized.add(s)
+        }
+        prioritized.add("223.5.5.5")
+        prioritized.add("8.8.8.8")
+        prioritized.add("1.1.1.1")
+        return prioritized.toList()
+    }
+
+    private fun formatResolvConf(servers: List<String>): String {
+        val sb = StringBuilder()
+        // Cap glibc per-nameserver stall to 2s x 2 attempts instead of default 5s x 2 x 3 = 30s!
+        sb.append("options timeout:2 attempts:2\n")
+        for (s in servers.take(3)) {
+            sb.append("nameserver ").append(s).append('\n')
+        }
+        return sb.toString()
+    }
+
     private fun resolveSystemDnsServers(forceFresh: Boolean = false): List<String> {
         val now = SystemClock.elapsedRealtime()
         val cached = cachedDnsServers
         if (!forceFresh && cached != null && now - cachedDnsAtMs < 3_000L) {
             return cached
         }
-        val list = LinkedHashSet<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        val sysAddrs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             runCatching {
                 val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                val lp = cm?.getLinkProperties(cm.activeNetwork)
-                lp?.dnsServers?.forEach { addr ->
-                    if (addr.isLoopbackAddress || addr.isLinkLocalAddress) return@forEach
-                    val host = addr.hostAddress?.substringBefore('%')?.trim()
-                    if (!host.isNullOrEmpty() && host != "127.0.0.1" && host != "::1" && !host.startsWith("fe80:", ignoreCase = true)) {
-                        list.add(host)
-                    }
-                }
-            }
+                cm?.getLinkProperties(cm.activeNetwork)?.dnsServers
+            }.getOrNull()
+        } else {
+            null
         }
-        list.add("223.5.5.5")
-        list.add("8.8.8.8")
-        list.add("1.1.1.1")
-        val resolved = list.toList()
+        val resolved = buildPrioritizedDnsList(sysAddrs)
         cachedDnsServers = resolved
         cachedDnsAtMs = now
         return resolved
@@ -764,17 +929,48 @@ class RuntimeController private constructor(
         }.getOrNull()
     }
 
+    private fun refreshContainerDnsFromLinkProperties(lp: LinkProperties): Boolean {
+        val resolved = buildPrioritizedDnsList(lp.dnsServers)
+        var changed = false
+        synchronized(dnsLock) {
+            cachedDnsServers = resolved
+            cachedDnsAtMs = SystemClock.elapsedRealtime()
+            if (!ubuntuRoot.exists()) return false
+            runCatching {
+                val etcDir = File(ubuntuRoot, "etc")
+                etcDir.mkdirs()
+                val wantResolv = formatResolvConf(resolved)
+                val resolv = File(etcDir, "resolv.conf")
+                val curResolv = runCatching { if (resolv.isFile) resolv.readText() else null }.getOrNull()
+                if (curResolv != wantResolv) {
+                    changed = true
+                    lastResolvWriteKey = wantResolv
+                    val tmp = File(etcDir, "resolv.conf.tmp.${Thread.currentThread().id}")
+                    tmp.writeText(wantResolv)
+                    runCatching { Os.rename(tmp.absolutePath, resolv.absolutePath) }.onFailure {
+                        runCatching { Os.remove(resolv.absolutePath) }
+                        if (!tmp.renameTo(resolv)) {
+                            resolv.writeText(wantResolv)
+                            runCatching { tmp.delete() }
+                        }
+                    }
+                }
+            }
+        }
+        return changed
+    }
+
     private fun refreshContainerDns(forceFresh: Boolean = false) {
         if (!ubuntuRoot.exists()) return
         synchronized(dnsLock) {
             runCatching {
                 val etcDir = File(ubuntuRoot, "etc")
                 etcDir.mkdirs()
-                val wantResolv = resolveSystemDnsServers(forceFresh = forceFresh)
-                    .joinToString("\n", postfix = "\n") { "nameserver $it" }
+                val wantResolv = formatResolvConf(resolveSystemDnsServers(forceFresh = forceFresh))
                 val resolv = File(etcDir, "resolv.conf")
                 val curResolv = runCatching { if (resolv.isFile) resolv.readText() else null }.getOrNull()
                 if (curResolv != wantResolv) {
+                    lastResolvWriteKey = wantResolv
                     val tmp = File(etcDir, "resolv.conf.tmp.${Thread.currentThread().id}")
                     tmp.writeText(wantResolv)
                     runCatching { Os.rename(tmp.absolutePath, resolv.absolutePath) }.onFailure {
@@ -792,9 +988,13 @@ class RuntimeController private constructor(
     private fun currentCordisPatchHeader(includeWebUiBundles: Boolean = localWebUiEnabled): String =
         if (includeWebUiBundles) CORDIS_PATCH_HEADER_FULL else CORDIS_PATCH_HEADER_SLIM
 
+    private fun cordisPatchFileName(includeWebUiBundles: Boolean = localWebUiEnabled): String =
+        if (includeWebUiBundles) "cordis.patch.full.yml" else "cordis.patch.slim.yml"
+
     private fun writeAndroidCordisPatch(
         patchFile: File,
-        includeWebUiBundles: Boolean = localWebUiEnabled
+        includeWebUiBundles: Boolean = localWebUiEnabled,
+        slotName: String? = null
     ) {
         patchFile.parentFile?.mkdirs()
         // Insert zero-patch dsh-gbridge and disable dead desktop-only/telemetry/HMR plugins on Android.
@@ -803,10 +1003,11 @@ class RuntimeController private constructor(
         // browser client bundles on every boot) plus the 46 verified pure no-op browser-only UI
         // host stubs, while keeping EVERY host service, RPC, and settings-bearing plugin intact!
         // Opening Official WebUI on local Android automatically switches to full mode on demand.
+        val resolvedSlot = if (slotName == "slot-a" || slotName == "slot-b") slotName else "current"
         val sb = StringBuilder(2048)
         sb.append(currentCordisPatchHeader(includeWebUiBundles)).append('\n')
         sb.append("- insert:\n")
-        sb.append("  - name: /opt/dsh-slots/current/dsh-gbridge/lib/index.js\n")
+        sb.append("  - name: /opt/dsh-slots/").append(resolvedSlot).append("/dsh-gbridge/lib/index.js\n")
         for (id in ALWAYS_DISABLED_ANDROID_PLUGINS) {
             sb.append("- id: ").append(id).append("\n  disabled: true\n")
         }
@@ -820,13 +1021,17 @@ class RuntimeController private constructor(
 
     private fun ensureAndroidCordisPatchForCurrentMode(activeSlot: String) {
         val targetSlotDir = if (activeSlot == "slot-b") slotB else slotA
-        val patchFile = File(targetSlotDir, "dsh-gbridge/cordis.patch.yml")
+        val patchFile = File(targetSlotDir, "dsh-gbridge/${cordisPatchFileName(localWebUiEnabled)}")
         val wantHeader = currentCordisPatchHeader(localWebUiEnabled)
         val firstLine = runCatching {
             if (patchFile.isFile) patchFile.bufferedReader().use { it.readLine()?.trim() } else null
         }.getOrNull()
         if (firstLine != wantHeader) {
-            writeAndroidCordisPatch(patchFile, includeWebUiBundles = localWebUiEnabled)
+            writeAndroidCordisPatch(
+                patchFile,
+                includeWebUiBundles = localWebUiEnabled,
+                slotName = activeSlot
+            )
         }
     }
 
@@ -1195,12 +1400,22 @@ class RuntimeController private constructor(
             }.getOrNull()
             if (recordedPid != null && recordedPid > 1) {
                 if (!isValidEnginePid(recordedPid)) {
-                    adoptedRunning = false
-                    if (engineState == "running") {
-                        engineState = "stopped"
-                        runCatching { if (bridgeSocket.exists()) bridgeSocket.delete() }
-                        runCatching { if (pidFile.exists()) pidFile.delete() }
-                        GrassBagEngineService.stop(ctx)
+                    var shouldEmitStopped = false
+                    synchronized(engineLock) {
+                        if (dshProcess == null && adoptedRunning) {
+                            adoptedRunning = false
+                            if (engineState == "running") {
+                                engineState = "stopped"
+                                runCatching { if (bridgeSocket.exists()) bridgeSocket.delete() }
+                                runCatching { if (pidFile.exists()) pidFile.delete() }
+                                shouldEmitStopped = true
+                            }
+                        }
+                    }
+                    if (shouldEmitStopped) {
+                        if (!ownsForegroundService()) {
+                            GrassBagEngineService.stop(ctx)
+                        }
                         emit("engine_state", mapOf("state" to "stopped"))
                     }
                     return false
@@ -1215,6 +1430,162 @@ class RuntimeController private constructor(
                 false
             }
         }.getOrDefault(true)
+    }
+
+    private fun startAdoptedPidMonitor(recordedPid: Int) {
+        if (recordedPid <= 1 || !adoptedMonitorRunning.compareAndSet(false, true)) return
+        worker.execute {
+            try {
+                while (adoptedRunning && dshProcess == null) {
+                    runCatching { Thread.sleep(2500L) }
+                    if (!adoptedRunning || dshProcess != null) break
+                    if (!isValidEnginePid(recordedPid)) {
+                        var triggerRecover = false
+                        val recoverEpoch = stopEpoch.get()
+                        synchronized(engineLock) {
+                            if (adoptedRunning && dshProcess == null) {
+                                adoptedRunning = false
+                                runCatching { if (bridgeSocket.exists()) bridgeSocket.delete() }
+                                runCatching { if (pidFile.exists()) pidFile.delete() }
+                                if (engineState == "running") {
+                                    triggerRecover = !bootstrapRunning.get() &&
+                                        !upgradeInProgress.get() &&
+                                        tryReserveAutoRestartSlot()
+                                    if (triggerRecover) {
+                                        autoRecoverPending.set(true)
+                                        engineState = "starting"
+                                        lastEngineError = null
+                                    } else {
+                                        engineState = "stopped"
+                                    }
+                                }
+                            }
+                        }
+                        if (triggerRecover) {
+                            appendLog("[runtime] adopted DSH pid=$recordedPid exited unexpectedly; auto-recovering...")
+                            emit("engine_state", mapOf("state" to "starting", "recovering" to true))
+                            val backoffMs = nextAutoRestartBackoffMs()
+                            worker.execute {
+                                try {
+                                    runCatching { Thread.sleep(backoffMs) }
+                                    if (stopEpoch.get() == recoverEpoch && !bootstrapRunning.get() && !upgradeInProgress.get()) {
+                                        startEngineSync()
+                                    } else {
+                                        synchronized(engineLock) {
+                                            if (engineState == "starting" && activeStartupLatch == null && !isEngineAlive()) {
+                                                engineState = "stopped"
+                                                emit("engine_state", mapOf("state" to "stopped"))
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    autoRecoverPending.set(false)
+                                }
+                            }
+                        } else {
+                            if (!ownsForegroundService()) GrassBagEngineService.stop(ctx)
+                            emit("engine_state", mapOf("state" to "stopped"))
+                        }
+                        break
+                    }
+                }
+            } finally {
+                adoptedMonitorRunning.set(false)
+            }
+        }
+    }
+
+    /**
+     * Active native health check for the local DSH container (used on Activity resume & Flutter
+     * reconnect escalation). Detects hung/deadlocked Node processes or vanished `bridge.sock` that
+     * `Process.isAlive` alone misses, and triggers bounded auto-recovery while respecting reloads!
+     */
+    fun ensureLocalEngineHealthy(
+        trigger: String = "manual",
+        throttled: Boolean = false,
+        allowRestart: Boolean = true
+    ): Map<String, Any?> {
+        val now = SystemClock.elapsedRealtime()
+        if (throttled && now - lastHealthProbeAtMs < 4_000L) {
+            return mapOf("ok" to true, "skipped" to "throttled", "status" to getStatus())
+        }
+        if (bootstrapRunning.get() || upgradeInProgress.get() || engineState == "starting" || autoRecoverPending.get()) {
+            return mapOf("ok" to true, "skipped" to "busy", "status" to getStatus())
+        }
+        if (!healthCheckInFlight.compareAndSet(false, true)) {
+            return mapOf("ok" to true, "skipped" to "in_flight", "status" to getStatus())
+        }
+        lastHealthProbeAtMs = now
+        try {
+            // Re-ensure local Android UDS daemons so `/v1/keepalive` never silently dies.
+            runCatching { phoneDaemon.start() }
+            runCatching { droidDaemon.start() }
+
+            val alive = isEngineAlive()
+            if (!alive) {
+                if (engineState == "running") {
+                    synchronized(engineLock) {
+                        if (!isEngineAlive() && engineState == "running") {
+                            engineState = "stopped"
+                            adoptedRunning = false
+                        }
+                    }
+                    emit("engine_state", mapOf("state" to "stopped"))
+                }
+                return mapOf("ok" to false, "healthy" to false, "reason" to "engine_not_running", "status" to getStatus())
+            }
+            if (engineState != "running") {
+                return mapOf("ok" to true, "healthy" to true, "skipped" to "state_$engineState", "status" to getStatus())
+            }
+
+            // 1) Fast UDS `/healthz` probe (1.5s budget)
+            val uds1 = probeUdsHealthzWithStatus(timeoutMs = 1500)
+            if (uds1.first != null) {
+                return mapOf("ok" to true, "healthy" to true, "transport" to "uds", "status" to getStatus())
+            }
+            if (uds1.second == 503) {
+                // Cordis plugin hot-reload in progress — NEVER kill a reloading engine!
+                return mapOf("ok" to true, "healthy" to true, "reloading" to true, "status" to getStatus())
+            }
+            // 2) Short retry + TCP fallback check to distinguish transient GC/load from deadlocked Node
+            runCatching { Thread.sleep(500L) }
+            val uds2 = probeUdsHealthzWithStatus(timeoutMs = 1800)
+            if (uds2.first != null || uds2.second == 503) {
+                return mapOf("ok" to true, "healthy" to true, "transport" to "uds", "reloading" to (uds2.second == 503), "status" to getStatus())
+            }
+            val tcpProbe = probeLocalHealthzWithStatus(timeoutMs = 1500)
+            if (tcpProbe.first != null || tcpProbe.second == 503) {
+                return mapOf(
+                    "ok" to true,
+                    "healthy" to true,
+                    "transport" to "tcp",
+                    "udsReady" to false,
+                    "reloading" to (tcpProbe.second == 503),
+                    "status" to getStatus()
+                )
+            }
+
+            // Both UDS & TCP failed twice while PID is alive -> hung Node event loop or broken bridge!
+            appendLog("[runtime] health probe ($trigger) detected unresponsive local DSH (uds=${uds2.second}, tcp=${tcpProbe.second})")
+            if (!allowRestart) {
+                return mapOf("ok" to false, "healthy" to false, "reason" to "unresponsive", "status" to getStatus())
+            }
+            if (!tryReserveAutoRestartSlot()) {
+                appendLog("[runtime] health recovery skipped: auto-restart budget exhausted")
+                return mapOf("ok" to false, "healthy" to false, "reason" to "restart_budget_exhausted", "status" to getStatus())
+            }
+            appendLog("[runtime] auto-healing unresponsive local DSH container ($trigger)...")
+            stopEngineSync(keepForegroundService = true, emitStoppedEvent = false, cancelStartup = true, nextState = "starting")
+            val started = startEngineSync()
+            return mapOf(
+                "ok" to (started["ok"] == true),
+                "healthy" to (started["ok"] == true),
+                "restarted" to true,
+                "status" to getStatus()
+            )
+        } finally {
+            healthCheckInFlight.set(false)
+        }
     }
 
     private fun containerEntryExists(relPath: String): Boolean {
@@ -1374,7 +1745,8 @@ class RuntimeController private constructor(
     private fun syncFastOverlaysIfNeeded(activeSlot: String): Boolean {
         val manifest = bundled.loadManifest() ?: return false
         val arts = manifest.optJSONObject("artifacts") ?: return false
-        var updated = false
+        var shimsUpdated = false
+        var bridgeUpdated = false
         synchronized(bootstrapLock) {
             val st = readMeta()
             arts.optJSONObject("shims")?.let { art ->
@@ -1407,7 +1779,7 @@ class RuntimeController private constructor(
                         updateMeta { it.put("shimsSha256", wantSha) }
                     }
                     etcPrepared = false
-                    updated = true
+                    shimsUpdated = true
                 }
             }
             arts.optJSONObject("gbridge")?.let { art ->
@@ -1415,7 +1787,7 @@ class RuntimeController private constructor(
                 val prevSha = st.optString("gbridgeSha256_$activeSlot", st.optString("gbridgeSha256", ""))
                 val targetSlotDir = if (activeSlot == "slot-b") slotB else slotA
                 val bridgeDir = File(targetSlotDir, "dsh-gbridge")
-                val patchFile = File(bridgeDir, "cordis.patch.yml")
+                val patchFile = File(bridgeDir, cordisPatchFileName(localWebUiEnabled))
                 val needBridge = !File(bridgeDir, "lib/index.js").exists() ||
                     (wantSha.isNotEmpty() && wantSha != prevSha)
                 if (needBridge) {
@@ -1426,7 +1798,9 @@ class RuntimeController private constructor(
                     bundled.openStream(art.optString("asset"))?.use { ins ->
                         TarGzExtractor.extractStream(ins, stageDir, wantSha, art.optLong("bytes", 0L), freshDir = true)
                     } ?: error("无法读取 ${art.optString("asset")}")
-                    writeAndroidCordisPatch(File(stageDir, "cordis.patch.yml"))
+                    writeAndroidCordisPatch(File(stageDir, "cordis.patch.yml"), includeWebUiBundles = false, slotName = activeSlot)
+                    writeAndroidCordisPatch(File(stageDir, "cordis.patch.slim.yml"), includeWebUiBundles = false, slotName = activeSlot)
+                    writeAndroidCordisPatch(File(stageDir, "cordis.patch.full.yml"), includeWebUiBundles = true, slotName = activeSlot)
                     val movedOld = if (bridgeDir.exists()) bridgeDir.renameTo(backupDir) else false
                     if (!stageDir.renameTo(bridgeDir)) {
                         TarGzExtractor.deleteTreeNoFollow(bridgeDir)
@@ -1447,20 +1821,20 @@ class RuntimeController private constructor(
                             if (bridgeVer.isNotEmpty()) it.put("bridgeVersion", bridgeVer)
                         }
                     }
-                    updated = true
+                    bridgeUpdated = true
                 } else if (!patchFile.exists() ||
                     !runCatching {
-                        patchFile.bufferedReader().use { it.readLine()?.trim() } == currentCordisPatchHeader()
+                        patchFile.bufferedReader().use { it.readLine()?.trim() } == currentCordisPatchHeader(localWebUiEnabled)
                     }.getOrDefault(false)
                 ) {
-                    writeAndroidCordisPatch(patchFile)
+                    writeAndroidCordisPatch(patchFile, includeWebUiBundles = localWebUiEnabled, slotName = activeSlot)
                 }
             }
-            if (updated) {
+            if (shimsUpdated) {
                 if (ubuntuRoot.exists()) ensureContainerEtcFiles(force = true)
             }
         }
-        return updated
+        return shimsUpdated || bridgeUpdated
     }
 
     private data class RemoteDownloadEstimate(
@@ -1831,6 +2205,13 @@ class RuntimeController private constructor(
                 var windowBytes = 0L
                 var windowStartMs = SystemClock.elapsedRealtime()
                 val buf = ByteArray(65536)
+                // Compute SHA-256 inline while streaming fresh downloads (resumeFrom == 0) to skip
+                // a full 197MB post-download flash re-read!
+                val inlineDigest = if (!appendMode && wantSha.isNotEmpty()) {
+                    MessageDigest.getInstance("SHA-256")
+                } else {
+                    null
+                }
 
                 conn.inputStream.use { ins ->
                     FileOutputStream(partFile, appendMode).use { fos ->
@@ -1863,6 +2244,7 @@ class RuntimeController private constructor(
                                     }
                                 }
                                 fos.write(buf, 0, n)
+                                inlineDigest?.update(buf, 0, n)
                                 downloaded += n
                                 windowBytes += n
                                 val nowMs = SystemClock.elapsedRealtime()
@@ -1910,14 +2292,18 @@ class RuntimeController private constructor(
                     throw java.io.IOException("下载不完整（${partFile.length()} / $expectedBytes 字节）")
                 }
                 if (wantSha.isNotEmpty()) {
-                    sendProgress(
-                        "verifying",
-                        pctStart + pctSpan,
-                        "正在校验 $displayName SHA-256 完整性…",
-                        mapOf("canCancel" to false),
-                        force = true
-                    )
-                    val actualSha = computeFileSha256(partFile)
+                    val actualSha = if (inlineDigest != null) {
+                        inlineDigest.digest().joinToString("") { "%02x".format(it) }
+                    } else {
+                        sendProgress(
+                            "verifying",
+                            pctStart + pctSpan,
+                            "正在校验 $displayName SHA-256 完整性…",
+                            mapOf("canCancel" to false),
+                            force = true
+                        )
+                        computeFileSha256(partFile)
+                    }
                     if (!actualSha.equals(wantSha, ignoreCase = true)) {
                         runCatching { partFile.delete() }
                         if (resumedInAttempt && !retriedFromZero) {
@@ -2053,7 +2439,7 @@ class RuntimeController private constructor(
             "runtimeTotalBytes" to dlEstimate.totalBytes,
             "runtimeDownloadBytes" to dlEstimate.remainingBytes,
             "hasPartialDownload" to dlEstimate.hasPartial,
-            "isMeteredNetwork" to isMeteredNetwork(),
+            "isMeteredNetwork" to (dlEstimate.remainingBytes > 0L && isMeteredNetwork()),
             "customRuntimeMirrorUrl" to m.optString("customRuntimeMirrorUrl", ""),
             "bootstrapActive" to bootstrapRunning.get(),
             "homePath" to homeDir.absolutePath,
@@ -2816,6 +3202,37 @@ class RuntimeController private constructor(
         }.getOrNull()
     }
 
+    private fun findDescendantPids(rootPid: Int): List<Int> {
+        val myPid = android.os.Process.myPid()
+        val ppidByPid = HashMap<Int, Int>()
+        runCatching {
+            File("/proc").listFiles()?.forEach { entry ->
+                val p = entry.name.toIntOrNull() ?: return@forEach
+                if (p <= 1 || p == myPid) return@forEach
+                val statText = runCatching { File(entry, "stat").readText() }.getOrNull() ?: return@forEach
+                val closeIdx = statText.lastIndexOf(')')
+                if (closeIdx < 0 || closeIdx + 2 >= statText.length) return@forEach
+                val fields = statText.substring(closeIdx + 2).trim().split(WHITESPACE_REGEX)
+                val ppid = fields.getOrNull(1)?.toIntOrNull() ?: return@forEach
+                ppidByPid[p] = ppid
+            }
+        }
+        val descendants = mutableListOf<Int>()
+        val queue = ArrayDeque<Int>()
+        queue.add(rootPid)
+        val visited = HashSet<Int>().apply { add(rootPid) }
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            for ((child, parent) in ppidByPid) {
+                if (parent == cur && visited.add(child)) {
+                    descendants.add(child)
+                    queue.add(child)
+                }
+            }
+        }
+        return descendants
+    }
+
     private fun killProcessGroupSafe(pid: Int) {
         if (pid <= 1 || pid == android.os.Process.myPid()) return
         val stat = readProcStat(pid)
@@ -2824,8 +3241,15 @@ class RuntimeController private constructor(
         val myPgid = readProcStat(android.os.Process.myPid())?.second ?: -1
         val targetPgid = stat?.second ?: -1
         val canKillGroup = targetPgid > 1 && targetPgid != myPgid
+        // When PRoot shares the Android app's PGID (`canKillGroup == false`), collect its same-UID
+        // `/proc` descendant tree (node/bash/MCP children) so SIGKILLing PRoot never leaks orphans on :13080!
+        val descendants = if (!canKillGroup) findDescendantPids(pid) else emptyList()
         if (canKillGroup) {
             runCatching { Os.kill(-targetPgid, 15) } // SIGTERM whole container session/process group
+        } else {
+            for (child in descendants.asReversed()) {
+                runCatching { Os.kill(child, 15) }
+            }
         }
         if (!isZombie) {
             runCatching { Os.kill(pid, 15) }
@@ -2833,6 +3257,10 @@ class RuntimeController private constructor(
         runCatching { Thread.sleep(150) }
         if (canKillGroup) {
             runCatching { Os.kill(-targetPgid, 9) } // SIGKILL remaining children (bash/MCP/dev servers)
+        } else {
+            for (child in descendants.asReversed()) {
+                runCatching { Os.kill(child, 9) }
+            }
         }
         if (!isZombie) {
             runCatching { Os.kill(pid, 9) }
@@ -2885,6 +3313,9 @@ class RuntimeController private constructor(
         cancelStartup: Boolean = true,
         nextState: String = "stopped"
     ) {
+        if (keepForegroundService) {
+            keepFgsAcrossStop.set(true)
+        }
         if (cancelStartup) {
             autoRecoverPending.set(false)
             stopEpoch.incrementAndGet()
@@ -2894,6 +3325,7 @@ class RuntimeController private constructor(
                 runCatching { inFlightLatch.await(2500, TimeUnit.MILLISECONDS) }
             }
         }
+        var shouldDismissOverlay = false
         synchronized(engineLock) {
             dshProcess?.let { proc ->
                 appendLog("[runtime] stopping DSH engine...")
@@ -2915,6 +3347,8 @@ class RuntimeController private constructor(
                         proc.waitFor(500, TimeUnit.MILLISECONDS)
                     }
                 }
+                // Close stdout pipe so any blocked log reader thread exits immediately even if a grandchild held fd 1/2.
+                runCatching { proc.inputStream.close() }
                 extractProcessPid(proc)?.let { procPid ->
                     if (procPid > 1) killProcessGroupSafe(procPid)
                 }
@@ -2927,14 +3361,18 @@ class RuntimeController private constructor(
             engineState = nextState
             SafetyGate.endTurn()
             GrassBagEngineService.clearNativeActiveWork()
-            PhoneOverlayController.getInstance(ctx).dismissAll()
+            shouldDismissOverlay = true
             runCatching { if (bridgeSocket.exists()) bridgeSocket.delete() }
             if (!keepForegroundService) {
+                keepFgsAcrossStop.set(false)
                 GrassBagEngineService.stop(ctx)
             }
             if (emitStoppedEvent) {
                 emit("engine_state", mapOf("state" to nextState))
             }
+        }
+        if (shouldDismissOverlay) {
+            PhoneOverlayController.peekInstance()?.dismissAll()
         }
     }
 
@@ -2971,7 +3409,8 @@ class RuntimeController private constructor(
         workDirInsideContainer: String = "/root",
         includeBridgeSecrets: Boolean = false,
         forceProot: Boolean? = null,
-        disableProotSeccomp: Boolean? = null
+        disableProotSeccomp: Boolean? = null,
+        compileCacheEmpty: Boolean = false
     ): Pair<ProcessBuilder, String> {
         val nativeLibDir = File(ctx.applicationInfo.nativeLibraryDir)
         val tawcBin = File(nativeLibDir, "libtawcroot.so")
@@ -3038,8 +3477,9 @@ class RuntimeController private constructor(
                 "-b", "${shimsRoot.absolutePath}:/opt/shims",
                 "-b", "${runRoot.absolutePath}:/run/grassbag"
             )
-            // Only bind /dev/pts separately if SELinux permits opening /dev/pts directly (otherwise /dev handles it).
-            if (canOpenDirForBind("/dev/pts")) {
+            // Only bind /dev/pts separately if SELinux permits opening /dev/pts directly (cached once).
+            val canPts = cachedCanBindDevPts ?: canOpenDirForBind("/dev/pts").also { cachedCanBindDevPts = it }
+            if (canPts) {
                 args.addAll(listOf("-b", "/dev/pts:/dev/pts"))
             }
             if (mountSdcard) {
@@ -3057,6 +3497,7 @@ class RuntimeController private constructor(
             val args = mutableListOf(
                 prootBin.absolutePath,
                 "-0",
+                "--kill-on-exit",
                 "--link2symlink",
                 "-r", ubuntuRoot.absolutePath,
                 "-b", "/dev",
@@ -3097,6 +3538,15 @@ class RuntimeController private constructor(
                 put("PROOT_TMP_DIR", prootTmpDir.absolutePath)
                 if (effectiveDisableSeccomp) {
                     put("PROOT_NO_SECCOMP", "1")
+                } else {
+                    // Android 9+ kernels are Linux >= 4.8; skip PRoot's startup seccomp probe fork!
+                    val rel = runCatching { Os.uname().release }.getOrDefault("")
+                    val parts = rel.split('.')
+                    val maj = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                    val min = parts.getOrNull(1)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 0
+                    if (maj > 4 || (maj == 4 && min >= 8)) {
+                        put("PROOT_ASSUME_NEW_SECCOMP", "1")
+                    }
                 }
             }
             put("HOME", "/root")
@@ -3133,27 +3583,29 @@ class RuntimeController private constructor(
                 put("https_proxy", proxyUrl)
                 put("NO_PROXY", noProxyList)
                 put("no_proxy", noProxyList)
+                // Required on Node 24 so built-in `fetch()`/`undici` actually honors HTTP_PROXY/HTTPS_PROXY!
+                put("NODE_USE_ENV_PROXY", "1")
             }
+            put("GBRIDGE_NET_GEN_FILE", "/run/grassbag/net-gen")
             if (includeBridgeSecrets) {
                 // Scope shim + V8 compile cache strictly to the DSH engine process (not shells/npm/droid scripts).
                 put("GBRIDGE_DSH_BOOT", "1")
                 put("GBRIDGE_BOOT_CACHE_TIMEOUT_MS", if (forceProot == true) "120000" else "90000")
+                put("GBRIDGE_BOOT_CACHE_GRACE_MS", "500")
+                if (compileCacheEmpty) {
+                    put("GBRIDGE_COMPILE_CACHE_EMPTY", "1")
+                }
                 put("NODE_COMPILE_CACHE", "/root/.cache/node-compile-cache")
                 put("GBRIDGE_UNIX_SOCKET", "/run/grassbag/bridge.sock")
                 put("GBRIDGE_PHONE_SOCKET", "/run/grassbag/phone-control.sock")
                 put("GBRIDGE_PID_FILE", "/run/grassbag/dsh-engine.pid")
                 // Deliver bearer tokens via a one-time 0600 file that dsh-gbridge immediately unlinks on import,
                 // so `/proc/<pid>/environ` never exposes privileged tokens to same-UID terminal/agent processes.
-                val secretFileName = ".boot-${vault.generateRandomToken(12)}.json"
+                // Use UUID instead of `vault` so local cold boot never touches KeystoreVault / gb_vault_v1 XML!
+                val secretFileName = ".boot-${UUID.randomUUID().toString().replace("-", "").take(24)}.json"
                 val secretHostFile = File(runRoot, secretFileName)
                 val wroteSecretsFile = runCatching {
-                    runRoot.mkdirs()
-                    // Clean up any stale unconsumed bootstrap files from crashed starts.
-                    runRoot.listFiles()?.forEach { f ->
-                        if (f.name.startsWith(".boot-") && f.name.endsWith(".json")) {
-                            runCatching { f.delete() }
-                        }
-                    }
+                    if (!runRoot.isDirectory) runRoot.mkdirs()
                     val fd = Os.open(
                         secretHostFile.absolutePath,
                         OsConstants.O_CREAT or OsConstants.O_WRONLY or OsConstants.O_TRUNC,
@@ -3168,6 +3620,16 @@ class RuntimeController private constructor(
                         Os.write(fd, payload, 0, payload.size)
                     } finally {
                         Os.close(fd)
+                    }
+                    // Clean up any stale unconsumed bootstrap files asynchronously AFTER writing.
+                    worker.execute {
+                        runCatching {
+                            runRoot.listFiles()?.forEach { f ->
+                                if (f.name != secretFileName && f.name.startsWith(".boot-") && f.name.endsWith(".json")) {
+                                    runCatching { f.delete() }
+                                }
+                            }
+                        }
                     }
                     true
                 }.getOrDefault(false)
@@ -3228,6 +3690,11 @@ class RuntimeController private constructor(
         }
 
         try {
+            // Re-ensure local UDS daemons idempotently so `/v1/keepalive` and `droid` sockets
+            // stay healthy even if a socket was removed or init failed earlier.
+            runCatching { phoneDaemon.start() }
+            runCatching { droidDaemon.start() }
+
             val st = readMeta()
             val activeSlot = st.optString("activeSlot", "slot-a")
             if (!isContainerExtracted() || !isSlotExtracted(activeSlot)) {
@@ -3238,9 +3705,10 @@ class RuntimeController private constructor(
                 return mapOf("ok" to false, "error" to "runtime_not_initialized", "status" to getStatus())
             }
 
-            // Adopt an already-healthy local DSH instance ONLY when a prior pid/socket exists AND
-            // any recorded PID is genuinely alive (avoids slow stale UDS + cold HttpURLConnection
-            // probes after an OEM background kill!).
+            // Adopt an already-healthy local DSH instance via fast UDS probe (retrying once on 503
+            // reloading / brief GC pause). NEVER delete a live `bridge.sock` while `recordedPid` is
+            // still alive without first killing `recordedPid` — otherwise `:13080` wedges on EADDRINUSE!
+            var adoptedPid: Int? = null
             val existingCaps = if (pidFile.exists() || bridgeSocket.exists()) {
                 val recordedPid = runCatching {
                     if (pidFile.isFile) pidFile.readText().trim().toIntOrNull() else null
@@ -3249,8 +3717,39 @@ class RuntimeController private constructor(
                     runCatching { pidFile.delete() }
                     runCatching { if (bridgeSocket.exists()) bridgeSocket.delete() }
                     null
+                } else if (bridgeSocket.exists()) {
+                    var udsProbe = probeUdsCapabilitiesWithStatus(timeoutMs = 1200)
+                    if (udsProbe.first == null && (udsProbe.second == 503 || recordedPid != null)) {
+                        runCatching { Thread.sleep(350L) }
+                        udsProbe = probeUdsCapabilitiesWithStatus(timeoutMs = 1800)
+                    }
+                    val udsCaps = udsProbe.first
+                    if (udsCaps != null) {
+                        adoptedPid = recordedPid
+                        udsCaps
+                    } else if (recordedPid != null) {
+                        // Living recorded PID failed UDS adoption (deadlocked / 401 token mismatch / broken socket):
+                        // terminate it cleanly BEFORE deleting `bridge.sock` so `:13080` is guaranteed free!
+                        appendLog("[runtime] stale/unresponsive recorded engine pid=$recordedPid (udsStatus=${udsProbe.second}); terminating before respawn")
+                        killRecordedEnginePid()
+                        runCatching { bridgeSocket.delete() }
+                        null
+                    } else {
+                        runCatching { bridgeSocket.delete() }
+                        null
+                    }
+                } else if (recordedPid != null) {
+                    val tcpCaps = probeLocalCapabilities()
+                    if (tcpCaps != null) {
+                        adoptedPid = recordedPid
+                        tcpCaps
+                    } else {
+                        appendLog("[runtime] unresponsive recorded engine pid=$recordedPid without bridge.sock; terminating before respawn")
+                        killRecordedEnginePid()
+                        null
+                    }
                 } else {
-                    probeLocalCapabilities()
+                    null
                 }
             } else {
                 null
@@ -3266,30 +3765,28 @@ class RuntimeController private constructor(
                 } else {
                     synchronized(engineLock) {
                         adoptedRunning = true
+                        activeExecutorUsed = activeExecutorUsed ?: effectiveExecutorMode()
                         lastCapabilitiesDshVersion = existingCaps.optString("dshVersion", "0.2.2-rc.5")
+                        lastEngineEndpointsCount = existingCaps.optInt("endpointsCount", 0)
                         engineState = "running"
                         lastEngineError = null
                     }
-                    GrassBagEngineService.startOrUpdate(
-                        ctx,
-                        "GrassBag 本机引擎运行中",
-                        "DSH $lastCapabilitiesDshVersion · 后台保活中",
-                        releaseWakeLock = true
-                    )
+                    keepFgsAcrossStop.set(false)
+                    adoptedPid?.let { startAdoptedPidMonitor(it) }
+                    fgsExecutor.execute {
+                        if (stopEpoch.get() == myStartEpoch && isEngineAlive()) {
+                            runCatching {
+                                GrassBagEngineService.startOrUpdate(
+                                    ctx,
+                                    "GrassBag 本机引擎运行中",
+                                    "DSH $lastCapabilitiesDshVersion · 后台保活中",
+                                    releaseWakeLock = true
+                                )
+                            }
+                        }
+                    }
                     appendLog("[runtime] adopted existing healthy DSH on :$LOCAL_DSH_PORT (version=$lastCapabilitiesDshVersion)")
-                    emit(
-                        "engine_ready",
-                        mapOf(
-                            "bridgeSocketPath" to bridgeSocket.absolutePath,
-                            "bridgeHttpUrl" to "http://127.0.0.1:$LOCAL_DSH_PORT",
-                            "dshWebUrl" to (dshWebUrl ?: "http://127.0.0.1:$LOCAL_DSH_PORT"),
-                            "bridgeToken" to bridgeToken,
-                            "dshVersion" to lastCapabilitiesDshVersion,
-                            "endpointsCount" to existingCaps.optInt("endpointsCount", 0),
-                            "udsReady" to bridgeSocket.exists(),
-                            "capabilities" to existingCaps.toString()
-                        )
-                    )
+                    emit("engine_ready", currentEngineReadyEvent() + ("capabilities" to existingCaps.toString()))
                     return mapOf("ok" to true, "alreadyRunning" to true, "capabilities" to existingCaps.toString(), "status" to getStatus())
                 }
             }
@@ -3326,9 +3823,9 @@ class RuntimeController private constructor(
             }
 
             // Keep Android 12-16 cached-app freezer & Doze from stalling cold V8 boot,
-            // but launch the FGS notification off the pre-spawn critical path so `spawnProcess()` starts immediately!
-            worker.execute {
-                if (stopEpoch.get() == myStartEpoch) {
+            // serialized on `fgsExecutor` so startup/ready FGS updates can NEVER reorder or outlive stop!
+            fgsExecutor.execute {
+                if (stopEpoch.get() == myStartEpoch && engineState == "starting") {
                     runCatching {
                         GrassBagEngineService.startOrUpdate(
                             ctx,
@@ -3371,7 +3868,7 @@ class RuntimeController private constructor(
             for ((idx, attempt) in attempts.withIndex()) {
                 if (stopEpoch.get() != myStartEpoch) {
                     appendLog("[runtime] startup cancelled by stop request before attempt #${idx + 1}")
-                    if (!isEngineAlive() && activeToolkitInstalls.get() <= 0 && !upgradeInProgress.get()) {
+                    if (!ownsForegroundService() && !keepFgsAcrossStop.get()) {
                         GrassBagEngineService.stop(ctx)
                     }
                     return mapOf("ok" to false, "error" to "engine_stopped", "status" to getStatus())
@@ -3406,7 +3903,7 @@ class RuntimeController private constructor(
                 }
                 if (stopEpoch.get() != myStartEpoch) {
                     appendLog("[runtime] startup aborted by stop request")
-                    if (!isEngineAlive() && activeToolkitInstalls.get() <= 0 && !upgradeInProgress.get()) {
+                    if (!ownsForegroundService() && !keepFgsAcrossStop.get()) {
                         GrassBagEngineService.stop(ctx)
                     }
                     return mapOf("ok" to false, "error" to "engine_stopped", "status" to getStatus())
@@ -3461,7 +3958,7 @@ class RuntimeController private constructor(
                 engineState = "error"
                 lastEngineError = combinedErr
             }
-            if (activeToolkitInstalls.get() <= 0 && !upgradeInProgress.get()) {
+            if (!ownsForegroundService() && !keepFgsAcrossStop.get()) {
                 GrassBagEngineService.stop(ctx)
             }
             emit("engine_state", mapOf("state" to "error", "error" to lastEngineError))
@@ -3474,7 +3971,7 @@ class RuntimeController private constructor(
                 engineState = "error"
                 lastEngineError = errMsg
             }
-            if (!isEngineAlive() && activeToolkitInstalls.get() <= 0 && !upgradeInProgress.get()) {
+            if (!ownsForegroundService() && !keepFgsAcrossStop.get()) {
                 GrassBagEngineService.stop(ctx)
             }
             emit("engine_state", mapOf("state" to "error", "error" to errMsg))
@@ -3502,11 +3999,17 @@ class RuntimeController private constructor(
         val executorTag: String
         val sawAnyStdout = AtomicBoolean(false)
         val sawUserlandOutput = AtomicBoolean(false)
+        val udsEndpointsReady = AtomicBoolean(false)
+        val dshWebUrlAtMs = AtomicLong(0L)
         val stdoutDrainedLatch = CountDownLatch(1)
+        val compileCacheEmpty = isCompileCacheEmpty(File(homeDir, ".cache/node-compile-cache"))
         synchronized(engineLock) {
             if (stopEpoch.get() != startEpoch) {
                 return mapOf("ok" to false, "error" to "engine_stopped", "status" to getStatus())
             }
+            // Always kill any lingering recorded engine PID BEFORE removing `pidFile` / `bridge.sock`
+            // so a surviving orphan can NEVER hold `:13080` and trigger permanent EADDRINUSE!
+            killRecordedEnginePid()
             runCatching { if (bridgeSocket.exists()) bridgeSocket.delete() }
             runCatching { if (pidFile.exists()) pidFile.delete() }
             engineState = "starting"
@@ -3515,14 +4018,16 @@ class RuntimeController private constructor(
             lastEngineError = null
             emit("engine_state", mapOf("state" to "starting"))
 
+            val resolvedSlotName = if (activeSlot == "slot-b") "slot-b" else "slot-a"
+            val patchFileName = cordisPatchFileName(localWebUiEnabled)
             val (pb, tag) = buildProotProcess(
                 listOf(
                     "/usr/local/bin/node",
                     "--no-warnings",
                     "--import=/opt/shims/android-shim.mjs",
-                    "/opt/dsh-slots/current/node_modules/@deepseek-ai/dsh/lib/bin.js",
+                    "/opt/dsh-slots/$resolvedSlotName/node_modules/@deepseek-ai/dsh/lib/bin.js",
                     "web",
-                    "--patch", "/opt/dsh-slots/current/dsh-gbridge/cordis.patch.yml",
+                    "--patch", "/opt/dsh-slots/$resolvedSlotName/dsh-gbridge/$patchFileName",
                     "--",
                     "--no-open",
                     "--host", "127.0.0.1",
@@ -3531,7 +4036,8 @@ class RuntimeController private constructor(
                 "/root/workspace",
                 includeBridgeSecrets = true,
                 forceProot = forceProot,
-                disableProotSeccomp = disableProotSeccomp
+                disableProotSeccomp = disableProotSeccomp,
+                compileCacheEmpty = compileCacheEmpty
             )
             executorTag = tag
             activeExecutorUsed = tag
@@ -3560,6 +4066,8 @@ class RuntimeController private constructor(
                 }
             }
 
+            // 1) Stdout/stderr log drainer (decoupled from process exit so a grandchild inheriting fd 1/2
+            //    can NEVER freeze crash detection or auto-recovery!)
             worker.execute {
                 try {
                     runCatching {
@@ -3585,13 +4093,17 @@ class RuntimeController private constructor(
                                 var wake = false
                                 DSH_WEB_URL_REGEX.find(line)?.value?.let { foundUrl ->
                                     dshWebUrl = foundUrl
+                                    dshWebUrlAtMs.compareAndSet(0L, SystemClock.elapsedRealtime())
                                     emit("engine_web_url", mapOf("dshWebUrl" to foundUrl))
                                     wake = true
                                 }
-                                if (line.contains("UDS listener ready") || line.contains("gbridge")) {
+                                if (line.contains("[gbridge] UDS endpoints ready")) {
+                                    udsEndpointsReady.set(true)
+                                    wake = true
+                                } else if (line.contains("UDS listener ready") || line.contains("gbridge")) {
                                     wake = true
                                 }
-                                appendLog("[dsh] $line")
+                                appendLog("[dsh] ${if (line.length > 4096) line.take(4096) + "…" else line}")
                                 if (wake) {
                                     synchronized(readinessSignal) { readinessSignal.notifyAll() }
                                 }
@@ -3601,14 +4113,23 @@ class RuntimeController private constructor(
                 } finally {
                     stdoutDrainedLatch.countDown()
                 }
+            }
+
+            // 2) Dedicated process-exit monitor (triggers immediately on `proc.waitFor()` regardless of stdio EOF!)
+            worker.execute {
                 val code = runCatching { proc.waitFor() }.getOrDefault(-1)
+                // Give stdout reader a brief 250ms grace to flush final stderr lines, then close pipe if a grandchild held it open.
+                if (!runCatching { stdoutDrainedLatch.await(250, TimeUnit.MILLISECONDS) }.getOrDefault(true)) {
+                    runCatching { proc.inputStream.close() }
+                }
                 appendLog("[runtime] DSH process ($tag) exited with code $code")
                 synchronized(readinessSignal) { readinessSignal.notifyAll() }
+                var shouldDismissOverlay = false
                 synchronized(engineLock) {
                     if (dshProcess === proc) {
                         SafetyGate.endTurn()
                         GrassBagEngineService.clearNativeActiveWork()
-                        PhoneOverlayController.getInstance(ctx).dismissAll()
+                        shouldDismissOverlay = true
                         dshProcess = null
                         runCatching { if (bridgeSocket.exists()) bridgeSocket.delete() }
                         runCatching { if (pidFile.exists()) pidFile.delete() }
@@ -3619,6 +4140,14 @@ class RuntimeController private constructor(
                         if (engineState == "starting") {
                             lastEngineError = formattedErr
                         } else if (engineState != "stopped") {
+                            // If `tawcroot` crashed post-boot with a hard kernel/seccomp signal (SIGILL/SIGABRT/SIGBUS/SIGSEGV/SIGSYS),
+                            // cache PRoot fallback before auto-recovery so we don't loop crashing in tawcroot!
+                            if (tag == "tawcroot" && code in setOf(132, 134, 135, 139, 159)) {
+                                runCatching {
+                                    updateMeta { it.put("tawcUnsupportedFingerprint", Build.FINGERPRINT) }
+                                }
+                                appendLog("[runtime] cached proot fallback after post-boot tawcroot hard signal ($code)")
+                            }
                             val canAutoRecover = stopEpoch.get() == startEpoch &&
                                 !bootstrapRunning.get() &&
                                 !upgradeInProgress.get() &&
@@ -3628,13 +4157,19 @@ class RuntimeController private constructor(
                                 engineState = "starting"
                                 lastEngineError = null
                                 appendLog("[runtime] unexpected DSH exit (code=$code); keeping FGS alive and auto-recovering...")
-                                GrassBagEngineService.startOrUpdate(
-                                    ctx,
-                                    "GrassBag 正在自动恢复本机引擎…",
-                                    "检测到后台进程中断，正在自动重启 DSH 核心",
-                                    wakeLockMs = 180_000L,
-                                    holdWifiLock = true
-                                )
+                                fgsExecutor.execute {
+                                    if (stopEpoch.get() == startEpoch) {
+                                        runCatching {
+                                            GrassBagEngineService.startOrUpdate(
+                                                ctx,
+                                                "GrassBag 正在自动恢复本机引擎…",
+                                                "检测到后台进程中断，正在自动重启 DSH 核心",
+                                                wakeLockMs = 180_000L,
+                                                holdWifiLock = true
+                                            )
+                                        }
+                                    }
+                                }
                                 emit("engine_state", mapOf("state" to "starting", "exitCode" to code, "recovering" to true))
                                 val backoffMs = nextAutoRestartBackoffMs()
                                 worker.execute {
@@ -3642,6 +4177,13 @@ class RuntimeController private constructor(
                                         runCatching { Thread.sleep(backoffMs) }
                                         if (stopEpoch.get() == startEpoch && !bootstrapRunning.get() && !upgradeInProgress.get()) {
                                             startEngineSync()
+                                        } else {
+                                            synchronized(engineLock) {
+                                                if (engineState == "starting" && activeStartupLatch == null && !isEngineAlive()) {
+                                                    engineState = "stopped"
+                                                    emit("engine_state", mapOf("state" to "stopped"))
+                                                }
+                                            }
                                         }
                                     } finally {
                                         autoRecoverPending.set(false)
@@ -3650,7 +4192,7 @@ class RuntimeController private constructor(
                             } else {
                                 engineState = "error"
                                 lastEngineError = formattedErr
-                                if (activeToolkitInstalls.get() <= 0) {
+                                if (!ownsForegroundService() && !keepFgsAcrossStop.get()) {
                                     GrassBagEngineService.stop(ctx)
                                 }
                                 emit("engine_state", mapOf("state" to engineState, "exitCode" to code, "error" to lastEngineError))
@@ -3658,12 +4200,14 @@ class RuntimeController private constructor(
                         }
                     }
                 }
+                if (shouldDismissOverlay) {
+                    PhoneOverlayController.peekInstance()?.dismissAll()
+                }
             }
         }
 
         // Executor-aware monotonic startup budget: allow 75s on cold V8 compile-cache miss for tawcroot,
         // 60s on warm tawcroot, and 120s for slower PRoot on older phones.
-        val compileCacheEmpty = isCompileCacheEmpty(File(homeDir, ".cache/node-compile-cache"))
         val timeoutMs = when {
             forceProot -> 120_000L
             compileCacheEmpty -> 75_000L
@@ -3706,9 +4250,12 @@ class RuntimeController private constructor(
                     readyViaUds = true
                 }
             }
-            // Only fire fallback TCP HTTP probe when `dshWebUrl` is already printed or after 6s
-            // (avoids triggering cold HttpURLConnection/OkHttp classload + ECONNREFUSED while bridge.sock boots).
-            if (probe.first == null && (dshWebUrl != null || (elapsed >= 6000L && nowMs - lastBlindTcpProbeAt >= 500L))) {
+            // Only fire fallback TCP HTTP probe if UDS still hasn't responded 3.5s after `dshWebUrl`
+            // or after 6s total (avoids cold HttpURLConnection/OkHttp classload on normal UDS boots!).
+            val webUrlAgeMs = dshWebUrlAtMs.get().let { if (it > 0L) nowMs - it else 0L }
+            if (probe.first == null &&
+                ((webUrlAgeMs >= 3500L || elapsed >= 6000L) && nowMs - lastBlindTcpProbeAt >= 500L)
+            ) {
                 lastBlindTcpProbeAt = nowMs
                 probe = probeLocalCapabilitiesWithStatus()
             }
@@ -3752,35 +4299,34 @@ class RuntimeController private constructor(
                     return mapOf("ok" to false, "error" to "engine_stopped_during_startup", "status" to getStatus())
                 }
                 val bootMs = SystemClock.elapsedRealtime() - t0
-                GrassBagEngineService.startOrUpdate(
-                    ctx,
-                    "GrassBag 本机引擎运行中",
-                    "DSH $lastCapabilitiesDshVersion ($executorTag) · 后台保活中",
-                    releaseWakeLock = activeToolkitInstalls.get() <= 0 && !GrassBagEngineService.hasNativeActiveWork()
-                )
-                appendLog("[runtime] DSH READY in ${bootMs}ms! executor=$executorTag version=$lastCapabilitiesDshVersion endpoints=${caps.optInt("endpointsCount")} uds=${bridgeSocket.exists()} readyViaUds=$readyViaUds webUrl=${dshWebUrl != null} slim=${!localWebUiEnabled} port=$LOCAL_DSH_PORT")
-                emit(
-                    "engine_ready",
-                    mapOf(
-                        "bridgeSocketPath" to bridgeSocket.absolutePath,
-                        "bridgeHttpUrl" to "http://127.0.0.1:$LOCAL_DSH_PORT",
-                        "dshWebUrl" to (dshWebUrl ?: "http://127.0.0.1:$LOCAL_DSH_PORT"),
-                        "bridgeToken" to bridgeToken,
-                        "dshVersion" to lastCapabilitiesDshVersion,
-                        "executorMode" to executorTag,
-                        "bootMs" to bootMs,
-                        "endpointsCount" to caps.optInt("endpointsCount", 0),
-                        "udsReady" to bridgeSocket.exists(),
-                        "capabilities" to caps.toString()
-                    )
-                )
+                val endpointsCount = caps.optInt("endpointsCount", 0)
+                lastEngineBootMs = bootMs
+                lastEngineEndpointsCount = endpointsCount
+                keepFgsAcrossStop.set(false)
+                appendLog("[runtime] DSH READY in ${bootMs}ms! executor=$executorTag version=$lastCapabilitiesDshVersion endpoints=$endpointsCount uds=${bridgeSocket.exists()} readyViaUds=$readyViaUds webUrl=${dshWebUrl != null} slim=${!localWebUiEnabled} port=$LOCAL_DSH_PORT")
+                // Emit `engine_ready` BEFORE FGS notification Binder IPCs so Flutter starts `/bootstrap`
+                // and WS immediately with zero NotificationManager wait!
+                emit("engine_ready", currentEngineReadyEvent() + ("capabilities" to caps.toString()))
+                val readyVersion = lastCapabilitiesDshVersion
+                fgsExecutor.execute {
+                    if (stopEpoch.get() == startEpoch && isEngineAlive() && engineState == "running") {
+                        runCatching {
+                            GrassBagEngineService.startOrUpdate(
+                                ctx,
+                                "GrassBag 本机引擎运行中",
+                                "DSH $readyVersion ($executorTag) · 后台保活中",
+                                releaseWakeLock = activeToolkitInstalls.get() <= 0 && !GrassBagEngineService.hasNativeActiveWork()
+                            )
+                        }
+                    }
+                }
                 return mapOf("ok" to true, "bootMs" to bootMs, "executorMode" to executorTag, "capabilities" to caps.toString(), "status" to getStatus())
             }
             val waitMs = when {
-                dshWebUrl != null || udsExists -> 15L
+                udsEndpointsReady.get() || udsExists -> 15L
+                dshWebUrl != null -> 25L
                 elapsed < 4_000L -> 35L
-                elapsed < 10_000L -> 90L
-                else -> 160L
+                else -> 50L
             }
             synchronized(readinessSignal) {
                 runCatching { readinessSignal.wait(waitMs) }
@@ -3831,19 +4377,47 @@ class RuntimeController private constructor(
         return probeLocalCapabilitiesWithStatus().first
     }
 
-    private fun probeUdsCapabilitiesWithStatus(): Pair<JSONObject?, Int> = runCatching {
+    private fun decodeHttpChunkedBytes(bodyBytes: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(bodyBytes.size)
+        var pos = 0
+        while (pos < bodyBytes.size) {
+            var lineEnd = -1
+            var i = pos
+            while (i + 1 < bodyBytes.size) {
+                if (bodyBytes[i] == '\r'.code.toByte() && bodyBytes[i + 1] == '\n'.code.toByte()) {
+                    lineEnd = i
+                    break
+                }
+                i++
+            }
+            if (lineEnd < 0) break
+            val sizeHex = String(bodyBytes, pos, lineEnd - pos, Charsets.US_ASCII).substringBefore(';').trim()
+            val chunkLen = sizeHex.toIntOrNull(16) ?: break
+            pos = lineEnd + 2
+            if (chunkLen == 0) break
+            val available = (bodyBytes.size - pos).coerceAtMost(chunkLen)
+            if (available > 0) out.write(bodyBytes, pos, available)
+            pos += available
+            if (pos + 2 <= bodyBytes.size && bodyBytes[pos] == '\r'.code.toByte() && bodyBytes[pos + 1] == '\n'.code.toByte()) {
+                pos += 2
+            }
+        }
+        return if (out.size() > 0) out.toByteArray() else bodyBytes
+    }
+
+    private fun probeUdsJsonWithStatus(path: String, timeoutMs: Int = 600): Pair<JSONObject?, Int> = runCatching {
         if (!bridgeSocket.exists()) return@runCatching null to -1
         val sock = LocalSocket(LocalSocket.SOCKET_STREAM)
         try {
             sock.connect(LocalSocketAddress(bridgeSocket.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
-            sock.soTimeout = 600
-            val req = "GET /gbridge/v1/capabilities HTTP/1.1\r\n" +
+            sock.soTimeout = timeoutMs
+            val req = "GET $path HTTP/1.1\r\n" +
                 "Host: localhost\r\n" +
                 "Authorization: Bearer $bridgeToken\r\n" +
                 "Connection: close\r\n\r\n"
             sock.outputStream.write(req.toByteArray(Charsets.UTF_8))
             sock.outputStream.flush()
-            val rawBytes = java.io.ByteArrayOutputStream()
+            val rawBytes = ByteArrayOutputStream()
             val buf = ByteArray(4096)
             var total = 0
             val maxProbeBytes = 128 * 1024
@@ -3857,46 +4431,56 @@ class RuntimeController private constructor(
                 }
                 if (total >= maxProbeBytes) break
             }
-            val raw = rawBytes.toString(Charsets.UTF_8.name())
-            val headerEnd = raw.indexOf("\r\n\r\n")
-            if (headerEnd < 0) return@runCatching null to -1
-            val statusLine = raw.substring(0, raw.indexOf("\r\n").coerceAtLeast(0))
-            val parts = statusLine.split(' ')
-            val code = parts.getOrNull(1)?.toIntOrNull() ?: -1
-            if (code !in 200..299) return@runCatching null to code
-            var body = raw.substring(headerEnd + 4)
-            if (raw.substring(0, headerEnd).contains("transfer-encoding: chunked", ignoreCase = true)) {
-                val decoded = StringBuilder()
-                var pos = 0
-                while (pos < body.length) {
-                    val lineEnd = body.indexOf("\r\n", pos)
-                    if (lineEnd < 0) break
-                    val sizeHex = body.substring(pos, lineEnd).substringBefore(';').trim()
-                    val chunkLen = sizeHex.toIntOrNull(16) ?: break
-                    pos = lineEnd + 2
-                    if (chunkLen == 0) break
-                    val end = (pos + chunkLen).coerceAtMost(body.length)
-                    decoded.append(body, pos, end)
-                    pos = end
-                    if (pos + 2 <= body.length && body.startsWith("\r\n", pos)) {
-                        pos += 2
-                    }
-                }
-                if (decoded.isNotEmpty()) {
-                    body = decoded.toString()
+            val allBytes = rawBytes.toByteArray()
+            var headerEnd = -1
+            for (i in 0 until allBytes.size - 3) {
+                if (allBytes[i] == '\r'.code.toByte() &&
+                    allBytes[i + 1] == '\n'.code.toByte() &&
+                    allBytes[i + 2] == '\r'.code.toByte() &&
+                    allBytes[i + 3] == '\n'.code.toByte()
+                ) {
+                    headerEnd = i
+                    break
                 }
             }
-            JSONObject(body) to code
+            if (headerEnd < 0) return@runCatching null to -1
+            val headerStr = String(allBytes, 0, headerEnd, Charsets.ISO_8859_1)
+            val statusLine = headerStr.substringBefore("\r\n")
+            val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: -1
+            if (code !in 200..299) return@runCatching null to code
+            var bodyBytes = allBytes.copyOfRange(headerEnd + 4, allBytes.size)
+            if (headerStr.contains("transfer-encoding: chunked", ignoreCase = true)) {
+                bodyBytes = decodeHttpChunkedBytes(bodyBytes)
+            }
+            JSONObject(String(bodyBytes, Charsets.UTF_8)) to code
         } finally {
             runCatching { sock.close() }
         }
     }.getOrDefault(null to -1)
 
-    private fun probeLocalCapabilitiesWithStatus(): Pair<JSONObject?, Int> = runCatching {
-        val conn = (URL("http://127.0.0.1:$LOCAL_DSH_PORT/gbridge/v1/capabilities").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+    private fun probeUdsCapabilitiesWithStatus(timeoutMs: Int = 600): Pair<JSONObject?, Int> =
+        probeUdsJsonWithStatus("/gbridge/v1/capabilities", timeoutMs)
+
+    private fun probeUdsHealthzWithStatus(timeoutMs: Int = 1500): Pair<JSONObject?, Int> {
+        val h = probeUdsJsonWithStatus("/gbridge/v1/healthz", timeoutMs)
+        if (h.first != null || h.second == 503 || h.second == 401) return h
+        // Backward compatibility with older gbridge bundles lacking `/healthz`
+        if (h.second == 404) return probeUdsCapabilitiesWithStatus(timeoutMs)
+        return h
+    }
+
+    private fun probeLocalHealthzWithStatus(timeoutMs: Int = 1200): Pair<JSONObject?, Int> {
+        val h = probeLocalPathWithStatus("/gbridge/v1/healthz", timeoutMs)
+        if (h.first != null || h.second == 503 || h.second == 401) return h
+        if (h.second == 404) return probeLocalCapabilitiesWithStatus(timeoutMs)
+        return h
+    }
+
+    private fun probeLocalPathWithStatus(path: String, readTimeoutMs: Int = 800): Pair<JSONObject?, Int> = runCatching {
+        val conn = (URL("http://127.0.0.1:$LOCAL_DSH_PORT$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 350
-            readTimeout = 800
+            readTimeout = readTimeoutMs
             setRequestProperty("Authorization", "Bearer $bridgeToken")
         }
         try {
@@ -3911,6 +4495,9 @@ class RuntimeController private constructor(
             conn.disconnect()
         }
     }.getOrDefault(null to -1)
+
+    private fun probeLocalCapabilitiesWithStatus(readTimeoutMs: Int = 800): Pair<JSONObject?, Int> =
+        probeLocalPathWithStatus("/gbridge/v1/capabilities", readTimeoutMs)
 
     private fun cleanDirFilesNoFollow(dir: File, preservePrefix: String): Long {
         val st = runCatching { Os.lstat(dir.absolutePath) }.getOrNull() ?: return 0L
@@ -4382,6 +4969,9 @@ class RuntimeController private constructor(
 
     fun setSystemProxy(enabled: Boolean): Map<String, Any?> {
         updateMeta { it.put("useSystemProxy", enabled) }
+        // Immediately notify the running container's `android-shim.mjs` via `/run/grassbag/net-gen`
+        // so live `fetch()` calls adopt or drop the system proxy without requiring a full container restart!
+        worker.execute { writeNetGenFile("proxy_toggle") }
         return mapOf("ok" to true, "status" to getStatus())
     }
 
@@ -5248,6 +5838,8 @@ class RuntimeController private constructor(
         fun onActivityBackgrounded(appContext: Context) {
             instance?.onActivityBackgrounded()
         }
+
+        fun peekOwnsForegroundService(): Boolean = instance?.ownsForegroundService() == true
 
         /**
          * Off-main-thread entrypoint for `GrassBagApplication.onCreate()` / `MainActivity.onCreate()`

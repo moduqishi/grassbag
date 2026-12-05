@@ -1139,6 +1139,11 @@ void main() {
               },
             ],
           }));
+        } else if (path == '/gbridge/v1/bootstrap') {
+          // Simulate an older gbridge host without `/bootstrap` so Stage 0 falls back
+          // to `/capabilities` + `/sessions` + `/workspaces` without waiting on slow secondary endpoints.
+          req.response.statusCode = HttpStatus.notFound;
+          req.response.write(jsonEncode({'error': 'not_found'}));
         } else {
           // Simulate slow secondary endpoints (schema/models/market) — MUST NOT block sessions!
           await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -2065,9 +2070,8 @@ void main() {
       expect(rejectedSelf, isNull);
       expect(container.read(appProvider).hosts.where((h) => !h.isLocal), isEmpty);
 
-      // 3) Apple HIG iOS 26/27 zero-ghosting Liquid Glass optical calibration via liquid_glass_widgets 1.19.0:
-      //    paraxial edge refraction (zero spherical bevel-folding), zero RGB triple-ghosting at default,
-      //    single clean rimLight (zero quadruple-border stacking), Clear vs Regular hierarchy!
+      // 3) Apple HIG iOS 26/27 single-pass Liquid Glass optical calibration via liquid_glass_widgets 1.19.0:
+      //    paraxial edge refraction, Clear (.clear, frost == 0, subtle CA) vs Regular (single-pass frost, blur <= 0.8)!
       for (final dark in [false, true]) {
         final tokens = GrassBagTokens.resolve(
           GrassBagAccent.teal,
@@ -2080,21 +2084,27 @@ void main() {
         expect(chrome.frost, 0.0);
         expect(chrome.frostOpacity, 0.0);
         expect(chrome.blur, inInclusiveRange(3.0, 5.5));
-        expect(chrome.thickness, inInclusiveRange(15.0, 24.0));
-        expect(chrome.refractiveIndex, inInclusiveRange(1.16, 1.28));
-        expect(chrome.chromaticAberration, 0.0);
-        expect(chrome.lightIntensity, 0.0);
-        expect(chrome.fresnelStrength, 0.0);
-        expect(chrome.glassColor.a, lessThanOrEqualTo(dark ? 0.40 : 0.28));
+        expect(chrome.thickness, inInclusiveRange(22.0, 32.0));
+        expect(chrome.refractiveIndex, inInclusiveRange(1.20, 1.28));
+        expect(chrome.chromaticAberration, inInclusiveRange(0.01, 0.03));
+        if (dark) {
+          expect(chrome.lightIntensity, inInclusiveRange(0.10, 0.22));
+          expect(chrome.fresnelStrength, inInclusiveRange(0.20, 0.36));
+        } else {
+          expect(chrome.lightIntensity, 0.0);
+          expect(chrome.fresnelStrength, 0.0);
+        }
+        expect(chrome.glassColor.a, lessThanOrEqualTo(dark ? 0.40 : 0.30));
         expect(sheet.lensModel, GlassLensModel.paraxial);
-        expect(sheet.frost, greaterThanOrEqualTo(12.0));
-        expect(sheet.blur, greaterThanOrEqualTo(12.0));
-        expect(sheet.thickness, inInclusiveRange(18.0, 26.0));
-        expect(sheet.glassColor.a, greaterThanOrEqualTo(0.72));
+        expect(sheet.frost, greaterThanOrEqualTo(14.0));
+        expect(sheet.blur, lessThanOrEqualTo(0.8));
+        expect(sheet.frostClamp.abs(), greaterThan(0.2));
+        expect(sheet.thickness, inInclusiveRange(24.0, 34.0));
+        expect(sheet.glassColor.a, greaterThanOrEqualTo(0.60));
         final dialog = GrassBagGlassConfig.sheetSettings(tokens, GrassBagGlassTier.liquid, isDialog: true);
-        expect(dialog.frost, greaterThanOrEqualTo(14.0));
-        expect(dialog.blur, greaterThanOrEqualTo(14.0));
-        expect(dialog.glassColor.a, greaterThanOrEqualTo(0.80));
+        expect(dialog.frost, greaterThanOrEqualTo(16.0));
+        expect(dialog.blur, lessThanOrEqualTo(0.8));
+        expect(dialog.glassColor.a, greaterThanOrEqualTo(0.66));
         expect(prism.lensModel, GlassLensModel.paraxial);
         expect(prism.blur, lessThanOrEqualTo(2.5));
         expect(prism.refractiveIndex, greaterThanOrEqualTo(1.20));
@@ -2364,10 +2374,10 @@ void main() {
         expect(norm.lensModel, GlassLensModel.paraxial);
         expect(elev.lensModel, GlassLensModel.paraxial);
         expect(sheet.lensModel, GlassLensModel.paraxial);
-        expect(norm.thickness, inInclusiveRange(15.0, 24.0));
-        expect(elev.thickness, inInclusiveRange(16.0, 24.0));
-        expect(sheet.thickness, inInclusiveRange(18.0, 26.0));
-        expect(norm.chromaticAberration, 0.0);
+        expect(norm.thickness, inInclusiveRange(22.0, 32.0));
+        expect(elev.thickness, inInclusiveRange(24.0, 34.0));
+        expect(sheet.thickness, inInclusiveRange(24.0, 34.0));
+        expect(norm.chromaticAberration, inInclusiveRange(0.01, 0.03));
         expect(elev.chromaticAberration, 0.0);
         expect(sheet.chromaticAberration, 0.0);
         expect(frostedCfg.refractiveIndex, closeTo(1.01, 0.02));

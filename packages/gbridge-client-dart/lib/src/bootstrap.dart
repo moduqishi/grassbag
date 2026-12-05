@@ -170,18 +170,27 @@ sealed class HostProbeResult {
 }
 
 class HostProbeFull extends HostProbeResult {
-  const HostProbeFull(this.capabilities);
+  const HostProbeFull(this.capabilities, {this.bootstrapPayload});
   final Capabilities capabilities;
+
+  /// Optional `/gbridge/v1/bootstrap` payload fetched during `probeHost(includeBootstrap: true)`
+  /// so callers can hydrate sessions, workspaces, models, and account with ZERO extra RTT!
+  final Map<String, dynamic>? bootstrapPayload;
 }
 
 class HostProbeVanillaDirect extends HostProbeResult {
   const HostProbeVanillaDirect({
     required this.dshVersion,
     required this.capabilities,
+    this.initialSessionsRaw,
   });
 
   final String dshVersion;
   final Capabilities capabilities;
+
+  /// Raw `session/list` response obtained during direct-mode probing so `VanillaDshAdapter`
+  /// can reuse it immediately instead of issuing a duplicate `POST /api/session/list`!
+  final dynamic initialSessionsRaw;
 }
 
 class HostProbeNeedsAuth extends HostProbeResult {
@@ -253,7 +262,65 @@ class RemoteBootstrapClient {
   }
 
   /// Probe host protocol capabilities, auth state, and DSH version.
-  Future<HostProbeResult> probeHost() async {
+  /// When [includeBootstrap] is true, attempts `/gbridge/v1/bootstrap` first (falling back to
+  /// `/gbridge/v1/capabilities` on older gbridge versions) so remote hosts hydrate in 1 RTT.
+  Future<HostProbeResult> probeHost({bool includeBootstrap = false}) async {
+    if (includeBootstrap) {
+      try {
+        final bootRaw = await _transport.requestJson('GET', '/gbridge/v1/bootstrap');
+        final capsRaw = bootRaw['capabilities'];
+        if (capsRaw is Map) {
+          final capsMap = Map<String, dynamic>.from(capsRaw);
+          if (capsMap['domains'] is Map || capsMap['bridgeVersion'] != null) {
+            return HostProbeFull(
+              Capabilities.fromJson(capsMap),
+              bootstrapPayload: bootRaw,
+            );
+          }
+        }
+      } on GbridgeException catch (err) {
+        if (err.status == 401) {
+          final dshVer = await _transport.probeDshSseVersion();
+          final isPairExpired = err.code == 'gbridge/pairing_code_expired' ||
+              _transport.lastAuthErrorCode == 'gbridge/pairing_code_expired';
+          return HostProbeNeedsAuth(
+            dshVersion: dshVer,
+            hasGbridge: isPairExpired || (err.code.startsWith('gbridge/') && err.code != 'gbridge/http_401'),
+            isPairingCodeExpired: isPairExpired,
+            message: err.message,
+          );
+        }
+        if (err.status == 403) {
+          final dshVer = await _transport.probeDshSseVersion();
+          if (!_isLikelyUntrustedHost403(err, dshVer)) {
+            final msgLower = err.message.toLowerCase();
+            return HostProbeNeedsAuth(
+              dshVersion: dshVer,
+              hasGbridge: err.code.startsWith('gbridge/') && err.code != 'gbridge/http_403',
+              isHtmlLoginPage: msgLower.contains('<html') || msgLower.contains('<!doctype'),
+              message: err.message,
+            );
+          }
+          final uri = _transport.endpoint.baseUri;
+          final authority = uri == null
+              ? 'unknown'
+              : (uri.hasPort ? '${uri.host}:${uri.port}' : uri.host);
+          return HostProbeUntrustedHost(
+            hostAuthority: authority,
+            dshVersion: dshVer,
+            message: err.message,
+          );
+        }
+        if (!err.isNotFound &&
+            err.status != 405 &&
+            err.status != 501 &&
+            err.code != 'gbridge/html_response') {
+          rethrow;
+        }
+        // Older `dsh-gbridge` without `/bootstrap` or vanilla DSH -> fall through to `/capabilities`!
+      }
+    }
+
     try {
       final raw = await _transport.requestJson('GET', '/gbridge/v1/capabilities');
       if (raw['domains'] is Map || raw['bridgeVersion'] != null) {
@@ -305,8 +372,12 @@ class RemoteBootstrapClient {
     final sseVersionFuture = _transport.probeDshSseVersion();
 
     try {
-      await _probeVanillaSessionList();
-      final ver = await sseVersionFuture ?? 'dsh';
+      final initialSessionsRaw = await _probeVanillaSessionList();
+      final ver = await sseVersionFuture.timeout(
+            const Duration(milliseconds: 250),
+            onTimeout: () => null,
+          ) ??
+          'dsh';
       final hostName = _transport.endpoint.baseUri?.host ?? 'remote-dsh';
       final directCaps = Capabilities(
         v: 1,
@@ -340,7 +411,11 @@ class RemoteBootstrapClient {
         },
         endpointsCount: 60,
       );
-      return HostProbeVanillaDirect(dshVersion: ver, capabilities: directCaps);
+      return HostProbeVanillaDirect(
+        dshVersion: ver,
+        capabilities: directCaps,
+        initialSessionsRaw: initialSessionsRaw,
+      );
     } on GbridgeException catch (err) {
       final dshVer = await sseVersionFuture;
       if (err.status == 401) {
@@ -401,14 +476,16 @@ class RemoteBootstrapClient {
     }
   }
 
-  Future<void> _probeVanillaSessionList() async {
+  Future<dynamic> _probeVanillaSessionList() async {
     try {
-      await _typertRpc('session/list', const {'_request': <String, dynamic>{}});
+      final res = await _typertRpc('session/list', const {'_request': <String, dynamic>{}});
+      return res['value'] ?? res;
     } on GbridgeException catch (err) {
       if (err.status == 401 || err.status == 403 || err.code == 'gbridge/html_response') {
         rethrow;
       }
-      await _typertRpc('session/list', const {});
+      final res = await _typertRpc('session/list', const {});
+      return res['value'] ?? res;
     }
   }
 
@@ -757,11 +834,21 @@ class RemoteBootstrapClient {
   // ---------------------------------------------------------------------------
   // Backwards-compatible minimal vanilla RPC helpers
   // ---------------------------------------------------------------------------
+  static bool _isSchemaMismatch(Object err) {
+    if (err is! GbridgeException) return false;
+    return err.status == 400 ||
+        err.status == 404 ||
+        err.status == 422 ||
+        err.code.toLowerCase().contains('arguments-invalid') ||
+        err.code.toLowerCase().contains('invalid_argument');
+  }
+
   Future<List<SessionSummary>> listVanillaSessions() async {
     Map<String, dynamic> res;
     try {
       res = await _typertRpc('session/list', const {'_request': <String, dynamic>{}});
-    } catch (_) {
+    } catch (err) {
+      if (!_isSchemaMismatch(err)) rethrow;
       res = await _typertRpc('session/list', const {});
     }
     final list = (res['items'] ?? res['sessions'] ?? res['value']) as List<dynamic>?;
@@ -780,14 +867,15 @@ class RemoteBootstrapClient {
     Map<String, dynamic> res;
     try {
       res = await _typertRpc('session/create', {'request': req});
-    } catch (_) {
+    } catch (err) {
+      if (!_isSchemaMismatch(err)) rethrow;
       res = await _typertRpc('session/create', req);
     }
     final raw = res['session'] ?? res['value'] ?? res;
     return SessionSummary.fromJson(raw is Map<String, dynamic> ? raw : res);
   }
 
-  Future<Map<String, dynamic>> sendVanillaPrompt(String sessionId, String text) {
+  Future<Map<String, dynamic>> sendVanillaPrompt(String sessionId, String text) async {
     final req = <String, dynamic>{
       'requestId': 'gb-basic-${DateTime.now().microsecondsSinceEpoch}',
       'sessionId': sessionId,
@@ -796,17 +884,23 @@ class RemoteBootstrapClient {
         {'type': 'text', 'text': text},
       ],
     };
-    return _typertRpc('session/prompt', {'request': req}).catchError(
-      (_) => _typertRpc('session/prompt', req),
-    );
+    try {
+      return await _typertRpc('session/prompt', {'request': req});
+    } catch (err) {
+      if (!_isSchemaMismatch(err)) rethrow;
+      return _typertRpc('session/prompt', req);
+    }
   }
 
-  Future<Map<String, dynamic>> cancelVanillaSession(String sessionId) {
-    return _typertRpc('session/cancel', {
-      'request': {'sessionId': sessionId},
-    }).catchError(
-      (_) => _typertRpc('session/cancel', {'sessionId': sessionId}),
-    );
+  Future<Map<String, dynamic>> cancelVanillaSession(String sessionId) async {
+    try {
+      return await _typertRpc('session/cancel', {
+        'request': {'sessionId': sessionId},
+      });
+    } catch (err) {
+      if (!_isSchemaMismatch(err)) rethrow;
+      return _typertRpc('session/cancel', {'sessionId': sessionId});
+    }
   }
 
   Future<Map<String, dynamic>> respondVanillaInteraction(

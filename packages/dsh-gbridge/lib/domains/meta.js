@@ -10,27 +10,31 @@ import { fetchAccountPayload, fetchModelsPayload, readCachedModelsPayload } from
 
 const TICKET_TTL_MS = 60_000;
 let cachedDiscoveredDshVersion = null;
+let dshVersionLookupDone = false;
 
 export function detectDshVersion(ctx) {
   try {
     const envVer = process.env.DSH_VERSION?.trim();
     if (envVer) return envVer;
     if (cachedDiscoveredDshVersion) return cachedDiscoveredDshVersion;
-    if (process.argv[1]) {
-      const realEntry = realpathSync(process.argv[1]);
-      for (const rel of ['../package.json', '../../package.json']) {
-        try {
-          const pkg = JSON.parse(readFileSync(resolve(dirname(realEntry), rel), 'utf8'));
-          if (pkg?.name === '@deepseek-ai/dsh' && typeof pkg?.version === 'string') {
-            cachedDiscoveredDshVersion = pkg.version;
-            return pkg.version;
+    if (!dshVersionLookupDone) {
+      dshVersionLookupDone = true;
+      if (process.argv[1]) {
+        const realEntry = realpathSync(process.argv[1]);
+        for (const rel of ['../package.json', '../../package.json']) {
+          try {
+            const pkg = JSON.parse(readFileSync(resolve(dirname(realEntry), rel), 'utf8'));
+            if (pkg?.name === '@deepseek-ai/dsh' && typeof pkg?.version === 'string') {
+              cachedDiscoveredDshVersion = pkg.version;
+              return pkg.version;
+            }
+          } catch (_missingPkg) {
+            // Candidate relative package.json path not present in this layout.
           }
-        } catch (_missingPkg) {
-          // Candidate relative package.json path not present in this layout.
         }
       }
     }
-    const loader = ctx.get?.('loader');
+    const loader = ctx?.get?.('loader');
     for (const entry of loader?.entries?.() ?? []) {
       const pkg = entry?.options?.name;
       if (pkg === '@deepseek-ai/dsh' && entry?.version) {
@@ -114,7 +118,7 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
     },
     transport: {
       wsPath: '/gbridge/v1/stream',
-      coalesceMs: 35,
+      coalesceMs: 16,
       replayCapacity: 2000,
     },
     domains: {
@@ -134,7 +138,9 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
       },
       phoneTools: { ok: Boolean(phoneState?.active), reason: phoneState?.reason ?? 'disabled' },
     },
-    endpointsCount: gateway.listEndpoints().length,
+    endpointsCount: typeof gateway.countEndpoints === 'function'
+      ? gateway.countEndpoints()
+      : gateway.listEndpoints().length,
   };
 }
 
@@ -185,6 +191,22 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
     },
   });
 
+  router.get('/healthz', async (_req, res) => {
+    const ready = Boolean(gateway.ready && !hub?._disposed);
+    sendJson(res, ready ? 200 : 503, {
+      v: 1,
+      ok: true,
+      ready,
+      bootId,
+      pid: process.pid,
+      uptimeSec: Math.floor(process.uptime()),
+      gatewayReady: Boolean(gateway.ready),
+      eventsConnected: Boolean(hub?._eventsClientId),
+      wsClients: hub?.clients?.size ?? 0,
+      activeStreams: hub?.upstreamStreams?.size ?? 0,
+    });
+  });
+
   router.get('/capabilities', async (_req, res, { mode } = {}) => {
     sendJson(res, 200, buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneState, isLocalAndroid, mode }));
   });
@@ -197,16 +219,47 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
     const capabilities = buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneState, isLocalAndroid, mode });
 
     // `session/modelCatalog` on cold boot may trigger an outbound public-internet HTTPS `GET /models`
-    // (up to 5,000ms timeout in `dsh-llm-deepseek`). Race it against a brisk budget (180ms) and fall back
-    // immediately to cached models (or deferred empty shell) while finishing refresh in background + WS emit!
+    // (up to 5,000ms timeout in `dsh-llm-deepseek`).
+    // SWR strategy:
+    // - When a populated cached models payload exists on memory/disk, race live fetch for only 20ms,
+    //   return cached models immediately WITHOUT `modelsDeferred: true`, and ONLY publish `models.changed`
+    //   if the background refresh actually changes the model catalog!
+    // - When no cached models exist yet, wait up to `modelsBudgetMs` (default 180ms) before returning
+    //   `modelsDeferred: true` and publishing `models.changed` on completion.
     const rawBudget = Number(process.env.GBRIDGE_BOOTSTRAP_MODELS_BUDGET_MS);
-    const modelsBudgetMs = Number.isFinite(rawBudget) && rawBudget >= 20 ? Math.min(rawBudget, 5000) : 180;
+    const hasExplicitBudget = Number.isFinite(rawBudget) && rawBudget >= 20;
+    const defaultBudgetMs = hasExplicitBudget ? Math.min(rawBudget, 5000) : 180;
     const MODELS_TIMEOUT = Symbol('models_timeout');
-    const cachedModels = readCachedModelsPayload({ gateway, isLocalAndroid });
+    const cachedModels = readCachedModelsPayload({ gateway, ctx, isLocalAndroid });
+    const hasPopulatedCache = Boolean(
+      cachedModels?.catalog &&
+      typeof cachedModels.catalog === 'object' &&
+      (
+        (Array.isArray(cachedModels.catalog.groups) && cachedModels.catalog.groups.length > 0) ||
+        (Array.isArray(cachedModels.catalog.models) && cachedModels.catalog.models.length > 0) ||
+        (Array.isArray(cachedModels.catalog.providers) && cachedModels.catalog.providers.length > 0) ||
+        (Array.isArray(cachedModels.providers) && cachedModels.providers.length > 0)
+      ),
+    );
+    const modelsBudgetMs = hasPopulatedCache
+      ? (hasExplicitBudget ? Math.min(defaultBudgetMs, 40) : 20)
+      : defaultBudgetMs;
+    const modelsPayloadFingerprint = (payload) => {
+      if (!payload || typeof payload !== 'object') return '';
+      try {
+        return JSON.stringify({
+          catalog: payload.catalog ?? null,
+          providers: payload.providers ?? [],
+          configurable: payload.configurable ?? [],
+        });
+      } catch {
+        return '';
+      }
+    };
     let modelsDeferred = false;
     const resolveBootstrapModels = async () => {
       if (!gateway.has('session/modelCatalog')) return null;
-      const livePromise = fetchModelsPayload({ gateway, peer, isLocalAndroid });
+      const livePromise = fetchModelsPayload({ gateway, peer, ctx, isLocalAndroid });
       let timerId = null;
       const winner = await Promise.race([
         livePromise,
@@ -220,11 +273,16 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
       });
       if (timerId) clearTimeout(timerId);
       if (winner !== MODELS_TIMEOUT) return winner;
-      modelsDeferred = true;
+      if (!hasPopulatedCache) {
+        modelsDeferred = true;
+      }
+      const cachedFp = hasPopulatedCache ? modelsPayloadFingerprint(cachedModels) : '';
       livePromise
-        .then(() => {
+        .then((livePayload) => {
           if (hub && typeof hub.publish === 'function') {
-            hub.publish('host', 'models.changed', { reason: 'bootstrap_warmup' });
+            if (!hasPopulatedCache || modelsPayloadFingerprint(livePayload) !== cachedFp) {
+              hub.publish('host', 'models.changed', { reason: 'bootstrap_warmup' });
+            }
           }
         })
         .catch((err) => {

@@ -1,6 +1,6 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
-import 'package:flutter/material.dart' show Colors, Tooltip;
+import 'package:flutter/material.dart' show Tooltip;
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
@@ -77,6 +77,7 @@ class ChatEmptyState extends ConsumerWidget {
           hostIsLocal: s.activeHost.isLocal,
           hostName: s.activeHost.name,
           hostNeedsAuth: s.activeHost.needsAuth,
+          hostLastError: s.activeHost.lastError,
           hostLastErrorCode: s.activeHost.lastErrorCode,
           activePermission: s.activePermission,
           activePreset: s.activePreset,
@@ -209,7 +210,7 @@ class ChatEmptyState extends ConsumerWidget {
               _timeGreeting(),
               style: TextStyle(
                 fontSize: 28.0,
-                fontWeight: FontWeight.w300,
+                fontWeight: FontWeight.w400,
                 letterSpacing: -0.5,
                 color: t.text,
               ),
@@ -264,7 +265,9 @@ class ChatEmptyState extends ConsumerWidget {
       children: [
         GrassBagSpringTap(
           pressedScale: 0.95,
-          enablePointerGlow: false,
+          borderRadius: 999,
+          minHitHeight: 44,
+          enablePointerGlow: true,
           haptic: true,
           onTap: () => (state.activeWorkspace.isEmpty &&
                   (isHostTransientConnecting || state.hydratingDomains))
@@ -274,8 +277,7 @@ class ChatEmptyState extends ConsumerWidget {
             isPill: true,
             elevated: true,
             interactive: true,
-            height: 38,
-            padding: const EdgeInsets.symmetric(horizontal: 15),
+            padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 9),
             alignment: Alignment.center,
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -378,10 +380,12 @@ class ChatEmptyState extends ConsumerWidget {
                 canCancel: state.runtimeProgressCanCancel,
                 isConnecting: isHostTransientConnecting,
                 hasConnectionError: state.connectionPhase == ConnectionPhase.error,
+                fallbackError: state.hostLastError,
                 tier: state.glassTier,
                 onBootstrap: () => triggerLocalRuntimeBootstrapWithGuard(context, ref),
                 onCancelBootstrap: () => ctrl.cancelLocalRuntimeBootstrap(),
                 onStartEngine: () => ctrl.restartLocalEngine(),
+                onReconnect: () => ctrl.probeAndRefreshHost('local'),
                 onOpenDiagnostics: onOpenDiagnostics,
               ),
             ] else if (showRemoteStatusBanner) ...[
@@ -452,8 +456,8 @@ class ChatEmptyState extends ConsumerWidget {
                     const SizedBox(width: 8),
                     GrassBagPrimaryGlassButton(
                       label: '重试连接',
-                      height: 32,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      height: 38,
+                      padding: const EdgeInsets.symmetric(horizontal: 13),
                       tier: state.glassTier,
                       insideGlass: true,
                       onTap: () => ctrl.probeAndRefreshHost(state.hostId),
@@ -512,7 +516,7 @@ class ChatEmptyState extends ConsumerWidget {
                           child: GrassBagPrimaryGlassButton(
                             label: '登录 DeepSeek',
                             icon: CupertinoIcons.person_crop_circle_badge_checkmark,
-                            height: 34,
+                            height: 40,
                             tier: state.glassTier,
                             insideGlass: true,
                             onTap: () => launchDeepSeekSignInFlow(context, ref),
@@ -523,7 +527,7 @@ class ChatEmptyState extends ConsumerWidget {
                           child: GrassBagSecondaryGlassButton(
                             label: 'API Key / 中转',
                             icon: CupertinoIcons.slider_horizontal_3,
-                            height: 34,
+                            height: 40,
                             tier: state.glassTier,
                             insideGlass: true,
                             onTap: onOpenModelSettings ??
@@ -613,7 +617,7 @@ class ChatEmptyState extends ConsumerWidget {
                 onHeightChanged: onDeckHeightChanged,
                 child: LayoutBuilder(
                   builder: (ctx, constraints) {
-                    final twoCol = constraints.maxWidth >= 300;
+                    final twoCol = constraints.maxWidth >= 328;
                     final List<Widget>? singleColTiles = twoCol
                         ? null
                         : [
@@ -699,7 +703,10 @@ class ChatEmptyState extends ConsumerWidget {
                           ignoring: p > 0.08,
                           child: AnimatedOpacity(
                             opacity: isConnectingOrHydrating ? 0.64 : 1.0,
-                            duration: const Duration(milliseconds: 180),
+                            duration: GrassBagMotion.duration(
+                              context,
+                              const Duration(milliseconds: 180),
+                            ),
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
@@ -898,12 +905,13 @@ class _TipSlideFadeTransitionState extends State<_TipSlideFadeTransition> {
 
   @override
   Widget build(BuildContext context) {
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
     return AnimatedBuilder(
       animation: widget.animation,
       child: widget.child,
       builder: (context, child) {
         final isReverse = widget.animation.status == AnimationStatus.reverse;
-        final dy = (isReverse ? -0.32 : 0.32) * (1.0 - _slideCurve.value);
+        final dy = reduceMotion ? 0.0 : (isReverse ? -0.32 : 0.32) * (1.0 - _slideCurve.value);
         return GrassBagControlledOpacity(
           opacity: _fadeCurve.value.clamp(0.0, 1.0),
           child: FractionalTranslation(
@@ -1029,7 +1037,7 @@ class _RemoteEmptyStatusBanner extends StatelessWidget {
               Expanded(
                 child: GrassBagPrimaryGlassButton(
                   label: primaryLabel,
-                  height: 34,
+                  height: 40,
                   tier: tier,
                   insideGlass: true,
                   onTap: onPrimaryTap,
@@ -1039,7 +1047,7 @@ class _RemoteEmptyStatusBanner extends StatelessWidget {
               Expanded(
                 child: GrassBagSecondaryGlassButton(
                   label: needsAuth ? '切换主机' : '连接引导',
-                  height: 34,
+                  height: 40,
                   tier: tier,
                   insideGlass: true,
                   onTap: onSecondaryTap,
@@ -1061,10 +1069,12 @@ class _LocalRuntimeBanner extends StatelessWidget {
     this.canCancel = false,
     this.isConnecting = false,
     this.hasConnectionError = false,
+    this.fallbackError,
     required this.tier,
     required this.onBootstrap,
     this.onCancelBootstrap,
     required this.onStartEngine,
+    this.onReconnect,
     this.onOpenDiagnostics,
   });
 
@@ -1074,10 +1084,12 @@ class _LocalRuntimeBanner extends StatelessWidget {
   final bool canCancel;
   final bool isConnecting;
   final bool hasConnectionError;
+  final String? fallbackError;
   final GrassBagGlassTier tier;
   final VoidCallback onBootstrap;
   final VoidCallback? onCancelBootstrap;
   final VoidCallback onStartEngine;
+  final VoidCallback? onReconnect;
   final VoidCallback? onOpenDiagnostics;
 
   @override
@@ -1113,7 +1125,11 @@ class _LocalRuntimeBanner extends StatelessWidget {
             : (starting
                 ? '首次启动约需数秒，完成后将自动接入本机工作区'
                 : (hasErr
-                    ? (rt.engineError ?? '请点击重试启动或在设置中查看引擎日志')
+                    ? ((rt.engineError?.isNotEmpty == true)
+                        ? rt.engineError!
+                        : ((fallbackError?.isNotEmpty == true)
+                            ? fallbackError!
+                            : '请点击重试或在设置中查看引擎日志'))
                     : '点击右侧按钮即可启动本机 DSH 引擎')));
 
     return GrassBagCard(
@@ -1189,8 +1205,8 @@ class _LocalRuntimeBanner extends StatelessWidget {
               if (deploying && canCancel && onCancelBootstrap != null)
                 GrassBagSecondaryGlassButton(
                   label: '暂停',
-                  height: 30,
-                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                  height: 38,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
                   tier: tier,
                   insideGlass: true,
                   onTap: onCancelBootstrap,
@@ -1201,12 +1217,16 @@ class _LocalRuntimeBanner extends StatelessWidget {
                 GrassBagPrimaryGlassButton(
                   label: !rt.initialized
                       ? (isRemoteThin ? (rt.hasPartialDownload ? '继续下载' : '下载部署') : '一键部署')
-                      : (hasErr ? '重试' : '启动'),
-                  height: 32,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                      : (hasErr ? (rt.engineRunning ? '重试连接' : '重试启动') : '启动'),
+                  height: 38,
+                  padding: const EdgeInsets.symmetric(horizontal: 13),
                   tier: tier,
                   insideGlass: true,
-                  onTap: !rt.initialized ? onBootstrap : onStartEngine,
+                  onTap: !rt.initialized
+                      ? onBootstrap
+                      : ((hasErr && rt.engineRunning && onReconnect != null)
+                          ? onReconnect!
+                          : onStartEngine),
                 ),
             ],
           ),
@@ -1267,18 +1287,19 @@ class _SetupItem extends StatelessWidget {
     return GrassBagSpringTap(
       onTap: onTap,
       pressedScale: 0.94,
-      enablePointerGlow: false,
+      borderRadius: 999,
+      minHitHeight: 44,
+      enablePointerGlow: true,
       haptic: true,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 34),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          decoration: BoxDecoration(
-            color: warnTone ? t.warnSoft : Colors.transparent,
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: row,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+        decoration: BoxDecoration(
+          color: warnTone
+              ? t.warnSoft
+              : t.fill1.withValues(alpha: t.isDark ? 0.55 : 0.45),
+          borderRadius: BorderRadius.circular(999),
         ),
+        child: row,
       ),
     );
   }
@@ -1320,11 +1341,12 @@ class _SuggestionTileState extends State<_SuggestionTile> {
       child: GrassBagSpringTap(
         onTap: widget.onTap,
         pressedScale: 0.96,
-        enablePointerGlow: false,
+        borderRadius: 20,
+        enablePointerGlow: true,
         haptic: true,
         child: AnimatedScale(
-          scale: _hovered ? 1.012 : 1.0,
-          duration: const Duration(milliseconds: 140),
+          scale: _hovered && !GrassBagMotion.reduceMotion(context) ? 1.012 : 1.0,
+          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
           curve: Curves.easeOutCubic,
           child: GrassBagCard(
             borderRadius: 20,
@@ -1422,25 +1444,36 @@ class _FloatingMascotState extends State<_FloatingMascot>
     super.dispose();
   }
 
+  void _bounceMascot() {
+    GrassBagHaptics.selection();
+    if (GrassBagMotion.reduceMotion(context)) return;
+    _spring.setValue(0.86);
+    _spring.animateTo(1.0, fromVelocity: 3.2);
+  }
+
   @override
   Widget build(BuildContext context) {
-    return ListenableBuilder(
-      listenable: _spring,
-      child: GrassBagMascot(size: widget.size, withShadow: true),
-      builder: (_, child) {
-        final v = _spring.value;
-        final clamped = v.clamp(0.0, 1.0);
-        return GrassBagControlledOpacity(
-          opacity: clamped >= 0.995 ? 1.0 : clamped,
-          child: Transform.translate(
-            offset: Offset(0, (1.0 - v) * 10.0),
-            child: Transform.scale(
-              scale: (0.86 + 0.14 * v).clamp(0.80, 1.08),
-              child: child,
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: _bounceMascot,
+      child: ListenableBuilder(
+        listenable: _spring,
+        child: GrassBagMascot(size: widget.size, withShadow: true),
+        builder: (_, child) {
+          final v = _spring.value;
+          final clamped = v.clamp(0.0, 1.0);
+          return GrassBagControlledOpacity(
+            opacity: clamped >= 0.995 ? 1.0 : clamped,
+            child: Transform.translate(
+              offset: Offset(0, (1.0 - v) * 10.0),
+              child: Transform.scale(
+                scale: (0.86 + 0.14 * v).clamp(0.80, 1.12),
+                child: child,
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }

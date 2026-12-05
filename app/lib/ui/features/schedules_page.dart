@@ -327,9 +327,10 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
     return GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
+        body: GrassBagScrollProgressHost(
+          builder: (context, scrollProgress) => Stack(
+            children: [
+              Positioned.fill(
               child: Center(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: isWide ? 720 : double.infinity),
@@ -541,6 +542,7 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
                 title: '定时任务',
                 subtitle: '${state.activeScheduleCount} 项计划启用中',
                 tier: state.glassTier,
+                scrollProgressListenable: scrollProgress,
                 onBack: () => Navigator.of(context).pop(),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -566,6 +568,7 @@ class _SchedulesPageState extends ConsumerState<SchedulesPage> {
             ),
             const GrassBagToastOverlay(bottomOffset: 28),
           ],
+        ),
         ),
       ),
     );
@@ -1146,10 +1149,32 @@ class _CreateScheduleSheetBodyState extends ConsumerState<_CreateScheduleSheetBo
               tier: tier,
               insideGlass: true,
               accentForeground: true,
-              onTap: () => setState(() => _keepExistingNonCronTiming = false),
+              onTap: () {
+                setState(() => _keepExistingNonCronTiming = false);
+                _syncDirty();
+              },
             ),
           ),
         ] else ...[
+        if (widget.existing != null &&
+            widget.existing!.kind.toLowerCase() != 'cron' &&
+            !_keepExistingNonCronTiming)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: GestureDetector(
+                onTap: () {
+                  setState(() => _keepExistingNonCronTiming = true);
+                  _syncDirty();
+                },
+                child: Text(
+                  '恢复原计划 (${_localizeScheduleKind(widget.existing!.kind)})',
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: t.primary),
+                ),
+              ),
+            ),
+          ),
         Wrap(
           spacing: 8,
           runSpacing: 8,
@@ -1253,7 +1278,7 @@ class _CreateScheduleSheetBodyState extends ConsumerState<_CreateScheduleSheetBo
                 tier: tier,
                 insideGlass: true,
                 enabled: !_submitting,
-                onTap: _submitting ? null : () => Navigator.of(context).pop(),
+                onTap: _submitting ? null : () => unawaited(Navigator.of(context).maybePop()),
               ),
             ),
             const SizedBox(width: 10),

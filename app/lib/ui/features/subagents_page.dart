@@ -90,7 +90,6 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
       appProvider.select(
         (s) => (
           subagents: s.subagents,
-          sessions: s.sessions,
           glassTier: s.glassTier,
           connectionPhase: s.connectionPhase,
         ),
@@ -110,9 +109,10 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
     return GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
+        body: GrassBagScrollProgressHost(
+          builder: (context, scrollProgress) => Stack(
+            children: [
+              Positioned.fill(
               child: Center(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: isWide ? 720 : double.infinity),
@@ -223,7 +223,16 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                                       child: RepaintBoundary(
                                         child: SubagentLineageCard(
                                           item: sub,
-                                          onPrompt: () => _openPromptSheet(context, sub),
+                                          onPrompt: () {
+                                            if (!state.isDshConnected) {
+                                              ctrl.showToast(
+                                                '当前未连接主机，无法向子代理发送补充指令',
+                                                tone: ToastTone.warn,
+                                              );
+                                              return;
+                                            }
+                                            _openPromptSheet(context, sub);
+                                          },
                                           onInterrupt: (state.isDshConnected &&
                                                   sub.status.toLowerCase() == 'running')
                                               ? () async {
@@ -242,6 +251,7 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                                                   ctrl.openSubagentSession(
                                                     sub.id,
                                                     childTitle: sub.name,
+                                                    worktree: sub.worktreeBranch,
                                                   );
                                                   Navigator.of(context).pop();
                                                 }
@@ -268,6 +278,7 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                 title: '协作子代理',
                 subtitle: runningCount > 0 ? '$runningCount 个运行中' : '${state.subagents.length} 条协作任务',
                 tier: state.glassTier,
+                scrollProgressListenable: scrollProgress,
                 onBack: () => Navigator.of(context).pop(),
                 trailing: GrassBagGlassCircleButton(
                   icon: CupertinoIcons.refresh,
@@ -280,6 +291,7 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
             ),
             const GrassBagToastOverlay(bottomOffset: 28),
           ],
+        ),
         ),
       ),
     );
@@ -620,7 +632,7 @@ class _SubagentPromptDialogBodyState extends ConsumerState<_SubagentPromptDialog
                 label: '取消',
                 tier: tier,
                 insideGlass: true,
-                onTap: _sending ? null : () => Navigator.of(context).pop(),
+                onTap: _sending ? null : () => unawaited(Navigator.of(context).maybePop()),
               ),
             ),
             const SizedBox(width: 10),

@@ -155,8 +155,12 @@ void launchPluginInteractiveUi(
 
   if (preferredNavKind == 'sdui' ||
       (preferredNavKind == null && plugin.sduiViewIds.isNotEmpty && !plugin.hasClientUi)) {
+    final targetView = preferredNavTarget ??
+        (plugin.sduiViewIds.isNotEmpty ? plugin.sduiViewIds.first : null);
     Navigator.of(context).push(
-      GrassBagPageRoute<void>(builder: (_) => const SduiExtensionsPage()),
+      GrassBagPageRoute<void>(
+        builder: (_) => SduiExtensionsPage(initialViewId: targetView),
+      ),
     );
     return;
   }
@@ -252,25 +256,15 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
   }
 
   Future<void> _confirmUninstall(PluginItem plugin) async {
-    final confirmed = await showCupertinoDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => CupertinoAlertDialog(
-        title: const Text('卸载插件'),
-        content: Text('确定卸载「${plugin.name}」(${plugin.id})？'),
-        actions: [
-          CupertinoDialogAction(
-            onPressed: () => Navigator.of(dlgCtx).pop(false),
-            child: const Text('取消'),
-          ),
-          CupertinoDialogAction(
-            isDestructiveAction: true,
-            onPressed: () => Navigator.of(dlgCtx).pop(true),
-            child: const Text('卸载'),
-          ),
-        ],
-      ),
+    final confirmed = await showGrassBagConfirmDialog(
+      context,
+      title: '卸载插件',
+      message: '确定卸载「${plugin.name}」(${plugin.id})？卸载后可随时在插件市场重新安装。',
+      confirmLabel: '卸载',
+      isDestructive: true,
+      icon: CupertinoIcons.trash,
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed || !mounted) return;
     setState(() => _busyAction = true);
     await ref.read(appProvider.notifier).removePluginBundle(plugin.id);
     if (!mounted) return;
@@ -331,9 +325,10 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
     return GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: Stack(
-          children: [
-            Positioned.fill(
+        body: GrassBagScrollProgressHost(
+          builder: (context, scrollProgress) => Stack(
+            children: [
+              Positioned.fill(
               child: Center(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: isWide ? 740 : double.infinity),
@@ -442,6 +437,7 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                 title: plugin.name,
                 subtitle: plugin.version.isNotEmpty ? 'v${plugin.version}' : plugin.id,
                 tier: slice.glassTier,
+                scrollProgressListenable: scrollProgress,
                 onBack: () => Navigator.of(context).pop(),
                 trailing: GrassBagGlassCircleButton(
                   icon: CupertinoIcons.refresh,
@@ -457,6 +453,7 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
             ),
             const GrassBagToastOverlay(bottomOffset: 28),
           ],
+        ),
         ),
       ),
     );
@@ -551,16 +548,22 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
           const SizedBox(height: 14),
           Divider(height: 0.6, color: t.sep),
           const SizedBox(height: 12),
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 10,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            alignment: WrapAlignment.spaceBetween,
             children: [
               if (plugin.isOnDemandAvailable)
-                Expanded(
+                SizedBox(
+                  width: double.infinity,
                   child: GrassBagPrimaryGlassButton(
                     label: _busyAction ? '正在安装…' : '立即安装此扩展',
                     icon: CupertinoIcons.cloud_download_fill,
                     height: 40,
                     tier: tier,
-                    onTap: _busyAction
+                    enabled: !_busyAction && ref.read(appProvider).isDshConnected,
+                    onTap: (_busyAction || !ref.read(appProvider).isDshConnected)
                         ? null
                         : () async {
                             setState(() => _busyAction = true);
@@ -570,60 +573,69 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                   ),
                 )
               else ...[
-                Expanded(
-                  child: Row(
-                    children: [
-                      Text(
-                        plugin.isManagementRequired
-                            ? '必选管理组件'
-                            : (plugin.enabled ? '插件已启用' : '插件已关闭'),
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      plugin.isManagementRequired
+                          ? '必选管理组件'
+                          : (plugin.enabled ? '插件已启用' : '插件已关闭'),
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
+                    ),
+                    const SizedBox(width: 10),
+                    if (!plugin.isManagementRequired)
+                      GrassBagGlassSwitch(
+                        value: plugin.enabled,
+                        tier: tier,
+                        onChanged: (_busyAction || !ref.read(appProvider).isDshConnected)
+                            ? null
+                            : (_) async {
+                                setState(() => _busyAction = true);
+                                await ctrl.togglePlugin(plugin.id);
+                                if (mounted) setState(() => _busyAction = false);
+                              },
                       ),
-                      const SizedBox(width: 10),
-                      if (!plugin.isManagementRequired)
-                        GrassBagGlassSwitch(
-                          value: plugin.enabled,
-                          tier: tier,
-                          onChanged: _busyAction
-                              ? null
-                              : (_) async {
-                                  setState(() => _busyAction = true);
-                                  await ctrl.togglePlugin(plugin.id);
-                                  if (mounted) setState(() => _busyAction = false);
-                                },
-                        ),
-                    ],
-                  ),
+                  ],
                 ),
-                if (plugin.updateKind != null || plugin.isThirdParty) ...[
-                  GrassBagSecondaryGlassButton(
-                    label: '更新',
-                    icon: CupertinoIcons.arrow_up_circle,
-                    height: 36,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    tier: tier,
-                    insideGlass: true,
-                    accentForeground: true,
-                    onTap: _busyAction
-                        ? null
-                        : () async {
-                            setState(() => _busyAction = true);
-                            await ctrl.updatePluginBundle(plugin.id);
-                            if (mounted) setState(() => _busyAction = false);
-                          },
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                if (plugin.removable)
-                  GrassBagSecondaryGlassButton(
-                    label: '卸载',
-                    icon: CupertinoIcons.trash,
-                    height: 36,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    tier: tier,
-                    insideGlass: true,
-                    onTap: _busyAction ? null : () => _confirmUninstall(plugin),
-                  ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (plugin.updateKind != null || plugin.isThirdParty) ...[
+                      GrassBagSecondaryGlassButton(
+                        label: _busyAction ? '处理中…' : '更新',
+                        icon: CupertinoIcons.arrow_up_circle,
+                        height: 36,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        tier: tier,
+                        insideGlass: true,
+                        accentForeground: true,
+                        enabled: !_busyAction && ref.read(appProvider).isDshConnected,
+                        onTap: (_busyAction || !ref.read(appProvider).isDshConnected)
+                            ? null
+                            : () async {
+                                setState(() => _busyAction = true);
+                                await ctrl.updatePluginBundle(plugin.id);
+                                if (mounted) setState(() => _busyAction = false);
+                              },
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    if (plugin.removable)
+                      GrassBagSecondaryGlassButton(
+                        label: '卸载',
+                        icon: CupertinoIcons.trash,
+                        height: 36,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        tier: tier,
+                        insideGlass: true,
+                        destructive: true,
+                        enabled: !_busyAction && ref.read(appProvider).isDshConnected,
+                        onTap: (_busyAction || !ref.read(appProvider).isDshConnected)
+                            ? null
+                            : () => _confirmUninstall(plugin),
+                      ),
+                  ],
+                ),
               ],
             ],
           ),
@@ -859,19 +871,36 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
               ),
               const Spacer(),
               if (!_loadingReadme)
-                CupertinoButton(
-                  padding: EdgeInsets.zero,
-                  minimumSize: const Size(24, 24),
-                  onPressed: () => _loadReadme(refresh: true),
-                  child: Text('刷新文档', style: TextStyle(fontSize: 12, color: t.primary)),
+                Semantics(
+                  button: true,
+                  label: '刷新文档',
+                  child: GrassBagSpringTap(
+                    haptic: true,
+                    enablePointerGlow: false,
+                    onTap: () => _loadReadme(refresh: true),
+                    child: GrassBagHitTarget(
+                      minHeight: 44,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Text(
+                          '刷新文档',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: t.primary,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
             ],
           ),
           const SizedBox(height: 10),
           if (_loadingReadme)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 20),
-              child: Center(child: CupertinoActivityIndicator()),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 20),
+              child: Center(child: GrassBagActivityIndicator(radius: 10, color: t.primary)),
             )
           else if (_readme != null && _readme!.hasMarkdown)
             PluginReadmeMarkdownView(markdown: _readme!.markdown)
@@ -927,27 +956,41 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
                 runSpacing: 8,
                 children: [
                   for (final v in _versions.take(12))
-                    GestureDetector(
-                      onTap: _busyAction || v == plugin.version
-                          ? null
-                          : () async {
-                              setState(() => _busyAction = true);
-                              await ctrl.updatePluginBundle(plugin.id, version: v);
-                              if (mounted) setState(() => _busyAction = false);
-                            },
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: v == plugin.version ? t.primary : t.fill2,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          v == plugin.version ? 'v$v (当前)' : 'v$v',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontFamily: 'monospace',
-                            fontWeight: FontWeight.w600,
-                            color: v == plugin.version ? Colors.white : t.text,
+                    GrassBagSpringTap(
+                      enabled: !(_busyAction || v == plugin.version || !ref.read(appProvider).isDshConnected),
+                      haptic: true,
+                      enablePointerGlow: false,
+                      onTap: () async {
+                        if (_busyAction || v == plugin.version || !ref.read(appProvider).isDshConnected) {
+                          return;
+                        }
+                        final ok = await showGrassBagConfirmDialog(
+                          context,
+                          title: '切换插件版本至 v$v？',
+                          message: '将把「${plugin.name}」从 v${plugin.version.isNotEmpty ? plugin.version : '当前'} 切换为 v$v。',
+                          confirmLabel: '确认切换',
+                        );
+                        if (!ok || !mounted) return;
+                        setState(() => _busyAction = true);
+                        await ctrl.updatePluginBundle(plugin.id, version: v);
+                        if (mounted) setState(() => _busyAction = false);
+                      },
+                      child: GrassBagHitTarget(
+                        minHeight: 40,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                          decoration: BoxDecoration(
+                            color: v == plugin.version ? t.primary : t.fill2,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            v == plugin.version ? 'v$v (当前)' : 'v$v',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontFamily: 'monospace',
+                              fontWeight: FontWeight.w600,
+                              color: v == plugin.version ? t.onPrimary : t.text,
+                            ),
                           ),
                         ),
                       ),
@@ -1070,6 +1113,7 @@ class PluginReadmeMarkdownView extends StatelessWidget {
               scrollDirection: Axis.horizontal,
               child: SelectableText(
                 codeText,
+                contextMenuBuilder: buildGrassBagEditableContextMenu,
                 style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text, height: 1.45),
               ),
             ),
@@ -1238,6 +1282,7 @@ class PluginReadmeMarkdownView extends StatelessWidget {
         style: TextStyle(fontSize: 13.5, color: t.text2, height: 1.5),
         children: spans,
       ),
+      contextMenuBuilder: buildGrassBagEditableContextMenu,
     );
   }
 }

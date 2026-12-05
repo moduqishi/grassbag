@@ -134,12 +134,11 @@ SHIMS_SHA="$(sha256_file "$SHIMS_TAR")"
 SHIMS_BYTES="$(file_bytes "$SHIMS_TAR")"
 echo "[GrassBag Runtime] shims.gbag: $SHIMS_BYTES bytes"
 
-# 2. Always package tiny APK-coupled dsh-gbridge zero-patch bridge (~130 KB, including self-tests)
+# 2. Always package tiny APK-coupled dsh-gbridge zero-patch bridge (~100 KB, production files only)
 BRIDGE_STAGE="$WORK_DIR/dsh-gbridge"
 mkdir -p "$BRIDGE_STAGE"
 cp -R "$ROOT_DIR/packages/dsh-gbridge/package.json" \
       "$ROOT_DIR/packages/dsh-gbridge/lib" \
-      "$ROOT_DIR/packages/dsh-gbridge/test" \
       "$ROOT_DIR/packages/dsh-gbridge/locale" \
       "$ROOT_DIR/packages/dsh-gbridge/presets" \
       "$ROOT_DIR/packages/dsh-gbridge/icon.svg" \

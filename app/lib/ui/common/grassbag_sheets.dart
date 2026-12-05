@@ -332,7 +332,7 @@ class _GrassBagToastOverlayState extends ConsumerState<GrassBagToastOverlay> {
         }
       },
       child: Semantics(
-        key: ValueKey('toast-${displayToast.id}'),
+        key: const ValueKey('toast-host-semantics'),
         liveRegion: true,
         label: displayToast.text,
         child: Center(
@@ -340,108 +340,115 @@ class _GrassBagToastOverlayState extends ConsumerState<GrassBagToastOverlay> {
             constraints: const BoxConstraints(maxWidth: 360),
             child: Material(
               type: MaterialType.transparency,
-              child: GrassBagSpringTap(
-                pressedScale: 0.96,
-                enablePointerGlow: false,
-                haptic: true,
-                onTap: isInspectable
-                    ? () => _openErrorDetail(context, ref, displayToast)
-                    : () => ref.read(appProvider.notifier).dismissToast(),
-                child: _ToastSwipeDismissHost(
-                  onDismiss: () => ref.read(appProvider.notifier).dismissToast(),
+              child: _ToastSwipeDismissHost(
+                key: ValueKey('toast-swipe-${displayToast.id}'),
+                onDismiss: () => ref.read(appProvider.notifier).dismissToast(),
+                child: GrassBagSpringTap(
+                  pressedScale: 0.96,
+                  enablePointerGlow: false,
+                  haptic: true,
+                  onTap: isInspectable
+                      ? () => _openErrorDetail(context, ref, displayToast)
+                      : () => ref.read(appProvider.notifier).dismissToast(),
                   child: GrassBagGlass(
                     tier: tier,
                     borderRadius: isAlertTone ? 20 : 999,
                     elevated: true,
-                    interactiveGlow: true,
+                    interactiveGlow: false,
                     useSheetSettings: true,
+                    isDialog: true,
                     padding: EdgeInsets.symmetric(
                       horizontal: 13,
                       vertical: isAlertTone ? 10 : 9,
                     ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 22,
-                      height: 22,
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [
-                            toneColor.withValues(alpha: t.isDark ? 0.34 : 0.22),
-                            toneColor.withValues(alpha: t.isDark ? 0.16 : 0.10),
+                    // Keep ONE persistent GrassBagGlass pill and crossfade only the inner content
+                    // with non-overlapping curves -> ZERO stacked refractive glass ghosting!
+                    child: AnimatedSwitcher(
+                      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 190)),
+                      switchInCurve: GrassBagMotion.nonOverlappingInCurve,
+                      switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
+                      child: Row(
+                        key: ValueKey('toast-${displayToast.id}'),
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 22,
+                            height: 22,
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [
+                                  toneColor.withValues(alpha: t.isDark ? 0.34 : 0.22),
+                                  toneColor.withValues(alpha: t.isDark ? 0.16 : 0.10),
+                                ],
+                              ),
+                              shape: BoxShape.circle,
+                            ),
+                            child: Icon(
+                              switch (displayToast.tone) {
+                                ToastTone.ok => CupertinoIcons.checkmark_alt,
+                                ToastTone.warn => CupertinoIcons.exclamationmark,
+                                ToastTone.error => CupertinoIcons.exclamationmark_triangle_fill,
+                                ToastTone.info => CupertinoIcons.sparkles,
+                              },
+                              size: displayToast.tone == ToastTone.error ? 12 : 13,
+                              color: toneColor,
+                            ),
+                          ),
+                          const SizedBox(width: 9),
+                          Flexible(
+                            child: Text(
+                              displayToast.text,
+                              maxLines: isAlertTone ? 2 : 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                height: 1.3,
+                                fontWeight: FontWeight.w600,
+                                letterSpacing: -0.15,
+                                color: t.text,
+                                decoration: TextDecoration.none,
+                              ),
+                            ),
+                          ),
+                          if (isInspectable) ...[
+                            const SizedBox(width: 8),
+                            Text(
+                              '详情',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: toneColor,
+                                decoration: TextDecoration.none,
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              CupertinoIcons.chevron_right,
+                              size: 11,
+                              color: toneColor,
+                            ),
                           ],
-                        ),
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: toneColor.withValues(alpha: t.isDark ? 0.42 : 0.28),
-                          width: 0.65,
-                        ),
-                      ),
-                      child: Icon(
-                        switch (displayToast.tone) {
-                          ToastTone.ok => CupertinoIcons.checkmark_alt,
-                          ToastTone.warn => CupertinoIcons.exclamationmark,
-                          ToastTone.error => CupertinoIcons.exclamationmark_triangle_fill,
-                          ToastTone.info => CupertinoIcons.sparkles,
-                        },
-                        size: displayToast.tone == ToastTone.error ? 12 : 13,
-                        color: toneColor,
+                        ],
                       ),
                     ),
-                    const SizedBox(width: 9),
-                    Flexible(
-                      child: Text(
-                        displayToast.text,
-                        maxLines: isAlertTone ? 2 : 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          height: 1.3,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: -0.15,
-                          color: t.text,
-                          decoration: TextDecoration.none,
-                        ),
-                      ),
-                    ),
-                    if (isInspectable) ...[
-                      const SizedBox(width: 8),
-                      Text(
-                        '详情',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: toneColor,
-                          decoration: TextDecoration.none,
-                        ),
-                      ),
-                      const SizedBox(width: 2),
-                      Icon(
-                        CupertinoIcons.chevron_right,
-                        size: 11,
-                        color: toneColor,
-                      ),
-                    ],
-                  ],
+                  ),
                 ),
               ),
             ),
-            ),
           ),
         ),
-      ),
       ),
     );
   }
 }
 
 /// Live spring vertical swipe-to-dismiss wrapper for toasts (subtle upward rubber-band,
-/// 1:1 downward tracking, velocity-preserving spring-back or dismiss).
+/// 1:1 downward tracking, velocity-preserving spring-back or fling-out dismiss).
 class _ToastSwipeDismissHost extends StatefulWidget {
   const _ToastSwipeDismissHost({
+    super.key,
     required this.onDismiss,
     required this.child,
   });
@@ -487,6 +494,9 @@ class _ToastSwipeDismissHostState extends State<_ToastSwipeDismissHost>
         if (_dragSpring.value > 28.0 || vel > 220.0) {
           _dismissed = true;
           HapticFeedback.selectionClick();
+          if (!GrassBagMotion.reduceMotion(context)) {
+            _dragSpring.animateTo(96.0, fromVelocity: math.max(vel, 320.0));
+          }
           widget.onDismiss();
         } else {
           _dragSpring.animateTo(0.0, fromVelocity: vel);
@@ -563,7 +573,7 @@ class _ToastPositionedHostState extends State<_ToastPositionedHost>
   @override
   void didUpdateWidget(covariant _ToastPositionedHost oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final reduceMotion = mounted && MediaQuery.disableAnimationsOf(context);
+    final reduceMotion = mounted && GrassBagMotion.reduceMotion(context);
     if (widget.visible && !oldWidget.visible) {
       if (reduceMotion) {
         _enterCtrl.value = 1.0;
@@ -578,8 +588,6 @@ class _ToastPositionedHostState extends State<_ToastPositionedHost>
         _enterCtrl.reverse();
       }
     }
-    // Replacement toasts crossfade smoothly in-place via AnimatedSwitcher below
-    // (no 1-frame `_enterCtrl.value = 0.0` blink!).
   }
 
   @override
@@ -601,13 +609,7 @@ class _ToastPositionedHostState extends State<_ToastPositionedHost>
     final screenH = MediaQuery.sizeOf(context).height;
     final maxLift = math.max(0.0, screenH - viewPad.top - 124.0 - safeBottom);
     final clampedKb = effectiveKb.clamp(0.0, maxLift);
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    final swappedChild = AnimatedSwitcher(
-      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 160)),
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
-      child: widget.child,
-    );
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
     final motionChild = reduceMotion
         ? GrassBagMaterializeTransition(
             animation: _enterCtrl,
@@ -615,7 +617,7 @@ class _ToastPositionedHostState extends State<_ToastPositionedHost>
             alignment: Alignment.bottomCenter,
             scaleFrom: 1.0,
             contentSigma: 0.0,
-            child: swappedChild,
+            child: widget.child,
           )
         : SlideTransition(
             position: _slide,
@@ -624,8 +626,8 @@ class _ToastPositionedHostState extends State<_ToastPositionedHost>
               tier: widget.tier,
               alignment: Alignment.bottomCenter,
               scaleFrom: 0.94,
-              contentSigma: 3.5,
-              child: swappedChild,
+              contentSigma: 0.0,
+              child: widget.child,
             ),
           );
     return AnimatedPositioned(
@@ -762,39 +764,25 @@ Future<bool> showGrassBagConfirmDialog(
               padding: const EdgeInsets.symmetric(horizontal: 24),
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: 320, maxHeight: maxDialogH),
-                child: AnimatedBuilder(
+                // Let GrassBagMaterializeTransition own scaleFrom directly so LiquidGlassSelfScaleScope
+                // freezes backdrop UVs cleanly during enter/exit (zero UV snap, zero content blur!).
+                child: GrassBagMaterializeTransition(
                   animation: animation,
-                  builder: (_, child) {
-                    if (reduceMotion) return child!;
-                    final isReversing = animation.status == AnimationStatus.reverse;
-                    final curved = (isReversing
-                            ? Curves.easeInCubic
-                            : Curves.easeOutCubic)
-                        .transform(animation.value);
-                    // Native iOS 27 UIAlertController scale: settles inward 1.06 -> 1.0 on enter,
-                    // holds steady on exit while GlassMaterializeTransition dissolves cleanly.
-                    final scale = isReversing
-                        ? 1.0
-                        : (isSolid ? (0.94 + 0.06 * curved) : (1.06 - 0.06 * curved));
-                    return Transform.scale(scale: scale, child: child);
-                  },
-                  child: GrassBagMaterializeTransition(
-                    animation: animation,
-                    tier: effectiveTier,
-                    scaleFrom: 1.0,
-                    contentSigma: 4.0,
-                    child: Material(
-                      type: MaterialType.transparency,
-                      child: GrassBagGlass(
-                        tier: effectiveTier,
-                        borderRadius: 34,
-                        elevated: true,
-                        interactiveGlow: false,
-                        useSheetSettings: true,
-                        isDialog: true,
-                        clipBehavior: Clip.antiAlias,
-                        padding: EdgeInsets.zero,
-                        child: Column(
+                  tier: effectiveTier,
+                  scaleFrom: reduceMotion ? 1.0 : 0.94,
+                  contentSigma: 0.0,
+                  child: Material(
+                    type: MaterialType.transparency,
+                    child: GrassBagGlass(
+                      tier: effectiveTier,
+                      borderRadius: 34,
+                      elevated: true,
+                      interactiveGlow: false,
+                      useSheetSettings: true,
+                      isDialog: true,
+                      clipBehavior: Clip.antiAlias,
+                      padding: EdgeInsets.zero,
+                      child: Column(
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
@@ -915,8 +903,7 @@ Future<bool> showGrassBagConfirmDialog(
                 ),
               ),
             ),
-          ),
-        );
+          );
       },
       transitionBuilder: (_, __, ___, child) => child,
     );
@@ -944,12 +931,14 @@ Future<T?> showGrassBagSheet<T>(
   bool wideLayout = false,
   bool scrollableBody = true,
   GlassMorphAnchor? morphFrom,
+  Rect? morphFromRect,
   Future<bool> Function()? onWillDismiss,
 }) async {
   final t = GrassBagTokens.of(context);
   final container = ProviderScope.containerOf(context, listen: false);
   final tier = resolveEffectiveGlassTier(context, container.read(appProvider).glassTier);
-  final reduceMotion = MediaQuery.disableAnimationsOf(context);
+  final reduceMotion = GrassBagMotion.reduceMotion(context);
+  final scrimColor = t.isDark ? const Color(0x82080C14) : const Color(0x46121E2D);
 
   HapticFeedback.selectionClick();
   _grassBagOpenSheetDepth.value++;
@@ -958,16 +947,24 @@ Future<T?> showGrassBagSheet<T>(
       context: context,
       barrierDismissible: onWillDismiss == null,
       barrierLabel: '关闭',
-      barrierColor: t.isDark ? const Color(0x82080C14) : const Color(0x46121E2D),
+      barrierColor: Colors.transparent,
       transitionDuration:
           reduceMotion ? const Duration(milliseconds: 110) : const Duration(milliseconds: 260),
       transitionBuilder: (ctx, anim, _, child) {
         final sz = MediaQuery.sizeOf(ctx);
         final isDesktopDialog = sz.width >= 840 && sz.height >= 520;
+        final Alignment? morphAlignment = morphFromRect != null && sz.width > 0 && sz.height > 0
+            ? Alignment(
+                ((morphFromRect.center.dx / sz.width) * 2.0 - 1.0).clamp(-0.85, 0.85),
+                ((morphFromRect.center.dy / sz.height) * 2.0 - 1.0).clamp(-0.85, 0.85),
+              )
+            : null;
         return _GrassBagSheetRouteTransition(
           animation: anim,
           isDesktopDialog: isDesktopDialog,
           tier: tier,
+          scrimColor: scrimColor,
+          alignment: morphAlignment ?? Alignment.center,
           child: child,
         );
       },
@@ -992,6 +989,22 @@ Future<T?> showGrassBagSheet<T>(
     final nextDepth = _grassBagOpenSheetDepth.value - 1;
     _grassBagOpenSheetDepth.value = nextDepth < 0 ? 0 : nextDepth;
   }
+}
+
+class _SheetDragProgressScope extends InheritedWidget {
+  const _SheetDragProgressScope({
+    required this.progressNotifier,
+    required super.child,
+  });
+
+  final ValueNotifier<double> progressNotifier;
+
+  static ValueNotifier<double>? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_SheetDragProgressScope>()?.progressNotifier;
+
+  @override
+  bool updateShouldNotify(_SheetDragProgressScope oldWidget) =>
+      !identical(progressNotifier, oldWidget.progressNotifier);
 }
 
 class _IntrinsicLiquidGlassSheet extends StatefulWidget {
@@ -1033,6 +1046,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
   final ScrollController _bodyScrollCtrl = ScrollController();
   final ValueNotifier<double> _topFadeNotifier = ValueNotifier<double>(0.0);
   final ValueNotifier<bool> _draggingNotifier = ValueNotifier<bool>(false);
+  ValueNotifier<double>? _routeDragProgress;
   bool _dragging = false;
   bool _dismissing = false;
   late bool _expanded;
@@ -1076,8 +1090,23 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
       vsync: this,
       spring: GlassSpring.snappy(duration: const Duration(milliseconds: 300)),
       initialValue: 0.0,
-    );
+    )..addListener(_syncDragBarrierProgress);
     _bodyScrollCtrl.addListener(_onBodyScroll);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _routeDragProgress = _SheetDragProgressScope.maybeOf(context);
+  }
+
+  void _syncDragBarrierProgress() {
+    final n = _routeDragProgress;
+    if (!mounted || n == null) return;
+    final next = (_dragSpring.value / 280.0).clamp(0.0, 1.0);
+    if ((n.value - next).abs() > 0.015 || (next == 0.0 && n.value != 0.0)) {
+      n.value = next;
+    }
   }
 
   void _onBodyScroll() {
@@ -1091,6 +1120,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
 
   @override
   void dispose() {
+    _dragSpring.removeListener(_syncDragBarrierProgress);
     _bodyScrollCtrl.removeListener(_onBodyScroll);
     _bodyScrollCtrl.dispose();
     _topFadeNotifier.dispose();
@@ -1302,10 +1332,10 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                                         child: AnimatedSwitcher(
                                           duration: GrassBagMotion.duration(
                                             context,
-                                            const Duration(milliseconds: 170),
+                                            const Duration(milliseconds: 190),
                                           ),
-                                          switchInCurve: Curves.easeOutCubic,
-                                          switchOutCurve: Curves.easeInCubic,
+                                          switchInCurve: GrassBagMotion.nonOverlappingInCurve,
+                                          switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
                                           transitionBuilder: (c, a) => FadeTransition(
                                             opacity: a,
                                             child: ScaleTransition(
@@ -1407,7 +1437,11 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                         child: SingleChildScrollView(
                           controller: _bodyScrollCtrl,
                           keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                          physics: const BouncingScrollPhysics(),
+                          // ClampingScrollPhysics on phone sheets eliminates the ugly internal
+                          // bounce-gap under the header when pulling down to dismiss from scroll 0!
+                          physics: isDesktopDialog
+                              ? const BouncingScrollPhysics()
+                              : const ClampingScrollPhysics(),
                           child: Builder(builder: widget.bodyBuilder),
                         ),
                       ),
@@ -1578,12 +1612,16 @@ class _GrassBagSheetRouteTransition extends StatefulWidget {
     required this.animation,
     required this.isDesktopDialog,
     required this.tier,
+    required this.scrimColor,
     required this.child,
+    this.alignment = Alignment.center,
   });
 
   final Animation<double> animation;
   final bool isDesktopDialog;
   final GrassBagGlassTier tier;
+  final Color scrimColor;
+  final Alignment alignment;
   final Widget child;
 
   @override
@@ -1593,6 +1631,7 @@ class _GrassBagSheetRouteTransition extends StatefulWidget {
 
 class _GrassBagSheetRouteTransitionState
     extends State<_GrassBagSheetRouteTransition> {
+  final ValueNotifier<double> _dragDismissProgress = ValueNotifier<double>(0.0);
   late CurvedAnimation _curve;
   late Animation<Offset> _sheetSlide;
   late Animation<Offset> _dialogSlide;
@@ -1632,42 +1671,74 @@ class _GrassBagSheetRouteTransitionState
 
   @override
   void dispose() {
+    _dragDismissProgress.dispose();
     _curve.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
+    final Widget transitionedChild;
     if (reduceMotion) {
-      return FadeTransition(opacity: _curve, child: widget.child);
-    }
-    if (!widget.isDesktopDialog) {
-      return SlideTransition(
+      transitionedChild = GrassBagMaterializeTransition(
+        animation: widget.animation,
+        tier: widget.tier,
+        alignment: widget.alignment,
+        scaleFrom: 1.0,
+        contentSigma: 0.0,
+        child: widget.child,
+      );
+    } else if (!widget.isDesktopDialog) {
+      transitionedChild = SlideTransition(
         position: _sheetSlide,
         child: widget.child,
       );
-    }
-    if (widget.tier == GrassBagGlassTier.solid || kIsWeb) {
-      return FadeTransition(
+    } else if (widget.tier == GrassBagGlassTier.solid || kIsWeb) {
+      transitionedChild = FadeTransition(
         opacity: _curve,
         child: ScaleTransition(
           scale: _dialogScale,
-          alignment: Alignment.center,
+          alignment: widget.alignment,
+          child: widget.child,
+        ),
+      );
+    } else {
+      transitionedChild = SlideTransition(
+        position: _dialogSlide,
+        child: GrassBagMaterializeTransition(
+          animation: widget.animation,
+          tier: widget.tier,
+          alignment: widget.alignment,
+          scaleFrom: 0.95,
+          contentSigma: 0.0,
           child: widget.child,
         ),
       );
     }
-    return SlideTransition(
-      position: _dialogSlide,
-      child: GrassBagMaterializeTransition(
-        animation: widget.animation,
-        tier: widget.tier,
-        alignment: Alignment.center,
-        scaleFrom: 0.95,
-        contentSigma: 4.5,
-        child: widget.child,
-      ),
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // Gesture-coupled barrier scrim owned by this route transition state so its lifetime
+        // matches the exact exit transition (never disposed prematurely on Navigator.pop!).
+        IgnorePointer(
+          child: AnimatedBuilder(
+            animation: Listenable.merge([widget.animation, _dragDismissProgress]),
+            builder: (_, __) {
+              final routeOpacity = Curves.easeOut.transform(widget.animation.value).clamp(0.0, 1.0);
+              final dragFade = (1.0 - _dragDismissProgress.value).clamp(0.0, 1.0);
+              final alpha = widget.scrimColor.a * routeOpacity * dragFade;
+              if (alpha <= 0.002) return const SizedBox.shrink();
+              return ColoredBox(color: widget.scrimColor.withValues(alpha: alpha));
+            },
+          ),
+        ),
+        _SheetDragProgressScope(
+          progressNotifier: _dragDismissProgress,
+          child: transitionedChild,
+        ),
+      ],
     );
   }
 }
@@ -2961,6 +3032,7 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                     icon: CupertinoIcons.tray_arrow_down_fill,
                     height: 38,
                     tier: state.glassTier,
+                    insideGlass: true,
                     accentForeground: true,
                     onTap: () {
                       Navigator.of(ctx).pop();
@@ -2975,6 +3047,7 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                     icon: CupertinoIcons.slider_horizontal_3,
                     height: 38,
                     tier: state.glassTier,
+                    insideGlass: true,
                     onTap: () {
                       Navigator.of(ctx).pop();
                       Navigator.of(context).push(

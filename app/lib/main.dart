@@ -199,8 +199,10 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp> {
             themeAnimationCurve: Curves.easeOutCubic,
             builder: (context, child) {
               final highContrast = MediaQuery.highContrastOf(context);
-              final content = GrassBagGlobalToastHost(
-                child: child ?? const SizedBox.shrink(),
+              final content = GlassAccessibilityScope(
+                child: GrassBagGlobalToastHost(
+                  child: child ?? const SizedBox.shrink(),
+                ),
               );
               if (!highContrast) return content;
               // Route OS High Contrast / Reduce Transparency cleanly to `solid`

@@ -2065,9 +2065,9 @@ void main() {
       expect(rejectedSelf, isNull);
       expect(container.read(appProvider).hosts.where((h) => !h.isLocal), isEmpty);
 
-      // 3) Crystal-clear Apple iOS 27 Liquid Glass optical calibration via liquid_glass_widgets 1.19.0:
-      //    spherical refraction, low-haze crystal clarity (frost == 0, low glassColor alpha),
-      //    subtle chromatic dispersion, zero flat dark rimShade outlines, and crisp prism showcase!
+      // 3) Apple HIG iOS 26/27 zero-ghosting Liquid Glass optical calibration via liquid_glass_widgets 1.19.0:
+      //    paraxial edge refraction (zero spherical bevel-folding), zero RGB triple-ghosting at default,
+      //    single clean rimLight (zero quadruple-border stacking), Clear vs Regular hierarchy!
       for (final dark in [false, true]) {
         final tokens = GrassBagTokens.resolve(
           GrassBagAccent.teal,
@@ -2076,27 +2076,29 @@ void main() {
         final chrome = GrassBagGlassConfig.surfaceSettings(tokens, GrassBagGlassTier.liquid);
         final sheet = GrassBagGlassConfig.sheetSettings(tokens, GrassBagGlassTier.liquid);
         final prism = GrassBagGlassConfig.prismLensSettings(tokens, GrassBagGlassTier.liquid);
-        expect(chrome.lensModel, GlassLensModel.spherical);
+        expect(chrome.lensModel, GlassLensModel.paraxial);
         expect(chrome.frost, 0.0);
         expect(chrome.frostOpacity, 0.0);
-        expect(chrome.blur, inInclusiveRange(0.8, 2.2));
-        expect(chrome.thickness, greaterThanOrEqualTo(28.0));
-        expect(chrome.refractiveIndex, greaterThanOrEqualTo(1.30));
-        expect(chrome.chromaticAberration, greaterThan(0.08));
-        expect(chrome.saturation, greaterThanOrEqualTo(1.50));
-        expect(chrome.glassColor.a, lessThanOrEqualTo(dark ? 0.10 : 0.16));
-        expect(chrome.rimShade, 0.0);
-        expect(sheet.frost, 0.0);
-        expect(sheet.blur, inInclusiveRange(5.0, 9.0));
-        expect(sheet.thickness, greaterThanOrEqualTo(30.0));
-        expect(sheet.glassColor.a, lessThanOrEqualTo(dark ? 0.16 : 0.42));
+        expect(chrome.blur, inInclusiveRange(3.0, 5.5));
+        expect(chrome.thickness, inInclusiveRange(15.0, 24.0));
+        expect(chrome.refractiveIndex, inInclusiveRange(1.16, 1.28));
+        expect(chrome.chromaticAberration, 0.0);
+        expect(chrome.lightIntensity, 0.0);
+        expect(chrome.fresnelStrength, 0.0);
+        expect(chrome.glassColor.a, lessThanOrEqualTo(dark ? 0.40 : 0.28));
+        expect(sheet.lensModel, GlassLensModel.paraxial);
+        expect(sheet.frost, greaterThanOrEqualTo(12.0));
+        expect(sheet.blur, greaterThanOrEqualTo(12.0));
+        expect(sheet.thickness, inInclusiveRange(18.0, 26.0));
+        expect(sheet.glassColor.a, greaterThanOrEqualTo(0.72));
         final dialog = GrassBagGlassConfig.sheetSettings(tokens, GrassBagGlassTier.liquid, isDialog: true);
-        expect(dialog.frost, 0.0);
-        expect(dialog.blur, inInclusiveRange(8.0, 11.0));
-        expect(dialog.glassColor.a, lessThanOrEqualTo(dark ? 0.18 : 0.50));
-        expect(prism.blur, lessThanOrEqualTo(1.2));
-        expect(prism.refractiveIndex, greaterThanOrEqualTo(1.32));
-        expect(prism.chromaticAberration, greaterThanOrEqualTo(0.15));
+        expect(dialog.frost, greaterThanOrEqualTo(14.0));
+        expect(dialog.blur, greaterThanOrEqualTo(14.0));
+        expect(dialog.glassColor.a, greaterThanOrEqualTo(0.80));
+        expect(prism.lensModel, GlassLensModel.paraxial);
+        expect(prism.blur, lessThanOrEqualTo(2.5));
+        expect(prism.refractiveIndex, greaterThanOrEqualTo(1.20));
+        expect(prism.chromaticAberration, lessThanOrEqualTo(0.12));
       }
 
       // 4) RemoteHostConnectCard shows Desktop GUI (免命令) 1-click prompt + concrete-IP CLI tab (zero 0.0.0.0)
@@ -2359,12 +2361,15 @@ void main() {
         final sheet = GrassBagGlassConfig.sheetSettings(t, GrassBagGlassTier.liquid);
         final frostedCfg = GrassBagGlassConfig.surfaceSettings(t, GrassBagGlassTier.frosted);
         final solidCfg = GrassBagGlassConfig.surfaceSettings(t, GrassBagGlassTier.solid);
-        expect(norm.thickness, greaterThanOrEqualTo(28.0));
-        expect(elev.thickness, greaterThanOrEqualTo(28.0));
-        expect(sheet.thickness, greaterThanOrEqualTo(30.0));
-        expect(norm.chromaticAberration, greaterThan(0.0));
-        expect(elev.chromaticAberration, greaterThan(0.0));
-        expect(sheet.chromaticAberration, greaterThan(0.0));
+        expect(norm.lensModel, GlassLensModel.paraxial);
+        expect(elev.lensModel, GlassLensModel.paraxial);
+        expect(sheet.lensModel, GlassLensModel.paraxial);
+        expect(norm.thickness, inInclusiveRange(15.0, 24.0));
+        expect(elev.thickness, inInclusiveRange(16.0, 24.0));
+        expect(sheet.thickness, inInclusiveRange(18.0, 26.0));
+        expect(norm.chromaticAberration, 0.0);
+        expect(elev.chromaticAberration, 0.0);
+        expect(sheet.chromaticAberration, 0.0);
         expect(frostedCfg.refractiveIndex, closeTo(1.01, 0.02));
         expect(frostedCfg.chromaticAberration, 0.0);
         expect(frostedCfg.blur, greaterThanOrEqualTo(8.0));

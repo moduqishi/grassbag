@@ -689,6 +689,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
               icon: CupertinoIcons.checkmark_alt,
               height: 36,
               tier: tier,
+              insideGlass: true,
               onTap: !canSelect
                   ? null
                   : () async {
@@ -702,6 +703,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                 icon: CupertinoIcons.star_fill,
                 height: 36,
                 tier: tier,
+                insideGlass: true,
                 accentForeground: true,
                 onTap: !canSelect
                     ? null
@@ -716,6 +718,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                 icon: CupertinoIcons.pencil,
                 height: 36,
                 tier: tier,
+                insideGlass: true,
                 onTap: _busy
                     ? null
                     : () {
@@ -729,6 +732,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                 icon: CupertinoIcons.doc_on_doc,
                 height: 36,
                 tier: tier,
+                insideGlass: true,
                 onTap: _busy
                     ? null
                     : () {
@@ -742,6 +746,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                 icon: CupertinoIcons.share,
                 height: 36,
                 tier: tier,
+                insideGlass: true,
                 onTap: _busy ? null : _exportZip,
               ),
             if (removable)
@@ -750,6 +755,8 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                 icon: CupertinoIcons.trash,
                 height: 36,
                 tier: tier,
+                insideGlass: true,
+                destructive: true,
                 onTap: _busy ? null : _confirmDelete,
               ),
           ],
@@ -862,29 +869,32 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
               ),
             ],
           ),
-          if (_showYaml) ...[
-            const SizedBox(height: 6),
-            Container(
-              constraints: const BoxConstraints(maxHeight: 220),
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: t.codeBg,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: t.sep, width: 0.6),
-              ),
-              child: SingleChildScrollView(
-                child: SelectableText(
-                  yaml,
-                  style: TextStyle(
-                    fontFamily: 'monospace',
-                    fontSize: 11.5,
-                    color: t.text,
-                    height: 1.4,
+          GrassBagSmoothDisclosure(
+            expanded: _showYaml,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Container(
+                constraints: const BoxConstraints(maxHeight: 220),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: t.codeBg,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: t.sep, width: 0.6),
+                ),
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    yaml,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11.5,
+                      color: t.text,
+                      height: 1.4,
+                    ),
                   ),
                 ),
               ),
             ),
-          ],
+          ),
         ],
       ],
     );
@@ -1068,7 +1078,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
                       style: TextStyle(
                         fontSize: 11.5,
                         fontWeight: FontWeight.w600,
-                        color: _pasteFormat == fmt.$1 ? Colors.white : t.text2,
+                        color: _pasteFormat == fmt.$1 ? t.onPrimary : t.text2,
                       ),
                     ),
                   ),
@@ -1150,6 +1160,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
           icon: CupertinoIcons.tray_arrow_down_fill,
           height: 44,
           tier: tier,
+          insideGlass: true,
           onTap: _busy ? null : _submit,
         ),
       ],
@@ -1393,6 +1404,7 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
           icon: CupertinoIcons.checkmark_alt_circle_fill,
           height: 44,
           tier: tier,
+          insideGlass: true,
           onTap: _busy ? null : _save,
         ),
       ],

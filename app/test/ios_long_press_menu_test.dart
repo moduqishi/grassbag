@@ -752,8 +752,8 @@ void main() {
           opticalStrength: 1.0,
         );
         expect(zeroSurf.chromaticAberration, 0.0);
-        expect(midSurf.chromaticAberration, greaterThan(0.08));
-        expect(maxSurf.chromaticAberration, greaterThan(0.55));
+        expect(midSurf.chromaticAberration, 0.0);
+        expect(maxSurf.chromaticAberration, inInclusiveRange(0.02, 0.08));
         expect(maxSurf.refractiveIndex, greaterThan(midSurf.refractiveIndex));
         expect(maxSurf.thickness, greaterThan(midSurf.thickness));
 
@@ -768,10 +768,12 @@ void main() {
           opticalStrength: 1.0,
         );
         expect(zeroSheet.chromaticAberration, 0.0);
-        expect(maxSheet.chromaticAberration, greaterThan(0.40));
+        expect(maxSheet.chromaticAberration, inInclusiveRange(0.01, 0.05));
+        expect(maxSheet.refractiveIndex, greaterThan(zeroSheet.refractiveIndex));
 
-        // Apple HIG iOS 26/27 `.regular` navBarSettings: strong legibility cushion across Light & Dark
-        // while preserving live optical refraction, rimShade meniscus, and chromatic dispersion slider!
+        // Apple HIG iOS 26/27 `.clear` airy navBarSettings: high transparency in Light
+        // (whitenGated: true -> zero milky haze!), deep obsidian tint in Dark, crisp single rimLight,
+        // and monotonic zero-ghosting optical strength scaling!
         final navZero = GrassBagGlassConfig.navBarSettings(
           tok,
           GrassBagGlassTier.liquid,
@@ -787,18 +789,19 @@ void main() {
           GrassBagGlassTier.liquid,
           opticalStrength: 1.0,
         );
-        expect(navMid.blur, greaterThanOrEqualTo(5.0));
-        expect(navMid.frost, 0.0); // Keeps spherical RGB chromatic dispersion pass active on Impeller
-        expect(navMid.rimShade, greaterThanOrEqualTo(0.40));
+        expect(navMid.lensModel, GlassLensModel.paraxial);
+        expect(navMid.blur, inInclusiveRange(4.0, 8.5));
+        expect(navMid.frost, lessThanOrEqualTo(6.0));
         expect(navZero.chromaticAberration, 0.0);
-        expect(navMid.chromaticAberration, greaterThanOrEqualTo(0.09));
-        expect(navMax.chromaticAberration, greaterThanOrEqualTo(0.54));
+        expect(navMid.chromaticAberration, 0.0);
+        expect(navMax.chromaticAberration, inInclusiveRange(0.02, 0.08));
+        expect(navMax.refractiveIndex, greaterThan(navMid.refractiveIndex));
         if (tok.isDark) {
-          expect(navMid.glassColor.a, greaterThanOrEqualTo(0.14));
-          expect(navMid.bodyShade, greaterThanOrEqualTo(0.26));
+          expect(navMid.glassColor.a, greaterThanOrEqualTo(0.45));
+          expect(navMid.rimLight, greaterThanOrEqualTo(0.65));
         } else {
-          expect(navMid.glassColor.a, greaterThanOrEqualTo(0.40));
-          expect(navMid.whitenStrength, greaterThanOrEqualTo(0.20));
+          expect(navMid.glassColor.a, inInclusiveRange(0.20, 0.36));
+          expect(navMid.whitenGated, isTrue);
           expect(navMid.shadow, isNotEmpty);
         }
       }
@@ -869,18 +872,19 @@ void main() {
       expect(find.byKey(const ValueKey('glass-optical-strength-slider')), findsOneWidget);
       expect(find.text('50%'), findsOneWidget);
 
-      double probeChromatic() {
+      LiquidGlassSettings probeSettings() {
         final glass = tester.widget<GlassContainer>(
           find.descendant(
             of: find.byKey(const ValueKey('global-chrome-probe')),
             matching: find.byType(GlassContainer),
           ),
         );
-        return glass.settings!.chromaticAberration;
+        return glass.settings!;
       }
 
-      final baselineCa = probeChromatic();
-      expect(baselineCa, closeTo(0.12, 0.02));
+      final baseline = probeSettings();
+      expect(baseline.chromaticAberration, 0.0);
+      expect(baseline.refractiveIndex, closeTo(1.22, 0.02));
 
       // Tap near the right edge of the slider -> jumps high, updates live chrome, persists!
       final sliderRect = tester.getRect(find.byKey(const ValueKey('glass-optical-strength-slider')));
@@ -889,7 +893,8 @@ void main() {
 
       final boosted = container.read(appProvider).glassOpticalStrength;
       expect(boosted, greaterThan(0.85));
-      expect(probeChromatic(), greaterThan(0.45));
+      expect(probeSettings().chromaticAberration, inInclusiveRange(0.025, 0.065));
+      expect(probeSettings().refractiveIndex, greaterThan(baseline.refractiveIndex));
       expect(find.byKey(const ValueKey('glass-optical-strength-reset')), findsOneWidget);
 
       // Verify persisted directly into SharedPreferences (survives app cold restart!)
@@ -909,14 +914,15 @@ void main() {
 
       await tester.pumpWidget(buildApp(restarted));
       await tester.pumpAndSettle();
-      expect(probeChromatic(), greaterThan(0.45));
+      expect(probeSettings().chromaticAberration, inInclusiveRange(0.025, 0.065));
 
       // Verify export/import roundtrip preserves glassOpticalStrength
       final exported = restarted.read(appProvider.notifier).exportConfigJson();
       restarted.read(appProvider.notifier).setGlassOpticalStrength(0.0, persistImmediately: true);
       await tester.pumpAndSettle();
       expect(restarted.read(appProvider).glassOpticalStrength, 0.0);
-      expect(probeChromatic(), 0.0);
+      expect(probeSettings().chromaticAberration, 0.0);
+      expect(probeSettings().refractiveIndex, lessThan(baseline.refractiveIndex));
       expect(find.text('关闭'), findsOneWidget);
 
       expect(restarted.read(appProvider.notifier).importConfigJson(exported), isTrue);
@@ -927,7 +933,8 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('glass-optical-strength-reset')));
       await tester.pumpAndSettle();
       expect(restarted.read(appProvider).glassOpticalStrength, 0.50);
-      expect(probeChromatic(), closeTo(0.12, 0.02));
+      expect(probeSettings().chromaticAberration, 0.0);
+      expect(probeSettings().refractiveIndex, closeTo(baseline.refractiveIndex, 0.005));
       expect(tester.takeException(), isNull);
 
       await tester.pumpWidget(const SizedBox.shrink());

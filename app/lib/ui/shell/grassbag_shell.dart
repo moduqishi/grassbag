@@ -92,6 +92,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   bool _phoneDrawerMounted = false;
   Timer? _phoneDrawerPrewarmTimer;
   final ValueNotifier<double> _topBannerStackHeight = ValueNotifier<double>(0.0);
+  final ValueNotifier<double> _topScrollEdgeProgress = ValueNotifier<double>(0.0);
+  final ValueNotifier<double> _bottomScrollEdgeProgress = ValueNotifier<double>(0.0);
   final ValueNotifier<bool> _drawerOpenForBackNotifier = ValueNotifier<bool>(false);
   late final Listenable _backScopeListenable;
   Timer? _streamSettleTimer;
@@ -218,6 +220,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _prependedOlderCountNotifier.dispose();
     _composerHeightNotifier.dispose();
     _topBannerStackHeight.dispose();
+    _topScrollEdgeProgress.dispose();
+    _bottomScrollEdgeProgress.dispose();
     _drawerOpenForBackNotifier.dispose();
     _hasActiveChatSelectionNotifier.dispose();
     _drawerCtrl.dispose();
@@ -888,8 +892,26 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     ref.read(appProvider.notifier).setComposerDraftForActiveHost(restore);
   }
 
+  void _updateScrollEdgeProgress(ScrollMetrics metrics) {
+    final topDist = (metrics.pixels - metrics.minScrollExtent).clamp(0.0, double.infinity);
+    final botDist = (metrics.maxScrollExtent - metrics.pixels).clamp(0.0, double.infinity);
+    final nextTop = (topDist / 28.0).clamp(0.0, 1.0);
+    final nextBot = (botDist / 28.0).clamp(0.0, 1.0);
+    if ((_topScrollEdgeProgress.value - nextTop).abs() > 0.025 ||
+        (nextTop == 0.0 && _topScrollEdgeProgress.value != 0.0) ||
+        (nextTop == 1.0 && _topScrollEdgeProgress.value != 1.0)) {
+      _topScrollEdgeProgress.value = nextTop;
+    }
+    if ((_bottomScrollEdgeProgress.value - nextBot).abs() > 0.025 ||
+        (nextBot == 0.0 && _bottomScrollEdgeProgress.value != 0.0) ||
+        (nextBot == 1.0 && _bottomScrollEdgeProgress.value != 1.0)) {
+      _bottomScrollEdgeProgress.value = nextBot;
+    }
+  }
+
   bool _handleScrollNotification(ScrollNotification notification) {
     if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) return false;
+    _updateScrollEdgeProgress(notification.metrics);
     final maxExtent = notification.metrics.maxScrollExtent;
     final pixels = notification.metrics.pixels;
     final distFromBottom = (maxExtent - pixels).clamp(0.0, double.infinity);
@@ -988,6 +1010,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   /// content height grows during streaming/typewriter catch-up or action-strip reveal.
   bool _handleScrollMetricsNotification(ScrollMetricsNotification notification) {
     if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) return false;
+    _updateScrollEdgeProgress(notification.metrics);
     final maxExtent = notification.metrics.maxScrollExtent;
     final pixels = notification.metrics.pixels;
     final distFromBottom = (maxExtent - pixels).clamp(0.0, double.infinity);
@@ -2035,8 +2058,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             child: GlassBackdropGroup(
               child: Stack(
                 children: [
-                  // Shared Kyant0 / iOS 26–27 graduated top edge dissolve behind floating pills
-                  // AND any active top status banners so scrolled messages melt cleanly beneath!
+                  // Apple HIG `.scrollEdgeEffectStyle(.soft)` top edge dissolve coupled to scroll
+                  // progress: whisper-light at rest / empty chat, smoothly deepening when content
+                  // scrolls beneath the floating Liquid Glass header & active status banners!
                   Positioned(
                     top: 0,
                     left: 0,
@@ -2047,11 +2071,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                         tier: shellSlice.glassTier,
                         topPad: topPad,
                         extraHeight: bannerH > 0.5 ? bannerH + 10.0 : 0.0,
+                        scrollProgress: 0.0,
+                        scrollProgressListenable:
+                            shellSlice.isEmptyChat ? null : _topScrollEdgeProgress,
                       ),
                     ),
                   ),
-                  // Smooth bottom progressive blur & feather behind the composer that tracks
-                  // real composer height AND lifts smoothly with soft keyboard insets!
+                  // Smooth bottom progressive edge feather behind the composer coupled to
+                  // scroll depth, live composer height, AND soft keyboard insets!
                   Positioned(
                     bottom: 0,
                     left: 0,
@@ -2060,6 +2087,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       tier: shellSlice.glassTier,
                       baseComposerBottom: baseComposerBottom,
                       composerHeightNotifier: _composerHeightNotifier,
+                      scrollProgressListenable:
+                          shellSlice.isEmptyChat ? null : _bottomScrollEdgeProgress,
                     ),
                   ),
                   // Transparent outside-tap barrier positioned BELOW floating top chrome & Phone-Control
@@ -2190,7 +2219,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     const SizedBox(width: 10),
                                   ],
                                 ],
-                                if (!hideCenterTitle && leftChromeW < rightChromeW)
+                                if (!hideCenterTitle &&
+                                    MediaQuery.sizeOf(context).width >= 520 &&
+                                    leftChromeW < rightChromeW)
                                   SizedBox(width: rightChromeW - leftChromeW),
                                 Expanded(
                                   child: hideCenterTitle
@@ -2212,10 +2243,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                 child: AnimatedSwitcher(
                                                   duration: GrassBagMotion.duration(
                                                     context,
-                                                    const Duration(milliseconds: 180),
+                                                    const Duration(milliseconds: 200),
                                                   ),
-                                                  switchInCurve: Curves.easeOutCubic,
-                                                  switchOutCurve: Curves.easeInCubic,
+                                                  switchInCurve:
+                                                      GrassBagMotion.nonOverlappingInCurve,
+                                                  switchOutCurve:
+                                                      GrassBagMotion.nonOverlappingOutCurve,
                                                   child: showStackedHeader
                                                     ? Column(
                                                         key: ValueKey(
@@ -2390,7 +2423,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                           ),
                                         ),
                                 ),
-                                if (!hideCenterTitle && rightChromeW < leftChromeW)
+                                if (!hideCenterTitle &&
+                                    MediaQuery.sizeOf(context).width >= 520 &&
+                                    rightChromeW < leftChromeW)
                                   SizedBox(width: leftChromeW - rightChromeW),
                                 if (showInChatSearchBtn) ...[
                                   const SizedBox(width: 8),
@@ -2482,6 +2517,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       children: [
                         GrassBagSmoothDisclosure(
                           expanded: _inChatSearchOpen && !shellSlice.isEmptyChat,
+                          fade: false,
+                          useMaterialize: true,
+                          materializeTier: shellSlice.glassTier,
                           child: Padding(
                             padding: const EdgeInsets.only(bottom: 8),
                             child: Center(
@@ -2520,7 +2558,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                           ),
                         ),
                         if (showAppUpdatePill)
-                          Center(
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Center(
                             child: ConstrainedBox(
                               constraints: const BoxConstraints(maxWidth: 440),
                               child: GrassBagGlass(
@@ -2595,10 +2635,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                               ),
                             ),
                           ),
+                          ),
 
                         // Android Local Container & DSH Boot Banner (physical-phone first-run & error recovery!)
                         if (showLocalAndroidBanner)
-                          Center(
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Center(
                             child: ConstrainedBox(
                               constraints: const BoxConstraints(maxWidth: 680),
                               child: GrassBagGlass(
@@ -2765,9 +2808,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                         ),
                       ),
                     ),
+                    ),
 
                 if (showLocalDesktopErrorBanner)
-                  Center(
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Center(
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 680),
                       child: GrassBagGlass(
@@ -2836,11 +2882,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       ),
                     ),
                   ),
+                  ),
 
                 // Actionable Remote Host Issue Banner (ONLY shown when auth/TLS/network blocks connection;
                 // never shown when connected via zero-plugin Vanilla Direct Mode!)
                 if (showRemoteBasicBanner)
-                  Center(
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Center(
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 680),
                       child: GrassBagGlass(
@@ -2991,10 +3040,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                         ),
                       ),
                     ),
+                    ),
 
                 // Subagent back-stack breadcrumb: 1-tap return to parent chat!
                 GrassBagSmoothDisclosure(
                   expanded: shellSlice.parentSessionId != null,
+                  fade: false,
+                  useMaterialize: true,
+                  materializeTier: shellSlice.glassTier,
                   child: Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: Center(
@@ -3194,16 +3247,20 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                   final v = _drawerCtrl.value.clamp(0.0, 1.0);
                   final easedV = Curves.easeOutCubic.transform(v);
                   final drawerActive = v > 0.001;
-                  final reduceMotion = MediaQuery.disableAnimationsOf(context);
+                  final reduceMotion = GrassBagMotion.reduceMotion(context);
                   final parallaxX = reduceMotion ? 0.0 : (14.0 * easedV);
+                  final stageScale = reduceMotion ? 1.0 : (1.0 - 0.024 * easedV);
 
-                  // Apply compositor-only GPU parallax Transform OUTSIDE `RepaintBoundary(child: chatStage)`
-                  // so the chat stage shifts gently for depth while keeping 100% cached VRAM layers
+                  // Apply compositor-only GPU spatial depth Transform OUTSIDE `RepaintBoundary(child: chatStage)`
+                  // so the chat stage recedes gently in 3D depth while keeping 100% cached VRAM layers
                   // (ZERO full-screen glass re-rasterization, ZERO ListView/TextField remounts!).
                   return Stack(
                     children: [
-                      Transform.translate(
-                        offset: Offset(parallaxX, 0),
+                      Transform(
+                        alignment: Alignment.centerRight,
+                        transform: Matrix4.identity()
+                          ..translateByDouble(parallaxX, 0.0, 0.0, 1.0)
+                          ..scaleByDouble(stageScale, stageScale, 1.0, 1.0),
                         child: ExcludeSemantics(
                           excluding: v > 0.06,
                           child: FocusScope(
@@ -3240,7 +3297,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             onHorizontalDragCancel: () =>
                                 _animateDrawerTo(_drawerCtrl.value > 0.5 ? 1.0 : 0.0),
                             child: ColoredBox(
-                              color: Colors.black.withValues(alpha: (t.isDark ? 0.44 : 0.28) * easedV),
+                              color: Colors.black.withValues(alpha: (t.isDark ? 0.48 : 0.30) * easedV),
                             ),
                           ),
                         ),
@@ -3952,11 +4009,40 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
     required this.tier,
     required this.baseComposerBottom,
     required this.composerHeightNotifier,
+    this.scrollProgressListenable,
   });
 
   final GrassBagGlassTier tier;
   final double baseComposerBottom;
   final ValueNotifier<double> composerHeightNotifier;
+  final ValueListenable<double>? scrollProgressListenable;
+
+  BoxDecoration _decorationFor(GrassBagTokens t, bool isSolid, double progress) {
+    final p = progress.clamp(0.0, 1.0);
+    // Apple HIG `.scrollEdgeEffectStyle(.soft)` bottom curtain:
+    // Whisper-light when already at the bottom / empty chat (`p == 0`), smoothly deepening
+    // as older content extends behind the floating composer (`p -> 1`) so text melts cleanly.
+    final restAlphas = isSolid
+        ? (t.isDark ? const [0.54, 0.26, 0.06, 0.0] : const [0.46, 0.22, 0.05, 0.0])
+        : (t.isDark ? const [0.28, 0.12, 0.02, 0.0] : const [0.24, 0.10, 0.02, 0.0]);
+    final scrolledAlphas = isSolid
+        ? (t.isDark ? const [0.86, 0.58, 0.24, 0.0] : const [0.84, 0.56, 0.22, 0.0])
+        : (t.isDark ? const [0.76, 0.48, 0.18, 0.0] : const [0.76, 0.46, 0.16, 0.0]);
+    double a(int i) => restAlphas[i] + (scrolledAlphas[i] - restAlphas[i]) * p;
+    return BoxDecoration(
+      gradient: LinearGradient(
+        begin: Alignment.bottomCenter,
+        end: Alignment.topCenter,
+        colors: [
+          t.bgSolid.withValues(alpha: a(0)),
+          t.bgSolid.withValues(alpha: a(1)),
+          t.bgSolid.withValues(alpha: a(2)),
+          t.bgSolid.withValues(alpha: a(3)),
+        ],
+        stops: const [0.0, 0.42, 0.76, 1.0],
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -3964,24 +4050,33 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
     final ime = _ImeMotionScope.of(context);
     final isSolid = effectiveTier == GrassBagGlassTier.solid;
-    // Whisper-light pure-gradient bottom edge feather (zero extra full-width BackdropFilter!)
-    // so scrolled chat messages remain crystal clear & visibly refract through the floating composer!
-    final scrimDecoration = BoxDecoration(
-      gradient: LinearGradient(
-        begin: Alignment.bottomCenter,
-        end: Alignment.topCenter,
-        colors: [
-          t.bgSolid.withValues(
-            alpha: isSolid
-                ? (t.isDark ? 0.56 : 0.44)
-                : (t.isDark ? 0.24 : 0.18),
+
+    Widget buildScrimBox(double restingH, double lift) {
+      final scrollListenable = scrollProgressListenable;
+      if (scrollListenable == null) {
+        return Transform.translate(
+          offset: Offset(0, -lift),
+          child: IgnorePointer(
+            child: SizedBox(
+              height: restingH,
+              child: DecoratedBox(decoration: _decorationFor(t, isSolid, 0.0)),
+            ),
           ),
-          t.bgSolid.withValues(alpha: isSolid ? (t.isDark ? 0.18 : 0.14) : (t.isDark ? 0.06 : 0.04)),
-          t.bgSolid.withValues(alpha: 0.0),
-        ],
-        stops: const [0.0, 0.46, 1.0],
-      ),
-    );
+        );
+      }
+      return ValueListenableBuilder<double>(
+        valueListenable: scrollListenable,
+        builder: (_, p, __) => Transform.translate(
+          offset: Offset(0, -lift),
+          child: IgnorePointer(
+            child: SizedBox(
+              height: restingH,
+              child: DecoratedBox(decoration: _decorationFor(t, isSolid, p)),
+            ),
+          ),
+        ),
+      );
+    }
 
     Widget buildWithInset(double kbInset) {
       final targetBottom = math.max(baseComposerBottom, kbInset + 8.0);
@@ -3989,16 +4084,8 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
       return ValueListenableBuilder<double>(
         valueListenable: composerHeightNotifier,
         builder: (_, compH, __) {
-          final restingH = baseComposerBottom + math.min(compH + 10.0, 220.0);
-          return Transform.translate(
-            offset: Offset(0, -lift),
-            child: IgnorePointer(
-              child: SizedBox(
-                height: restingH,
-                child: DecoratedBox(decoration: scrimDecoration),
-              ),
-            ),
-          );
+          final restingH = baseComposerBottom + math.min(compH + 22.0, 232.0);
+          return buildScrimBox(restingH, lift);
         },
       );
     }
@@ -4471,10 +4558,10 @@ class _ChatCanvasArea extends ConsumerWidget {
           ),
           ),
         AnimatedSwitcher(
-          duration: const Duration(milliseconds: 180),
-          reverseDuration: const Duration(milliseconds: 80),
-          switchInCurve: Curves.easeOutCubic,
-          switchOutCurve: Curves.easeOut,
+          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 210)),
+          reverseDuration: GrassBagMotion.duration(context, const Duration(milliseconds: 110)),
+          switchInCurve: GrassBagMotion.nonOverlappingInCurve,
+          switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
           layoutBuilder: (currentChild, previousChildren) => Stack(
             alignment: Alignment.topCenter,
             children: <Widget>[
@@ -5258,9 +5345,9 @@ class _HeaderLiveSubtitle extends ConsumerWidget {
       color = hostIsLocal ? t.text2 : t.primary;
     }
     return AnimatedSwitcher(
-      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-      switchInCurve: Curves.easeOutCubic,
-      switchOutCurve: Curves.easeInCubic,
+      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
+      switchInCurve: GrassBagMotion.nonOverlappingInCurve,
+      switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
       child: Text(
         label,
         key: ValueKey('$label|${color.toARGB32()}'),
@@ -5318,15 +5405,15 @@ class _HeaderLiveStatusChip extends ConsumerWidget {
       label = null;
       color = t.text3;
     }
-    final dur = GrassBagMotion.duration(context, const Duration(milliseconds: 180));
+    final dur = GrassBagMotion.duration(context, const Duration(milliseconds: 200));
     return AnimatedSize(
       duration: dur,
       curve: Curves.easeOutCubic,
       alignment: Alignment.centerLeft,
       child: AnimatedSwitcher(
         duration: dur,
-        switchInCurve: Curves.easeOutCubic,
-        switchOutCurve: Curves.easeInCubic,
+        switchInCurve: GrassBagMotion.nonOverlappingInCurve,
+        switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
         transitionBuilder: (child, anim) => FadeTransition(
           opacity: anim,
           child: ScaleTransition(
@@ -5475,7 +5562,7 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w600,
-                            color: hasHandoff ? Colors.white : t.text,
+                            color: hasHandoff ? t.onPrimary : t.text,
                           ),
                         ),
                       ),
@@ -5657,9 +5744,9 @@ class _DrawerButtonStatusBadge extends ConsumerWidget {
       );
     }
     return AnimatedSwitcher(
-      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-      switchInCurve: Curves.easeOutBack,
-      switchOutCurve: Curves.easeInCubic,
+      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 190)),
+      switchInCurve: GrassBagMotion.nonOverlappingInCurve,
+      switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
       transitionBuilder: (child, anim) => FadeTransition(
         opacity: anim,
         child: ScaleTransition(
@@ -5722,6 +5809,9 @@ class _BackgroundApprovalBannerPillState
     final t = GrassBagTokens.of(context);
     return GrassBagSmoothDisclosure(
       expanded: bgPending != null,
+      fade: false,
+      useMaterialize: true,
+      materializeTier: widget.tier,
       child: bgPending == null
           ? const SizedBox.shrink()
           : Padding(

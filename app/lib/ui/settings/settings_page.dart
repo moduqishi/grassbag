@@ -830,12 +830,12 @@ class _SettingsNavList extends ConsumerWidget {
         40 + MediaQuery.viewPaddingOf(context).bottom,
       ),
       children: [
-        // Native Kyant0 Liquid Glass Search Capsule
+        // Layer-1 Fresnel search capsule inside scrolling ListView (zero scrolling GPU readback!)
         GrassBagGlassSearchBar(
           controller: searchCtrl,
           placeholder: '搜索设置（如 无障碍、代理、中转、深色）',
           tier: state.glassTier,
-          insideGlass: false,
+          insideGlass: true,
           onChanged: onQueryChanged,
           onSubmitted: (_) {
             if (q.isNotEmpty && matchedSections.length == 1) {
@@ -2394,53 +2394,59 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Flexible(
-              child: Tooltip(
-                message: '轻点切换主题色',
-                child: GrassBagGlassPillButton(
-                  tier: widget.glassTier,
-                  height: 36,
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  onTap: widget.onCycleAccent,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(CupertinoIcons.sparkles, size: 14, color: t.primary),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          '${widget.accent.label} · ${widget.glassTier == GrassBagGlassTier.solid ? '纯色质感' : '${widget.glassTier.label}玻璃'}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: -0.15,
-                            color: t.text,
+        // Batch top diorama controls into ONE shared GrassBagGlassBarLayer (1 GPU pass, zero overlap!)
+        GrassBagGlassBarLayer(
+          tier: widget.glassTier,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Flexible(
+                child: Tooltip(
+                  message: '轻点切换主题色',
+                  child: GrassBagGlassPillButton(
+                    tier: widget.glassTier,
+                    height: 36,
+                    useOwnLayer: false,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    onTap: widget.onCycleAccent,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(CupertinoIcons.sparkles, size: 14, color: t.primary),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            '${widget.accent.label} · ${widget.glassTier == GrassBagGlassTier.solid ? '纯色质感' : '${widget.glassTier.label}玻璃'}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: -0.15,
+                              color: t.text,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
-            GrassBagGlassCircleButton(
-              tier: widget.glassTier,
-              size: 36,
-              iconSize: 16,
-              icon: widget.isDark
-                  ? CupertinoIcons.moon_stars_fill
-                  : CupertinoIcons.sun_max_fill,
-              iconColor: t.primary,
-              tooltip: widget.isDark ? '切换浅色' : '切换深色',
-              onTap: widget.onToggleDark,
-            ),
-          ],
+              const SizedBox(width: 8),
+              GrassBagGlassCircleButton(
+                tier: widget.glassTier,
+                size: 36,
+                iconSize: 16,
+                useOwnLayer: false,
+                icon: widget.isDark
+                    ? CupertinoIcons.moon_stars_fill
+                    : CupertinoIcons.sun_max_fill,
+                iconColor: t.primary,
+                tooltip: widget.isDark ? '切换浅色' : '切换深色',
+                onTap: widget.onToggleDark,
+              ),
+            ],
+          ),
         ),
         draggableLensCard,
       ],

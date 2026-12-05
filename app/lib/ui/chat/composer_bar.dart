@@ -2486,25 +2486,30 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           !_streamModeDeckOpen &&
           !showExpandedTakeover &&
           !showSuggestions;
-      final size = inlineWithPills ? 34.0 : 40.0;
+      final size = inlineWithPills ? 36.0 : 44.0;
       final showActivityPill = state.isStreaming || hasNewBelow;
       final pillLabel = state.isStreaming ? '正在回复' : '有新回复';
       final morphDur = GrassBagMotion.duration(context, const Duration(milliseconds: 220));
       return AnimatedSwitcher(
-        duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+        duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
         reverseDuration: GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
         switchInCurve: Curves.easeOutCubic,
         switchOutCurve: Curves.easeInCubic,
-        // Pure GPU fade + scale over Fresnel surface: eliminates a 3rd full-screen BackdropFilter
-        // pass during the entire downward scroll AND eliminates the 120dp GlassBackdropGroup
-        // join/leave repaint storm while flinging!
+        // Pure GPU fade + subtle rise + scale over Fresnel surface: eliminates a 3rd full-screen
+        // BackdropFilter pass during downward scroll AND gives iOS spring float-in feel!
         transitionBuilder: (child, anim) {
           return FadeTransition(
             opacity: anim,
-            child: ScaleTransition(
-              scale: Tween<double>(begin: 0.88, end: 1.0).animate(anim),
-              alignment: Alignment.bottomRight,
-              child: child,
+            child: SlideTransition(
+              position: Tween<Offset>(
+                begin: const Offset(0, 0.22),
+                end: Offset.zero,
+              ).animate(anim),
+              child: ScaleTransition(
+                scale: Tween<double>(begin: 0.86, end: 1.0).animate(anim),
+                alignment: Alignment.bottomRight,
+                child: child,
+              ),
             ),
           );
         },
@@ -2529,11 +2534,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         interactive: false,
                         elevated: true,
                         tintColor: t.isDark
-                            ? t.cardSolid.withValues(alpha: 0.86)
-                            : Colors.white.withValues(alpha: 0.92),
-                        height: showActivityPill ? (inlineWithPills ? 34 : 38) : size,
+                            ? t.cardSolid.withValues(alpha: 0.90)
+                            : Colors.white.withValues(alpha: 0.94),
+                        height: showActivityPill ? (inlineWithPills ? 36 : 40) : size,
                         padding: EdgeInsets.symmetric(
-                          horizontal: showActivityPill ? 12 : (inlineWithPills ? 8.5 : 10.5),
+                          horizontal: showActivityPill ? 12.5 : (inlineWithPills ? 9.5 : 12.5),
                         ),
                         alignment: Alignment.center,
                         child: AnimatedSize(
@@ -2646,31 +2651,47 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                 // status pills row is active; when status pills ARE active it shares their row inline!
                 if (!hasStatusPills && maxDockH >= 140.0) scrollDropletWidget(),
 
-                // Single Flexible slot shared by `/` & `@` suggestions and the `+` Deck (mutually exclusive)
-                // so the active overlay receives 100% of available height above the composer pill without
-                // RenderFlex dividing free space across multiple Flexible siblings.
+                // Single Flexible + single AnimatedSwitcher slot shared by `/`/`@` suggestions,
+                // the `+` Deck, and the Steer/Queue Deck (strictly mutually exclusive!) so
+                // switching overlays NEVER stacks two full-width refractive glass panels!
                 Flexible(
                   fit: FlexFit.loose,
-                  child: Stack(
-                    alignment: Alignment.bottomCenter,
-                    clipBehavior: Clip.none,
-                    children: [
-                      AnimatedSwitcher(
-              duration: const Duration(milliseconds: 180),
-              reverseDuration: const Duration(milliseconds: 130),
-              switchInCurve: Curves.linear,
-              switchOutCurve: Curves.linear,
-              transitionBuilder: (child, anim) => _ComposerSlideMaterialize(
-                animation: anim,
-                tier: state.glassTier,
-                beginOffset: const Offset(0, 0.06),
-                scaleFrom: 0.95,
-                contentSigma: 4.0,
-                child: child,
-              ),
-              child: showSuggestions
-                  ? Consumer(
-                      key: const ValueKey('suggestions-box'),
+                  child: AnimatedSwitcher(
+                    duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
+                    reverseDuration:
+                        GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
+                    switchInCurve: Curves.linear,
+                    switchOutCurve: Curves.linear,
+                    layoutBuilder: (currentChild, previousChildren) => Stack(
+                      alignment: Alignment.bottomCenter,
+                      clipBehavior: Clip.none,
+                      children: [
+                        ...previousChildren,
+                        if (currentChild != null) currentChild,
+                      ],
+                    ),
+                    transitionBuilder: (child, anim) {
+                      final keyVal = child.key is ValueKey<String>
+                          ? (child.key as ValueKey<String>).value
+                          : '';
+                      final align = keyVal == 'plus-deck-open'
+                          ? Alignment.bottomLeft
+                          : (keyVal == 'stream-mode-deck-open'
+                              ? Alignment.bottomRight
+                              : Alignment.bottomCenter);
+                      return _ComposerSlideMaterialize(
+                        animation: anim,
+                        tier: state.glassTier,
+                        alignment: align,
+                        beginOffset: const Offset(0, 0.05),
+                        scaleFrom: 0.94,
+                        contentSigma: 0.0,
+                        child: child,
+                      );
+                    },
+                    child: showSuggestions
+                        ? Consumer(
+                            key: const ValueKey('suggestions-box'),
                       builder: (context, leafRef, _) {
                         final leafSlashCommands = _mentionTrigger == '/'
                             ? leafRef.watch(appProvider.select((s) => s.slashCommands))
@@ -3370,171 +3391,133 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         );
                       },
                     )
-                  : const SizedBox.shrink(key: ValueKey('suggestions-empty')),
-            ),
-
-            // Materialized Floating Liquid Glass '+' Deck directly above composer:
-            // Keep `!showExpandedTakeover` inside child so takeover arrival dismisses smoothly!
-            AnimatedSwitcher(
-              duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
-              reverseDuration: GrassBagMotion.duration(context, const Duration(milliseconds: 160)),
-              switchInCurve: Curves.linear,
-              switchOutCurve: Curves.linear,
-              transitionBuilder: (child, anim) => _ComposerSlideMaterialize(
-                animation: anim,
-                tier: state.glassTier,
-                alignment: Alignment.bottomLeft,
-                beginOffset: const Offset(0, 0.06),
-                scaleFrom: 0.92,
-                contentSigma: 4.0,
-                child: child,
-              ),
-              child: (_plusOpen && !showExpandedTakeover)
-                  ? Align(
-                      key: const ValueKey('plus-deck-open'),
-                      alignment: Alignment.bottomLeft,
-                      heightFactor: 1.0,
-                      child: Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxWidth: isWide ? 344.0 : double.infinity,
-                          ),
-                          child: GlassBackdropGroup(
-                            enabled: false,
-                            child: GrassBagGlass(
-                              tier: state.glassTier,
-                              borderRadius: 30,
-                              elevated: true,
-                              useSheetSettings: true,
-                              interactiveGlow: false,
-                              clipBehavior: Clip.antiAlias,
-                              child: SingleChildScrollView(
-                                primary: false,
-                                child: _PlusDeckContent(
-                                  onClose: () => _setPlusOpen(false),
-                                  onOpenTerminal: widget.onOpenTerminal,
-                                  onOpenVoice: state.speechConfigured ? _openVoiceInput : null,
-                                  onTriggerMention: () => _triggerQuickInsertToken('@'),
-                                  onTriggerSlash: () => _triggerQuickInsertToken('/'),
+                  : (_plusOpen && !showExpandedTakeover)
+                      ? Align(
+                          key: const ValueKey('plus-deck-open'),
+                          alignment: Alignment.bottomLeft,
+                          heightFactor: 1.0,
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxWidth: isWide ? 344.0 : double.infinity,
+                              ),
+                              child: GlassBackdropGroup(
+                                enabled: false,
+                                child: GrassBagGlass(
+                                  tier: state.glassTier,
+                                  borderRadius: 30,
+                                  elevated: true,
+                                  useSheetSettings: true,
+                                  interactiveGlow: false,
+                                  clipBehavior: Clip.antiAlias,
+                                  child: SingleChildScrollView(
+                                    primary: false,
+                                    child: _PlusDeckContent(
+                                      onClose: () => _setPlusOpen(false),
+                                      onOpenTerminal: widget.onOpenTerminal,
+                                      onOpenVoice: state.speechConfigured ? _openVoiceInput : null,
+                                      onTriggerMention: () => _triggerQuickInsertToken('@'),
+                                      onTriggerSlash: () => _triggerQuickInsertToken('/'),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                      ),
-                    )
-                  : const SizedBox.shrink(key: ValueKey('plus-deck-closed')),
-            ),
-
-            // Native Kyant0 Liquid Glass Steer / Queue / Interrupt deck anchored inside the composer's
-            // own overlay stack so it moves in lockstep with the IME keyboard, dismisses cleanly on Back,
-            // and never unmounts mid-morph or strands in mid-air!
-            AnimatedSwitcher(
-              duration: GrassBagMotion.duration(context, const Duration(milliseconds: 185)),
-              reverseDuration: GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
-              switchInCurve: Curves.linear,
-              switchOutCurve: Curves.linear,
-              transitionBuilder: (child, anim) => _ComposerSlideMaterialize(
-                animation: anim,
-                tier: state.glassTier,
-                alignment: Alignment.bottomRight,
-                beginOffset: const Offset(0, 0.06),
-                scaleFrom: 0.92,
-                contentSigma: 4.0,
-                child: child,
-              ),
-              child: (!showExpandedTakeover && _streamModeDeckOpen && state.isStreaming && hasText)
-                    ? Align(
-                        key: const ValueKey('stream-mode-deck-open'),
-                        alignment: Alignment.bottomRight,
-                        heightFactor: 1.0,
-                        child: Padding(
-                          padding: const EdgeInsets.only(bottom: 10),
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 288),
-                            child: GrassBagGlass(
-                              tier: state.glassTier,
-                              borderRadius: 24,
-                              elevated: true,
-                              useSheetSettings: true,
-                              interactiveGlow: false,
-                              clipBehavior: Clip.antiAlias,
-                              padding: const EdgeInsets.all(8),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  _StreamSendModeRow(
-                                    icon: CupertinoIcons.arrow_turn_down_right,
-                                    iconColor: t.primary,
-                                    title: '插话引导',
-                                    subtitle: '在当前步骤间隙立即注入，调整方向',
-                                    isDefault: state.busyEnterMode == 'steer',
-                                    onTap: () {
-                                      _setStreamModeDeckOpen(false);
-                                      unawaited(_submit(mode: 'steer'));
-                                    },
-                                  ),
-                                  Divider(height: 0.5, indent: 44, endIndent: 8, color: t.sep),
-                                  _StreamSendModeRow(
-                                    icon: CupertinoIcons.text_append,
-                                    iconColor: t.primary,
-                                    title: '本轮后排队',
-                                    subtitle: '等待当前回复结束后自动继续',
-                                    isDefault: state.busyEnterMode != 'steer',
-                                    onTap: () {
-                                      _setStreamModeDeckOpen(false);
-                                      unawaited(_submit(mode: 'queue'));
-                                    },
-                                  ),
-                                  Divider(height: 0.5, indent: 44, endIndent: 8, color: t.sep),
-                                  _StreamSendModeRow(
-                                    icon: CupertinoIcons.stop_circle_fill,
-                                    iconColor: t.err,
-                                    title: '打断并改问',
-                                    subtitle: '立即停止当前回复并发送本条',
-                                    destructive: true,
-                                    onTap: () {
-                                      _setStreamModeDeckOpen(false);
-                                      unawaited(_submit(mode: 'interrupt'));
-                                    },
-                                  ),
-                                  Divider(height: 0.5, indent: 8, endIndent: 8, color: t.sep),
-                                  Padding(
-                                    padding: const EdgeInsets.fromLTRB(10, 7, 8, 3),
-                                    child: Row(
-                                      children: [
-                                        Text(
-                                          '默认发送',
-                                          style: TextStyle(
-                                            fontSize: 11.5,
-                                            fontWeight: FontWeight.w500,
-                                            color: t.text3,
+                        )
+                      : (!showExpandedTakeover && _streamModeDeckOpen && state.isStreaming && hasText)
+                          ? Align(
+                              key: const ValueKey('stream-mode-deck-open'),
+                              alignment: Alignment.bottomRight,
+                              heightFactor: 1.0,
+                              child: Padding(
+                                padding: const EdgeInsets.only(bottom: 10),
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(maxWidth: 288),
+                                  child: GlassBackdropGroup(
+                                    enabled: false,
+                                    child: GrassBagGlass(
+                                      tier: state.glassTier,
+                                      borderRadius: 24,
+                                      elevated: true,
+                                      useSheetSettings: true,
+                                      interactiveGlow: false,
+                                      clipBehavior: Clip.antiAlias,
+                                      padding: const EdgeInsets.all(8),
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                                        children: [
+                                          _StreamSendModeRow(
+                                            icon: CupertinoIcons.arrow_turn_down_right,
+                                            iconColor: t.primary,
+                                            title: '插话引导',
+                                            subtitle: '在当前步骤间隙立即注入，调整方向',
+                                            isDefault: state.busyEnterMode == 'steer',
+                                            onTap: () {
+                                              _setStreamModeDeckOpen(false);
+                                              unawaited(_submit(mode: 'steer'));
+                                            },
                                           ),
-                                        ),
-                                        const Spacer(),
-                                        _BusyDefaultModeSwitch(
-                                          activeMode: state.busyEnterMode,
-                                          onSelect: (m) {
-                                            HapticFeedback.selectionClick();
-                                            unawaited(ctrl.setBusyEnterMode(m));
-                                          },
-                                        ),
-                                      ],
+                                          Divider(height: 0.5, indent: 44, endIndent: 8, color: t.sep),
+                                          _StreamSendModeRow(
+                                            icon: CupertinoIcons.text_append,
+                                            iconColor: t.primary,
+                                            title: '本轮后排队',
+                                            subtitle: '等待当前回复结束后自动继续',
+                                            isDefault: state.busyEnterMode != 'steer',
+                                            onTap: () {
+                                              _setStreamModeDeckOpen(false);
+                                              unawaited(_submit(mode: 'queue'));
+                                            },
+                                          ),
+                                          Divider(height: 0.5, indent: 44, endIndent: 8, color: t.sep),
+                                          _StreamSendModeRow(
+                                            icon: CupertinoIcons.stop_circle_fill,
+                                            iconColor: t.err,
+                                            title: '打断并改问',
+                                            subtitle: '立即停止当前回复并发送本条',
+                                            destructive: true,
+                                            onTap: () {
+                                              _setStreamModeDeckOpen(false);
+                                              unawaited(_submit(mode: 'interrupt'));
+                                            },
+                                          ),
+                                          Divider(height: 0.5, indent: 8, endIndent: 8, color: t.sep),
+                                          Padding(
+                                            padding: const EdgeInsets.fromLTRB(10, 7, 8, 3),
+                                            child: Row(
+                                              children: [
+                                                Text(
+                                                  '默认发送',
+                                                  style: TextStyle(
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w500,
+                                                    color: t.text3,
+                                                  ),
+                                                ),
+                                                const Spacer(),
+                                                _BusyDefaultModeSwitch(
+                                                  activeMode: state.busyEnterMode,
+                                                  onSelect: (m) {
+                                                    HapticFeedback.selectionClick();
+                                                    unawaited(ctrl.setBusyEnterMode(m));
+                                                  },
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ],
+                                      ),
                                     ),
                                   ),
-                                ],
+                                ),
                               ),
-                            ),
-                          ),
-                        ),
-                      )
-                    : const SizedBox.shrink(key: ValueKey('stream-mode-deck-closed')),
-              ),
-              ],
-            ),
-          ),
+                            )
+                          : const SizedBox.shrink(key: ValueKey('composer-overlay-empty')),
+                  ),
+                ),
 
             // Persistent Bottom Dock measured as ONE unit (Goal/Todo strip + active mode pills + composer/takeover)
             // so ListView tail spacer, bottom progressive scrim, and toast anchor NEVER overlap chat text!
@@ -3560,7 +3543,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                     ),
                     curve: Curves.easeOutCubic,
                     alignment: Alignment.bottomCenter,
-                    child: AnimatedSwitcher(
+                    child: GlassBackdropGroup(
+                      enabled: false,
+                      child: AnimatedSwitcher(
                       duration: GrassBagMotion.duration(context, const Duration(milliseconds: 190)),
                       reverseDuration:
                           GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
@@ -3570,8 +3555,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         animation: anim,
                         tier: state.glassTier,
                         alignment: Alignment.bottomCenter,
-                        scaleFrom: 0.92,
-                        contentSigma: 3.5,
+                        scaleFrom: 0.94,
+                        contentSigma: 0.0,
                         child: child,
                       ),
                       child: (hasTakeover && !_takeoverCollapsed && !compactTakeover)
@@ -3646,11 +3631,15 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                 )
                               : const SizedBox.shrink(key: ValueKey('takeover-bar-empty')),
                     ),
+                    ),
                   ),
 
-                  // Docked live Goal & Todo status strip (smooth disclosure, isolated leaf Consumer!)
+                  // Docked live Goal & Todo status strip (materialized glass disclosure, isolated leaf Consumer!)
                   GrassBagSmoothDisclosure(
                     expanded: !_plusOpen && !showExpandedTakeover,
+                    fade: false,
+                    useMaterialize: true,
+                    materializeTier: state.glassTier,
                     child: const _LiveGoalTodoStrip(),
                   ),
 
@@ -3971,24 +3960,32 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                               tier: state.glassTier,
                               onDecision: ctrl.resolveCordisRun,
                             )
-                          : GrassBagGlass(
-                              key: const ValueKey('composer-pill'),
-                              tier: state.glassTier,
-                              borderRadius: 28,
-                              elevated: true,
-                              // Single-pass lightweight Liquid Glass shader over scrolling chat & moving IME:
-                              // eliminates 2x BackdropFilter + 12-tap chromatic shader + toImageSync on every scroll/IME frame!
-                              // Native Column (NO outer AnimatedSize!) keeps multiline TextField growth crisp & lag-free!
-                              useCardQuality: true,
-                              interactiveGlow: false,
-                              padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (state.offlineUnsentNotice != null && !state.isDshConnected)
-                                    Padding(
-                                      key: const ValueKey('composer-offline-unsent-strip'),
-                                      padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
+                          : GlassBackdropGroup(
+                              key: const ValueKey('composer-pill-group'),
+                              enabled: false,
+                              child: GrassBagGlass(
+                                key: const ValueKey('composer-pill'),
+                                tier: state.glassTier,
+                                borderRadius: 28,
+                                elevated: true,
+                                // Single-pass calibrated Regular Liquid Glass over scrolling chat & moving IME:
+                                // high readability without milky haze or ghosting!
+                                useCardQuality: true,
+                                interactiveGlow: false,
+                                padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    GrassBagSmoothDisclosure(
+                                      expanded:
+                                          state.offlineUnsentNotice != null && !state.isDshConnected,
+                                      duration: const Duration(milliseconds: 180),
+                                      reverseDuration: const Duration(milliseconds: 140),
+                                      child: state.offlineUnsentNotice == null
+                                          ? const SizedBox.shrink()
+                                          : Padding(
+                                              key: const ValueKey('composer-offline-unsent-strip'),
+                                              padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
                                       child: GrassBagFresnelGlassSurface(
                                         borderRadius: 14,
                                         innerWell: true,
@@ -4074,13 +4071,19 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         ),
                                       ),
                                     ),
+                                    ),
                                   if (widget.editingContextNotifier != null)
                                     ValueListenableBuilder<EditingMessageContext?>(
                                       valueListenable: widget.editingContextNotifier!,
                                       builder: (_, editCtx, __) {
-                                        if (editCtx == null) return const SizedBox.shrink();
-                                        return Padding(
-                                          padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
+                                        return GrassBagSmoothDisclosure(
+                                          expanded: editCtx != null,
+                                          duration: const Duration(milliseconds: 180),
+                                          reverseDuration: const Duration(milliseconds: 140),
+                                          child: editCtx == null
+                                              ? const SizedBox.shrink()
+                                              : Padding(
+                                                  padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
                                           child: GrassBagFresnelGlassSurface(
                                             borderRadius: 14,
                                             innerWell: true,
@@ -4227,13 +4230,19 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                               ],
                                             ),
                                           ),
+                                        ),
                                         );
                                       },
                                     ),
-                                  if (_activeQuote != null)
-                                    Padding(
-                                      key: const ValueKey('composer-quote-card'),
-                                      padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
+                                  GrassBagSmoothDisclosure(
+                                    expanded: _activeQuote != null,
+                                    duration: const Duration(milliseconds: 180),
+                                    reverseDuration: const Duration(milliseconds: 140),
+                                    child: _activeQuote == null
+                                        ? const SizedBox.shrink()
+                                        : Padding(
+                                            key: const ValueKey('composer-quote-card'),
+                                            padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
                                       child: GrassBagFresnelGlassSurface(
                                         borderRadius: 14,
                                         innerWell: true,
@@ -4319,6 +4328,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         ),
                                       ),
                                     ),
+                                  ),
                                   if (_pickedReferences.isNotEmpty)
                                     SizedBox(
                                       height: 36,
@@ -4406,12 +4416,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                   haptic: true,
                                                   onTap: () => _removePickedReference(path),
                                                   child: SizedBox(
-                                                    width: 26,
-                                                    height: 28,
+                                                    width: 32,
+                                                    height: 32,
                                                     child: Center(
                                                       child: Icon(
                                                         CupertinoIcons.xmark,
-                                                        size: 11,
+                                                        size: 11.5,
                                                         color: isSess ? t.dusk : t.primary,
                                                       ),
                                                     ),
@@ -4543,15 +4553,15 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                   ctrl.removePendingAttachment(att.id);
                                                                 },
                                                                 child: SizedBox(
-                                                                  width: 24,
-                                                                  height: 24,
+                                                                  width: 28,
+                                                                  height: 28,
                                                                   child: Align(
                                                                     alignment: Alignment.topRight,
                                                                     child: GrassBagFresnelGlassSurface(
                                                                       isCircle: true,
                                                                       elevated: true,
-                                                                      width: 20,
-                                                                      height: 20,
+                                                                      width: 21,
+                                                                      height: 21,
                                                                       alignment: Alignment.center,
                                                                       child: Icon(
                                                                         CupertinoIcons.xmark,
@@ -4902,12 +4912,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                             haptic: true,
                                                                             onTap: () => _showEditQueuedDialog(context, q),
                                                                             child: SizedBox(
-                                                                              width: 30,
-                                                                              height: 30,
+                                                                              width: 34,
+                                                                              height: 34,
                                                                               child: Center(
                                                                                 child: Icon(
                                                                                   CupertinoIcons.pencil,
-                                                                                  size: 13,
+                                                                                  size: 13.5,
                                                                                   color: t.text3,
                                                                                 ),
                                                                               ),
@@ -4923,8 +4933,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                             ctrl.recallQueuedMessage(q.id),
                                                                           ),
                                                                           child: SizedBox(
-                                                                            width: 30,
-                                                                            height: 30,
+                                                                            width: 34,
+                                                                            height: 34,
                                                                             child: Center(
                                                                               child: Icon(
                                                                                 CupertinoIcons.arrow_down_left,
@@ -4935,6 +4945,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                           ),
                                                                         ),
                                                                       ),
+                                                                      const SizedBox(width: 4),
                                                                       Tooltip(
                                                                         message: '移出队列',
                                                                         child: GrassBagSpringTap(
@@ -4944,8 +4955,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                             ctrl.removeQueuedMessage(q.id),
                                                                           ),
                                                                           child: SizedBox(
-                                                                            width: 30,
-                                                                            height: 30,
+                                                                            width: 34,
+                                                                            height: 34,
                                                                             child: Center(
                                                                               child: Icon(
                                                                                 CupertinoIcons.xmark,
@@ -5345,10 +5356,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                   child: AnimatedSwitcher(
                                                     duration: GrassBagMotion.duration(
                                                       context,
-                                                      const Duration(milliseconds: 180),
+                                                      const Duration(milliseconds: 200),
                                                     ),
-                                                    switchInCurve: Curves.easeOutCubic,
-                                                    switchOutCurve: Curves.easeInCubic,
+                                                    switchInCurve:
+                                                        GrassBagMotion.nonOverlappingInCurve,
+                                                    switchOutCurve:
+                                                        GrassBagMotion.nonOverlappingOutCurve,
                                                     transitionBuilder: (child, anim) =>
                                                         FadeTransition(
                                                       opacity: anim,
@@ -5598,13 +5611,16 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                 final effectiveTier =
                                     resolveEffectiveGlassTier(context, state.glassTier);
                                 final orbChild = AnimatedSwitcher(
-                                  duration: const Duration(milliseconds: 200),
-                                  switchInCurve: Curves.easeOutCubic,
-                                  switchOutCurve: Curves.easeInCubic,
+                                  duration: GrassBagMotion.duration(
+                                    context,
+                                    const Duration(milliseconds: 190),
+                                  ),
+                                  switchInCurve: GrassBagMotion.nonOverlappingInCurve,
+                                  switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
                                   transitionBuilder: (child, anim) => FadeTransition(
                                     opacity: anim,
                                     child: ScaleTransition(
-                                      scale: Tween<double>(begin: 0.72, end: 1.0)
+                                      scale: Tween<double>(begin: 0.80, end: 1.0)
                                           .animate(anim),
                                       child: child,
                                     ),
@@ -5753,6 +5769,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         ],
                       ),
                     ),
+                  ),
                   ),
                 ),
                 ],
@@ -6518,13 +6535,13 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
     final compactCard = maxCardH < 280.0;
 
     final wellBg = t.isDark
-        ? Colors.black.withValues(alpha: 0.34)
-        : Colors.white.withValues(alpha: 0.78);
+        ? t.codeBg.withValues(alpha: 0.94)
+        : Colors.white.withValues(alpha: 0.88);
     final wellBorder = isDangerCmd
-        ? t.err.withValues(alpha: t.isDark ? 0.34 : 0.28)
+        ? t.err.withValues(alpha: t.isDark ? 0.42 : 0.32)
         : (t.isDark
             ? Colors.white.withValues(alpha: 0.14)
-            : Colors.white.withValues(alpha: 0.94));
+            : Colors.black.withValues(alpha: 0.08));
     final wellCodeColor = t.codeFg;
 
     return GlassBackdropGroup(
@@ -6663,40 +6680,27 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
                 ],
               ),
               const SizedBox(height: 14),
-              // Adaptive crystal command/action preview well (luminous pearl in Light, smoked obsidian in Dark)
+              // Adaptive high-contrast command/action preview well (single crisp hairline border, zero double-rim!)
               Flexible(
-                child: CustomPaint(
-                  foregroundPainter: widget.tier == GrassBagGlassTier.solid
-                      ? null
-                      : GrassBagFresnelRimPainter(
-                          isDark: t.isDark,
-                          borderRadius: 16,
-                          accent: badgeColor,
-                          innerWell: true,
-                          frosted: widget.tier == GrassBagGlassTier.frosted,
-                          paintTopSheen: false,
-                          strokeWidth: 0.8,
-                        ),
-                  child: Container(
-                    constraints: const BoxConstraints(maxHeight: 184),
-                    decoration: ShapeDecoration(
-                      color: wellBg,
-                      shape: RoundedSuperellipseBorder(
-                        borderRadius: BorderRadius.circular(16),
-                        side: widget.tier == GrassBagGlassTier.solid
-                            ? BorderSide(color: wellBorder, width: 0.8)
-                            : BorderSide.none,
-                      ),
-                      shadows: t.isDark
-                          ? null
-                          : const [
-                              BoxShadow(
-                                color: Color(0x0A0E2235),
-                                blurRadius: 10,
-                                offset: Offset(0, 2),
-                              ),
-                            ],
+                child: Container(
+                  constraints: const BoxConstraints(maxHeight: 184),
+                  decoration: ShapeDecoration(
+                    color: wellBg,
+                    shape: RoundedSuperellipseBorder(
+                      borderRadius: BorderRadius.circular(16),
+                      side: BorderSide(color: wellBorder, width: 0.8),
                     ),
+                    shadows: t.isDark
+                        ? null
+                        : const [
+                            BoxShadow(
+                              color: Color(0x0A0E2235),
+                              blurRadius: 10,
+                              blurStyle: BlurStyle.outer,
+                              offset: Offset(0, 2),
+                            ),
+                          ],
+                  ),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -6794,7 +6798,6 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
                     ),
                   ),
                 ),
-              ),
               SizedBox(height: compactCard ? 10 : 15),
               if (showAllowSession && compactCard)
                 Row(
@@ -7443,8 +7446,8 @@ class _CordisRunTakeoverCardState extends State<_CordisRunTakeoverCard> {
     final t = GrassBagTokens.of(context);
     final request = widget.request;
     final wellBg = t.isDark
-        ? Colors.black.withValues(alpha: 0.34)
-        : Colors.white.withValues(alpha: 0.78);
+        ? t.codeBg.withValues(alpha: 0.94)
+        : Colors.white.withValues(alpha: 0.88);
     final wellCodeColor = t.codeFg;
 
     return GlassBackdropGroup(
@@ -7538,43 +7541,30 @@ class _CordisRunTakeoverCardState extends State<_CordisRunTakeoverCard> {
               if (request.codePreview.isNotEmpty) ...[
                 const SizedBox(height: 14),
                 Flexible(
-                  child: CustomPaint(
-                    foregroundPainter: widget.tier == GrassBagGlassTier.solid
-                        ? null
-                        : GrassBagFresnelRimPainter(
-                            isDark: t.isDark,
-                            borderRadius: 16,
-                            accent: t.dusk,
-                            innerWell: true,
-                            frosted: widget.tier == GrassBagGlassTier.frosted,
-                            paintTopSheen: false,
-                            strokeWidth: 0.8,
-                          ),
-                    child: Container(
-                      constraints: const BoxConstraints(maxHeight: 164),
-                      decoration: ShapeDecoration(
-                        color: wellBg,
-                        shape: RoundedSuperellipseBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          side: widget.tier == GrassBagGlassTier.solid
-                              ? BorderSide(
-                                  color: t.isDark
-                                      ? Colors.white.withValues(alpha: 0.14)
-                                      : Colors.white.withValues(alpha: 0.94),
-                                  width: 0.8,
-                                )
-                              : BorderSide.none,
+                  child: Container(
+                    constraints: const BoxConstraints(maxHeight: 164),
+                    decoration: ShapeDecoration(
+                      color: wellBg,
+                      shape: RoundedSuperellipseBorder(
+                        borderRadius: BorderRadius.circular(16),
+                        side: BorderSide(
+                          color: t.isDark
+                              ? Colors.white.withValues(alpha: 0.14)
+                              : Colors.black.withValues(alpha: 0.08),
+                          width: 0.8,
                         ),
-                        shadows: t.isDark
-                            ? null
-                            : const [
-                                BoxShadow(
-                                  color: Color(0x0A0E2235),
-                                  blurRadius: 10,
-                                  offset: Offset(0, 2),
-                                ),
-                              ],
                       ),
+                      shadows: t.isDark
+                          ? null
+                          : const [
+                              BoxShadow(
+                                color: Color(0x0A0E2235),
+                                blurRadius: 10,
+                                blurStyle: BlurStyle.outer,
+                                offset: Offset(0, 2),
+                              ),
+                            ],
+                    ),
                       child: Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -7660,7 +7650,6 @@ class _CordisRunTakeoverCardState extends State<_CordisRunTakeoverCard> {
                           ),
                         ),
                       ],
-                    ),
                     ),
                   ),
                 ),
@@ -8048,6 +8037,7 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
       child: GrassBagGlass(
         tier: slice.glassTier,
         borderRadius: 18,
+        elevated: true,
         useCardQuality: true,
         interactiveGlow: false,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -8256,13 +8246,13 @@ class _ComposerSlideMaterializeState extends State<_ComposerSlideMaterialize> {
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
     final materialized = GrassBagMaterializeTransition(
       animation: widget.animation,
       tier: widget.tier,
       alignment: widget.alignment,
       scaleFrom: reduceMotion ? 1.0 : widget.scaleFrom,
-      contentSigma: reduceMotion ? 0.0 : widget.contentSigma,
+      contentSigma: 0.0,
       child: widget.child,
     );
     if (reduceMotion) return materialized;

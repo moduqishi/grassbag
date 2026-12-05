@@ -633,53 +633,46 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                     ctrl.startNewChat();
                     widget.onCloseDrawer?.call();
                   },
-                  child: CustomPaint(
-                    foregroundPainter: state.glassTier == GrassBagGlassTier.solid
-                        ? null
-                        : GrassBagFresnelRimPainter(
-                            isDark: t.isDark,
-                            isPill: true,
-                            tinted: true,
-                            accent: t.primaryHi,
-                            frosted: state.glassTier == GrassBagGlassTier.frosted,
-                            strokeWidth: 0.85,
-                          ),
-                    child: Container(
-                      constraints: const BoxConstraints(minHeight: 32),
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [
-                            Color.lerp(t.primaryHi, Colors.white, t.isDark ? 0.14 : 0.16)!,
-                            t.primary,
-                          ],
+                  child: Container(
+                    constraints: const BoxConstraints(minHeight: 34),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          Color.lerp(t.primaryHi, Colors.white, t.isDark ? 0.12 : 0.14)!,
+                          t.primary,
+                        ],
+                      ),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: t.isDark ? 0.18 : 0.28),
+                        width: 0.55,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: t.primary.withValues(alpha: t.isDark ? 0.30 : 0.24),
+                          blurRadius: 10,
+                          blurStyle: BlurStyle.outer,
+                          offset: const Offset(0, 2.5),
                         ),
-                        borderRadius: BorderRadius.circular(999),
-                        boxShadow: [
-                          BoxShadow(
-                            color: t.primary.withValues(alpha: t.isDark ? 0.36 : 0.28),
-                            blurRadius: 10,
-                            offset: const Offset(0, 2.5),
+                      ],
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(CupertinoIcons.square_pencil, size: 14.5, color: t.onPrimary),
+                        const SizedBox(width: 5),
+                        Text(
+                          '新对话',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: t.onPrimary,
                           ),
-                        ],
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(CupertinoIcons.square_pencil, size: 14.5, color: t.onPrimary),
-                          const SizedBox(width: 5),
-                          Text(
-                            '新对话',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: t.onPrimary,
-                            ),
-                          ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -728,7 +721,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 ),
                 if (state.searchingSessions && state.searchQuery.trim().isNotEmpty)
                   Positioned(
-                    right: 34,
+                    right: 44,
                     child: IgnorePointer(
                       child: GrassBagActivityIndicator(radius: 6, color: t.primary),
                     ),
@@ -754,22 +747,31 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
             }
             return LayoutBuilder(
               builder: (_, box) {
-                return SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  physics: const BouncingScrollPhysics(),
-                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-                  child: Row(
-                    children: [
-                      for (final f in SessionFilter.values) ...[
-                        _FilterChipPill(
-                          label: chipLabel(f),
-                          active: state.filter == f,
-                          showWarnDot: f == SessionFilter.pending && hasPending && state.filter != f,
-                          onTap: () => ctrl.setFilter(f),
-                        ),
-                        if (f != SessionFilter.values.last) const SizedBox(width: 4.5),
+                return ShaderMask(
+                  blendMode: BlendMode.dstIn,
+                  shaderCallback: (bounds) => const LinearGradient(
+                    begin: Alignment.centerLeft,
+                    end: Alignment.centerRight,
+                    colors: [Colors.white, Colors.white, Colors.transparent],
+                    stops: [0.0, 0.88, 1.0],
+                  ).createShader(bounds),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    physics: const BouncingScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(14, 0, 24, 8),
+                    child: Row(
+                      children: [
+                        for (final f in SessionFilter.values) ...[
+                          _FilterChipPill(
+                            label: chipLabel(f),
+                            active: state.filter == f,
+                            showWarnDot: f == SessionFilter.pending && hasPending && state.filter != f,
+                            onTap: () => ctrl.setFilter(f),
+                          ),
+                          if (f != SessionFilter.values.last) const SizedBox(width: 4.5),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 );
               },
@@ -1872,7 +1874,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       );
     }
 
-    // Phone floating iOS 26 Liquid Glass Drawer (genuine refractive GlassContainer!)
+    // Phone floating iOS 26–27 Liquid Glass Drawer: uses deep calibrated sheet/dialog regular glass
+    // (83–85% opacity, blur 15–16, frost 16) so session titles & timestamps stay crystal legible
+    // over ANY chat content underneath!
     return Padding(
       padding: EdgeInsets.fromLTRB(
         8,
@@ -1886,6 +1890,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         elevated: true,
         interactiveGlow: false,
         useSheetSettings: true,
+        isDialog: true,
         clipBehavior: Clip.antiAlias,
         // Isolate drawer scroll repaints from the outer RenderLiquidGlassLayer!
         child: RepaintBoundary(child: content),
@@ -2172,7 +2177,7 @@ class _SessionListRowState extends State<_SessionListRow> {
                           style: TextStyle(
                             fontSize: 10.5,
                             fontWeight: FontWeight.w500,
-                            color: t.text3.withValues(alpha: 0.85),
+                            color: t.text3,
                           ),
                         ),
                       ),
@@ -2181,7 +2186,7 @@ class _SessionListRowState extends State<_SessionListRow> {
                           ' · ',
                           style: TextStyle(
                             fontSize: 10.5,
-                            color: t.text3.withValues(alpha: 0.65),
+                            color: t.text3.withValues(alpha: 0.78),
                           ),
                         ),
                     ],
@@ -2192,7 +2197,7 @@ class _SessionListRowState extends State<_SessionListRow> {
                         style: TextStyle(
                           fontSize: 10.5,
                           fontFeatures: const [FontFeature.tabularFigures()],
-                          color: t.text3.withValues(alpha: 0.78),
+                          color: t.text3.withValues(alpha: 0.92),
                         ),
                       ),
                   ],
@@ -2270,7 +2275,7 @@ class _SessionListRowState extends State<_SessionListRow> {
                                     size: 15,
                                     color: (widget.active || _hovered)
                                         ? t.text2
-                                        : t.text3.withValues(alpha: 0.52),
+                                        : t.text3.withValues(alpha: 0.76),
                                   ),
                                 ),
                               ),

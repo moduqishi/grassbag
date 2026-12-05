@@ -455,25 +455,32 @@ void main() {
     testWidgets(
       'Model pill NEVER flashes 未连接 during ConnectionPhase.reconnecting & crystal-clear Liquid Glass optics contract holds',
       (tester) async {
-        // 1. Crystal-clear Apple iOS 27 Liquid Glass optical contract across Light & Dark:
+        // 1. Apple HIG iOS 26/27 zero-ghosting paraxial Liquid Glass optical contract across Light & Dark:
+        //    Clear variant (floating chrome) stays airy & transparent; Regular variant (sheets/dialogs)
+        //    uses true frost + deep tint for WCAG AA/AAA readability without RGB triple-ghosting!
         for (final brightness in [Brightness.light, Brightness.dark]) {
           final tok = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
           final surf = GrassBagGlassConfig.surfaceSettings(tok, GrassBagGlassTier.liquid);
+          final elev = GrassBagGlassConfig.surfaceSettings(tok, GrassBagGlassTier.liquid, elevated: true);
           final sheet = GrassBagGlassConfig.sheetSettings(tok, GrassBagGlassTier.liquid);
           final prism = GrassBagGlassConfig.prismLensSettings(tok, GrassBagGlassTier.liquid);
-          expect(surf.saturation, greaterThanOrEqualTo(1.50));
-          expect(surf.thickness, inInclusiveRange(26.0, 34.0));
-          expect(surf.refractiveIndex, inInclusiveRange(1.28, 1.40));
-          expect(surf.chromaticAberration, greaterThan(0.08));
-          expect(surf.blur, inInclusiveRange(0.8, 2.2));
+          expect(surf.lensModel, GlassLensModel.paraxial);
+          expect(surf.saturation, inInclusiveRange(1.05, 1.25));
+          expect(surf.thickness, inInclusiveRange(15.0, 24.0));
+          expect(surf.refractiveIndex, inInclusiveRange(1.16, 1.28));
+          expect(surf.chromaticAberration, 0.0); // Zero RGB triple-ghosting at default strength!
+          expect(surf.blur, inInclusiveRange(3.0, 5.5));
           expect(surf.frost, 0.0);
-          expect(surf.glassColor.a, lessThanOrEqualTo(brightness == Brightness.dark ? 0.10 : 0.16));
-          expect(sheet.blur, inInclusiveRange(5.0, 9.0));
-          expect(sheet.frost, 0.0);
-          expect(sheet.thickness, greaterThanOrEqualTo(30.0));
-          expect(sheet.glassColor.a, lessThanOrEqualTo(brightness == Brightness.dark ? 0.16 : 0.42));
-          expect(prism.blur, lessThanOrEqualTo(1.2));
-          expect(prism.refractiveIndex, greaterThanOrEqualTo(1.32));
+          expect(surf.glassColor.a, lessThanOrEqualTo(brightness == Brightness.dark ? 0.40 : 0.28));
+          expect(elev.frost, greaterThanOrEqualTo(10.0));
+          expect(elev.blur, greaterThanOrEqualTo(8.5));
+          expect(elev.glassColor.a, greaterThan(surf.glassColor.a));
+          expect(sheet.blur, greaterThanOrEqualTo(12.0));
+          expect(sheet.frost, greaterThanOrEqualTo(12.0));
+          expect(sheet.thickness, inInclusiveRange(18.0, 26.0));
+          expect(sheet.glassColor.a, greaterThanOrEqualTo(0.72));
+          expect(prism.blur, lessThanOrEqualTo(2.5));
+          expect(prism.refractiveIndex, greaterThanOrEqualTo(1.20));
         }
 
         // 2. Composer model pill during ConnectionPhase.reconnecting keeps showing cached model

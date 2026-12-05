@@ -258,47 +258,56 @@ class ChatEmptyState extends ConsumerWidget {
 
     // Hoist static workspace capsule + setup row OUTSIDE _KbProgressBuilder so 120Hz
     // IME spring ticks only translate a cached layer instead of rebuilding widgets!
+    // Uses crisp Layer-1 Fresnel surface (zero BackdropFilter inside SingleChildScrollView + FadeTransition!).
     final staticWorkspaceAndSetup = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        GrassBagGlassPillButton(
-          tier: state.glassTier,
-          height: 38,
-          padding: const EdgeInsets.symmetric(horizontal: 15),
+        GrassBagSpringTap(
+          pressedScale: 0.95,
+          enablePointerGlow: false,
+          haptic: true,
           onTap: () => (state.activeWorkspace.isEmpty &&
                   (isHostTransientConnecting || state.hydratingDomains))
               ? showHostQuickSheet(context, ref)
               : showWorkspaceSheet(context, ref),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (isHostTransientConnecting && state.activeWorkspace.isNotEmpty) ...[
-                GrassBagStatusDot(color: t.primary, pulsing: true, size: 7),
-                const SizedBox(width: 7),
-              ] else ...[
-                Icon(CupertinoIcons.folder_fill, size: 15, color: t.primary),
-                const SizedBox(width: 7),
-              ],
-              Flexible(
-                child: Text(
-                  state.activeWorkspace.isEmpty
-                      ? ((isHostTransientConnecting || state.hydratingDomains)
-                          ? (state.hostIsLocal ? '正在连接本机 DSH…' : '正在连接「${state.hostName}」…')
-                          : '选择工作区')
-                      : '在「${state.activeWorkspace}」中${state.hostIsLocal ? '' : ' · ${state.hostName}'}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w500,
-                    letterSpacing: -0.1,
-                    color: t.text,
+          child: GrassBagFresnelGlassSurface(
+            isPill: true,
+            elevated: true,
+            interactive: true,
+            height: 38,
+            padding: const EdgeInsets.symmetric(horizontal: 15),
+            alignment: Alignment.center,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isHostTransientConnecting && state.activeWorkspace.isNotEmpty) ...[
+                  GrassBagStatusDot(color: t.primary, pulsing: true, size: 7),
+                  const SizedBox(width: 7),
+                ] else ...[
+                  Icon(CupertinoIcons.folder_fill, size: 15, color: t.primary),
+                  const SizedBox(width: 7),
+                ],
+                Flexible(
+                  child: Text(
+                    state.activeWorkspace.isEmpty
+                        ? ((isHostTransientConnecting || state.hydratingDomains)
+                            ? (state.hostIsLocal ? '正在连接本机 DSH…' : '正在连接「${state.hostName}」…')
+                            : '选择工作区')
+                        : '在「${state.activeWorkspace}」中${state.hostIsLocal ? '' : ' · ${state.hostName}'}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      letterSpacing: -0.1,
+                      color: t.text,
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 4),
-              Icon(CupertinoIcons.chevron_down, size: 11.5, color: t.text3),
-            ],
+                const SizedBox(width: 4),
+                Icon(CupertinoIcons.chevron_down, size: 11.5, color: t.text3),
+              ],
+            ),
           ),
         ),
         const SizedBox(height: 9),
@@ -565,22 +574,27 @@ class ChatEmptyState extends ConsumerWidget {
                             Icon(CupertinoIcons.lightbulb, size: 14.5, color: t.warn),
                             const SizedBox(width: 8),
                             Expanded(
-                              child: AnimatedSwitcher(
-                                duration: const Duration(milliseconds: 220),
-                                switchInCurve: Curves.linear,
-                                switchOutCurve: Curves.linear,
-                                transitionBuilder: (child, anim) => _TipSlideFadeTransition(
-                                  animation: anim,
-                                  child: child,
-                                ),
-                                child: Align(
-                                  key: ValueKey(tip),
-                                  alignment: Alignment.centerLeft,
-                                  child: Text(
-                                    tip,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 12, height: 1.38, color: t.text3),
+                              child: ClipRect(
+                                child: AnimatedSwitcher(
+                                  duration: GrassBagMotion.duration(
+                                    context,
+                                    const Duration(milliseconds: 220),
+                                  ),
+                                  switchInCurve: Curves.linear,
+                                  switchOutCurve: Curves.linear,
+                                  transitionBuilder: (child, anim) => _TipSlideFadeTransition(
+                                    animation: anim,
+                                    child: child,
+                                  ),
+                                  child: Align(
+                                    key: ValueKey(tip),
+                                    alignment: Alignment.centerLeft,
+                                    child: Text(
+                                      tip,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 12, height: 1.38, color: t.text3),
+                                    ),
                                   ),
                                 ),
                               ),
@@ -619,55 +633,61 @@ class ChatEmptyState extends ConsumerWidget {
                           ];
                     final Widget? twoColRow1 = twoCol
                         ? RepaintBoundary(
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: _SuggestionTile(
-                                    icon: suggestions[0].$1,
-                                    title: suggestions[0].$2,
-                                    subtitle: suggestions[0].$3,
-                                    accent: suggestions[0].$4,
-                                    onTap: () => handleStarterTap(0),
+                            child: IntrinsicHeight(
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Expanded(
+                                    child: _SuggestionTile(
+                                      icon: suggestions[0].$1,
+                                      title: suggestions[0].$2,
+                                      subtitle: suggestions[0].$3,
+                                      accent: suggestions[0].$4,
+                                      onTap: () => handleStarterTap(0),
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: _SuggestionTile(
-                                    icon: suggestions[1].$1,
-                                    title: suggestions[1].$2,
-                                    subtitle: suggestions[1].$3,
-                                    accent: suggestions[1].$4,
-                                    onTap: () => handleStarterTap(1),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: _SuggestionTile(
+                                      icon: suggestions[1].$1,
+                                      title: suggestions[1].$2,
+                                      subtitle: suggestions[1].$3,
+                                      accent: suggestions[1].$4,
+                                      onTap: () => handleStarterTap(1),
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           )
                         : null;
                     final Widget? twoColRow2 = twoCol
                         ? RepaintBoundary(
-                            child: Row(
-                              children: [
-                                Expanded(
-                                  child: _SuggestionTile(
-                                    icon: suggestions[2].$1,
-                                    title: suggestions[2].$2,
-                                    subtitle: suggestions[2].$3,
-                                    accent: suggestions[2].$4,
-                                    onTap: () => handleStarterTap(2),
+                            child: IntrinsicHeight(
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Expanded(
+                                    child: _SuggestionTile(
+                                      icon: suggestions[2].$1,
+                                      title: suggestions[2].$2,
+                                      subtitle: suggestions[2].$3,
+                                      accent: suggestions[2].$4,
+                                      onTap: () => handleStarterTap(2),
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: _SuggestionTile(
-                                    icon: suggestions[3].$1,
-                                    title: suggestions[3].$2,
-                                    subtitle: suggestions[3].$3,
-                                    accent: suggestions[3].$4,
-                                    onTap: () => handleStarterTap(3),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: _SuggestionTile(
+                                      icon: suggestions[3].$1,
+                                      title: suggestions[3].$2,
+                                      subtitle: suggestions[3].$3,
+                                      accent: suggestions[3].$4,
+                                      onTap: () => handleStarterTap(3),
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           )
                         : null;
@@ -843,8 +863,8 @@ class _TipSlideFadeTransitionState extends State<_TipSlideFadeTransition> {
   void _init() {
     _fadeCurve = CurvedAnimation(
       parent: widget.animation,
-      curve: Curves.easeOut,
-      reverseCurve: Curves.easeIn,
+      curve: GrassBagMotion.nonOverlappingInCurve,
+      reverseCurve: GrassBagMotion.nonOverlappingOutCurve,
     );
     _slideCurve = CurvedAnimation(
       parent: widget.animation,
@@ -1388,7 +1408,7 @@ class _FloatingMascotState extends State<_FloatingMascot>
     super.didChangeDependencies();
     if (!_started) {
       _started = true;
-      if (MediaQuery.disableAnimationsOf(context)) {
+      if (GrassBagMotion.reduceMotion(context)) {
         _spring.setValue(1.0);
       } else {
         _spring.animateTo(1.0);

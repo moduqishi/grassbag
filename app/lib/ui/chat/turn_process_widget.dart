@@ -5259,10 +5259,11 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
             (code != null && code.isNotEmpty));
 
     final isSolid = widget.tier == GrassBagGlassTier.solid;
+    final blendedErrBg = Color.alphaBlend(t.errSoft, t.cardSolid);
     final errBody = Container(
       padding: const EdgeInsets.all(14),
       decoration: ShapeDecoration(
-        color: isSolid ? t.errSoft : null,
+        color: isSolid ? blendedErrBg : null,
         gradient: isSolid
             ? null
             : LinearGradient(
@@ -5270,21 +5271,19 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
                 end: Alignment.bottomRight,
                 colors: [
                   Color.lerp(
-                    t.errSoft,
-                    Colors.white.withValues(alpha: t.errSoft.a),
-                    t.isDark ? 0.08 : 0.24,
-                  )!,
-                  t.errSoft,
+                    blendedErrBg,
+                    Colors.white,
+                    t.isDark ? 0.04 : 0.14,
+                  )!.withValues(alpha: t.isDark ? 0.92 : 0.95),
+                  blendedErrBg.withValues(alpha: t.isDark ? 0.88 : 0.92),
                 ],
               ),
         shape: RoundedSuperellipseBorder(
           borderRadius: BorderRadius.circular(20),
-          side: isSolid
-              ? BorderSide(
-                  color: t.err.withValues(alpha: t.isDark ? 0.38 : 0.25),
-                  width: 0.8,
-                )
-              : BorderSide.none,
+          side: BorderSide(
+            color: t.err.withValues(alpha: t.isDark ? 0.36 : 0.24),
+            width: 0.75,
+          ),
         ),
       ),
       child: Column(
@@ -8146,20 +8145,7 @@ class _AssistantBodyState extends State<_AssistantBody>
         return Padding(
           key: key,
           padding: const EdgeInsets.only(bottom: 9),
-          child: quoteTier == GrassBagGlassTier.solid
-              ? quoteBox
-              : CustomPaint(
-                  foregroundPainter: GrassBagFresnelRimPainter(
-                    isDark: t.isDark,
-                    borderRadius: 13,
-                    accent: accentColor,
-                    innerWell: true,
-                    frosted: quoteTier == GrassBagGlassTier.frosted,
-                    paintTopSheen: false,
-                    strokeWidth: 0.7,
-                  ),
-                  child: quoteBox,
-                ),
+          child: quoteBox,
         );
       case _MdBlockKind.bullet:
         final bulletLevel = (blk.indent / 14.0).round();
@@ -8879,6 +8865,12 @@ class _AssistantBodyState extends State<_AssistantBody>
                       if (widget.text.isNotEmpty)
                         _QuietReplyAction(
                           icon: _copied ? CupertinoIcons.checkmark : CupertinoIcons.doc_on_doc,
+                          iconWidget: GrassBagCopyMorphIcon(
+                            copied: _copied,
+                            color: t.text3,
+                            copiedColor: t.ok,
+                            size: 14,
+                          ),
                           label: _copied ? '已复制' : '复制',
                           showLabel: _copied,
                           active: _copied,
@@ -12555,13 +12547,14 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
 }
 
 /// Zero-AnimationController quiet footer icon button (mounted 6x per completed turn).
-/// Avoids allocating ~30 idle AnimationControllers + RenderAnimatedSize + RepaintBoundary
-/// per historical turn while preserving full 42x42 touch target, haptic feedback & semantics.
-class _QuietReplyAction extends StatelessWidget {
+/// Avoids allocating ~30 idle AnimationControllers per historical turn while providing
+/// instant tactile press scale, Tooltip, 42x42 touch target, haptic feedback & semantics.
+class _QuietReplyAction extends StatefulWidget {
   const _QuietReplyAction({
     required this.icon,
     required this.label,
     required this.onTap,
+    this.iconWidget,
     this.showLabel = false,
     this.active = false,
     this.warnActive = false,
@@ -12569,6 +12562,7 @@ class _QuietReplyAction extends StatelessWidget {
   });
 
   final IconData icon;
+  final Widget? iconWidget;
   final String label;
   final VoidCallback onTap;
   final bool showLabel;
@@ -12577,61 +12571,89 @@ class _QuietReplyAction extends StatelessWidget {
   final bool enabled;
 
   @override
+  State<_QuietReplyAction> createState() => _QuietReplyActionState();
+}
+
+class _QuietReplyActionState extends State<_QuietReplyAction> {
+  bool _pressed = false;
+
+  @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final activeFg = warnActive ? t.warn : t.ok;
-    final activeBg = warnActive ? t.warnSoft : t.okSoft;
-    final fg = !enabled
+    final activeFg = widget.warnActive ? t.warn : t.ok;
+    final activeBg = widget.warnActive ? t.warnSoft : t.okSoft;
+    final fg = !widget.enabled
         ? t.text3.withValues(alpha: 0.34)
-        : (active ? activeFg : t.text3);
-    return Semantics(
-      button: true,
-      selected: active,
-      enabled: enabled,
-      label: label,
-      child: MouseRegion(
-        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: enabled
-              ? () {
-                  HapticFeedback.selectionClick();
-                  onTap();
-                }
-              : null,
-          child: Container(
-            constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
-            padding: EdgeInsets.symmetric(horizontal: showLabel ? 10 : 8.5, vertical: 7),
-            decoration: ShapeDecoration(
-              color: active && enabled
-                  ? activeBg
-                  : (showLabel && enabled ? t.fill1 : Colors.transparent),
-              shape: StadiumBorder(
-                side: BorderSide(
-                  color: active && enabled
-                      ? activeFg.withValues(alpha: 0.28)
-                      : (showLabel && enabled ? t.sep : Colors.transparent),
-                  width: 0.6,
+        : (widget.active ? activeFg : t.text3);
+    final reduceMotion = GrassBagMotion.reduceMotion(context);
+    final bgColor = widget.active && widget.enabled
+        ? activeBg
+        : (_pressed && widget.enabled
+            ? t.fill2
+            : (widget.showLabel && widget.enabled ? t.fill1 : Colors.transparent));
+    return Tooltip(
+      message: widget.label,
+      excludeFromSemantics: true,
+      child: Semantics(
+        button: true,
+        selected: widget.active,
+        enabled: widget.enabled,
+        label: widget.label,
+        child: MouseRegion(
+          cursor: widget.enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: widget.enabled ? (_) => setState(() => _pressed = true) : null,
+            onTapUp: (_) {
+              if (_pressed) setState(() => _pressed = false);
+            },
+            onTapCancel: () {
+              if (_pressed) setState(() => _pressed = false);
+            },
+            onTap: widget.enabled
+                ? () {
+                    HapticFeedback.selectionClick();
+                    widget.onTap();
+                  }
+                : null,
+            child: Transform.scale(
+              scale: (_pressed && widget.enabled && !reduceMotion) ? 0.91 : 1.0,
+              child: Container(
+                constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
+                padding: EdgeInsets.symmetric(
+                  horizontal: widget.showLabel ? 10 : 8.5,
+                  vertical: 7,
                 ),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(icon, size: 14, color: fg),
-                if (showLabel) ...[
-                  const SizedBox(width: 4),
-                  Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w500,
-                      color: fg,
+                decoration: ShapeDecoration(
+                  color: bgColor,
+                  shape: StadiumBorder(
+                    side: BorderSide(
+                      color: widget.active && widget.enabled
+                          ? activeFg.withValues(alpha: 0.28)
+                          : (widget.showLabel && widget.enabled ? t.sep : Colors.transparent),
+                      width: 0.6,
                     ),
                   ),
-                ],
-              ],
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    widget.iconWidget ?? Icon(widget.icon, size: 14, color: fg),
+                    if (widget.showLabel) ...[
+                      const SizedBox(width: 4),
+                      Text(
+                        widget.label,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w500,
+                          color: fg,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             ),
           ),
         ),

@@ -558,14 +558,20 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                     ),
                     onTap: () => setState(() => _showMoreOptional = !_showMoreOptional),
                   ),
-                  if (_showMoreOptional) ...[
-                    Divider(height: 0.5, color: t.sep),
-                    for (int i = 0; i < moreList.length; i++) ...[
-                      _buildPluginListTile(context, state, ctrl, t, moreList[i]),
-                      if (i < moreList.length - 1)
-                        Divider(height: 0.5, indent: 64, color: t.sep),
-                    ],
-                  ],
+                  GrassBagSmoothDisclosure(
+                    expanded: _showMoreOptional,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Divider(height: 0.5, color: t.sep),
+                        for (int i = 0; i < moreList.length; i++) ...[
+                          _buildPluginListTile(context, state, ctrl, t, moreList[i]),
+                          if (i < moreList.length - 1)
+                            Divider(height: 0.5, indent: 64, color: t.sep),
+                        ],
+                      ],
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -622,58 +628,63 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                 Padding(
                   padding: const EdgeInsets.only(right: 10),
                   child: GestureDetector(
-                    onTap: () => launchPluginInteractiveUi(context, ref, p),
                     onLongPress: () => _openPluginDetail(context, p),
-                    child: SizedBox(
-                      width: 158,
-                      child: GrassBagCard(
-                        borderRadius: 16,
-                        padding: const EdgeInsets.all(10),
-                        interactive: true,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Row(
-                              children: [
-                                PluginIconAvatar(
-                                  iconDataUrl: p.iconDataUrl,
-                                  hasUi: true,
-                                  official: p.official,
-                                  enabled: p.enabled,
-                                  size: 28,
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    p.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w700,
-                                      color: t.text,
+                    child: GrassBagSpringTap(
+                      onTap: () => launchPluginInteractiveUi(context, ref, p),
+                      pressedScale: 0.96,
+                      borderRadius: 16,
+                      haptic: true,
+                      child: SizedBox(
+                        width: 158,
+                        child: GrassBagCard(
+                          borderRadius: 16,
+                          padding: const EdgeInsets.all(10),
+                          interactive: true,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Row(
+                                children: [
+                                  PluginIconAvatar(
+                                    iconDataUrl: p.iconDataUrl,
+                                    hasUi: true,
+                                    official: p.official,
+                                    enabled: p.enabled,
+                                    size: 28,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      p.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700,
+                                        color: t.text,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
-                            ),
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    p.sduiViewIds.isNotEmpty
-                                        ? '原生面板 (SDUI)'
-                                        : (p.clientPanelIds.isNotEmpty ? '独立 Web 面板' : '插件交互界面'),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 11, color: t.primary, fontWeight: FontWeight.w600),
+                                ],
+                              ),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      p.sduiViewIds.isNotEmpty
+                                          ? '原生面板 (SDUI)'
+                                          : (p.clientPanelIds.isNotEmpty ? '独立 Web 面板' : '插件交互界面'),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 11, color: t.primary, fontWeight: FontWeight.w600),
+                                    ),
                                   ),
-                                ),
-                                Icon(CupertinoIcons.arrow_up_right, size: 12, color: t.primary),
-                              ],
-                            ),
-                          ],
+                                  Icon(CupertinoIcons.arrow_up_right, size: 12, color: t.primary),
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -682,10 +693,13 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
               if (state.sduiSurfaces.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(right: 10),
-                  child: GestureDetector(
+                  child: GrassBagSpringTap(
                     onTap: () => Navigator.of(context).push(
                       GrassBagPageRoute<void>(builder: (_) => const SduiExtensionsPage()),
                     ),
+                    pressedScale: 0.96,
+                    borderRadius: 16,
+                    haptic: true,
                     child: SizedBox(
                       width: 148,
                       child: GrassBagCard(
@@ -1129,8 +1143,11 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
     final isInstalled = item.installed;
     final canUpdate = item.hasUpdate;
 
-    return GestureDetector(
+    return GrassBagSpringTap(
       onTap: () => _openMarketDetailSheet(context, item),
+      pressedScale: 0.985,
+      borderRadius: 18,
+      haptic: true,
       child: GrassBagCard(
         borderRadius: 18,
         padding: const EdgeInsets.all(14),
@@ -1229,26 +1246,72 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
   }
 
   void _showSwitchIndexPicker(BuildContext context, GrassBagAppState state) {
-    showCupertinoModalPopup<void>(
-      context: context,
-      builder: (popupCtx) => CupertinoActionSheet(
-        title: const Text('选择插件市场索引源'),
-        actions: [
-          for (final idx in state.marketIndexes)
-            CupertinoActionSheetAction(
-              isDefaultAction: idx.url == state.activeMarketIndexUrl,
-              onPressed: () {
-                Navigator.of(popupCtx).pop();
-                unawaited(_runMarketSearch(_marketQuery, indexUrl: idx.url, clearCategory: true));
-              },
-              child: Text(idx.displayTitle),
-            ),
-        ],
-        cancelButton: CupertinoActionSheetAction(
-          onPressed: () => Navigator.of(popupCtx).pop(),
-          child: const Text('取消'),
-        ),
-      ),
+    showGrassBagSheet<void>(
+      context,
+      title: '选择插件市场索引源',
+      subtitle: '切换远程插件索引目录',
+      icon: CupertinoIcons.globe,
+      preferredHeight: 360,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (var i = 0; i < state.marketIndexes.length; i++) ...[
+              if (i > 0) Divider(height: 0.5, indent: 14, endIndent: 14, color: t.sep),
+              GrassBagSpringTap(
+                onTap: () {
+                  final idx = state.marketIndexes[i];
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(_runMarketSearch(_marketQuery, indexUrl: idx.url, clearCategory: true));
+                },
+                pressedScale: 0.98,
+                borderRadius: 14,
+                haptic: true,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              state.marketIndexes[i].displayTitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                fontWeight:
+                                    state.marketIndexes[i].url == state.activeMarketIndexUrl
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                color: state.marketIndexes[i].url == state.activeMarketIndexUrl
+                                    ? t.primary
+                                    : t.text,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              state.marketIndexes[i].url,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 11.5, color: t.text3),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (state.marketIndexes[i].url == state.activeMarketIndexUrl)
+                        Icon(CupertinoIcons.checkmark_alt, size: 16, color: t.primary),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 
@@ -1448,26 +1511,16 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                       padding: const EdgeInsets.symmetric(horizontal: 14),
                       tier: state.glassTier,
                       insideGlass: true,
+                      destructive: true,
                       onTap: () async {
-                        final ok = await showCupertinoDialog<bool>(
-                          context: ctx,
-                          builder: (dlgCtx) => CupertinoAlertDialog(
-                            title: const Text('移除动态模块'),
-                            content: Text('确定取消定义并移除动态模块「${item.name}」？'),
-                            actions: [
-                              CupertinoDialogAction(
-                                onPressed: () => Navigator.of(dlgCtx).pop(false),
-                                child: const Text('取消'),
-                              ),
-                              CupertinoDialogAction(
-                                isDestructiveAction: true,
-                                onPressed: () => Navigator.of(dlgCtx).pop(true),
-                                child: const Text('移除'),
-                              ),
-                            ],
-                          ),
+                        final ok = await showGrassBagConfirmDialog(
+                          ctx,
+                          title: '移除动态模块',
+                          message: '确定取消定义并移除动态模块「${item.name}」？',
+                          confirmLabel: '移除',
+                          isDestructive: true,
                         );
-                        if (ok == true) {
+                        if (ok) {
                           unawaited(ctrl.cordisAction(item.id, 'undefine'));
                         }
                       },
@@ -1512,7 +1565,7 @@ class _FilterPill extends StatelessWidget {
           style: TextStyle(
             fontSize: 12.5,
             fontWeight: FontWeight.w600,
-            color: selected ? Colors.white : t.text2,
+            color: selected ? t.onPrimary : t.text2,
           ),
         ),
       ),
@@ -1675,6 +1728,7 @@ class _CustomInstallPluginBodyState extends ConsumerState<_CustomInstallPluginBo
               height: 40,
               padding: const EdgeInsets.symmetric(horizontal: 14),
               tier: tier,
+              insideGlass: true,
               onTap: _inspecting || _installing ? null : _inspect,
             ),
             const SizedBox(width: 10),
@@ -1684,6 +1738,7 @@ class _CustomInstallPluginBodyState extends ConsumerState<_CustomInstallPluginBo
                 icon: CupertinoIcons.cloud_download_fill,
                 height: 40,
                 tier: tier,
+                insideGlass: true,
                 onTap: _installing ? null : _install,
               ),
             ),
@@ -1836,6 +1891,7 @@ class _MarketPluginDetailSheetBodyState extends ConsumerState<_MarketPluginDetai
                 icon: CupertinoIcons.cloud_download_fill,
                 height: 42,
                 tier: tier,
+                insideGlass: true,
                 onTap: _installing
                     ? null
                     : () async {
@@ -1855,6 +1911,7 @@ class _MarketPluginDetailSheetBodyState extends ConsumerState<_MarketPluginDetai
                 height: 42,
                 padding: const EdgeInsets.symmetric(horizontal: 12),
                 tier: tier,
+                insideGlass: true,
                 onTap: () {
                   Clipboard.setData(ClipboardData(text: e.homepage!));
                   ctrl.showToast('已复制插件主页链接');
@@ -1970,6 +2027,7 @@ class _MarketIndexesSheetBodyState extends ConsumerState<_MarketIndexesSheetBody
               height: 36,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               tier: tier,
+              insideGlass: true,
               accentForeground: true,
               onTap: _addUrl,
             ),
@@ -2014,6 +2072,7 @@ class _MarketIndexesSheetBodyState extends ConsumerState<_MarketIndexesSheetBody
           label: _saving ? '正在保存…' : '保存索引源配置',
           height: 42,
           tier: tier,
+          insideGlass: true,
           onTap: _saving ? null : _save,
         ),
       ],

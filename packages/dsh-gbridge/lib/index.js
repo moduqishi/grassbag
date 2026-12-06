@@ -1126,24 +1126,40 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
         entry.logger?.warn?.('[gbridge] failed to chmod 0600 on UDS:', err?.message || err);
       }
       entry.logger?.info?.(`[gbridge] UDS listener ready on ${socketPath}`);
-      // Signal Android's stdout watcher the exact instant core chat/model endpoints are claimed
-      // so `RuntimeController.kt` skips repetitive 15ms HTTP polling during boot!
+      // Signal Android's stdout watcher the exact instant core chat/model endpoints AND the
+      // `connection` owner Peer (`BrowserAuth.create()`) are both ready so `RuntimeController.kt`
+      // never declares `DSH READY` before `assertPeerLive(peer)` can succeed!
+      let endpointsReadyEmitted = false;
+      let readyPoller = null;
       const checkAndEmitEndpointsReady = () => {
+        if (endpointsReadyEmitted) return true;
         const gw = entry.core?.gateway;
         if (!gw || entry.core?.hub?._disposed) return true;
+        const peerOk = typeof gw.peerReady === 'boolean'
+          ? gw.peerReady
+          : (typeof gw.ctx?.inject !== 'function' || Boolean(gw.resolvePeer?.()));
         const chatOk = gw.has('session/list') && gw.has('session/prompt');
         const modelsOk = gw.has('session/modelCatalog');
-        if (chatOk && (modelsOk || (typeof gw.countEndpoints === 'function' ? gw.countEndpoints() : gw.listEndpoints().length) >= 20)) {
+        if (peerOk && chatOk && (modelsOk || (typeof gw.countEndpoints === 'function' ? gw.countEndpoints() : gw.listEndpoints().length) >= 20)) {
+          endpointsReadyEmitted = true;
+          if (readyPoller) {
+            clearInterval(readyPoller);
+            readyPoller = null;
+          }
           entry.logger?.info?.('[gbridge] UDS endpoints ready');
           return true;
         }
         return false;
       };
+      entry.checkEndpointsReady = checkAndEmitEndpointsReady;
       if (!checkAndEmitEndpointsReady()) {
         const startedAt = Date.now();
-        const readyPoller = setInterval(() => {
-          if (checkAndEmitEndpointsReady() || Date.now() - startedAt > 4000 || activeUdsListeners.get(socketPath) !== entry) {
-            clearInterval(readyPoller);
+        readyPoller = setInterval(() => {
+          if (checkAndEmitEndpointsReady() || Date.now() - startedAt > 8000 || activeUdsListeners.get(socketPath) !== entry) {
+            if (readyPoller) {
+              clearInterval(readyPoller);
+              readyPoller = null;
+            }
           }
         }, 25);
         readyPoller.unref?.();
@@ -1739,6 +1755,9 @@ export function apply(ctx, config = {}) {
     // Start (or restart across Cordis service reloads) host event pump as soon as BOTH `typertGateway` & `connection` are mounted.
     ctx.inject(['typertGateway', 'connection'], (svcCtx) => {
       core.hub.restartHostEventPump();
+      if (core.udsPath) {
+        activeUdsListeners.get(core.udsPath)?.checkEndpointsReady?.();
+      }
       svcCtx.effect?.(() => () => {
         if (!core.hub._disposed) {
           core.hub.restartHostEventPump();

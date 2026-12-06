@@ -498,9 +498,13 @@ export async function fetchModelsPayload({ gateway, peer, ctx = null, sessionId 
       MODELS_INFLIGHT_MAP.set(gateway, byKey);
     }
     byKey.set(inflightKey, run);
-    run.finally(() => {
+    // CRITICAL: NEVER use detached `run.finally(...)` here! In Node.js, `.finally()` returns a
+    // brand-new Promise that re-throws `run`'s rejection, firing `unhandledRejection` and causing
+    // DSH's `installFailLoud` handler to exit(1) whenever `session/modelCatalog` rejects!
+    const cleanup = () => {
       if (byKey.get(inflightKey) === run) byKey.delete(inflightKey);
-    });
+    };
+    run.then(cleanup, cleanup);
   }
   return run;
 }

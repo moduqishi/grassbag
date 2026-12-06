@@ -1008,11 +1008,17 @@ export async function syncLiveLocalPresets(ctx, logger = null) {
 export async function ensureLiveLocalPresetsSynced(ctx, logger = null) {
   if (liveLocalPresetsSynced) return 0;
   if (liveLocalPresetsSyncPromise) return liveLocalPresetsSyncPromise;
-  liveLocalPresetsSyncPromise = syncLiveLocalPresets(ctx, logger)
-    .finally(() => {
-      liveLocalPresetsSyncPromise = null;
-    });
-  return liveLocalPresetsSyncPromise;
+  const run = (async () => {
+    try {
+      return await syncLiveLocalPresets(ctx, logger);
+    } finally {
+      if (liveLocalPresetsSyncPromise === run) {
+        liveLocalPresetsSyncPromise = null;
+      }
+    }
+  })();
+  liveLocalPresetsSyncPromise = run;
+  return run;
 }
 
 export function sanitizePresetId(raw, fallback = 'custom-preset') {

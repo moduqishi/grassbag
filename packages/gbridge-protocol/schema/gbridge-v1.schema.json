@@ -39,6 +39,7 @@
         "dshVersion": { "type": "string" },
         "bootId": { "type": "string" },
         "endpointsCount": { "type": "integer", "minimum": 0 },
+        "peerReady": { "type": "boolean" },
         "host": {
           "type": "object",
           "required": ["name", "platform", "arch", "isLocalAndroid", "homeDir"],

@@ -141,6 +141,9 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
     endpointsCount: typeof gateway.countEndpoints === 'function'
       ? gateway.countEndpoints()
       : gateway.listEndpoints().length,
+    peerReady: typeof gateway.peerReady === 'boolean'
+      ? gateway.peerReady
+      : (typeof ctx?.inject !== 'function' || Boolean(gateway.resolvePeer?.())),
   };
 }
 
@@ -192,7 +195,10 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
   });
 
   router.get('/healthz', async (_req, res) => {
-    const ready = Boolean(gateway.ready && !hub?._disposed);
+    const peerReady = typeof gateway.peerReady === 'boolean'
+      ? gateway.peerReady
+      : (typeof ctx?.inject !== 'function' || Boolean(gateway.resolvePeer?.()));
+    const ready = Boolean(gateway.ready && peerReady && !hub?._disposed);
     sendJson(res, ready ? 200 : 503, {
       v: 1,
       ok: true,
@@ -201,6 +207,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
       pid: process.pid,
       uptimeSec: Math.floor(process.uptime()),
       gatewayReady: Boolean(gateway.ready),
+      peerReady,
       eventsConnected: Boolean(hub?._eventsClientId),
       wsClients: hub?.clients?.size ?? 0,
       activeStreams: hub?.upstreamStreams?.size ?? 0,
@@ -260,6 +267,8 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
     const resolveBootstrapModels = async () => {
       if (!gateway.has('session/modelCatalog')) return null;
       const livePromise = fetchModelsPayload({ gateway, peer, ctx, isLocalAndroid });
+      // Guard against unhandled rejection if the timeout wins right as `livePromise` rejects.
+      livePromise.catch(() => {});
       let timerId = null;
       const winner = await Promise.race([
         livePromise,

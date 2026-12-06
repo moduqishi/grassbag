@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { registerMetaDomain } from '../lib/domains/meta.js';
-import { registerSystemDomain } from '../lib/domains/system.js';
+import { buildCapabilities, registerMetaDomain } from '../lib/domains/meta.js';
+import { fetchModelsPayload, registerSystemDomain } from '../lib/domains/system.js';
 import { registerWorkspaceDomain } from '../lib/domains/workspace.js';
+import { GatewayAdapter } from '../lib/gateway.js';
 
 function createMiniRouter() {
   const routes = [];
@@ -384,4 +385,142 @@ test('GET /jobs cold-boot fast-path returns [] immediately when 0 live agents ex
   const body = JSON.parse(res.body);
   assert.deepEqual(body.jobs, []);
   assert.deepEqual(rpcCalls, [], 'cold-boot GET /jobs must not wake dormant sessions via session/list or job/list');
+});
+
+test('fetchModelsPayload rejection NEVER emits unhandledRejection (prevents DSH fatal load failure exit 1)', async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    let attempt = 0;
+    const gateway = {
+      has: (ep) => ep === 'session/modelCatalog',
+      call: async (ep) => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error(`simulated ${ep} failure`);
+        }
+        return { groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'deepseek-chat', name: 'DeepSeek' }] }] };
+      },
+    };
+    await assert.rejects(
+      () => fetchModelsPayload({ gateway, peer: null, isLocalAndroid: false }),
+      /simulated session\/modelCatalog failure/,
+    );
+    // Flush macrotask & microtask queues so Node would fire any detached `.finally()` unhandledRejection.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(unhandled.length, 0, `unexpected unhandledRejection(s): ${unhandled.map(String).join('; ')}`);
+
+    // In-flight entry must have been cleaned up on rejection so the next call succeeds cleanly!
+    const recovered = await fetchModelsPayload({ gateway, peer: null, isLocalAndroid: false });
+    assert.equal(recovered.catalog.groups[0].id, 'deepseek');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('GatewayAdapter waits for async connection Peer mount (DSH 0.2.x assertPeerLive) and gates capabilities.peerReady', async () => {
+  const connectionCallbacks = [];
+  let mountedConnection = undefined;
+  const mockGatewayService = {
+    claimsEndpoint: (ep) => ep === 'session/list' || ep === 'session/prompt' || ep === 'session/modelCatalog',
+    dispatchRpc: async (ep, _payload, _signal, peer) => {
+      // Exact DSH 0.2.2-rc.5 `assertPeerLive(peer)` behavior: crashes if `peer` is undefined!
+      if (peer.signal.aborted) {
+        return { ok: false, error: { code: 'gateway/peer-disposed', message: 'disposed' } };
+      }
+      return { ok: true, value: { groups: [{ id: 'deepseek', models: [] }] } };
+    },
+  };
+  const ctx = {
+    get: (name) => {
+      if (name === 'typertGateway') return mockGatewayService;
+      if (name === 'connection') return mountedConnection;
+      return undefined;
+    },
+    inject: (deps, cb) => {
+      if (deps.includes('connection')) {
+        if (mountedConnection) {
+          cb({ connection: mountedConnection });
+          return () => {};
+        }
+        connectionCallbacks.push(cb);
+        return () => {
+          const idx = connectionCallbacks.indexOf(cb);
+          if (idx >= 0) connectionCallbacks.splice(idx, 1);
+        };
+      }
+      return () => {};
+    },
+  };
+
+  const adapter = new GatewayAdapter(ctx);
+  try {
+    // Before `client-connection` finishes `await BrowserAuth.create()`: peerReady must be FALSE!
+    const earlyCaps = buildCapabilities({
+      ctx,
+      gateway: adapter,
+      bridgeVersion: '0.2.1',
+      bootId: 'boot-peer-race',
+      phoneState: { active: true },
+      isLocalAndroid: true,
+    });
+    assert.equal(adapter.peerReady, false);
+    assert.equal(earlyCaps.peerReady, false);
+
+    // Fire RPC before `connection` mounts; mount `connection` 35ms later -> must resolve cleanly!
+    const callPromise = adapter.call('session/modelCatalog', {});
+    setTimeout(() => {
+      const ac = new AbortController();
+      mountedConnection = { browserPeer: { id: 'owner-1', signal: ac.signal, principal: { kind: 'owner' } } };
+      for (const cb of [...connectionCallbacks]) cb({ connection: mountedConnection });
+    }, 35);
+
+    const catalog = await callPromise;
+    assert.equal(catalog.groups[0].id, 'deepseek');
+    assert.equal(adapter.peerReady, true);
+
+    const readyCaps = buildCapabilities({
+      ctx,
+      gateway: adapter,
+      bridgeVersion: '0.2.1',
+      bootId: 'boot-peer-race',
+      phoneState: { active: true },
+      isLocalAndroid: true,
+    });
+    assert.equal(readyCaps.peerReady, true);
+  } finally {
+    adapter.dispose();
+  }
+});
+
+test('GatewayAdapter returns retryable 503 instead of passing undefined peer into assertPeerLive when connection never mounts', async () => {
+  let dispatchInvoked = false;
+  const ctx = {
+    get: (name) => {
+      if (name === 'typertGateway') {
+        return {
+          claimsEndpoint: (ep) => ep === 'session/modelCatalog',
+          dispatchRpc: async () => {
+            dispatchInvoked = true;
+            return { ok: true, value: {} };
+          },
+        };
+      }
+      return undefined;
+    },
+    inject: () => () => {},
+  };
+  const adapter = new GatewayAdapter(ctx);
+  try {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 30);
+    await assert.rejects(
+      () => adapter.call('session/modelCatalog', {}, { signal: ac.signal }),
+      (err) => err?.status === 503 && err?.code === 'gbridge/gateway_unavailable' && err?.retryable === true,
+    );
+    assert.equal(dispatchInvoked, false, 'must never invoke dispatchRpc with undefined peer');
+  } finally {
+    adapter.dispose();
+  }
 });

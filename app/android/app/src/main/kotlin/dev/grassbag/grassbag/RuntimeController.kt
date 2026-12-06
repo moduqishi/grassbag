@@ -4392,10 +4392,12 @@ class RuntimeController private constructor(
             }
         }
         val endpointsCount = caps.optInt("endpointsCount", 0)
-        // Wait briefly for `session-controller` & `llm` endpoints to mount on `typertGateway`
-        // (eliminates Flutter's 950ms cold-warmup retry penalty!), with a 3s cap for custom profiles.
-        if (chatOk && (hasModels || endpointsCount >= 20)) return true
-        return firstCapsAtMs > 0L && (nowMs - firstCapsAtMs) >= 3_000L
+        val peerReady = !caps.has("peerReady") || caps.optBoolean("peerReady", true)
+        // Wait briefly for BOTH `session-controller` / `llm` endpoints AND `connection` owner Peer
+        // to mount (`BrowserAuth.create()` finishes asynchronously after `typertGateway`), so early
+        // UDS `/bootstrap` RPCs never hit `assertPeerLive(undefined)` — with a 4s cap for custom profiles.
+        if (peerReady && chatOk && (hasModels || endpointsCount >= 20)) return true
+        return firstCapsAtMs > 0L && (nowMs - firstCapsAtMs) >= 4_000L
     }
 
     private fun probeLocalCapabilities(): JSONObject? {

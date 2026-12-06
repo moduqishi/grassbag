@@ -13,6 +13,8 @@ export class GatewayAdapter {
     this._lastGateway = null;
     this._disposed = false;
     this._rpcCache = new Map(); // key -> { ts, value, promise }
+    this._peerReadyPromise = null;
+    this._peerReadyCancel = null;
   }
 
   /**
@@ -99,8 +101,85 @@ export class GatewayAdapter {
     return undefined;
   }
 
+  /**
+   * Wait briefly for DSH's `connection` service (async `BrowserAuth.create()`) to provide an owner
+   * Peer on cold boot so early UDS calls never pass `peer = undefined` into DSH 0.2.x's
+   * `assertPeerLive(peer)` (which reads `peer.signal.aborted`).
+   * Synchronous 0ms fast-path once `connection` is mounted; no-op in plain mock tests without `ctx.inject`.
+   */
+  async ensurePeer(peer, { signal, timeoutMs = 3000 } = {}) {
+    const immediate = this.resolvePeer(peer);
+    if (immediate) return immediate;
+    if (this._disposed || typeof this.ctx?.inject !== 'function') return undefined;
+    if (signal?.aborted) return undefined;
+    if (!this._peerReadyPromise) {
+      let timer = null;
+      let settled = false;
+      let disposeInject = null;
+      this._peerReadyPromise = new Promise((resolve) => {
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          this._peerReadyCancel = null;
+          try { disposeInject?.(); } catch (err) { ignoreCleanupError(err); }
+          this._peerReadyPromise = null;
+          resolve(this.resolvePeer());
+        };
+        this._peerReadyCancel = finish;
+        try {
+          const handle = this.ctx.inject(['connection'], () => finish());
+          if (typeof handle === 'function') disposeInject = handle;
+          else if (typeof handle?.dispose === 'function') disposeInject = () => handle.dispose();
+        } catch (err) {
+          logSuppressed(this.ctx?.logger, 'gateway', err, { level: 'debug', detail: 'ensurePeer ctx.inject failed' });
+        }
+        if (this.resolvePeer()) {
+          finish();
+          return;
+        }
+        timer = setTimeout(finish, timeoutMs);
+        timer.unref?.();
+      });
+    }
+    const waiter = this._peerReadyPromise;
+    if (!signal) {
+      await waiter;
+      return this.resolvePeer(peer);
+    }
+    await new Promise((resolve) => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      const onAbort = () => resolve();
+      signal.addEventListener('abort', onAbort, { once: true });
+      const done = () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      waiter.then(done, done);
+    });
+    return this.resolvePeer(peer);
+  }
+
+  _requiresLivePeer() {
+    if (typeof this.ctx?.inject !== 'function') return false;
+    const conn = this.ctx.get?.('connection');
+    if (!conn) return true;
+    return Boolean(conn.browserPeer || conn.operator || typeof conn.createPeer === 'function');
+  }
+
+  get peerReady() {
+    if (!this._requiresLivePeer()) return true;
+    return Boolean(this.resolvePeer());
+  }
+
   dispose() {
     this._disposed = true;
+    try { this._peerReadyCancel?.(); } catch (err) { ignoreCleanupError(err); }
+    this._peerReadyCancel = null;
+    this._peerReadyPromise = null;
     this._rpcCache.clear();
     try { this._ownerPeerScope?.dispose?.(); } catch (err) { ignoreCleanupError(err); }
     this._ownerPeerScope = null;
@@ -245,7 +324,16 @@ export class GatewayAdapter {
       });
     }
     const cleanArgs = this.adaptArgs(endpoint, args);
-    const effectivePeer = this.resolvePeer(peer);
+    let effectivePeer = this.resolvePeer(peer);
+    if (!effectivePeer && this._requiresLivePeer()) {
+      effectivePeer = await this.ensurePeer(peer, { signal });
+      if (!effectivePeer && this._requiresLivePeer()) {
+        throw new GbridgeError(503, 'gbridge/gateway_unavailable', 'DSH connection peer is not ready', {
+          retryable: true,
+          details: { endpoint },
+        });
+      }
+    }
 
     if (typeof gw.dispatchRpc === 'function') {
       let res;
@@ -300,7 +388,16 @@ export class GatewayAdapter {
       });
     }
     const [namespace, method] = endpoint.split('/');
-    const effectivePeer = this.resolvePeer(peer);
+    let effectivePeer = this.resolvePeer(peer);
+    if (!effectivePeer && this._requiresLivePeer()) {
+      effectivePeer = await this.ensurePeer(peer, { signal });
+      if (!effectivePeer && this._requiresLivePeer()) {
+        throw new GbridgeError(503, 'gbridge/gateway_unavailable', 'DSH connection peer is not ready', {
+          retryable: true,
+          details: { endpoint },
+        });
+      }
+    }
     try {
       return await gw.stream({
         namespace,

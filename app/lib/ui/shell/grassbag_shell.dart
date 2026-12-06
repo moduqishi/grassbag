@@ -2446,12 +2446,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 : 0.0;
                             final showInChatSearchBtn =
                                 !shellSlice.isEmptyChat && shellSlice.hasActiveSession;
-                            final usePhoneTwinTrailing =
-                                !isTab && showInChatSearchBtn && showTopRightBtn;
-                            final rightChromeW = usePhoneTwinTrailing
-                                ? 92.0
-                                : (showInChatSearchBtn ? 52.0 : 0.0) +
-                                    (showTopRightBtn ? 54.0 : 0.0);
+                            final rightChromeW = (showInChatSearchBtn ? 52.0 : 0.0) +
+                                (showTopRightBtn ? 54.0 : 0.0);
                             final showStackedHeader = !shellSlice.isEmptyChat &&
                                 (shellSlice.activeWorkspaceName.isNotEmpty ||
                                     !shellSlice.hostIsLocal ||
@@ -2740,170 +2736,71 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     MediaQuery.sizeOf(context).width >= 520 &&
                                     rightChromeW < leftChromeW)
                                   SizedBox(width: leftChromeW - rightChromeW),
-                                if (usePhoneTwinTrailing) ...[
-                                  // iOS 26 twin-action Liquid Glass capsule: unites Search + New Chat
-                                  // into 1 calm floating glass island, reclaiming +16..24dp for the
-                                  // centered Title Pill on compact phones!
+                                if (showInChatSearchBtn) ...[
                                   const SizedBox(width: 8),
-                                  GrassBagGlass(
-                                    tier: shellSlice.glassTier,
-                                    borderRadius: 999,
-                                    useOwnLayer: false,
+                                  SizedBox(
+                                    width: 44,
                                     height: 44,
-                                    padding: EdgeInsets.zero,
-                                    child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Tooltip(
-                                          message: _inChatSearchOpen ? '收起搜索' : '搜索本对话',
-                                          excludeFromSemantics: true,
-                                          child: Semantics(
-                                            button: true,
-                                            label: _inChatSearchOpen ? '收起搜索' : '搜索本对话',
-                                            child: GrassBagSpringTap(
-                                              key: const ValueKey('top-inchat-search-btn'),
-                                              pressedScale: 0.88,
-                                              borderRadius: 999,
-                                              haptic: true,
-                                              onTap: _inChatSearchOpen
-                                                  ? _closeInChatSearch
-                                                  : _openInChatSearch,
-                                              child: SizedBox(
-                                                width: 41.5,
-                                                height: 44,
-                                                child: Center(
-                                                  child: Icon(
-                                                    _inChatSearchOpen
-                                                        ? CupertinoIcons.xmark
-                                                        : CupertinoIcons.search,
-                                                    size: _inChatSearchOpen ? 16.5 : 18.5,
-                                                    color: _inChatSearchOpen
-                                                        ? t.primary
-                                                        : t.text,
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                        Container(
-                                          width: 0.6,
-                                          height: 18,
-                                          color: t.sep,
-                                        ),
-                                        GrassBagGlassLongPressTrigger(
-                                          tier: shellSlice.glassTier,
-                                          isCircle: true,
-                                          enabled: true,
-                                          onWillOpen: _dismissKeyboardAndPopovers,
-                                          menuBuilder: _buildNewChatLongPressMenu,
-                                          liftedBuilder: (_) => GrassBagGlassCircleButton(
-                                            icon: CupertinoIcons.square_pencil,
-                                            iconSize: 19.0,
-                                            useOwnLayer: true,
-                                            tier: shellSlice.glassTier,
-                                            onTap: () {},
-                                          ),
-                                          child: Tooltip(
-                                            message: '新对话 · 长按更多方式',
-                                            excludeFromSemantics: true,
-                                            child: Semantics(
-                                              button: true,
-                                              label: '新对话',
-                                              child: GrassBagSpringTap(
-                                                key: ValueKey('top-right-$isTab'),
-                                                pressedScale: 0.88,
-                                                borderRadius: 999,
-                                                haptic: true,
-                                                onTap: () {
-                                                  _dismissKeyboardAndPopovers();
-                                                  ctrl.startNewChat();
-                                                },
-                                                child: SizedBox(
-                                                  width: 41.5,
-                                                  height: 44,
-                                                  child: Center(
-                                                    child: Icon(
-                                                      CupertinoIcons.square_pencil,
-                                                      size: 19.0,
-                                                      color: t.text,
-                                                    ),
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ],
+                                    child: Center(
+                                      child: GrassBagGlassCircleButton(
+                                        key: const ValueKey('top-inchat-search-btn'),
+                                        icon: _inChatSearchOpen
+                                            ? CupertinoIcons.xmark
+                                            : CupertinoIcons.search,
+                                        iconSize: _inChatSearchOpen ? 17.0 : 19.5,
+                                        iconColor: _inChatSearchOpen ? t.primary : null,
+                                        size: 44,
+                                        useOwnLayer: false,
+                                        tooltip: _inChatSearchOpen ? '收起搜索' : '搜索本对话',
+                                        tier: shellSlice.glassTier,
+                                        onTap: _inChatSearchOpen
+                                            ? _closeInChatSearch
+                                            : _openInChatSearch,
+                                      ),
                                     ),
                                   ),
-                                ] else ...[
-                                  if (showInChatSearchBtn) ...[
-                                    const SizedBox(width: 8),
-                                    SizedBox(
-                                      width: 44,
-                                      height: 44,
-                                      child: Center(
-                                        child: GrassBagGlassCircleButton(
-                                          key: const ValueKey('top-inchat-search-btn'),
-                                          icon: _inChatSearchOpen
-                                              ? CupertinoIcons.xmark
-                                              : CupertinoIcons.search,
-                                          iconSize: _inChatSearchOpen ? 17.0 : 19.5,
-                                          iconColor: _inChatSearchOpen ? t.primary : null,
-                                          size: 44,
-                                          useOwnLayer: false,
-                                          tooltip: _inChatSearchOpen ? '收起搜索' : '搜索本对话',
-                                          tier: shellSlice.glassTier,
-                                          onTap: _inChatSearchOpen
-                                              ? _closeInChatSearch
-                                              : _openInChatSearch,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                  if (showTopRightBtn) ...[
-                                    const SizedBox(width: 10),
-                                    SizedBox(
-                                      width: 44,
-                                      height: 44,
-                                      child: GrassBagGlassLongPressTrigger(
+                                ],
+                                if (showTopRightBtn) ...[
+                                  const SizedBox(width: 10),
+                                  SizedBox(
+                                    width: 44,
+                                    height: 44,
+                                    child: GrassBagGlassLongPressTrigger(
+                                      tier: shellSlice.glassTier,
+                                      isCircle: true,
+                                      enabled: !isTab,
+                                      onWillOpen: _dismissKeyboardAndPopovers,
+                                      menuBuilder: _buildNewChatLongPressMenu,
+                                      liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                        icon: CupertinoIcons.square_pencil,
+                                        iconSize: 20.0,
+                                        useOwnLayer: true,
                                         tier: shellSlice.glassTier,
-                                        isCircle: true,
-                                        enabled: !isTab,
-                                        onWillOpen: _dismissKeyboardAndPopovers,
-                                        menuBuilder: _buildNewChatLongPressMenu,
-                                        liftedBuilder: (_) => GrassBagGlassCircleButton(
-                                          icon: CupertinoIcons.square_pencil,
-                                          iconSize: 20.0,
-                                          useOwnLayer: true,
-                                          tier: shellSlice.glassTier,
-                                          onTap: () {},
-                                        ),
-                                        child: GrassBagGlassCircleButton(
-                                          key: ValueKey('top-right-$isTab'),
-                                          icon: isTab
-                                              ? CupertinoIcons.sidebar_right
-                                              : CupertinoIcons.square_pencil,
-                                          iconSize: 20.0,
-                                          useOwnLayer: false,
-                                          tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
-                                          tier: shellSlice.glassTier,
-                                          onTap: () {
-                                            _dismissKeyboardAndPopovers();
-                                            if (isTab) {
-                                              if (!canDualPane && shellSlice.tabletSidebarOpen) {
-                                                ctrl.setTabletSidebarOpen(false);
-                                              }
-                                              ctrl.setTabletWorkbenchOpen(true);
-                                            } else {
-                                              ctrl.startNewChat();
+                                        onTap: () {},
+                                      ),
+                                      child: GrassBagGlassCircleButton(
+                                        key: ValueKey('top-right-$isTab'),
+                                        icon: isTab
+                                            ? CupertinoIcons.sidebar_right
+                                            : CupertinoIcons.square_pencil,
+                                        iconSize: 20.0,
+                                        useOwnLayer: false,
+                                        tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
+                                        tier: shellSlice.glassTier,
+                                        onTap: () {
+                                          _dismissKeyboardAndPopovers();
+                                          if (isTab) {
+                                            if (!canDualPane && shellSlice.tabletSidebarOpen) {
+                                              ctrl.setTabletSidebarOpen(false);
                                             }
-                                          },
-                                        ),
+                                            ctrl.setTabletWorkbenchOpen(true);
+                                          } else {
+                                            ctrl.startNewChat();
+                                          }
+                                        },
                                       ),
                                     ),
-                                  ],
+                                  ),
                                 ],
                               ],
                             );
@@ -4570,10 +4467,10 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
         begin: Alignment.bottomCenter,
         end: Alignment.topCenter,
         colors: [
-          t.bgBottom.withValues(alpha: a(0)),
-          t.bgBottom.withValues(alpha: a(1)),
-          t.bgBottom.withValues(alpha: a(2)),
-          t.bgBottom.withValues(alpha: a(3)),
+          t.bgSolid.withValues(alpha: a(0)),
+          t.bgSolid.withValues(alpha: a(1)),
+          t.bgSolid.withValues(alpha: a(2)),
+          t.bgSolid.withValues(alpha: a(3)),
         ],
         stops: const [0.0, 0.42, 0.76, 1.0],
       ),
@@ -4617,11 +4514,11 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
     Widget buildWithInset(double kbInset) {
       final targetBottom = math.max(baseComposerBottom, kbInset + 8.0);
       final lift = (targetBottom - baseComposerBottom).clamp(0.0, double.infinity);
-      final maxScrimH = math.max(232.0, MediaQuery.sizeOf(context).height * 0.55);
+      final maxScrimH = math.max(210.0, MediaQuery.sizeOf(context).height * 0.44);
       return ValueListenableBuilder<double>(
         valueListenable: composerHeightNotifier,
         builder: (_, compH, __) {
-          final restingH = baseComposerBottom + math.min(compH + 34.0, maxScrimH);
+          final restingH = baseComposerBottom + math.min(compH + 22.0, maxScrimH);
           return buildScrimBox(restingH, lift);
         },
       );
@@ -5379,19 +5276,12 @@ class _TurnListItem extends ConsumerWidget {
             key: anchorKey,
             duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
             curve: Curves.easeOutCubic,
-            padding: isHighlighted ? const EdgeInsets.all(4) : EdgeInsets.zero,
             decoration: ShapeDecoration(
               color: isHighlighted
                   ? t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08)
                   : Colors.transparent,
               shape: RoundedSuperellipseBorder(
                 borderRadius: BorderRadius.circular(18),
-                side: isHighlighted
-                    ? BorderSide(
-                        color: t.primary.withValues(alpha: t.isDark ? 0.34 : 0.22),
-                        width: 0.9,
-                      )
-                    : BorderSide.none,
               ),
             ),
             child: turnView,

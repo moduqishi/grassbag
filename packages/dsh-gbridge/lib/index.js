@@ -1,7 +1,6 @@
 import { createServer } from 'node:http';
 import { connect as netConnect } from 'node:net';
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -843,16 +842,14 @@ export function createGbridgeCore(ctx, options = {}) {
   const myPidGen = ++pidFileGenCounter;
   if (capturedPidFile) {
     const tmpPid = `${capturedPidFile}.tmp.${process.pid}.${myPidGen}`;
-    mkdir(dirname(capturedPidFile), { recursive: true, mode: 0o700 })
-      .then(async () => {
-        if (pidFileGenCounter !== myPidGen || hub._disposed) return;
-        await writeFile(tmpPid, `${process.pid}\n`, { mode: 0o600 });
-        await rename(tmpPid, capturedPidFile);
-      })
-      .catch((err) => {
-        try { unlinkSync(tmpPid); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
-        logSuppressed(logger, 'boot', err, { detail: `failed to write pid file ${capturedPidFile}` });
-      });
+    try {
+      mkdirSync(dirname(capturedPidFile), { recursive: true, mode: 0o700 });
+      writeFileSync(tmpPid, `${process.pid}\n`, { mode: 0o600 });
+      renameSync(tmpPid, capturedPidFile);
+    } catch (err) {
+      try { unlinkSync(tmpPid); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
+      logSuppressed(logger, 'boot', err, { detail: `failed to write pid file ${capturedPidFile}` });
+    }
     const pidCleanupKey = Symbol.for('grassbag.gbridge.pidCleanupRegistered');
     const registeredPids = (globalThis[pidCleanupKey] ??= new Set());
     if (!registeredPids.has(capturedPidFile)) {

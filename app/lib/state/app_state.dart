@@ -4245,6 +4245,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               executorMode: execMode.isNotEmpty ? execMode : state.nativeRuntimeStatus.executorMode,
             ),
           );
+          if (!state.nativeRuntimeStatus.containerExtracted ||
+              state.nativeRuntimeStatus.homePath.isEmpty) {
+            unawaited(refreshNativeStatus(skipAutoConnect: true, forceFresh: true));
+          }
           if (state.activeHost.isLocal && token.isNotEmpty) {
             final tokenChanged = _boundLocalToken != null && _boundLocalToken != token;
             final socketChanged = sock.isNotEmpty &&

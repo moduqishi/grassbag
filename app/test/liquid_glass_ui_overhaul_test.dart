@@ -107,36 +107,30 @@ void main() {
           isDialog: true,
         );
 
-        // Every readable preset uses paraxial lens & calibrated lighting:
-        // Light mode uses clean single rimLight (zero quadruple-rim wash), while Dark mode
-        // adds subtle calibrated specular & Fresnel so obsidian glass catches light naturally.
+        // Every readable preset uses paraxial lens & single clean rimLight (zero quadruple-rim bloom):
         for (final cfg in [clearSurf, navBar, regElev, sheet, dialog]) {
           expect(cfg.lensModel, GlassLensModel.paraxial);
-          if (t.isDark) {
-            expect(cfg.lightIntensity, inInclusiveRange(0.10, 0.22));
-            expect(cfg.fresnelStrength, inInclusiveRange(0.20, 0.36));
-            expect(cfg.ambientStrength, inInclusiveRange(0.02, 0.08));
-          } else {
-            expect(cfg.lightIntensity, 0.0);
-            expect(cfg.fresnelStrength, 0.0);
-            expect(cfg.ambientStrength, 0.0);
-          }
+          expect(cfg.lightIntensity, 0.0);
+          expect(cfg.fresnelStrength, 0.0);
+          expect(cfg.ambientStrength, 0.0);
+          expect(cfg.frostClamp, 0.0);
         }
-        // Clear floating chrome revives subtle paraxial CA (frost == 0), while frosted sheets stay zero-CA.
-        expect(clearSurf.chromaticAberration, inInclusiveRange(0.01, 0.03));
-        expect(navBar.chromaticAberration, inInclusiveRange(0.01, 0.03));
+        // Zero RGB triple-ghosting at default optical strength (0.50).
+        expect(clearSurf.chromaticAberration, 0.0);
+        expect(navBar.chromaticAberration, 0.0);
         expect(regElev.chromaticAberration, 0.0);
         expect(sheet.chromaticAberration, 0.0);
         expect(dialog.chromaticAberration, 0.0);
 
-        // Strict Apple HIG visual hierarchy: airy clear (.clear) < regular chrome < sheet < dialog (.regular single-pass frost)
+        // Strict Apple HIG visual hierarchy: airy clear (.clear) < regular chrome < sheet < dialog (.regular smooth blur + frost)
         expect(clearSurf.frost, 0.0);
-        expect(navBar.frost, 0.0);
-        expect(regElev.frost, greaterThanOrEqualTo(12.0));
-        expect(regElev.blur, lessThanOrEqualTo(0.8));
+        expect(navBar.blur, inInclusiveRange(5.0, 7.0));
+        expect(regElev.frost, greaterThanOrEqualTo(10.0));
+        expect(regElev.blur, greaterThanOrEqualTo(8.5));
         expect(sheet.frost, greaterThanOrEqualTo(regElev.frost));
-        expect(sheet.blur, lessThanOrEqualTo(0.8));
+        expect(sheet.blur, greaterThanOrEqualTo(12.0));
         expect(dialog.frost, greaterThanOrEqualTo(sheet.frost));
+        expect(dialog.blur, greaterThanOrEqualTo(sheet.blur));
         expect(regElev.glassColor.a, greaterThan(clearSurf.glassColor.a));
         expect(sheet.glassColor.a, greaterThan(regElev.glassColor.a));
         expect(dialog.glassColor.a, greaterThanOrEqualTo(sheet.glassColor.a));
@@ -318,8 +312,8 @@ void main() {
       final scrolledAlpha = topAlpha();
 
       expect(restAlpha, lessThan(0.45));
-      expect(scrolledAlpha, greaterThan(restAlpha + 0.20));
-      expect(scrolledAlpha, inInclusiveRange(0.58, 0.78));
+      expect(scrolledAlpha, greaterThan(restAlpha + 0.35));
+      expect(scrolledAlpha, inInclusiveRange(0.85, 0.98));
       expect(tester.takeException(), isNull);
     });
 

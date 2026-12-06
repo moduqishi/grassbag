@@ -1019,18 +1019,43 @@ class RuntimeController private constructor(
         patchFile.writeText(sb.toString())
     }
 
+    private fun writeAllAndroidCordisPatches(bridgeDir: File, slotName: String) {
+        val resolvedSlot = if (slotName == "slot-b") "slot-b" else "slot-a"
+        writeAndroidCordisPatch(File(bridgeDir, "cordis.patch.yml"), includeWebUiBundles = false, slotName = resolvedSlot)
+        writeAndroidCordisPatch(File(bridgeDir, "cordis.patch.slim.yml"), includeWebUiBundles = false, slotName = resolvedSlot)
+        writeAndroidCordisPatch(File(bridgeDir, "cordis.patch.full.yml"), includeWebUiBundles = true, slotName = resolvedSlot)
+    }
+
+    private fun isCordisPatchValidForSlot(
+        patchFile: File,
+        wantHeader: String,
+        activeSlot: String
+    ): Boolean {
+        val resolvedSlot = if (activeSlot == "slot-b") "slot-b" else "slot-a"
+        val wantEntry = "/opt/dsh-slots/$resolvedSlot/dsh-gbridge/lib/index.js"
+        return runCatching {
+            if (!patchFile.isFile) return@runCatching false
+            patchFile.bufferedReader().use { r ->
+                val l1 = r.readLine()?.trim() ?: return@use false
+                if (l1 != wantHeader) return@use false
+                // Line 2 is `- insert:`, line 3 is `  - name: /opt/dsh-slots/<slot>/dsh-gbridge/lib/index.js`
+                val l2 = r.readLine() ?: ""
+                val l3 = r.readLine() ?: ""
+                l2.contains(wantEntry) || l3.contains(wantEntry)
+            }
+        }.getOrDefault(false)
+    }
+
     private fun ensureAndroidCordisPatchForCurrentMode(activeSlot: String) {
-        val targetSlotDir = if (activeSlot == "slot-b") slotB else slotA
+        val resolvedSlot = if (activeSlot == "slot-b") "slot-b" else "slot-a"
+        val targetSlotDir = if (resolvedSlot == "slot-b") slotB else slotA
         val patchFile = File(targetSlotDir, "dsh-gbridge/${cordisPatchFileName(localWebUiEnabled)}")
         val wantHeader = currentCordisPatchHeader(localWebUiEnabled)
-        val firstLine = runCatching {
-            if (patchFile.isFile) patchFile.bufferedReader().use { it.readLine()?.trim() } else null
-        }.getOrNull()
-        if (firstLine != wantHeader) {
+        if (!isCordisPatchValidForSlot(patchFile, wantHeader, resolvedSlot)) {
             writeAndroidCordisPatch(
                 patchFile,
                 includeWebUiBundles = localWebUiEnabled,
-                slotName = activeSlot
+                slotName = resolvedSlot
             )
         }
     }
@@ -1692,11 +1717,12 @@ class RuntimeController private constructor(
             val prevSha = st.optString("gbridgeSha256_$activeSlot", st.optString("gbridgeSha256", ""))
             val targetSlotDir = if (activeSlot == "slot-b") slotB else slotA
             val bridgeDir = File(targetSlotDir, "dsh-gbridge")
-            val patchFile = File(bridgeDir, "cordis.patch.yml")
-            val patchCurrent = runCatching {
-                patchFile.isFile &&
-                    (patchFile.bufferedReader().use { it.readLine()?.trim() }?.startsWith(CORDIS_PATCH_VERSION_PREFIX) == true)
-            }.getOrDefault(false)
+            val patchFile = File(bridgeDir, cordisPatchFileName(localWebUiEnabled))
+            val patchCurrent = isCordisPatchValidForSlot(
+                patchFile,
+                currentCordisPatchHeader(localWebUiEnabled),
+                activeSlot
+            )
             if (!File(bridgeDir, "lib/index.js").exists() ||
                 !patchCurrent ||
                 (wantSha.isNotEmpty() && wantSha != prevSha)
@@ -1822,10 +1848,11 @@ class RuntimeController private constructor(
                         }
                     }
                     bridgeUpdated = true
-                } else if (!patchFile.exists() ||
-                    !runCatching {
-                        patchFile.bufferedReader().use { it.readLine()?.trim() } == currentCordisPatchHeader(localWebUiEnabled)
-                    }.getOrDefault(false)
+                } else if (!isCordisPatchValidForSlot(
+                        patchFile,
+                        currentCordisPatchHeader(localWebUiEnabled),
+                        activeSlot
+                    )
                 ) {
                     writeAndroidCordisPatch(patchFile, includeWebUiBundles = localWebUiEnabled, slotName = activeSlot)
                 }
@@ -3021,7 +3048,7 @@ class RuntimeController private constructor(
                         updateRelativeSymlink(File(slotsRoot, "current"), activeSlot)
                         updateRelativeSymlink(File(slotsRoot, "lkg"), st.optString("lkgSlot", activeSlot))
 
-                        writeAndroidCordisPatch(File(targetSlotDir, "dsh-gbridge/cordis.patch.yml"))
+                        writeAllAndroidCordisPatches(File(targetSlotDir, "dsh-gbridge"), activeSlot)
 
                         sendProgress("daemons", 91, "启动 0600 UDS 安全守护进程与本机 DSH 引擎…")
                         phoneDaemon.start()
@@ -3606,6 +3633,14 @@ class RuntimeController private constructor(
                 val secretHostFile = File(runRoot, secretFileName)
                 val wroteSecretsFile = runCatching {
                     if (!runRoot.isDirectory) runRoot.mkdirs()
+                    // Clean up stale unconsumed bootstrap files synchronously BEFORE writing the new file
+                    // (inside engineLock) so a prior executor attempt's async cleanup can NEVER race and
+                    // delete the active fallback attempt's secrets file!
+                    runRoot.listFiles()?.forEach { f ->
+                        if (f.name.startsWith(".boot-") && f.name.endsWith(".json")) {
+                            runCatching { f.delete() }
+                        }
+                    }
                     val fd = Os.open(
                         secretHostFile.absolutePath,
                         OsConstants.O_CREAT or OsConstants.O_WRONLY or OsConstants.O_TRUNC,
@@ -3620,16 +3655,6 @@ class RuntimeController private constructor(
                         Os.write(fd, payload, 0, payload.size)
                     } finally {
                         Os.close(fd)
-                    }
-                    // Clean up any stale unconsumed bootstrap files asynchronously AFTER writing.
-                    worker.execute {
-                        runCatching {
-                            runRoot.listFiles()?.forEach { f ->
-                                if (f.name != secretFileName && f.name.startsWith(".boot-") && f.name.endsWith(".json")) {
-                                    runCatching { f.delete() }
-                                }
-                            }
-                        }
                     }
                     true
                 }.getOrDefault(false)
@@ -3958,7 +3983,8 @@ class RuntimeController private constructor(
                 engineState = "error"
                 lastEngineError = combinedErr
             }
-            if (!ownsForegroundService() && !keepFgsAcrossStop.get()) {
+            keepFgsAcrossStop.set(false)
+            if (!ownsForegroundService()) {
                 GrassBagEngineService.stop(ctx)
             }
             emit("engine_state", mapOf("state" to "error", "error" to lastEngineError))
@@ -3971,12 +3997,14 @@ class RuntimeController private constructor(
                 engineState = "error"
                 lastEngineError = errMsg
             }
-            if (!ownsForegroundService() && !keepFgsAcrossStop.get()) {
+            keepFgsAcrossStop.set(false)
+            if (!ownsForegroundService()) {
                 GrassBagEngineService.stop(ctx)
             }
             emit("engine_state", mapOf("state" to "error", "error" to errMsg))
             return mapOf("ok" to false, "error" to errMsg, "status" to getStatus())
         } finally {
+            keepFgsAcrossStop.set(false)
             synchronized(engineLock) {
                 if (engineState == "starting") {
                     engineState = if (lastEngineError != null) "error" else "stopped"
@@ -4678,7 +4706,7 @@ class RuntimeController private constructor(
                                     }
                                 }
                             }
-                            writeAndroidCordisPatch(File(standbyBridge, "cordis.patch.yml"))
+                            writeAllAndroidCordisPatches(standbyBridge, standby)
                         }
                     } else {
                         // Preserve our zero-patch dsh-gbridge into standby slot, then run REAL npm install!
@@ -4689,7 +4717,7 @@ class RuntimeController private constructor(
                         } else {
                             error("当前槽位缺少 dsh-gbridge，无法执行增量更新")
                         }
-                        writeAndroidCordisPatch(File(standbyBridge, "cordis.patch.yml"))
+                        writeAllAndroidCordisPatches(standbyBridge, standby)
 
                         val pkgSpec = "@deepseek-ai/dsh@$targetVersion"
                         val registries = listOf(

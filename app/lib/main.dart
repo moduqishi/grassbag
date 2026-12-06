@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -209,14 +208,6 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
       opticalStrength: glassOpticalStrength,
       child: LiquidGlassWidgets.wrap(
         brightnessResolver: Theme.maybeBrightnessOf,
-        adaptiveQuality: glassTier == GrassBagGlassTier.liquid && !kIsWeb,
-        adaptiveConfig: const GlassAdaptiveScopeConfig(
-          initialQuality: GlassQuality.premium,
-          maxQuality: GlassQuality.premium,
-          minQuality: GlassQuality.standard,
-          frostStep: true,
-          targetFrameMs: 12,
-        ),
         theme: GrassBagGlassConfig.themeDataFor(
           lightTokens,
           darkTokens,

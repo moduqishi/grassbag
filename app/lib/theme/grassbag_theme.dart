@@ -181,7 +181,7 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
             isDark: false,
             accent: GrassBagAccent.teal,
             bgTop: Color(0xFFEAF3FC),
-            bgBottom: Color(0xFFDFECF9),
+            bgBottom: Color(0xFFE7EFFA),
             glowTopRight: Color(0x7890C5EC),
             glowBottomLeft: Color(0x66B9C9EC),
             bgSolid: Color(0xFFF2F6FC),
@@ -391,9 +391,9 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
             isDark: false,
             accent: GrassBagAccent.graphite,
             bgTop: Color(0xFFECEEF1),
-            bgBottom: Color(0xFFE3E7EC),
-            glowTopRight: Color(0x469BA8BC),
-            glowBottomLeft: Color(0x3CB0BACB),
+            bgBottom: Color(0xFFE9ECEF),
+            glowTopRight: Color(0x28B8BEC8),
+            glowBottomLeft: Color(0x22C8CDD6),
             bgSolid: Color(0xFFECEEF1),
             bgGrouped: Color(0xFFE8EAEE),
             sidebarDocked: Color(0xC6EAECF0),
@@ -766,13 +766,13 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
       dialogTheme: DialogThemeData(
         backgroundColor: cardSolid,
         surfaceTintColor: Colors.transparent,
-        shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(34)),
+        shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(26)),
       ),
       bottomSheetTheme: BottomSheetThemeData(
         backgroundColor: sheetTop,
         surfaceTintColor: Colors.transparent,
         shape: const RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
         ),
       ),
       // Eliminate harsh Material 90-degree rectangular splash/highlight boxes on tap & long-press.
@@ -962,11 +962,11 @@ class _AtmosphericSilkPainter extends CustomPainter {
     //    calibrated `glowTopRight` & `glowBottomLeft` tokens so Graphite stays 100% pure
     //    monochrome and Amber/Moss stay warm/botanical with zero dark-grey or purple blotches!
     final longestSide = w > h ? w : h;
-    final topGlowAlpha = (glowTopRight.a * (isDark ? 1.18 : 1.32)).clamp(0.0, isDark ? 0.52 : 0.68);
-    final topSecondaryAlpha = (glowTopRight.a * (isDark ? 0.48 : 0.58)).clamp(0.0, 0.32);
-    final midGlowAlpha = (glowTopRight.a * (isDark ? 0.40 : 0.56)).clamp(0.0, 0.30);
-    final botGlowAlpha = (glowBottomLeft.a * (isDark ? 1.14 : 1.58)).clamp(0.0, 0.78);
-    final botSecondaryAlpha = (glowBottomLeft.a * (isDark ? 0.48 : 0.66)).clamp(0.0, 0.32);
+    final topGlowAlpha = (glowTopRight.a * (isDark ? 1.02 : 1.18)).clamp(0.0, isDark ? 0.42 : 0.56);
+    final topSecondaryAlpha = (glowTopRight.a * (isDark ? 0.44 : 0.54)).clamp(0.0, 0.28);
+    final midGlowAlpha = (glowTopRight.a * (isDark ? 0.36 : 0.54)).clamp(0.0, 0.28);
+    final botGlowAlpha = (glowBottomLeft.a * (isDark ? 1.06 : 1.54)).clamp(0.0, 0.74);
+    final botSecondaryAlpha = (glowBottomLeft.a * (isDark ? 0.44 : 0.64)).clamp(0.0, 0.30);
     final topOrbCenter = Offset(w * 0.82, h * 0.13);
     final topOrbRadius = longestSide * 0.50;
     canvas.drawCircle(
@@ -1015,11 +1015,10 @@ class _AtmosphericSilkPainter extends CustomPainter {
         ).createShader(Rect.fromCircle(center: botOrbCenter, radius: botOrbRadius)),
     );
 
-    // 3. Tighter off-axis luminous focal silk pools positioned right behind the floating top
-    //    nav chrome (y ≈ 0.08h) and bottom composer dock (y ≈ 0.88h) so paraxial bevels refract
-    //    unmistakable living luminance & color depth even on sparse or empty screens!
-    final topCausticCenter = Offset(w * 0.30, h * 0.09);
-    final topCausticRadius = longestSide * 0.28;
+    // 3. Seamless luminous atmospheric light pools (zero hard-edged Bezier stripe seams!)
+    //    so high-IOR curved Liquid Glass lenses refract silky, living luminance depth.
+    final topCausticCenter = Offset(w * 0.24, h * 0.16);
+    final topCausticRadius = longestSide * 0.42;
     canvas.drawCircle(
       topCausticCenter,
       topCausticRadius,
@@ -1028,19 +1027,19 @@ class _AtmosphericSilkPainter extends CustomPainter {
         ..shader = RadialGradient(
           colors: [
             (isDark ? glowTopRight : Colors.white).withValues(
-              alpha: isDark ? (glowTopRight.a * 0.44).clamp(0.0, 0.20) : 0.56,
+              alpha: isDark ? (glowTopRight.a * 0.22).clamp(0.0, 0.10) : 0.42,
             ),
             glowTopRight.withValues(
-              alpha: (glowTopRight.a * (isDark ? 0.18 : 0.22)).clamp(0.0, 0.18),
+              alpha: (glowTopRight.a * (isDark ? 0.10 : 0.16)).clamp(0.0, 0.12),
             ),
             Colors.transparent,
           ],
-          stops: const [0.0, 0.46, 1.0],
+          stops: const [0.0, 0.48, 1.0],
         ).createShader(Rect.fromCircle(center: topCausticCenter, radius: topCausticRadius)),
     );
 
-    final botCausticCenter = Offset(w * 0.74, h * 0.87);
-    final botCausticRadius = longestSide * 0.30;
+    final botCausticCenter = Offset(w * 0.78, h * 0.84);
+    final botCausticRadius = longestSide * 0.44;
     canvas.drawCircle(
       botCausticCenter,
       botCausticRadius,
@@ -1049,14 +1048,14 @@ class _AtmosphericSilkPainter extends CustomPainter {
         ..shader = RadialGradient(
           colors: [
             glowBottomLeft.withValues(
-              alpha: (glowBottomLeft.a * (isDark ? 0.42 : 0.44)).clamp(0.0, 0.28),
+              alpha: (glowBottomLeft.a * (isDark ? 0.26 : 0.34)).clamp(0.0, 0.22),
             ),
             glowTopRight.withValues(
-              alpha: (glowTopRight.a * (isDark ? 0.18 : 0.22)).clamp(0.0, 0.16),
+              alpha: (glowTopRight.a * (isDark ? 0.12 : 0.16)).clamp(0.0, 0.10),
             ),
             Colors.transparent,
           ],
-          stops: const [0.0, 0.48, 1.0],
+          stops: const [0.0, 0.50, 1.0],
         ).createShader(Rect.fromCircle(center: botCausticCenter, radius: botCausticRadius)),
     );
   }

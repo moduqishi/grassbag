@@ -2416,7 +2416,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                 ),
               )
             : AdaptiveGlass(
-                useOwnLayer: false,
+                useOwnLayer: true,
                 clipExpansion: const EdgeInsets.all(14),
                 quality: GrassBagGlassConfig.chromeQualityFor(widget.glassTier),
                 settings: prismSettings,
@@ -2465,10 +2465,9 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
       ),
     );
 
-    // Unify ALL three diorama glass shapes (top-left pill, top-right theme button, and
-    // bottom draggable prism lens) inside ONE shared `GrassBagGlassBarLayer(blendAmount: 22.0)`
-    // so dragging the bottom lens upward into the top pills genuinely melts & bridges via real
-    // Impeller SDF metaball smooth-union!
+    // Keep top pills on shared `navBarSettings` (`blendAmount: 0.0`) so sibling 36dp buttons
+    // spaced 8dp apart stay razor-crisp and never fuse into a warped metaball peanut, while
+    // the draggable bottom prism lens owns its own optical crystal layer (`prismSettings`).
     final pillsContent = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -2547,8 +2546,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
 
     final pills = GrassBagGlassBarLayer(
       tier: widget.glassTier,
-      blendAmount: 22.0,
-      settingsOverride: isLiquid ? prismSettings : null,
+      blendAmount: 0.0,
       child: pillsContent,
     );
 

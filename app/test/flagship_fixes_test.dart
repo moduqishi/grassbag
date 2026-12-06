@@ -455,10 +455,9 @@ void main() {
     testWidgets(
       'Model pill NEVER flashes 未连接 during ConnectionPhase.reconnecting & crystal-clear Liquid Glass optics contract holds',
       (tester) async {
-        // 1. Apple HIG iOS 26/27 single-pass paraxial Liquid Glass optical contract across Light & Dark:
-        //    Clear variant (floating chrome) stays airy & refractive with frost == 0 & subtle CA;
-        //    Regular variant (elevated composer/sheets) uses true single-pass frost + frostClamp (blur <= 0.8)
-        //    for WCAG AA/AAA readability with 33% fewer full-screen GPU passes!
+        // 1. Apple HIG iOS 26/27 zero-ghosting paraxial Liquid Glass optical contract across Light & Dark:
+        //    Clear variant (floating chrome) stays airy & transparent; Regular variant (elevated/sheets)
+        //    uses true smooth blur + frost + deep tint for WCAG AA/AAA readability without ghosting!
         for (final brightness in [Brightness.light, Brightness.dark]) {
           final tok = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
           final surf = GrassBagGlassConfig.surfaceSettings(tok, GrassBagGlassTier.liquid);
@@ -466,22 +465,22 @@ void main() {
           final sheet = GrassBagGlassConfig.sheetSettings(tok, GrassBagGlassTier.liquid);
           final prism = GrassBagGlassConfig.prismLensSettings(tok, GrassBagGlassTier.liquid);
           expect(surf.lensModel, GlassLensModel.paraxial);
-          expect(surf.saturation, inInclusiveRange(1.20, 1.75));
-          expect(surf.thickness, inInclusiveRange(22.0, 32.0));
-          expect(surf.refractiveIndex, inInclusiveRange(1.20, 1.28));
-          expect(surf.chromaticAberration, inInclusiveRange(0.01, 0.03));
+          expect(surf.saturation, inInclusiveRange(1.05, 1.25));
+          expect(surf.thickness, inInclusiveRange(15.0, 24.0));
+          expect(surf.refractiveIndex, inInclusiveRange(1.16, 1.28));
+          expect(surf.chromaticAberration, 0.0); // Zero RGB triple-ghosting at default strength!
           expect(surf.blur, inInclusiveRange(3.0, 5.5));
           expect(surf.frost, 0.0);
-          expect(surf.glassColor.a, lessThanOrEqualTo(brightness == Brightness.dark ? 0.40 : 0.30));
-          expect(elev.frost, greaterThanOrEqualTo(12.0));
-          expect(elev.blur, lessThanOrEqualTo(0.8));
-          expect(elev.frostClamp.abs(), greaterThan(0.2));
+          expect(surf.glassColor.a, lessThanOrEqualTo(brightness == Brightness.dark ? 0.40 : 0.28));
+          expect(elev.frost, greaterThanOrEqualTo(10.0));
+          expect(elev.blur, greaterThanOrEqualTo(8.5));
+          expect(elev.frostClamp, 0.0);
           expect(elev.glassColor.a, greaterThan(surf.glassColor.a));
-          expect(sheet.blur, lessThanOrEqualTo(0.8));
-          expect(sheet.frost, greaterThanOrEqualTo(14.0));
-          expect(sheet.frostClamp.abs(), greaterThan(0.2));
-          expect(sheet.thickness, inInclusiveRange(24.0, 34.0));
-          expect(sheet.glassColor.a, greaterThanOrEqualTo(0.60));
+          expect(sheet.blur, greaterThanOrEqualTo(12.0));
+          expect(sheet.frost, greaterThanOrEqualTo(12.0));
+          expect(sheet.frostClamp, 0.0);
+          expect(sheet.thickness, inInclusiveRange(18.0, 26.0));
+          expect(sheet.glassColor.a, greaterThanOrEqualTo(0.72));
           expect(prism.blur, lessThanOrEqualTo(2.5));
           expect(prism.refractiveIndex, greaterThanOrEqualTo(1.20));
         }

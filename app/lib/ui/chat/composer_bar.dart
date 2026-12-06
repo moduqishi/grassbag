@@ -488,7 +488,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   int? _dismissedTokenStart;
   String? _dismissedTrigger;
   final ValueNotifier<int> _activeSuggestionIdxNotifier = ValueNotifier<int>(0);
-  final ValueNotifier<bool> _composerFocusedNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<double> _composerDragY = ValueNotifier<double>(0.0);
   final ScrollController _inputScrollCtrl = ScrollController();
   final UndoHistoryController _undoCtrl = UndoHistoryController();
@@ -841,7 +840,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     super.initState();
     _plusOpen = widget.plusOpenNotifier?.value ?? false;
     _hasText = widget.controller.text.trim().isNotEmpty;
-    _composerFocusedNotifier.value = widget.focusNode.hasFocus;
     widget.controller.addListener(_onTextChanged);
     widget.focusNode.addListener(_onFocusChanged);
     widget.plusOpenNotifier?.addListener(_onExternalPlusChanged);
@@ -863,7 +861,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     if (oldWidget.focusNode != widget.focusNode) {
       oldWidget.focusNode.removeListener(_onFocusChanged);
       widget.focusNode.addListener(_onFocusChanged);
-      _composerFocusedNotifier.value = widget.focusNode.hasFocus;
     }
     if (oldWidget.plusOpenNotifier != widget.plusOpenNotifier) {
       oldWidget.plusOpenNotifier?.removeListener(_onExternalPlusChanged);
@@ -891,7 +888,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     widget.editingContextNotifier?.removeListener(_onEditingContextChanged);
     _suggestionTickNotifier.dispose();
     _activeSuggestionIdxNotifier.dispose();
-    _composerFocusedNotifier.dispose();
     _composerDragY.dispose();
     _suggestionScrollCtrl.dispose();
     _inputScrollCtrl.dispose();
@@ -2315,11 +2311,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   }
 
   void _onFocusChanged() {
-    final hasFocus = widget.focusNode.hasFocus;
-    if (_composerFocusedNotifier.value != hasFocus) {
-      _composerFocusedNotifier.value = hasFocus;
-    }
-    if (hasFocus) {
+    if (widget.focusNode.hasFocus) {
       if (_plusOpen) _setPlusOpen(false);
     } else {
       _flushDraftSync();
@@ -4624,18 +4616,17 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       child: c,
                                     ),
                                   ),
-                                  child: Stack(
-                                    children: [
-                                      GrassBagGlass(
-                                        key: const ValueKey('composer-pill'),
-                                        tier: state.glassTier,
-                                        borderRadius: 28,
-                                        elevated: true,
-                                        // Full iOS 27 3D paraxial bevel refraction + single-pass frost!
-                                        useCardQuality: false,
-                                        interactiveGlow: false,
-                                        padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
-                                      child: Column(
+                                  child: GrassBagGlass(
+                                    key: const ValueKey('composer-pill'),
+                                    tier: state.glassTier,
+                                    borderRadius: 28,
+                                    elevated: true,
+                                    // Smooth calibrated Regular Liquid Glass over scrolling chat & moving IME:
+                                    // crystal clear readability without sharp-text ghosting or scanlines!
+                                    useCardQuality: true,
+                                    interactiveGlow: false,
+                                    padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                                    child: Column(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     GrassBagSmoothDisclosure(
@@ -6065,6 +6056,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                               // (ZERO nested wireframe rings — rotates 45° into accented '×' when open!
                               // Long-press lifts orb & opens one-thumb iOS Liquid Glass quick-action menu!)
                               () {
+                                final effectiveTier =
+                                    resolveEffectiveGlassTier(context, state.glassTier);
+                                final isSolid = effectiveTier == GrassBagGlassTier.solid;
                                 Widget buildPlusVisual() {
                                   final plusIcon = AnimatedRotation(
                                     turns: _plusOpen ? 0.125 : 0.0,
@@ -6079,16 +6073,30 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       color: _plusOpen ? t.primary : t.text2,
                                     ),
                                   );
-                                  return GrassBagFresnelGlassSurface(
-                                    isCircle: true,
-                                    innerWell: true,
-                                    interactive: true,
+                                  return AnimatedContainer(
+                                    duration: GrassBagMotion.duration(
+                                      context,
+                                      const Duration(milliseconds: 220),
+                                    ),
+                                    curve: Curves.easeOutCubic,
                                     width: 36,
                                     height: 36,
-                                    tintColor: _plusOpen
-                                        ? t.primary.withValues(alpha: t.isDark ? 0.26 : 0.16)
-                                        : null,
-                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      color: _plusOpen
+                                          ? t.primary.withValues(alpha: t.isDark ? 0.26 : 0.16)
+                                          : (t.isDark
+                                              ? Colors.white.withValues(alpha: 0.10)
+                                              : Colors.black.withValues(alpha: 0.055)),
+                                      shape: BoxShape.circle,
+                                      border: isSolid
+                                          ? Border.all(
+                                              color: _plusOpen
+                                                  ? t.primary.withValues(alpha: t.isDark ? 0.42 : 0.28)
+                                                  : t.sep,
+                                              width: 0.65,
+                                            )
+                                          : null,
+                                    ),
                                     child: plusIcon,
                                   );
                                 }
@@ -6105,10 +6113,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     key: const ValueKey('composer-plus-btn'),
                                     onTap: _togglePlus,
                                     pressedScale: 0.88,
-                                    borderRadius: 999,
-                                    minHitWidth: 38,
-                                    minHitHeight: 44,
-                                    enablePointerGlow: true,
+                                    enablePointerGlow: false,
                                     haptic: true,
                                     child: buildPlusVisual(),
                                   ),
@@ -6123,7 +6128,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   ),
                                 );
                               }(),
-                              const SizedBox(width: 4),
+                              const SizedBox(width: 7),
 
                               // Concentric Model & Effort Pill (`height: 36`, `radius: 18 = 28 - 10`)
                               // Short tap opens full Model Sheet; Long-press lifts pill & blooms
@@ -6215,20 +6220,26 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                               onOpenModelSettings: widget.onOpenModelSettings,
                                             );
                                       }
+                                      final effectiveTier =
+                                          resolveEffectiveGlassTier(context, state.glassTier);
+                                      final isSolid = effectiveTier == GrassBagGlassTier.solid;
                                       final showEffortChip = effortBadge != null &&
                                           !veryTightRow &&
                                           !(tightRow && hasExtraStreamActions);
                                       Widget buildModelPillVisual() {
-                                        return GrassBagFresnelGlassSurface(
-                                          isPill: true,
-                                          innerWell: true,
-                                          interactive: true,
+                                        return Container(
                                           height: 36,
-                                          padding: EdgeInsets.only(
-                                            left: tightRow ? 9 : 11,
-                                            right: showEffortChip ? 6 : (tightRow ? 9 : 11),
+                                          padding: EdgeInsets.symmetric(horizontal: tightRow ? 9 : 11),
+                                          decoration: ShapeDecoration(
+                                            color: t.isDark
+                                                ? Colors.white.withValues(alpha: 0.09)
+                                                : Colors.black.withValues(alpha: 0.055),
+                                            shape: StadiumBorder(
+                                              side: isSolid
+                                                  ? BorderSide(color: t.sep, width: 0.65)
+                                                  : BorderSide.none,
+                                            ),
                                           ),
-                                          alignment: Alignment.center,
                                           child: Row(
                                             mainAxisSize: MainAxisSize.min,
                                             children: [
@@ -6248,15 +6259,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                 ),
                                               ),
                                               if (showEffortChip) ...[
-                                                const SizedBox(width: 6),
-                                                Container(
-                                                  width: 0.6,
-                                                  height: 16,
-                                                  color: t.isDark
-                                                      ? Colors.white.withValues(alpha: 0.14)
-                                                      : t.sep,
-                                                ),
-                                                const SizedBox(width: 4),
+                                                const SizedBox(width: 5),
                                                 Semantics(
                                                   button: state.canCycleEffort,
                                                   label: '思考深度：$effortBadge',
@@ -6289,66 +6292,60 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                     onHorizontalDragCancel: state.canCycleEffort
                                                         ? () => _effortScrubAccum = 0.0
                                                         : null,
-                                                    child: SizedBox(
-                                                      height: 36,
-                                                      child: Center(
-                                                        child: GrassBagFresnelGlassSurface(
-                                                          isPill: true,
-                                                          innerWell: true,
-                                                          tintColor: t.primarySoft,
-                                                          height: 26,
-                                                          padding: const EdgeInsets.symmetric(
-                                                            horizontal: 8,
+                                                    child: GrassBagFresnelGlassSurface(
+                                                      isPill: true,
+                                                      innerWell: true,
+                                                      tintColor: t.primarySoft,
+                                                      padding: const EdgeInsets.symmetric(
+                                                        horizontal: 7.5,
+                                                        vertical: 4,
+                                                      ),
+                                                      child: AnimatedSwitcher(
+                                                        duration: GrassBagMotion.duration(
+                                                          context,
+                                                          const Duration(milliseconds: 200),
+                                                        ),
+                                                        switchInCurve:
+                                                            GrassBagMotion.nonOverlappingInCurve,
+                                                        switchOutCurve:
+                                                            GrassBagMotion.nonOverlappingOutCurve,
+                                                        transitionBuilder: (child, anim) =>
+                                                            FadeTransition(
+                                                          opacity: anim,
+                                                          child: ScaleTransition(
+                                                            scale: Tween<double>(
+                                                              begin: 0.88,
+                                                              end: 1.0,
+                                                            ).animate(anim),
+                                                            child: child,
                                                           ),
-                                                          alignment: Alignment.center,
-                                                          child: AnimatedSwitcher(
-                                                            duration: GrassBagMotion.duration(
-                                                              context,
-                                                              const Duration(milliseconds: 200),
-                                                            ),
-                                                            switchInCurve:
-                                                                GrassBagMotion.nonOverlappingInCurve,
-                                                            switchOutCurve:
-                                                                GrassBagMotion.nonOverlappingOutCurve,
-                                                            transitionBuilder: (child, anim) =>
-                                                                FadeTransition(
-                                                              opacity: anim,
-                                                              child: ScaleTransition(
-                                                                scale: Tween<double>(
-                                                                  begin: 0.88,
-                                                                  end: 1.0,
-                                                                ).animate(anim),
-                                                                child: child,
+                                                        ),
+                                                        child: Row(
+                                                          key: ValueKey(
+                                                            'effort:$effortBadge:${state.activeEffortDepth}',
+                                                          ),
+                                                          mainAxisSize: MainAxisSize.min,
+                                                          children: [
+                                                            if (state.activeEffortDepth >= 0 &&
+                                                                !tightRow) ...[
+                                                              GrassBagEffortDepthBars(
+                                                                level: state.activeEffortDepth,
+                                                                activeColor: t.primary,
+                                                                inactiveColor: t.primary
+                                                                    .withValues(alpha: 0.24),
+                                                                compact: true,
+                                                              ),
+                                                              const SizedBox(width: 4),
+                                                            ],
+                                                            Text(
+                                                              effortBadge!,
+                                                              style: TextStyle(
+                                                                fontSize: 11.0,
+                                                                fontWeight: FontWeight.w600,
+                                                                color: t.primary,
                                                               ),
                                                             ),
-                                                            child: Row(
-                                                              key: ValueKey(
-                                                                'effort:$effortBadge:${state.activeEffortDepth}',
-                                                              ),
-                                                              mainAxisSize: MainAxisSize.min,
-                                                              children: [
-                                                                if (state.activeEffortDepth >= 0 &&
-                                                                    !tightRow) ...[
-                                                                  GrassBagEffortDepthBars(
-                                                                    level: state.activeEffortDepth,
-                                                                    activeColor: t.primary,
-                                                                    inactiveColor: t.primary
-                                                                        .withValues(alpha: 0.24),
-                                                                    compact: true,
-                                                                  ),
-                                                                  const SizedBox(width: 4),
-                                                                ],
-                                                                Text(
-                                                                  effortBadge!,
-                                                                  style: TextStyle(
-                                                                    fontSize: 11.0,
-                                                                    fontWeight: FontWeight.w600,
-                                                                    color: t.primary,
-                                                                  ),
-                                                                ),
-                                                              ],
-                                                            ),
-                                                          ),
+                                                          ],
                                                         ),
                                                       ),
                                                     ),
@@ -6384,10 +6381,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                               pillTap();
                                             },
                                             pressedScale: 0.94,
-                                            borderRadius: 999,
-                                            minHitWidth: 0,
-                                            minHitHeight: 44,
-                                            enablePointerGlow: true,
+                                            enablePointerGlow: false,
                                             haptic: true,
                                             child: buildModelPillVisual(),
                                           ),
@@ -6419,10 +6413,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     message: state.isStopping ? '正在停止生成…' : '停止当前生成',
                                     child: GrassBagSpringTap(
                                       enabled: !state.isStopping,
-                                      enablePointerGlow: true,
-                                      borderRadius: 999,
-                                      minHitWidth: 38,
-                                      minHitHeight: 44,
+                                      enablePointerGlow: false,
                                       onTap: () {
                                         if (state.isStopping) return;
                                         HapticFeedback.lightImpact();
@@ -6479,10 +6470,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                           _setStreamModeDeckOpen(!_streamModeDeckOpen);
                                         },
                                         pressedScale: 0.94,
-                                        borderRadius: 999,
-                                        minHitWidth: 0,
-                                        minHitHeight: 44,
-                                        enablePointerGlow: true,
+                                        enablePointerGlow: false,
                                         haptic: true,
                                         child: GrassBagFresnelGlassSurface(
                                           isPill: true,
@@ -6493,43 +6481,45 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                               : t.primarySoft,
                                           height: 36,
                                           padding: EdgeInsets.symmetric(horizontal: tightRow ? 9 : 11),
-                                          alignment: Alignment.center,
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              if (!tightRow) ...[
-                                                Icon(
-                                                  state.busyEnterMode == 'steer'
-                                                      ? CupertinoIcons.arrow_turn_down_right
-                                                      : CupertinoIcons.text_append,
-                                                  size: 11.5,
-                                                  color: t.primary,
+                                          child: Center(
+                                            widthFactor: 1.0,
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                if (!tightRow) ...[
+                                                  Icon(
+                                                    state.busyEnterMode == 'steer'
+                                                        ? CupertinoIcons.arrow_turn_down_right
+                                                        : CupertinoIcons.text_append,
+                                                    size: 11.5,
+                                                    color: t.primary,
+                                                  ),
+                                                  const SizedBox(width: 4),
+                                                ],
+                                                Text(
+                                                  state.busyEnterMode == 'steer' ? '插话' : '排队',
+                                                  style: TextStyle(
+                                                    fontSize: 12,
+                                                    fontWeight: FontWeight.w600,
+                                                    color: t.primary,
+                                                  ),
                                                 ),
-                                                const SizedBox(width: 4),
+                                                const SizedBox(width: 3),
+                                                AnimatedRotation(
+                                                  turns: _streamModeDeckOpen ? 0.5 : 0.0,
+                                                  duration: GrassBagMotion.duration(
+                                                    context,
+                                                    const Duration(milliseconds: 180),
+                                                  ),
+                                                  curve: Curves.easeOutCubic,
+                                                  child: Icon(
+                                                    CupertinoIcons.chevron_up,
+                                                    size: 10.5,
+                                                    color: t.primary,
+                                                  ),
+                                                ),
                                               ],
-                                              Text(
-                                                state.busyEnterMode == 'steer' ? '插话' : '排队',
-                                                style: TextStyle(
-                                                  fontSize: 12,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: t.primary,
-                                                ),
-                                              ),
-                                              const SizedBox(width: 3),
-                                              AnimatedRotation(
-                                                turns: _streamModeDeckOpen ? 0.5 : 0.0,
-                                                duration: GrassBagMotion.duration(
-                                                  context,
-                                                  const Duration(milliseconds: 180),
-                                                ),
-                                                curve: Curves.easeOutCubic,
-                                                child: Icon(
-                                                  CupertinoIcons.chevron_up,
-                                                  size: 10.5,
-                                                  color: t.primary,
-                                                ),
-                                              ),
-                                            ],
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -6733,10 +6723,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     child: GrassBagSpringTap(
                                       key: const ValueKey('composer-action-btn'),
                                       enabled: orbEnabled,
-                                      enablePointerGlow: true,
-                                      borderRadius: 999,
-                                      minHitWidth: 38,
-                                      minHitHeight: 44,
+                                      enablePointerGlow: false,
                                       pressedScale: orbInteractive ? 0.88 : 1.0,
                                       onTap: handleOrbTap,
                                       child: buildActionOrbVisual(),
@@ -6752,59 +6739,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         ],
                       ),
                     ),
-                                    // Zero-rebake concentric focus rim & ambient top-arc accent sheen overlay!
-                                    Positioned.fill(
-                                      child: IgnorePointer(
-                                        child: ValueListenableBuilder<bool>(
-                                          valueListenable: _composerFocusedNotifier,
-                                          builder: (ctx, focused, _) {
-                                            final showRim = focused || state.isStreaming;
-                                            return AnimatedContainer(
-                                              duration: GrassBagMotion.duration(
-                                                ctx,
-                                                const Duration(milliseconds: 210),
-                                              ),
-                                              curve: Curves.easeOutCubic,
-                                              decoration: ShapeDecoration(
-                                                gradient: showRim
-                                                    ? LinearGradient(
-                                                        begin: Alignment.topCenter,
-                                                        end: Alignment.bottomCenter,
-                                                        stops: const [0.0, 0.24, 1.0],
-                                                        colors: [
-                                                          t.primary.withValues(
-                                                            alpha: focused
-                                                                ? (t.isDark ? 0.11 : 0.07)
-                                                                : (t.isDark ? 0.07 : 0.045),
-                                                          ),
-                                                          t.primary.withValues(alpha: 0.0),
-                                                          Colors.transparent,
-                                                        ],
-                                                      )
-                                                    : null,
-                                                shape: RoundedSuperellipseBorder(
-                                                  borderRadius: BorderRadius.circular(28),
-                                                  side: BorderSide(
-                                                    color: focused
-                                                        ? t.primary.withValues(
-                                                            alpha: t.isDark ? 0.36 : 0.24,
-                                                          )
-                                                        : (state.isStreaming
-                                                            ? t.primary.withValues(
-                                                                alpha: t.isDark ? 0.22 : 0.14,
-                                                              )
-                                                            : Colors.transparent),
-                                                    width: 1.0,
-                                                  ),
-                                                ),
-                                              ),
-                                            );
-                                          },
-                                        ),
-                                      ),
-                                    ),
-                                    ],
-                                  ),
                                 ),
                               ),
                   ),
@@ -8900,10 +8834,7 @@ class _ComposerContextRingButton extends ConsumerWidget {
                 showContextSheet(context, ref);
               },
               pressedScale: 0.88,
-              borderRadius: 999,
-              minHitWidth: 38,
-              minHitHeight: 44,
-              enablePointerGlow: true,
+              enablePointerGlow: false,
               haptic: true,
               child: buildRingVisual(),
             ),

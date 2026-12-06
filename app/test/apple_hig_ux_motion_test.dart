@@ -7,6 +7,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/chat/chat_empty_state.dart';
+import 'package:grassbag/ui/chat/composer_bar.dart';
 import 'package:grassbag/ui/common/grassbag_sheets.dart';
 import 'package:grassbag/ui/features/plugin_detail_page.dart';
 import 'package:grassbag/ui/onboarding/onboarding_page.dart';
@@ -548,41 +550,182 @@ void main() {
   });
 
   group('Liquid Glass Optics & Deep UX Polish Regression Suite', () {
-    test('Single-pass Liquid Glass invariants eliminate double full-screen blur & revive CA', () {
+    test('Zero-ghosting Liquid Glass invariants prevent sharp-text bleed & sibling pill melting', () {
       for (final brightness in [Brightness.light, Brightness.dark]) {
         final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
 
-        // .clear floating nav chrome: frost == 0 so chromaticAberration actually executes in GLSL!
+        // Floating nav chrome: crisp bokeh, zero default CA ghosting, calm thickness
         final nav = GrassBagGlassConfig.navBarSettings(
           tokens,
           GrassBagGlassTier.liquid,
           opticalStrength: 0.5,
         );
-        expect(nav.frost, equals(0.0));
-        expect(nav.chromaticAberration, greaterThan(0.0));
-        expect(nav.refractiveIndex, greaterThanOrEqualTo(1.20));
+        expect(nav.blur, inInclusiveRange(5.0, 7.0));
+        expect(nav.chromaticAberration, 0.0);
+        expect(nav.frostClamp, 0.0);
+        expect(nav.refractiveIndex, greaterThanOrEqualTo(1.19));
 
-        // .regular elevated chrome & sheets: single-pass ghost+cloud frost (blur <= 0.8, frost > 0, frostClamp != 0)
+        // Elevated chrome & sheets: real smooth blur + frost, zero frostClamp slab clipping
         final elevated = GrassBagGlassConfig.surfaceSettings(
           tokens,
           GrassBagGlassTier.liquid,
           elevated: true,
           opticalStrength: 0.5,
         );
-        expect(elevated.blur, lessThanOrEqualTo(0.8));
+        expect(elevated.blur, greaterThanOrEqualTo(9.0));
         expect(elevated.frost, greaterThanOrEqualTo(12.0));
-        expect(elevated.frostClamp.abs(), greaterThan(0.2));
+        expect(elevated.frostClamp, 0.0);
 
         final sheet = GrassBagGlassConfig.sheetSettings(
           tokens,
           GrassBagGlassTier.liquid,
           opticalStrength: 0.5,
         );
-        expect(sheet.blur, lessThanOrEqualTo(0.8));
+        expect(sheet.blur, greaterThanOrEqualTo(13.0));
         expect(sheet.frost, greaterThanOrEqualTo(14.0));
-        expect(sheet.frostClamp.abs(), greaterThan(0.2));
+        expect(sheet.frostClamp, 0.0);
       }
+
+      // Default shared glass bar keeps blendAmount == 0.0 so adjacent 8–10dp pills stay razor-crisp
+      const bar = GrassBagGlassBarLayer(
+        tier: GrassBagGlassTier.liquid,
+        child: SizedBox.shrink(),
+      );
+      expect(bar.blendAmount, 0.0);
     });
+
+    testWidgets(
+      'Home ChatEmptyState keeps 2x2 starter grid & compact workspace capsule on 360dp phones',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final ctrl = container.read(appProvider.notifier);
+        ctrl.state = ctrl.state.copyWith(
+          glassTier: GrassBagGlassTier.solid,
+          connectionPhase: ConnectionPhase.connected,
+          activeWorkspace: 'demo',
+          workspaces: const [
+            WorkspaceItem(id: 'demo', name: 'demo', path: '/workspace/demo'),
+          ],
+          activeModelProvider: 'deepseek-official',
+          activeModelId: 'deepseek-chat',
+          modelName: 'DeepSeek Chat',
+          modelShort: 'DeepSeek Chat',
+          modelGroups: const [
+            ModelCatalogGroup(
+              id: 'deepseek-official',
+              name: 'DeepSeek',
+              routable: true,
+              models: [
+                ModelCatalogEntry(
+                  id: 'deepseek-chat',
+                  name: 'DeepSeek Chat',
+                  providerId: 'deepseek-official',
+                  providerName: 'DeepSeek',
+                ),
+              ],
+            ),
+          ],
+        );
+
+        await tester.pumpWidget(
+          _wrapHigApp(
+            Scaffold(
+              body: SingleChildScrollView(
+                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+                child: ChatEmptyState(onSuggestionTap: (_) {}),
+              ),
+            ),
+            container: container,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Workspace capsule must tightly hug its content instead of stretching across the 360dp phone!
+        final wsPill = find.ancestor(
+          of: find.textContaining('在「demo」中'),
+          matching: find.byType(GrassBagFresnelGlassSurface),
+        );
+        expect(wsPill, findsOneWidget);
+        final wsRect = tester.getRect(wsPill);
+        expect(wsRect.width, lessThan(220.0));
+        expect(wsRect.height, closeTo(38.0, 2.0));
+
+        // 2x2 starter cards must stay 2 columns side-by-side on 360dp phones (inner width 320dp >= 300dp)!
+        final card0 = tester.getRect(find.text('看看工作区'));
+        final card1 = tester.getRect(find.text('跑一遍测试'));
+        expect((card0.center.dy - card1.center.dy).abs(), lessThan(4.0));
+        expect(card1.left, greaterThan(card0.right));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'Composer model pill hugs its label & effort chip instead of stretching full bar width',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(390, 844));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final ctrl = container.read(appProvider.notifier);
+        ctrl.state = ctrl.state.copyWith(
+          glassTier: GrassBagGlassTier.solid,
+          connectionPhase: ConnectionPhase.connected,
+          activeWorkspace: 'demo',
+          activeModelProvider: 'deepseek-official',
+          activeModelId: 'deepseek-r1',
+          modelName: 'DeepSeek R1',
+          modelShort: 'DeepSeek R1',
+          modelEffort: '高',
+          modelGroups: const [
+            ModelCatalogGroup(
+              id: 'deepseek-official',
+              name: 'DeepSeek',
+              routable: true,
+              models: [
+                ModelCatalogEntry(
+                  id: 'deepseek-r1',
+                  name: 'DeepSeek R1',
+                  providerId: 'deepseek-official',
+                  providerName: 'DeepSeek',
+                ),
+              ],
+            ),
+          ],
+        );
+
+        final textCtrl = TextEditingController();
+        final focusNode = FocusNode();
+        addTearDown(textCtrl.dispose);
+        addTearDown(focusNode.dispose);
+
+        await tester.pumpWidget(
+          _wrapHigApp(
+            Scaffold(
+              body: Align(
+                alignment: Alignment.bottomCenter,
+                child: ChatComposerDock(
+                  controller: textCtrl,
+                  focusNode: focusNode,
+                  onOpenTerminal: () {},
+                ),
+              ),
+            ),
+            container: container,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final pillRect = tester.getRect(find.byKey(const ValueKey('composer-model-pill')));
+        expect(pillRect.width, lessThan(240.0));
+        expect(pillRect.height, closeTo(36.0, 2.0));
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets('GrassBagGlass keeps constant tree depth across materialize 0.0 -> 1.0 (zero remount)', (tester) async {
       var initCount = 0;

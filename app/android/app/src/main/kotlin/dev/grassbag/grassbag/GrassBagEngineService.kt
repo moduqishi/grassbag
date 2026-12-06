@@ -215,8 +215,9 @@ class GrassBagEngineService : Service() {
         val releaseWakeLock = intent.getBooleanExtra(KEY_RELEASE_WAKELOCK, false)
         val nativeGraceLock = intent.getBooleanExtra(KEY_NATIVE_GRACE_LOCK, false)
         val forceReleaseWakeLock = intent.getBooleanExtra(KEY_FORCE_RELEASE_WAKELOCK, false)
+        val requireForeground = intent.getBooleanExtra(KEY_REQUIRE_FOREGROUND, false)
 
-        val needsForegroundCall = !serviceActive.get() ||
+        val needsForegroundCall = requireForeground || !serviceActive.get() ||
             (action != ACTION_STOP && (heading != lastHeading || detail != lastDetail))
 
         val started = if (needsForegroundCall) {
@@ -327,6 +328,7 @@ class GrassBagEngineService : Service() {
         private const val KEY_RELEASE_WAKELOCK = "release_wakelock"
         private const val KEY_NATIVE_GRACE_LOCK = "native_grace_lock"
         private const val KEY_FORCE_RELEASE_WAKELOCK = "force_release_wakelock"
+        private const val KEY_REQUIRE_FOREGROUND = "require_foreground"
         private const val KEY_GEN = "gen"
         private const val ACTION_STOP = "dev.grassbag.grassbag.ACTION_STOP_ENGINE_SVC"
         private const val NATIVE_RENEW_INTERVAL_MS = 4 * 60 * 1000L
@@ -419,11 +421,11 @@ class GrassBagEngineService : Service() {
 
         private fun isProcessForeground(ctx: Context): Boolean {
             return runCatching {
-                val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+                val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
                 val myPid = android.os.Process.myPid()
-                val proc = am.runningAppProcesses?.firstOrNull { it.pid == myPid } ?: return false
-                proc.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
-            }.getOrDefault(false)
+                val proc = am.runningAppProcesses?.firstOrNull { it.pid == myPid } ?: return true
+                proc.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+            }.getOrDefault(true)
         }
 
         private fun canStartForegroundServiceFromBackground(ctx: Context): Boolean {
@@ -499,6 +501,7 @@ class GrassBagEngineService : Service() {
                 }
                 val gen = intentGen.incrementAndGet()
                 pendingStop.set(false)
+                val useFgsStart = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (!serviceActive.get() || !fg)
                 val svcIntent = Intent(ctx, GrassBagEngineService::class.java).apply {
                     putExtra(KEY_GEN, gen)
                     putExtra(KEY_HEADING, heading)
@@ -508,10 +511,11 @@ class GrassBagEngineService : Service() {
                     putExtra(KEY_RELEASE_WAKELOCK, releaseWakeLock)
                     putExtra(KEY_NATIVE_GRACE_LOCK, nativeGraceLock)
                     putExtra(KEY_FORCE_RELEASE_WAKELOCK, forceReleaseWakeLock)
+                    putExtra(KEY_REQUIRE_FOREGROUND, useFgsStart)
                 }
                 startRequested.set(true)
                 runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (!serviceActive.get() || !fg)) {
+                    if (useFgsStart) {
                         ctx.startForegroundService(svcIntent)
                     } else {
                         ctx.startService(svcIntent)

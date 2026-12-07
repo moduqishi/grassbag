@@ -119,59 +119,63 @@ class SduiNodeRenderer extends StatelessWidget {
   Widget _buildRow(BuildContext context) {
     final gap = _parseFiniteDouble(node['gap'], fallback: 10.0).clamp(0.0, 64.0).toDouble();
     final items = _children();
-    if (items.length >= 3) {
-      return LayoutBuilder(
-        builder: (ctx, box) {
-          if (box.maxWidth.isFinite && box.maxWidth < 480) {
-            final colW = (box.maxWidth - gap) / 2;
-            return Wrap(
-              spacing: gap,
-              runSpacing: gap,
-              children: [
-                for (final item in items)
-                  SizedBox(
-                    width: colW,
-                    child: SduiNodeRenderer(
-                      node: item,
-                      tier: tier,
-                      onAction: onAction,
-                      onCopied: onCopied,
-                      depth: depth + 1,
-                    ),
-                  ),
-              ],
-            );
-          }
-          final equalHeightCards = items.every((c) {
-            final type = c['type']?.toString();
-            return type == 'metric' || type == 'card' || type == 'section';
-          });
-          final row = Row(
-            crossAxisAlignment: equalHeightCards ? CrossAxisAlignment.stretch : CrossAxisAlignment.start,
-            children: [
-              for (var i = 0; i < items.length; i++) ...[
-                if (i > 0) SizedBox(width: gap),
-                Expanded(
-                  child: SduiNodeRenderer(
-                    node: items[i],
-                    tier: tier,
-                    onAction: onAction,
-                    onCopied: onCopied,
-                    depth: depth + 1,
-                  ),
-                ),
-              ],
-            ],
-          );
-          return equalHeightCards ? IntrinsicHeight(child: row) : row;
-        },
-      );
-    }
     final equalHeightCards = items.length >= 2 &&
         items.every((c) {
           final type = c['type']?.toString();
           return type == 'metric' || type == 'card' || type == 'section';
         });
+    if (items.length >= 3 && MediaQuery.sizeOf(context).width < 480) {
+      // Paired rows (no LayoutBuilder, safe inside IntrinsicHeight!) with an odd trailing card
+      // spanning full width so narrow screens never show ragged or orphan half-width cards.
+      final rows = <Widget>[];
+      for (var i = 0; i < items.length; i += 2) {
+        if (i > 0) rows.add(SizedBox(height: gap));
+        final hasSecond = i + 1 < items.length;
+        if (!hasSecond) {
+          rows.add(
+            SduiNodeRenderer(
+              node: items[i],
+              tier: tier,
+              onAction: onAction,
+              onCopied: onCopied,
+              depth: depth + 1,
+            ),
+          );
+        } else {
+          final pairRow = Row(
+            crossAxisAlignment:
+                equalHeightCards ? CrossAxisAlignment.stretch : CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: SduiNodeRenderer(
+                  node: items[i],
+                  tier: tier,
+                  onAction: onAction,
+                  onCopied: onCopied,
+                  depth: depth + 1,
+                ),
+              ),
+              SizedBox(width: gap),
+              Expanded(
+                child: SduiNodeRenderer(
+                  node: items[i + 1],
+                  tier: tier,
+                  onAction: onAction,
+                  onCopied: onCopied,
+                  depth: depth + 1,
+                ),
+              ),
+            ],
+          );
+          rows.add(equalHeightCards ? IntrinsicHeight(child: pairRow) : pairRow);
+        }
+      }
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: rows,
+      );
+    }
     final row = Row(
       crossAxisAlignment: equalHeightCards ? CrossAxisAlignment.stretch : CrossAxisAlignment.start,
       children: [

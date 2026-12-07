@@ -1281,19 +1281,17 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                                 pressedScale: 0.94,
                                 enablePointerGlow: false,
                                 haptic: true,
-                                child: GrassBagHitTarget(
-                                  child: GrassBagFresnelGlassSurface(
-                                    isPill: true,
-                                    innerWell: true,
-                                    padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
-                                    child: Text(
-                                      '先进入主页（后台继续启动）',
-                                      style: TextStyle(
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.w500,
-                                        letterSpacing: 0.3,
-                                        color: t.text2,
-                                      ),
+                                child: GrassBagFresnelGlassSurface(
+                                  isPill: true,
+                                  innerWell: true,
+                                  padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
+                                  child: Text(
+                                    '先进入主页（后台继续启动）',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w500,
+                                      letterSpacing: 0.3,
+                                      color: t.text2,
                                     ),
                                   ),
                                 ),

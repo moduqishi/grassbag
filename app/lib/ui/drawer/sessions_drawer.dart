@@ -724,17 +724,13 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                       pressedScale: 0.88,
                       enablePointerGlow: false,
                       haptic: true,
-                      child: GrassBagHitTarget(
-                        minWidth: 44,
-                        minHeight: 44,
-                        child: GrassBagFresnelGlassSurface(
-                          isCircle: true,
-                          innerWell: true,
-                          width: 32,
-                          height: 32,
-                          alignment: Alignment.center,
-                          child: Icon(CupertinoIcons.sidebar_left, size: 15.5, color: t.text2),
-                        ),
+                      child: GrassBagFresnelGlassSurface(
+                        isCircle: true,
+                        innerWell: true,
+                        width: 34,
+                        height: 34,
+                        alignment: Alignment.center,
+                        child: Icon(CupertinoIcons.sidebar_left, size: 15.5, color: t.text2),
                       ),
                     ),
                   ),
@@ -928,8 +924,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             : SessionGroupMode.workspace,
                       ),
                       child: SizedBox(
-                        width: 42,
-                        height: 40,
+                        width: 36,
+                        height: 36,
                         child: Center(
                           child: Icon(
                             state.sessionGroupMode == SessionGroupMode.workspace
@@ -963,8 +959,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         }
                       }),
                       child: SizedBox(
-                        width: 42,
-                        height: 40,
+                        width: 36,
+                        height: 36,
                         child: Center(
                           child: Icon(
                             _multiSelectMode
@@ -1569,8 +1565,10 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                           _collapsedGroupsVersion++;
                         }),
                         child: Padding(
-                          padding: const EdgeInsets.fromLTRB(8, 12, 6, 4),
-                          child: Row(
+                          padding: const EdgeInsets.fromLTRB(8, 10, 4, 4),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 34),
+                            child: Row(
                             children: [
                               AnimatedRotation(
                                 turns: item.collapsed ? 0.0 : 0.25,
@@ -1651,7 +1649,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 ),
                               ),
                               if (item.isWorkspace && item.groupKey != 'ungrouped') ...[
-                                const SizedBox(width: 6),
+                                const SizedBox(width: 4),
                                 Tooltip(
                                   message: '在「${item.title}」新建对话',
                                   child: GrassBagSpringTap(
@@ -1667,8 +1665,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                       widget.onCloseDrawer?.call();
                                     },
                                     child: SizedBox(
-                                      width: 40,
-                                      height: 40,
+                                      width: 34,
+                                      height: 34,
                                       child: Center(
                                         child: Icon(
                                           CupertinoIcons.plus,
@@ -1681,6 +1679,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 ),
                               ],
                             ],
+                          ),
                           ),
                         ),
                       );
@@ -2321,8 +2320,8 @@ class _SessionListRowState extends State<_SessionListRow> {
                                 widget.onMoreActions(anchor);
                               },
                               child: SizedBox(
-                                width: 40,
-                                height: 40,
+                                width: 34,
+                                height: 34,
                                 child: Center(
                                   child: Icon(
                                     CupertinoIcons.ellipsis,

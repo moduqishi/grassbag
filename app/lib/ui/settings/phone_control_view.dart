@@ -610,24 +610,23 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                       ],
                     ),
                   ),
+                  const SizedBox(width: 8),
                   GrassBagSpringTap(
                     enablePointerGlow: false,
                     haptic: true,
                     onTap: () => _showProtectedRulesSheet(context, slice.glassTier),
-                    child: GrassBagHitTarget(
-                      child: GrassBagFresnelGlassSurface(
-                        isPill: true,
-                        innerWell: true,
-                        interactive: true,
-                        tintColor: t.primarySoft,
-                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                        child: Text(
-                          '规则详情',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: t.primary,
-                          ),
+                    child: GrassBagFresnelGlassSurface(
+                      isPill: true,
+                      innerWell: true,
+                      interactive: true,
+                      tintColor: t.primarySoft,
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                      child: Text(
+                        '规则详情',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: t.primary,
                         ),
                       ),
                     ),

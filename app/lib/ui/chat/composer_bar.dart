@@ -3006,7 +3006,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         useOwnLayer: !inlineWithPills,
         height: showActivityPill ? (inlineWithPills ? 36 : 40) : size,
         padding: EdgeInsets.symmetric(
-          horizontal: showActivityPill ? 12.5 : (inlineWithPills ? 10.0 : 12.5),
+          horizontal: showActivityPill ? 12.5 : (inlineWithPills ? 9.5 : 12.5),
         ),
         onTap: () => widget.onScrollToBottom?.call(),
         child: AnimatedSize(
@@ -4204,11 +4204,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         child: Wrap(
                                         spacing: 8,
                                         runSpacing: 6,
+                                        crossAxisAlignment: WrapCrossAlignment.center,
                                         children: [
                                           if (showCompactNudgePill || state.isCompactingContext) ...[
                                             GrassBagGlassPillButton(
                                               tier: state.glassTier,
-                                              height: 36,
+                                              height: 34,
                                               useOwnLayer: false,
                                               padding: const EdgeInsets.symmetric(horizontal: 11),
                                               onTap: () {
@@ -4270,7 +4271,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                           if (showPlanPill) ...[
                                             GrassBagGlassPillButton(
                                               tier: state.glassTier,
-                                              height: 36,
+                                              height: 34,
                                               useOwnLayer: false,
                                               padding: const EdgeInsets.symmetric(horizontal: 12),
                                               onTap: () {
@@ -4643,10 +4644,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         borderRadius: 14,
                                         innerWell: true,
                                         tintColor: t.warnSoft,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 10,
-                                          vertical: 6,
-                                        ),
+                                        padding: const EdgeInsets.fromLTRB(10, 5, 4, 5),
                                         child: Row(
                                           children: [
                                             Icon(
@@ -4713,8 +4711,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                   enablePointerGlow: false,
                                                   onTap: ctrl.dismissOfflineUnsentNotice,
                                                   child: SizedBox(
-                                                    width: 40,
-                                                    height: 40,
+                                                    width: 28,
+                                                    height: 28,
                                                     child: Center(
                                                       child: Icon(
                                                         CupertinoIcons.xmark,
@@ -4813,10 +4811,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             borderRadius: 14,
                                             innerWell: true,
                                             tintColor: t.primarySoft,
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 10,
-                                              vertical: 6,
-                                            ),
+                                            padding: const EdgeInsets.fromLTRB(10, 5, 4, 5),
                                             child: Row(
                                               children: [
                                                 Icon(
@@ -4949,8 +4944,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                       enablePointerGlow: false,
                                                       haptic: true,
                                                       child: SizedBox(
-                                                        width: 40,
-                                                        height: 40,
+                                                        width: 32,
+                                                        height: 32,
                                                         child: Center(
                                                           child: Icon(
                                                             CupertinoIcons.xmark,
@@ -5046,8 +5041,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                   enablePointerGlow: false,
                                                   haptic: true,
                                                   child: SizedBox(
-                                                    width: 40,
-                                                    height: 40,
+                                                    width: 32,
+                                                    height: 32,
                                                     child: Center(
                                                       child: Icon(
                                                         CupertinoIcons.xmark,
@@ -5159,8 +5154,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                         haptic: true,
                                                         onTap: () => _removePickedReference(path),
                                                         child: SizedBox(
-                                                          width: 34,
-                                                          height: 34,
+                                                          width: 28,
+                                                          height: 28,
                                                           child: Center(
                                                             child: Icon(
                                                               CupertinoIcons.xmark,
@@ -5808,8 +5803,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                             ctrl.removeQueuedMessage(q.id),
                                                                           ),
                                                                           child: SizedBox(
-                                                                            width: 36,
-                                                                            height: 36,
+                                                                            width: 34,
+                                                                            height: 34,
                                                                             child: Center(
                                                                               child: Icon(
                                                                                 CupertinoIcons.xmark,
@@ -6047,7 +6042,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                               final hasExtraStreamActions =
                                   (state.isStreaming || state.isStopping) && hasText;
                               final veryTightRow = rowBox.maxWidth < 240;
-                              final tightRow = rowBox.maxWidth < (hasExtraStreamActions ? 416 : 368);
+                              final tightRow = rowBox.maxWidth < (hasExtraStreamActions ? 416 : 316);
                               final showInlineRing =
                                   !veryTightRow && !(tightRow && hasExtraStreamActions);
                               return Row(
@@ -6297,8 +6292,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                       innerWell: true,
                                                       tintColor: t.primarySoft,
                                                       padding: const EdgeInsets.symmetric(
-                                                        horizontal: 7.5,
-                                                        vertical: 4,
+                                                        horizontal: 6.5,
+                                                        vertical: 2.5,
                                                       ),
                                                       child: AnimatedSwitcher(
                                                         duration: GrassBagMotion.duration(
@@ -6340,7 +6335,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                             Text(
                                                               effortBadge!,
                                                               style: TextStyle(
-                                                                fontSize: 11.0,
+                                                                fontSize: 10.5,
                                                                 fontWeight: FontWeight.w600,
                                                                 color: t.primary,
                                                               ),
@@ -6390,7 +6385,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   }(),
                                 ),
                               ),
-                              const SizedBox(width: 4),
+                              const SizedBox(width: 6),
 
                               // Isolated RepaintBoundary Context Ring (smooth horizontal slot morph!)
                               _AnimatedToolbarSlot(
@@ -7266,7 +7261,7 @@ class _TakeoverPendingSwitcher extends StatelessWidget {
       isPill: true,
       innerWell: true,
       tintColor: tintColor,
-      padding: EdgeInsets.symmetric(horizontal: onCycle != null ? 5 : 8.5, vertical: 3),
+      padding: EdgeInsets.symmetric(horizontal: onCycle != null ? 4 : 8, vertical: 2.5),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -7277,7 +7272,7 @@ class _TakeoverPendingSwitcher extends StatelessWidget {
               haptic: true,
               onTap: () => onCycle!(-1),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
                 child: Icon(CupertinoIcons.chevron_left, size: 11, color: color),
               ),
             ),
@@ -7306,7 +7301,7 @@ class _TakeoverPendingSwitcher extends StatelessWidget {
               haptic: true,
               onTap: () => onCycle!(1),
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
                 child: Icon(CupertinoIcons.chevron_right, size: 11, color: color),
               ),
             ),
@@ -8840,7 +8835,7 @@ class _ComposerContextRingButton extends ConsumerWidget {
             ),
           ),
         ),
-        const SizedBox(width: 2),
+        const SizedBox(width: 4),
       ],
     );
   }

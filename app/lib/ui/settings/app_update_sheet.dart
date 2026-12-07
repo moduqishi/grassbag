@@ -266,7 +266,7 @@ class _AppUpdateSheetBody extends ConsumerWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 2),
             GrassBagSpringTap(
               enablePointerGlow: false,
               haptic: true,
@@ -275,7 +275,7 @@ class _AppUpdateSheetBody extends ConsumerWidget {
                 Navigator.of(context).pop();
               },
               child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 44),
+                constraints: const BoxConstraints(minHeight: 38),
                 child: Center(
                   child: Text(
                     '跳过此版本',
@@ -484,21 +484,19 @@ class AppAboutAndUpdateView extends ConsumerWidget {
             message: s.appUpdateError!,
             borderRadius: 16,
             padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
-            trailing: GrassBagHitTarget(
-              child: GrassBagSecondaryGlassButton(
-                label: '重试',
-                height: 36,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                tier: s.glassTier,
-                insideGlass: true,
-                onTap: (s.checkingAppUpdate || s.appUpdateDownloading)
-                    ? null
-                    : () => unawaited(
-                          s.hasAppUpdate
-                              ? ctrl.downloadAndInstallAppUpdate()
-                              : ctrl.checkForAppUpdate(manual: true),
-                        ),
-              ),
+            trailing: GrassBagSecondaryGlassButton(
+              label: '重试',
+              height: 32,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              tier: s.glassTier,
+              insideGlass: true,
+              onTap: (s.checkingAppUpdate || s.appUpdateDownloading)
+                  ? null
+                  : () => unawaited(
+                        s.hasAppUpdate
+                            ? ctrl.downloadAndInstallAppUpdate()
+                            : ctrl.checkForAppUpdate(manual: true),
+                      ),
             ),
           ),
           const SizedBox(height: 12),
@@ -536,33 +534,37 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                             : '点击手动检查 GitHub Releases 最新版本')),
               ),
               trailing: s.checkingAppUpdate
-                  ? GrassBagActivityIndicator(radius: 9, color: t.primary)
-                  : GrassBagHitTarget(
-                      child: GrassBagSecondaryGlassButton(
-                        label: s.appUpdateDownloading
-                            ? '下载中…'
-                            : (s.hasAppUpdate ? '去更新' : '检查更新'),
-                        height: 36,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        tier: s.glassTier,
-                        insideGlass: true,
-                        accentForeground: s.hasAppUpdate,
-                        onTap: () {
-                          if (s.hasAppUpdate) {
-                            unawaited(showAppUpdateSheet(context, ref));
-                          } else {
-                            unawaited(() async {
-                              final res = await ctrl.checkForAppUpdate(manual: true);
-                              if (context.mounted &&
-                                  res.ok &&
-                                  res.release != null &&
-                                  ref.read(appProvider).hasAppUpdate) {
-                                await showAppUpdateSheet(context, ref);
-                              }
-                            }());
-                          }
-                        },
+                  ? SizedBox(
+                      width: 64,
+                      height: 32,
+                      child: Center(
+                        child: GrassBagActivityIndicator(radius: 9, color: t.primary),
                       ),
+                    )
+                  : GrassBagSecondaryGlassButton(
+                      label: s.appUpdateDownloading
+                          ? '下载中…'
+                          : (s.hasAppUpdate ? '去更新' : '检查更新'),
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      tier: s.glassTier,
+                      insideGlass: true,
+                      accentForeground: s.hasAppUpdate,
+                      onTap: () {
+                        if (s.hasAppUpdate) {
+                          unawaited(showAppUpdateSheet(context, ref));
+                        } else {
+                          unawaited(() async {
+                            final res = await ctrl.checkForAppUpdate(manual: true);
+                            if (context.mounted &&
+                                res.ok &&
+                                res.release != null &&
+                                ref.read(appProvider).hasAppUpdate) {
+                              await showAppUpdateSheet(context, ref);
+                            }
+                          }());
+                        }
+                      },
                     ),
               onTap: () {
                 if (s.hasAppUpdate) {

@@ -186,6 +186,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('82%'), findsOneWidget);
       expect(find.text('恢复默认'), findsOneWidget);
+      // Drain the 180ms _persistPrefs debounce timer cleanly now that the header has zero jump animation.
+      await tester.pump(const Duration(milliseconds: 220));
     });
 
     testWidgets('Pending Inbox rejects offline approval mutations safely, shows target path + Always Allow, and confirms draft removal', (tester) async {

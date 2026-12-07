@@ -288,17 +288,14 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                                       _expandedInteractionIds.remove(item.id);
                                     }
                                   }),
-                                  child: GrassBagHitTarget(
-                                    minHeight: 36,
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                                      child: Text(
-                                        expanded ? '收起' : '展开详情',
-                                        style: TextStyle(
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: t.primary,
-                                        ),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                    child: Text(
+                                      expanded ? '收起' : '展开详情',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.primary,
                                       ),
                                     ),
                                   ),

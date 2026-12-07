@@ -761,7 +761,9 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
                         borderRadius: BorderRadius.circular(10),
                         child: Container(
                           color: Colors.white,
-                          constraints: BoxConstraints(minHeight: placeholderH),
+                          constraints: bytes == null
+                              ? BoxConstraints(minHeight: placeholderH)
+                              : null,
                           child: bytes != null
                               ? Image.memory(
                                   bytes,

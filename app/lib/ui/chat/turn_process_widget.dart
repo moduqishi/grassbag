@@ -1710,8 +1710,8 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                                         enablePointerGlow: false,
                                         haptic: true,
                                         child: SizedBox(
-                                          width: 44,
-                                          height: 44,
+                                          width: 36,
+                                          height: 34,
                                           child: Center(
                                             child: GrassBagCopyMorphIcon(
                                               copied: _copied,
@@ -1749,8 +1749,8 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                                         enablePointerGlow: false,
                                         haptic: true,
                                         child: SizedBox(
-                                          width: 44,
-                                          height: 44,
+                                          width: 36,
+                                          height: 34,
                                           child: Center(
                                             child: Icon(
                                               CupertinoIcons.quote_bubble,
@@ -1787,8 +1787,8 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                                             pressedScale: 0.9,
                                             haptic: true,
                                             child: SizedBox(
-                                              width: 40,
-                                              height: 38,
+                                              width: 36,
+                                              height: 34,
                                               child: Center(
                                                 child: Icon(
                                                   CupertinoIcons.pencil,
@@ -3117,11 +3117,9 @@ class _TurnProcessBlock extends StatelessWidget {
           pressedScale: 0.985,
           enablePointerGlow: false,
           haptic: true,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 44),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 2),
-              child: Row(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 2),
+            child: Row(
               children: [
                 SizedBox(
                   width: 24,
@@ -3210,7 +3208,6 @@ class _TurnProcessBlock extends StatelessWidget {
               ],
             ),
           ),
-        ),
         ),
         _SmoothDisclosure(
           expanded: open,
@@ -3970,11 +3967,9 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
           pressedScale: 0.985,
           enablePointerGlow: false,
           haptic: true,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 44),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-              child: Row(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 4),
+            child: Row(
               children: [
                 SizedBox(
                   width: 22,
@@ -4064,7 +4059,6 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
               ],
             ),
           ),
-        ),
         ),
         _SmoothDisclosure(
           expanded: expanded || showLiveTicker,
@@ -4966,10 +4960,8 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                 _ensureLoaded();
               }
             },
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 44),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 4),
               child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -5154,7 +5146,6 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
               ],
             ),
           ),
-        ),
         ),
         ),
         // Inline expandable tool parameters + real execution output panel (formatted lazily ONLY when expanded!)
@@ -5394,6 +5385,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                     Wrap(
                       spacing: 4,
                       runSpacing: 2,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         GrassBagSpringTap(
                           haptic: true,
@@ -5405,30 +5397,27 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                               if (mounted) setState(() => _copied = false);
                             });
                           },
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(minHeight: 40),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  GrassBagCopyMorphIcon(
-                                    copied: _copied,
-                                    color: mutedInk,
-                                    copiedColor: okInk,
-                                    size: 12,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                GrassBagCopyMorphIcon(
+                                  copied: _copied,
+                                  color: mutedInk,
+                                  copiedColor: okInk,
+                                  size: 12,
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  _copied ? '已复制' : '复制输出',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: _copied ? okInk : subtleActionInk,
                                   ),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    _copied ? '已复制' : '复制输出',
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w500,
-                                      color: _copied ? okInk : subtleActionInk,
-                                    ),
-                                  ),
-                                ],
-                              ),
+                                ),
+                              ],
                             ),
                           ),
                         ),
@@ -5439,25 +5428,22 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                             haptic: true,
                             enablePointerGlow: false,
                             onTap: () => _ensureLoaded(forceRefresh: true),
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(minHeight: 40),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Icon(CupertinoIcons.refresh, size: 11.5, color: linkBlue),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      '重试加载',
-                                      style: TextStyle(
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: linkBlue,
-                                      ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 7),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(CupertinoIcons.refresh, size: 11.5, color: linkBlue),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '重试加载',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: linkBlue,
                                     ),
-                                  ],
-                                ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),
@@ -5884,6 +5870,7 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
                       height: 34,
                       padding: const EdgeInsets.symmetric(horizontal: 13),
                       tier: widget.tier,
+                      insideGlass: true,
                       enabled: !streaming,
                       onTap: widget.onContinue,
                     ),
@@ -5895,6 +5882,7 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
                             height: 34,
                             padding: const EdgeInsets.symmetric(horizontal: 13),
                             tier: widget.tier,
+                            insideGlass: true,
                             enabled: !streaming,
                             onTap: widget.onRetry,
                           )
@@ -9431,7 +9419,7 @@ class _AssistantBodyState extends State<_AssistantBody>
                   ),
                 ],
                 Padding(
-                  padding: const EdgeInsets.only(top: 8),
+                  padding: const EdgeInsets.only(top: 6),
                   child: Wrap(
                     spacing: 2,
                     runSpacing: 4,
@@ -12091,8 +12079,8 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                         _expanded = true;
                       }),
                       child: Container(
-                        constraints: const BoxConstraints(minHeight: 44),
-                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        constraints: const BoxConstraints(minHeight: 36),
+                        padding: const EdgeInsets.symmetric(vertical: 8),
                         decoration: BoxDecoration(
                           color: t.codeBar.withValues(alpha: t.isDark ? 0.72 : 0.84),
                           border: Border(
@@ -12118,8 +12106,8 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
               else if (isLong && _expanded && lineCount > 40)
                 SelectionContainer.disabled(
                   child: Container(
-                    constraints: const BoxConstraints(minHeight: 44),
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    constraints: const BoxConstraints(minHeight: 36),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                     decoration: BoxDecoration(
                       color: t.codeBar.withValues(alpha: t.isDark ? 0.72 : 0.84),
                       border: Border(
@@ -13492,7 +13480,7 @@ class _QuietReplyActionState extends State<_QuietReplyAction> {
               duration: GrassBagMotion.duration(context, const Duration(milliseconds: 110)),
               curve: Curves.easeOutCubic,
               child: Container(
-                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
                 padding: EdgeInsets.symmetric(
                   horizontal: widget.showLabel ? 10 : 8.5,
                   vertical: 7,

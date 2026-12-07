@@ -465,7 +465,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                         GrassBagGlass(
                           tier: tier,
                           borderRadius: 999,
-                          height: 40,
+                          height: 44,
                           tintColor: Colors.black.withValues(alpha: 0.46),
                           platformViewBackdrop: true,
                           padding: const EdgeInsets.symmetric(horizontal: 15),

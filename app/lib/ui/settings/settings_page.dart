@@ -283,19 +283,17 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             child: Row(
                               children: [
                                 if (detailHost != null && _selected == SettingsSection.hosts) ...[
-                                  GrassBagHitTarget(
-                                    child: GrassBagGlassCircleButton(
-                                      icon: CupertinoIcons.chevron_back,
-                                      size: 40,
-                                      iconSize: 17,
-                                      tier: state.glassTier,
-                                      onTap: () {
-                                        setState(() {
-                                          _paneDirection = -1;
-                                          _hostDetailId = null;
-                                        });
-                                      },
-                                    ),
+                                  GrassBagGlassCircleButton(
+                                    icon: CupertinoIcons.chevron_back,
+                                    size: 44,
+                                    iconSize: 18,
+                                    tier: state.glassTier,
+                                    onTap: () {
+                                      setState(() {
+                                        _paneDirection = -1;
+                                        _hostDetailId = null;
+                                      });
+                                    },
                                   ),
                                   const SizedBox(width: 8),
                                 ],
@@ -404,6 +402,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
           child: Scaffold(
             backgroundColor: Colors.transparent,
             body: GrassBagScrollProgressHost(
+              threshold: 44.0,
               builder: (context, scrollProgress) => Stack(
                 children: [
                   Positioned.fill(
@@ -412,7 +411,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       selected: _selected,
                       query: activeQuery,
                       searchCtrl: _searchCtrl,
-                      topInsetPadding: topPad + 66,
+                      topInsetPadding: topPad + 68,
                       scrollProgressListenable: scrollProgress,
                       onQueryChanged: (q) => _queryNotifier.value = q,
                       onSelect: _selectSection,
@@ -896,13 +895,12 @@ class _SettingsNavList extends ConsumerWidget {
         40 + MediaQuery.viewPaddingOf(context).bottom,
       ),
       children: [
-        if (!isSplit) ...[
+        if (!isSplit)
           GrassBagLargeScrollTitle(
             title: '设置',
+            padding: const EdgeInsets.fromLTRB(4, 2, 4, 12),
             scrollProgressListenable: scrollProgressListenable,
           ),
-          const SizedBox(height: 10),
-        ],
         // Layer-1 Fresnel search capsule inside scrolling ListView (zero scrolling GPU readback!)
         GrassBagGlassSearchBar(
           controller: searchCtrl,
@@ -2398,8 +2396,8 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
         child: isSolid
             ? GrassBagGlass(
                 tier: widget.glassTier,
-                borderRadius: 20,
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                borderRadius: 22,
+                padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
                 child: Row(
                   children: [
                     GrassBagStatusDot(color: t.ok, size: 8, pulsing: false),
@@ -2465,89 +2463,87 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
       ),
     );
 
-    // Keep top pills on shared `navBarSettings` (`blendAmount: 0.0`) so sibling 36dp buttons
-    // spaced 8dp apart stay razor-crisp and never fuse into a warped metaball peanut, while
-    // the draggable bottom prism lens owns its own optical crystal layer (`prismSettings`).
-    final pillsContent = Column(
+    // Wrap ONLY the top pill Row inside GrassBagGlassBarLayer (`blendAmount: 0.0`) so sibling
+    // 36dp buttons stay razor-crisp, while the draggable bottom prism lens owns its own
+    // optical crystal layer (`AdaptiveGlass(useOwnLayer: true)`) with ZERO nested glass layers!
+    final pills = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            Flexible(
-              child: Tooltip(
-                message: '轻点切换主题色',
-                child: GrassBagGlassPillButton(
-                  tier: widget.glassTier,
-                  height: 36,
-                  useOwnLayer: false,
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  onTap: widget.onCycleAccent,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(CupertinoIcons.sparkles, size: 14, color: t.primary),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          '${widget.accent.label} · ${widget.glassTier == GrassBagGlassTier.solid ? '纯色质感' : '${widget.glassTier.label}玻璃'}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            letterSpacing: -0.15,
-                            color: t.text,
+        GrassBagGlassBarLayer(
+          tier: widget.glassTier,
+          blendAmount: 0.0,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Flexible(
+                child: Tooltip(
+                  message: '轻点切换主题色',
+                  child: GrassBagGlassPillButton(
+                    tier: widget.glassTier,
+                    height: 36,
+                    useOwnLayer: false,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    onTap: widget.onCycleAccent,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(CupertinoIcons.sparkles, size: 14, color: t.primary),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            '${widget.accent.label} · ${widget.glassTier == GrassBagGlassTier.solid ? '纯色质感' : '${widget.glassTier.label}玻璃'}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              letterSpacing: -0.15,
+                              color: t.text,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                GrassBagGlassCircleButton(
-                  tier: widget.glassTier,
-                  size: 36,
-                  iconSize: 15,
-                  useOwnLayer: false,
-                  icon: _previewChatScene
-                      ? CupertinoIcons.sparkles
-                      : CupertinoIcons.doc_text,
-                  iconColor: t.text2,
-                  tooltip: _previewChatScene ? '切回光学棱镜背景' : '预览对话与代码清晰度',
-                  onTap: () => setState(() => _previewChatScene = !_previewChatScene),
-                ),
-                const SizedBox(width: 8),
-                GrassBagGlassCircleButton(
-                  tier: widget.glassTier,
-                  size: 36,
-                  iconSize: 16,
-                  useOwnLayer: false,
-                  icon: widget.isDark
-                      ? CupertinoIcons.moon_stars_fill
-                      : CupertinoIcons.sun_max_fill,
-                  iconColor: t.primary,
-                  tooltip: widget.isDark ? '切换浅色' : '切换深色',
-                  onTap: widget.onToggleDark,
-                ),
-              ],
-            ),
-          ],
+              const SizedBox(width: 8),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  GrassBagGlassCircleButton(
+                    tier: widget.glassTier,
+                    size: 36,
+                    iconSize: 15,
+                    useOwnLayer: false,
+                    icon: _previewChatScene
+                        ? CupertinoIcons.sparkles
+                        : CupertinoIcons.doc_text,
+                    iconColor: t.text2,
+                    tooltip: _previewChatScene ? '切回光学棱镜背景' : '预览对话与代码清晰度',
+                    onTap: () => setState(() => _previewChatScene = !_previewChatScene),
+                  ),
+                  const SizedBox(width: 8),
+                  GrassBagGlassCircleButton(
+                    tier: widget.glassTier,
+                    size: 36,
+                    iconSize: 16,
+                    useOwnLayer: false,
+                    icon: widget.isDark
+                        ? CupertinoIcons.moon_stars_fill
+                        : CupertinoIcons.sun_max_fill,
+                    iconColor: t.primary,
+                    tooltip: widget.isDark ? '切换浅色' : '切换深色',
+                    onTap: widget.onToggleDark,
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
         draggableLensCard,
       ],
-    );
-
-    final pills = GrassBagGlassBarLayer(
-      tier: widget.glassTier,
-      blendAmount: 0.0,
-      child: pillsContent,
     );
 
     return Column(
@@ -2598,7 +2594,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                       ),
                       child: IgnorePointer(
                         child: Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 48, 16, 14),
+                          padding: const EdgeInsets.fromLTRB(16, 56, 16, 14),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
@@ -2694,35 +2690,36 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          '液态玻璃折射与色散强度',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: t.text,
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 24),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '液态玻璃折射与色散强度',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: t.text,
+                            ),
                           ),
                         ),
-                      ),
-                      if (isModified) ...[
-                        const SizedBox(width: 8),
-                        GrassBagSpringTap(
-                          key: const ValueKey('glass-optical-strength-reset'),
-                          onTap: () {
-                            widget.onOpticalStrengthChangeEnd(
-                              GrassBagGlassConfig.defaultOpticalStrength,
-                            );
-                          },
-                          pressedScale: 0.94,
-                          enablePointerGlow: false,
-                          haptic: true,
-                          child: GrassBagHitTarget(
+                        if (isModified) ...[
+                          const SizedBox(width: 8),
+                          GrassBagSpringTap(
+                            key: const ValueKey('glass-optical-strength-reset'),
+                            onTap: () {
+                              widget.onOpticalStrengthChangeEnd(
+                                GrassBagGlassConfig.defaultOpticalStrength,
+                              );
+                            },
+                            pressedScale: 0.94,
+                            enablePointerGlow: false,
+                            haptic: true,
                             child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                               decoration: ShapeDecoration(
                                 color: t.fill1,
                                 shape: const StadiumBorder(),
@@ -2737,20 +2734,20 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                               ),
                             ),
                           ),
+                        ],
+                        const SizedBox(width: 8),
+                        Text(
+                          key: const ValueKey('glass-optical-strength-label'),
+                          opticalPct == 0 ? '关闭' : '$opticalPct%',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: t.primary,
+                          ),
                         ),
                       ],
-                      const SizedBox(width: 8),
-                      Text(
-                        key: const ValueKey('glass-optical-strength-label'),
-                        opticalPct == 0 ? '关闭' : '$opticalPct%',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                          color: t.primary,
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
                   const SizedBox(height: 2),
                   Text(
@@ -4361,8 +4358,8 @@ class _BackupPassphraseSheetBodyState extends ConsumerState<_BackupPassphraseShe
                       haptic: true,
                       onTap: () => setState(() => _obscure = !_obscure),
                       child: SizedBox(
-                        width: 44,
-                        height: 44,
+                        width: 36,
+                        height: 36,
                         child: Center(
                           child: Icon(
                             _obscure ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
@@ -4527,8 +4524,8 @@ class _BackupPassphraseSheetBodyState extends ConsumerState<_BackupPassphraseShe
                         haptic: true,
                         onTap: () => setState(() => _obscure = !_obscure),
                         child: SizedBox(
-                          width: 44,
-                          height: 44,
+                          width: 36,
+                          height: 36,
                           child: Center(
                             child: Icon(
                               _obscure ? CupertinoIcons.eye : CupertinoIcons.eye_slash,

@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gbridge_client/gbridge_client.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../services/native_bridge.dart';
@@ -1523,31 +1522,18 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                       ? Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            GrassBagGlassPillButton(
-                              onTap: _restartActiveTab,
+                            GrassBagGlassCircleButton(
+                              icon: CupertinoIcons.refresh,
+                              iconSize: 17,
+                              iconColor: t.primary,
+                              tooltip: tab.backend == _TermBackend.simulated
+                                  ? '重连主机'
+                                  : (tab.backend == _TermBackend.remoteWs ? '重连' : '重启'),
                               tier: glassTier,
-                              height: 36,
                               useOwnLayer: false,
-                              padding: const EdgeInsets.symmetric(horizontal: 12),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(CupertinoIcons.refresh, size: 12.5, color: t.primary),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    tab.backend == _TermBackend.simulated
-                                        ? '重连主机'
-                                        : (tab.backend == _TermBackend.remoteWs ? '重连' : '重启'),
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: t.primary,
-                                    ),
-                                  ),
-                                ],
-                              ),
+                              onTap: _restartActiveTab,
                             ),
-                            const SizedBox(width: 6),
+                            const SizedBox(width: 8),
                             GrassBagGlassCircleButton(
                               icon: CupertinoIcons.ellipsis,
                               tooltip: '更多',
@@ -1740,7 +1726,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                     _closeTabAt(idx);
                                                   },
                                                   child: SizedBox(
-                                                    width: 38,
+                                                    width: 30,
                                                     height: 36,
                                                     child: Center(
                                                       child: Icon(
@@ -1890,7 +1876,6 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                 },
                                                 pressedScale: 0.92,
                                                 borderRadius: 999,
-                                                minHitHeight: 36,
                                                 enablePointerGlow: false,
                                                 haptic: false,
                                                 child: Container(
@@ -1937,8 +1922,8 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                             ),
                                           ),
                                         Positioned(
-                                          right: 8,
-                                          bottom: 8,
+                                          right: 12,
+                                          bottom: 12,
                                           child: ListenableBuilder(
                                             listenable: tab.scrollController,
                                             builder: (ctx, __) {
@@ -1960,45 +1945,88 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                 ),
                                                 switchInCurve: Curves.easeOutCubic,
                                                 switchOutCurve: Curves.easeInCubic,
-                                                transitionBuilder: (child, anim) =>
-                                                    GrassBagMaterializeTransition(
-                                                  animation: anim,
-                                                  tier: glassTier,
-                                                  scaleFrom: 0.88,
+                                                layoutBuilder: (currentChild, previousChildren) => Stack(
                                                   alignment: Alignment.bottomRight,
-                                                  child: child,
+                                                  children: [
+                                                    ...previousChildren,
+                                                    if (currentChild != null) currentChild,
+                                                  ],
+                                                ),
+                                                transitionBuilder: (child, anim) => FadeTransition(
+                                                  opacity: anim,
+                                                  child: ScaleTransition(
+                                                    scale: Tween<double>(
+                                                      begin: 0.88,
+                                                      end: 1.0,
+                                                    ).animate(anim),
+                                                    alignment: Alignment.bottomRight,
+                                                    child: child,
+                                                  ),
                                                 ),
                                                 child: scrolledUp
-                                                    ? GlassBackdropGroup(
+                                                    ? GrassBagSpringTap(
                                                         key: const ValueKey('term-scroll-bottom'),
-                                                        enabled: false,
-                                                        child: GrassBagGlassPillButton(
-                                                          tier: glassTier,
-                                                          height: 36,
-                                                          useOwnLayer: true,
-                                                          tintColor: darkTerm.codeBar.withValues(alpha: 0.78),
-                                                          padding: const EdgeInsets.symmetric(
-                                                            horizontal: 12,
-                                                          ),
-                                                          onTap: () => _scrollTabToBottomAndFocus(tab),
-                                                          child: Row(
-                                                            mainAxisSize: MainAxisSize.min,
-                                                            children: [
-                                                              Icon(
-                                                                CupertinoIcons.arrow_down,
-                                                                size: 12.5,
-                                                                color: darkTerm.primaryHi,
-                                                              ),
-                                                              const SizedBox(width: 4.5),
-                                                              Text(
-                                                                '回到底部',
-                                                                style: TextStyle(
-                                                                  fontSize: 11.5,
-                                                                  fontWeight: FontWeight.w600,
-                                                                  color: darkTerm.codeFg,
+                                                        pressedScale: 0.93,
+                                                        borderRadius: 999,
+                                                        enablePointerGlow: false,
+                                                        haptic: true,
+                                                        onTap: () => _scrollTabToBottomAndFocus(tab),
+                                                        child: CustomPaint(
+                                                          foregroundPainter:
+                                                              glassTier == GrassBagGlassTier.solid
+                                                                  ? null
+                                                                  : GrassBagFresnelRimPainter(
+                                                                      isDark: true,
+                                                                      borderRadius: 999,
+                                                                      accent: darkTerm.primaryHi,
+                                                                      frosted: glassTier ==
+                                                                          GrassBagGlassTier.frosted,
+                                                                      paintTopSheen: false,
+                                                                      strokeWidth: 0.8,
+                                                                    ),
+                                                          child: Container(
+                                                            height: 34,
+                                                            padding: const EdgeInsets.symmetric(
+                                                              horizontal: 12,
+                                                            ),
+                                                            decoration: ShapeDecoration(
+                                                              color: darkTerm.codeBar
+                                                                  .withValues(alpha: 0.92),
+                                                              shape: StadiumBorder(
+                                                                side: BorderSide(
+                                                                  color: Colors.white
+                                                                      .withValues(alpha: 0.14),
+                                                                  width: 0.65,
                                                                 ),
                                                               ),
-                                                            ],
+                                                              shadows: [
+                                                                BoxShadow(
+                                                                  color: Colors.black
+                                                                      .withValues(alpha: 0.36),
+                                                                  blurRadius: 12,
+                                                                  offset: const Offset(0, 4),
+                                                                ),
+                                                              ],
+                                                            ),
+                                                            child: Row(
+                                                              mainAxisSize: MainAxisSize.min,
+                                                              children: [
+                                                                Icon(
+                                                                  CupertinoIcons.arrow_down,
+                                                                  size: 12.5,
+                                                                  color: darkTerm.primaryHi,
+                                                                ),
+                                                                const SizedBox(width: 4.5),
+                                                                Text(
+                                                                  '回到底部',
+                                                                  style: TextStyle(
+                                                                    fontSize: 11.5,
+                                                                    fontWeight: FontWeight.w600,
+                                                                    color: darkTerm.codeFg,
+                                                                  ),
+                                                                ),
+                                                              ],
+                                                            ),
                                                           ),
                                                         ),
                                                       )
@@ -2270,31 +2298,67 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                   pressedScale: 0.90,
                                                   borderRadius: 10,
                                                   haptic: false,
-                                                  child: Container(
-                                                    width: 34,
-                                                    alignment: Alignment.center,
-                                                    decoration: ShapeDecoration(
-                                                      color: _imeTextMode
-                                                          ? darkTerm.primaryHi.withValues(alpha: 0.24)
-                                                          : Colors.white.withValues(alpha: 0.08),
-                                                      shape: RoundedSuperellipseBorder(
-                                                        borderRadius: BorderRadius.circular(10),
-                                                        side: BorderSide(
-                                                          color: _imeTextMode
-                                                              ? darkTerm.primaryHi.withValues(alpha: 0.52)
-                                                              : Colors.white.withValues(alpha: 0.10),
-                                                          width: 0.65,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                    child: Text(
-                                                      _imeTextMode ? '中' : 'EN',
-                                                      style: TextStyle(
-                                                        fontSize: 11.5,
-                                                        fontWeight: FontWeight.w700,
+                                                  child: CustomPaint(
+                                                    foregroundPainter: consoleSolid
+                                                        ? null
+                                                        : GrassBagFresnelRimPainter(
+                                                            isDark: true,
+                                                            borderRadius: 10,
+                                                            accent: _imeTextMode
+                                                                ? darkTerm.primaryHi
+                                                                : null,
+                                                            innerWell: true,
+                                                            frosted: consoleTier ==
+                                                                GrassBagGlassTier.frosted,
+                                                            paintTopSheen: false,
+                                                            strokeWidth: 0.72,
+                                                          ),
+                                                    child: Container(
+                                                      width: 38,
+                                                      alignment: Alignment.center,
+                                                      decoration: ShapeDecoration(
                                                         color: _imeTextMode
                                                             ? darkTerm.primaryHi
-                                                            : darkTerm.codeFg,
+                                                                .withValues(alpha: 0.24)
+                                                            : (consoleSolid
+                                                                ? Colors.white
+                                                                    .withValues(alpha: 0.085)
+                                                                : null),
+                                                        gradient: (_imeTextMode || consoleSolid)
+                                                            ? null
+                                                            : LinearGradient(
+                                                                begin: Alignment.topLeft,
+                                                                end: Alignment.bottomRight,
+                                                                colors: [
+                                                                  Colors.white
+                                                                      .withValues(alpha: 0.135),
+                                                                  Colors.white
+                                                                      .withValues(alpha: 0.055),
+                                                                ],
+                                                              ),
+                                                        shape: RoundedSuperellipseBorder(
+                                                          borderRadius: BorderRadius.circular(10),
+                                                          side: (_imeTextMode || consoleSolid)
+                                                              ? BorderSide(
+                                                                  color: _imeTextMode
+                                                                      ? darkTerm.primaryHi
+                                                                          .withValues(alpha: 0.52)
+                                                                      : Colors.white
+                                                                          .withValues(alpha: 0.07),
+                                                                  width: 0.55,
+                                                                )
+                                                              : BorderSide.none,
+                                                        ),
+                                                      ),
+                                                      child: Text(
+                                                        _imeTextMode ? '中' : 'EN',
+                                                        style: TextStyle(
+                                                          fontSize: 11.5,
+                                                          fontWeight: FontWeight.w700,
+                                                          color: _imeTextMode
+                                                              ? darkTerm.primaryHi
+                                                              : darkTerm.codeFg,
+                                                        ),
                                                       ),
                                                     ),
                                                   ),

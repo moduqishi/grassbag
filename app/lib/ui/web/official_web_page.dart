@@ -695,8 +695,8 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                         child: Column(
                           children: [
                             Container(
-                              height: 50,
-                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                              height: 46,
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
                               decoration: BoxDecoration(
                                 color: t.isDark
                                     ? Colors.white.withValues(alpha: 0.04)
@@ -714,8 +714,8 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                                         haptic: true,
                                         onTap: _goBack,
                                         child: SizedBox(
-                                          width: 44,
-                                          height: 44,
+                                          width: 36,
+                                          height: 40,
                                           child: Center(
                                             child: Icon(
                                               CupertinoIcons.chevron_back,
@@ -736,8 +736,8 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                                         haptic: true,
                                         onTap: _goForward,
                                         child: SizedBox(
-                                          width: 44,
-                                          height: 44,
+                                          width: 36,
+                                          height: 40,
                                           child: Center(
                                             child: Icon(
                                               CupertinoIcons.chevron_forward,
@@ -766,52 +766,47 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                                               .read(appProvider.notifier)
                                               .showToast('已复制网页地址', tone: ToastTone.ok);
                                         },
-                                        child: ConstrainedBox(
-                                          constraints: const BoxConstraints(minHeight: 38),
-                                          child: GrassBagFresnelGlassSurface(
-                                            isPill: true,
-                                            innerWell: true,
-                                            interactive: true,
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 11,
-                                              vertical: 6,
-                                            ),
-                                            child: Row(
-                                              children: [
-                                                Icon(
-                                                  _resolvedUrl.contains('token=')
-                                                      ? CupertinoIcons.checkmark_shield
-                                                      : (_resolvedUrl.startsWith('https://')
-                                                          ? CupertinoIcons.lock_fill
-                                                          : CupertinoIcons.lock_open),
-                                                  size: 12.5,
-                                                  color: _resolvedUrl.startsWith('https://')
-                                                      ? t.ok
-                                                      : (_resolvedUrl.contains('token=')
-                                                          ? t.primary
-                                                          : t.text3),
-                                                ),
-                                                const SizedBox(width: 5),
-                                                Expanded(
-                                                  child: Text(
-                                                    _displayUrl(_resolvedUrl),
-                                                    maxLines: 1,
-                                                    overflow: TextOverflow.ellipsis,
-                                                    style: TextStyle(
-                                                      fontFamily: 'monospace',
-                                                      fontSize: 11.5,
-                                                      color: t.text2,
-                                                    ),
+                                        child: GrassBagFresnelGlassSurface(
+                                          isPill: true,
+                                          innerWell: true,
+                                          interactive: true,
+                                          height: 34,
+                                          padding: const EdgeInsets.symmetric(horizontal: 11),
+                                          child: Row(
+                                            children: [
+                                              Icon(
+                                                _resolvedUrl.contains('token=')
+                                                    ? CupertinoIcons.checkmark_shield
+                                                    : (_resolvedUrl.startsWith('https://')
+                                                        ? CupertinoIcons.lock_fill
+                                                        : CupertinoIcons.lock_open),
+                                                size: 12.5,
+                                                color: _resolvedUrl.startsWith('https://')
+                                                    ? t.ok
+                                                    : (_resolvedUrl.contains('token=')
+                                                        ? t.primary
+                                                        : t.text3),
+                                              ),
+                                              const SizedBox(width: 5),
+                                              Expanded(
+                                                child: Text(
+                                                  _displayUrl(_resolvedUrl),
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(
+                                                    fontFamily: 'monospace',
+                                                    fontSize: 11.5,
+                                                    color: t.text2,
                                                   ),
                                                 ),
-                                              ],
-                                            ),
+                                              ),
+                                            ],
                                           ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                  const SizedBox(width: 4),
+                                  const SizedBox(width: 6),
                                   if (supportsWebIframeEmbed)
                                     Tooltip(
                                       message: '在浏览器新标签页打开',
@@ -820,35 +815,31 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                                         pressedScale: 0.94,
                                         enablePointerGlow: false,
                                         haptic: true,
-                                        child: GrassBagHitTarget(
-                                          child: GrassBagFresnelGlassSurface(
-                                            isPill: true,
-                                            innerWell: true,
-                                            interactive: true,
-                                            tintColor: t.primarySoft,
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 10,
-                                              vertical: 6,
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                Icon(
-                                                  CupertinoIcons.arrow_up_right_square,
-                                                  size: 12.5,
+                                        child: GrassBagFresnelGlassSurface(
+                                          isPill: true,
+                                          innerWell: true,
+                                          interactive: true,
+                                          height: 34,
+                                          tintColor: t.primarySoft,
+                                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                CupertinoIcons.arrow_up_right_square,
+                                                size: 12.5,
+                                                color: t.primary,
+                                              ),
+                                              const SizedBox(width: 4),
+                                              Text(
+                                                '新标签打开',
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w600,
                                                   color: t.primary,
                                                 ),
-                                                const SizedBox(width: 4),
-                                                Text(
-                                                  '新标签打开',
-                                                  style: TextStyle(
-                                                    fontSize: 11.5,
-                                                    fontWeight: FontWeight.w600,
-                                                    color: t.primary,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
+                                              ),
+                                            ],
                                           ),
                                         ),
                                       ),
@@ -862,28 +853,22 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                                         pressedScale: 0.90,
                                         enablePointerGlow: false,
                                         haptic: true,
-                                        child: SizedBox(
-                                          width: 44,
-                                          height: 44,
-                                          child: Center(
-                                            child: GrassBagFresnelGlassSurface(
-                                              isCircle: true,
-                                              innerWell: true,
-                                              interactive: true,
-                                              tintColor: (_pureOriginal || _desktopMode)
-                                                  ? t.primarySoft
-                                                  : null,
-                                              width: 34,
-                                              height: 34,
-                                              alignment: Alignment.center,
-                                              child: Icon(
-                                                CupertinoIcons.ellipsis_circle,
-                                                size: 17,
-                                                color: (_pureOriginal || _desktopMode)
-                                                    ? t.primary
-                                                    : t.text2,
-                                              ),
-                                            ),
+                                        child: GrassBagFresnelGlassSurface(
+                                          isCircle: true,
+                                          innerWell: true,
+                                          interactive: true,
+                                          tintColor: (_pureOriginal || _desktopMode)
+                                              ? t.primarySoft
+                                              : null,
+                                          width: 34,
+                                          height: 34,
+                                          alignment: Alignment.center,
+                                          child: Icon(
+                                            CupertinoIcons.ellipsis_circle,
+                                            size: 17,
+                                            color: (_pureOriginal || _desktopMode)
+                                                ? t.primary
+                                                : t.text2,
                                           ),
                                         ),
                                       ),

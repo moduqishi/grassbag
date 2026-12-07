@@ -336,7 +336,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                     child: ConstrainedBox(
                       constraints: BoxConstraints(maxWidth: isWide ? 620 : double.infinity),
                       child: SizedBox(
-                        height: 44,
+                        height: 40,
                         child: GrassBagGlassBarLayer(
                           tier: slice.glassTier,
                           child: Stack(
@@ -347,29 +347,27 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                               if (_currentPage > 0)
                                 Align(
                                   alignment: Alignment.centerLeft,
-                                  child: GrassBagHitTarget(
-                                    child: GrassBagGlassPillButton(
-                                      tier: slice.glassTier,
-                                      height: 36,
-                                      useOwnLayer: false,
-                                      padding: const EdgeInsets.symmetric(horizontal: 11),
-                                      onTap: () => _goToPage(_currentPage - 1),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(CupertinoIcons.chevron_back,
-                                              size: 14, color: t.text),
-                                          const SizedBox(width: 2),
-                                          Text(
-                                            '上一步',
-                                            style: TextStyle(
-                                              fontSize: 12.5,
-                                              fontWeight: FontWeight.w500,
-                                              color: t.text,
-                                            ),
+                                  child: GrassBagGlassPillButton(
+                                    tier: slice.glassTier,
+                                    height: 36,
+                                    useOwnLayer: false,
+                                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                                    onTap: () => _goToPage(_currentPage - 1),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(CupertinoIcons.chevron_back,
+                                            size: 14, color: t.text),
+                                        const SizedBox(width: 2),
+                                        Text(
+                                          '上一步',
+                                          style: TextStyle(
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: t.text,
                                           ),
-                                        ],
-                                      ),
+                                        ),
+                                      ],
                                     ),
                                   ),
                                 ),
@@ -386,37 +384,35 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                 // Right: Skip (first launch) or Close (replay)
                               Align(
                                 alignment: Alignment.centerRight,
-                                child: GrassBagHitTarget(
-                                  child: GrassBagGlassPillButton(
-                                    tier: slice.glassTier,
-                                    height: 36,
-                                    useOwnLayer: false,
-                                    padding: const EdgeInsets.symmetric(horizontal: 13),
-                                    onTap: () async {
-                                      if (widget.isFirstLaunch &&
-                                          _currentPage < 2 &&
-                                          isBootstrappingNow) {
-                                        final ok = await showGrassBagConfirmDialog(
-                                          context,
-                                          title: '本机容器仍在下载部署中',
-                                          message: '现在跳过引导后，容器部署将继续在后台运行，你随时可在主界面顶部查看进度。确认现在进入主界面吗？',
-                                          confirmLabel: '后台继续并进入',
-                                        );
-                                        if (!ok || !mounted) return;
-                                      }
-                                      _finishOnboarding();
-                                    },
-                                    child: Text(
-                                      _currentPage < 2
-                                          ? (widget.isFirstLaunch ? '跳过' : '关闭')
-                                          : '完成',
-                                      textScaler: MediaQuery.textScalerOf(context)
-                                          .clamp(maxScaleFactor: 1.2),
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w500,
-                                        color: t.text2,
-                                      ),
+                                child: GrassBagGlassPillButton(
+                                  tier: slice.glassTier,
+                                  height: 36,
+                                  useOwnLayer: false,
+                                  padding: const EdgeInsets.symmetric(horizontal: 13),
+                                  onTap: () async {
+                                    if (widget.isFirstLaunch &&
+                                        _currentPage < 2 &&
+                                        isBootstrappingNow) {
+                                      final ok = await showGrassBagConfirmDialog(
+                                        context,
+                                        title: '本机容器仍在下载部署中',
+                                        message: '现在跳过引导后，容器部署将继续在后台运行，你随时可在主界面顶部查看进度。确认现在进入主界面吗？',
+                                        confirmLabel: '后台继续并进入',
+                                      );
+                                      if (!ok || !mounted) return;
+                                    }
+                                    _finishOnboarding();
+                                  },
+                                  child: Text(
+                                    _currentPage < 2
+                                        ? (widget.isFirstLaunch ? '跳过' : '关闭')
+                                        : '完成',
+                                    textScaler: MediaQuery.textScalerOf(context)
+                                        .clamp(maxScaleFactor: 1.2),
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                      color: t.text2,
                                     ),
                                   ),
                                 ),

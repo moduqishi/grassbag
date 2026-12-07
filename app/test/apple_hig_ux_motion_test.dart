@@ -4,14 +4,18 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:gbridge_client/gbridge_client.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/chat/chat_empty_state.dart';
 import 'package:grassbag/ui/chat/composer_bar.dart';
+import 'package:grassbag/ui/chat/turn_process_widget.dart';
 import 'package:grassbag/ui/common/grassbag_sheets.dart';
 import 'package:grassbag/ui/features/plugin_detail_page.dart';
+import 'package:grassbag/ui/features/presets_manager_page.dart';
 import 'package:grassbag/ui/onboarding/onboarding_page.dart';
+import 'package:grassbag/ui/sdui/sdui_renderer.dart';
 import 'package:grassbag/ui/settings/settings_page.dart';
 import 'package:grassbag/ui/web/official_web_page.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
@@ -297,7 +301,7 @@ void main() {
       },
     );
 
-    testWidgets('Core HIG controls meet >= 44pt vertical touch target height', (tester) async {
+    testWidgets('Core shared controls keep crisp compact geometry without layout bloat or tier jump', (tester) async {
       var sw = false;
       var seg = 0;
       var chip = false;
@@ -319,10 +323,21 @@ void main() {
                   SizedBox(
                     width: 240,
                     child: GrassBagSegmentedControl(
-                      key: const ValueKey('hig-seg'),
+                      key: const ValueKey('hig-seg-solid'),
                       labels: const ['全部', '已启用'],
                       selectedIndex: seg,
                       tier: GrassBagGlassTier.solid,
+                      onSelected: (i) => seg = i,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: 240,
+                    child: GrassBagSegmentedControl(
+                      key: const ValueKey('hig-seg-liquid'),
+                      labels: const ['全部', '已启用'],
+                      selectedIndex: seg,
+                      tier: GrassBagGlassTier.liquid,
                       onSelected: (i) => seg = i,
                     ),
                   ),
@@ -350,10 +365,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(tester.getSize(find.byKey(const ValueKey('hig-switch'))).height, greaterThanOrEqualTo(44.0));
-      expect(tester.getSize(find.byKey(const ValueKey('hig-seg'))).height, greaterThanOrEqualTo(44.0));
-      expect(tester.getSize(find.byKey(const ValueKey('hig-chip'))).height, greaterThanOrEqualTo(44.0));
-      expect(tester.getSize(find.byKey(const ValueKey('hig-search'))).height, greaterThanOrEqualTo(44.0));
+      // Switch stays crisp 60x28 so grouped rows never bloat asymmetrically vs chevron rows.
+      expect(tester.getSize(find.byKey(const ValueKey('hig-switch'))).height, closeTo(28.0, 0.5));
+      // Segmented control matches exact height across Solid & Liquid tiers (0px jump on tier toggle!).
+      final solidSegH = tester.getSize(find.byKey(const ValueKey('hig-seg-solid'))).height;
+      final liquidSegH = tester.getSize(find.byKey(const ValueKey('hig-seg-liquid'))).height;
+      expect(solidSegH, closeTo(48.0, 0.5));
+      expect((solidSegH - liquidSegH).abs(), lessThan(0.5));
+      // Filter chip & search bar match their crisp v0.3.6 heights without vertical gap doubling.
+      expect(tester.getSize(find.byKey(const ValueKey('hig-chip'))).height, lessThanOrEqualTo(34.0));
+      expect(tester.getSize(find.byKey(const ValueKey('hig-search'))).height, closeTo(40.0, 0.5));
     });
 
     testWidgets(
@@ -883,6 +904,287 @@ void main() {
       await tester.pump(const Duration(seconds: 3));
       expect(tester.takeException(), isNull);
     });
+  });
+
+  group('Rendered Layout Alignment & Zero-Jump Geometry Regressions', () {
+    testWidgets(
+      'GrassBagDirectionalTabSwitcher stretches children full-width and keeps Clip.none',
+      (tester) async {
+        await tester.pumpWidget(
+          _wrapHigApp(
+            const Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 320,
+                  child: GrassBagDirectionalTabSwitcher(
+                    direction: 1,
+                    child: SizedBox(
+                      key: ValueKey('tab-stretch-probe'),
+                      height: 48,
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text('Full-Width Tab Body'),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final boxRect = tester.getRect(find.byType(GrassBagDirectionalTabSwitcher));
+        final childRect = tester.getRect(find.byKey(const ValueKey('tab-stretch-probe')));
+        expect(childRect.width, closeTo(boxRect.width, 0.5));
+        expect(childRect.left, closeTo(boxRect.left, 0.5));
+      },
+    );
+
+    testWidgets(
+      'TurnView aligns user bubble actions uniformly and avoids thinking/tool step stagger',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(390, 844));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+
+        const turn = NormalizedTurn(
+          turnId: 'turn-align-check',
+          stableKey: 'turn-align-check',
+          status: 'completed',
+          userMessage: NormalizedUserMessage(id: 'u-align', text: '检查对齐与行高'),
+          steps: [
+            ReasoningStep(
+              id: 'r-align-1',
+              text: '检查思考步骤与工具步骤垂直中心。',
+              collapsedPreview: '检查思考步骤与工具步骤垂直中心。',
+              durationMs: 1400,
+            ),
+            ToolStep(
+              callId: 't-align-1',
+              name: 'read_file',
+              title: 'read_file · grassbag_glass.dart',
+              status: 'ok',
+              summary: 'ok',
+            ),
+          ],
+          assistantText: '所有步骤已完成对齐校验。',
+        );
+
+        await tester.pumpWidget(
+          _wrapHigApp(
+            Scaffold(
+              body: SingleChildScrollView(
+                padding: const EdgeInsets.all(16),
+                child: TurnView(
+                  turn: turn,
+                  onOpenTerminal: () {},
+                  onPrefillPrompt: (_) {},
+                  onQuoteExcerpt: (_) {},
+                  onEditTurn: (_) {},
+                ),
+              ),
+            ),
+            container: container,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // All 3 user action buttons share identical 36x34 box geometry & vertical center!
+        final copyTooltip = find.byTooltip('复制消息');
+        final quoteTooltip = find.byTooltip('引用消息');
+        final editTooltip = find.byTooltip('编辑重发');
+        expect(copyTooltip, findsOneWidget);
+        expect(quoteTooltip, findsOneWidget);
+        expect(editTooltip, findsOneWidget);
+
+        final copyRect = tester.getRect(copyTooltip);
+        final quoteRect = tester.getRect(quoteTooltip);
+        final editRect = tester.getRect(editTooltip);
+        expect(copyRect.size, equals(const Size(36, 34)));
+        expect(quoteRect.size, equals(const Size(36, 34)));
+        expect(editRect.size, equals(const Size(36, 34)));
+        expect(copyRect.center.dy, closeTo(quoteRect.center.dy, 0.5));
+        expect(quoteRect.center.dy, closeTo(editRect.center.dy, 0.5));
+
+        // Expand process timeline and verify Thinking & Tool rows sit compactly without 44px bloat.
+        await tester.tap(find.byIcon(CupertinoIcons.sparkles).first);
+        await tester.pumpAndSettle();
+        final thinkRect = tester.getRect(find.textContaining('深度思考'));
+        final toolRect = tester.getRect(find.textContaining('grassbag_glass.dart'));
+        expect((toolRect.center.dy - thinkRect.center.dy), lessThanOrEqualTo(42.0));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'PluginDetailPage hero card right-aligns action buttons across full card width on 360dp phone',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final ctrl = container.read(appProvider.notifier);
+        const plugin = PluginItem(
+          id: '@demo/align-plugin',
+          name: '对齐校验插件',
+          desc: '校验英雄卡片底部开关与更新卸载按钮两端对齐',
+          version: '1.2.3',
+          installed: true,
+          enabled: true,
+          removable: true,
+          updateKind: 'registry',
+        );
+        ctrl.state = ctrl.state.copyWith(
+          plugins: const [plugin],
+          connectionPhase: ConnectionPhase.connected,
+        );
+
+        await tester.pumpWidget(
+          _wrapHigApp(
+            const PluginDetailPage(
+              pluginId: '@demo/align-plugin',
+              initialPlugin: plugin,
+            ),
+            container: container,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final switchRect = tester.getRect(find.byType(GrassBagGlassSwitch));
+        final uninstallRect = tester.getRect(find.text('卸载'));
+        // Switch on the left, Uninstall cleanly pushed to the right on the SAME single row at 360dp!
+        expect(switchRect.left, lessThan(120.0));
+        expect(uninstallRect.right, greaterThan(270.0));
+        expect((switchRect.center.dy - uninstallRect.center.dy).abs(), lessThan(4.0));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'Edit local preset sheet prompt header renders on 360dp phone without RenderFlex overflow',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 800));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          _wrapHigApp(
+            Scaffold(
+              body: Consumer(
+                builder: (ctx, ref, _) => Center(
+                  child: ElevatedButton(
+                    onPressed: () => showEditLocalPresetSheet(ctx, ref),
+                    child: const Text('Open Preset Editor'),
+                  ),
+                ),
+              ),
+            ),
+            container: container,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Open Preset Editor'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('从 .md 载入'), findsOneWidget);
+        expect(find.text('高级 YAML'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'Settings Appearance optical strength slider header stays height-stable when reset pill appears',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(390, 844));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final ctrl = container.read(appProvider.notifier);
+        ctrl.state = ctrl.state.copyWith(
+          glassTier: GrassBagGlassTier.liquid,
+          glassOpticalStrength: GrassBagGlassConfig.defaultOpticalStrength,
+        );
+
+        await tester.pumpWidget(
+          _wrapHigApp(
+            SettingsPage(
+              initialSection: SettingsSection.appearance,
+              onOpenWebUi: () {},
+            ),
+            container: container,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final labelFinder = find.byKey(const ValueKey('glass-optical-strength-label'));
+        expect(labelFinder, findsOneWidget);
+        final beforeCenterY = tester.getRect(labelFinder).center.dy;
+
+        // Change optical strength off default so '恢复默认' pill mounts in the same header Row.
+        ctrl.state = ctrl.state.copyWith(glassOpticalStrength: 0.85);
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('glass-optical-strength-reset')), findsOneWidget);
+        final afterCenterY = tester.getRect(labelFinder).center.dy;
+        // Zero live vertical jump (previously jumped +26px mid-drag!).
+        expect((afterCenterY - beforeCenterY).abs(), lessThan(1.5));
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'SduiNodeRenderer 3-metric narrow row inside IntrinsicHeight renders cleanly without crash',
+      (tester) async {
+        tester.view.physicalSize = const Size(1080, 2400);
+        tester.view.devicePixelRatio = 3.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        const sduiRow = <String, dynamic>{
+          'type': 'row',
+          'gap': 10,
+          'children': [
+            {'type': 'metric', 'label': '延迟', 'value': '18ms'},
+            {'type': 'metric', 'label': '吞吐', 'value': '94 t/s'},
+            {'type': 'metric', 'label': '命中率', 'value': '99%'},
+          ],
+        };
+
+        await tester.pumpWidget(
+          _wrapHigApp(
+            Scaffold(
+              body: Padding(
+                padding: const EdgeInsets.all(16),
+                child: IntrinsicHeight(
+                  child: SduiNodeRenderer(
+                    node: sduiRow,
+                    tier: GrassBagGlassTier.solid,
+                    onAction: (_, __) => null,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final r1 = tester.getRect(find.text('18ms'));
+        final r2 = tester.getRect(find.text('94 t/s'));
+        final r3 = tester.getRect(find.text('99%'));
+        // First two cards share row 1; 3rd odd card sits cleanly on row 2 without crashing IntrinsicHeight!
+        expect((r1.center.dy - r2.center.dy).abs(), lessThan(2.0));
+        expect(r3.top, greaterThan(r1.bottom));
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }
 

@@ -710,6 +710,7 @@ class _ToastPositionedHostState extends State<_ToastPositionedHost>
           );
     if (widget.anchorTop) {
       return AnimatedPositioned(
+        key: const ValueKey('toast-anchor-top'),
         duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
         curve: Curves.easeOutCubic,
         left: 16,
@@ -722,6 +723,7 @@ class _ToastPositionedHostState extends State<_ToastPositionedHost>
       );
     }
     return AnimatedPositioned(
+      key: const ValueKey('toast-anchor-bottom'),
       duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
       curve: Curves.easeOutCubic,
       left: 16,
@@ -1511,8 +1513,8 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                                   enablePointerGlow: false,
                                   haptic: false,
                                   child: SizedBox(
-                                    width: 44,
-                                    height: 44,
+                                    width: 36,
+                                    height: 36,
                                     child: Center(
                                       child: GrassBagFresnelGlassSurface(
                                         isCircle: true,
@@ -1563,8 +1565,8 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                                 enablePointerGlow: false,
                                 haptic: true,
                                 child: SizedBox(
-                                  width: 44,
-                                  height: 44,
+                                  width: 36,
+                                  height: 36,
                                   child: Center(
                                     child: GrassBagFresnelGlassSurface(
                                       isCircle: true,
@@ -2730,10 +2732,12 @@ class _RenameWorkspaceSheetBodyState extends ConsumerState<_RenameWorkspaceSheet
                         _ctrl.clear();
                         if (_err != null) setState(() => _err = null);
                       },
-                      child: GrassBagHitTarget(
-                        minWidth: 44,
-                        minHeight: 44,
-                        child: Icon(CupertinoIcons.xmark_circle_fill, size: 16, color: t.text3),
+                      child: SizedBox(
+                        width: 34,
+                        height: 34,
+                        child: Center(
+                          child: Icon(CupertinoIcons.xmark_circle_fill, size: 16, color: t.text3),
+                        ),
                       ),
                     ),
                   ),
@@ -4926,13 +4930,15 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
                 pressedScale: 0.88,
                 enablePointerGlow: false,
                 onTap: () => setState(() => _obscureToken = !_obscureToken),
-                child: GrassBagHitTarget(
-                  minWidth: 44,
-                  minHeight: 44,
-                  child: Icon(
-                    _obscureToken ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
-                    size: 16,
-                    color: t.text3,
+                child: SizedBox(
+                  width: 34,
+                  height: 34,
+                  child: Center(
+                    child: Icon(
+                      _obscureToken ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
+                      size: 16,
+                      color: t.text3,
+                    ),
                   ),
                 ),
               ),
@@ -5430,9 +5436,8 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
                                 _switchToDiffRecord(diffs[activeIdxInList - 1]);
                               }
                             },
-                            child: GrassBagHitTarget(
-                              minWidth: 36,
-                              minHeight: 36,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
                               child: Icon(
                                 CupertinoIcons.chevron_left,
                                 size: 13,
@@ -5466,9 +5471,8 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
                                 _switchToDiffRecord(diffs[activeIdxInList + 1]);
                               }
                             },
-                            child: GrassBagHitTarget(
-                              minWidth: 36,
-                              minHeight: 36,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
                               child: Icon(
                                 CupertinoIcons.chevron_right,
                                 size: 13,
@@ -5532,9 +5536,8 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
                             pressedScale: 0.88,
                             enablePointerGlow: false,
                             onTap: () => _jumpToHunk(-1),
-                            child: GrassBagHitTarget(
-                              minWidth: 36,
-                              minHeight: 36,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
                               child: Icon(CupertinoIcons.chevron_up, size: 12.5, color: t.text2),
                             ),
                           ),
@@ -5556,9 +5559,8 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
                             pressedScale: 0.88,
                             enablePointerGlow: false,
                             onTap: () => _jumpToHunk(1),
-                            child: GrassBagHitTarget(
-                              minWidth: 36,
-                              minHeight: 36,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 3),
                               child: Icon(CupertinoIcons.chevron_down, size: 12.5, color: t.text2),
                             ),
                           ),
@@ -6426,20 +6428,17 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
                     pressedScale: 0.88,
                     enablePointerGlow: false,
                     onTap: () => _jumpToMatch(-1),
-                    child: GrassBagHitTarget(
-                      minWidth: 44,
-                      minHeight: 44,
-                      child: GrassBagFresnelGlassSurface(
-                        isCircle: true,
-                        innerWell: true,
-                        width: 30,
-                        height: 30,
-                        alignment: Alignment.center,
-                        child: Icon(CupertinoIcons.chevron_up, size: 13, color: t.text2),
-                      ),
+                    child: GrassBagFresnelGlassSurface(
+                      isCircle: true,
+                      innerWell: true,
+                      width: 32,
+                      height: 32,
+                      alignment: Alignment.center,
+                      child: Icon(CupertinoIcons.chevron_up, size: 13, color: t.text2),
                     ),
                   ),
                 ),
+                const SizedBox(width: 4),
                 Semantics(
                   button: true,
                   label: '下一个匹配',
@@ -6448,17 +6447,13 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
                     pressedScale: 0.88,
                     enablePointerGlow: false,
                     onTap: () => _jumpToMatch(1),
-                    child: GrassBagHitTarget(
-                      minWidth: 44,
-                      minHeight: 44,
-                      child: GrassBagFresnelGlassSurface(
-                        isCircle: true,
-                        innerWell: true,
-                        width: 30,
-                        height: 30,
-                        alignment: Alignment.center,
-                        child: Icon(CupertinoIcons.chevron_down, size: 13, color: t.text2),
-                      ),
+                    child: GrassBagFresnelGlassSurface(
+                      isCircle: true,
+                      innerWell: true,
+                      width: 32,
+                      height: 32,
+                      alignment: Alignment.center,
+                      child: Icon(CupertinoIcons.chevron_down, size: 13, color: t.text2),
                     ),
                   ),
                 ),
@@ -6549,9 +6544,8 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
                                     Clipboard.setData(ClipboardData(text: widget.command));
                                     ref.read(appProvider.notifier).showToast('已复制命令');
                                   },
-                                  child: GrassBagHitTarget(
-                                    minWidth: 40,
-                                    minHeight: 40,
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(4),
                                     child: Icon(CupertinoIcons.doc_on_doc, size: 13.5, color: t.text3),
                                   ),
                                 ),
@@ -7027,10 +7021,12 @@ class _RenameSessionSheetBodyState extends ConsumerState<_RenameSessionSheetBody
                         _ctrl.clear();
                         if (_err != null) setState(() => _err = null);
                       },
-                      child: GrassBagHitTarget(
-                        minWidth: 44,
-                        minHeight: 44,
-                        child: Icon(CupertinoIcons.xmark_circle_fill, size: 16, color: t.text3),
+                      child: SizedBox(
+                        width: 34,
+                        height: 34,
+                        child: Center(
+                          child: Icon(CupertinoIcons.xmark_circle_fill, size: 16, color: t.text3),
+                        ),
                       ),
                     ),
                   ),
@@ -7925,81 +7921,100 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                 right: 0,
                 child: AnimatedBuilder(
                   animation: _hudCtrl,
-                  child: GrassBagMaterializeTransition(
-                    animation: _hudCtrl,
-                    tier: ambientGlassTier,
-                    alignment: Alignment.topCenter,
-                    scaleFrom: 1.0,
-                    child: Container(
-                      padding: EdgeInsets.fromLTRB(16, topPad + 10, 16, 18),
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topCenter,
-                          end: Alignment.bottomCenter,
-                          colors: isLightSurface
-                              ? [
-                                  const Color(0xDCF4F6FA),
-                                  const Color(0x80F4F6FA),
-                                  Colors.transparent,
-                                ]
-                              : [
-                                  Colors.black.withValues(alpha: 0.72),
-                                  Colors.black.withValues(alpha: 0.28),
-                                  Colors.transparent,
-                                ],
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          if (widget.items.length > 1) ...[
-                            GrassBagGlass(
-                              tier: ambientGlassTier,
-                              borderRadius: 999,
-                              tintColor: hudPillBg,
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                              child: Text(
-                                '${_currentIndex + 1} / ${widget.items.length}',
-                                style: TextStyle(
-                                  color: hudFg,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  fontFeatures: const [FontFeature.tabularFigures()],
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                          ],
-                          Expanded(
-                            child: Text(
-                              item.title?.trim().isNotEmpty == true ? item.title!.trim() : '图片预览',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: hudFg,
-                                fontSize: 14.5,
-                                fontWeight: FontWeight.w600,
-                                shadows: isLightSurface
-                                    ? null
-                                    : const [
-                                        Shadow(color: Color(0x88000000), blurRadius: 6),
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: FadeTransition(
+                          opacity: _hudCtrl,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: isLightSurface
+                                    ? [
+                                        const Color(0xDCF4F6FA),
+                                        const Color(0x80F4F6FA),
+                                        Colors.transparent,
+                                      ]
+                                    : [
+                                        Colors.black.withValues(alpha: 0.72),
+                                        Colors.black.withValues(alpha: 0.28),
+                                        Colors.transparent,
                                       ],
                               ),
                             ),
                           ),
-                          const SizedBox(width: 10),
-                          GrassBagGlassCircleButton(
-                            icon: CupertinoIcons.xmark,
-                            size: 44,
-                            iconSize: 16,
-                            iconColor: hudFg,
-                            tintColor: hudPillBg,
-                            tooltip: '关闭预览',
-                            tier: ambientGlassTier,
-                            onTap: () => Navigator.of(context).pop(),
-                          ),
-                        ],
+                        ),
                       ),
-                    ),
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(16, topPad + 10, 16, 18),
+                        child: GrassBagMaterializeTransition(
+                          animation: _hudCtrl,
+                          tier: ambientGlassTier,
+                          alignment: Alignment.topCenter,
+                          scaleFrom: 1.0,
+                          child: Row(
+                            children: [
+                              if (widget.items.length > 1) ...[
+                                GrassBagGlass(
+                                  tier: ambientGlassTier,
+                                  borderRadius: 999,
+                                  tintColor: hudPillBg,
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                  child: Text(
+                                    '${_currentIndex + 1} / ${widget.items.length}',
+                                    style: TextStyle(
+                                      color: hudFg,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      fontFeatures: const [FontFeature.tabularFigures()],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                              ],
+                              Expanded(
+                                child: FadeTransition(
+                                  opacity: resolveEffectiveGlassTier(context, ambientGlassTier) ==
+                                          GrassBagGlassTier.solid
+                                      ? kAlwaysCompleteAnimation
+                                      : _hudCtrl,
+                                  child: Text(
+                                    item.title?.trim().isNotEmpty == true
+                                        ? item.title!.trim()
+                                        : '图片预览',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: hudFg,
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w600,
+                                      shadows: isLightSurface
+                                          ? null
+                                          : const [
+                                              Shadow(color: Color(0x88000000), blurRadius: 6),
+                                            ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              GrassBagGlassCircleButton(
+                                icon: CupertinoIcons.xmark,
+                                size: 44,
+                                iconSize: 16,
+                                iconColor: hudFg,
+                                tintColor: hudPillBg,
+                                tooltip: '关闭预览',
+                                tier: ambientGlassTier,
+                                onTap: () => Navigator.of(context).pop(),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                   builder: (_, child) {
                     final v = _hudCtrl.value;
@@ -8030,125 +8045,145 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                       ),
                     );
                   },
-                  child: GrassBagMaterializeTransition(
-                    animation: _hudCtrl,
-                    tier: ambientGlassTier,
-                    alignment: Alignment.bottomCenter,
-                    scaleFrom: 1.0,
-                    child: Container(
-                    padding: EdgeInsets.fromLTRB(16, 20, 16, bottomPad + 14),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.bottomCenter,
-                        end: Alignment.topCenter,
-                        colors: isLightSurface
-                            ? [
-                                const Color(0xE8F4F6FA),
-                                const Color(0x90F4F6FA),
-                                Colors.transparent,
-                              ]
-                            : [
-                                Colors.black.withValues(alpha: 0.78),
-                                Colors.black.withValues(alpha: 0.32),
-                                Colors.transparent,
-                              ],
-                      ),
-                    ),
-                    child: ValueListenableBuilder<double>(
-                      valueListenable: _scaleNotifier,
-                      builder: (_, scaleVal, __) {
-                        final metaParts = <String>[
-                          if (dim != null) '${dim.width.round()} × ${dim.height.round()}',
-                          if (sizeLabel.isNotEmpty) sizeLabel,
-                          if (scaleVal > 1.03) '${scaleVal.toStringAsFixed(1)}×',
-                        ];
-                        return Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (metaParts.isNotEmpty) ...[
-                              Text(
-                                metaParts.join(' · '),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: hudMuted,
-                                  fontSize: 11.8,
-                                  fontWeight: FontWeight.w500,
-                                  fontFeatures: const [FontFeature.tabularFigures()],
-                                ),
-                              ),
-                              const SizedBox(height: 10),
-                            ],
-                            SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              physics: const BouncingScrollPhysics(),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  AnimatedSize(
-                                    duration: hudDur,
-                                    curve: Curves.easeOutCubic,
-                                    child: scaleVal > 1.05
-                                        ? Padding(
-                                            padding: const EdgeInsets.only(right: 8),
-                                            child: _LightboxHudPill(
-                                              icon: CupertinoIcons.arrow_down_right_arrow_up_left,
-                                              label: '1× 还原',
-                                              fg: hudFg,
-                                              bg: hudPillBg,
-                                              onTap: () =>
-                                                  _keyFor(_currentIndex).currentState?.resetZoom(),
-                                            ),
-                                          )
-                                        : const SizedBox.shrink(),
-                                  ),
-                                  _LightboxHudPill(
-                                    icon: _surfaceIcon(_surface),
-                                    label: _surfaceLabel(_surface),
-                                    fg: hudFg,
-                                    bg: hudPillBg,
-                                    onTap: _cycleSurface,
-                                  ),
-                                  if (item.url != null && item.url!.isNotEmpty) ...[
-                                    const SizedBox(width: 8),
-                                    _LightboxHudPill(
-                                      icon: _copiedUrl
-                                          ? CupertinoIcons.checkmark
-                                          : CupertinoIcons.link,
-                                      label: _copiedUrl ? '已复制' : '复制链接',
-                                      fg: _copiedUrl ? const Color(0xFF34D399) : hudFg,
-                                      bg: hudPillBg,
-                                      onTap: _copyUrl,
-                                    ),
-                                  ],
-                                  const SizedBox(width: 8),
-                                  _LightboxHudPill(
-                                    icon: CupertinoIcons.share,
-                                    label: '分享',
-                                    fg: hudFg,
-                                    bg: hudPillBg,
-                                    busy: _busyAction,
-                                    onTap: _shareImage,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  _LightboxHudPill(
-                                    icon: _savedFlash
-                                        ? CupertinoIcons.checkmark_alt
-                                        : CupertinoIcons.arrow_down_to_line,
-                                    label: _savedFlash ? '已保存' : '保存',
-                                    fg: _savedFlash ? const Color(0xFF34D399) : hudFg,
-                                    bg: hudPillBg,
-                                    busy: _busyAction,
-                                    onTap: _saveImage,
-                                  ),
-                                ],
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: FadeTransition(
+                          opacity: _hudCtrl,
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.bottomCenter,
+                                end: Alignment.topCenter,
+                                colors: isLightSurface
+                                    ? [
+                                        const Color(0xE8F4F6FA),
+                                        const Color(0x90F4F6FA),
+                                        Colors.transparent,
+                                      ]
+                                    : [
+                                        Colors.black.withValues(alpha: 0.78),
+                                        Colors.black.withValues(alpha: 0.32),
+                                        Colors.transparent,
+                                      ],
                               ),
                             ),
-                          ],
-                        );
-                      },
-                    ),
-                  ),
+                          ),
+                        ),
+                      ),
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(16, 20, 16, bottomPad + 14),
+                        child: GrassBagMaterializeTransition(
+                          animation: _hudCtrl,
+                          tier: ambientGlassTier,
+                          alignment: Alignment.bottomCenter,
+                          scaleFrom: 1.0,
+                          child: ValueListenableBuilder<double>(
+                            valueListenable: _scaleNotifier,
+                            builder: (_, scaleVal, __) {
+                              final metaParts = <String>[
+                                if (dim != null) '${dim.width.round()} × ${dim.height.round()}',
+                                if (sizeLabel.isNotEmpty) sizeLabel,
+                                if (scaleVal > 1.03) '${scaleVal.toStringAsFixed(1)}×',
+                              ];
+                              return Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (metaParts.isNotEmpty) ...[
+                                    FadeTransition(
+                                      opacity: resolveEffectiveGlassTier(
+                                                context,
+                                                ambientGlassTier,
+                                              ) ==
+                                              GrassBagGlassTier.solid
+                                          ? kAlwaysCompleteAnimation
+                                          : _hudCtrl,
+                                      child: Text(
+                                        metaParts.join(' · '),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: hudMuted,
+                                          fontSize: 11.8,
+                                          fontWeight: FontWeight.w500,
+                                          fontFeatures: const [FontFeature.tabularFigures()],
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 10),
+                                  ],
+                                  SingleChildScrollView(
+                                    scrollDirection: Axis.horizontal,
+                                    physics: const BouncingScrollPhysics(),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        AnimatedSize(
+                                          duration: hudDur,
+                                          curve: Curves.easeOutCubic,
+                                          child: scaleVal > 1.05
+                                              ? Padding(
+                                                  padding: const EdgeInsets.only(right: 8),
+                                                  child: _LightboxHudPill(
+                                                    icon: CupertinoIcons.arrow_down_right_arrow_up_left,
+                                                    label: '1× 还原',
+                                                    fg: hudFg,
+                                                    bg: hudPillBg,
+                                                    onTap: () =>
+                                                        _keyFor(_currentIndex).currentState?.resetZoom(),
+                                                  ),
+                                                )
+                                              : const SizedBox.shrink(),
+                                        ),
+                                        _LightboxHudPill(
+                                          icon: _surfaceIcon(_surface),
+                                          label: _surfaceLabel(_surface),
+                                          fg: hudFg,
+                                          bg: hudPillBg,
+                                          onTap: _cycleSurface,
+                                        ),
+                                        if (item.url != null && item.url!.isNotEmpty) ...[
+                                          const SizedBox(width: 8),
+                                          _LightboxHudPill(
+                                            icon: _copiedUrl
+                                                ? CupertinoIcons.checkmark
+                                                : CupertinoIcons.link,
+                                            label: _copiedUrl ? '已复制' : '复制链接',
+                                            fg: _copiedUrl ? const Color(0xFF34D399) : hudFg,
+                                            bg: hudPillBg,
+                                            onTap: _copyUrl,
+                                          ),
+                                        ],
+                                        const SizedBox(width: 8),
+                                        _LightboxHudPill(
+                                          icon: CupertinoIcons.share,
+                                          label: '分享',
+                                          fg: hudFg,
+                                          bg: hudPillBg,
+                                          busy: _busyAction,
+                                          onTap: _shareImage,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        _LightboxHudPill(
+                                          icon: _savedFlash
+                                              ? CupertinoIcons.checkmark_alt
+                                              : CupertinoIcons.arrow_down_to_line,
+                                          label: _savedFlash ? '已保存' : '保存',
+                                          fg: _savedFlash ? const Color(0xFF34D399) : hudFg,
+                                          bg: hudPillBg,
+                                          busy: _busyAction,
+                                          onTap: _saveImage,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -8184,33 +8219,29 @@ class _LightboxHudPill extends StatelessWidget {
       button: true,
       enabled: !busy,
       label: label,
-      child: GrassBagHitTarget(
-        minWidth: 44,
-        minHeight: 44,
-        child: GrassBagGlassPillButton(
-          tier: tier,
-          height: 38,
-          tintColor: bg,
-          padding: const EdgeInsets.symmetric(horizontal: 13),
-          onTap: busy ? () {} : onTap,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (busy)
-                GrassBagActivityIndicator(radius: 6, color: fg)
-              else
-                Icon(icon, size: 14, color: fg),
-              const SizedBox(width: 5.5),
-              Text(
-                label,
-                style: TextStyle(
-                  color: fg,
-                  fontSize: 12.2,
-                  fontWeight: FontWeight.w600,
-                ),
+      child: GrassBagGlassPillButton(
+        tier: tier,
+        height: 38,
+        tintColor: bg,
+        padding: const EdgeInsets.symmetric(horizontal: 13),
+        onTap: busy ? () {} : onTap,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (busy)
+              GrassBagActivityIndicator(radius: 6, color: fg)
+            else
+              Icon(icon, size: 14, color: fg),
+            const SizedBox(width: 5.5),
+            Text(
+              label,
+              style: TextStyle(
+                color: fg,
+                fontSize: 12.2,
+                fontWeight: FontWeight.w600,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );

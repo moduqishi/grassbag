@@ -2197,10 +2197,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         !showRemoteBasicBanner &&
         !showLocalAndroidBanner &&
         !showLocalDesktopErrorBanner;
-    final hasNonPhoneTopBanner = showAppUpdatePill ||
-        showRemoteBasicBanner ||
-        showLocalAndroidBanner ||
-        showLocalDesktopErrorBanner;
     final baseListTopPad = topPad + 76.0;
     final currentBannerH = _topBannerStackHeight.value;
     _lastListTopPad = baseListTopPad + (currentBannerH > 0.5 ? currentBannerH + 12.0 : 0.0);
@@ -2952,8 +2948,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                           haptic: true,
                                           onTap: ctrl.dismissAppUpdateBanner,
                                           child: SizedBox(
-                                            width: 44,
-                                            height: 44,
+                                            width: 34,
+                                            height: 34,
                                             child: Center(
                                               child: Icon(
                                                 CupertinoIcons.xmark,
@@ -3451,7 +3447,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
                 // In-App Live Phone-Control Floating Pill stacked cleanly inside the same
                 // measured Column so it NEVER overlaps another top status banner at any font scale!
-                _LivePhoneControlOverlayPill(hasSiblingBannerAbove: hasNonPhoneTopBanner),
+                const _LivePhoneControlOverlayPill(),
                       ],
                     ),
                   ),
@@ -5963,9 +5959,7 @@ class _HeaderLiveStatusChip extends ConsumerWidget {
 }
 
 class _LivePhoneControlOverlayPill extends ConsumerWidget {
-  const _LivePhoneControlOverlayPill({this.hasSiblingBannerAbove = false});
-
-  final bool hasSiblingBannerAbove;
+  const _LivePhoneControlOverlayPill();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -6000,7 +5994,7 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
     ];
 
     return Padding(
-      padding: EdgeInsets.only(top: hasSiblingBannerAbove ? 8.0 : 0.0),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 440),
@@ -6066,9 +6060,9 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
                         elevated: hasHandoff,
                         interactive: true,
                         tintColor: hasHandoff ? t.primary : null,
-                        height: 40,
+                        height: 32,
                         alignment: Alignment.center,
-                        padding: const EdgeInsets.symmetric(horizontal: 13),
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
                         child: Text(
                           hasHandoff ? '已完成，继续' : (slice.paused ? '继续' : '暂停'),
                           style: TextStyle(
@@ -6097,10 +6091,10 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
                         isPill: true,
                         elevated: true,
                         interactive: true,
-                        height: 40,
+                        height: 32,
                         alignment: Alignment.center,
                         tintColor: t.isDark ? const Color(0xFFD93835) : t.err,
-                        padding: const EdgeInsets.symmetric(horizontal: 13),
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
                         child: const Text(
                           '急停',
                           style: TextStyle(
@@ -6292,7 +6286,7 @@ class _ReconnectingRecoveryBannerPill extends ConsumerWidget {
     final t = GrassBagTokens.of(context);
     final ctrl = ref.read(appProvider.notifier);
     return Padding(
-      padding: const EdgeInsets.only(top: 6),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 440),
@@ -6415,7 +6409,7 @@ class _BackgroundApprovalBannerPillState
                   children: [
                     GrassBagGlassPillButton(
                       tier: widget.tier,
-                      height: 40,
+                      height: 36,
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       onTap: () => ref.read(appProvider.notifier).selectSession(bgPending.id),
                       child: Row(
@@ -6442,18 +6436,14 @@ class _BackgroundApprovalBannerPillState
                       ),
                     ),
                     const SizedBox(width: 6),
-                    GrassBagHitTarget(
-                      minWidth: 44,
-                      minHeight: 44,
-                      child: GrassBagGlassCircleButton(
-                        tier: widget.tier,
-                        size: 38,
-                        iconSize: 13,
-                        icon: CupertinoIcons.xmark,
-                        iconColor: t.text2,
-                        tooltip: '暂不提示',
-                        onTap: () => setState(() => _dismissedIds.add(bgPending.id)),
-                      ),
+                    GrassBagGlassCircleButton(
+                      tier: widget.tier,
+                      size: 36,
+                      iconSize: 13,
+                      icon: CupertinoIcons.xmark,
+                      iconColor: t.text2,
+                      tooltip: '暂不提示',
+                      onTap: () => setState(() => _dismissedIds.add(bgPending.id)),
                     ),
                   ],
                 ),
@@ -6521,7 +6511,7 @@ class _InChatSearchBar extends ConsumerWidget {
       borderRadius: 20,
       elevated: true,
       interactiveGlow: false,
-      padding: const EdgeInsets.fromLTRB(10, 4, 6, 4),
+      padding: const EdgeInsets.fromLTRB(12, 3, 4, 3),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -6566,7 +6556,7 @@ class _InChatSearchBar extends ConsumerWidget {
                     placeholderStyle: TextStyle(fontSize: 13, color: t.text3),
                     style: TextStyle(fontSize: 13.5, color: t.text),
                     decoration: const BoxDecoration(),
-                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    padding: const EdgeInsets.symmetric(vertical: 7),
                     textInputAction: TextInputAction.search,
                     onChanged: onChanged,
                     onSubmitted: (_) => onStep(1),
@@ -6611,8 +6601,8 @@ class _InChatSearchBar extends ConsumerWidget {
                                   focusNode.requestFocus();
                                 },
                                 child: SizedBox(
-                                  width: 36,
-                                  height: 44,
+                                  width: 28,
+                                  height: 34,
                                   child: Center(
                                     child: Icon(
                                       CupertinoIcons.clear_circled_solid,
@@ -6637,8 +6627,8 @@ class _InChatSearchBar extends ConsumerWidget {
                                 enablePointerGlow: false,
                                 onTap: () => onStep(-1),
                                 child: SizedBox(
-                                  width: 44,
-                                  height: 44,
+                                  width: 32,
+                                  height: 34,
                                   child: Center(
                                     child: Icon(
                                       CupertinoIcons.chevron_up,
@@ -6663,8 +6653,8 @@ class _InChatSearchBar extends ConsumerWidget {
                                 enablePointerGlow: false,
                                 onTap: () => onStep(1),
                                 child: SizedBox(
-                                  width: 44,
-                                  height: 44,
+                                  width: 32,
+                                  height: 34,
                                   child: Center(
                                     child: Icon(
                                       CupertinoIcons.chevron_down,
@@ -6691,8 +6681,8 @@ class _InChatSearchBar extends ConsumerWidget {
                     enablePointerGlow: false,
                     onTap: onClose,
                     child: SizedBox(
-                      width: 44,
-                      height: 44,
+                      width: 34,
+                      height: 34,
                       child: Center(
                         child: Icon(CupertinoIcons.xmark, size: 14.5, color: t.text2),
                       ),
@@ -6823,7 +6813,7 @@ class _PendingInboxBannerPill extends ConsumerWidget {
       if (!slice.hasInlineUnsentStrip && slice.unsentCount > 0) '${slice.unsentCount} 未发送',
     ];
     return Padding(
-      padding: const EdgeInsets.only(top: 6),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 440),

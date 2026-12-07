@@ -385,19 +385,17 @@ class DshGeneralSettingsView extends ConsumerWidget {
                     ? '插话引导：在当前步骤间隙立即注入新指令'
                     : '本轮后排队：等待当前回复结束后自动发送',
               ),
-              trailing: GrassBagHitTarget(
-                child: SizedBox(
-                  width: 140,
-                  child: GrassBagSegmentedControl(
-                    key: const ValueKey('setting-busy-enter-mode-seg'),
-                    labels: const ['排队', '插话'],
-                    selectedIndex: state.busyEnterMode == 'steer' ? 1 : 0,
-                    tier: state.glassTier,
-                    height: 36,
-                    onSelected: (idx) {
-                      unawaited(ctrl.setBusyEnterMode(idx == 1 ? 'steer' : 'queue'));
-                    },
-                  ),
+              trailing: SizedBox(
+                width: 108,
+                child: GrassBagSegmentedControl(
+                  key: const ValueKey('setting-busy-enter-mode-seg'),
+                  labels: const ['排队', '插话'],
+                  selectedIndex: state.busyEnterMode == 'steer' ? 1 : 0,
+                  tier: state.glassTier,
+                  height: 34,
+                  onSelected: (idx) {
+                    unawaited(ctrl.setBusyEnterMode(idx == 1 ? 'steer' : 'queue'));
+                  },
                 ),
               ),
             ),

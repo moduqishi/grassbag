@@ -1139,8 +1139,8 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                         enablePointerGlow: false,
                         haptic: true,
                         onTap: () => setState(() => _showDesktopAdvancedCopy = !_showDesktopAdvancedCopy),
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 40),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -1222,8 +1222,8 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                         enablePointerGlow: false,
                         haptic: true,
                         onTap: () => setState(() => _showCliCommands = !_showCliCommands),
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 40),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -2175,22 +2175,20 @@ class _GuideSegmentPill extends StatelessWidget {
       enablePointerGlow: false,
       haptic: true,
       onTap: onTap,
-      child: GrassBagHitTarget(
-        child: GrassBagFresnelGlassSurface(
-          borderRadius: 11,
-          innerWell: !selected,
-          elevated: selected,
-          interactive: true,
-          tintColor: selected ? t.primarySoft : null,
-          padding: const EdgeInsets.symmetric(vertical: 8.5),
-          alignment: Alignment.center,
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: selected ? t.primary : t.text2,
-            ),
+      child: GrassBagFresnelGlassSurface(
+        borderRadius: 11,
+        innerWell: !selected,
+        elevated: selected,
+        interactive: true,
+        tintColor: selected ? t.primarySoft : null,
+        padding: const EdgeInsets.symmetric(vertical: 8.5),
+        alignment: Alignment.center,
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: selected ? t.primary : t.text2,
           ),
         ),
       ),

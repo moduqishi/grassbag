@@ -1341,9 +1341,8 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                     haptic: true,
                     enablePointerGlow: false,
                     onTap: ctrl.clearActivePluginInstall,
-                    child: GrassBagHitTarget(
-                      minWidth: 44,
-                      minHeight: 44,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                       child: Text('收起', style: TextStyle(fontSize: 12.5, color: t.text3)),
                     ),
                   ),
@@ -2044,9 +2043,8 @@ class _MarketIndexesSheetBodyState extends ConsumerState<_MarketIndexesSheetBody
                       haptic: true,
                       enablePointerGlow: false,
                       onTap: () => setState(() => _urls.removeAt(i)),
-                      child: GrassBagHitTarget(
-                        minWidth: 44,
-                        minHeight: 44,
+                      child: Padding(
+                        padding: const EdgeInsets.all(6),
                         child: Icon(CupertinoIcons.minus_circle_fill, size: 19, color: t.err),
                       ),
                     ),

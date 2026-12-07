@@ -586,52 +586,48 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                       pressedScale: 0.94,
                       enablePointerGlow: false,
                       haptic: true,
-                      child: GrassBagHitTarget(
-                        child: GrassBagFresnelGlassSurface(
-                          isPill: true,
-                          innerWell: true,
-                          interactive: true,
-                          tintColor: t.primarySoft,
-                          height: 34,
-                          padding: const EdgeInsets.symmetric(horizontal: 11),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                CupertinoIcons.chevron_left_slash_chevron_right,
-                                size: 14,
+                      child: GrassBagFresnelGlassSurface(
+                        isPill: true,
+                        innerWell: true,
+                        interactive: true,
+                        tintColor: t.primarySoft,
+                        height: 34,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              CupertinoIcons.chevron_left_slash_chevron_right,
+                              size: 14,
+                              color: t.primary,
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              '终端',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
                                 color: t.primary,
                               ),
-                              const SizedBox(width: 5),
-                              Text(
-                                '终端',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  color: t.primary,
-                                ),
-                              ),
-                            ],
-                          ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 8),
                     Tooltip(
                       message: '收起工作台',
                       child: GrassBagSpringTap(
                         onTap: () => widget.onClose?.call(),
                         pressedScale: 0.88,
                         haptic: true,
-                        child: GrassBagHitTarget(
-                          child: GrassBagFresnelGlassSurface(
-                            isCircle: true,
-                            innerWell: true,
-                            width: 36,
-                            height: 36,
-                            alignment: Alignment.center,
-                            child: Icon(CupertinoIcons.sidebar_right, size: 17, color: t.primary),
-                          ),
+                        child: GrassBagFresnelGlassSurface(
+                          isCircle: true,
+                          innerWell: true,
+                          width: 34,
+                          height: 34,
+                          alignment: Alignment.center,
+                          child: Icon(CupertinoIcons.sidebar_right, size: 16.5, color: t.primary),
                         ),
                       ),
                     ),
@@ -1136,7 +1132,6 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                 child: GrassBagSpringTap(
                                   pressedScale: 0.90,
                                   borderRadius: 999,
-                                  minHitHeight: 40,
                                   enablePointerGlow: false,
                                   haptic: true,
                                   onTap: () => showDiffSheet(
@@ -1190,8 +1185,8 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                   haptic: true,
                                   onTap: citeNodePath,
                                   child: SizedBox(
-                                    width: 44,
-                                    height: 44,
+                                    width: 34,
+                                    height: 34,
                                     child: Center(
                                       child: Icon(
                                         CupertinoIcons.at,
@@ -1323,7 +1318,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               physics: const BouncingScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(4, 4, 8, 8),
+              padding: const EdgeInsets.fromLTRB(4, 0, 8, 0),
               child: Row(
                 children: [
                   for (final item in scopes) ...[

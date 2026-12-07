@@ -1602,27 +1602,19 @@ class _GrassBagMaterializeTransitionState
         ),
       );
     }
-    // Delegate optical defogging directly to `GlassMaterializeTransition` (driving shader
-    // `visibility` without ever wrapping `BackdropFilterLayer` in an outer `OpacityLayer`),
-    // while driving scale smoothly through `_scaleAnim` (`easeOutCubic` or underdamped spring)
-    // instead of `GlassMaterializeTransition`'s linear `t=0.92` hard-stop!
-    final materialized = GrassBagMaterializeScope(
+    // Delegate BOTH optical defogging AND scale directly to `GlassMaterializeTransition`
+    // so `LiquidGlassSelfScaleScope` stays active during entrance/exit scale animations
+    // (an outer `ScaleTransition` with `scaleFrom: 1.0` leaves `selfScaled == false`,
+    // causing Impeller to freeze backdrop UVs at the initial shrunken scale/offset!).
+    return GrassBagMaterializeScope(
       animation: widget.animation,
       child: GlassMaterializeTransition(
         animation: widget.animation,
         alignment: widget.alignment,
-        scaleFrom: 1.0,
+        scaleFrom: reduceMotion ? 1.0 : widget.scaleFrom,
         contentSigma: reduceMotion ? 0.0 : widget.contentSigma,
         child: widget.child,
       ),
-    );
-    if (reduceMotion || (widget.scaleFrom - 1.0).abs() < 0.001) {
-      return materialized;
-    }
-    return ScaleTransition(
-      alignment: widget.alignment,
-      scale: _scaleAnim,
-      child: materialized,
     );
   }
 }
@@ -1794,10 +1786,24 @@ class GrassBagGlass extends StatelessWidget {
                   clipBehavior: clipBehavior,
                   child: innerChild,
                 ));
-      return DecoratedBox(
+      final nestedWidget = DecoratedBox(
         decoration: ShapeDecoration(color: nestedFill, shape: nestedShape),
         child: clippedNested,
       );
+      if (materializeAnim != null) {
+        return AnimatedBuilder(
+          animation: materializeAnim,
+          child: nestedWidget,
+          builder: (_, inner) => GrassBagControlledOpacity(
+            opacity: materializeAnim.value.clamp(0.0, 1.0),
+            child: inner,
+          ),
+        );
+      }
+      final mat = GrassBagMaterializeScope.progressOf(context);
+      return mat >= 0.999
+          ? nestedWidget
+          : GrassBagControlledOpacity(opacity: mat, child: nestedWidget);
     }
     final effectiveOwnLayer = isOverlayPlatter ||
         platformViewBackdrop ||
@@ -1833,21 +1839,11 @@ class GrassBagGlass extends StatelessWidget {
 
     final ShapeBorder glowClipShape = isOval
         ? const CircleBorder()
-        : RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(borderRadius));
-    // Place genuine GPU `GlassGlow` INSIDE `GlassContainer` when `interactiveGlow` is enabled so
-    // Impeller receives `uTouchPosition`/`uTouchIntensity` for real 3D bevel rim touch speculars!
-    final Widget glassContent = interactiveGlow
-        ? GlassGlow(
-            clipper: ShapeBorderClipper(shape: glowClipShape),
-            glowColor: (tintColor ?? t.primaryHi).withValues(alpha: t.isDark ? 0.28 : 0.18),
-            glowRadius: 1.35,
-            glowBlurRadius: 12.0,
-            hitTestBehavior: HitTestBehavior.translucent,
-            child: child,
-          )
-        : child;
+        : (borderRadius >= 900
+            ? const StadiumBorder()
+            : RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(borderRadius)));
 
-    final Widget interactiveGlass = GlassContainer(
+    Widget interactiveGlass = GlassContainer(
       useOwnLayer: effectiveOwnLayer,
       platformViewBackdrop: platformViewBackdrop,
       quality: useCardQuality
@@ -1862,13 +1858,25 @@ class GrassBagGlass extends StatelessWidget {
           ? const LiquidOval()
           : LiquidRoundedSuperellipse(borderRadius: borderRadius),
       settings: effectiveOwnLayer ? resolvedSettings : null,
-      child: glassContent,
+      child: child,
     );
+    if (interactiveGlow) {
+      interactiveGlass = GlassGlow(
+        clipper: ShapeBorderClipper(shape: glowClipShape),
+        glowColor: (tintColor ?? t.primaryHi).withValues(alpha: t.isDark ? 0.28 : 0.18),
+        glowRadius: 1.35,
+        glowBlurRadius: 12.0,
+        hitTestBehavior: HitTestBehavior.translucent,
+        child: interactiveGlass,
+      );
+    }
 
     if (externalizeDarkShadow || externalizeLightShadow) {
       final outerShape = isOval
           ? const CircleBorder()
-          : RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(borderRadius));
+          : (borderRadius >= 900
+              ? const StadiumBorder()
+              : RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(borderRadius)));
       final baseShadows = externalizeDarkShadow
           ? [
               BoxShadow(
@@ -2335,7 +2343,7 @@ class _GrassBagGlassSearchBarState extends State<GrassBagGlassSearchBar> {
         context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
             false;
     final field = ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 44),
+      constraints: const BoxConstraints(minHeight: 40),
       child: Row(
         children: [
           const SizedBox(width: 12),
@@ -2352,7 +2360,7 @@ class _GrassBagGlassSearchBarState extends State<GrassBagGlassSearchBar> {
               cursorColor: t.primary,
               textInputAction: TextInputAction.search,
               decoration: null,
-              padding: const EdgeInsets.symmetric(vertical: 10),
+              padding: const EdgeInsets.symmetric(vertical: 8),
               contextMenuBuilder: buildGrassBagEditableContextMenu,
             ),
           ),
@@ -2380,8 +2388,8 @@ class _GrassBagGlassSearchBarState extends State<GrassBagGlassSearchBar> {
                         pressedScale: 0.88,
                         enablePointerGlow: false,
                         child: SizedBox(
-                          width: 44,
-                          height: 44,
+                          width: 40,
+                          height: 40,
                           child: Center(
                             child: Icon(
                               CupertinoIcons.clear_circled_solid,
@@ -2534,38 +2542,22 @@ class GrassBagGlassSwitch extends StatelessWidget {
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
     return _GrassBagLensScope(
       tier: effectiveTier,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 44),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: onChanged != null
-              ? () {
-                  GrassBagHaptics.selection();
-                  onChanged!(!value);
-                }
-              : null,
-          child: Center(
-            widthFactor: 1.0,
-            heightFactor: 1.0,
-            child: GlassSwitch(
-              value: value,
-              onChanged: onChanged,
-              activeColor: resolvedActive,
-              inactiveColor: resolvedInactive,
-              width: 60.0,
-              height: 28.0,
-              useOwnLayer: false,
-              quality: lensQuality,
-              settings: _interactiveLensSettings(
-                effectiveTier,
-                refractiveIndex: 1.40,
-                chromaticAberration: 0.16,
-                opticalStrength: opticalStrength,
-              ),
-              enableHaptics: true,
-            ),
-          ),
+      child: GlassSwitch(
+        value: value,
+        onChanged: onChanged,
+        activeColor: resolvedActive,
+        inactiveColor: resolvedInactive,
+        width: 60.0,
+        height: 28.0,
+        useOwnLayer: false,
+        quality: lensQuality,
+        settings: _interactiveLensSettings(
+          effectiveTier,
+          refractiveIndex: 1.40,
+          chromaticAberration: 0.16,
+          opticalStrength: opticalStrength,
         ),
+        enableHaptics: true,
       ),
     );
   }
@@ -2762,14 +2754,7 @@ class _GrassBagSolidSpringSwitchState extends State<_GrassBagSolidSpringSwitch>
                 }
               }
             : null,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44),
-          child: Center(
-            widthFactor: 1.0,
-            heightFactor: 1.0,
-            child: enabled ? body : Opacity(opacity: 0.45, child: body),
-          ),
-        ),
+        child: enabled ? body : Opacity(opacity: 0.45, child: body),
       ),
     );
   }
@@ -2787,7 +2772,7 @@ class GrassBagSegmentedControl extends StatelessWidget {
     required this.selectedIndex,
     required this.onSelected,
     required this.tier,
-    this.height = 44,
+    this.height = 40,
   });
 
   final List<String> labels;
@@ -2938,9 +2923,9 @@ class GrassBagSegmentedControl extends StatelessWidget {
           );
 
     return Padding(
-      // Reserve >= 8pt vertical breathing room so `indicatorExpansion: vertical: 7`
-      // never gets sheared by parent clips during interactive touch lift.
-      padding: const EdgeInsets.symmetric(vertical: 8),
+      // Keep identical vertical padding across Liquid, Frosted, and Solid tiers so
+      // switching glass tiers NEVER causes a vertical layout jump!
+      padding: const EdgeInsets.symmetric(vertical: 4),
       child: _GrassBagLensScope(
         tier: effectiveTier,
         child: control,
@@ -3080,111 +3065,105 @@ class _GrassBagScrollableSolidSegmentedControlState
     final pillRadius = (widget.height - 5) / 2;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
-      child: ConstrainedBox(
-        constraints: BoxConstraints(minHeight: math.max(widget.height, 44.0)),
-        child: Center(
-          widthFactor: 1.0,
-          child: Container(
-            height: widget.height,
-            padding: const EdgeInsets.all(2.5),
-            decoration: BoxDecoration(
-              color: widget.bgColor,
-              borderRadius: BorderRadius.circular(widget.height / 2),
-            ),
-            child: Stack(
-              children: [
-                SingleChildScrollView(
-                  controller: _scrollCtrl,
-                  scrollDirection: Axis.horizontal,
-                  physics: const BouncingScrollPhysics(),
-                  child: Stack(
-                    key: _rowKey,
-                    children: [
-                      if (_hasMeasured)
-                        ListenableBuilder(
-                          listenable: Listenable.merge([_leftSpring, _widthSpring]),
-                          builder: (_, __) => Positioned(
-                            left: _leftSpring.value,
-                            top: 0,
-                            bottom: 0,
-                            width: math.max(0.0, _widthSpring.value),
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                color: widget.indicatorColor,
-                                borderRadius: BorderRadius.circular(pillRadius),
-                                boxShadow: t.isDark
-                                    ? null
-                                    : const [
-                                        BoxShadow(
-                                          color: Color(0x14000000),
-                                          blurRadius: 6,
-                                          offset: Offset(0, 1.5),
-                                        ),
-                                      ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      Row(
-                        children: [
-                          for (var i = 0; i < widget.labels.length; i++)
-                            Semantics(
-                              button: true,
-                              selected: i == widget.selectedIndex,
-                              label: widget.labels[i],
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                onTap: () => widget.onSelected(i),
-                                child: Container(
-                                  key: _itemKeys[i],
-                                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                                  alignment: Alignment.center,
-                                  child: Text(
-                                    widget.labels[i],
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: i == widget.selectedIndex
-                                        ? widget.selectedStyle
-                                        : widget.unselectedStyle,
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-                Positioned(
-                  right: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: 24,
-                  child: IgnorePointer(
-                    child: AnimatedOpacity(
-                      duration: GrassBagMotion.duration(context, GrassBagMotion.microDuration),
-                      opacity: _canScrollRight ? 1.0 : 0.0,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.horizontal(
-                            right: Radius.circular(pillRadius),
-                          ),
-                          gradient: LinearGradient(
-                            begin: Alignment.centerLeft,
-                            end: Alignment.centerRight,
-                            colors: [
-                              widget.bgColor.withValues(alpha: 0.0),
-                              t.bgSolid.withValues(alpha: t.isDark ? 0.85 : 0.90),
-                            ],
+      child: Container(
+        height: widget.height,
+        padding: const EdgeInsets.all(2.5),
+        decoration: BoxDecoration(
+          color: widget.bgColor,
+          borderRadius: BorderRadius.circular(widget.height / 2),
+        ),
+        child: Stack(
+          children: [
+            SingleChildScrollView(
+              controller: _scrollCtrl,
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              child: Stack(
+                key: _rowKey,
+                children: [
+                  if (_hasMeasured)
+                    ListenableBuilder(
+                      listenable: Listenable.merge([_leftSpring, _widthSpring]),
+                      builder: (_, __) => Positioned(
+                        left: _leftSpring.value,
+                        top: 0,
+                        bottom: 0,
+                        width: math.max(0.0, _widthSpring.value),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: widget.indicatorColor,
+                            borderRadius: BorderRadius.circular(pillRadius),
+                            boxShadow: t.isDark
+                                ? null
+                                : const [
+                                    BoxShadow(
+                                      color: Color(0x14000000),
+                                      blurRadius: 6,
+                                      offset: Offset(0, 1.5),
+                                    ),
+                                  ],
                           ),
                         ),
                       ),
                     ),
+                  Row(
+                    children: [
+                      for (var i = 0; i < widget.labels.length; i++)
+                        Semantics(
+                          button: true,
+                          selected: i == widget.selectedIndex,
+                          label: widget.labels[i],
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => widget.onSelected(i),
+                            child: Container(
+                              key: _itemKeys[i],
+                              padding: const EdgeInsets.symmetric(horizontal: 14),
+                              alignment: Alignment.center,
+                              child: Text(
+                                widget.labels[i],
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: i == widget.selectedIndex
+                                    ? widget.selectedStyle
+                                    : widget.unselectedStyle,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            Positioned(
+              right: 0,
+              top: 0,
+              bottom: 0,
+              width: 22,
+              child: IgnorePointer(
+                child: AnimatedOpacity(
+                  duration: GrassBagMotion.duration(context, GrassBagMotion.microDuration),
+                  opacity: _canScrollRight ? 1.0 : 0.0,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.horizontal(
+                        right: Radius.circular(pillRadius),
+                      ),
+                      gradient: LinearGradient(
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                        colors: [
+                          widget.bgColor.withValues(alpha: 0.0),
+                          widget.bgColor.withValues(alpha: t.isDark ? 0.82 : 0.86),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
-              ],
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
@@ -4495,7 +4474,9 @@ class _KyantPointerGlowPainter extends CustomPainter {
       old.progress != progress ||
       old.isDark != isDark ||
       old.accent != accent ||
-      old.borderRadius != borderRadius;
+      old.borderRadius != borderRadius ||
+      old.minHitWidth != minHitWidth ||
+      old.minHitHeight != minHitHeight;
 }
 
 /// Prominent Apple iOS 27 tinted Liquid Glass capsule CTA button powered by [GlassButton.custom]:
@@ -5126,7 +5107,9 @@ class GrassBagLargeScrollTitle extends StatelessWidget {
       valueListenable: listenable,
       child: content,
       builder: (_, p, child) {
-        final fade = (1.0 - ((p - 0.10) / 0.75).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        // Strictly finish fading out BEFORE GrassBagUnifiedHeader's inline title fades in (0.55..1.0)
+        // so both titles NEVER collide or double-vision mid-scroll!
+        final fade = (1.0 - ((p - 0.05) / 0.42).clamp(0.0, 1.0)).clamp(0.0, 1.0);
         return GrassBagControlledOpacity(
           opacity: fade,
           child: child,
@@ -5172,7 +5155,14 @@ class GrassBagUnifiedHeader extends StatelessWidget {
     if (trailing is Row) {
       var count = 0;
       for (final child in trailing.children) {
-        if (child is! SizedBox) count++;
+        if (child is SizedBox) continue;
+        // Count text pills as 2 slots so `[PillButton, CircleButton]` reserves full 148px clearance
+        // and NEVER collides with the centered title pill!
+        if (child is GrassBagGlassPillButton || child is GrassBagSecondaryGlassButton) {
+          count += 2;
+        } else {
+          count += 1;
+        }
       }
       return count;
     }
@@ -5284,7 +5274,7 @@ class GrassBagUnifiedHeader extends StatelessWidget {
                           valueListenable: scrollProgressListenable!,
                           child: titleContent,
                           builder: (_, p, child) {
-                            final alpha = ((p - 0.45) / 0.55).clamp(0.0, 1.0);
+                            final alpha = ((p - 0.55) / 0.45).clamp(0.0, 1.0);
                             if (alpha <= 0.005) return const SizedBox.shrink();
                             final dy = reduceMotion ? 0.0 : (1.0 - alpha) * 4.0;
                             return GrassBagControlledOpacity(
@@ -5331,7 +5321,10 @@ class GrassBagUnifiedHeader extends StatelessWidget {
 
     if (platformViewBackdrop || !floating) return headerRow;
 
+    // `Clip.none` preserves the full bottom feather tail of `GrassBagScrollEdgeMist`
+    // (height `topPad + 82`) instead of slicing it cleanly off at `headerRow` (`topPad + 66`).
     return Stack(
+      clipBehavior: Clip.none,
       children: [
         Positioned(
           top: 0,
@@ -6292,14 +6285,7 @@ class GrassBagFilterChip extends StatelessWidget {
       pressedScale: 0.94,
       haptic: true,
       enablePointerGlow: false,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 44),
-        child: Center(
-          widthFactor: 1.0,
-          heightFactor: 1.0,
-          child: pillBody,
-        ),
-      ),
+      child: pillBody,
     );
   }
 }
@@ -8727,7 +8713,7 @@ class _GrassBagGlassSelectionToolbarState extends State<_GrassBagGlassSelectionT
         useSheetSettings: false,
         clipBehavior: Clip.antiAlias,
         child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 44),
+          constraints: const BoxConstraints(minHeight: 40),
           child: SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(
@@ -8865,6 +8851,8 @@ class _GrassBagDirectionalTabSwitcherState
       switchOutCurve: Curves.linear,
       layoutBuilder: (currentChild, previousChildren) => Stack(
         alignment: widget.alignment,
+        fit: StackFit.passthrough,
+        clipBehavior: Clip.none,
         children: [
           ...previousChildren,
           if (currentChild != null) currentChild,
@@ -9563,7 +9551,10 @@ class _GrassBagSmoothDisclosureState extends State<GrassBagSmoothDisclosure>
       _ctrl.velocity,
       tolerance: const Tolerance(distance: 0.001, velocity: 0.001),
     );
-    _ctrl.animateWith(sim).whenCompleteOrCancel(() {
+    final ticker = target < _ctrl.value
+        ? _ctrl.animateBackWith(sim)
+        : _ctrl.animateWith(sim);
+    ticker.whenCompleteOrCancel(() {
       if (!mounted) return;
       if (!widget.expanded && _ctrl.value <= 0.002 && _mountedChild) {
         _ctrl.value = 0.0;

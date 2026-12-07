@@ -814,9 +814,8 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                     Clipboard.setData(ClipboardData(text: persona));
                     ctrl.showToast('已复制人设提示词');
                   },
-                  child: GrassBagHitTarget(
-                    minWidth: 44,
-                    minHeight: 40,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
                     child: Text(
                       '复制',
                       style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.primary),
@@ -883,35 +882,41 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
         if (yaml.trim().isNotEmpty) ...[
           Row(
             children: [
-              GrassBagSpringTap(
-                haptic: true,
-                enablePointerGlow: false,
-                onTap: () => setState(() => _showYaml = !_showYaml),
-                child: GrassBagHitTarget(
-                  minHeight: 40,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      AnimatedRotation(
-                        turns: _showYaml ? 0.25 : 0.0,
-                        duration: GrassBagMotion.duration(context, GrassBagMotion.disclosureDuration),
-                        curve: Curves.easeOutCubic,
-                        child: Icon(
-                          CupertinoIcons.chevron_right,
-                          size: 14,
-                          color: t.text2,
+              Expanded(
+                child: GrassBagSpringTap(
+                  haptic: true,
+                  enablePointerGlow: false,
+                  onTap: () => setState(() => _showYaml = !_showYaml),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        AnimatedRotation(
+                          turns: _showYaml ? 0.25 : 0.0,
+                          duration: GrassBagMotion.duration(context, GrassBagMotion.disclosureDuration),
+                          curve: Curves.easeOutCubic,
+                          child: Icon(
+                            CupertinoIcons.chevron_right,
+                            size: 14,
+                            color: t.text2,
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        '原始 YAML 配置 (${yaml.split('\n').length} 行)',
-                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: t.text),
-                      ),
-                    ],
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            '原始 YAML 配置 (${yaml.split('\n').length} 行)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: t.text),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-              const Spacer(),
+              const SizedBox(width: 8),
               Semantics(
                 button: true,
                 label: '复制 YAML',
@@ -922,8 +927,8 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
                     Clipboard.setData(ClipboardData(text: yaml));
                     ctrl.showToast('已复制预设 YAML');
                   },
-                  child: GrassBagHitTarget(
-                    minHeight: 40,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
                     child: Text(
                       '复制 YAML',
                       style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.primary),
@@ -1456,28 +1461,30 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
         const SizedBox(height: 12),
         Row(
           children: [
-            Text(
-              _advancedYaml ? '完整 Cordis Patch YAML' : '人设系统提示词 (Persona Prefix)',
-              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text),
+            Expanded(
+              child: Text(
+                _advancedYaml ? '完整 Cordis Patch YAML' : '人设系统提示词 (Persona Prefix)',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text),
+              ),
             ),
-            const Spacer(),
-            if (!_advancedYaml)
+            const SizedBox(width: 8),
+            if (!_advancedYaml) ...[
               GrassBagSpringTap(
                 haptic: true,
                 enablePointerGlow: false,
                 onTap: _importPromptFile,
-                child: GrassBagHitTarget(
-                  minHeight: 40,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: Text(
-                      '从 .md 载入',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
-                    ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Text(
+                    '从 .md 载入',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
                   ),
                 ),
               ),
-            const SizedBox(width: 6),
+              const SizedBox(width: 10),
+            ],
             GrassBagSpringTap(
               haptic: true,
               enablePointerGlow: false,
@@ -1498,14 +1505,11 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
                 }
                 setState(() => _advancedYaml = !_advancedYaml);
               },
-              child: GrassBagHitTarget(
-                minHeight: 40,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  child: Text(
-                    _advancedYaml ? '返回可视化编辑' : '高级 YAML',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text2),
-                  ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Text(
+                  _advancedYaml ? '返回可视化编辑' : '高级 YAML',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text2),
                 ),
               ),
             ),

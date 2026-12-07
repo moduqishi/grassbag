@@ -43,7 +43,7 @@ class _ProviderPresetSpec {
 
 const _kApiProtocols = <(String, String)>[
   ('openai-completions', 'OpenAI 兼容'),
-  ('openai-responses', 'OpenAI Responses'),
+  ('openai-responses', 'Responses'),
   ('anthropic-messages', 'Anthropic'),
 ];
 
@@ -2639,13 +2639,11 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
               enablePointerGlow: false,
               haptic: true,
               onTap: () => setState(() => _showAdvancedEnv = !_showAdvancedEnv),
-              child: GrassBagHitTarget(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                  child: Text(
-                    _showAdvancedEnv ? '隐藏密钥标识' : '密钥标识设置',
-                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: t.primary),
-                  ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                child: Text(
+                  _showAdvancedEnv ? '隐藏密钥标识' : '密钥标识设置',
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: t.primary),
                 ),
               ),
             ),
@@ -2681,19 +2679,17 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                   setState(() => _errorMsg = null);
                   ctrl.showToast('已从剪贴板填入密钥', tone: ToastTone.ok);
                 },
-                child: GrassBagHitTarget(
-                  child: Padding(
-                    padding: const EdgeInsets.only(right: 4),
-                    child: GrassBagFresnelGlassSurface(
-                      borderRadius: 8,
-                      innerWell: true,
-                      interactive: true,
-                      tintColor: t.primarySoft,
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                      child: Text(
-                        '粘贴',
-                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.primary),
-                      ),
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 2),
+                  child: GrassBagFresnelGlassSurface(
+                    borderRadius: 8,
+                    innerWell: true,
+                    interactive: true,
+                    tintColor: t.primarySoft,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    child: Text(
+                      '粘贴',
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.primary),
                     ),
                   ),
                 ),
@@ -2706,8 +2702,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                   haptic: true,
                   onTap: () => setState(() => _obscureKey = !_obscureKey),
                   child: SizedBox(
-                    width: 44,
-                    height: 44,
+                    width: 36,
+                    height: 36,
                     child: Center(
                       child: Icon(
                         _obscureKey ? CupertinoIcons.eye : CupertinoIcons.eye_slash,

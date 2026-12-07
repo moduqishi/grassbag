@@ -2679,29 +2679,26 @@ class _PreviewToolbarPill extends StatelessWidget {
       pressedScale: 0.94,
       enablePointerGlow: false,
       haptic: true,
-      child: GrassBagHitTarget(
-        minHeight: 40,
-        child: GrassBagFresnelGlassSurface(
-          isPill: true,
-          innerWell: true,
-          interactive: false,
-          tintColor: active ? t.primarySoft : null,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 12, color: fg),
-              const SizedBox(width: 4.5),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 11.4,
-                  fontWeight: FontWeight.w600,
-                  color: fg,
-                ),
+      child: GrassBagFresnelGlassSurface(
+        isPill: true,
+        innerWell: true,
+        interactive: false,
+        tintColor: active ? t.primarySoft : null,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 12, color: fg),
+            const SizedBox(width: 4.5),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.4,
+                fontWeight: FontWeight.w600,
+                color: fg,
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
@@ -2908,9 +2905,8 @@ class _FontStepperPill extends StatelessWidget {
             enablePointerGlow: false,
             haptic: true,
             onTap: onDecrease,
-            child: GrassBagHitTarget(
-              minWidth: 36,
-              minHeight: 38,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
               child: Text(
                 'A-',
                 style: TextStyle(
@@ -2929,9 +2925,8 @@ class _FontStepperPill extends StatelessWidget {
               enablePointerGlow: false,
               haptic: true,
               onTap: () => onReset?.call(),
-              child: GrassBagHitTarget(
-                minWidth: 28,
-                minHeight: 38,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
                 child: Text(
                   '${fontSize.round()}',
                   style: TextStyle(
@@ -2950,9 +2945,8 @@ class _FontStepperPill extends StatelessWidget {
             enablePointerGlow: false,
             haptic: true,
             onTap: onIncrease,
-            child: GrassBagHitTarget(
-              minWidth: 36,
-              minHeight: 38,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
               child: Text(
                 'A+',
                 style: TextStyle(
@@ -2992,8 +2986,6 @@ class _MiniNavButton extends StatelessWidget {
         onTap: enabled ? onTap : () {},
         pressedScale: 0.9,
         borderRadius: 999,
-        minHitWidth: 44,
-        minHitHeight: 44,
         enablePointerGlow: true,
         child: GrassBagFresnelGlassSurface(
           isCircle: true,

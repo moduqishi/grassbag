@@ -110,10 +110,6 @@ const NET_GEN_FILE = process.env.GBRIDGE_NET_GEN_FILE || '/run/grassbag/net-gen'
 // `Dispatcher1Wrapper` on `undici.globalDispatcher.1`; Node 20/22 (Undici v6) uses `.1` directly.
 const UNDICI_DISPATCHER_V7_SYM = Symbol.for('undici.globalDispatcher.2');
 const UNDICI_DISPATCHER_V6_SYM = Symbol.for('undici.globalDispatcher.1');
-const UNDICI_DISPATCHER_SYMS = [
-  UNDICI_DISPATCHER_V7_SYM,
-  UNDICI_DISPATCHER_V6_SYM,
-];
 let lastDispatcherResetAtMs = 0;
 let lastAppliedProxyUrl = String(
   process.env.HTTPS_PROXY ||
@@ -123,17 +119,48 @@ let lastAppliedProxyUrl = String(
     '',
 ).trim();
 
+const UNDICI_POOL_CONTAINER_SYM_NAMES = new Set([
+  'Symbol(clients)',
+  'Symbol(no proxy agent)',
+  'Symbol(http proxy agent)',
+  'Symbol(https proxy agent)',
+  'Symbol(proxy agent)',
+  'Symbol(proxy client)',
+]);
+
+function hasUndiciPoolInternals(dispatcher) {
+  if (!dispatcher || typeof dispatcher !== 'object') return false;
+  try {
+    for (const sym of Reflect.ownKeys(dispatcher)) {
+      if (typeof sym === 'symbol' && UNDICI_POOL_CONTAINER_SYM_NAMES.has(String(sym))) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
+function findOwnSymbolValue(obj, symbolDesc) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  try {
+    for (const sym of Reflect.ownKeys(obj)) {
+      if (typeof sym === 'symbol' && String(sym) === symbolDesc) {
+        return obj[sym];
+      }
+    }
+  } catch {}
+  return undefined;
+}
+
 /**
  * Gracefully drains per-origin keep-alive `Pool` / `Client` entries inside an Undici
- * `Agent` or `EnvHttpProxyAgent` WITHOUT ever calling `agent.close()` / `agent.destroy()`.
+ * `Agent`, `EnvHttpProxyAgent`, or `ProxyAgent` WITHOUT calling `agent.close()` / `agent.destroy()`.
  *
- * CRITICAL: Calling `.close()` on a global Undici `Agent` marks the `Agent` itself as
- * `destroyed = true`, causing Node 24's `Dispatcher1Wrapper` (`undici.globalDispatcher.1`,
- * used by DSH's userland `undici@6` and LLM SDKs) or any cached SDK dispatcher reference
- * to fail permanently with `UND_ERR_DESTROYED: The client is destroyed`!
- * Evicting and closing only the inner `Symbol(clients)` per-origin pools recycles all
- * poisoned sockets while keeping the `Agent` alive (`destroyed === false`) and preserving
- * DSH's custom `createPolicyDispatcher` proxy factories.
+ * CRITICAL: Calling `.close()` on a real Undici `Agent` marks the `Agent` itself as
+ * `closed = true` / `destroyed = true`, causing any cached SDK dispatcher reference or
+ * unsynchronized `Dispatcher1Wrapper` to fail permanently with `UND_ERR_DESTROYED`!
+ * Evicting and closing only the inner `Symbol(clients)` / `Symbol(proxy client)` entries
+ * recycles 100% of poisoned sockets while keeping the previous `Agent` alive (`destroyed === false`).
  */
 function drainUndiciDispatcherPools(dispatcher, visited = new Set()) {
   if (!dispatcher || typeof dispatcher !== 'object' || visited.has(dispatcher)) {
@@ -159,6 +186,14 @@ function drainUndiciDispatcherPools(dispatcher, visited = new Set()) {
             } catch {}
           }
         }
+      } else if (desc === 'Symbol(proxy client)') {
+        const proxyClient = dispatcher[sym];
+        if (proxyClient && typeof proxyClient.close === 'function') {
+          drained++;
+          try {
+            Promise.resolve(proxyClient.close()).catch(() => {});
+          } catch {}
+        }
       } else if (
         desc === 'Symbol(no proxy agent)' ||
         desc === 'Symbol(http proxy agent)' ||
@@ -172,57 +207,84 @@ function drainUndiciDispatcherPools(dispatcher, visited = new Set()) {
   return drained;
 }
 
-function repairDestroyedDispatcherIfNeeded(proxyChanged = false) {
+function instantiateFreshDispatcher(cur) {
+  if (!cur || typeof cur !== 'object') return null;
+  const Ctor = cur.constructor;
+  if (typeof Ctor !== 'function' || Ctor === Object) return null;
+  const origOpts = findOwnSymbolValue(cur, 'Symbol(options)');
+  const baseOpts =
+    origOpts && typeof origOpts === 'object' && !Array.isArray(origOpts)
+      ? origOpts
+      : {};
+  const baseConnect =
+    baseOpts.connect && typeof baseOpts.connect === 'object'
+      ? baseOpts.connect
+      : {};
+  const mergedOpts = {
+    ...baseOpts,
+    keepAliveTimeout: 15_000,
+    keepAliveMaxTimeout: 30_000,
+    connect: { timeout: 15_000, ...baseConnect },
+  };
+  let next = null;
+  try {
+    next = new Ctor(mergedOpts);
+  } catch {
+    try {
+      next = new Ctor();
+    } catch {}
+  }
+  return next && next !== cur ? next : null;
+}
+
+function retirePreviousDispatcher(prev, visited = new Set()) {
+  if (!prev || typeof prev !== 'object') return;
+  if (hasUndiciPoolInternals(prev)) {
+    // Real Undici Agent / EnvHttpProxyAgent: drain only inner per-origin Pools so any SDK
+    // holding a cached reference to `prev` NEVER hits `UND_ERR_DESTROYED`!
+    drainUndiciDispatcherPools(prev, visited);
+  } else {
+    // Non-Undici custom/mock dispatcher without `Symbol(clients)` internals: close gracefully.
+    try {
+      if (typeof prev.close === 'function') {
+        Promise.resolve(prev.close()).catch(() => {});
+      }
+    } catch {}
+  }
+}
+
+function healDestroyedGlobalDispatcherSync() {
   try {
     const s2 = globalThis[UNDICI_DISPATCHER_V7_SYM];
     const s1 = globalThis[UNDICI_DISPATCHER_V6_SYM];
     const s2Dead = Boolean(s2 && (s2.destroyed === true || s2.closed === true));
     const s1IsWrapper = s1?.constructor?.name === 'Dispatcher1Wrapper';
     const s1Dead = Boolean(s1 && !s1IsWrapper && (s1.destroyed === true || s1.closed === true));
-
-    // Re-instantiate `EnvHttpProxyAgent` when its env vars changed, or heal if any external
-    // caller closed the global built-in dispatcher. Always update `.2` and `.1` in lock-step
-    // and NEVER call `.close()` on the previous agent (drain its per-origin pools instead).
-    const s2IsEnvProxy = s2?.constructor?.name === 'EnvHttpProxyAgent';
-    if (s2 && (s2Dead || (proxyChanged && s2IsEnvProxy))) {
-      const Ctor = s2.constructor;
-      if (typeof Ctor === 'function') {
-        let next = null;
-        try {
-          next = s2IsEnvProxy
-            ? new Ctor()
-            : new Ctor({
-                keepAliveTimeout: 15_000,
-                keepAliveMaxTimeout: 30_000,
-                connect: { timeout: 15_000 },
-              });
-        } catch {
-          try { next = new Ctor(); } catch {}
+    let healed = false;
+    if (s2Dead) {
+      const next = instantiateFreshDispatcher(s2);
+      if (next) {
+        globalThis[UNDICI_DISPATCHER_V7_SYM] = next;
+        if (s1IsWrapper && typeof s1.constructor === 'function') {
+          try {
+            globalThis[UNDICI_DISPATCHER_V6_SYM] = new s1.constructor(next);
+          } catch {}
+        } else if (s1 === s2) {
+          globalThis[UNDICI_DISPATCHER_V6_SYM] = next;
         }
-        if (next && next !== s2) {
-          globalThis[UNDICI_DISPATCHER_V7_SYM] = next;
-          if (s1IsWrapper && typeof s1.constructor === 'function') {
-            try {
-              globalThis[UNDICI_DISPATCHER_V6_SYM] = new s1.constructor(next);
-            } catch {}
-          } else if (s1 === s2) {
-            globalThis[UNDICI_DISPATCHER_V6_SYM] = next;
-          }
-          drainUndiciDispatcherPools(s2);
-          return true;
-        }
+        drainUndiciDispatcherPools(s2);
+        healed = true;
       }
     }
-    if (s1Dead && typeof s1.constructor === 'function') {
-      // Do not overwrite custom factory agents unless already destroyed.
-      let nextS1 = null;
-      try { nextS1 = new s1.constructor(); } catch {}
-      if (nextS1 && nextS1 !== s1) {
+    if (s1Dead) {
+      const nextS1 = instantiateFreshDispatcher(s1);
+      if (nextS1) {
         globalThis[UNDICI_DISPATCHER_V6_SYM] = nextS1;
         drainUndiciDispatcherPools(s1);
-        return true;
+        healed = true;
       }
     }
+    return healed;
   } catch {}
   return false;
 }
@@ -253,16 +315,54 @@ function resetUndiciGlobalDispatcher(proxyInfo = null) {
         delete process.env.https_proxy;
       }
     }
-    const repaired = repairDestroyedDispatcherIfNeeded(proxyChanged);
+
     const visited = new Set();
+    let recycled = false;
     let drained = 0;
-    for (const sym of UNDICI_DISPATCHER_SYMS) {
-      const candidate = globalThis[sym];
-      if (candidate && typeof candidate === 'object') {
-        drained += drainUndiciDispatcherPools(candidate, visited);
+    const s2 = globalThis[UNDICI_DISPATCHER_V7_SYM];
+    const s1 = globalThis[UNDICI_DISPATCHER_V6_SYM];
+    const s1IsWrapper = s1?.constructor?.name === 'Dispatcher1Wrapper';
+
+    if (s2 && typeof s2 === 'object') {
+      const next = instantiateFreshDispatcher(s2);
+      if (next) {
+        globalThis[UNDICI_DISPATCHER_V7_SYM] = next;
+        if (s1IsWrapper && typeof s1.constructor === 'function') {
+          try {
+            globalThis[UNDICI_DISPATCHER_V6_SYM] = new s1.constructor(next);
+          } catch {}
+        } else if (s1 === s2) {
+          globalThis[UNDICI_DISPATCHER_V6_SYM] = next;
+        }
+        retirePreviousDispatcher(s2, visited);
+        recycled = true;
+      } else {
+        drained += drainUndiciDispatcherPools(s2, visited);
+      }
+      // If DSH installed a separate non-wrapper v6 policy Agent on `.1`, preserve its custom
+      // policy (unless already destroyed) and drain only its stale per-origin pools.
+      if (s1 && typeof s1 === 'object' && !s1IsWrapper && s1 !== s2) {
+        if (s1.destroyed === true || s1.closed === true) {
+          const nextS1 = instantiateFreshDispatcher(s1);
+          if (nextS1) {
+            globalThis[UNDICI_DISPATCHER_V6_SYM] = nextS1;
+            recycled = true;
+          }
+        }
+        drained += drainUndiciDispatcherPools(s1, visited);
+      }
+    } else if (s1 && typeof s1 === 'object') {
+      const nextS1 = instantiateFreshDispatcher(s1);
+      if (nextS1) {
+        globalThis[UNDICI_DISPATCHER_V6_SYM] = nextS1;
+        retirePreviousDispatcher(s1, visited);
+        recycled = true;
+      } else {
+        drained += drainUndiciDispatcherPools(s1, visited);
       }
     }
-    return repaired || drained > 0 || proxyChanged;
+
+    return recycled || drained > 0 || proxyChanged;
   } catch {}
   return false;
 }
@@ -582,6 +682,7 @@ if (isLocalAndroid && typeof globalThis.fetch === 'function' && process.env.GBRI
     // Before initiating an outbound non-loopback request (including POST LLM turns), check whether
     // Android signalled a Wi-Fi/5G/VPN/proxy transition so we never pick a poisoned pooled socket!
     if (urlStr && !isLoopbackUrl(urlStr)) {
+      healDestroyedGlobalDispatcherSync();
       syncNetGenSync(false);
     }
     let attempt = 0;

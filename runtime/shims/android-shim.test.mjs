@@ -352,3 +352,87 @@ test('android-shim never retries permanent TLS certificate errors on GET', async
   assert.equal(res.threw, true);
   assert.equal(res.calls.length, 1, 'permanent TLS cert errors must fail fast without retrying');
 });
+
+test('android-shim recycles real Node Undici Agent + Dispatcher1Wrapper without marking previous Agent UND_ERR_DESTROYED and self-heals closed dispatchers', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const root = mkdtempSync(join(tmpdir(), 'gb-real-undici-test-'));
+  const netGenFile = join(root, 'net-gen');
+  try {
+    writeFileSync(netGenFile, JSON.stringify({ gen: '1', proxyUrl: '' }));
+    const runner = `
+      import fs from 'node:fs';
+      await import(${JSON.stringify(SHIM_PATH)});
+
+      // Trigger built-in Undici initialization
+      await fetch('data:text/plain,boot');
+      const sym2 = Symbol.for('undici.globalDispatcher.2');
+      const sym1 = Symbol.for('undici.globalDispatcher.1');
+      const cachedOldAgent = globalThis[sym2];
+      const oldWrapper = globalThis[sym1];
+
+      // Seed a simulated per-origin pool inside Symbol(clients) to verify pool draining without Agent destruction
+      const clientsSym = Reflect.ownKeys(cachedOldAgent).find((k) => String(k) === 'Symbol(clients)');
+      let innerPoolClosed = 0;
+      if (clientsSym && cachedOldAgent[clientsSym] instanceof Map) {
+        cachedOldAgent[clientsSym].set('https://stale.example.com', {
+          close() {
+            innerPoolClosed++;
+            return Promise.resolve();
+          },
+        });
+      }
+
+      // Bump net-gen and trigger non-loopback sync via mocked origin fetch failure or data URL check:
+      fs.writeFileSync(${JSON.stringify(netGenFile)}, JSON.stringify({ gen: '2', proxyUrl: '' }));
+      // Trigger non-loopback URL (intercepted via invalid port on 192.0.2.1? No, use localhost vs 127.0.0.1? Wait: use custom hosts/abort immediately after syncNetGenSync runs!)
+      const ac = new AbortController();
+      ac.abort();
+      try {
+        await fetch('https://example.invalid/ping', { signal: ac.signal });
+      } catch {}
+
+      const recycledAgent = globalThis[sym2];
+      const recycledWrapper = globalThis[sym1];
+      const oldDestroyedAfterRecycle = Boolean(cachedOldAgent.destroyed || cachedOldAgent.closed);
+
+      // Now simulate an external library erroneously closing globalDispatcher.2 -> shim must self-heal before fetch!
+      await recycledAgent.close();
+      const wasClosedExternally = Boolean(recycledAgent.closed || recycledAgent.destroyed);
+      const ac2 = new AbortController();
+      ac2.abort();
+      try {
+        await fetch('https://example.invalid/heal', { signal: ac2.signal });
+      } catch {}
+      const healedAgent = globalThis[sym2];
+
+      console.log(JSON.stringify({
+        agentReplaced: recycledAgent !== cachedOldAgent,
+        wrapperReplaced: oldWrapper ? recycledWrapper !== oldWrapper : true,
+        innerPoolClosed,
+        oldDestroyedAfterRecycle,
+        wasClosedExternally,
+        healedReplaced: healedAgent !== recycledAgent,
+        healedAlive: !healedAgent.destroyed && !healedAgent.closed,
+      }));
+    `;
+    const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', runner], {
+      timeout: 15000,
+      env: {
+        ...process.env,
+        GBRIDGE_LOCAL_ANDROID: '1',
+        GBRIDGE_NET_GEN_FILE: netGenFile,
+      },
+    });
+    const res = JSON.parse(stdout.trim());
+    assert.equal(res.agentReplaced, true, 'globalDispatcher.2 should be replaced with a fresh Agent');
+    assert.equal(res.wrapperReplaced, true, 'Dispatcher1Wrapper on globalDispatcher.1 should re-wrap the new Agent');
+    assert.equal(res.innerPoolClosed, 1, 'stale per-origin pool inside previous Agent should be drained');
+    assert.equal(res.oldDestroyedAfterRecycle, false, 'previous real Undici Agent must stay alive (never UND_ERR_DESTROYED)');
+    assert.equal(res.wasClosedExternally, true);
+    assert.equal(res.healedReplaced, true, 'externally closed globalDispatcher.2 should self-heal before fetch');
+    assert.equal(res.healedAlive, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

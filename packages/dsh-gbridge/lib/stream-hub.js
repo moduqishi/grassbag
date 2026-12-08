@@ -125,8 +125,10 @@ export class StreamHub {
     this.ring = []; // { seq, bytes, frame }
     this.ringHead = 0;
     this.ringEvictedSeq = 0;
+    this.evictedSeqByChannel = new Map(); // channel -> max evicted seq from `this.ring`
     this.durableRing = []; // { seq, bytes, frame } (bounded non-delta events protected from high-rate delta eviction)
     this.durableRingHead = 0;
+    this.durableEvictedSeqByChannel = new Map(); // channel -> max evicted seq from `this.durableRing`
     this.latestSnapshots = new Map(); // channel -> latest snapshot frame for late-joining subscribers
     this.ringBytes = 0;
     this.durableRingBytes = 0;
@@ -592,8 +594,22 @@ export class StreamHub {
       this.ring[this.ringHead] = undefined;
       this.ringHead += 1;
       this.ringBytes -= dropped.bytes;
-      if (dropped && typeof dropped.seq === 'number' && dropped.seq > this.ringEvictedSeq) {
-        this.ringEvictedSeq = dropped.seq;
+      if (dropped && typeof dropped.seq === 'number') {
+        if (dropped.seq > this.ringEvictedSeq) {
+          this.ringEvictedSeq = dropped.seq;
+        }
+        const droppedCh = dropped.frame?.channel;
+        if (typeof droppedCh === 'string' && droppedCh) {
+          const prevChSeq = this.evictedSeqByChannel.get(droppedCh) ?? 0;
+          if (dropped.seq > prevChSeq) {
+            this.evictedSeqByChannel.delete(droppedCh);
+            this.evictedSeqByChannel.set(droppedCh, dropped.seq);
+            if (this.evictedSeqByChannel.size > 512) {
+              const oldestKey = this.evictedSeqByChannel.keys().next().value;
+              if (oldestKey !== undefined) this.evictedSeqByChannel.delete(oldestKey);
+            }
+          }
+        }
       }
     }
     if (this.ringHead >= 256 && this.ringHead * 2 >= this.ring.length) {
@@ -619,6 +635,18 @@ export class StreamHub {
           this.durableRing[this.durableRingHead] = undefined;
           this.durableRingHead += 1;
           this.durableRingBytes -= dropped.bytes;
+          const droppedCh = dropped?.frame?.channel;
+          if (typeof droppedCh === 'string' && droppedCh && typeof dropped.seq === 'number') {
+            const prevChSeq = this.durableEvictedSeqByChannel.get(droppedCh) ?? 0;
+            if (dropped.seq > prevChSeq) {
+              this.durableEvictedSeqByChannel.delete(droppedCh);
+              this.durableEvictedSeqByChannel.set(droppedCh, dropped.seq);
+              if (this.durableEvictedSeqByChannel.size > 512) {
+                const oldestKey = this.durableEvictedSeqByChannel.keys().next().value;
+                if (oldestKey !== undefined) this.durableEvictedSeqByChannel.delete(oldestKey);
+              }
+            }
+          }
         }
         if (this.durableRingHead >= 64 && this.durableRingHead * 2 >= this.durableRing.length) {
           this.durableRing = this.durableRing.slice(this.durableRingHead);
@@ -826,20 +854,24 @@ export class StreamHub {
             requiresContiguousRing = true;
           }
         }
-        // When an active streaming turn or terminal/job delta channel is subscribed, ephemeral
-        // delta frames only live in `this.ring`; also require `resumeFromSeq >= this.ringEvictedSeq`
-        // for any stream channel so completed turns whose deltas/snapshots were evicted from `ring`
-        // during disconnect cleanly return `resumed: false` and trigger a full resync.
-        const oldestSeq = requiresContiguousRing
-          ? oldestRingSeq
-          : Math.min(oldestRingSeq, oldestDurableSeq);
-        const minResumeSeq = hasStreamChannel
-          ? Math.max(oldestSeq - 1, this.ringEvictedSeq)
-          : oldestSeq - 1;
+        let channelRingEvictedSeq = 0;
+        let channelDurableEvictedSeq = 0;
+        for (const ch of replayChannelSet) {
+          const rEv = this.evictedSeqByChannel.get(ch) ?? 0;
+          if (rEv > channelRingEvictedSeq) channelRingEvictedSeq = rEv;
+          const dEv = this.durableEvictedSeqByChannel.get(ch) ?? 0;
+          if (dEv > channelDurableEvictedSeq) channelDurableEvictedSeq = dEv;
+        }
+        // Check per-channel eviction watermarks across `replayChannelSet` so noisy `terminal:*` /
+        // `job:*` log bursts evicting their own frames never poison `canResume` for `session:*`!
+        const minResumeSeq = (hasStreamChannel || requiresContiguousRing)
+          ? channelRingEvictedSeq
+          : Math.min(channelRingEvictedSeq, channelDurableEvictedSeq);
         const canResume = !hasTornDownChannel &&
           msg.lastBootId === this.bootId &&
           typeof msg.resumeFromSeq === 'number' &&
           Number.isInteger(msg.resumeFromSeq) &&
+          msg.resumeFromSeq >= 0 &&
           msg.resumeFromSeq >= minResumeSeq &&
           msg.resumeFromSeq <= this.seq;
 
@@ -1628,8 +1660,10 @@ export class StreamHub {
     this.tornDownChannels.clear();
     this.ring.length = 0;
     this.ringHead = 0;
+    this.evictedSeqByChannel.clear();
     this.durableRing.length = 0;
     this.durableRingHead = 0;
+    this.durableEvictedSeqByChannel.clear();
     this.latestSnapshots.clear();
     this.ringBytes = 0;
     this.durableRingBytes = 0;

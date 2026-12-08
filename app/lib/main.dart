@@ -47,6 +47,9 @@ void _ensureLiquidGlassInitialized({
       enablePerformanceMonitor: false,
     ).catchError((_) {}),
   );
+  if (tier == GrassBagGlassTier.liquid) {
+    unawaited(KyantLiquidGlassEngine.warmUp().catchError((_) {}));
+  }
 }
 
 Future<void> main() async {

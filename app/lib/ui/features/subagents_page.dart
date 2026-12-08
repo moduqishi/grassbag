@@ -248,12 +248,13 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                                               : null,
                                           onInspect: sub.id.trim().isNotEmpty
                                               ? () {
+                                                  Navigator.of(context)
+                                                      .popUntil((route) => route.isFirst);
                                                   ctrl.openSubagentSession(
                                                     sub.id,
                                                     childTitle: sub.name,
                                                     worktree: sub.worktreeBranch,
                                                   );
-                                                  Navigator.of(context).pop();
                                                 }
                                               : null,
                                         ),

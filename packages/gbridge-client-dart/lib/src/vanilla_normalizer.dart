@@ -619,6 +619,20 @@ class VanillaDshNormalizer {
           ? _asStringMap(entryMap['event'] as Map)
           : entryMap;
       if (ev['surfaceOp'] != null && ev['surfaceOp'] != 'append') {
+        final targetTurn = current ?? (turns.isNotEmpty ? turns.last : null);
+        final targetSteps = targetTurn?['steps'];
+        if (targetSteps is List<Map<String, dynamic>>) {
+          final hasCompaction = targetSteps.any(
+            (s) => s['kind'] == 'notice' && s['level'] == 'compaction',
+          );
+          if (!hasCompaction) {
+            targetSteps.add({
+              'kind': 'notice',
+              'level': 'compaction',
+              'text': '已精简早期对话上下文以释放窗口空间',
+            });
+          }
+        }
         continue;
       }
       final type = (ev['type'] ?? ev['kind'] ?? '').toString();
@@ -764,6 +778,7 @@ class VanillaDshNormalizer {
           _ensureFailureContext(sessionId).lastToolName = toolName;
         }
         final sum = summarizeTool(toolName, parsedArgs, null, null, false, data['presentation']);
+        final subSid = _extractSubagentSessionId(toolName, data, parsedArgs, null);
         if (ev['time'] is num && !toolStartTimes.containsKey(callId)) {
           toolStartTimes[callId] = (ev['time'] as num).toInt();
         }
@@ -776,9 +791,12 @@ class VanillaDshNormalizer {
             'status': 'running',
             'summary': sum.summary,
             'hasFullOutput': false,
+            if (subSid.isNotEmpty) 'subagentSessionId': subSid,
           };
           steps.add(step);
           toolIndex[callId] = step;
+        } else if (subSid.isNotEmpty && toolIndex[callId]!['subagentSessionId'] == null) {
+          toolIndex[callId]!['subagentSessionId'] = subSid;
         }
         cacheToolOutput(sessionId, callId, {
           'callId': callId,
@@ -835,6 +853,7 @@ class VanillaDshNormalizer {
                 _ensureFailureContext(sessionId).lastToolName = bToolName;
               }
               final sum = summarizeTool(bToolName, bArgs, null, null, false, b['presentation']);
+              final bSubSid = _extractSubagentSessionId(bToolName, b, bArgs, null);
               if (ev['time'] is num && !toolStartTimes.containsKey(callId)) {
                 toolStartTimes[callId] = (ev['time'] as num).toInt();
               }
@@ -847,9 +866,12 @@ class VanillaDshNormalizer {
                   'status': 'running',
                   'summary': sum.summary,
                   'hasFullOutput': false,
+                  if (bSubSid.isNotEmpty) 'subagentSessionId': bSubSid,
                 };
                 steps.add(step);
                 toolIndex[callId] = step;
+              } else if (bSubSid.isNotEmpty && toolIndex[callId]!['subagentSessionId'] == null) {
+                toolIndex[callId]!['subagentSessionId'] = bSubSid;
               }
               final existingCached = getToolOutput(sessionId, callId);
               if (existingCached == null ||
@@ -909,6 +931,7 @@ class VanillaDshNormalizer {
             .toString();
         final rawOut = msg['content'] ?? data['output'] ?? data['result'] ?? data['content'] ?? '';
         final output = rawOut is List ? _extractText({'content': rawOut}) : rawOut;
+        final toolImages = _extractToolImageAttachments(rawOut);
         final parsedOut = _tryParseJsonObject(output);
         final rawErr = data['error'];
         final hasTruthyErr = rawErr != null && rawErr != false && !(rawErr is String && rawErr.trim().isEmpty);
@@ -948,6 +971,7 @@ class VanillaDshNormalizer {
         );
         final effectiveHasFull =
             sum.hasFullOutput || (isError && output.toString().trim().isNotEmpty);
+        final resSubSid = _extractSubagentSessionId(toolName, data, effectiveArgs, parsedOut);
         if (existing != null) {
           existing['status'] = isError ? 'error' : 'ok';
           final canUpgradeTitle = sum.title.isNotEmpty &&
@@ -967,8 +991,11 @@ class VanillaDshNormalizer {
                   ? (ev['time'] as num).toInt() - startedAt
                   : null);
           if (inferredDur is num) existing['durationMs'] = inferredDur;
-          if (data['subagentSessionId'] is String) {
-            existing['subagentSessionId'] = data['subagentSessionId'];
+          if (resSubSid.isNotEmpty) {
+            existing['subagentSessionId'] = resSubSid;
+          }
+          if (toolImages.isNotEmpty) {
+            existing['images'] = toolImages;
           }
         } else {
           final startedAt = toolStartTimes[callId];
@@ -986,6 +1013,8 @@ class VanillaDshNormalizer {
             'summary': sum.summary,
             'hasFullOutput': effectiveHasFull,
             if (inferredDur is num) 'durationMs': inferredDur,
+            if (resSubSid.isNotEmpty) 'subagentSessionId': resSubSid,
+            if (toolImages.isNotEmpty) 'images': toolImages,
           };
           steps.add(step);
           toolIndex[callId] = step;
@@ -997,6 +1026,7 @@ class VanillaDshNormalizer {
           'output': (isError && (output == null || output.toString().isEmpty) && data['error'] != null)
               ? _formatErrorObject(data['error'])
               : output,
+          if (toolImages.isNotEmpty) 'images': toolImages,
           if (data['meta'] != null) 'meta': data['meta'],
           'status': isError ? 'error' : 'ok',
         });
@@ -1177,9 +1207,69 @@ class VanillaDshNormalizer {
     };
   }
 
+  /// Extract enriched failure info using the live session's recorded tool/contract context
+  /// BEFORE `clearSessionStat` wipes `_sessionFailureContexts`.
+  ({String? code, String message})? extractFailureForSession(
+    String sessionId,
+    Object? reason, [
+    Map<String, dynamic> data = const <String, dynamic>{},
+  ]) {
+    final ctx = _sessionFailureContexts[sessionId];
+    return extractFailureInfo(reason, data, ctx);
+  }
+
   void clearSessionStat(String sessionId) {
     _turnStats.remove(sessionId);
     _sessionFailureContexts.remove(sessionId);
+  }
+
+  static List<Map<String, dynamic>> _extractToolImageAttachments(Object? rawOut) {
+    if (rawOut is! List) return const <Map<String, dynamic>>[];
+    final out = <Map<String, dynamic>>[];
+    for (final raw in rawOut) {
+      if (raw is! Map) continue;
+      final b = _asStringMap(raw);
+      if (b['type'] != 'image') continue;
+      final att = b['attachment'] is Map ? _asStringMap(b['attachment'] as Map) : null;
+      final attId = (att?['attachmentId'] ?? b['attachmentId'])?.toString().trim() ?? '';
+      if (attId.isEmpty) continue;
+      out.add({
+        'type': 'image',
+        'attachmentId': attId,
+        'mediaType': (att?['mediaType'] ?? b['mediaType'] ?? b['mimeType'] ?? 'image/jpeg').toString(),
+        if (att?['bytes'] is num && (att!['bytes'] as num) > 0) 'bytes': (att['bytes'] as num).toInt(),
+        if (att?['width'] is num && (att!['width'] as num) > 0) 'width': (att['width'] as num).toInt(),
+        if (att?['height'] is num && (att!['height'] as num) > 0) 'height': (att['height'] as num).toInt(),
+        if (att?['name'] is String && (att!['name'] as String).isNotEmpty) 'name': att['name'],
+      });
+    }
+    return out;
+  }
+
+  static String _extractSubagentSessionId(
+    String toolName,
+    Map<String, dynamic> data,
+    Object? args,
+    Map<String, dynamic>? parsedOut,
+  ) {
+    final direct = data['subagentSessionId'] ??
+        data['childSessionId'] ??
+        parsedOut?['subagentSessionId'] ??
+        parsedOut?['childSessionId'] ??
+        parsedOut?['conversationId'];
+    if (direct is String && direct.trim().isNotEmpty) return direct.trim();
+    final n = toolName.toLowerCase();
+    if (n.contains('subagent') || n == 'task' || n == 'delegate' || n == 'send_message') {
+      final a = args is Map ? args : const <dynamic, dynamic>{};
+      final cand = a['subagentSessionId'] ??
+          a['sessionId'] ??
+          a['conversationId'] ??
+          a['recipient'] ??
+          parsedOut?['sessionId'] ??
+          parsedOut?['agentId'];
+      if (cand is String && cand.trim().isNotEmpty) return cand.trim();
+    }
+    return '';
   }
 
   static void _accumulateUsage(Map<String, dynamic> turn, Map<String, dynamic> msgUsage) {

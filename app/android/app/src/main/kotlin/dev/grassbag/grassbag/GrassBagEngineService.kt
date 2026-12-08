@@ -315,7 +315,7 @@ class GrassBagEngineService : Service() {
         private const val ENGINE_CH = "grassbag_engine_channel"
         private const val ALERT_CH = "grassbag_approval_channel"
         private const val FG_NOTIF_ID = 1001
-        private const val ALERT_TAG_NOTIF_ID = 3999
+        const val ALERT_TAG_NOTIF_ID = 3999
         const val EXTRA_NOTIFY_KIND = "gb_notify_kind"
         const val EXTRA_HOST_ID = "gb_host_id"
         const val EXTRA_SESSION_ID = "gb_session_id"
@@ -596,13 +596,41 @@ class GrassBagEngineService : Service() {
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val alert = NotificationCompat.Builder(ctx, ALERT_CH)
+            val builder = NotificationCompat.Builder(ctx, ALERT_CH)
                 .setSmallIcon(R.drawable.ic_stat_grassbag)
                 .setContentTitle(heading)
                 .setContentText(detail)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
                 .setAutoCancel(true)
                 .setContentIntent(openApp)
-                .build()
+
+            val cleanInteractionId = interactionId?.trim().orEmpty()
+            if (kind?.trim() == "approval" && cleanInteractionId.isNotEmpty()) {
+                fun buildDecisionPendingIntent(decision: String, offset: Int): PendingIntent {
+                    val actIntent = Intent(ctx, GrassBagNotificationActionReceiver::class.java).apply {
+                        action = GrassBagNotificationActionReceiver.ACTION_APPROVAL_DECISION
+                        putExtra(GrassBagNotificationActionReceiver.EXTRA_DECISION, decision)
+                        putExtra(EXTRA_INTERACTION_ID, cleanInteractionId)
+                        if (!hostId.isNullOrBlank()) putExtra(EXTRA_HOST_ID, hostId.trim())
+                        if (!sessionId.isNullOrBlank()) putExtra(EXTRA_SESSION_ID, sessionId.trim())
+                        if (cleanTag != null) {
+                            putExtra(GrassBagNotificationActionReceiver.EXTRA_NOTIFY_TAG, cleanTag)
+                        } else {
+                            putExtra(GrassBagNotificationActionReceiver.EXTRA_NOTIFY_ID, reqCode)
+                        }
+                    }
+                    return PendingIntent.getBroadcast(
+                        ctx,
+                        reqCode * 31 + offset,
+                        actIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                }
+                builder.addAction(0, "允许本次", buildDecisionPendingIntent("allow", 1))
+                builder.addAction(0, "拒绝", buildDecisionPendingIntent("deny", 2))
+            }
+
+            val alert = builder.build()
             runCatching {
                 if (cleanTag != null) {
                     mgr.notify(cleanTag, ALERT_TAG_NOTIF_ID, alert)

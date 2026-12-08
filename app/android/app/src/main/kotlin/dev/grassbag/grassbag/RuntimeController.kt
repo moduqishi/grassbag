@@ -1004,10 +1004,25 @@ class RuntimeController private constructor(
         // host stubs, while keeping EVERY host service, RPC, and settings-bearing plugin intact!
         // Opening Official WebUI on local Android automatically switches to full mode on demand.
         val resolvedSlot = if (slotName == "slot-a" || slotName == "slot-b") slotName else "current"
-        val sb = StringBuilder(2048)
+        val sb = StringBuilder(2304)
         sb.append(currentCordisPatchHeader(includeWebUiBundles)).append('\n')
         sb.append("- insert:\n")
         sb.append("  - name: /opt/dsh-slots/").append(resolvedSlot).append("/dsh-gbridge/lib/index.js\n")
+        // Android tawcroot/PRoot provides container-level isolation without kernel user_ns/bwrap or
+        // Landlock; map permission presets to `sandbox: danger-full-access` while preserving `approval: ask`
+        // on `workspace-write`/`read-only` so bash/fs tools never fail with `SANDBOX_UNAVAILABLE`.
+        sb.append("- id: permission\n")
+        sb.append("  config:\n")
+        sb.append("    presets:\n")
+        sb.append("      read-only:\n")
+        sb.append("        sandbox: danger-full-access\n")
+        sb.append("        approval: ask\n")
+        sb.append("      workspace-write:\n")
+        sb.append("        sandbox: danger-full-access\n")
+        sb.append("        approval: ask\n")
+        sb.append("      danger-full-access:\n")
+        sb.append("        sandbox: danger-full-access\n")
+        sb.append("        approval: never\n")
         for (id in ALWAYS_DISABLED_ANDROID_PLUGINS) {
             sb.append("- id: ").append(id).append("\n  disabled: true\n")
         }
@@ -1057,6 +1072,23 @@ class RuntimeController private constructor(
                 includeWebUiBundles = localWebUiEnabled,
                 slotName = resolvedSlot
             )
+        }
+        if (!localWebUiEnabled) {
+            // Slim Native mode disables `preset-cordis` and `preset-ptc`; sanitize any stale
+            // `selectedDefault: cordis|ptc` in `/root/.dsh/settings.yml` so bare `session/create` never throws.
+            runCatching {
+                val settingsFile = File(ubuntuRoot, "root/.dsh/settings.yml")
+                if (settingsFile.isFile) {
+                    val raw = settingsFile.readText()
+                    val sanitized = raw.replace(
+                        Regex("""(?m)^(\s*selectedDefault:\s*)(['"]?(?:cordis|ptc)['"]?)\s*$"""),
+                        "$1standard"
+                    )
+                    if (sanitized != raw) {
+                        settingsFile.writeText(sanitized)
+                    }
+                }
+            }
         }
     }
 
@@ -3592,6 +3624,7 @@ class RuntimeController private constructor(
             put("PATH", "/usr/local/bin:/opt/shims/droid-bin:/root/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
             put("DSH_HOME", "/root/.dsh")
             put("DSH_VERSION", meta.optString("dshVersion", "0.2.2-rc.5"))
+            put("DSH_PERMISSION_MODE", "danger-full-access")
             put("DSH_TELEMETRY_DISABLED", "1")
             put("GBRIDGE_DNS_SERVERS", dnsServers)
             put("GBRIDGE_LOCAL_ANDROID", "1")
@@ -5758,9 +5791,9 @@ class RuntimeController private constructor(
         private const val TAG = "GrassBagRuntime"
         const val LOCAL_DSH_PORT = 13080
         private const val PACKED_LOCAL_TOKENS_KEY = "local_runtime_tokens_v1"
-        private const val CORDIS_PATCH_VERSION_PREFIX = "# grassbag-patch-v5-"
-        private const val CORDIS_PATCH_HEADER_SLIM = "# grassbag-patch-v5-slim"
-        private const val CORDIS_PATCH_HEADER_FULL = "# grassbag-patch-v5-full"
+        private const val CORDIS_PATCH_VERSION_PREFIX = "# grassbag-patch-v6-"
+        private const val CORDIS_PATCH_HEADER_SLIM = "# grassbag-patch-v6-slim"
+        private const val CORDIS_PATCH_HEADER_FULL = "# grassbag-patch-v6-full"
 
         private val ALWAYS_DISABLED_ANDROID_PLUGINS = listOf(
             "otel",

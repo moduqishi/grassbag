@@ -681,7 +681,9 @@ class _ToastPositionedHostState extends State<_ToastPositionedHost>
     final viewPad = MediaQuery.viewPaddingOf(context);
     final viewBot = viewPad.bottom;
     final effectiveKb = kbInset > viewBot ? (kbInset - viewBot) : 0.0;
-    final safeBottom = math.max(widget.bottomOffset, viewBot + 12.0);
+    final safeBottom = widget.bottomOffset <= 40.0
+        ? widget.bottomOffset + viewBot
+        : math.max(widget.bottomOffset, viewBot + 24.0);
     final screenH = MediaQuery.sizeOf(context).height;
     final maxLift = math.max(0.0, screenH - viewPad.top - 124.0 - safeBottom);
     final clampedKb = effectiveKb.clamp(0.0, maxLift);
@@ -1449,7 +1451,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                     ),
                   ],
                   Padding(
-                    padding: const EdgeInsets.only(left: 4, bottom: 12),
+                    padding: const EdgeInsets.fromLTRB(4, 4, 0, 14),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
@@ -2132,12 +2134,17 @@ class _SheetKeyboardFrameState extends State<_SheetKeyboardFrame>
 
     final collapsedMaxH = math.min(hintedCapH, rawAvailableH).clamp(88.0, hintedCapH);
     final expandedMaxH = math.min(expandedCapH, rawAvailableH).clamp(88.0, expandedCapH);
+    final isFoldableOrMediumTablet = !widget.isDesktopDialog && widget.size.width >= 600.0;
     final baseMaxW = widget.isDesktopDialog
         ? (widget.wideLayout ? 860.0 : 500.0)
-        : (widget.wideLayout ? 680.0 : 448.0);
+        : (isFoldableOrMediumTablet
+            ? math.min(widget.size.width - 48.0, widget.wideLayout ? 720.0 : 560.0)
+            : (widget.wideLayout ? 680.0 : 448.0));
     final expandedMaxW = widget.isDesktopDialog
         ? (widget.wideLayout ? 1080.0 : 640.0)
-        : (widget.wideLayout ? 680.0 : 448.0);
+        : (isFoldableOrMediumTablet
+            ? math.min(widget.size.width - 32.0, widget.wideLayout ? 780.0 : 640.0)
+            : (widget.wideLayout ? 680.0 : 448.0));
 
     // CustomSingleChildLayout smoothly interpolates expand/collapse detents via spring
     // while clamping short/tall sheets cleanly above the IME!
@@ -4485,6 +4492,13 @@ void showHostQuickSheet(
                       final healthy = fullState.hostIsHealthy(h);
                       final hasErr = fullState.hostHasError(h);
                       final needsAuth = h.needsAuth;
+                      final outboxCount = fullState.outboxCountForHost(h.id);
+                      final baseBadge = fullState.hostStatusBadge(h);
+                      final effectiveBadge = outboxCount > 0 && h.id != state.activeHostId
+                          ? (baseBadge.isEmpty
+                              ? '$outboxCount 待发'
+                              : '$baseBadge · $outboxCount 待发')
+                          : baseBadge;
                       return _SheetOptionRow(
                         icon: h.isLocal
                             ? CupertinoIcons.device_phone_portrait
@@ -4499,7 +4513,7 @@ void showHostQuickSheet(
                                     ? t.primary
                                     : (hasErr ? t.err : t.text3))),
                         title: h.name,
-                        badge: fullState.hostStatusBadge(h),
+                        badge: effectiveBadge,
                         subtitle: h.isLocal
                             ? fullState.hostStatusLabel(h)
                             : (needsAuth
@@ -5104,7 +5118,12 @@ WorkspaceDiffRecord? _matchDiffRecord(List<WorkspaceDiffRecord> diffs, String fi
   return null;
 }
 
-void showDiffSheet(BuildContext context, String filePath, {WorkspaceDiffRecord? record}) {
+void showDiffSheet(
+  BuildContext context,
+  String filePath, {
+  WorkspaceDiffRecord? record,
+  List<String>? scopedPaths,
+}) {
   final cleanPath = filePath.trim();
   final segs = cleanPath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty).toList();
   final baseName = segs.isNotEmpty ? segs.last : cleanPath;
@@ -5121,7 +5140,11 @@ void showDiffSheet(BuildContext context, String filePath, {WorkspaceDiffRecord? 
     initialExpanded: true,
     wideLayout: true,
     scrollableBody: false,
-    bodyBuilder: (ctx) => _DiffSheetBody(filePath: cleanPath, record: record),
+    bodyBuilder: (ctx) => _DiffSheetBody(
+      filePath: cleanPath,
+      record: record,
+      scopedPaths: scopedPaths,
+    ),
   );
 }
 
@@ -5145,9 +5168,14 @@ class _ParsedDiffRow {
 }
 
 class _DiffSheetBody extends ConsumerStatefulWidget {
-  const _DiffSheetBody({required this.filePath, this.record});
+  const _DiffSheetBody({
+    required this.filePath,
+    this.record,
+    this.scopedPaths,
+  });
   final String filePath;
   final WorkspaceDiffRecord? record;
+  final List<String>? scopedPaths;
 
   @override
   ConsumerState<_DiffSheetBody> createState() => _DiffSheetBodyState();
@@ -5162,6 +5190,7 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
 
   late String _activePath;
   WorkspaceDiffRecord? _pinnedRecord;
+  SelectedContent? _selectedDiffContent;
   bool _loading = false;
   bool _softWrap = false;
   bool _copiedFlash = false;
@@ -5382,13 +5411,68 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
     }
   }
 
+  void _quoteDiffSnippetToChat(String snippet) {
+    final trimmed = snippet.trim();
+    if (trimmed.isEmpty) return;
+    final formatted = trimmed.startsWith('```') ? trimmed : '```diff\n$trimmed\n```';
+    ref.read(appProvider.notifier).insertComposerQuote(
+          formatted,
+          sourceLabel: _activePath,
+        );
+    GrassBagHaptics.selection();
+    Navigator.of(context).pop();
+  }
+
+  String _extractHunkTextAtRow(int hunkHeaderIdx) {
+    if (hunkHeaderIdx < 0 || hunkHeaderIdx >= _cachedLines.length) return '';
+    final buf = StringBuffer();
+    buf.writeln(_cachedLines[hunkHeaderIdx].text);
+    var count = 0;
+    for (var i = hunkHeaderIdx + 1; i < _cachedLines.length; i++) {
+      final r = _cachedLines[i];
+      if (r.kind == '@' || r.kind == '~') break;
+      if (count >= 48) {
+        buf.writeln('... (已截断其余行)');
+        break;
+      }
+      final prefix = (r.kind == '+' || r.kind == '-') ? r.kind : ' ';
+      buf.writeln('$prefix${r.text}');
+      count++;
+    }
+    return buf.toString().trimRight();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final diffs = ref.watch(appProvider.select((s) => s.workspaceDiffs));
+    final allDiffs = ref.watch(appProvider.select((s) => s.workspaceDiffs));
+    final scoped = widget.scopedPaths;
+    final diffs = () {
+      if (scoped == null || scoped.isEmpty) return allDiffs;
+      final normSet = {for (final p in scoped) _normalizeDiffPath(p)};
+      final filtered = [
+        for (final d in allDiffs)
+          if (normSet.contains(_normalizeDiffPath(d.path))) d,
+      ];
+      for (final p in scoped) {
+        final np = _normalizeDiffPath(p);
+        if (!filtered.any((d) => _normalizeDiffPath(d.path) == np)) {
+          filtered.add(
+            WorkspaceDiffRecord(
+              path: p,
+              added: 0,
+              removed: 0,
+              summary: '已修改',
+              unifiedDiff: '',
+            ),
+          );
+        }
+      }
+      return filtered.isNotEmpty ? filtered : allDiffs;
+    }();
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
     final matched = (_pinnedRecord != null && _pinnedRecord!.path == _activePath && _pinnedRecord!.unifiedDiff.isNotEmpty)
         ? _pinnedRecord
-        : (_matchDiffRecord(diffs, _activePath) ?? _pinnedRecord);
+        : (_matchDiffRecord(allDiffs, _activePath) ?? _pinnedRecord);
     final rawDiff = matched?.unifiedDiff ?? '';
     _ensureParsed(rawDiff);
     final lines = _cachedLines;
@@ -5640,7 +5724,7 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
           children: [
             Expanded(
               child: GrassBagSecondaryGlassButton(
-                label: '查看完整文件',
+                label: '完整文件',
                 icon: CupertinoIcons.doc_text,
                 height: 38,
                 tier: tier,
@@ -5649,6 +5733,30 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
               ),
             ),
             if (rawDiff.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  label: '引用改动',
+                  icon: CupertinoIcons.quote_bubble,
+                  height: 38,
+                  tier: tier,
+                  insideGlass: true,
+                  accentForeground: true,
+                  onTap: () {
+                    final selected = _selectedDiffContent?.plainText.trim() ?? '';
+                    if (selected.isNotEmpty) {
+                      _quoteDiffSnippetToChat(selected);
+                      return;
+                    }
+                    final hunkSnippet = _hunkRowIndices.isNotEmpty
+                        ? _extractHunkTextAtRow(
+                            _hunkRowIndices[_activeHunkIdx.clamp(0, _hunkRowIndices.length - 1)],
+                          )
+                        : rawDiff;
+                    _quoteDiffSnippetToChat(hunkSnippet.isNotEmpty ? hunkSnippet : rawDiff);
+                  },
+                ),
+              ),
               const SizedBox(width: 8),
               Expanded(
                 child: GrassBagPrimaryGlassButton(
@@ -5871,12 +5979,45 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
           color: hunkBg,
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
           alignment: Alignment.centerLeft,
-          child: Text(
-            row.text,
-            maxLines: wrap ? null : 1,
-            softWrap: wrap,
-            overflow: wrap ? TextOverflow.clip : TextOverflow.visible,
-            style: baseStyle,
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  row.text,
+                  maxLines: wrap ? null : 1,
+                  softWrap: wrap,
+                  overflow: wrap ? TextOverflow.clip : TextOverflow.ellipsis,
+                  style: baseStyle,
+                ),
+              ),
+              const SizedBox(width: 8),
+              SelectionContainer.disabled(
+                child: GrassBagSpringTap(
+                  haptic: true,
+                  pressedScale: 0.92,
+                  enablePointerGlow: false,
+                  onTap: () => _quoteDiffSnippetToChat(_extractHunkTextAtRow(idx)),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(CupertinoIcons.quote_bubble, size: 11, color: hunkFg),
+                        const SizedBox(width: 3),
+                        Text(
+                          '引用此段',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                            color: hunkFg,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
         );
       }
@@ -5958,9 +6099,16 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
       );
     }
 
+    final diffContextMenu = buildGrassBagSelectableContextMenuWithQuote(
+      quoteLabel: '引用到对话',
+      getSelectedText: () => _selectedDiffContent?.plainText ?? '',
+      onQuoteSelectedText: _quoteDiffSnippetToChat,
+    );
+
     if (_softWrap) {
       return SelectionArea(
-        contextMenuBuilder: buildGrassBagSelectableContextMenu,
+        onSelectionChanged: (c) => _selectedDiffContent = c,
+        contextMenuBuilder: diffContextMenu,
         child: Scrollbar(
           controller: _vScrollCtrl,
           child: ListView.builder(
@@ -5982,7 +6130,8 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
         // SelectionArea strictly OUTSIDE horizontal scroller for clean Android swipe!
         // Vertical Scrollbar hoisted OUTSIDE horizontal scroll so it stays pinned at viewport edge!
         return SelectionArea(
-          contextMenuBuilder: buildGrassBagSelectableContextMenu,
+          onSelectionChanged: (c) => _selectedDiffContent = c,
+          contextMenuBuilder: diffContextMenu,
           child: Scrollbar(
             controller: _vScrollCtrl,
             notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
@@ -6080,6 +6229,7 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
   bool _showSearch = false;
   bool _copiedFlash = false;
   bool _atBottom = false;
+  SelectedContent? _selectedLogContent;
   Timer? _copyTimer;
 
   String _searchQuery = '';
@@ -6183,6 +6333,32 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
       duration: const Duration(milliseconds: 240),
       curve: Curves.easeOutCubic,
     );
+  }
+
+  void _quoteLogToChat([String? explicitSnippet]) {
+    final direct = (explicitSnippet ?? _selectedLogContent?.plainText ?? '').trim();
+    String snippet = direct;
+    if (snippet.isEmpty) {
+      if (_onlyErrors && _errorIndices.isNotEmpty) {
+        snippet = _errorIndices.take(36).map((i) => _plainLines[i]).join('\n');
+      } else if (widget.failed && _errorIndices.isNotEmpty) {
+        snippet = _errorIndices.take(36).map((i) => _plainLines[i]).join('\n');
+      } else {
+        final start = math.max(0, _plainLines.length - 40);
+        snippet = _plainLines.sublist(start).join('\n');
+      }
+    }
+    snippet = snippet.trim();
+    if (snippet.isEmpty) snippet = widget.command.trim();
+    if (snippet.isEmpty) return;
+    final cmdHeader = widget.command.trim().isNotEmpty ? '\$ ${widget.command.trim()}\n' : '';
+    final formatted = '```text\n$cmdHeader$snippet\n```';
+    ref.read(appProvider.notifier).insertComposerQuote(
+          formatted,
+          sourceLabel: widget.command.trim().isNotEmpty ? widget.command.trim() : '命令输出',
+        );
+    GrassBagHaptics.selection();
+    Navigator.of(context).pop();
   }
 
   @override
@@ -6632,9 +6808,16 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
                                   );
                                 }
 
+                                final logContextMenu = buildGrassBagSelectableContextMenuWithQuote(
+                                  quoteLabel: '引用到对话',
+                                  getSelectedText: () => _selectedLogContent?.plainText ?? '',
+                                  onQuoteSelectedText: _quoteLogToChat,
+                                );
+
                                 if (_softWrap) {
                                   return SelectionArea(
-                                    contextMenuBuilder: buildGrassBagSelectableContextMenu,
+                                    onSelectionChanged: (c) => _selectedLogContent = c,
+                                    contextMenuBuilder: logContextMenu,
                                     child: Scrollbar(
                                       controller: _vCtrl,
                                       child: ListView.builder(
@@ -6651,7 +6834,8 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
                                 final availW = box.maxWidth.isFinite ? box.maxWidth : 320.0;
                                 final contentW = math.max(availW, _maxLinePx + gutterW + 36.0);
                                 return SelectionArea(
-                                  contextMenuBuilder: buildGrassBagSelectableContextMenu,
+                                  onSelectionChanged: (c) => _selectedLogContent = c,
+                                  contextMenuBuilder: logContextMenu,
                                   child: Scrollbar(
                                     controller: _vCtrl,
                                     notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
@@ -6693,7 +6877,7 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
           children: [
             Expanded(
               child: GrassBagSecondaryGlassButton(
-                label: _copiedFlash ? '已复制' : '复制纯文本输出',
+                label: _copiedFlash ? '已复制' : '复制输出',
                 icon: _copiedFlash ? CupertinoIcons.checkmark : CupertinoIcons.doc_on_doc,
                 height: 38,
                 tier: tier,
@@ -6709,6 +6893,18 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
                     if (mounted) setState(() => _copiedFlash = false);
                   });
                 },
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: GrassBagSecondaryGlassButton(
+                label: widget.failed ? '引用排查' : '引用到对话',
+                icon: CupertinoIcons.quote_bubble,
+                height: 38,
+                tier: tier,
+                insideGlass: true,
+                accentForeground: true,
+                onTap: () => _quoteLogToChat(),
               ),
             ),
             if (widget.onOpenTerminal != null) ...[
@@ -7086,50 +7282,420 @@ void showDeliverablePreviewSheet(
   );
 }
 
-/// Honest Voice Dictation Sheet (no fake recording timer or fake preset chips).
+/// Live Streaming Voice Dictation & Host Whisper Transcription Sheet.
 void showVoiceInputSheet(
   BuildContext context,
   WidgetRef ref, {
   required ValueChanged<String> onTranscriptConfirmed,
+  ValueChanged<String>? onSendDirectly,
+  String? existingDraftPreview,
 }) {
   final state = ref.read(appProvider);
+  final isAndroid = GrassBagNativeBridge.instance.isAndroidNative;
   showGrassBagSheet<void>(
     context,
-    title: '系统语音听写',
-    subtitle: '通过系统输入法麦克风完成听写，确认后一键填入对话输入框',
+    title: isAndroid ? '实时语音听写' : '语音听写输入',
+    subtitle: isAndroid
+        ? (state.speechConfigured
+            ? '支持安卓连续流式听写与主机 Whisper 高精转写，可中英混说、边说边改'
+            : '安卓原生连续流式听写，可边说边微调并一键发送')
+        : '支持系统语音听写快捷键（Fn Fn / Win+H）或键盘麦克风实时输入',
     bodyBuilder: (ctx) => _VoiceInputSheetBody(
       tier: state.glassTier,
       speechConfigured: state.speechConfigured,
+      existingDraftPreview: existingDraftPreview,
       onConfirm: (text) {
         Navigator.of(ctx).pop();
         onTranscriptConfirmed(text);
       },
+      onSendDirectly: onSendDirectly == null
+          ? null
+          : (text) {
+              Navigator.of(ctx).pop();
+              onSendDirectly(text);
+            },
     ),
   );
 }
 
-class _VoiceInputSheetBody extends StatefulWidget {
+enum _VoiceDictationEngine { nativeStream, hostWhisper }
+
+enum _VoiceLocaleMode { auto, zh, en }
+
+class _VoiceInputSheetBody extends ConsumerStatefulWidget {
   const _VoiceInputSheetBody({
     required this.tier,
     required this.speechConfigured,
     required this.onConfirm,
+    this.onSendDirectly,
+    this.existingDraftPreview,
   });
+
   final GrassBagGlassTier tier;
   final bool speechConfigured;
   final ValueChanged<String> onConfirm;
+  final ValueChanged<String>? onSendDirectly;
+  final String? existingDraftPreview;
 
   @override
-  State<_VoiceInputSheetBody> createState() => _VoiceInputSheetBodyState();
+  ConsumerState<_VoiceInputSheetBody> createState() => _VoiceInputSheetBodyState();
 }
 
-class _VoiceInputSheetBodyState extends State<_VoiceInputSheetBody> {
+class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
+  static const int _kWaveBars = 24;
+
   final _ctrl = TextEditingController();
+  final ValueNotifier<List<double>> _waveBars =
+      ValueNotifier<List<double>>(List<double>.filled(_kWaveBars, 0.08));
+  StreamSubscription<NativeEvent>? _nativeSub;
+  Timer? _elapsedTimer;
+  Timer? _autoRestartSpeechTimer;
+
+  _VoiceDictationEngine _engine = _VoiceDictationEngine.nativeStream;
+  _VoiceLocaleMode _localeMode = _VoiceLocaleMode.auto;
+  bool _nativeRecognizerAvailable = false;
+  bool _checkingEngine = false;
+  bool _isRecording = false;
+  bool _userRequestedRecording = false;
+  bool _isTranscribingHost = false;
+  int _elapsedSec = 0;
   bool _hasText = false;
+  String _committedPrefix = '';
+  String _committedSuffix = '';
+  String? _errorText;
+
+  bool get _isAndroid => GrassBagNativeBridge.instance.isAndroidNative;
+
+  String get _nativeSpeechLocale => switch (_localeMode) {
+        _VoiceLocaleMode.auto => 'auto',
+        _VoiceLocaleMode.zh => 'zh-CN',
+        _VoiceLocaleMode.en => 'en-US',
+      };
+
+  String get _whisperLanguageCode => switch (_localeMode) {
+        _VoiceLocaleMode.auto => '',
+        _VoiceLocaleMode.zh => 'zh',
+        _VoiceLocaleMode.en => 'en',
+      };
+
+  void _snapshotCursorAffixes() {
+    final text = _ctrl.text;
+    final sel = _ctrl.selection;
+    final start = sel.isValid ? sel.start.clamp(0, text.length) : text.length;
+    final end = sel.isValid ? sel.end.clamp(start, text.length) : text.length;
+    _committedPrefix = text.substring(0, start);
+    _committedSuffix = text.substring(end);
+  }
+
+  void _scheduleSeamlessNativeRestart({int delayMs = 90}) {
+    _autoRestartSpeechTimer?.cancel();
+    if (!_userRequestedRecording || !mounted || _engine != _VoiceDictationEngine.nativeStream) {
+      return;
+    }
+    _autoRestartSpeechTimer = Timer(Duration(milliseconds: delayMs), () async {
+      if (!mounted ||
+          !_userRequestedRecording ||
+          _engine != _VoiceDictationEngine.nativeStream) {
+        return;
+      }
+      final res = await GrassBagNativeBridge.instance.startSpeechListening(
+        locale: _nativeSpeechLocale,
+      );
+      if (!mounted) return;
+      if (!res.ok && _userRequestedRecording) {
+        _userRequestedRecording = false;
+        _stopElapsedTimer();
+        setState(() {
+          _isRecording = false;
+          _errorText = res.error ?? '连续听写中断，请点击麦克风继续';
+        });
+      }
+    });
+  }
 
   @override
   void initState() {
     super.initState();
     _ctrl.addListener(_onTextChanged);
+    if (_isAndroid) {
+      _nativeSub = GrassBagNativeBridge.instance.events.listen(_onNativeEvent);
+      unawaited(_probeAndAutoStartAndroidVoice());
+    }
+  }
+
+  Future<void> _probeAndAutoStartAndroidVoice() async {
+    setState(() => _checkingEngine = true);
+    final nativeOk = await GrassBagNativeBridge.instance.isNativeSpeechAvailable();
+    if (!mounted) return;
+    setState(() {
+      _nativeRecognizerAvailable = nativeOk;
+      _engine = nativeOk
+          ? _VoiceDictationEngine.nativeStream
+          : (widget.speechConfigured
+              ? _VoiceDictationEngine.hostWhisper
+              : _VoiceDictationEngine.nativeStream);
+      _checkingEngine = false;
+    });
+    if (nativeOk || widget.speechConfigured) {
+      await _startCapture();
+    }
+  }
+
+  void _onNativeEvent(NativeEvent ev) {
+    if (!mounted) return;
+    final type = ev.type;
+    final data = ev.data;
+    if (type == 'speech.rms') {
+      final rawRms = ((data['rms'] ?? data['rmsDb']) as num?)?.toDouble() ?? 0.0;
+      // Normalize Android SpeechRecognizer/AudioRecord dB (-2..12) into 0.08..1.0
+      final level = ((rawRms + 2.0) / 12.0).clamp(0.08, 1.0);
+      final prev = _waveBars.value;
+      final next = <double>[...prev.skip(1), level];
+      _waveBars.value = next;
+      return;
+    }
+    if (type == 'speech.partial' || type == 'speech.final') {
+      final segment = (data['text'] ?? '').toString().trim();
+      if (segment.isEmpty) {
+        if (type == 'speech.final' &&
+            _engine == _VoiceDictationEngine.nativeStream &&
+            _userRequestedRecording) {
+          _scheduleSeamlessNativeRestart();
+        }
+        return;
+      }
+      final prefix = _committedPrefix;
+      final suffix = _committedSuffix;
+      final leadSep = (prefix.isNotEmpty &&
+              !prefix.endsWith(' ') &&
+              !prefix.endsWith('\n') &&
+              RegExp(r'[a-zA-Z0-9]$').hasMatch(prefix) &&
+              RegExp(r'^[a-zA-Z0-9]').hasMatch(segment))
+          ? ' '
+          : '';
+      final trailSep = (suffix.isNotEmpty &&
+              !suffix.startsWith(' ') &&
+              !suffix.startsWith('\n') &&
+              RegExp(r'[a-zA-Z0-9]$').hasMatch(segment) &&
+              RegExp(r'^[a-zA-Z0-9]').hasMatch(suffix))
+          ? ' '
+          : '';
+      final nextPrefix = '$prefix$leadSep$segment';
+      final combined = '$nextPrefix$trailSep$suffix';
+      _ctrl.value = TextEditingValue(
+        text: combined,
+        selection: TextSelection.collapsed(offset: nextPrefix.length),
+      );
+      if (type == 'speech.final') {
+        _committedPrefix = nextPrefix;
+        if (_engine == _VoiceDictationEngine.nativeStream && _userRequestedRecording) {
+          _scheduleSeamlessNativeRestart();
+        } else {
+          setState(() => _isRecording = false);
+          _stopElapsedTimer();
+        }
+      }
+      return;
+    }
+    if (type == 'speech.state') {
+      final st = (data['state'] ?? '').toString();
+      if (st == 'max_duration_reached' &&
+          _engine == _VoiceDictationEngine.hostWhisper &&
+          _isRecording) {
+        unawaited(_stopCapture());
+        return;
+      }
+      if (st == 'stopped' || st == 'idle' || st == 'done') {
+        if (_engine == _VoiceDictationEngine.nativeStream &&
+            _isRecording &&
+            !_userRequestedRecording) {
+          setState(() => _isRecording = false);
+          _stopElapsedTimer();
+        }
+      }
+      return;
+    }
+    if (type == 'speech.error') {
+      final code = (data['code'] as num?)?.toInt();
+      // SpeechRecognizer fires ERROR_SPEECH_TIMEOUT (6) / ERROR_NO_MATCH (7) on natural thinking pauses;
+      // keep continuous dictation alive without flashing an error banner!
+      if (_engine == _VoiceDictationEngine.nativeStream &&
+          _userRequestedRecording &&
+          (code == 6 || code == 7)) {
+        _scheduleSeamlessNativeRestart(delayMs: 120);
+        return;
+      }
+      final msg = (data['message'] ?? '语音识别暂时不可用').toString();
+      _userRequestedRecording = false;
+      _autoRestartSpeechTimer?.cancel();
+      _stopElapsedTimer();
+      setState(() {
+        _isRecording = false;
+        _errorText = msg;
+      });
+    }
+  }
+
+  void _startElapsedTimer() {
+    _elapsedTimer?.cancel();
+    _elapsedSec = 0;
+    _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && _isRecording) {
+        setState(() => _elapsedSec++);
+      }
+    });
+  }
+
+  void _stopElapsedTimer() {
+    _elapsedTimer?.cancel();
+    _elapsedTimer = null;
+  }
+
+  Future<bool> _ensureMicPermission() async {
+    final res = await GrassBagNativeBridge.instance.requestRuntimePermission('microphone');
+    final granted = res['granted'] == true || (res['status'] ?? '') == 'granted';
+    if (!granted && mounted) {
+      setState(() => _errorText = '未授予麦克风权限，请在系统权限弹窗或设置中开启麦克风访问');
+    }
+    return granted;
+  }
+
+  Future<void> _startCapture() async {
+    if (_isRecording || _isTranscribingHost || !_isAndroid) return;
+    setState(() => _errorText = null);
+    final granted = await _ensureMicPermission();
+    if (!mounted || !granted) return;
+
+    _autoRestartSpeechTimer?.cancel();
+    _snapshotCursorAffixes();
+    _waveBars.value = List<double>.filled(_kWaveBars, 0.10);
+
+    if (_engine == _VoiceDictationEngine.nativeStream) {
+      if (!_nativeRecognizerAvailable) {
+        setState(() {
+          _errorText = widget.speechConfigured
+              ? '当前设备缺少系统语音服务，请切换到「主机高精转写」或使用输入法麦克风'
+              : '当前设备未安装系统实时语音识别服务，请点按输入框使用系统键盘麦克风';
+        });
+        return;
+      }
+      final res = await GrassBagNativeBridge.instance.startSpeechListening(
+        locale: _nativeSpeechLocale,
+      );
+      if (!mounted) return;
+      if (res.ok) {
+        GrassBagHaptics.confirm();
+        _userRequestedRecording = true;
+        setState(() => _isRecording = true);
+        _startElapsedTimer();
+      } else {
+        _userRequestedRecording = false;
+        setState(() => _errorText = res.error ?? '启动系统实时语音听写失败，请重试或改用键盘语音输入');
+      }
+    } else {
+      final res = await GrassBagNativeBridge.instance.startWavRecording();
+      if (!mounted) return;
+      if (res.ok) {
+        GrassBagHaptics.confirm();
+        _userRequestedRecording = true;
+        setState(() => _isRecording = true);
+        _startElapsedTimer();
+      } else {
+        _userRequestedRecording = false;
+        setState(() => _errorText = res.error ?? '启动麦克风录音失败，请检查麦克风是否被其他应用占用');
+      }
+    }
+  }
+
+  Future<void> _stopCapture() async {
+    if (!_isRecording) return;
+    _userRequestedRecording = false;
+    _autoRestartSpeechTimer?.cancel();
+    _stopElapsedTimer();
+    GrassBagHaptics.selection();
+    if (_engine == _VoiceDictationEngine.nativeStream) {
+      setState(() => _isRecording = false);
+      await GrassBagNativeBridge.instance.stopSpeechListening();
+    } else {
+      setState(() {
+        _isRecording = false;
+        _isTranscribingHost = true;
+      });
+      final wav = await GrassBagNativeBridge.instance.stopWavRecording();
+      if (!mounted) return;
+      if (wav == null || wav.isEmpty) {
+        setState(() {
+          _isTranscribingHost = false;
+          _errorText = '未采集到有效语音片段，请靠近麦克风重试';
+        });
+        return;
+      }
+      final transcript = await ref
+          .read(appProvider.notifier)
+          .transcribeRecordedWav(wav, language: _whisperLanguageCode);
+      if (!mounted) return;
+      setState(() => _isTranscribingHost = false);
+      if (transcript != null && transcript.trim().isNotEmpty) {
+        final clean = transcript.trim();
+        _snapshotCursorAffixes();
+        final leadSep = (_committedPrefix.isNotEmpty &&
+                !_committedPrefix.endsWith(' ') &&
+                !_committedPrefix.endsWith('\n'))
+            ? ' '
+            : '';
+        final trailSep = (_committedSuffix.isNotEmpty &&
+                !_committedSuffix.startsWith(' ') &&
+                !_committedSuffix.startsWith('\n'))
+            ? ' '
+            : '';
+        final nextPrefix = '$_committedPrefix$leadSep$clean';
+        final combined = '$nextPrefix$trailSep$_committedSuffix';
+        _ctrl.value = TextEditingValue(
+          text: combined,
+          selection: TextSelection.collapsed(offset: nextPrefix.length),
+        );
+        _committedPrefix = nextPrefix;
+      } else {
+        setState(() => _errorText = '主机语音转写未返回文字，请检查语音模型配置或重试');
+      }
+    }
+  }
+
+  Future<void> _switchLocaleMode(_VoiceLocaleMode next) async {
+    if (_localeMode == next || _isTranscribingHost) return;
+    GrassBagHaptics.selection();
+    setState(() {
+      _localeMode = next;
+      _errorText = null;
+    });
+    if (_isRecording && _engine == _VoiceDictationEngine.nativeStream) {
+      _autoRestartSpeechTimer?.cancel();
+      _snapshotCursorAffixes();
+      await GrassBagNativeBridge.instance.cancelSpeechListening();
+      if (!mounted || !_userRequestedRecording) return;
+      _scheduleSeamlessNativeRestart(delayMs: 80);
+    }
+  }
+
+  Future<void> _switchEngine(_VoiceDictationEngine next) async {
+    if (_engine == next || _isTranscribingHost) return;
+    _userRequestedRecording = false;
+    _autoRestartSpeechTimer?.cancel();
+    if (_isRecording) {
+      _stopElapsedTimer();
+      setState(() => _isRecording = false);
+      if (_engine == _VoiceDictationEngine.nativeStream) {
+        await GrassBagNativeBridge.instance.cancelSpeechListening();
+      } else {
+        await GrassBagNativeBridge.instance.stopWavRecording();
+      }
+    }
+    if (!mounted) return;
+    GrassBagHaptics.selection();
+    setState(() {
+      _engine = next;
+      _errorText = null;
+    });
   }
 
   void _onTextChanged() {
@@ -7139,51 +7705,351 @@ class _VoiceInputSheetBodyState extends State<_VoiceInputSheetBody> {
 
   @override
   void dispose() {
+    _userRequestedRecording = false;
+    _autoRestartSpeechTimer?.cancel();
+    _stopElapsedTimer();
+    _nativeSub?.cancel();
+    if (_isRecording) {
+      if (_engine == _VoiceDictationEngine.nativeStream) {
+        unawaited(GrassBagNativeBridge.instance.cancelSpeechListening());
+      } else {
+        unawaited(GrassBagNativeBridge.instance.stopWavRecording());
+      }
+    }
+    _waveBars.dispose();
     _ctrl.removeListener(_onTextChanged);
     _ctrl.dispose();
     super.dispose();
   }
 
+  String _formatElapsed(int sec) {
+    final m = (sec ~/ 60).toString().padLeft(2, '0');
+    final s = (sec % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
   @override
   Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final showEngineToggle = _isAndroid && widget.speechConfigured;
+    final canRecordAndroid = _isAndroid && (_nativeRecognizerAvailable || widget.speechConfigured);
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        GrassBagStatusBanner(
-          tone: widget.speechConfigured
-              ? GrassBagBannerTone.ok
-              : GrassBagBannerTone.info,
-          icon: CupertinoIcons.mic_fill,
-          message: '请点按下方输入框，通过系统输入法麦克风完成语音听写后确认填入。',
-        ),
-        const SizedBox(height: 12),
+        if (showEngineToggle) ...[
+          Row(
+            children: [
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  label: '系统流式听写',
+                  icon: CupertinoIcons.waveform,
+                  height: 36,
+                  tier: widget.tier,
+                  insideGlass: true,
+                  accentForeground: _engine == _VoiceDictationEngine.nativeStream,
+                  enabled: !_isTranscribingHost,
+                  onTap: () => unawaited(_switchEngine(_VoiceDictationEngine.nativeStream)),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  label: '主机高精转写',
+                  icon: CupertinoIcons.sparkles,
+                  height: 36,
+                  tier: widget.tier,
+                  insideGlass: true,
+                  accentForeground: _engine == _VoiceDictationEngine.hostWhisper,
+                  enabled: !_isTranscribingHost,
+                  onTap: () => unawaited(_switchEngine(_VoiceDictationEngine.hostWhisper)),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+        ],
+        if (canRecordAndroid) ...[
+          Row(
+            children: [
+              Text(
+                '识别语言',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: t.text3,
+                ),
+              ),
+              const SizedBox(width: 8),
+              for (final opt in const [
+                (_VoiceLocaleMode.auto, '自动'),
+                (_VoiceLocaleMode.zh, '中文'),
+                (_VoiceLocaleMode.en, 'English'),
+              ]) ...[
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: GrassBagSpringTap(
+                    haptic: true,
+                    enabled: !_isTranscribingHost,
+                    onTap: () => unawaited(_switchLocaleMode(opt.$1)),
+                    child: GrassBagFresnelGlassSurface(
+                      isPill: true,
+                      innerWell: true,
+                      tintColor: _localeMode == opt.$1 ? t.primarySoft : t.fill1,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+                      child: Text(
+                        opt.$2,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight:
+                              _localeMode == opt.$1 ? FontWeight.w700 : FontWeight.w500,
+                          color: _localeMode == opt.$1 ? t.primary : t.text2,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          GrassBagFresnelGlassSurface(
+            borderRadius: 16,
+            innerWell: true,
+            tintColor: _isRecording ? t.primarySoft : t.fill1,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                GrassBagSpringTap(
+                  haptic: true,
+                  enabled: !_isTranscribingHost,
+                  onTap: () {
+                    if (_isTranscribingHost) return;
+                    unawaited(_isRecording ? _stopCapture() : _startCapture());
+                  },
+                  child: Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: _isRecording ? t.err : t.primary,
+                      shape: BoxShape.circle,
+                    ),
+                    child: Center(
+                      child: _isTranscribingHost || _checkingEngine
+                          ? GrassBagActivityIndicator(radius: 8, color: t.onPrimary)
+                          : Icon(
+                              _isRecording ? CupertinoIcons.stop_fill : CupertinoIcons.mic_fill,
+                              size: 17,
+                              color: Colors.white,
+                            ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _isTranscribingHost
+                                  ? '正在通过主机 Whisper 转写语音…'
+                                  : (_isRecording
+                                      ? (_engine == _VoiceDictationEngine.nativeStream
+                                          ? '正在连续听写… 停顿不会中断，点停止结束'
+                                          : '正在录制高精音频（最长 90s）… 点停止转写')
+                                      : '点按左侧麦克风继续语音输入'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: _isRecording ? t.primary : t.text2,
+                              ),
+                            ),
+                          ),
+                          if (_isRecording)
+                            Text(
+                              _formatElapsed(_elapsedSec),
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: t.err,
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      SizedBox(
+                        height: 22,
+                        child: RepaintBoundary(
+                          child: ValueListenableBuilder<List<double>>(
+                            valueListenable: _waveBars,
+                            builder: (_, bars, __) => CustomPaint(
+                              painter: _VoiceWaveformPainter(
+                                bars: bars,
+                                activeColor: _isRecording ? t.primary : t.text3.withValues(alpha: 0.45),
+                              ),
+                              size: const Size(double.infinity, 22),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+        ] else ...[
+          GrassBagStatusBanner(
+            tone: widget.speechConfigured ? GrassBagBannerTone.ok : GrassBagBannerTone.info,
+            icon: CupertinoIcons.mic_fill,
+            message: _isAndroid
+                ? (_errorText ?? '当前设备未检测到原生语音引擎，请使用下方输入框调用输入法麦克风听写。')
+                : '请点按下方输入框，使用系统听写快捷键（macOS 连按两下 Fn / Windows 按 Win+H）或输入法麦克风实时输入。',
+          ),
+          const SizedBox(height: 12),
+        ],
+        if (_errorText != null && canRecordAndroid) ...[
+          GrassBagStatusBanner(
+            tone: GrassBagBannerTone.warn,
+            icon: CupertinoIcons.exclamationmark_triangle_fill,
+            message: _errorText!,
+          ),
+          const SizedBox(height: 10),
+        ],
+        if (widget.existingDraftPreview != null &&
+            widget.existingDraftPreview!.trim().isNotEmpty) ...[
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              children: [
+                Icon(CupertinoIcons.text_cursor, size: 12.5, color: t.primary),
+                const SizedBox(width: 5),
+                Expanded(
+                  child: Text(
+                    '确认后将插入到当前草稿光标位置',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                      color: t.text3,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         GrassBagTextField(
           controller: _ctrl,
-          autofocus: true,
-          maxLines: 4,
-          minLines: 2,
-          textInputAction: TextInputAction.done,
-          onSubmitted: (_) {
-            final text = _ctrl.text.trim();
-            if (text.isNotEmpty) widget.onConfirm(text);
-          },
-          placeholder: '使用系统键盘语音听写或直接输入内容…',
+          autofocus: !canRecordAndroid,
+          maxLines: 5,
+          minLines: 3,
+          textInputAction: TextInputAction.newline,
+          placeholder: canRecordAndroid
+              ? '识别出的文字会实时显示在这里，也可随时手动补充或修改…'
+              : '使用系统键盘语音听写或直接输入内容…',
           padding: const EdgeInsets.all(12),
           insideGlass: true,
         ),
         const SizedBox(height: 14),
-        GrassBagPrimaryGlassButton(
-          label: '确认填入输入框',
-          icon: CupertinoIcons.checkmark_alt,
-          tier: widget.tier,
-          insideGlass: true,
-          enabled: _hasText,
-          onTap: _hasText ? () => widget.onConfirm(_ctrl.text.trim()) : null,
-        ),
+        if (widget.onSendDirectly != null)
+          Row(
+            children: [
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  label: '填入输入框',
+                  icon: CupertinoIcons.text_cursor,
+                  height: 44,
+                  tier: widget.tier,
+                  insideGlass: true,
+                  enabled: _hasText && !_isTranscribingHost,
+                  onTap: (_hasText && !_isTranscribingHost)
+                      ? () {
+                          if (_isRecording) unawaited(_stopCapture());
+                          widget.onConfirm(_ctrl.text.trim());
+                        }
+                      : null,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: GrassBagPrimaryGlassButton(
+                  label: '直接发送',
+                  icon: CupertinoIcons.arrow_up_circle_fill,
+                  height: 44,
+                  tier: widget.tier,
+                  insideGlass: true,
+                  enabled: _hasText && !_isTranscribingHost,
+                  onTap: (_hasText && !_isTranscribingHost)
+                      ? () {
+                          if (_isRecording) unawaited(_stopCapture());
+                          widget.onSendDirectly!(_ctrl.text.trim());
+                        }
+                      : null,
+                ),
+              ),
+            ],
+          )
+        else
+          GrassBagPrimaryGlassButton(
+            label: '确认填入输入框',
+            icon: CupertinoIcons.checkmark_alt,
+            tier: widget.tier,
+            insideGlass: true,
+            enabled: _hasText && !_isTranscribingHost,
+            onTap: (_hasText && !_isTranscribingHost)
+                ? () => widget.onConfirm(_ctrl.text.trim())
+                : null,
+          ),
       ],
     );
   }
+}
+
+class _VoiceWaveformPainter extends CustomPainter {
+  const _VoiceWaveformPainter({
+    required this.bars,
+    required this.activeColor,
+  });
+
+  final List<double> bars;
+  final Color activeColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (bars.isEmpty || size.width <= 0 || size.height <= 0) return;
+    final paint = Paint()
+      ..color = activeColor
+      ..style = PaintingStyle.fill;
+    final count = bars.length;
+    const gap = 3.0;
+    final barW = ((size.width - gap * (count - 1)) / count).clamp(2.0, 8.0);
+    final totalW = barW * count + gap * (count - 1);
+    var x = ((size.width - totalW) * 0.5).clamp(0.0, size.width);
+    final midY = size.height * 0.5;
+    for (var i = 0; i < count; i++) {
+      final h = (bars[i].clamp(0.08, 1.0) * size.height).clamp(3.0, size.height);
+      final rect = RRect.fromRectAndRadius(
+        Rect.fromCenter(center: Offset(x + barW * 0.5, midY), width: barW, height: h),
+        Radius.circular(barW * 0.5),
+      );
+      canvas.drawRRect(rect, paint);
+      x += barW + gap;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _VoiceWaveformPainter oldDelegate) =>
+      oldDelegate.bars != bars || oldDelegate.activeColor != activeColor;
 }
 
 /// Single image entry displayed inside [showImagePreviewDialog]'s swipeable lightbox gallery.

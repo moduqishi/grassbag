@@ -381,6 +381,7 @@ class SessionSummary {
           {
             'step': (item['step'] ?? 'setup').toString(),
             'message': (item['message'] ?? '').toString(),
+            if (item['fallback'] != null) 'fallback': item['fallback'].toString(),
           },
     ];
   }
@@ -610,9 +611,11 @@ class ToolStep extends NormalizedStep {
     this.hasFullOutput = false,
     this.durationMs,
     this.subagentSessionId,
+    this.images = const [],
   });
 
   factory ToolStep.fromJson(Map<String, dynamic> json) {
+    final rawImages = json['images'];
     return ToolStep(
       callId: json['callId']?.toString() ?? '',
       name: json['name']?.toString() ?? 'tool',
@@ -622,6 +625,12 @@ class ToolStep extends NormalizedStep {
       hasFullOutput: json['hasFullOutput'] == true,
       durationMs: (json['durationMs'] as num?)?.toInt(),
       subagentSessionId: json['subagentSessionId']?.toString(),
+      images: rawImages is List
+          ? rawImages
+              .whereType<Map>()
+              .map((m) => Map<String, dynamic>.from(m))
+              .toList(growable: false)
+          : const [],
     );
   }
 
@@ -633,6 +642,7 @@ class ToolStep extends NormalizedStep {
   final bool hasFullOutput;
   final int? durationMs;
   final String? subagentSessionId;
+  final List<Map<String, dynamic>> images;
 
   ToolStep copyWith({
     String? title,
@@ -641,6 +651,7 @@ class ToolStep extends NormalizedStep {
     bool? hasFullOutput,
     int? durationMs,
     String? subagentSessionId,
+    List<Map<String, dynamic>>? images,
   }) {
     return ToolStep(
       callId: callId,
@@ -651,6 +662,7 @@ class ToolStep extends NormalizedStep {
       hasFullOutput: hasFullOutput ?? this.hasFullOutput,
       durationMs: durationMs ?? this.durationMs,
       subagentSessionId: subagentSessionId ?? this.subagentSessionId,
+      images: images ?? this.images,
     );
   }
 
@@ -665,6 +677,7 @@ class ToolStep extends NormalizedStep {
         'hasFullOutput': hasFullOutput,
         if (durationMs != null) 'durationMs': durationMs,
         if (subagentSessionId != null) 'subagentSessionId': subagentSessionId,
+        if (images.isNotEmpty) 'images': images,
       };
 }
 

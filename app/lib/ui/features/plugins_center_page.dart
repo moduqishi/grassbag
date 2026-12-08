@@ -615,14 +615,13 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
               for (final p in uiPlugins)
                 Padding(
                   padding: const EdgeInsets.only(right: 10),
-                  child: GestureDetector(
+                  child: GrassBagSpringTap(
+                    onTap: () => launchPluginInteractiveUi(context, ref, p),
                     onLongPress: () => _openPluginDetail(context, p),
-                    child: GrassBagSpringTap(
-                      onTap: () => launchPluginInteractiveUi(context, ref, p),
-                      pressedScale: 0.96,
-                      borderRadius: 16,
-                      haptic: true,
-                      child: SizedBox(
+                    pressedScale: 0.96,
+                    borderRadius: 16,
+                    haptic: true,
+                    child: SizedBox(
                         width: 158,
                         child: GrassBagCard(
                           borderRadius: 16,
@@ -676,7 +675,6 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                         ),
                       ),
                     ),
-                  ),
                 ),
               if (state.sduiSurfaces.isNotEmpty)
                 Padding(

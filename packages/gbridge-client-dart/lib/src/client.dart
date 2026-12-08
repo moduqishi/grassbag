@@ -365,12 +365,17 @@ class GbridgeClient {
     return TurnsPage.fromJson(json);
   }
 
-  Future<Map<String, dynamic>> getToolOutput(String sessionId, String callId) {
+  Future<Map<String, dynamic>> getToolOutput(
+    String sessionId,
+    String callId, {
+    int? beforeSeq,
+  }) {
     final v = _vanilla;
-    if (v != null) return v.getToolOutput(sessionId, callId);
+    if (v != null) return v.getToolOutput(sessionId, callId, beforeSeq: beforeSeq);
     return _transport.requestJson(
       'GET',
       '$prefix/sessions/${Uri.encodeComponent(sessionId)}/tools/${Uri.encodeComponent(callId)}',
+      query: {if (beforeSeq != null && beforeSeq > 0) 'beforeSeq': '$beforeSeq'},
     );
   }
 
@@ -563,13 +568,35 @@ class GbridgeClient {
     );
   }
 
-  Future<Uint8List> downloadAttachment(String attachmentId, {String? sessionId}) {
+  Future<Uint8List> downloadAttachment(
+    String attachmentId, {
+    String? sessionId,
+    String? mediaType,
+    int? bytes,
+    int? width,
+    int? height,
+  }) {
     final v = _vanilla;
-    if (v != null) return v.downloadAttachment(attachmentId, sessionId: sessionId);
+    if (v != null) {
+      return v.downloadAttachment(
+        attachmentId,
+        sessionId: sessionId,
+        mediaType: mediaType,
+        bytes: bytes,
+        width: width,
+        height: height,
+      );
+    }
     return _transport.requestBytes(
       'GET',
       '$prefix/attachments/${Uri.encodeComponent(attachmentId)}',
-      query: {if (sessionId != null) 'sessionId': sessionId},
+      query: {
+        if (sessionId != null) 'sessionId': sessionId,
+        if (mediaType != null && mediaType.isNotEmpty) 'mediaType': mediaType,
+        if (bytes != null && bytes > 0) 'bytes': '$bytes',
+        if (width != null && width > 0) 'width': '$width',
+        if (height != null && height > 0) 'height': '$height',
+      },
     );
   }
 
@@ -1565,40 +1592,22 @@ class GbridgeClient {
   }
 
   Future<Map<String, dynamic>> getSpeechConfig() {
-    if (_vanilla != null) return Future.value(const {'v': 1, 'configured': false});
+    if (_vanilla != null) return _vanilla!.getSpeechConfig();
     return _transport.requestJson('GET', '$prefix/speech/config');
   }
 
   Future<Map<String, dynamic>> updateSpeechConfig(Map<String, dynamic> body) {
-    if (_vanilla != null) {
-      return Future.error(const GbridgeException(
-        status: 501,
-        code: 'gbridge/endpoint_unsupported',
-        message: 'Speech config requires dsh-gbridge',
-      ));
-    }
+    if (_vanilla != null) return _vanilla!.updateSpeechConfig(body);
     return _transport.requestJson('PUT', '$prefix/speech/config', body: body);
   }
 
   Future<Map<String, dynamic>> transcribeSpeech(Map<String, dynamic> body) {
-    if (_vanilla != null) {
-      return Future.error(const GbridgeException(
-        status: 501,
-        code: 'gbridge/endpoint_unsupported',
-        message: 'Speech transcription requires dsh-gbridge',
-      ));
-    }
+    if (_vanilla != null) return _vanilla!.transcribeSpeech(body);
     return _transport.requestJson('POST', '$prefix/speech/transcribe', body: body);
   }
 
   Future<Map<String, dynamic>> translateCot(String text, {String targetLang = 'zh-CN'}) {
-    if (_vanilla != null) {
-      return Future.error(const GbridgeException(
-        status: 501,
-        code: 'gbridge/endpoint_unsupported',
-        message: 'CoT translation requires dsh-gbridge',
-      ));
-    }
+    if (_vanilla != null) return _vanilla!.translateCot(text, targetLang: targetLang);
     return _transport.requestJson(
       'POST',
       '$prefix/tools/translate-cot',

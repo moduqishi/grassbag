@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { GbridgeError, readJsonBody, sendBinary, sendJson } from '../http-util.js';
+import { GbridgeError, isPlainObject, readJsonBody, sendBinary, sendJson } from '../http-util.js';
 import { detectDshVersion } from './meta.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 
@@ -1793,8 +1793,8 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   router.post('/tools/translate-cot', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
     const result = await gateway.call('cotTranslation/translate', {
-      ...body,
-      targetLanguage: body.targetLanguage ?? body.targetLang ?? 'zh-CN',
+      text: String(body.text ?? ''),
+      targetLanguage: String(body.targetLanguage ?? body.targetLang ?? 'zh-CN'),
     }, { peer });
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'experimental' });
@@ -1821,13 +1821,21 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
 
   router.put('/speech/config', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
-    const result = await gateway.call('speech/configure', body, { peer });
+    const patch = isPlainObject(body?.patch) ? body.patch : body;
+    const result = await gateway.call('speech/configure', { patch }, { peer });
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'experimental' });
 
   router.post('/speech/transcribe', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
-    const result = await gateway.call('speech/transcribe', body, { peer });
+    const reqPayload = isPlainObject(body?.request)
+      ? body.request
+      : {
+          audioBase64: String(body?.audioBase64 ?? body?.audio ?? body?.data ?? ''),
+          ...(body?.language ? { language: String(body.language) } : {}),
+          ...(body?.mimeType ? { mimeType: String(body.mimeType) } : {}),
+        };
+    const result = await gateway.call('speech/transcribe', { request: reqPayload }, { peer });
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'experimental' });
 }

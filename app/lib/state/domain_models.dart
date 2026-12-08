@@ -1035,6 +1035,7 @@ class ActiveUserQuestion {
     this.allowFreeText = true,
     this.questionId,
     this.sessionId,
+    this.subagentLabel,
     this.optionDescriptions = const [],
     this.questions = const [],
   });
@@ -1047,8 +1048,27 @@ class ActiveUserQuestion {
   final bool allowFreeText;
   final String? questionId;
   final String? sessionId;
+  final String? subagentLabel;
   final List<String> optionDescriptions;
   final List<UserQuestionItem> questions;
+
+  ActiveUserQuestion copyWith({
+    String? subagentLabel,
+    bool clearSubagentLabel = false,
+  }) =>
+      ActiveUserQuestion(
+        interactionId: interactionId,
+        title: title,
+        prompt: prompt,
+        options: options,
+        multiSelect: multiSelect,
+        allowFreeText: allowFreeText,
+        questionId: questionId,
+        sessionId: sessionId,
+        subagentLabel: clearSubagentLabel ? null : (subagentLabel ?? this.subagentLabel),
+        optionDescriptions: optionDescriptions,
+        questions: questions,
+      );
 
   List<UserQuestionItem> get allQuestions => questions.isNotEmpty
       ? questions
@@ -1075,6 +1095,7 @@ class ActiveUserQuestion {
         other.allowFreeText == allowFreeText &&
         other.questionId == questionId &&
         other.sessionId == sessionId &&
+        other.subagentLabel == subagentLabel &&
         listEquals(other.options, options) &&
         listEquals(other.optionDescriptions, optionDescriptions) &&
         listEquals(other.questions, questions);
@@ -1089,6 +1110,7 @@ class ActiveUserQuestion {
         allowFreeText,
         questionId,
         sessionId,
+        subagentLabel,
         Object.hashAll(options),
         Object.hashAll(optionDescriptions),
         Object.hashAll(questions),
@@ -1103,6 +1125,7 @@ class ActiveCordisRunRequest {
     required this.summary,
     required this.codePreview,
     this.sessionId,
+    this.subagentLabel,
   });
 
   final String interactionId;
@@ -1110,6 +1133,20 @@ class ActiveCordisRunRequest {
   final String summary;
   final String codePreview;
   final String? sessionId;
+  final String? subagentLabel;
+
+  ActiveCordisRunRequest copyWith({
+    String? subagentLabel,
+    bool clearSubagentLabel = false,
+  }) =>
+      ActiveCordisRunRequest(
+        interactionId: interactionId,
+        pluginName: pluginName,
+        summary: summary,
+        codePreview: codePreview,
+        sessionId: sessionId,
+        subagentLabel: clearSubagentLabel ? null : (subagentLabel ?? this.subagentLabel),
+      );
 
   @override
   bool operator ==(Object other) {
@@ -1119,11 +1156,13 @@ class ActiveCordisRunRequest {
         other.pluginName == pluginName &&
         other.summary == summary &&
         other.codePreview == codePreview &&
-        other.sessionId == sessionId;
+        other.sessionId == sessionId &&
+        other.subagentLabel == subagentLabel;
   }
 
   @override
-  int get hashCode => Object.hash(interactionId, pluginName, summary, codePreview, sessionId);
+  int get hashCode =>
+      Object.hash(interactionId, pluginName, summary, codePreview, sessionId, subagentLabel);
 }
 
 /// Live `@deepseek-ai/dsh@0.2.2-rc.5` Schemastery settings namespace descriptor.
@@ -2055,4 +2094,114 @@ String formatDurationMs(int ms) {
   final s = totalSec % 60;
   if (h > 0) return '${h}h ${m}m';
   return s > 0 ? '${m}m ${s}s' : '${m}m';
+}
+
+/// Multi-level subagent navigation stack crumb (`Parent -> Subagent A -> Subagent B`).
+@immutable
+class ParentSessionCrumb {
+  const ParentSessionCrumb({
+    required this.sessionId,
+    required this.title,
+    this.childTitle,
+    this.childWorktree,
+  });
+
+  factory ParentSessionCrumb.fromJson(Map<String, dynamic> m) => ParentSessionCrumb(
+        sessionId: m['sessionId']?.toString() ?? '',
+        title: m['title']?.toString() ?? '主会话',
+        childTitle: m['childTitle']?.toString(),
+        childWorktree: m['childWorktree']?.toString(),
+      );
+
+  final String sessionId;
+  final String title;
+  final String? childTitle;
+  final String? childWorktree;
+
+  Map<String, dynamic> toJson() => {
+        'sessionId': sessionId,
+        'title': title,
+        if (childTitle != null) 'childTitle': childTitle,
+        if (childWorktree != null) 'childWorktree': childWorktree,
+      };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is ParentSessionCrumb &&
+        other.sessionId == sessionId &&
+        other.title == title &&
+        other.childTitle == childTitle &&
+        other.childWorktree == childWorktree;
+  }
+
+  @override
+  int get hashCode => Object.hash(sessionId, title, childTitle, childWorktree);
+}
+
+/// Client-tracked conversation branch tree node enabling `< 1 / N >` inline variant switching
+/// across message edits, retries, and manual forks without polluting the sessions drawer.
+@immutable
+class SessionBranchNode {
+  const SessionBranchNode({
+    required this.sessionId,
+    required this.rootSessionId,
+    this.parentSessionId,
+    this.branchTurnIndex = 0,
+    this.branchTurnId,
+    this.createdAtMs = 0,
+  });
+
+  factory SessionBranchNode.fromJson(Map<String, dynamic> m) {
+    final sid = m['sessionId']?.toString() ?? '';
+    return SessionBranchNode(
+      sessionId: sid,
+      rootSessionId: m['rootSessionId']?.toString() ?? sid,
+      parentSessionId: m['parentSessionId']?.toString(),
+      branchTurnIndex: (m['branchTurnIndex'] as num?)?.toInt() ?? 0,
+      branchTurnId: m['branchTurnId']?.toString(),
+      createdAtMs: (m['createdAtMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final String sessionId;
+  final String rootSessionId;
+  final String? parentSessionId;
+
+  /// 0-based turn index where this branch diverges from `parentSessionId`
+  /// (i.e. turns `< branchTurnIndex` are shared prefix; turn `branchTurnIndex` is the variant turn).
+  final int branchTurnIndex;
+  final String? branchTurnId;
+  final int createdAtMs;
+
+  Map<String, dynamic> toJson() => {
+        'sessionId': sessionId,
+        'rootSessionId': rootSessionId,
+        if (parentSessionId != null) 'parentSessionId': parentSessionId,
+        'branchTurnIndex': branchTurnIndex,
+        if (branchTurnId != null) 'branchTurnId': branchTurnId,
+        'createdAtMs': createdAtMs,
+      };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is SessionBranchNode &&
+        other.sessionId == sessionId &&
+        other.rootSessionId == rootSessionId &&
+        other.parentSessionId == parentSessionId &&
+        other.branchTurnIndex == branchTurnIndex &&
+        other.branchTurnId == branchTurnId &&
+        other.createdAtMs == createdAtMs;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        sessionId,
+        rootSessionId,
+        parentSessionId,
+        branchTurnIndex,
+        branchTurnId,
+        createdAtMs,
+      );
 }

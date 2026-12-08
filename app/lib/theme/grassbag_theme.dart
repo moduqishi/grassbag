@@ -782,6 +782,9 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
       hoverColor: Colors.transparent,
       focusColor: Colors.transparent,
       tooltipTheme: TooltipThemeData(
+        // Prevent Android/iOS 500ms touch long-press from hijacking custom long-press triggers
+        // or popping up misaligned desktop hover-tooltips under the user's thumb (mouse hover still works!).
+        triggerMode: TooltipTriggerMode.manual,
         waitDuration: const Duration(milliseconds: 650),
         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6.5),
         textStyle: TextStyle(

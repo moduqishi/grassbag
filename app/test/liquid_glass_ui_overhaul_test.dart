@@ -86,7 +86,7 @@ void main() {
       }
     });
 
-    test('Zero-ghosting paraxial Liquid Glass hierarchy: Clear < Regular Elevated < Sheet < Dialog', () {
+    test('Kyant + iOS 27 paraxial Liquid Glass hierarchy: Clear < NavBar < Regular Elevated < Sheet < Dialog', () {
       for (final brightness in Brightness.values) {
         final t = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
         final clearSurf = GrassBagGlassConfig.surfaceSettings(
@@ -107,42 +107,45 @@ void main() {
           isDialog: true,
         );
 
-        // Every readable preset uses paraxial lens & single clean rimLight (zero quadruple-rim bloom):
+        // Calibrated Kyant + iOS 27 optical physics:
+        // - Paraxial lens with wide >= 28pt curved bevel so refraction visibly bends scrolled content
+        // - Low pre-blur (<= 2.0) + asymmetric frostClamp (+0.40 Light / -0.45 Dark)
+        // - Active chromatic dispersion & Rec.709 chroma vibrancy at default 50%, 0.0 when disabled (0.0)
         for (final cfg in [clearSurf, navBar, regElev, sheet, dialog]) {
           expect(cfg.lensModel, GlassLensModel.paraxial);
-          expect(cfg.lightIntensity, 0.0);
-          expect(cfg.fresnelStrength, 0.0);
-          expect(cfg.ambientStrength, 0.0);
-          expect(cfg.frostClamp, 0.0);
+          expect(cfg.thickness, greaterThanOrEqualTo(28.0));
+          expect(cfg.blur, lessThanOrEqualTo(2.0));
+          expect(cfg.saturation, greaterThanOrEqualTo(1.35));
+          expect(cfg.chromaticAberration, greaterThan(0.01));
+          expect(cfg.lightIntensity, greaterThan(0.10));
+          expect(cfg.fresnelStrength, greaterThan(0.20));
+          expect(cfg.frostClamp, closeTo(t.isDark ? -0.45 : 0.40, 0.01));
         }
-        // Zero RGB triple-ghosting at default optical strength (0.50).
-        expect(clearSurf.chromaticAberration, 0.0);
-        expect(navBar.chromaticAberration, 0.0);
-        expect(regElev.chromaticAberration, 0.0);
-        expect(sheet.chromaticAberration, 0.0);
-        expect(dialog.chromaticAberration, 0.0);
 
-        // Strict Apple HIG visual hierarchy: airy clear (.clear) < regular chrome < sheet < dialog (.regular smooth blur + frost)
-        expect(clearSurf.frost, 0.0);
-        expect(navBar.blur, inInclusiveRange(5.0, 7.0));
-        expect(regElev.frost, greaterThanOrEqualTo(10.0));
-        expect(regElev.blur, greaterThanOrEqualTo(8.5));
+        final zeroCa = GrassBagGlassConfig.navBarSettings(
+          t,
+          GrassBagGlassTier.liquid,
+          opticalStrength: 0.0,
+        );
+        expect(zeroCa.chromaticAberration, 0.0);
+
+        // Strict Apple HIG visual hierarchy: airy clear < navBar < regular chrome < sheet < dialog
+        expect(navBar.frost, greaterThanOrEqualTo(clearSurf.frost));
+        expect(regElev.frost, greaterThanOrEqualTo(navBar.frost));
         expect(sheet.frost, greaterThanOrEqualTo(regElev.frost));
-        expect(sheet.blur, greaterThanOrEqualTo(12.0));
         expect(dialog.frost, greaterThanOrEqualTo(sheet.frost));
-        expect(dialog.blur, greaterThanOrEqualTo(sheet.blur));
         expect(regElev.glassColor.a, greaterThan(clearSurf.glassColor.a));
         expect(sheet.glassColor.a, greaterThan(regElev.glassColor.a));
         expect(dialog.glassColor.a, greaterThanOrEqualTo(sheet.glassColor.a));
 
-        // Light nav bar gates whitening so dark text stays crisp instead of milky
         if (!t.isDark) {
           expect(navBar.whitenGated, isTrue);
-          expect(navBar.glassColor.a, lessThanOrEqualTo(0.35));
+          expect(navBar.glassColor.a, lessThanOrEqualTo(0.40));
         } else {
-          // Dark mode glass uses deep obsidian tint (low luminance), never milky white wash!
-          expect(navBar.glassColor.computeLuminance(), lessThan(0.08));
-          expect(sheet.glassColor.computeLuminance(), lessThan(0.08));
+          // Dark mode bars & composer use translucent crystal (< 0.20 alpha) + bodyShade legibility
+          expect(navBar.glassColor.a, lessThanOrEqualTo(0.20));
+          expect(regElev.glassColor.a, lessThanOrEqualTo(0.22));
+          expect(regElev.bodyShade, greaterThanOrEqualTo(0.25));
         }
       }
     });
@@ -311,9 +314,11 @@ void main() {
       await tester.pump();
       final scrolledAlpha = topAlpha();
 
-      expect(restAlpha, lessThan(0.45));
-      expect(scrolledAlpha, greaterThan(restAlpha + 0.35));
-      expect(scrolledAlpha, inInclusiveRange(0.85, 0.98));
+      expect(restAlpha, lessThan(0.25));
+      expect(scrolledAlpha, greaterThan(restAlpha + 0.14));
+      // Liquid tier intentionally keeps top mist translucent (0.30..0.48) so live backdrop colors
+      // refract and disperse visibly through the floating Liquid Glass header pills!
+      expect(scrolledAlpha, inInclusiveRange(0.28, 0.50));
       expect(tester.takeException(), isNull);
     });
 

@@ -83,6 +83,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   bool _inChatSearchOpen = false;
   String _inChatSearchQuery = '';
   int _inChatSearchCursor = 0;
+  int _activeOccurrenceInTurn = 0;
   final Map<String, GlobalKey> _turnItemKeys = <String, GlobalKey>{};
   String? _highlightedTurnId;
   Timer? _highlightClearTimer;
@@ -109,6 +110,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   bool _selectionAutoScrolling = false;
   String _chatSelectedPlainText = '';
   final ValueNotifier<bool> _hasActiveChatSelectionNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<int> _visibleTurnIndexNotifier = ValueNotifier<int>(-1);
+  int _lastVisibleTurnMeasureMs = 0;
   bool _isProgrammaticScroll = false;
   bool _drawerEdgeDragDismissed = false;
   int _programmaticScrollGen = 0;
@@ -244,6 +247,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _bottomScrollEdgeProgress.dispose();
     _drawerOpenForBackNotifier.dispose();
     _hasActiveChatSelectionNotifier.dispose();
+    _visibleTurnIndexNotifier.dispose();
     _drawerCtrl.dispose();
     super.dispose();
   }
@@ -697,31 +701,35 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         );
   }
 
-  List<String> _computeInChatSearchMatchTurnIds(List<NormalizedTurn> turns, String rawQuery) {
+  List<({String turnId, int occInTurn, double relOffset})> _computeInChatSearchHits(
+    List<NormalizedTurn> turns,
+    String rawQuery,
+  ) {
     final q = rawQuery.trim().toLowerCase();
     if (q.isEmpty) return const [];
-    final hits = <String>[];
+    final hits = <({String turnId, int occInTurn, double relOffset})>[];
     for (final turn in turns) {
-      final userText = turn.userMessage?.text.toLowerCase() ?? '';
-      if (userText.contains(q) || turn.assistantText.toLowerCase().contains(q)) {
-        hits.add(turn.turnId);
+      final offsets = locateSearchOccurrencesInTurn(turn, q);
+      if (offsets.isNotEmpty) {
+        for (var k = 0; k < offsets.length; k++) {
+          hits.add((turnId: turn.turnId, occInTurn: k, relOffset: offsets[k]));
+        }
         continue;
       }
-      final stepHit = turn.steps.any((step) {
+      // Fallback check for notice / action-card steps not weighted in locateSearchOccurrencesInTurn
+      final extraHit = turn.steps.any((step) {
         return switch (step) {
-          ReasoningStep s => s.text.toLowerCase().contains(q) ||
-              (s.translatedText?.toLowerCase().contains(q) ?? false),
-          ToolStep s => s.name.toLowerCase().contains(q) ||
-              s.title.toLowerCase().contains(q) ||
-              s.summary.toLowerCase().contains(q),
           NoticeStep s => s.text.toLowerCase().contains(q),
           ActionCardStep s =>
-              (s.sdui['title']?.toString().toLowerCase().contains(q) ?? false) ||
-                  (s.sdui['text']?.toString().toLowerCase().contains(q) ?? false) ||
-                  (s.sdui['summary']?.toString().toLowerCase().contains(q) ?? false),
+            (s.sdui['title']?.toString().toLowerCase().contains(q) ?? false) ||
+                (s.sdui['text']?.toString().toLowerCase().contains(q) ?? false) ||
+                (s.sdui['summary']?.toString().toLowerCase().contains(q) ?? false),
+          _ => false,
         };
       });
-      if (stepHit) hits.add(turn.turnId);
+      if (extraHit) {
+        hits.add((turnId: turn.turnId, occInTurn: 0, relOffset: 0.4));
+      }
     }
     return hits;
   }
@@ -745,6 +753,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       _inChatSearchOpen = false;
       _inChatSearchQuery = '';
       _inChatSearchCursor = 0;
+      _activeOccurrenceInTurn = 0;
       _highlightedTurnId = null;
     });
     _inChatSearchCtrl.clear();
@@ -782,37 +791,74 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
   }
 
-  void _jumpToTurnById(String turnId) {
+  void _scrollMountedTurnContext(BuildContext turnCtx, {double? relativeTurnOffset}) {
+    final screenH = MediaQuery.sizeOf(context).height;
+    if (relativeTurnOffset != null && _scrollCtrl.hasClients && _scrollCtrl.positions.length == 1) {
+      final ro = turnCtx.findRenderObject();
+      if (ro is RenderBox && ro.hasSize && ro.attached && ro.size.height > screenH * 0.45) {
+        final pos = _scrollCtrl.position;
+        final boxTopGlobal = ro.localToGlobal(Offset.zero).dy;
+        final desiredGlobalY = screenH * 0.28;
+        final hitGlobalY = boxTopGlobal + ro.size.height * relativeTurnOffset.clamp(0.0, 1.0);
+        final targetPixels =
+            (pos.pixels + (hitGlobalY - desiredGlobalY)).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+        if ((targetPixels - pos.pixels).abs() > 4.0) {
+          unawaited(
+            _scrollCtrl.animateTo(
+              targetPixels,
+              duration: GrassBagMotion.duration(context, const Duration(milliseconds: 240)),
+              curve: Curves.easeOutCubic,
+            ),
+          );
+        }
+        return;
+      }
+    }
+    unawaited(
+      Scrollable.ensureVisible(
+        turnCtx,
+        duration: GrassBagMotion.duration(context, const Duration(milliseconds: 240)),
+        curve: Curves.easeOutCubic,
+        alignment: 0.16,
+      ),
+    );
+  }
+
+  void _jumpToTurnById(
+    String turnId, {
+    double? relativeTurnOffset,
+    int occurrenceInTurn = 0,
+    bool highlight = true,
+  }) {
     final turns = ref.read(appProvider).turns;
     final idx = turns.indexWhere((t) => t.turnId == turnId);
     if (idx < 0) return;
+    _visibleTurnIndexNotifier.value = idx;
     if (_inChatSearchOpen && _inChatSearchQuery.trim().isNotEmpty) {
       _revealMatchedStepIfNeeded(turns[idx], _inChatSearchQuery);
     }
     _userScrolledAway = true;
     _scrollCtrl.allowImeAnchor = false;
     _disarmStreamBottomPin();
-    setState(() => _highlightedTurnId = turnId);
-    _highlightClearTimer?.cancel();
-    // Keep search matches continuously highlighted while the in-chat search bar stays open!
-    if (!_inChatSearchOpen) {
-      _highlightClearTimer = Timer(const Duration(milliseconds: 2200), () {
-        if (mounted && _highlightedTurnId == turnId) {
-          setState(() => _highlightedTurnId = null);
-        }
+    if (highlight) {
+      setState(() {
+        _highlightedTurnId = turnId;
+        _activeOccurrenceInTurn = occurrenceInTurn;
       });
+      _highlightClearTimer?.cancel();
+      // Keep search matches continuously highlighted while the in-chat search bar stays open!
+      if (!_inChatSearchOpen) {
+        _highlightClearTimer = Timer(const Duration(milliseconds: 2200), () {
+          if (mounted && _highlightedTurnId == turnId) {
+            setState(() => _highlightedTurnId = null);
+          }
+        });
+      }
     }
     final targetStableKey = turns[idx].stableKey;
     final existingCtx = (_turnItemKeys[targetStableKey] ?? _turnItemKeys[turnId])?.currentContext;
     if (existingCtx != null && existingCtx.mounted) {
-      unawaited(
-        Scrollable.ensureVisible(
-          existingCtx,
-          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 260)),
-          curve: Curves.easeOutCubic,
-          alignment: 0.16,
-        ),
-      );
+      _scrollMountedTurnContext(existingCtx, relativeTurnOffset: relativeTurnOffset);
       return;
     }
     if (!_scrollCtrl.hasClients || _scrollCtrl.positions.length != 1) return;
@@ -833,18 +879,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           final mountedCtx =
               (_turnItemKeys[targetStableKey] ?? _turnItemKeys[turnId])?.currentContext;
           if (mountedCtx != null && mountedCtx.mounted) {
-            unawaited(
-              Scrollable.ensureVisible(
-                mountedCtx,
-                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
-                curve: Curves.easeOutCubic,
-                alignment: 0.16,
-              ),
-            );
+            _scrollMountedTurnContext(mountedCtx, relativeTurnOffset: relativeTurnOffset);
             return;
           }
           if (remainingPasses <= 0) return;
-          // Measure nearest currently mounted turn index to step accurately across uneven-height turns!
           final curTurns = ref.read(appProvider).turns;
           int? nearestIdx;
           int bestDist = 1 << 30;
@@ -895,12 +933,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
   void _stepInChatSearchMatch(int delta) {
     final turns = ref.read(appProvider).turns;
-    final matches = _computeInChatSearchMatchTurnIds(turns, _inChatSearchQuery);
+    final matches = _computeInChatSearchHits(turns, _inChatSearchQuery);
     if (matches.isEmpty) return;
     final next = (_inChatSearchCursor + delta) % matches.length;
     final normalized = next < 0 ? next + matches.length : next;
+    final hit = matches[normalized];
     setState(() => _inChatSearchCursor = normalized);
-    _jumpToTurnById(matches[normalized]);
+    _jumpToTurnById(
+      hit.turnId,
+      relativeTurnOffset: hit.relOffset,
+      occurrenceInTurn: hit.occInTurn,
+    );
   }
 
   String? _findCurrentlyVisibleTurnId(List<NormalizedTurn> turns) {
@@ -1030,16 +1073,92 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             ),
                             const SizedBox(width: 10),
                             Expanded(
-                              child: Text(
-                                item.prompt.replaceAll('\n', ' '),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 13.5,
-                                  height: 1.32,
-                                  fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
-                                  color: t.text,
-                                ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    item.prompt.replaceAll('\n', ' '),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      height: 1.32,
+                                      fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
+                                      color: t.text,
+                                    ),
+                                  ),
+                                  () {
+                                    final prose = item.turn.combinedAssistantProse.trim();
+                                    String summary = '';
+                                    if (prose.isNotEmpty) {
+                                      for (final line in prose.split('\n')) {
+                                        final clean = line
+                                            .trim()
+                                            .replaceFirst(RegExp(r'^#{1,6}\s+'), '')
+                                            .replaceAll(RegExp(r'\*\*|`'), '')
+                                            .trim();
+                                        if (clean.isNotEmpty && !clean.startsWith('```')) {
+                                          summary = clean;
+                                          break;
+                                        }
+                                      }
+                                    }
+                                    final modCount = item.turn.deliverables.length +
+                                        item.turn.steps
+                                            .whereType<ToolStep>()
+                                            .where((s) {
+                                              final n = s.name.toLowerCase();
+                                              return n.contains('edit') ||
+                                                  n.contains('write') ||
+                                                  n.contains('patch');
+                                            })
+                                            .length;
+                                    if (summary.isEmpty && modCount == 0) {
+                                      return const SizedBox.shrink();
+                                    }
+                                    return Padding(
+                                      padding: const EdgeInsets.only(top: 3),
+                                      child: Row(
+                                        children: [
+                                          if (modCount > 0) ...[
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                horizontal: 5.5,
+                                                vertical: 1,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: t.okSoft,
+                                                borderRadius: BorderRadius.circular(5),
+                                              ),
+                                              child: Text(
+                                                '改动 $modCount',
+                                                style: TextStyle(
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: t.ok,
+                                                ),
+                                              ),
+                                            ),
+                                            if (summary.isNotEmpty) const SizedBox(width: 6),
+                                          ],
+                                          if (summary.isNotEmpty)
+                                            Expanded(
+                                              child: Text(
+                                                summary,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 11.5,
+                                                  color: t.text3,
+                                                ),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    );
+                                  }(),
+                                ],
                               ),
                             ),
                             if (isCurrent) ...[
@@ -1083,28 +1202,47 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
   void _startEditingTurn(NormalizedTurn turn) {
     final txt = turn.userMessage?.text ?? '';
-    if (txt.trim().isEmpty) return;
+    final attCount = turn.userMessage?.attachments.length ?? 0;
+    if (txt.trim().isEmpty && attCount == 0) return;
     HapticFeedback.selectionClick();
-    final turns = ref.read(appProvider).turns;
+    final snap = ref.read(appProvider);
+    final turns = snap.turns;
     final idx = turns.indexWhere(
       (item) => item.turnId == turn.turnId || item.stableKey == turn.stableKey,
     );
     final forkBeforeTurnId = idx > 0 ? turns[idx - 1].turnId : null;
     final existingEdit = _editingContextNotifier.value;
     final stashedDraft = existingEdit != null ? existingEdit.stashedDraft : _composerCtrl.text;
+    final stashedAtts = existingEdit != null
+        ? existingEdit.stashedAttachments
+        : List<ComposerAttachment>.of(snap.pendingAttachments);
     _editingContextNotifier.value = EditingMessageContext(
       turnId: turn.turnId,
       originalText: txt,
       stashedDraft: stashedDraft,
+      turnIndex: idx,
       forkBeforeTurnId: forkBeforeTurnId,
       isFirstTurn: idx == 0,
-      originalAttachmentCount: turn.userMessage?.attachments.length ?? 0,
+      originalAttachmentCount: attCount,
+      stashedAttachments: stashedAtts,
       references: turn.userMessage?.references ?? const [],
     );
     _composerCtrl.value = TextEditingValue(
       text: txt,
       selection: TextSelection.collapsed(offset: txt.length),
     );
+    if (attCount > 0) {
+      unawaited(
+        ref.read(appProvider.notifier).reconstructTurnAttachments(turn).then((rehydrated) {
+          if (!mounted) return;
+          if (_editingContextNotifier.value?.turnId == turn.turnId) {
+            ref.read(appProvider.notifier).setPendingAttachments(rehydrated);
+          }
+        }),
+      );
+    } else if (snap.pendingAttachments.isNotEmpty) {
+      ref.read(appProvider.notifier).setPendingAttachments(const []);
+    }
     if (_plusOpenNotifier.value) _plusOpenNotifier.value = false;
     _composerFocus.requestFocus();
   }
@@ -1114,6 +1252,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (editCtx == null) return;
     HapticFeedback.selectionClick();
     _editingContextNotifier.value = null;
+    if (editCtx.stashedAttachments.isNotEmpty || ref.read(appProvider).pendingAttachments.isNotEmpty) {
+      ref.read(appProvider.notifier).setPendingAttachments(editCtx.stashedAttachments);
+    }
     final restore = editCtx.stashedDraft;
     _composerCtrl.value = TextEditingValue(
       text: restore,
@@ -1233,7 +1374,62 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (shouldShowBtn != _showScrollToBottomNotifier.value) {
       _showScrollToBottomNotifier.value = shouldShowBtn;
     }
+    _updateVisibleTurnIndex(
+      notification.metrics,
+      force: notification is ScrollEndNotification,
+    );
     return false;
+  }
+
+  void _updateVisibleTurnIndex(ScrollMetrics metrics, {bool force = false}) {
+    final turns = ref.read(appProvider).turns;
+    if (turns.length < 6) {
+      if (_visibleTurnIndexNotifier.value != -1) {
+        _visibleTurnIndexNotifier.value = -1;
+      }
+      return;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!force && nowMs - _lastVisibleTurnMeasureMs < 120) return;
+    _lastVisibleTurnMeasureMs = nowMs;
+
+    if (metrics.maxScrollExtent <= metrics.minScrollExtent + 1.0) {
+      final last = turns.length - 1;
+      if (_visibleTurnIndexNotifier.value != last) {
+        _visibleTurnIndexNotifier.value = last;
+      }
+      return;
+    }
+
+    int? mountedHit;
+    final probeY = _lastListTopPad + 160.0;
+    double bestDist = double.infinity;
+    for (var i = 0; i < turns.length; i++) {
+      final t = turns[i];
+      final ro = (_turnItemKeys[t.stableKey] ?? _turnItemKeys[t.turnId])
+          ?.currentContext
+          ?.findRenderObject();
+      if (ro is RenderBox && ro.hasSize && ro.attached) {
+        final topY = ro.localToGlobal(Offset.zero).dy;
+        final botY = topY + ro.size.height;
+        if (probeY >= topY && probeY <= botY) {
+          mountedHit = i;
+          break;
+        }
+        final dist = (probeY - topY).abs();
+        if (dist < bestDist) {
+          bestDist = dist;
+          mountedHit = i;
+        }
+      }
+    }
+    final frac = ((metrics.pixels - metrics.minScrollExtent) /
+            (metrics.maxScrollExtent - metrics.minScrollExtent))
+        .clamp(0.0, 1.0);
+    final resolved = mountedHit ?? (frac * (turns.length - 1)).round().clamp(0, turns.length - 1);
+    if (_visibleTurnIndexNotifier.value != resolved) {
+      _visibleTurnIndexNotifier.value = resolved;
+    }
   }
 
   /// Keeps floating scroll-to-bottom pill accurate & wakes continuous chase whenever
@@ -1265,6 +1461,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (shouldShowBtn != _showScrollToBottomNotifier.value) {
       _showScrollToBottomNotifier.value = shouldShowBtn;
     }
+    _updateVisibleTurnIndex(notification.metrics);
     return false;
   }
 
@@ -1436,21 +1633,29 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     );
   }
 
-  void _openSessionDetail() {
+  void _openSessionDetail() => _openSessionDetailAtTab();
+
+  void _openSessionDetailAtTab([int? initialTab]) {
     _dismissKeyboardAndPopovers();
+    final effectiveTab = initialTab ?? ref.read(appProvider).requestedWorkbenchTab ?? 0;
     if (_isTablet(context)) {
       final ctrl = ref.read(appProvider.notifier);
       final canDualPane = MediaQuery.sizeOf(context).width >= 1080;
       if (!canDualPane && ref.read(appProvider).tabletSidebarOpen) {
         ctrl.setTabletSidebarOpen(false);
       }
-      ctrl.setTabletWorkbenchOpen(true);
+      if (initialTab != null) {
+        ctrl.requestOpenWorkbenchTab(initialTab, ensureTabletOpen: true);
+      } else {
+        ctrl.setTabletWorkbenchOpen(true);
+      }
       return;
     }
     Navigator.of(context).push(
       GrassBagPageRoute<void>(
         builder: (_) => SessionDetailContent(
           isTabletPane: false,
+          initialTab: effectiveTab,
           onOpenTerminal: _openTerminal,
           onOpenWebUi: _openWebUi,
           onOpenHostDetail: (id) {
@@ -1952,6 +2157,21 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         resetScrollAnchoring();
         final s = ref.read(appProvider);
         final key = s.activeSessionId == null ? null : '${s.activeHostId}::${s.activeSessionId}';
+        final branchAnchorIdx = s.turns.isNotEmpty
+            ? ref.read(appProvider.notifier).consumePendingBranchAnchorTurnIndex()
+            : null;
+        if (branchAnchorIdx != null && s.turns.isNotEmpty) {
+          if (key != null) {
+            _savedScrollOffsetBySession.remove(key);
+          }
+          final clampedIdx = branchAnchorIdx.clamp(0, s.turns.length - 1);
+          final targetTurnId = s.turns[clampedIdx].turnId;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            _jumpToTurnById(targetTurnId, highlight: false);
+          });
+          return;
+        }
         final saved = key == null ? null : _savedScrollOffsetBySession[key];
         final anchorMatches = saved != null &&
             saved.scrolledAway &&
@@ -2073,6 +2293,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             hasActiveSession: sess != null || s.activeSessionId != null,
             parentSessionId: s.parentSessionId,
             parentSessionTitle: s.parentSessionTitle,
+            parentStackLen: s.parentSessionStack.length,
+            rootSessionTitle:
+                s.parentSessionStack.isNotEmpty ? s.parentSessionStack.first.title : null,
             hostId: host.id,
             hostName: host.name,
             hostAddress: host.address,
@@ -2089,6 +2312,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             glassTier: s.glassTier,
             tabletSidebarOpen: s.tabletSidebarOpen,
             tabletWorkbenchOpen: s.tabletWorkbenchOpen,
+            tabletWorkbenchWidth: s.tabletWorkbenchWidth,
             nativeInitialized: s.nativeRuntimeStatus.initialized,
             nativeHasBundledPayloads: s.nativeRuntimeStatus.hasBundledRuntimePayloads,
             nativeHasPartialDownload: s.nativeRuntimeStatus.hasPartialDownload,
@@ -2214,6 +2438,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               child: GrassBagChatSearchScope(
                 query: _inChatSearchOpen ? _inChatSearchQuery : '',
                 activeTurnId: _highlightedTurnId,
+                activeOccurrenceInTurn: _activeOccurrenceInTurn,
                 child: _ChatCanvasArea(
               scrollCtrl: _scrollCtrl,
               baseListTopPad: baseListTopPad,
@@ -2839,16 +3064,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                   query: _inChatSearchQuery,
                                   cursor: _inChatSearchCursor,
                                   tier: shellSlice.glassTier,
-                                  computeMatches: _computeInChatSearchMatchTurnIds,
+                                  computeMatches: _computeInChatSearchHits,
                                   onChanged: (q) {
                                     final turns = ref.read(appProvider).turns;
-                                    final matches = _computeInChatSearchMatchTurnIds(turns, q);
+                                    final matches = _computeInChatSearchHits(turns, q);
                                     _inChatSearchDebounceTimer?.cancel();
                                     setState(() {
                                       _inChatSearchQuery = q;
                                       _inChatSearchCursor = 0;
                                       if (matches.isEmpty) {
                                         _highlightedTurnId = null;
+                                        _activeOccurrenceInTurn = 0;
                                       }
                                     });
                                     if (matches.isNotEmpty) {
@@ -2856,12 +3082,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                         const Duration(milliseconds: 120),
                                         () {
                                           if (!mounted || !_inChatSearchOpen) return;
-                                          final liveMatches = _computeInChatSearchMatchTurnIds(
+                                          final liveMatches = _computeInChatSearchHits(
                                             ref.read(appProvider).turns,
                                             _inChatSearchQuery,
                                           );
                                           if (liveMatches.isNotEmpty) {
-                                            _jumpToTurnById(liveMatches.first);
+                                            final first = liveMatches.first;
+                                            _jumpToTurnById(
+                                              first.turnId,
+                                              relativeTurnOffset: first.relOffset,
+                                              occurrenceInTurn: first.occInTurn,
+                                            );
                                           }
                                         },
                                       );
@@ -2873,13 +3104,23 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                   onLoadedOlderMatches: (matches) {
                                     if (!mounted) return;
                                     final prevId = _highlightedTurnId;
-                                    final keptIdx = prevId != null ? matches.indexOf(prevId) : -1;
+                                    final prevOcc = _activeOccurrenceInTurn;
+                                    final keptIdx = prevId != null
+                                        ? matches.indexWhere(
+                                            (m) => m.turnId == prevId && m.occInTurn == prevOcc,
+                                          )
+                                        : -1;
                                     if (keptIdx >= 0) {
                                       setState(() => _inChatSearchCursor = keptIdx);
                                     } else {
                                       setState(() => _inChatSearchCursor = 0);
                                       if (matches.isNotEmpty) {
-                                        _jumpToTurnById(matches.first);
+                                        final first = matches.first;
+                                        _jumpToTurnById(
+                                          first.turnId,
+                                          relativeTurnOffset: first.relOffset,
+                                          occurrenceInTurn: first.occInTurn,
+                                        );
                                       }
                                     }
                                   },
@@ -3381,7 +3622,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     ),
                     ),
 
-                // Subagent back-stack breadcrumb: 1-tap return to parent chat!
+                // Multi-level subagent back-stack breadcrumb: 1-tap pop 1 level or jump to root chat!
                 GrassBagSmoothDisclosure(
                   expanded: shellSlice.parentSessionId != null,
                   fade: false,
@@ -3390,31 +3631,62 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                   child: Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: Center(
-                      child: GrassBagGlassPillButton(
-                        tier: shellSlice.glassTier,
-                        height: 36,
-                        padding: const EdgeInsets.symmetric(horizontal: 13),
-                        onTap: ctrl.returnToParentSession,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(CupertinoIcons.chevron_left, size: 13, color: t.primary),
-                            const SizedBox(width: 4),
-                            ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 240),
-                              child: Text(
-                                '返回主对话「${shellSlice.parentSessionTitle ?? '主对话'}」',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: t.primary,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          GrassBagGlassPillButton(
+                            tier: shellSlice.glassTier,
+                            height: 36,
+                            padding: const EdgeInsets.symmetric(horizontal: 13),
+                            onTap: ctrl.returnToParentSession,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(CupertinoIcons.chevron_left, size: 13, color: t.primary),
+                                const SizedBox(width: 4),
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(maxWidth: 220),
+                                  child: Text(
+                                    shellSlice.parentStackLen > 1
+                                        ? '返回上一级「${shellSlice.parentSessionTitle ?? '父对话'}」'
+                                        : '返回主对话「${shellSlice.parentSessionTitle ?? '主对话'}」',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: t.primary,
+                                    ),
+                                  ),
                                 ),
+                              ],
+                            ),
+                          ),
+                          if (shellSlice.parentStackLen > 1) ...[
+                            const SizedBox(width: 6),
+                            GrassBagGlassPillButton(
+                              tier: shellSlice.glassTier,
+                              height: 36,
+                              padding: const EdgeInsets.symmetric(horizontal: 11),
+                              onTap: () => ctrl.returnToParentSession(toStackIndex: 0),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(CupertinoIcons.arrow_uturn_left, size: 12.5, color: t.dusk),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '回根对话',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: t.dusk,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ],
-                        ),
+                        ],
                       ),
                     ),
                   ),
@@ -3447,11 +3719,27 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
                 // In-App Live Phone-Control Floating Pill stacked cleanly inside the same
                 // measured Column so it NEVER overlaps another top status banner at any font scale!
-                const _LivePhoneControlOverlayPill(),
+                _LivePhoneControlOverlayPill(
+                  onOpenPhoneControl: () => _openSettings(initialSection: SettingsSection.phone),
+                ),
                       ],
                     ),
                   ),
                 ),
+
+                // Subtle right-edge Turn Scrubber rail for fast navigation across long (>=6 turns) conversations!
+                Positioned(
+                  right: 3,
+                  top: topPad + 124,
+                  bottom: baseComposerBottom + 96,
+                  child: _ChatTurnScrubberRail(
+                    visibleTurnIndexListenable: _visibleTurnIndexNotifier,
+                    onJumpToTurn: (turnId) => _jumpToTurnById(turnId),
+                  ),
+                ),
+
+                // Android split-screen / desktop drag-and-drop luminous drop-zone overlay
+                const _SplitScreenDragDropOverlay(),
 
                 // Isolated 120fps IME-Synced Floating Composer Anchor (pure GPU Transform.translate:
                 // ZERO layout passes and ZERO top-bar/ListView rebuilds as keyboard slides up/down!)
@@ -3521,16 +3809,41 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 ),
               ),
               Expanded(child: chatStage),
-              // Smoothly animated docked Tablet Right Workbench (unmounted when collapsed -> 0 rebuilds!)
+              if (effectiveTabWorkbenchOpen)
+                MouseRegion(
+                  cursor: SystemMouseCursors.resizeColumn,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onHorizontalDragUpdate: (d) {
+                      final curW = ref.read(appProvider).tabletWorkbenchWidth;
+                      ctrl.setTabletWorkbenchWidth(curW - d.delta.dx);
+                    },
+                    child: SizedBox(
+                      width: 8,
+                      child: Center(
+                        child: Container(
+                          width: 2.5,
+                          height: 36,
+                          decoration: BoxDecoration(
+                            color: t.text3.withValues(alpha: 0.28),
+                            borderRadius: BorderRadius.circular(99),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              // Smoothly animated docked Tablet Right Workbench (kept alive so file tree/diff scroll persists!)
               _AnimatedTabletPane(
                 open: effectiveTabWorkbenchOpen,
                 snapClose: false,
-                width: 348,
+                width: shellSlice.tabletWorkbenchWidth,
                 alignment: Alignment.centerLeft,
-                keepAlive: false,
+                keepAlive: true,
                 child: RepaintBoundary(
                   child: SessionDetailContent(
                     isTabletPane: true,
+                    paneWidth: shellSlice.tabletWorkbenchWidth,
                     onClose: () => ctrl.setTabletWorkbenchOpen(false),
                     onOpenTerminal: _openTerminal,
                     onOpenWebUi: _openWebUi,
@@ -4477,6 +4790,12 @@ class _KeyboardAwareBottomScrim extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
+    if (effectiveTier == GrassBagGlassTier.liquid && !kIsWeb) {
+      // Never paint an opaque 76% solid curtain behind the floating Liquid Glass composer —
+      // flattening the backdrop before the refraction shader runs erases 100% of lens refraction
+      // and chromatic dispersion! `frost` + `bodyShade` inside `composer-pill` already ensure AA text clarity.
+      return const SizedBox.shrink();
+    }
     final ime = _ImeMotionScope.of(context);
     final isSolid = effectiveTier == GrassBagGlassTier.solid;
 
@@ -4708,42 +5027,38 @@ class _ChatCanvasArea extends ConsumerWidget {
           height: 44,
           child: Align(
             alignment: Alignment.topCenter,
-            child: GrassBagSpringTap(
+            child: GrassBagGlassPillButton(
+              tier: slice.glassTier,
+              height: 34,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
               onTap: () {
                 if (!slice.loadingOlderTurns) {
                   onLoadOlderTurns();
                 }
               },
-              pressedScale: 0.95,
-              haptic: true,
-              child: GrassBagFresnelGlassSurface(
-                isPill: true,
-                elevated: true,
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (slice.loadingOlderTurns) ...[
-                      GrassBagActivityIndicator(radius: 6.5, color: t.primary),
-                      const SizedBox(width: 7),
-                      Text(
-                        '正在加载更早消息…',
-                        style: TextStyle(fontSize: 12, color: t.text2),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (slice.loadingOlderTurns) ...[
+                    GrassBagActivityIndicator(radius: 6.5, color: t.primary),
+                    const SizedBox(width: 7),
+                    Text(
+                      '正在加载更早消息…',
+                      style: TextStyle(fontSize: 12, color: t.text2),
+                    ),
+                  ] else ...[
+                    Icon(CupertinoIcons.clock, size: 13, color: t.primary),
+                    const SizedBox(width: 6),
+                    Text(
+                      '加载更早消息',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: t.primary,
                       ),
-                    ] else ...[
-                      Icon(CupertinoIcons.clock, size: 13, color: t.primary),
-                      const SizedBox(width: 6),
-                      Text(
-                        '加载更早消息',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: t.primary,
-                        ),
-                      ),
-                    ],
+                    ),
                   ],
-                ),
+                ],
               ),
             ),
           ),
@@ -5253,6 +5568,7 @@ class _TurnListItem extends ConsumerWidget {
     final turnView = TurnView(
       key: ValueKey(scopedTurnKey),
       turn: turn,
+      turnIndex: index,
       isLastTurn: slice.isLast,
       animateEntrance: shouldAnimate,
       onOpenTerminal: onOpenTerminal,
@@ -5933,24 +6249,33 @@ class _HeaderLiveStatusChip extends ConsumerWidget {
             ? const SizedBox.shrink(key: ValueKey('hdr-chip-empty'))
             : Padding(
                 key: ValueKey('hdr-chip-$label'),
-                padding: const EdgeInsets.only(left: 6),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: t.isDark ? 0.22 : 0.12),
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    textScaler: textScaler,
-                    style: TextStyle(
-                      fontSize: 11.0,
-                      fontWeight: FontWeight.w600,
-                      height: 1.1,
-                      color: color,
+                padding: const EdgeInsets.only(left: 5),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '·',
+                      textScaler: textScaler,
+                      style: TextStyle(
+                        fontSize: 12.0,
+                        fontWeight: FontWeight.w700,
+                        height: 1.0,
+                        color: t.text3,
+                      ),
                     ),
-                  ),
+                    const SizedBox(width: 4),
+                    Text(
+                      label,
+                      maxLines: 1,
+                      textScaler: textScaler,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        height: 1.1,
+                        color: color,
+                      ),
+                    ),
+                  ],
                 ),
               ),
       ),
@@ -5959,7 +6284,9 @@ class _HeaderLiveStatusChip extends ConsumerWidget {
 }
 
 class _LivePhoneControlOverlayPill extends ConsumerWidget {
-  const _LivePhoneControlOverlayPill();
+  const _LivePhoneControlOverlayPill({this.onOpenPhoneControl});
+
+  final VoidCallback? onOpenPhoneControl;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -6014,28 +6341,34 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
                 ),
                 const SizedBox(width: 8),
                 Flexible(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: t.text,
-                        ),
-                      ),
-                      if (subParts.isNotEmpty)
+                  child: GrassBagSpringTap(
+                    haptic: true,
+                    enablePointerGlow: false,
+                    enabled: onOpenPhoneControl != null,
+                    onTap: () => onOpenPhoneControl?.call(),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Text(
-                          subParts.join(' · '),
-                          maxLines: hasHandoff ? 2 : 1,
+                          title,
+                          maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 11, color: hasHandoff ? t.text2 : t.text3),
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: t.text,
+                          ),
                         ),
-                    ],
+                        if (subParts.isNotEmpty)
+                          Text(
+                            subParts.join(' · '),
+                            maxLines: hasHandoff ? 2 : 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 11, color: hasHandoff ? t.text2 : t.text3),
+                          ),
+                      ],
+                    ),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -6475,12 +6808,16 @@ class _InChatSearchBar extends ConsumerWidget {
   final String query;
   final int cursor;
   final GrassBagGlassTier tier;
-  final List<String> Function(List<NormalizedTurn>, String) computeMatches;
+  final List<({String turnId, int occInTurn, double relOffset})> Function(
+    List<NormalizedTurn>,
+    String,
+  ) computeMatches;
   final ValueChanged<String> onChanged;
   final ValueChanged<int> onStep;
   final VoidCallback onClose;
   final Future<void> Function()? onLoadOlderTurns;
-  final ValueChanged<List<String>>? onLoadedOlderMatches;
+  final ValueChanged<List<({String turnId, int occInTurn, double relOffset})>>?
+      onLoadedOlderMatches;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -6986,6 +7323,224 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
                   ],
                 );
               },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Subtle right-edge Turn Scrubber rail for conversations with >= 6 turns.
+/// Isolated inside its own [ConsumerStatefulWidget] watching ONLY `turns.length`
+/// so streaming tokens NEVER rebuild the scrubber!
+class _ChatTurnScrubberRail extends ConsumerStatefulWidget {
+  const _ChatTurnScrubberRail({
+    required this.onJumpToTurn,
+    this.visibleTurnIndexListenable,
+  });
+
+  final ValueChanged<String> onJumpToTurn;
+  final ValueListenable<int>? visibleTurnIndexListenable;
+
+  @override
+  ConsumerState<_ChatTurnScrubberRail> createState() => _ChatTurnScrubberRailState();
+}
+
+class _ChatTurnScrubberRailState extends ConsumerState<_ChatTurnScrubberRail> {
+  int? _scrubIndex;
+  String _scrubPreview = '';
+
+  void _handleScrubOffset(double dy, double height, int count) {
+    if (count < 6 || height <= 16) return;
+    final frac = (dy / height).clamp(0.0, 1.0);
+    final idx = (frac * (count - 1)).round().clamp(0, count - 1);
+    if (_scrubIndex == idx) return;
+    final turns = ref.read(appProvider).turns;
+    if (idx >= turns.length) return;
+    final target = turns[idx];
+    final prompt = (target.userMessage?.text ?? '').trim().replaceAll('\n', ' ');
+    GrassBagHaptics.selection();
+    setState(() {
+      _scrubIndex = idx;
+      _scrubPreview = prompt.isNotEmpty
+          ? (prompt.length > 26 ? '${prompt.substring(0, 26)}…' : prompt)
+          : '第 ${idx + 1} 轮';
+    });
+    widget.onJumpToTurn(target.turnId);
+  }
+
+  void _endScrub() {
+    if (_scrubIndex != null && mounted) {
+      setState(() => _scrubIndex = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final slice = ref.watch(
+      appProvider.select(
+        (s) => (
+          count: s.isEmptyChat ? 0 : s.turns.length,
+          tier: s.glassTier,
+        ),
+      ),
+    );
+    if (slice.count < 6) return const SizedBox.shrink();
+    // Leaf-only keyboard avoidance: hide scrubber while IME is open so it never overlaps keyboard/composer.
+    if (MediaQuery.viewInsetsOf(context).bottom > 80.0) {
+      return const SizedBox.shrink();
+    }
+    final t = GrassBagTokens.of(context);
+    final tickCount = math.min(slice.count, 18);
+
+    return LayoutBuilder(
+      builder: (ctx, box) {
+        final h = box.maxHeight.isFinite ? box.maxHeight : 220.0;
+        if (h < 100) return const SizedBox.shrink();
+        Widget buildTicks(int visibleIdx) {
+          final effectiveTurnIdx = _scrubIndex ??
+              (visibleIdx >= 0 ? visibleIdx.clamp(0, slice.count - 1) : slice.count - 1);
+          final activeTick =
+              ((effectiveTurnIdx / math.max(1, slice.count - 1)) * (tickCount - 1)).round();
+          return SizedBox(
+            width: 18,
+            height: h,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                for (var i = 0; i < tickCount; i++)
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 90),
+                    width: i == activeTick
+                        ? (_scrubIndex != null ? 11.5 : 8.0)
+                        : (_scrubIndex != null ? 6 : 3.5),
+                    height: i == activeTick ? 3.5 : 2.5,
+                    margin: const EdgeInsets.only(right: 2),
+                    decoration: BoxDecoration(
+                      color: i == activeTick
+                          ? (_scrubIndex != null
+                              ? t.primary
+                              : t.primary.withValues(alpha: 0.72))
+                          : t.text3.withValues(alpha: _scrubIndex != null ? 0.45 : 0.22),
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                  ),
+              ],
+            ),
+          );
+        }
+
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            if (_scrubIndex != null)
+              Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: GrassBagFresnelGlassSurface(
+                  isPill: true,
+                  innerWell: true,
+                  elevated: true,
+                  tintColor: t.isDark
+                      ? Colors.black.withValues(alpha: 0.72)
+                      : Colors.white.withValues(alpha: 0.88),
+                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                  child: Text(
+                    '${_scrubIndex! + 1}/${slice.count} · $_scrubPreview',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: t.text,
+                    ),
+                  ),
+                ),
+              ),
+            GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTapDown: (d) => _handleScrubOffset(d.localPosition.dy, h, slice.count),
+              onTapUp: (_) => _endScrub(),
+              onTapCancel: _endScrub,
+              onVerticalDragStart: (d) => _handleScrubOffset(d.localPosition.dy, h, slice.count),
+              onVerticalDragUpdate: (d) => _handleScrubOffset(d.localPosition.dy, h, slice.count),
+              onVerticalDragEnd: (_) => _endScrub(),
+              onVerticalDragCancel: _endScrub,
+              child: widget.visibleTurnIndexListenable != null
+                  ? ValueListenableBuilder<int>(
+                      valueListenable: widget.visibleTurnIndexListenable!,
+                      builder: (_, visibleIdx, __) => buildTicks(visibleIdx),
+                    )
+                  : buildTicks(-1),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _SplitScreenDragDropOverlay extends ConsumerWidget {
+  const _SplitScreenDragDropOverlay();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final slice = ref.watch(
+      appProvider.select(
+        (s) => (
+          active: s.isDragOverActive,
+          tier: s.glassTier,
+        ),
+      ),
+    );
+    if (!slice.active) return const SizedBox.shrink();
+    final t = GrassBagTokens.of(context);
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: ColoredBox(
+          color: t.primary.withValues(alpha: t.isDark ? 0.12 : 0.08),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: DecoratedBox(
+              decoration: ShapeDecoration(
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(28),
+                  side: BorderSide(
+                    color: t.primary.withValues(alpha: 0.65),
+                    width: 2.0,
+                  ),
+                ),
+              ),
+              child: Center(
+                child: GrassBagGlass(
+                  tier: slice.tier,
+                  borderRadius: 24,
+                  elevated: true,
+                  useSheetSettings: true,
+                  padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        CupertinoIcons.arrow_down_doc_fill,
+                        size: 22,
+                        color: t.primary,
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        '松手添加文件或图片到当前对话',
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                          color: t.text,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ),
         ),

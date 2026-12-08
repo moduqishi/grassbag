@@ -9,6 +9,21 @@ import '../services/native_bridge.dart';
 
 Object? _decodeJsonTopLevel(String raw) => jsonDecode(raw);
 
+String _encodeJsonTopLevel(Object? value) => jsonEncode(value);
+
+int _estimateNestedComplexity(Map<String, dynamic> map) {
+  var score = map.length;
+  for (final v in map.values) {
+    if (v is Map) {
+      score += v.length * 6;
+    } else if (v is List) {
+      score += v.length * 3;
+    }
+    if (score >= 24) return score;
+  }
+  return score;
+}
+
 Future<Object?> _decodeJsonOffUiIfLarge(String raw) async {
   // Offload multi-tens-of-KB JSON cache parsing (e.g. multi-MB offline_history_v1.json)
   // onto a background isolate on real native runtimes so Flutter Frame 0/1 stays locked at 120fps!
@@ -16,6 +31,17 @@ Future<Object?> _decodeJsonOffUiIfLarge(String raw) async {
     return compute(_decodeJsonTopLevel, raw);
   }
   return jsonDecode(raw);
+}
+
+Future<String> _encodeJsonOffUiIfLarge(Map<String, dynamic> value) async {
+  // Offload large offline history & startup snapshot serialization off the UI isolate
+  // so post-turn persistence never drops 120Hz scroll/animation frames.
+  if (_estimateNestedComplexity(value) >= 24 &&
+      !kIsWeb &&
+      WidgetsBinding.instance is WidgetsFlutterBinding) {
+    return compute(_encodeJsonTopLevel, value);
+  }
+  return jsonEncode(value);
 }
 
 /// Persistent local store backed by `SharedPreferences` for tiny cold-start prefs/hosts
@@ -240,7 +266,7 @@ class GrassBagStorage {
   }
 
   Future<void> saveOfflineHistory(Map<String, dynamic> history) async {
-    final encoded = jsonEncode(history);
+    final encoded = await _encodeJsonOffUiIfLarge(history);
     final native = GrassBagNativeBridge.instance;
     if (native.isAndroidNative) {
       final ok = await native.writeCacheJson(_kOfflineHistoryFile, encoded);
@@ -302,7 +328,7 @@ class GrassBagStorage {
   }
 
   Future<void> saveStartupSnapshot(Map<String, dynamic> snapshot) async {
-    final encoded = jsonEncode(snapshot);
+    final encoded = await _encodeJsonOffUiIfLarge(snapshot);
     final native = GrassBagNativeBridge.instance;
     if (native.isAndroidNative) {
       final ok = await native.writeCacheJson(_kStartupSnapshotFile, encoded);

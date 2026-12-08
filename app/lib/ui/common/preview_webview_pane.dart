@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:flutter/cupertino.dart';
@@ -43,16 +44,24 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
   @override
   void didUpdateWidget(covariant HtmlWebPreviewPane oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.html != widget.html && _controller != null) {
+    if ((oldWidget.html != widget.html || oldWidget.isDark != widget.isDark) &&
+        _controller != null) {
       setState(() => _loading = true);
-      _controller!.loadHtmlString(_prepareHtml(widget.html));
+      if (oldWidget.isDark != widget.isDark) {
+        _controller!.setBackgroundColor(widget.isDark ? const Color(0xFF141820) : Colors.white);
+      }
+      _controller!.loadHtmlString(_prepareHtml(widget.html, isDark: widget.isDark));
     }
   }
 
-  static String _prepareHtml(String raw) {
+  static String _prepareHtml(String raw, {required bool isDark}) {
     final trimmed = raw.trim();
+    final fg = isDark ? '#E2E8F0' : '#0F172A';
+    final linkFg = isDark ? '#60A5FA' : '#2563EB';
+    final codeBg = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.06)';
+    final scheme = isDark ? 'dark' : 'light';
     if (trimmed.isEmpty) {
-      return '<!doctype html><html><body style="font-family:-apple-system,sans-serif;padding:24px;color:#888">Empty HTML document</body></html>';
+      return '<!doctype html><html><body style="color-scheme:$scheme;font-family:-apple-system,sans-serif;padding:24px;color:#888">Empty HTML document</body></html>';
     }
     final lower = trimmed.toLowerCase();
     final hasHtmlTag = lower.contains('<html') || lower.contains('<!doctype');
@@ -61,7 +70,7 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
         '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=3.0">';
     if (!hasHtmlTag) {
       return '<!doctype html><html><head><meta charset="utf-8">$viewportMeta'
-          '<style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:16px;line-height:1.6;word-break:break-word;}img,svg,table,pre{max-width:100%;height:auto;}</style>'
+          '<style>:root{color-scheme:$scheme;}body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;margin:16px;line-height:1.6;word-break:break-word;color:$fg;background:transparent;}a{color:$linkFg;}code,pre{background:$codeBg;border-radius:6px;}img,svg,table,pre{max-width:100%;height:auto;}</style>'
           '</head><body>$trimmed</body></html>';
     }
     if (!hasViewport) {
@@ -112,7 +121,7 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
             },
           ),
         )
-        ..loadHtmlString(_prepareHtml(widget.html));
+        ..loadHtmlString(_prepareHtml(widget.html, isDark: widget.isDark));
       _controller = ctrl;
     } catch (_) {
       _controller = null;
@@ -177,6 +186,7 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
           SelectableText(
             fallbackText,
             style: TextStyle(fontSize: 13.5, height: 1.56, color: t.text),
+            contextMenuBuilder: buildGrassBagEditableContextMenu,
           ),
         ],
       );
@@ -550,4 +560,1276 @@ class _MediaWebPreviewPaneState extends State<MediaWebPreviewPane> {
       ],
     );
   }
+}
+
+/// Pure-Flutter, 100% offline, 120Hz interactive Mermaid diagram renderer (`flowchart` / `graph`,
+/// `sequenceDiagram`, `stateDiagram`, `classDiagram`, `erDiagram`, and `pie`).
+/// Requires zero external CDN or WebView initialization, supports pinch-zoom & pan, and adapts
+/// live to GrassBag Light & Dark tokens.
+class MermaidDiagramPreviewPane extends StatelessWidget {
+  const MermaidDiagramPreviewPane({
+    super.key,
+    required this.source,
+    this.interactive = true,
+    this.onTapFullscreen,
+  });
+
+  final String source;
+  final bool interactive;
+  final VoidCallback? onTapFullscreen;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final parsed = _MermaidParser.parse(source);
+
+    Widget content;
+    switch (parsed.kind) {
+      case _MermaidKind.sequence:
+        final canvasSize = _SequenceDiagramPainter.computeSize(parsed);
+        content = Center(
+          child: CustomPaint(
+            size: canvasSize,
+            painter: _SequenceDiagramPainter(diagram: parsed, tokens: t),
+          ),
+        );
+      case _MermaidKind.pie:
+        content = _MermaidPieChart(diagram: parsed, tokens: t);
+      case _MermaidKind.flowchart:
+        if (parsed.nodes.isEmpty) {
+          content = _buildFallbackOutline(parsed, t);
+        } else {
+          final layout = _FlowchartLayout.compute(parsed);
+          content = Center(
+            child: CustomPaint(
+              size: layout.size,
+              painter: _FlowchartDiagramPainter(layout: layout, tokens: t),
+            ),
+          );
+        }
+      case _MermaidKind.unknown:
+        content = _buildFallbackOutline(parsed, t);
+    }
+
+    if (!interactive) {
+      Widget passive = Center(
+        child: Padding(
+          padding: const EdgeInsets.all(10),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: content,
+          ),
+        ),
+      );
+      if (onTapFullscreen != null) {
+        passive = GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTapFullscreen,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              passive,
+              Positioned(
+                right: 8,
+                bottom: 8,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: t.cardSolid.withValues(alpha: t.isDark ? 0.80 : 0.88),
+                      borderRadius: BorderRadius.circular(99),
+                      border: Border.all(color: t.sep, width: 0.6),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            CupertinoIcons.arrow_up_left_arrow_down_right,
+                            size: 10,
+                            color: t.text3,
+                          ),
+                          const SizedBox(width: 3.5),
+                          Text(
+                            '点击缩放浏览',
+                            style: TextStyle(
+                              fontSize: 10.2,
+                              fontWeight: FontWeight.w600,
+                              color: t.text3,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      }
+      return passive;
+    }
+
+    return InteractiveViewer(
+      constrained: false,
+      minScale: 0.35,
+      maxScale: 4.0,
+      boundaryMargin: const EdgeInsets.all(96),
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: content,
+      ),
+    );
+  }
+
+  Widget _buildFallbackOutline(_ParsedMermaid parsed, GrassBagTokens t) {
+    final lines = source
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty && !l.startsWith('%%'))
+        .toList(growable: false);
+    return Padding(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(CupertinoIcons.flowchart, size: 15, color: t.primary),
+              const SizedBox(width: 6),
+              Text(
+                parsed.title.isNotEmpty ? parsed.title : 'Mermaid 结构视图',
+                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.text),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          for (final l in lines.take(18))
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Text(
+                l,
+                style: TextStyle(fontSize: 12.2, fontFamily: 'monospace', color: t.text2),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+enum _MermaidKind { flowchart, sequence, pie, unknown }
+
+enum _MermaidNodeShape { rect, round, stadium, diamond, circle }
+
+class _MermaidNode {
+  _MermaidNode({
+    required this.id,
+    required this.label,
+    this.shape = _MermaidNodeShape.round,
+  });
+
+  final String id;
+  String label;
+  _MermaidNodeShape shape;
+}
+
+class _MermaidEdge {
+  const _MermaidEdge({
+    required this.from,
+    required this.to,
+    this.label = '',
+    this.dashed = false,
+    this.thick = false,
+    this.directed = true,
+  });
+
+  final String from;
+  final String to;
+  final String label;
+  final bool dashed;
+  final bool thick;
+  final bool directed;
+}
+
+class _MermaidSeqMessage {
+  const _MermaidSeqMessage({
+    required this.from,
+    required this.to,
+    required this.text,
+    this.dashed = false,
+    this.isNote = false,
+  });
+
+  final String from;
+  final String to;
+  final String text;
+  final bool dashed;
+  final bool isNote;
+}
+
+class _MermaidSubgraph {
+  _MermaidSubgraph({required this.id, required this.title});
+  final String id;
+  final String title;
+  final Set<String> nodeIds = <String>{};
+}
+
+class _ParsedMermaid {
+  const _ParsedMermaid({
+    required this.kind,
+    this.direction = 'TD',
+    this.title = '',
+    this.nodes = const {},
+    this.edges = const [],
+    this.subgraphs = const [],
+    this.participants = const [],
+    this.participantLabels = const {},
+    this.messages = const [],
+    this.pieSlices = const [],
+  });
+
+  final _MermaidKind kind;
+  final String direction;
+  final String title;
+  final Map<String, _MermaidNode> nodes;
+  final List<_MermaidEdge> edges;
+  final List<_MermaidSubgraph> subgraphs;
+  final List<String> participants;
+  final Map<String, String> participantLabels;
+  final List<_MermaidSeqMessage> messages;
+  final List<({String label, double value})> pieSlices;
+}
+
+class _MermaidParser {
+  static _ParsedMermaid parse(String raw) {
+    final rawLines = raw
+        .replaceAll('\r\n', '\n')
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.isNotEmpty && !l.startsWith('%%'))
+        .toList();
+    if (rawLines.isEmpty) {
+      return const _ParsedMermaid(kind: _MermaidKind.unknown);
+    }
+
+    var firstIdx = 0;
+    // Skip optional YAML frontmatter --- ... ---
+    if (rawLines.first == '---') {
+      final closeIdx = rawLines.indexOf('---', 1);
+      if (closeIdx > 0 && closeIdx + 1 < rawLines.length) {
+        firstIdx = closeIdx + 1;
+      }
+    }
+    final header = rawLines[firstIdx];
+    final lowerHeader = header.toLowerCase();
+    final body = rawLines.sublist(firstIdx + 1);
+
+    if (lowerHeader.startsWith('sequencediagram')) {
+      return _parseSequence(body);
+    }
+    if (lowerHeader.startsWith('pie')) {
+      final inlineTitle = header.length > 3 ? header.substring(3).replaceFirst(RegExp(r'^showdata\s*', caseSensitive: false), '').replaceFirst(RegExp(r'^title\s+', caseSensitive: false), '').trim() : '';
+      return _parsePie(body, initialTitle: inlineTitle);
+    }
+    if (lowerHeader.startsWith('flowchart') ||
+        lowerHeader.startsWith('graph') ||
+        lowerHeader.startsWith('statediagram') ||
+        lowerHeader.startsWith('classdiagram') ||
+        lowerHeader.startsWith('erdiagram')) {
+      final dirMatch = RegExp(r'\b(TD|TB|BT|LR|RL)\b', caseSensitive: false).firstMatch(header);
+      final dir = dirMatch?.group(1)?.toUpperCase() ?? 'TD';
+      return _parseFlowchart(body, direction: dir);
+    }
+    return _ParsedMermaid(kind: _MermaidKind.unknown, title: header);
+  }
+
+  static _ParsedMermaid _parseSequence(List<String> lines) {
+    final participants = <String>[];
+    final labels = <String, String>{};
+    final messages = <_MermaidSeqMessage>[];
+
+    void ensureParticipant(String id, [String? label]) {
+      final cleanId = id.trim();
+      if (cleanId.isEmpty) return;
+      if (!participants.contains(cleanId)) {
+        participants.add(cleanId);
+      }
+      if (label != null && label.trim().isNotEmpty) {
+        labels[cleanId] = _stripQuotes(label.trim());
+      } else {
+        labels.putIfAbsent(cleanId, () => _stripQuotes(cleanId));
+      }
+    }
+
+    final partRe = RegExp(
+      r'''^(?:participant|actor)\s+("[^"]+"|'[^']+'|[^\s]+)(?:\s+as\s+(.+))?$''',
+      caseSensitive: false,
+    );
+    final msgRe = RegExp(
+      r'''^("[^"]+"|'[^']+'|[^-:\s]+)\s*(--?>>?|--?[x)]|--?>)\s*([+-]?(?:"[^"]+"|'[^']+'|[^-:\s]+))\s*:\s*(.*)$''',
+    );
+    final noteRe = RegExp(r'^note\s+(?:over|left of|right of)\s+([^:]+):\s*(.*)$', caseSensitive: false);
+
+    for (final line in lines) {
+      final pm = partRe.firstMatch(line);
+      if (pm != null) {
+        ensureParticipant(pm.group(1)!, pm.group(2));
+        continue;
+      }
+      final nm = noteRe.firstMatch(line);
+      if (nm != null) {
+        final targets = nm.group(1)!.split(',').map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
+        if (targets.isNotEmpty) {
+          for (final t in targets) {
+            ensureParticipant(t);
+          }
+          messages.add(
+            _MermaidSeqMessage(
+              from: targets.first,
+              to: targets.last,
+              text: _cleanLabel(nm.group(2) ?? ''),
+              isNote: true,
+            ),
+          );
+        }
+        continue;
+      }
+      final mm = msgRe.firstMatch(line);
+      if (mm != null) {
+        final from = mm.group(1)!.trim();
+        final arrow = mm.group(2)!;
+        var to = mm.group(3)!.trim();
+        if (to.startsWith('+') || to.startsWith('-')) {
+          to = to.substring(1);
+        }
+        ensureParticipant(from);
+        ensureParticipant(to);
+        messages.add(
+          _MermaidSeqMessage(
+            from: from,
+            to: to,
+            text: _cleanLabel(mm.group(4) ?? ''),
+            dashed: arrow.startsWith('--'),
+          ),
+        );
+      }
+    }
+
+    return _ParsedMermaid(
+      kind: participants.isEmpty ? _MermaidKind.unknown : _MermaidKind.sequence,
+      participants: participants,
+      participantLabels: labels,
+      messages: messages,
+    );
+  }
+
+  static _ParsedMermaid _parsePie(List<String> lines, {String initialTitle = ''}) {
+    var title = initialTitle;
+    final slices = <({String label, double value})>[];
+    final sliceRe = RegExp(r'^"([^"]+)"\s*:\s*([0-9]+(?:\.[0-9]+)?)');
+    for (final line in lines) {
+      if (line.toLowerCase().startsWith('title ')) {
+        title = line.substring(6).trim();
+        continue;
+      }
+      final sm = sliceRe.firstMatch(line);
+      if (sm != null) {
+        final val = double.tryParse(sm.group(2)!) ?? 0;
+        if (val > 0) {
+          slices.add((label: sm.group(1)!.trim(), value: val));
+        }
+      }
+    }
+    return _ParsedMermaid(
+      kind: slices.isEmpty ? _MermaidKind.unknown : _MermaidKind.pie,
+      title: title,
+      pieSlices: slices,
+    );
+  }
+
+  static _ParsedMermaid _parseFlowchart(List<String> lines, {required String direction}) {
+    final nodes = <String, _MermaidNode>{};
+    final edges = <_MermaidEdge>[];
+    final subgraphs = <_MermaidSubgraph>[];
+    final subgraphStack = <_MermaidSubgraph>[];
+    String? activeEntityBlockId;
+    final activeEntityMembers = <String>[];
+
+    void registerInActiveSubgraphs(String nodeId) {
+      for (final sg in subgraphStack) {
+        sg.nodeIds.add(nodeId);
+      }
+    }
+
+    _MermaidNode upsertToken(String rawToken, {bool isTarget = false}) {
+      final t = rawToken.trim();
+      if (t == '[*]') {
+        final stateId = isTarget ? '__end__' : '__start__';
+        final stateGlyph = isTarget ? '◉' : '●';
+        final n = nodes.putIfAbsent(
+          stateId,
+          () => _MermaidNode(id: stateId, label: stateGlyph, shape: _MermaidNodeShape.circle),
+        );
+        registerInActiveSubgraphs(n.id);
+        return n;
+      }
+      // Patterns: id((lbl)), id([lbl]), id[[lbl]], id[(lbl)], id{lbl}, id(lbl), id[lbl]
+      final m = RegExp(
+        r'^([A-Za-z0-9_.\u4e00-\u9fa5-]+)\s*(\(\(|\(\[|\[\[|\[\(|\{|\(|\[)',
+      ).firstMatch(t);
+      if (m != null && m.group(2) != null) {
+        final id = m.group(1)!.trim();
+        final open = m.group(2)!;
+        var inner = t.substring(t.indexOf(open) + open.length);
+        for (final close in const ['))', '])', ']]', ')]', '}', ')', ']']) {
+          if (inner.endsWith(close)) {
+            inner = inner.substring(0, inner.length - close.length);
+            break;
+          }
+        }
+        final shape = switch (open) {
+          '((' => _MermaidNodeShape.circle,
+          '([' => _MermaidNodeShape.stadium,
+          '{' => _MermaidNodeShape.diamond,
+          '(' => _MermaidNodeShape.round,
+          _ => _MermaidNodeShape.rect,
+        };
+        final clean = _cleanLabel(inner);
+        final existing = nodes[id];
+        if (existing != null) {
+          if (clean.isNotEmpty) existing.label = clean;
+          existing.shape = shape;
+          registerInActiveSubgraphs(existing.id);
+          return existing;
+        }
+        final created = _MermaidNode(
+          id: id,
+          label: clean.isEmpty ? id : clean,
+          shape: shape,
+        );
+        nodes[id] = created;
+        registerInActiveSubgraphs(created.id);
+        return created;
+      }
+      final cleanId = _stripQuotes(t);
+      final node = nodes.putIfAbsent(
+        cleanId,
+        () => _MermaidNode(id: cleanId, label: cleanId),
+      );
+      registerInActiveSubgraphs(node.id);
+      return node;
+    }
+
+    final arrowPattern = RegExp(
+      r'\s*(-->|==>|-\.->|\.\.>|<\.\.|\.\.\|>|<\|\.\.|---|\|--|<\|--|\*--|o--|--\*|--o|\|\|--\|\||\|\|--o\{|\|\|--\|\{|\}o--\|\||\}\|--\|\||\}o--o\{|--\s+[^-=>]+\s+-->|-\.\s+[^-=>]+\s+\.->)\s*(?:\|([^|]*)\|)?\s*',
+    );
+
+    for (final rawLine in lines) {
+      var line = rawLine;
+      if (line.endsWith(';')) line = line.substring(0, line.length - 1).trim();
+      if (activeEntityBlockId != null) {
+        if (line == '}' || line.endsWith('}')) {
+          if (activeEntityMembers.isNotEmpty) {
+            final target = nodes[activeEntityBlockId];
+            if (target != null && !target.label.contains('\n')) {
+              target.label = '${target.label}\n${activeEntityMembers.take(3).join('\n')}';
+            }
+          }
+          activeEntityBlockId = null;
+          activeEntityMembers.clear();
+        } else if (line.isNotEmpty) {
+          activeEntityMembers.add(line);
+        }
+        continue;
+      }
+
+      final lower = line.toLowerCase();
+      if (lower.startsWith('subgraph ')) {
+        final rawSub = line.substring(9).trim();
+        final bracketM = RegExp(r'^([A-Za-z0-9_.-]+)\s*\[(.+)\]$').firstMatch(rawSub);
+        final sgId = bracketM != null ? bracketM.group(1)! : 'sg_${subgraphs.length}';
+        final sgTitle = _cleanLabel(bracketM != null ? bracketM.group(2)! : rawSub);
+        final sg = _MermaidSubgraph(id: sgId, title: sgTitle);
+        subgraphs.add(sg);
+        subgraphStack.add(sg);
+        continue;
+      }
+      if (lower == 'end') {
+        if (subgraphStack.isNotEmpty) subgraphStack.removeLast();
+        continue;
+      }
+      if (lower.startsWith('style ') ||
+          lower.startsWith('classdef ') ||
+          lower.startsWith('click ') ||
+          lower.startsWith('linkstyle ') ||
+          lower.startsWith('direction ')) {
+        continue;
+      }
+      // `class Foo {` or `ORDER {` entity/class attribute block opener
+      final entityOpen = RegExp(r'^(?:class\s+)?([A-Za-z0-9_.\u4e00-\u9fa5-]+)\s*\{\s*$').firstMatch(line);
+      if (entityOpen != null) {
+        final entId = entityOpen.group(1)!;
+        final ent = nodes.putIfAbsent(
+          entId,
+          () => _MermaidNode(id: entId, label: entId, shape: _MermaidNodeShape.rect),
+        );
+        registerInActiveSubgraphs(ent.id);
+        activeEntityBlockId = entId;
+        activeEntityMembers.clear();
+        continue;
+      }
+      if (lower.startsWith('class ') && !arrowPattern.hasMatch(line)) {
+        continue;
+      }
+
+      // State / Class / ER diagram `NodeA <arrow> NodeB : label`
+      String trailingColonLabel = '';
+      if (arrowPattern.hasMatch(line)) {
+        final colonIdx = line.lastIndexOf(':');
+        if (colonIdx > 0) {
+          final beforeColon = line.substring(0, colonIdx).trim();
+          if (arrowPattern.hasMatch(beforeColon) && !beforeColon.endsWith('|')) {
+            trailingColonLabel = _cleanLabel(line.substring(colonIdx + 1));
+            line = beforeColon;
+          }
+        }
+      }
+
+      final matches = arrowPattern.allMatches(line).toList();
+      if (matches.isEmpty) {
+        if (!line.contains(' ') || line.contains('[') || line.contains('(') || line.contains('{')) {
+          upsertToken(line);
+        }
+        continue;
+      }
+
+      var cursor = 0;
+      _MermaidNode? prevNode;
+      for (var i = 0; i < matches.length; i++) {
+        final match = matches[i];
+        final leftPart = line.substring(cursor, match.start).trim();
+        if (prevNode == null && leftPart.isNotEmpty) {
+          prevNode = upsertToken(leftPart, isTarget: false);
+        }
+        final nextEnd = (i + 1 < matches.length) ? matches[i + 1].start : line.length;
+        final rightPart = line.substring(match.end, nextEnd).trim();
+        cursor = nextEnd;
+        if (prevNode == null || rightPart.isEmpty) continue;
+        final rightNode = upsertToken(rightPart, isTarget: true);
+        final rawOp = match.group(1)!.trim();
+        var edgeLabel = match.group(2)?.trim() ?? '';
+        if (edgeLabel.isEmpty && rawOp.startsWith('-- ')) {
+          edgeLabel = rawOp
+              .replaceFirst(RegExp(r'^--\s+'), '')
+              .replaceFirst(RegExp(r'\s+-->$'), '')
+              .trim();
+        } else if (edgeLabel.isEmpty && rawOp.startsWith('-. ')) {
+          edgeLabel = rawOp
+              .replaceFirst(RegExp(r'^-\.\s+'), '')
+              .replaceFirst(RegExp(r'\s+\.->$'), '')
+              .trim();
+        }
+        if (edgeLabel.isEmpty && i == matches.length - 1 && trailingColonLabel.isNotEmpty) {
+          edgeLabel = trailingColonLabel;
+        }
+        edges.add(
+          _MermaidEdge(
+            from: prevNode.id,
+            to: rightNode.id,
+            label: _cleanLabel(edgeLabel),
+            dashed: rawOp.contains('.'),
+            thick: rawOp.contains('=='),
+            directed: rawOp.contains('>') || rawOp.contains('<'),
+          ),
+        );
+        prevNode = rightNode;
+      }
+    }
+
+    return _ParsedMermaid(
+      kind: _MermaidKind.flowchart,
+      direction: direction,
+      nodes: nodes,
+      edges: edges,
+      subgraphs: subgraphs,
+    );
+  }
+
+  static String _stripQuotes(String s) {
+    if (s.length >= 2 &&
+        ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+      return s.substring(1, s.length - 1);
+    }
+    return s;
+  }
+
+  static String _cleanLabel(String raw) {
+    var s = _stripQuotes(raw.trim());
+    s = s.replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n');
+    s = s.replaceAll('&quot;', '"').replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>');
+    return s.trim();
+  }
+}
+
+class _FlowchartLayout {
+  const _FlowchartLayout({
+    required this.size,
+    required this.horizontal,
+    required this.nodeRects,
+    required this.nodes,
+    required this.edges,
+    this.subgraphs = const [],
+  });
+
+  final Size size;
+  final bool horizontal;
+  final Map<String, Rect> nodeRects;
+  final Map<String, _MermaidNode> nodes;
+  final List<_MermaidEdge> edges;
+  final List<_MermaidSubgraph> subgraphs;
+
+  static _FlowchartLayout compute(_ParsedMermaid diagram) {
+    final horizontal = diagram.direction == 'LR' || diagram.direction == 'RL';
+    final reverse = diagram.direction == 'RL' || diagram.direction == 'BT';
+    final nodeIds = diagram.nodes.keys.toList();
+
+    // Assign topological ranks (longest bounded acyclic path)
+    final rank = <String, int>{for (final id in nodeIds) id: 0};
+    final maxRank = math.min(nodeIds.length, 24);
+    for (var pass = 0; pass < maxRank; pass++) {
+      var changed = false;
+      for (final e in diagram.edges) {
+        if (e.from == e.to) continue;
+        final rFrom = rank[e.from] ?? 0;
+        final rTo = rank[e.to] ?? 0;
+        if (rTo < rFrom + 1 && rFrom + 1 < maxRank) {
+          rank[e.to] = rFrom + 1;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+
+    final layers = <int, List<String>>{};
+    var highestRank = 0;
+    for (final id in nodeIds) {
+      final r = rank[id] ?? 0;
+      if (r > highestRank) highestRank = r;
+      layers.putIfAbsent(r, () => <String>[]).add(id);
+    }
+
+    // Measure box sizes per node
+    final boxSizes = <String, Size>{};
+    for (final entry in diagram.nodes.entries) {
+      final lines = entry.value.label.split('\n');
+      var maxChars = 4;
+      for (final l in lines) {
+        var visualLen = 0;
+        for (final rune in l.runes) {
+          visualLen += rune > 0x2E80 ? 2 : 1;
+        }
+        if (visualLen > maxChars) maxChars = visualLen;
+      }
+      final isCircle = entry.value.shape == _MermaidNodeShape.circle;
+      final isDiamond = entry.value.shape == _MermaidNodeShape.diamond;
+      var w = (maxChars * 7.8 + 26.0).clamp(isCircle ? 38.0 : 82.0, 220.0);
+      var h = (lines.length * 18.0 + 18.0).clamp(38.0, 110.0);
+      if (isDiamond) {
+        w += 22;
+        h += 12;
+      } else if (isCircle) {
+        final d = math.max(w, h).clamp(36.0, 88.0);
+        w = d;
+        h = d;
+      }
+      boxSizes[entry.key] = Size(w, h);
+    }
+
+    const rankGap = 58.0;
+    const siblingGap = 22.0;
+    const pad = 16.0;
+
+    final orderedRanks = List<int>.generate(highestRank + 1, (i) => reverse ? (highestRank - i) : i);
+    var maxCrossSpan = 0.0;
+    final rankCrossSpan = <int, double>{};
+    final rankMainThickness = <int, double>{};
+
+    for (final r in orderedRanks) {
+      final ids = layers[r] ?? const <String>[];
+      var cross = 0.0;
+      var mainThick = 0.0;
+      for (var i = 0; i < ids.length; i++) {
+        final sz = boxSizes[ids[i]]!;
+        cross += horizontal ? sz.height : sz.width;
+        if (i > 0) cross += siblingGap;
+        mainThick = math.max(mainThick, horizontal ? sz.width : sz.height);
+      }
+      rankCrossSpan[r] = cross;
+      rankMainThickness[r] = mainThick;
+      if (cross > maxCrossSpan) maxCrossSpan = cross;
+    }
+
+    final rects = <String, Rect>{};
+    var mainCursor = pad;
+    for (var idx = 0; idx < orderedRanks.length; idx++) {
+      final r = orderedRanks[idx];
+      final ids = layers[r] ?? const <String>[];
+      if (ids.isEmpty) continue;
+      final span = rankCrossSpan[r] ?? 0.0;
+      final thick = rankMainThickness[r] ?? 40.0;
+      var crossCursor = pad + (maxCrossSpan - span) * 0.5;
+      for (final id in ids) {
+        final sz = boxSizes[id]!;
+        if (horizontal) {
+          final x = mainCursor + (thick - sz.width) * 0.5;
+          rects[id] = Rect.fromLTWH(x, crossCursor, sz.width, sz.height);
+          crossCursor += sz.height + siblingGap;
+        } else {
+          final y = mainCursor + (thick - sz.height) * 0.5;
+          rects[id] = Rect.fromLTWH(crossCursor, y, sz.width, sz.height);
+          crossCursor += sz.width + siblingGap;
+        }
+      }
+      mainCursor += thick + (idx + 1 < orderedRanks.length ? rankGap : 0);
+    }
+
+    final totalW = horizontal ? (mainCursor + pad) : (maxCrossSpan + pad * 2);
+    final totalH = horizontal ? (maxCrossSpan + pad * 2) : (mainCursor + pad);
+
+    return _FlowchartLayout(
+      size: Size(math.max(160, totalW), math.max(90, totalH)),
+      horizontal: horizontal,
+      nodeRects: rects,
+      nodes: diagram.nodes,
+      edges: diagram.edges,
+      subgraphs: diagram.subgraphs,
+    );
+  }
+}
+
+class _FlowchartDiagramPainter extends CustomPainter {
+  const _FlowchartDiagramPainter({
+    required this.layout,
+    required this.tokens,
+  });
+
+  final _FlowchartLayout layout;
+  final GrassBagTokens tokens;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final edgeColor = tokens.isDark ? tokens.text2 : tokens.text2.withValues(alpha: 0.85);
+    final nodeFill = Paint()
+      ..color = tokens.isDark
+          ? Color.lerp(tokens.cardSolid, tokens.primary, 0.14)!
+          : Color.lerp(Colors.white, tokens.primarySoft, 0.35)!;
+    final nodeBorder = Paint()
+      ..color = tokens.primary.withValues(alpha: tokens.isDark ? 0.62 : 0.48)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.25;
+
+    // 0. Draw subgraph cluster frames behind edges & nodes
+    for (final sg in layout.subgraphs) {
+      Rect? bounds;
+      for (final nid in sg.nodeIds) {
+        final r = layout.nodeRects[nid];
+        if (r == null) continue;
+        bounds = bounds == null ? r : bounds.expandToInclude(r);
+      }
+      if (bounds == null) continue;
+      final clusterRect = Rect.fromLTRB(
+        math.max(2.0, bounds.left - 10.0),
+        math.max(2.0, bounds.top - (sg.title.isNotEmpty ? 22.0 : 10.0)),
+        bounds.right + 10.0,
+        bounds.bottom + 10.0,
+      );
+      final clusterRr = RRect.fromRectAndRadius(clusterRect, const Radius.circular(12));
+      canvas.drawRRect(
+        clusterRr,
+        Paint()..color = tokens.primary.withValues(alpha: tokens.isDark ? 0.08 : 0.05),
+      );
+      canvas.drawRRect(
+        clusterRr,
+        Paint()
+          ..color = tokens.primary.withValues(alpha: tokens.isDark ? 0.28 : 0.22)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0,
+      );
+      if (sg.title.isNotEmpty) {
+        final sgTp = TextPainter(
+          text: TextSpan(
+            text: sg.title,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              color: tokens.text3,
+            ),
+          ),
+          maxLines: 1,
+          ellipsis: '…',
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: math.max(40.0, clusterRect.width - 16.0));
+        sgTp.paint(canvas, Offset(clusterRect.left + 8.0, clusterRect.top + 4.0));
+      }
+    }
+
+    // 1. Draw edges first
+    for (final e in layout.edges) {
+      final fromRect = layout.nodeRects[e.from];
+      final toRect = layout.nodeRects[e.to];
+      if (fromRect == null || toRect == null) continue;
+
+      final paint = Paint()
+        ..color = edgeColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = e.thick ? 2.2 : 1.4
+        ..strokeCap = StrokeCap.round;
+
+      Offset start;
+      Offset end;
+      Offset c1;
+      Offset c2;
+
+      if (e.from == e.to) {
+        start = Offset(fromRect.right, fromRect.center.dy - 6);
+        end = Offset(fromRect.right, fromRect.center.dy + 6);
+        c1 = Offset(fromRect.right + 34, fromRect.top - 14);
+        c2 = Offset(fromRect.right + 34, fromRect.bottom + 14);
+      } else if (layout.horizontal) {
+        final forward = toRect.center.dx >= fromRect.center.dx;
+        start = Offset(forward ? fromRect.right : fromRect.left, fromRect.center.dy);
+        end = Offset(forward ? toRect.left : toRect.right, toRect.center.dy);
+        final midX = (start.dx + end.dx) * 0.5;
+        c1 = Offset(midX, start.dy);
+        c2 = Offset(midX, end.dy);
+      } else {
+        final downward = toRect.center.dy >= fromRect.center.dy;
+        start = Offset(fromRect.center.dx, downward ? fromRect.bottom : fromRect.top);
+        end = Offset(toRect.center.dx, downward ? toRect.top : toRect.bottom);
+        final midY = (start.dy + end.dy) * 0.5;
+        c1 = Offset(start.dx, midY);
+        c2 = Offset(end.dx, midY);
+      }
+
+      final path = Path()
+        ..moveTo(start.dx, start.dy)
+        ..cubicTo(c1.dx, c1.dy, c2.dx, c2.dy, end.dx, end.dy);
+
+      if (e.dashed) {
+        _drawDashedPath(canvas, path, paint);
+      } else {
+        canvas.drawPath(path, paint);
+      }
+
+      if (e.directed) {
+        final dir = (end - c2).distance > 0.5 ? (end - c2) : (end - start);
+        _drawArrowhead(canvas, end, dir, edgeColor);
+      }
+
+      if (e.label.isNotEmpty) {
+        final mid = Offset(
+          0.125 * start.dx + 0.375 * c1.dx + 0.375 * c2.dx + 0.125 * end.dx,
+          0.125 * start.dy + 0.375 * c1.dy + 0.375 * c2.dy + 0.125 * end.dy,
+        );
+        final tp = TextPainter(
+          text: TextSpan(
+            text: e.label,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w600,
+              color: tokens.text2,
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+          maxLines: 2,
+        )..layout(maxWidth: 130);
+        final pillRect = RRect.fromRectAndRadius(
+          Rect.fromCenter(center: mid, width: tp.width + 10, height: tp.height + 5),
+          const Radius.circular(6),
+        );
+        canvas.drawRRect(pillRect, Paint()..color = tokens.cardSolid);
+        canvas.drawRRect(
+          pillRect,
+          Paint()
+            ..color = tokens.sepStrong
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.7,
+        );
+        tp.paint(canvas, Offset(mid.dx - tp.width * 0.5, mid.dy - tp.height * 0.5));
+      }
+    }
+
+    // 2. Draw nodes on top
+    for (final entry in layout.nodeRects.entries) {
+      final node = layout.nodes[entry.key]!;
+      final rect = entry.value;
+      switch (node.shape) {
+        case _MermaidNodeShape.diamond:
+          final p = Path()
+            ..moveTo(rect.center.dx, rect.top)
+            ..lineTo(rect.right, rect.center.dy)
+            ..lineTo(rect.center.dx, rect.bottom)
+            ..lineTo(rect.left, rect.center.dy)
+            ..close();
+          canvas.drawPath(p, nodeFill);
+          canvas.drawPath(p, nodeBorder);
+        case _MermaidNodeShape.circle:
+          canvas.drawOval(rect, nodeFill);
+          canvas.drawOval(rect, nodeBorder);
+        case _MermaidNodeShape.stadium:
+          final rr = RRect.fromRectAndRadius(rect, Radius.circular(rect.height * 0.5));
+          canvas.drawRRect(rr, nodeFill);
+          canvas.drawRRect(rr, nodeBorder);
+        case _MermaidNodeShape.rect:
+          final rr = RRect.fromRectAndRadius(rect, const Radius.circular(6));
+          canvas.drawRRect(rr, nodeFill);
+          canvas.drawRRect(rr, nodeBorder);
+        case _MermaidNodeShape.round:
+          final rr = RRect.fromRectAndRadius(rect, const Radius.circular(11));
+          canvas.drawRRect(rr, nodeFill);
+          canvas.drawRRect(rr, nodeBorder);
+      }
+
+      final tp = TextPainter(
+        text: TextSpan(
+          text: node.label,
+          style: TextStyle(
+            fontSize: 12.2,
+            fontWeight: FontWeight.w600,
+            height: 1.32,
+            color: tokens.text,
+          ),
+        ),
+        textAlign: TextAlign.center,
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: math.max(24, rect.width - 14));
+      tp.paint(
+        canvas,
+        Offset(rect.center.dx - tp.width * 0.5, rect.center.dy - tp.height * 0.5),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _FlowchartDiagramPainter oldDelegate) =>
+      oldDelegate.layout != layout || oldDelegate.tokens.isDark != tokens.isDark;
+}
+
+class _SequenceDiagramPainter extends CustomPainter {
+  const _SequenceDiagramPainter({
+    required this.diagram,
+    required this.tokens,
+  });
+
+  final _ParsedMermaid diagram;
+  final GrassBagTokens tokens;
+
+  static const double _colWidth = 136.0;
+  static const double _headerHeight = 36.0;
+  static const double _rowHeight = 44.0;
+  static const double _pad = 18.0;
+
+  static Size computeSize(_ParsedMermaid d) {
+    final cols = math.max(1, d.participants.length);
+    final rows = math.max(1, d.messages.length);
+    return Size(
+      cols * _colWidth + _pad * 2,
+      _headerHeight * 2 + rows * _rowHeight + _pad * 2 + 16,
+    );
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final participants = diagram.participants;
+    if (participants.isEmpty) return;
+
+    final colCenterX = <String, double>{};
+    for (var i = 0; i < participants.length; i++) {
+      colCenterX[participants[i]] = _pad + i * _colWidth + _colWidth * 0.5;
+    }
+
+    final boxFill = Paint()
+      ..color = tokens.isDark
+          ? Color.lerp(tokens.cardSolid, tokens.primary, 0.16)!
+          : Color.lerp(Colors.white, tokens.primarySoft, 0.38)!;
+    final boxBorder = Paint()
+      ..color = tokens.primary.withValues(alpha: 0.55)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2;
+    final lifelinePaint = Paint()
+      ..color = tokens.sepStrong
+      ..strokeWidth = 1.1;
+
+    final topBoxBottom = _pad + _headerHeight;
+    final botBoxTop = size.height - _pad - _headerHeight;
+
+    void drawActorHeader(String id, double topY) {
+      final cx = colCenterX[id]!;
+      final label = diagram.participantLabels[id] ?? id;
+      final rect = RRect.fromRectAndRadius(
+        Rect.fromCenter(
+          center: Offset(cx, topY + _headerHeight * 0.5),
+          width: _colWidth - 18,
+          height: _headerHeight,
+        ),
+        const Radius.circular(9),
+      );
+      canvas.drawRRect(rect, boxFill);
+      canvas.drawRRect(rect, boxBorder);
+      final tp = TextPainter(
+        text: TextSpan(
+          text: label,
+          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: tokens.text),
+        ),
+        maxLines: 1,
+        ellipsis: '…',
+        textAlign: TextAlign.center,
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: _colWidth - 28);
+      tp.paint(canvas, Offset(cx - tp.width * 0.5, topY + (_headerHeight - tp.height) * 0.5));
+    }
+
+    // Lifelines + top/bottom participant boxes
+    for (final p in participants) {
+      final cx = colCenterX[p]!;
+      final linePath = Path()
+        ..moveTo(cx, topBoxBottom)
+        ..lineTo(cx, botBoxTop);
+      _drawDashedPath(canvas, linePath, lifelinePaint);
+      drawActorHeader(p, _pad);
+      drawActorHeader(p, botBoxTop);
+    }
+
+    // Messages
+    final arrowColor = tokens.text;
+    for (var i = 0; i < diagram.messages.length; i++) {
+      final msg = diagram.messages[i];
+      final y = topBoxBottom + 24 + i * _rowHeight;
+      final x1 = colCenterX[msg.from] ?? _pad;
+      final x2 = colCenterX[msg.to] ?? x1;
+
+      if (msg.isNote) {
+        final cx = (x1 + x2) * 0.5;
+        final w = (x2 - x1).abs() + 104;
+        final rrect = RRect.fromRectAndRadius(
+          Rect.fromCenter(center: Offset(cx, y), width: w, height: 28),
+          const Radius.circular(7),
+        );
+        canvas.drawRRect(rrect, Paint()..color = tokens.warnSoft);
+        canvas.drawRRect(
+          rrect,
+          Paint()
+            ..color = tokens.warn.withValues(alpha: 0.45)
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = 0.9,
+        );
+        final tp = TextPainter(
+          text: TextSpan(
+            text: msg.text,
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: tokens.text),
+          ),
+          maxLines: 1,
+          ellipsis: '…',
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: w - 14);
+        tp.paint(canvas, Offset(cx - tp.width * 0.5, y - tp.height * 0.5));
+        continue;
+      }
+
+      final linePaint = Paint()
+        ..color = arrowColor.withValues(alpha: 0.85)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.35;
+
+      if ((x2 - x1).abs() < 1.0) {
+        final loop = Path()
+          ..moveTo(x1, y - 6)
+          ..lineTo(x1 + 32, y - 6)
+          ..lineTo(x1 + 32, y + 10)
+          ..lineTo(x1, y + 10);
+        if (msg.dashed) {
+          _drawDashedPath(canvas, loop, linePaint);
+        } else {
+          canvas.drawPath(loop, linePaint);
+        }
+        _drawArrowhead(canvas, Offset(x1, y + 10), const Offset(-1, 0), arrowColor);
+      } else {
+        final p = Path()
+          ..moveTo(x1, y)
+          ..lineTo(x2, y);
+        if (msg.dashed) {
+          _drawDashedPath(canvas, p, linePaint);
+        } else {
+          canvas.drawPath(p, linePaint);
+        }
+        _drawArrowhead(canvas, Offset(x2, y), Offset(x2 - x1, 0), arrowColor);
+      }
+
+      if (msg.text.isNotEmpty) {
+        final midX = (x2 - x1).abs() < 1.0 ? x1 + 38 : (x1 + x2) * 0.5;
+        final tp = TextPainter(
+          text: TextSpan(
+            text: msg.text,
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: tokens.text2),
+          ),
+          maxLines: 1,
+          ellipsis: '…',
+          textDirection: TextDirection.ltr,
+        )..layout(maxWidth: math.max(110, (x2 - x1).abs() - 12));
+        final dx = (x2 - x1).abs() < 1.0 ? midX : midX - tp.width * 0.5;
+        final bgRect = Rect.fromLTWH(dx - 3, y - tp.height - 5, tp.width + 6, tp.height + 2);
+        canvas.drawRect(bgRect, Paint()..color = tokens.cardSolid.withValues(alpha: 0.86));
+        tp.paint(canvas, Offset(dx, y - tp.height - 4));
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SequenceDiagramPainter oldDelegate) =>
+      oldDelegate.diagram != diagram || oldDelegate.tokens.isDark != tokens.isDark;
+}
+
+class _MermaidPieChart extends StatelessWidget {
+  const _MermaidPieChart({
+    required this.diagram,
+    required this.tokens,
+  });
+
+  final _ParsedMermaid diagram;
+  final GrassBagTokens tokens;
+
+  static const List<Color> _palette = <Color>[
+    Color(0xFF3B82F6),
+    Color(0xFF10B981),
+    Color(0xFFF59E0B),
+    Color(0xFF8B5CF6),
+    Color(0xFFEC4899),
+    Color(0xFF06B6D4),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final total = diagram.pieSlices.fold<double>(0, (s, item) => s + item.value);
+    return Padding(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (diagram.title.isNotEmpty) ...[
+            Text(
+              diagram.title,
+              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: tokens.text),
+            ),
+            const SizedBox(height: 12),
+          ],
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              CustomPaint(
+                size: const Size(124, 124),
+                painter: _PieDonutPainter(
+                  slices: diagram.pieSlices,
+                  total: total,
+                  palette: _palette,
+                ),
+              ),
+              const SizedBox(width: 18),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var i = 0; i < diagram.pieSlices.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 3),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 10,
+                            height: 10,
+                            decoration: BoxDecoration(
+                              color: _palette[i % _palette.length],
+                              borderRadius: BorderRadius.circular(3),
+                            ),
+                          ),
+                          const SizedBox(width: 7),
+                          Text(
+                            '${diagram.pieSlices[i].label} (${total > 0 ? ((diagram.pieSlices[i].value / total) * 100).toStringAsFixed(1) : '0'}%)',
+                            style: TextStyle(fontSize: 12, color: tokens.text2),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PieDonutPainter extends CustomPainter {
+  const _PieDonutPainter({
+    required this.slices,
+    required this.total,
+    required this.palette,
+  });
+
+  final List<({String label, double value})> slices;
+  final double total;
+  final List<Color> palette;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (total <= 0) return;
+    final rect = Offset.zero & size;
+    var startAngle = -math.pi / 2;
+    for (var i = 0; i < slices.length; i++) {
+      final sweep = (slices[i].value / total) * math.pi * 2;
+      final paint = Paint()
+        ..color = palette[i % palette.length]
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 24;
+      canvas.drawArc(rect.deflate(14), startAngle, math.max(0.02, sweep - 0.03), false, paint);
+      startAngle += sweep;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _PieDonutPainter oldDelegate) =>
+      oldDelegate.slices != slices || oldDelegate.total != total;
+}
+
+void _drawDashedPath(Canvas canvas, Path path, Paint paint) {
+  for (final metric in path.computeMetrics()) {
+    var dist = 0.0;
+    while (dist < metric.length) {
+      final next = math.min(dist + 5.0, metric.length);
+      canvas.drawPath(metric.extractPath(dist, next), paint);
+      dist = next + 4.0;
+    }
+  }
+}
+
+void _drawArrowhead(Canvas canvas, Offset tip, Offset direction, Color color) {
+  final len = direction.distance;
+  if (len <= 0.001) return;
+  final ux = direction.dx / len;
+  final uy = direction.dy / len;
+  const size = 7.0;
+  const halfW = 3.8;
+  final bx = tip.dx - ux * size;
+  final by = tip.dy - uy * size;
+  final p = Path()
+    ..moveTo(tip.dx, tip.dy)
+    ..lineTo(bx - uy * halfW, by + ux * halfW)
+    ..lineTo(bx + uy * halfW, by - ux * halfW)
+    ..close();
+  canvas.drawPath(p, Paint()..color = color);
 }

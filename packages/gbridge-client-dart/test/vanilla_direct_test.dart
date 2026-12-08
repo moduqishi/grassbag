@@ -1663,6 +1663,193 @@ void main() {
       expect(jobFrame.dataMap?['status'], 'completed');
       expect(jobFrame.dataMap?['exitCode'], 0);
     });
+
+    test('DSH 0.2.2-rc.5 strict assertExactArguments & self-healing createSession in Direct Mode', () async {
+      final seenCalls = <String, List<Map<String, dynamic>>>{};
+      late HttpServer strictServer;
+      strictServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => strictServer.close(force: true));
+
+      strictServer.listen((req) async {
+        if (req.uri.path.startsWith('/api/')) {
+          final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+          final rpcId = body['rpcId'];
+          final method = body['method']?.toString() ?? req.uri.path.substring('/api/'.length);
+          final payload = (body['payload'] as Map?) ?? const {};
+          final args = Map<String, dynamic>.from((payload['args'] as Map?) ?? (body['args'] as Map?) ?? const {});
+          seenCalls.putIfAbsent(method, () => <Map<String, dynamic>>[]).add(args);
+
+          Object? fail(String code, String msg) {
+            req.response.statusCode = 200;
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(jsonEncode({
+              'type': 'server-response',
+              'rpcId': rpcId,
+              'result': {
+                'ok': false,
+                'error': {'code': code, 'message': msg},
+              },
+            }));
+            req.response.close();
+            return null;
+          }
+
+          dynamic val = const <String, dynamic>{};
+          if (method == 'session/create') {
+            final r = Map<String, dynamic>.from((args['request'] as Map?) ?? const {});
+            if (r['cwd'] == '/root/workspace') {
+              fail('gateway/internal', "EROFS: mkdir '/root/workspace'");
+              return;
+            }
+            if (r['agentPreset'] == 'cordis') {
+              fail('agent-preset/not-found', 'Unknown agent preset: cordis');
+              return;
+            }
+            val = {'sessionId': 'sess-strict-1', 'agentPreset': r['agentPreset'] ?? 'standard'};
+          } else if (method == 'agentPresets/list') {
+            if (args.isNotEmpty) {
+              fail('gateway/arguments-invalid', 'unexpected args on agentPresets/list');
+              return;
+            }
+            val = [
+              {'id': 'standard'},
+              {'id': 'minimal'},
+            ];
+          } else if (method == 'session/modelCatalog') {
+            if (args.isNotEmpty) {
+              fail('gateway/arguments-invalid', 'session/modelCatalog takes 0 arguments');
+              return;
+            }
+            val = {
+              'default': {'provider': 'deepseek', 'model': 'deepseek-chat'},
+              'routableProviders': ['deepseek-account'],
+              'groups': [
+                {
+                  'id': 'deepseek-account',
+                  'name': 'Account',
+                  'models': [
+                    {'id': 'deepseek-chat', 'name': 'DeepSeek V3'},
+                  ],
+                },
+              ],
+            };
+          } else if (method == 'session/selectModel') {
+            final r = Map<String, dynamic>.from((args['request'] as Map?) ?? const {});
+            if (r['provider'] == 'deepseek') {
+              fail('llm/provider-not-configured', 'deepseek not configured');
+              return;
+            }
+            val = {'selected': r};
+          } else if (method == 'fileReferences/list' || method == 'sessionReferenceResolver/candidates') {
+            if (!args.containsKey('agentId') || args.containsKey('sessionId')) {
+              fail('gateway/arguments-invalid', 'unexpected sessionId');
+              return;
+            }
+            val = [
+              {'path': 'lib/main.dart', 'kind': 'file'},
+            ];
+          } else if (method == 'commands/list') {
+            if (args.keys.toSet().difference({'agentId'}).isNotEmpty) {
+              fail('gateway/arguments-invalid', 'commands/list only accepts agentId');
+              return;
+            }
+            val = [
+              {'name': 'compact', 'description': 'Compact session'},
+            ];
+          } else if (method == 'workspaceFiles/read') {
+            if (args.containsKey('options')) {
+              fail('gateway/arguments-invalid', 'workspaceFiles/read rejects options');
+              return;
+            }
+            val = {'content': 'void main() {}', 'totalLines': 1};
+          } else if (method == 'agentPresets/read') {
+            if (args.containsKey('id')) {
+              fail('gateway/arguments-invalid', 'agentPresets/read rejects id');
+              return;
+            }
+            val = {'id': args['agentPreset'], 'content': 'name: standard'};
+          } else if (method == 'subagents/interruptByParent') {
+            if (args.keys.toSet().difference({'childSessionId', 'parentSessionId', 'mode'}).isNotEmpty) {
+              fail('gateway/arguments-invalid', 'invalid interruptByParent keys');
+              return;
+            }
+            val = {'accepted': true};
+          } else if (method == 'speech/configure') {
+            if (!args.containsKey('patch') || args.length != 1) {
+              fail('gateway/arguments-invalid', 'speech/configure requires {patch}');
+              return;
+            }
+            val = null;
+          } else if (method == 'speech/transcribe') {
+            if (!args.containsKey('request') || args.length != 1) {
+              fail('gateway/arguments-invalid', 'speech/transcribe requires {request}');
+              return;
+            }
+            val = {'text': '你好世界'};
+          }
+
+          req.response.statusCode = 200;
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({
+            'type': 'server-response',
+            'rpcId': rpcId,
+            'result': {'ok': true, 'value': val},
+          }));
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final client = GbridgeClient(
+        HostEndpoint.http(
+          baseUri: Uri.parse('http://127.0.0.1:${strictServer.port}'),
+          token: 'tok',
+        ),
+        autoReconnect: false,
+      )..enableVanillaDirectMode(dshVersion: '0.2.2-rc.5');
+      addTearDown(client.dispose);
+
+      // 1) Self-healing createSession
+      final created = await client.createSession(
+        cwd: '/root/workspace',
+        presetId: 'cordis',
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+      );
+      expect(created.id, 'sess-strict-1');
+      expect(created.setupWarnings.any((w) => w['step'] == 'workspace'), isTrue);
+      expect(created.setupWarnings.any((w) => w['step'] == 'preset' && w['fallback'] == 'standard'), isTrue);
+      expect(
+        created.setupWarnings.any((w) => w['step'] == 'model' && w['fallback'] == 'deepseek-account/deepseek-chat'),
+        isTrue,
+      );
+
+      // 2) Exact-argument RPCs pass without gateway/arguments-invalid
+      final models = await client.getModels(sessionId: 'sess-strict-1');
+      expect((models['catalog'] as Map)['routableProviders'], ['deepseek-account']);
+      expect(seenCalls['session/modelCatalog']!.every((a) => a.isEmpty), isTrue);
+
+      final refs = await client.getSessionReferences('sess-strict-1', query: 'main');
+      expect((refs['files'] as List), isNotEmpty);
+
+      final cmds = await client.listCommands(sessionId: 'sess-strict-1');
+      expect((cmds['commands'] as List), isNotEmpty);
+
+      final fileResp = await client.readWorkspaceFile('ws-1', 'lib/main.dart', sessionId: 'sess-strict-1');
+      expect(fileResp['content'], 'void main() {}');
+
+      final presetResp = await client.readPreset('standard');
+      expect((presetResp['preset'] as Map)['id'], 'standard');
+
+      final subInterrupt = await client.interruptSubagent('child-1', parentSessionId: 'sess-strict-1');
+      expect((subInterrupt['result'] as Map)['accepted'], isTrue);
+
+      await client.updateSpeechConfig({'providerId': 'whisper'});
+      final tx = await client.transcribeSpeech({'audioBase64': 'AAAA', 'language': 'zh'});
+      expect((tx['result'] as Map)['text'], '你好世界');
+    });
   });
 }
 

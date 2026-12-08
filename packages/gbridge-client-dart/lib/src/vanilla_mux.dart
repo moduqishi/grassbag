@@ -1113,8 +1113,8 @@ class VanillaDshMuxEngine {
                 (evData['turn'] != null ? 'turn-${evData['turn']}' : currentActive));
         _activeTurns.remove(targetId);
         _activeTurnHasInput.remove(targetId);
+        final fail = normalizer.extractFailureForSession(targetId, evData['reason'], evData);
         normalizer.clearSessionStat(targetId);
-        final fail = VanillaDshNormalizer.extractFailureInfo(evData['reason'], evData);
         _publish(channel, 'turn.completed', {
           'sessionId': targetId,
           if (turnId != null) 'turnId': turnId,
@@ -1163,7 +1163,9 @@ class VanillaDshMuxEngine {
       _publish(channel, 'session.event', {
         'sessionId': targetId,
         if (eventSeq != null) 'eventSeq': eventSeq,
-        'raw': ev,
+        'raw': deltaTurns.isNotEmpty
+            ? {'type': evType, if (eventSeq != null) 'seq': eventSeq}
+            : ev,
         if (deltaTurns.isNotEmpty) 'normalizedTurn': deltaTurns.first,
       });
       return;
@@ -1199,8 +1201,8 @@ class VanillaDshMuxEngine {
               (evData['turn'] != null ? 'turn-${evData['turn']}' : currentActive));
       _activeTurns.remove(targetId);
       _activeTurnHasInput.remove(targetId);
+      final fail = normalizer.extractFailureForSession(targetId, evData['reason'], evData);
       normalizer.clearSessionStat(targetId);
-      final fail = VanillaDshNormalizer.extractFailureInfo(evData['reason'], evData);
       _publish(channel, 'turn.completed', {
         'sessionId': targetId,
         if (turnId != null) 'turnId': turnId,
@@ -1260,15 +1262,21 @@ class VanillaDshMuxEngine {
     final ctype = chunk['type']?.toString() ?? '';
     final ckind = chunk['kind']?.toString() ?? '';
     String? normType;
+    String? toolName;
     if (ctype == 'text-delta' || ctype == 'text-chunks' || ckind == 'text') {
       normType = 'text-delta';
     } else if (ctype == 'reasoning-delta' || ctype == 'reasoning-chunks' || ckind == 'reasoning') {
       normType = 'reasoning-delta';
+    } else if (ctype == 'tool-call-delta' || ctype == 'tool-call-chunks' || ckind == 'tool-call') {
+      normType = 'tool-call-delta';
+      toolName = chunk['name']?.toString();
     }
     if (normType == null) return false;
-    final text = _extractDeltaText(chunk);
-    if (text.isEmpty) return true;
-    final stepId = chunk['id']?.toString();
+    final text = normType == 'tool-call-delta'
+        ? (chunk['argsDelta'] ?? chunk['arguments'] ?? _extractDeltaText(chunk)).toString()
+        : _extractDeltaText(chunk);
+    if (text.isEmpty && (toolName == null || toolName.isEmpty)) return true;
+    final stepId = (chunk['callId'] ?? chunk['id'])?.toString();
 
     final existing = _pendingDeltas[channel];
     if (existing != null &&
@@ -1287,7 +1295,12 @@ class VanillaDshMuxEngine {
         stepId: stepId,
       ),
     );
-    batch.textBuf.write(text);
+    if (toolName != null && toolName.isNotEmpty) {
+      batch.toolName = toolName;
+    }
+    if (text.isNotEmpty) {
+      batch.textBuf.write(text);
+    }
     batch.lastActivity = activity;
     _coalesceTimer ??= Timer(coalesceWindow, _flushAllCoalescedDeltas);
     return true;
@@ -1295,15 +1308,24 @@ class VanillaDshMuxEngine {
 
   void _flushCoalescedDelta(String channel) {
     final batch = _pendingDeltas.remove(channel);
-    if (batch == null || batch.textBuf.isEmpty) return;
+    if (batch == null || (batch.textBuf.isEmpty && (batch.toolName == null || batch.toolName!.isEmpty))) {
+      return;
+    }
     final merged = batch.textBuf.toString();
+    final isToolDelta = batch.chunkType == 'tool-call-delta';
     _publishRaw(batch.channel, 'turn.delta', {
       'sessionId': batch.sessionId,
       if (batch.turnId != null) 'turnId': batch.turnId,
       'chunk': {
         'type': batch.chunkType,
-        'delta': merged,
-        'text': merged,
+        if (isToolDelta) ...{
+          if (merged.isNotEmpty) 'argsDelta': merged,
+          if (batch.toolName != null) 'name': batch.toolName,
+          if (batch.stepId != null) 'callId': batch.stepId,
+        } else ...{
+          'delta': merged,
+          'text': merged,
+        },
         if (batch.stepId != null) 'id': batch.stepId,
       },
       if (batch.lastActivity != null) 'activity': batch.lastActivity,
@@ -1657,6 +1679,7 @@ class _CoalescedDeltaBatch {
   final String? turnId;
   final String chunkType;
   final String? stepId;
+  String? toolName;
   final StringBuffer textBuf = StringBuffer();
   Map<String, dynamic>? lastActivity;
 }

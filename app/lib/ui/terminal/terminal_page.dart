@@ -92,6 +92,48 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     ref.read(appProvider.notifier).showToast('已复制终端选区', tone: ToastTone.ok);
   }
 
+  void _quoteTerminalToChat() {
+    if (_tabs.isEmpty) return;
+    final tab = _tabs[_activeIndex];
+    if (tab.closed) return;
+    String snippet = '';
+    final sel = tab.terminalController.selection;
+    if (sel != null) {
+      snippet = tab.terminal.buffer.getText(sel).trim();
+      tab.terminalController.clearSelection();
+    }
+    if (snippet.isEmpty) {
+      final buf = tab.terminal.buffer;
+      final totalLines = buf.lines.length;
+      final start = math.max(0, totalLines - 45);
+      final lines = <String>[];
+      for (var i = start; i < totalLines; i++) {
+        final l = buf.lines[i].getText().trimRight();
+        if (l.isNotEmpty || lines.isNotEmpty) lines.add(l);
+      }
+      while (lines.isNotEmpty && lines.last.trim().isEmpty) {
+        lines.removeLast();
+      }
+      if (lines.length > 36) {
+        lines.removeRange(0, lines.length - 36);
+      }
+      snippet = lines.join('\n').trim();
+    }
+    if (snippet.isEmpty) {
+      ref.read(appProvider.notifier).showToast('当前终端暂无可引用的输出内容', tone: ToastTone.info);
+      return;
+    }
+    final formatted = '```text\n$snippet\n```';
+    ref.read(appProvider.notifier).insertComposerQuote(
+          formatted,
+          sourceLabel: '终端 · ${_formatTerminalCwd(tab.cwd)}',
+        );
+    GrassBagHaptics.selection();
+    if (mounted && Navigator.of(context).canPop()) {
+      Navigator.of(context).popUntil((r) => r.isFirst);
+    }
+  }
+
   Future<void> _pasteClipboard() async {
     if (_tabs.isEmpty) return;
     final tab = _tabs[_activeIndex];
@@ -1195,7 +1237,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     _scrollTabToBottomAndFocus(tab, focus: false);
   }
 
-  void _openMoreSheet({Offset? anchor}) {
+  void _openMoreSheet({Offset? anchor, Rect? targetRect}) {
     final activeTab = _tabs[_activeIndex];
     final tier = ref.read(appProvider).glassTier;
     final media = MediaQuery.of(context);
@@ -1209,7 +1251,10 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       showGrassBagGlassContextMenu(
         context,
         tier: tier,
-        globalAnchor: anchor ?? Offset(media.size.width - 24, media.viewPadding.top + 62),
+        targetRect: targetRect,
+        globalAnchor: anchor ??
+            targetRect?.center ??
+            Offset(media.size.width - 24, media.viewPadding.top + 62),
         headerTitle: '终端选项 · $envLabel',
         items: [
           if (activeTab.terminalController.selection != null)
@@ -1218,6 +1263,14 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
               icon: CupertinoIcons.doc_on_doc,
               onTap: () => unawaited(_copySelection()),
             ),
+          GrassBagContextMenuItem(
+            label: activeTab.terminalController.selection != null
+                ? '引用选中输出到对话'
+                : '引用最近输出到对话',
+            subtitle: '一键带回对话输入框让助手分析',
+            icon: CupertinoIcons.quote_bubble,
+            onTap: _quoteTerminalToChat,
+          ),
           GrassBagContextMenuItem(
             label: '粘贴剪贴板',
             icon: CupertinoIcons.doc_on_clipboard,
@@ -1518,38 +1571,51 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                   tier: glassTier,
                   floating: false,
                   onBack: () => unawaited(handleExitTerminal()),
-                  trailing: (tab.exited || tab.disconnected || tab.backend == _TermBackend.simulated)
-                      ? Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            GrassBagGlassCircleButton(
-                              icon: CupertinoIcons.refresh,
-                              iconSize: 17,
-                              iconColor: t.primary,
-                              tooltip: tab.backend == _TermBackend.simulated
-                                  ? '重连主机'
-                                  : (tab.backend == _TermBackend.remoteWs ? '重连' : '重启'),
-                              tier: glassTier,
-                              useOwnLayer: false,
-                              onTap: _restartActiveTab,
-                            ),
-                            const SizedBox(width: 8),
-                            GrassBagGlassCircleButton(
-                              icon: CupertinoIcons.ellipsis,
-                              tooltip: '更多',
-                              tier: glassTier,
-                              useOwnLayer: false,
-                              onTap: _openMoreSheet,
-                            ),
-                          ],
-                        )
-                      : GrassBagGlassCircleButton(
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (tab.exited ||
+                          tab.disconnected ||
+                          tab.backend == _TermBackend.simulated) ...[
+                        GrassBagGlassCircleButton(
+                          icon: CupertinoIcons.refresh,
+                          iconSize: 17,
+                          iconColor: t.primary,
+                          tooltip: tab.backend == _TermBackend.simulated
+                              ? '重连主机'
+                              : (tab.backend == _TermBackend.remoteWs ? '重连' : '重启'),
+                          tier: glassTier,
+                          useOwnLayer: false,
+                          onTap: _restartActiveTab,
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      GrassBagGlassCircleButton(
+                        icon: CupertinoIcons.quote_bubble,
+                        iconSize: 16,
+                        tooltip: '引用终端输出到对话',
+                        tier: glassTier,
+                        useOwnLayer: false,
+                        onTap: _quoteTerminalToChat,
+                      ),
+                      const SizedBox(width: 8),
+                      Builder(
+                        builder: (btnCtx) => GrassBagGlassCircleButton(
                           icon: CupertinoIcons.ellipsis,
                           tooltip: '更多',
                           tier: glassTier,
                           useOwnLayer: false,
-                          onTap: _openMoreSheet,
+                          onTap: () {
+                            final box = btnCtx.findRenderObject();
+                            final rect = (box is RenderBox && box.hasSize && box.attached)
+                                ? (box.localToGlobal(Offset.zero) & box.size)
+                                : null;
+                            _openMoreSheet(targetRect: rect);
+                          },
                         ),
+                      ),
+                    ],
+                  ),
                 ),
                 SizedBox(
                   height: 42,

@@ -404,16 +404,96 @@ class VanillaDshAdapter {
     String? reasoningEffort,
   }) async {
     // DSH session/create rejects passing BOTH workspaceId and cwd simultaneously.
-    final useWorkspaceId = workspaceId != null && workspaceId.isNotEmpty;
-    final req = <String, dynamic>{
+    var useWorkspaceId = workspaceId != null && workspaceId.isNotEmpty;
+    final cleanPreset = (presetId != null && presetId.trim().isNotEmpty && presetId.trim() != 'default')
+        ? presetId.trim()
+        : null;
+    var req = <String, dynamic>{
       if (useWorkspaceId) 'workspaceId': workspaceId,
       if (!useWorkspaceId && cwd != null && cwd.isNotEmpty) 'cwd': cwd,
-      if (presetId != null && presetId.isNotEmpty && presetId != 'default') 'agentPreset': presetId,
+      if (cleanPreset != null) 'agentPreset': cleanPreset,
     };
-    final raw = await rpc('session/create', {'request': req});
+    final setupWarnings = <Map<String, String>>[];
+
+    bool isPresetErr(Object e) {
+      final s = e.toString();
+      return RegExp(
+        r'agent-preset/(not-found|invalid|broken)|unknown agent preset|preset .* not found',
+        caseSensitive: false,
+      ).hasMatch(s);
+    }
+
+    bool isWorkspaceErr(Object e) {
+      final s = e.toString();
+      return RegExp(
+        r'workspace/(not-found|invalid)|ENOENT|EACCES|EROFS|EPERM|not a directory|directory .* does not exist',
+        caseSensitive: false,
+      ).hasMatch(s);
+    }
+
+    Future<String?> resolveLiveFallbackPreset(String? rejected) async {
+      try {
+        final rosterRaw = await rpc('agentPresets/list', const {});
+        final rosterMap = _asMap(rosterRaw);
+        final list = rosterRaw is List
+            ? rosterRaw
+            : (rosterMap['presets'] is List
+                ? rosterMap['presets'] as List
+                : (rosterMap['items'] is List ? rosterMap['items'] as List : const <dynamic>[]));
+        final liveIds = <String>[];
+        for (final item in list) {
+          final im = _asMap(item);
+          if (im['broken'] != null && im['broken'] != false) continue;
+          final id = (im['id'] ?? im['agentPreset'] ?? '').toString().trim();
+          if (id.isNotEmpty && id != rejected) liveIds.add(id);
+        }
+        if (liveIds.contains('standard')) return 'standard';
+        if (liveIds.contains('minimal')) return 'minimal';
+        if (liveIds.isNotEmpty) return liveIds.first;
+      } catch (_) {}
+      return null;
+    }
+
+    dynamic raw;
+    String? effectiveWorkspaceId = useWorkspaceId ? workspaceId : null;
+    String? effectiveCwd = !useWorkspaceId ? cwd : null;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        raw = await rpc('session/create', {'request': req});
+        break;
+      } catch (e) {
+        if (attempt < 2 && (req.containsKey('workspaceId') || req.containsKey('cwd')) && isWorkspaceErr(e)) {
+          setupWarnings.add({'step': 'workspace', 'message': e.toString()});
+          req = <String, dynamic>{
+            for (final entry in req.entries)
+              if (entry.key != 'workspaceId' && entry.key != 'cwd') entry.key: entry.value,
+          };
+          useWorkspaceId = false;
+          effectiveWorkspaceId = null;
+          effectiveCwd = null;
+          continue;
+        }
+        if (attempt < 2 && isPresetErr(e)) {
+          final failedPreset = req['agentPreset']?.toString();
+          final fbPreset = await resolveLiveFallbackPreset(failedPreset);
+          setupWarnings.add({
+            'step': 'preset',
+            'message': e.toString(),
+            if (fbPreset != null) 'fallback': fbPreset,
+          });
+          req = <String, dynamic>{
+            for (final entry in req.entries)
+              if (entry.key != 'agentPreset') entry.key: entry.value,
+            if (fbPreset != null && fbPreset != failedPreset) 'agentPreset': fbPreset,
+          };
+          continue;
+        }
+        rethrow;
+      }
+    }
+
     final m = _asMap(raw);
     final sid = (m['sessionId'] ?? m['id'] ?? '').toString();
-    final setupWarnings = <Map<String, String>>[];
     if (sid.isNotEmpty) {
       final setupFutures = <Future<Object?>>[];
       if (title != null && title.trim().isNotEmpty) {
@@ -436,15 +516,80 @@ class VanillaDshAdapter {
       }
       if (provider != null && provider.isNotEmpty && model != null && model.isNotEmpty) {
         setupFutures.add(
-          selectModel(sid, {
-            'provider': provider,
-            'model': model,
-            if (reasoningEffort != null && reasoningEffort.isNotEmpty)
-              'reasoningEffort': reasoningEffort,
-          }).catchError((Object e) {
-            setupWarnings.add({'step': 'model', 'message': e.toString()});
-            return const <String, dynamic>{};
-          }),
+          (() async {
+            try {
+              return await selectModel(sid, {
+                'provider': provider,
+                'model': model,
+                if (reasoningEffort != null && reasoningEffort.isNotEmpty)
+                  'reasoningEffort': reasoningEffort,
+              });
+            } catch (firstErr) {
+              if (reasoningEffort != null && reasoningEffort.isNotEmpty) {
+                try {
+                  return await selectModel(sid, {
+                    'provider': provider,
+                    'model': model,
+                  });
+                } catch (_) {}
+              }
+              try {
+                final catRaw = await rpc('session/modelCatalog', const {});
+                final cat = _asMap(catRaw);
+                final routable = _asList(cat['routableProviders']).map((e) => e.toString()).toSet();
+                final groups = _asList(cat['groups']);
+                bool isRoutable(String gid) => routable.isEmpty || routable.contains(gid);
+                Map<String, String>? fb;
+                for (final g in groups) {
+                  final gm = _asMap(g);
+                  final gid = (gm['id'] ?? '').toString();
+                  if (gid.isEmpty || !isRoutable(gid)) continue;
+                  for (final mod in _asList(gm['models'])) {
+                    final mm = _asMap(mod);
+                    if (mm['id']?.toString() == model) {
+                      fb = {'provider': gid, 'model': model};
+                      break;
+                    }
+                  }
+                  if (fb != null) break;
+                }
+                if (fb == null) {
+                  final def = _asMap(cat['default']);
+                  final dp = (def['provider'] ?? '').toString();
+                  final dm = (def['model'] ?? '').toString();
+                  if (dp.isNotEmpty && dm.isNotEmpty && isRoutable(dp)) {
+                    fb = {'provider': dp, 'model': dm};
+                  }
+                }
+                if (fb == null) {
+                  for (final g in groups) {
+                    final gm = _asMap(g);
+                    final gid = (gm['id'] ?? '').toString();
+                    if (gid.isEmpty || !isRoutable(gid)) continue;
+                    final mods = _asList(gm['models']);
+                    if (mods.isNotEmpty) {
+                      final mid = (_asMap(mods.first)['id'] ?? '').toString();
+                      if (mid.isNotEmpty) {
+                        fb = {'provider': gid, 'model': mid};
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (fb != null && (fb['provider'] != provider || fb['model'] != model)) {
+                  final res = await selectModel(sid, fb);
+                  setupWarnings.add({
+                    'step': 'model',
+                    'fallback': '${fb['provider']}/${fb['model']}',
+                    'message': firstErr.toString(),
+                  });
+                  return res;
+                }
+              } catch (_) {}
+              setupWarnings.add({'step': 'model', 'message': firstErr.toString()});
+              return const <String, dynamic>{};
+            }
+          })(),
         );
       }
       if (setupFutures.isNotEmpty) {
@@ -455,8 +600,8 @@ class VanillaDshAdapter {
       ...m,
       'sessionId': sid,
       if (title != null && title.isNotEmpty) 'title': title,
-      if (workspaceId != null) 'workspaceId': workspaceId,
-      if (cwd != null) 'cwd': cwd,
+      if (effectiveWorkspaceId != null) 'workspaceId': effectiveWorkspaceId,
+      if (effectiveCwd != null) 'cwd': effectiveCwd,
       if (setupWarnings.isNotEmpty) 'setupWarnings': setupWarnings,
     });
   }
@@ -600,11 +745,20 @@ class VanillaDshAdapter {
     );
   }
 
-  Future<Map<String, dynamic>> getToolOutput(String sessionId, String callId) async {
+  Future<Map<String, dynamic>> getToolOutput(
+    String sessionId,
+    String callId, {
+    int? beforeSeq,
+  }) async {
     var cached = normalizer.getToolOutput(sessionId, callId);
     if (cached == null) {
       try {
-        await getSessionTurns(sessionId, limit: 80, withProjections: false);
+        await getSessionTurns(
+          sessionId,
+          limit: 160,
+          before: (beforeSeq != null && beforeSeq > 0) ? '${beforeSeq + 5}' : null,
+          withProjections: false,
+        );
         cached = normalizer.getToolOutput(sessionId, callId);
       } catch (_) {}
     }
@@ -869,17 +1023,42 @@ class VanillaDshAdapter {
   }
 
   Future<Map<String, dynamic>> getSessionReferences(String sessionId, {String query = ''}) async {
-    final res = await rpc('fileReferences/list', {
-      'agentId': sessionId,
-      'query': query,
-    }).catchError((_) => const <dynamic>[]);
-    final list = _asList(res);
-    return {'v': 1, 'files': list, 'sessions': const <dynamic>[], 'items': list, 'candidates': list};
+    final results = await Future.wait<dynamic>([
+      rpc('fileReferences/list', {
+        'agentId': sessionId,
+        'query': query,
+      }).catchError((_) => const <dynamic>[]),
+      rpc('sessionReferenceResolver/candidates', {
+        'agentId': sessionId,
+        'query': query,
+      }).catchError((_) => const <dynamic>[]),
+    ]);
+    final files = _asList(results[0]);
+    final sessions = _asList(results[1]);
+    return {
+      'v': 1,
+      'files': files,
+      'sessions': sessions,
+      'items': files,
+      'candidates': files,
+    };
+  }
+
+  Future<String?> _resolveFallbackSessionId(String? sessionId) async {
+    if (sessionId != null && sessionId.isNotEmpty && !sessionId.startsWith('pending-session-')) {
+      return sessionId;
+    }
+    try {
+      final list = await listSessions();
+      if (list.isNotEmpty && list.first.id.isNotEmpty) return list.first.id;
+    } catch (_) {}
+    return null;
   }
 
   Future<Map<String, dynamic>> listCommands({String? sessionId}) async {
-    if (sessionId == null || sessionId.isEmpty) return const {'v': 1, 'commands': []};
-    final res = await rpc('commands/list', {'agentId': sessionId}).catchError((_) => const <dynamic>[]);
+    final sid = await _resolveFallbackSessionId(sessionId);
+    if (sid == null || sid.isEmpty) return const {'v': 1, 'commands': []};
+    final res = await rpc('commands/list', {'agentId': sid}).catchError((_) => const <dynamic>[]);
     return {'v': 1, 'commands': _asList(res)};
   }
 
@@ -898,9 +1077,10 @@ class VanillaDshAdapter {
   }
 
   Future<Map<String, dynamic>> listSkills({String? sessionId}) async {
-    if (sessionId == null || sessionId.isEmpty) return const {'v': 1, 'skills': []};
+    final sid = await _resolveFallbackSessionId(sessionId);
+    if (sid == null || sid.isEmpty) return const {'v': 1, 'skills': []};
     final res = await rpc('skills/list', {
-      'request': {'sessionId': sessionId},
+      'request': {'sessionId': sid},
     }).catchError((_) => const <String, dynamic>{});
     final m = _asMap(res);
     return {'v': 1, 'skills': _asList(m['skills'] ?? m['items'] ?? res)};
@@ -1358,7 +1538,6 @@ class VanillaDshAdapter {
         'offset': offset ?? 1,
         'limit': limit ?? 400,
       },
-      'options': const <String, dynamic>{},
     });
     return {'v': 1, 'file': res, ..._asMap(res)};
   }
@@ -1522,7 +1701,6 @@ class VanillaDshAdapter {
       await rpc('terminal/resize', {
         if (hasSid) 'agentId': sessionId,
         'id': terminalId,
-        'terminalId': terminalId,
         'cols': cols,
         'rows': rows,
       }).catchError((_) => null);
@@ -1541,9 +1719,7 @@ class VanillaDshAdapter {
   // ---------------------------------------------------------------------------
   Future<Map<String, dynamic>> getModels({String? sessionId}) async {
     final results = await Future.wait<dynamic>([
-      rpc('session/modelCatalog', {
-        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
-      }),
+      rpc('session/modelCatalog', const {}),
       _cachedRead<dynamic>('llm/listProviders', () => rpc('llm/listProviders', const {}))
           .catchError((_) => const <dynamic>[]),
       _cachedRead<dynamic>(
@@ -1606,7 +1782,7 @@ class VanillaDshAdapter {
   }
 
   Future<Map<String, dynamic>> readPreset(String id) async {
-    final res = await rpc('agentPresets/read', {'agentPreset': id, 'id': id});
+    final res = await rpc('agentPresets/read', {'agentPreset': id});
     return {'v': 1, 'preset': res};
   }
 
@@ -2445,9 +2621,18 @@ class VanillaDshAdapter {
   }
 
   Future<Map<String, dynamic>> interruptSubagent(String subagentId, {String? parentSessionId}) async {
-    final res = await rpc('subagents/interruptByUser', {
-      'childSessionId': subagentId,
-      if (parentSessionId != null && parentSessionId.isNotEmpty) 'parentSessionId': parentSessionId,
+    if (parentSessionId != null && parentSessionId.isNotEmpty) {
+      try {
+        final res = await rpc('subagents/interruptByParent', {
+          'childSessionId': subagentId,
+          'parentSessionId': parentSessionId,
+          'mode': 'continuable',
+        });
+        return {'v': 1, 'result': res};
+      } catch (_) {}
+    }
+    final res = await rpc('session/cancel', {
+      'request': {'sessionId': subagentId},
     });
     return {'v': 1, 'result': res};
   }
@@ -2478,6 +2663,60 @@ class VanillaDshAdapter {
     return {'v': 1, 'result': res};
   }
 
+  Future<Map<String, dynamic>> getSpeechConfig() async {
+    try {
+      final catalogRaw = await rpc('speech/catalog');
+      final catalog = _asMap(catalogRaw);
+      final selection = _asMap(catalog['selection']);
+      final selectedId = selection['providerId']?.toString() ?? '';
+      final providers = _asList(catalog['providers']);
+      final configured = catalog['configured'] == true ||
+          (selectedId.isNotEmpty &&
+              providers.any((p) {
+                final pm = _asMap(p);
+                final prep = _asMap(pm['preparation']);
+                return pm['id']?.toString() == selectedId &&
+                    (prep['phase'] == 'ready' || pm['ready'] == true);
+              }));
+      return {'v': 1, 'available': catalog.isNotEmpty, 'configured': configured, 'catalog': catalog};
+    } catch (_) {
+      return const {'v': 1, 'available': false, 'configured': false, 'catalog': null};
+    }
+  }
+
+  Future<Map<String, dynamic>> updateSpeechConfig(Map<String, dynamic> body) async {
+    final patch = body['patch'] is Map ? _asMap(body['patch']) : body;
+    final result = await rpc('speech/configure', {'patch': patch});
+    return {'v': 1, 'result': result};
+  }
+
+  Future<Map<String, dynamic>> transcribeSpeech(Map<String, dynamic> body) async {
+    final req = body['request'] is Map
+        ? _asMap(body['request'])
+        : <String, dynamic>{
+            'audioBase64': (body['audioBase64'] ?? body['audio'] ?? body['data'] ?? '').toString(),
+            if (body['language'] != null) 'language': body['language'].toString(),
+            if (body['mimeType'] != null) 'mimeType': body['mimeType'].toString(),
+          };
+    final result = await rpc('speech/transcribe', {'request': req});
+    return {'v': 1, 'result': result};
+  }
+
+  Future<Map<String, dynamic>> translateCot(String text, {String targetLang = 'zh-CN'}) async {
+    final result = await rpc('cotTranslation/translate', {
+      'request': {
+        'text': text,
+        'targetLanguage': targetLang,
+      },
+    }).catchError(
+      (_) => rpc('cotTranslation/translate', {
+        'text': text,
+        'targetLanguage': targetLang,
+      }),
+    );
+    return {'v': 1, 'result': result};
+  }
+
   Future<Map<String, dynamic>> exportSessionMarkdown(String sessionId) async {
     final page = await getSessionTurns(sessionId, limit: 200, withProjections: false);
     final buf = StringBuffer('# Session $sessionId\n\n');
@@ -2485,16 +2724,52 @@ class VanillaDshAdapter {
       if (turn.userMessage != null && turn.userMessage!.text.isNotEmpty) {
         buf.writeln('## User\n\n${turn.userMessage!.text}\n');
       }
-      if (turn.assistantText.isNotEmpty) {
-        buf.writeln('## Assistant\n\n${turn.assistantText}\n');
+      final stepLines = <String>[];
+      for (final step in turn.steps) {
+        if (step is ReasoningStep) {
+          if (step.isIntermediateProse) {
+            if (step.text.trim().isNotEmpty) {
+              stepLines.add('${step.text.trim()}\n');
+            }
+          } else if (step.text.trim().isNotEmpty) {
+            stepLines.add('<details><summary>Thinking</summary>\n\n${step.text.trim()}\n\n</details>\n');
+          }
+        } else if (step is ToolStep) {
+          final sum = step.summary.isNotEmpty ? ' — ${step.summary}' : '';
+          stepLines.add('- **Tool** `${step.title}` (${step.status})$sum');
+        } else if (step is NoticeStep && step.text.isNotEmpty) {
+          stepLines.add('> [${step.level}] ${step.text}');
+        }
+      }
+      if (stepLines.isNotEmpty || turn.assistantText.isNotEmpty) {
+        buf.writeln('## Assistant\n');
+        for (final line in stepLines) {
+          buf.writeln(line);
+        }
+        if (turn.assistantText.isNotEmpty) {
+          buf.writeln('\n${turn.assistantText}\n');
+        }
       }
     }
     return {'v': 1, 'markdown': buf.toString()};
   }
 
-  Future<Uint8List> downloadAttachment(String attachmentId, {String? sessionId}) async {
-    var attachmentObj = <String, dynamic>{'attachmentId': attachmentId};
-    if (sessionId != null && sessionId.isNotEmpty) {
+  Future<Uint8List> downloadAttachment(
+    String attachmentId, {
+    String? sessionId,
+    String? mediaType,
+    int? bytes,
+    int? width,
+    int? height,
+  }) async {
+    var attachmentObj = <String, dynamic>{
+      'attachmentId': attachmentId,
+      if (mediaType != null && mediaType.isNotEmpty) 'mediaType': mediaType,
+      if (bytes != null && bytes > 0) 'bytes': bytes,
+      if (width != null && width > 0) 'width': width,
+      if (height != null && height > 0) 'height': height,
+    };
+    if (sessionId != null && sessionId.isNotEmpty && (bytes == null || bytes <= 0)) {
       try {
         final page = await rpc('session/page', {
           'request': {

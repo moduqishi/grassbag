@@ -668,6 +668,11 @@ class GrassBagAppGate extends ConsumerStatefulWidget {
   }) {
     final isAndroid = isAndroidOverride ?? GrassBagNativeBridge.instance.isAndroidNative;
     final isLocalActive = s.hosts.isEmpty || s.activeHost.isLocal;
+    final hasHardError = s.connectionPhase == ConnectionPhase.error ||
+        (isLocalActive && s.nativeRuntimeStatus.engineState == 'error');
+    if (hasHardError) {
+      return const Duration(milliseconds: 450);
+    }
     final bootingLocalContainer = isAndroid &&
         isLocalActive &&
         s.nativeStatusHydrated &&

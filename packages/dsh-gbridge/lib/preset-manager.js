@@ -2511,9 +2511,19 @@ export async function listPresetsEnriched({ ctx, gateway, peer }) {
   }
 
   const presets = [...merged.values()];
+  const canHoldDefault = (p) => p && p.enabled !== false && !p.broken;
+  const resolvedDefault = (selectedDefault && presets.some((p) => p.id === selectedDefault && canHoldDefault(p)))
+    ? selectedDefault
+    : (presets.find((p) => p.isDefault && canHoldDefault(p))?.id ||
+        presets.find((p) => p.id === 'standard' && canHoldDefault(p))?.id ||
+        presets.find((p) => canHoldDefault(p))?.id ||
+        'standard');
+  for (const p of presets) {
+    p.isDefault = p.id === resolvedDefault;
+  }
   return {
     presets,
-    selectedDefault: selectedDefault || presets.find((p) => p.isDefault)?.id || 'standard',
+    selectedDefault: resolvedDefault,
   };
 }
 

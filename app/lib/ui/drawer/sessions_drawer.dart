@@ -46,14 +46,29 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
   bool _multiSelectMode = false;
   final Set<String> _selectedIds = {};
   final Set<String> _collapsedGroups = {};
+  final Set<String> _expandedBranchRoots = {};
   Set<String>? _collapsedBeforeMultiSelect;
   String? _lastAutoExpandedSessionId;
   int _collapsedGroupsVersion = 0;
+  int _expandedBranchRootsVersion = 0;
   String? _lastHostId;
 
   // Memoized sidebar list cache so streaming tokens or session clicks do ZERO O(N log N) regrouping!
   List<ChatSessionItem>? _cacheSessions;
   List<WorkspaceItem>? _cacheWorkspaces;
+  Map<String, SessionBranchNode>? _cacheSessionBranches;
+  Map<
+      String,
+      ({
+        String rootId,
+        int count,
+        bool expanded,
+        String? originTag,
+        bool siblingPending,
+        bool siblingRunning,
+        bool siblingUnread,
+        Set<String> familyIds,
+      })> _cachedBranchBadgeBySessionId = const {};
   String? _cacheWsFilter;
   String? _cacheSearchQuery;
   Map<String, String>? _cacheSearchSnippets;
@@ -61,6 +76,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
   SessionGroupMode? _cacheGroupMode;
   String? _cacheActiveSessionId;
   int _cacheCollapsedVer = -1;
+  int _cacheExpandedBranchVer = -1;
+  bool? _cacheMultiSelect;
   List<Object> _cachedFlatItems = const [];
   int _cachedUngroupedWithCwdCount = 0;
 
@@ -100,6 +117,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
   void _ensureFlatItems({
     required List<ChatSessionItem> sessions,
     required List<WorkspaceItem> workspaces,
+    required Map<String, SessionBranchNode> sessionBranches,
     required String? sidebarWorkspaceFilter,
     required String searchQuery,
     required Map<String, String> searchSnippets,
@@ -109,18 +127,22 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
   }) {
     if (identical(_cacheSessions, sessions) &&
         identical(_cacheWorkspaces, workspaces) &&
+        identical(_cacheSessionBranches, sessionBranches) &&
         _cacheWsFilter == sidebarWorkspaceFilter &&
         _cacheSearchQuery == searchQuery &&
         identical(_cacheSearchSnippets, searchSnippets) &&
         _cacheFilter == filter &&
         _cacheGroupMode == groupMode &&
         _cacheActiveSessionId == activeSessionId &&
-        _cacheCollapsedVer == _collapsedGroupsVersion) {
+        _cacheCollapsedVer == _collapsedGroupsVersion &&
+        _cacheExpandedBranchVer == _expandedBranchRootsVersion &&
+        _cacheMultiSelect == _multiSelectMode) {
       return;
     }
 
     _cacheSessions = sessions;
     _cacheWorkspaces = workspaces;
+    _cacheSessionBranches = sessionBranches;
     _cacheWsFilter = sidebarWorkspaceFilter;
     _cacheSearchQuery = searchQuery;
     _cacheSearchSnippets = searchSnippets;
@@ -128,6 +150,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     _cacheGroupMode = groupMode;
     _cacheActiveSessionId = activeSessionId;
     _cacheCollapsedVer = _collapsedGroupsVersion;
+    _cacheExpandedBranchVer = _expandedBranchRootsVersion;
+    _cacheMultiSelect = _multiSelectMode;
 
     final q = searchQuery.trim().toLowerCase();
     final wsFilter = sidebarWorkspaceFilter?.trim() ?? '';
@@ -180,6 +204,100 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       final tsCmp = (b.updatedAt ?? 0).compareTo(a.updatedAt ?? 0);
       return tsCmp != 0 ? tsCmp : a.id.compareTo(b.id);
     });
+
+    final branchBadgeMap = <
+        String,
+        ({
+          String rootId,
+          int count,
+          bool expanded,
+          String? originTag,
+          bool siblingPending,
+          bool siblingRunning,
+          bool siblingUnread,
+          Set<String> familyIds,
+        })>{};
+    if (q.isEmpty && !_multiSelectMode && sessionBranches.isNotEmpty && matched.length >= 2) {
+      String resolveRoot(String sid) {
+        final directRoot = sessionBranches[sid]?.rootSessionId;
+        if (directRoot != null && directRoot.isNotEmpty) return directRoot;
+        var cur = sid;
+        final seen = <String>{cur};
+        while (true) {
+          final p = sessionBranches[cur]?.parentSessionId;
+          if (p == null || p.isEmpty || !seen.add(p)) break;
+          final pRoot = sessionBranches[p]?.rootSessionId;
+          if (pRoot != null && pRoot.isNotEmpty) return pRoot;
+          cur = p;
+        }
+        return cur;
+      }
+
+      final families = <String, List<ChatSessionItem>>{};
+      for (final s in matched) {
+        if (!sessionBranches.containsKey(s.id) &&
+            !sessionBranches.values.any(
+              (n) => n.parentSessionId == s.id || n.rootSessionId == s.id,
+            )) {
+          continue;
+        }
+        final root = resolveRoot(s.id);
+        families.putIfAbsent(root, () => <ChatSessionItem>[]).add(s);
+      }
+
+      final hiddenSiblingIds = <String>{};
+      for (final entry in families.entries) {
+        final members = entry.value;
+        if (members.length < 2) continue;
+        final rootId = entry.key;
+        final familyIdSet = {for (final m in members) m.id};
+        final isExpanded = _expandedBranchRoots.contains(rootId);
+        if (isExpanded) {
+          for (final m in members) {
+            final node = sessionBranches[m.id];
+            final String originTag;
+            if (m.id == rootId) {
+              originTag = '主线';
+            } else if (node != null && node.branchTurnIndex > 0) {
+              originTag = '第${node.branchTurnIndex + 1}轮分叉';
+            } else {
+              originTag = '首轮分支';
+            }
+            branchBadgeMap[m.id] = (
+              rootId: rootId,
+              count: members.length,
+              expanded: true,
+              originTag: originTag,
+              siblingPending: false,
+              siblingRunning: false,
+              siblingUnread: false,
+              familyIds: familyIdSet,
+            );
+          }
+        } else {
+          final rep = members.where((m) => m.id == activeSessionId).firstOrNull ??
+              members.where((m) => m.pendingApproval || m.running).firstOrNull ??
+              members.first;
+          branchBadgeMap[rep.id] = (
+            rootId: rootId,
+            count: members.length,
+            expanded: false,
+            originTag: null,
+            siblingPending: members.any((m) => m.id != rep.id && m.pendingApproval),
+            siblingRunning: members.any((m) => m.id != rep.id && m.running),
+            siblingUnread: members.any((m) => m.id != rep.id && m.unread),
+            familyIds: familyIdSet,
+          );
+          for (final m in members) {
+            if (m.id != rep.id) hiddenSiblingIds.add(m.id);
+          }
+        }
+      }
+      if (hiddenSiblingIds.isNotEmpty) {
+        matched.removeWhere((s) => hiddenSiblingIds.contains(s.id));
+      }
+    }
+    _cachedBranchBadgeBySessionId = branchBadgeMap;
 
     final wsById = {for (final w in workspaces) w.id: w};
     final wsByPath = {
@@ -464,34 +582,67 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           },
         ),
         GrassBagContextMenuItem(
-          label: '删除对话',
+          label: (_cachedBranchBadgeBySessionId[s.id]?.familyIds.length ?? 0) >= 2
+              ? '仅删除当前分支'
+              : '删除对话',
           icon: CupertinoIcons.trash_fill,
           destructive: true,
           dividerBefore: true,
           onTap: () async {
             await Future<void>.delayed(const Duration(milliseconds: 90));
             if (!mounted || !context.mounted) return;
+            final branchMeta = _cachedBranchBadgeBySessionId[s.id];
+            final hasSiblings = (branchMeta?.familyIds.length ?? 0) >= 2;
             final ok = await showGrassBagConfirmDialog(
               context,
-              title: '删除「${s.title}」？',
-              message: '删除后该对话历史将从当前 DSH 主机移除，不可恢复。',
+              title: hasSiblings ? '删除当前分支「${s.title}」？' : '删除「${s.title}」？',
+              message: hasSiblings
+                  ? '仅删除当前分支对话，其余 ${branchMeta!.familyIds.length - 1} 个同源分支将予以保留。'
+                  : '删除后该对话历史将从当前 DSH 主机移除，不可恢复。',
               confirmLabel: '删除',
               isDestructive: true,
             );
             if (ok) ctrl.deleteSessionsBatch({s.id});
           },
         ),
+        if (_cachedBranchBadgeBySessionId[s.id] != null &&
+            !_cachedBranchBadgeBySessionId[s.id]!.expanded &&
+            _cachedBranchBadgeBySessionId[s.id]!.familyIds.length >= 2)
+          GrassBagContextMenuItem(
+            label: '删除整组分支 (${_cachedBranchBadgeBySessionId[s.id]!.familyIds.length})',
+            icon: CupertinoIcons.trash,
+            destructive: true,
+            onTap: () async {
+              final familyIds = Set<String>.of(_cachedBranchBadgeBySessionId[s.id]!.familyIds);
+              await Future<void>.delayed(const Duration(milliseconds: 90));
+              if (!mounted || !context.mounted) return;
+              final ok = await showGrassBagConfirmDialog(
+                context,
+                title: '删除整组 ${familyIds.length} 个分支？',
+                message: '将同时移除「${s.title}」及其全部同源分支，删除后不可恢复。',
+                confirmLabel: '全部删除',
+                isDestructive: true,
+              );
+              if (ok) ctrl.deleteSessionsBatch(familyIds);
+            },
+          ),
       ],
     );
   }
 
-  void _openSessionActionsSheet(BuildContext context, ChatSessionItem s, {Offset? anchor}) {
+  void _openSessionActionsSheet(
+    BuildContext context,
+    ChatSessionItem s, {
+    Offset? anchor,
+    Rect? targetRect,
+  }) {
     final tier = ref.read(appProvider).glassTier;
     final spec = _buildSessionActionsSpec(context, s);
     unawaited(
       showGrassBagGlassContextMenu(
         context,
         tier: tier,
+        targetRect: targetRect,
         globalAnchor: anchor,
         headerTitle: spec.headerTitle,
         items: spec.items,
@@ -508,6 +659,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         (s) => (
           workspaces: s.workspaces,
           sessions: s.sessions,
+          sessionBranches: s.sessionBranches,
           loadingSessions: s.loadingSessions,
           loadingSession: s.loadingSession,
           activeSessionId: s.activeSessionId,
@@ -566,6 +718,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     _ensureFlatItems(
       sessions: state.sessions,
       workspaces: state.workspaces,
+      sessionBranches: state.sessionBranches,
       sidebarWorkspaceFilter: state.sidebarWorkspaceFilter,
       searchQuery: state.searchQuery,
       searchSnippets: state.searchSnippets,
@@ -611,6 +764,12 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           chipWsItem,
           normChipItemPath,
         ));
+    final scopedIds = {for (final s in scopedNonArchived) s.id};
+    final crossWorkspacePendingCount = state.sidebarWorkspaceFilter == null
+        ? 0
+        : state.sessions
+            .where((s) => !s.archived && s.pendingApproval && !scopedIds.contains(s.id))
+            .length;
     final hasPending = scopedNonArchived.any((s) => s.pendingApproval);
 
     final content = Column(
@@ -809,6 +968,50 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         ),
 
         // Subtle Workspace Filter + Compact Action Cluster (leaves ≥145dp for workspace label!)
+        if (crossWorkspacePendingCount > 0)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+            child: GrassBagSpringTap(
+              haptic: true,
+              onTap: () {
+                ctrl.setSidebarWorkspaceFilter(null);
+                ctrl.setFilter(SessionFilter.pending);
+              },
+              child: GrassBagFresnelGlassSurface(
+                borderRadius: 12,
+                innerWell: true,
+                interactive: true,
+                tintColor: t.warnSoft,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                child: Row(
+                  children: [
+                    GrassBagStatusDot(size: 6.5, color: t.warn, pulsing: true),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        '其他工作区有 $crossWorkspacePendingCount 个对话待确认',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: t.warn,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '查看 ›',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: t.warn,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
           child: Row(
@@ -1695,12 +1898,38 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 ? _basenamePath(s.cwd!)
                                 : ''))
                         : '';
+                    final branchMeta = _cachedBranchBadgeBySessionId[s.id];
+                    final baseWsLabel = rowWsLabel;
+                    final combinedMetaLabel =
+                        (branchMeta != null && branchMeta.expanded && branchMeta.originTag != null)
+                            ? (baseWsLabel.isNotEmpty
+                                ? '${branchMeta.originTag!} · $baseWsLabel'
+                                : branchMeta.originTag!)
+                            : baseWsLabel;
                     return _SessionListRow(
                       key: ValueKey('row-${s.id}'),
                       session: s,
                       snippet: snippet,
                       searchQuery: state.searchQuery,
-                      workspaceLabel: rowWsLabel,
+                      workspaceLabel: combinedMetaLabel,
+                      branchBadgeLabel: branchMeta == null
+                          ? null
+                          : (branchMeta.expanded ? '收起分支' : '${branchMeta.count} 分支'),
+                      extraPendingApproval: branchMeta?.siblingPending ?? false,
+                      extraRunning: branchMeta?.siblingRunning ?? false,
+                      extraUnread: branchMeta?.siblingUnread ?? false,
+                      onTapBranchBadge: branchMeta == null
+                          ? null
+                          : () {
+                              GrassBagHaptics.selection();
+                              setState(() {
+                                if (!_expandedBranchRoots.add(branchMeta.rootId)) {
+                                  _expandedBranchRoots.remove(branchMeta.rootId);
+                                }
+                                _expandedBranchRootsVersion++;
+                                _collapsedGroupsVersion++;
+                              });
+                            },
                       isLoadingActive: widget.isTabletDocked &&
                           s.id == state.activeSessionId &&
                           state.loadingSession,
@@ -1719,7 +1948,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         }
                       },
                       onTogglePin: () => ctrl.togglePinSession(s.id),
-                      onMoreActions: (anchor) => _openSessionActionsSheet(context, s, anchor: anchor),
+                      onMoreActions: (anchor, rect) =>
+                          _openSessionActionsSheet(context, s, anchor: anchor, targetRect: rect),
                       glassTier: state.glassTier,
                       longPressMenuBuilder: (ctx) => _buildSessionActionsSpec(ctx, s),
                     );
@@ -1907,23 +2137,22 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       );
     }
 
-    // Phone floating iOS 26–27 Liquid Glass Drawer: uses deep calibrated sheet/dialog regular glass
-    // (83–85% opacity, blur 15–16, frost 16) so session titles & timestamps stay crystal legible
-    // over ANY chat content underneath!
+    // Phone floating iOS 26–27 Liquid Glass Drawer: symmetrical floating margins + luminous
+    // sheet-grade refractive glass platter so chat backdrop colors refract cleanly along all 4 edges!
     return Padding(
       padding: EdgeInsets.fromLTRB(
-        8,
-        topInset > 0 ? topInset + 4 : 10,
-        0,
-        botInset > 0 ? botInset + 4 : 10,
+        10,
+        topInset > 0 ? topInset + 6 : 10,
+        10,
+        botInset > 0 ? botInset + 6 : 10,
       ),
       child: GrassBagGlass(
         tier: state.glassTier,
-        borderRadius: 32,
+        borderRadius: 30,
         elevated: true,
         interactiveGlow: false,
         useSheetSettings: true,
-        isDialog: true,
+        isDialog: false,
         clipBehavior: Clip.antiAlias,
         // Isolate drawer scroll repaints from the outer RenderLiquidGlassLayer!
         child: RepaintBoundary(child: content),
@@ -1971,6 +2200,11 @@ class _SessionListRow extends StatefulWidget {
     this.snippet,
     this.searchQuery = '',
     this.workspaceLabel = '',
+    this.branchBadgeLabel,
+    this.onTapBranchBadge,
+    this.extraPendingApproval = false,
+    this.extraRunning = false,
+    this.extraUnread = false,
     this.isLoadingActive = false,
     this.multiSelectMode = false,
     this.selected = false,
@@ -1980,11 +2214,16 @@ class _SessionListRow extends StatefulWidget {
   final String? snippet;
   final String searchQuery;
   final String workspaceLabel;
+  final String? branchBadgeLabel;
+  final VoidCallback? onTapBranchBadge;
+  final bool extraPendingApproval;
+  final bool extraRunning;
+  final bool extraUnread;
   final bool isLoadingActive;
   final bool active;
   final VoidCallback onTap;
   final VoidCallback onTogglePin;
-  final ValueChanged<Offset?> onMoreActions;
+  final void Function(Offset? anchor, Rect? targetRect) onMoreActions;
   final GrassBagGlassTier glassTier;
   final GrassBagLongPressMenuSpec? Function(BuildContext context)? longPressMenuBuilder;
   final bool multiSelectMode;
@@ -2099,7 +2338,7 @@ class _SessionListRowState extends State<_SessionListRow> {
       if (widget.isLoadingActive) {
         return GrassBagActivityIndicator(radius: 5.5, color: t.primary);
       }
-      if (s.pendingApproval) {
+      if (s.pendingApproval || widget.extraPendingApproval) {
         return GrassBagFresnelGlassSurface(
           isPill: true,
           innerWell: true,
@@ -2111,7 +2350,7 @@ class _SessionListRowState extends State<_SessionListRow> {
           ),
         );
       }
-      if (s.running) {
+      if (s.running || widget.extraRunning) {
         return GrassBagFresnelGlassSurface(
           isPill: true,
           innerWell: true,
@@ -2130,7 +2369,7 @@ class _SessionListRowState extends State<_SessionListRow> {
           ),
         );
       }
-      if (s.unread) {
+      if (s.unread || widget.extraUnread) {
         return Container(
           width: 6,
           height: 6,
@@ -2187,21 +2426,56 @@ class _SessionListRowState extends State<_SessionListRow> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text.rich(
-                TextSpan(
-                  children: _highlightQuerySpans(
-                    s.title,
-                    widget.searchQuery,
-                    TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: widget.active ? FontWeight.w600 : FontWeight.w400,
-                      color: (widget.active || _hovered) ? t.text : t.text2,
+              Row(
+                children: [
+                  Expanded(
+                    child: Text.rich(
+                      TextSpan(
+                        children: _highlightQuerySpans(
+                          s.title,
+                          widget.searchQuery,
+                          TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: widget.active ? FontWeight.w600 : FontWeight.w400,
+                            color: (widget.active || _hovered) ? t.text : t.text2,
+                          ),
+                          t.primary,
+                        ),
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
-                    t.primary,
                   ),
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
+                  if (widget.branchBadgeLabel != null) ...[
+                    const SizedBox(width: 5),
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: widget.onTapBranchBadge,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: t.primarySoft,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(CupertinoIcons.arrow_branch, size: 9.5, color: t.primary),
+                            const SizedBox(width: 2.5),
+                            Text(
+                              widget.branchBadgeLabel!,
+                              style: TextStyle(
+                                fontSize: 9.8,
+                                fontWeight: FontWeight.w600,
+                                color: t.primary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
               if (showSnippet) ...[
                 const SizedBox(height: 2),
@@ -2316,8 +2590,10 @@ class _SessionListRowState extends State<_SessionListRow> {
                               onTap: () {
                                 HapticFeedback.selectionClick();
                                 final box = btnCtx.findRenderObject() as RenderBox?;
-                                final anchor = box?.localToGlobal(box.size.center(Offset.zero));
-                                widget.onMoreActions(anchor);
+                                final rect = (box != null && box.hasSize && box.attached)
+                                    ? (box.localToGlobal(Offset.zero) & box.size)
+                                    : null;
+                                widget.onMoreActions(rect?.center, rect);
                               },
                               child: SizedBox(
                                 width: 34,
@@ -2359,11 +2635,21 @@ class _SessionListRowState extends State<_SessionListRow> {
           : (d) {
               _clearPress();
               GrassBagHaptics.boundary();
-              widget.onMoreActions(d.globalPosition);
+              final box = context.findRenderObject() as RenderBox?;
+              final rect = (box != null && box.hasSize && box.attached)
+                  ? (box.localToGlobal(Offset.zero) & box.size)
+                  : null;
+              widget.onMoreActions(d.globalPosition, rect);
             },
       onSecondaryTapDown: (widget.multiSelectMode || useScrubMenu)
           ? null
-          : (d) => widget.onMoreActions(d.globalPosition),
+          : (d) {
+              final box = context.findRenderObject() as RenderBox?;
+              final rect = (box != null && box.hasSize && box.attached)
+                  ? (box.localToGlobal(Offset.zero) & box.size)
+                  : null;
+              widget.onMoreActions(d.globalPosition, rect);
+            },
       child: ValueListenableBuilder<bool>(
         valueListenable: _pressed,
         child: rowContent,
@@ -2371,76 +2657,40 @@ class _SessionListRowState extends State<_SessionListRow> {
           scale: pressed && !GrassBagMotion.reduceMotion(context) ? 0.985 : 1.0,
           duration: GrassBagMotion.duration(context, const Duration(milliseconds: 110)),
           curve: Curves.easeOutCubic,
-          child: Stack(
-            alignment: Alignment.centerLeft,
-            children: [
-              AnimatedContainer(
-                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 120)),
-                curve: Curves.easeOutCubic,
-                constraints: BoxConstraints(minHeight: showSnippet ? 54 : 44),
-                padding: EdgeInsets.fromLTRB(
-                  13,
-                  showSnippet ? 7 : 0,
-                  11,
-                  showSnippet ? 7 : 0,
-                ),
-                decoration: ShapeDecoration(
-                  // Always provide a 2-stop LinearGradient so AnimatedContainer -> ShapeDecoration.lerp
-                  // never trips `!(color != null && gradient != null)` when switching active sessions.
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: highlighted
-                        ? [
-                            t.primary.withValues(alpha: t.isDark ? 0.25 : 0.16),
-                            t.primary.withValues(alpha: t.isDark ? 0.11 : 0.07),
-                              ]
-                            : [
-                                pressed ? t.fill2 : (_hovered ? t.fill1 : Colors.transparent),
-                                pressed ? t.fill2 : (_hovered ? t.fill1 : Colors.transparent),
-                              ],
-                      ),
-                      shape: RoundedSuperellipseBorder(
-                        borderRadius: BorderRadius.circular(18),
-                        side: BorderSide(
-                          color: highlighted
-                              ? t.primary.withValues(alpha: t.isDark ? 0.40 : 0.28)
-                              : Colors.transparent,
-                          width: 0.75,
-                        ),
-                      ),
-                    ),
-                    child: child,
-                  ),
-                  // Overlay animated active indicator pill on left edge -> ZERO horizontal title shift!
-                  Positioned(
-                    left: 4,
-                    child: AnimatedScale(
-                      scale: (!widget.multiSelectMode && widget.active) ? 1.0 : 0.0,
-                      duration: GrassBagMotion.duration(
-                        context,
-                        const Duration(milliseconds: 180),
-                      ),
-                      curve: Curves.easeOutCubic,
-                      child: AnimatedOpacity(
-                        opacity: (!widget.multiSelectMode && widget.active) ? 1.0 : 0.0,
-                        duration: GrassBagMotion.duration(
-                          context,
-                          const Duration(milliseconds: 160),
-                        ),
-                        child: Container(
-                          width: 3,
-                          height: 16,
-                          decoration: BoxDecoration(
-                            color: t.primary,
-                            borderRadius: BorderRadius.circular(99),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
+          child: AnimatedContainer(
+            duration: GrassBagMotion.duration(context, const Duration(milliseconds: 120)),
+            curve: Curves.easeOutCubic,
+            constraints: BoxConstraints(
+              minHeight: (showSnippet || showMetaLine) ? 54 : 44,
+            ),
+            padding: EdgeInsets.fromLTRB(
+              13,
+              (showSnippet || showMetaLine) ? 7.5 : 3.5,
+              10,
+              (showSnippet || showMetaLine) ? 7.5 : 3.5,
+            ),
+            decoration: ShapeDecoration(
+              // Always provide a 2-stop LinearGradient so AnimatedContainer -> ShapeDecoration.lerp
+              // never trips `!(color != null && gradient != null)` when switching active sessions.
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: highlighted
+                    ? [
+                        t.primary.withValues(alpha: t.isDark ? 0.24 : 0.14),
+                        t.primary.withValues(alpha: t.isDark ? 0.12 : 0.07),
+                      ]
+                    : [
+                        pressed ? t.fill2 : (_hovered ? t.fill1 : Colors.transparent),
+                        pressed ? t.fill2 : (_hovered ? t.fill1 : Colors.transparent),
+                      ],
               ),
+              shape: RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(18),
+              ),
+            ),
+            child: child,
+          ),
             ),
           ),
         );
@@ -2454,8 +2704,9 @@ class _SessionListRowState extends State<_SessionListRow> {
         child: useScrubMenu
             ? GrassBagGlassLongPressTrigger(
                 tier: widget.glassTier,
-                anticipationBorderRadius: 13.0,
+                anticipationBorderRadius: 18.0,
                 onWillOpen: _clearPress,
+                liftedBuilder: (_) => IgnorePointer(child: rowCard),
                 menuBuilder: widget.longPressMenuBuilder!,
                 child: rowCard,
               )

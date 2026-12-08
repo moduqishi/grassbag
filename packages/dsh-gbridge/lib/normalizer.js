@@ -655,8 +655,22 @@ export class SessionNormalizer {
       const ev = rawEntry.type === 'event' && rawEntry.event && typeof rawEntry.event === 'object'
         ? rawEntry.event
         : rawEntry;
-      // Skip compaction / pruner surface replacement entries so compacted history never duplicates messages.
+      // Skip compaction / pruner surface replacement entries so compacted history never duplicates messages,
+      // while surfacing a single lightweight compaction milestone on the latest turn.
       if (ev.surfaceOp !== undefined && ev.surfaceOp !== 'append') {
+        const targetTurn = current ?? (turns.length > 0 ? turns[turns.length - 1] : null);
+        if (targetTurn && Array.isArray(targetTurn.steps)) {
+          const hasCompactionNotice = targetTurn.steps.some(
+            (s) => s && s.kind === 'notice' && s.level === 'compaction',
+          );
+          if (!hasCompactionNotice) {
+            targetTurn.steps.push({
+              kind: 'notice',
+              level: 'compaction',
+              text: '已精简早期对话上下文以释放窗口空间',
+            });
+          }
+        }
         continue;
       }
       const type = ev.type || ev.kind || '';
@@ -768,6 +782,7 @@ export class SessionNormalizer {
         getTurnDiag(turn).lastToolName = toolName;
         if (incremental && sessionId) this._ensureFailureContext(sessionId).lastToolName = toolName;
         const { title, summary } = summarizeTool(toolName, parsedArgs, undefined, undefined, data?.presentation);
+        const subSid = extractSubagentSessionId(toolName, data, parsedArgs);
         const existing = toolIndex.get(callId);
         if (typeof ev.time === 'number' && !toolStartTimes.has(callId)) {
           toolStartTimes.set(callId, ev.time);
@@ -781,9 +796,12 @@ export class SessionNormalizer {
             status: 'running',
             summary,
             hasFullOutput: false,
+            ...(subSid ? { subagentSessionId: subSid } : {}),
           };
           turn.steps.push(step);
           toolIndex.set(callId, step);
+        } else if (subSid && !existing.subagentSessionId) {
+          existing.subagentSessionId = subSid;
         }
         this.cacheToolOutput(sessionId, callId, {
           callId,
@@ -828,6 +846,7 @@ export class SessionNormalizer {
               getTurnDiag(turn).lastToolName = bToolName;
               if (incremental && sessionId) this._ensureFailureContext(sessionId).lastToolName = bToolName;
               const { title, summary } = summarizeTool(bToolName, bArgs, undefined, undefined, b.presentation);
+              const bSubSid = extractSubagentSessionId(bToolName, b, bArgs);
               if (typeof ev.time === 'number' && !toolStartTimes.has(callId)) {
                 toolStartTimes.set(callId, ev.time);
               }
@@ -840,9 +859,12 @@ export class SessionNormalizer {
                   status: 'running',
                   summary,
                   hasFullOutput: false,
+                  ...(bSubSid ? { subagentSessionId: bSubSid } : {}),
                 };
                 turn.steps.push(step);
                 toolIndex.set(callId, step);
+              } else if (bSubSid && !toolIndex.get(callId).subagentSessionId) {
+                toolIndex.get(callId).subagentSessionId = bSubSid;
               }
               const existingCached = this.getToolOutput(sessionId, callId);
               if (!existingCached || (existingCached.output == null && existingCached.status === 'running')) {
@@ -912,6 +934,7 @@ export class SessionNormalizer {
         );
         const rawOut = msg?.content ?? data?.output ?? data?.result ?? data?.content ?? '';
         const output = Array.isArray(rawOut) ? extractText({ content: rawOut }) : rawOut;
+        const toolImages = extractToolImageAttachments(rawOut);
         const parsedOut = tryParseJsonObject(output);
         const isError = Boolean(
           data?.error ||
@@ -948,6 +971,7 @@ export class SessionNormalizer {
           data?.presentation ?? msg?.presentation,
         );
         const effectiveHasFull = hasFullOutput || (isError && String(output || '').trim().length > 0);
+        const resSubSid = extractSubagentSessionId(toolName, data, effectiveArgs, parsedOut);
         if (existing) {
           existing.status = isError ? 'error' : 'ok';
           const canUpgradeTitle = title &&
@@ -967,7 +991,8 @@ export class SessionNormalizer {
                 ? Math.round(ev.time - startedAt)
                 : undefined);
           if (typeof inferredDur === 'number') existing.durationMs = inferredDur;
-          if (typeof data?.subagentSessionId === 'string') existing.subagentSessionId = data.subagentSessionId;
+          if (resSubSid) existing.subagentSessionId = resSubSid;
+          if (toolImages.length > 0) existing.images = toolImages;
         } else {
           const startedAt = toolStartTimes.get(callId);
           const inferredDur = typeof data?.durationMs === 'number'
@@ -984,6 +1009,8 @@ export class SessionNormalizer {
             summary,
             hasFullOutput: effectiveHasFull,
             ...(typeof inferredDur === 'number' ? { durationMs: inferredDur } : {}),
+            ...(resSubSid ? { subagentSessionId: resSubSid } : {}),
+            ...(toolImages.length > 0 ? { images: toolImages } : {}),
           };
           turn.steps.push(step);
           toolIndex.set(callId, step);
@@ -993,6 +1020,7 @@ export class SessionNormalizer {
           name: toolName,
           args: effectiveArgs,
           output: isError && !output && data?.error ? formatErrorObject(data.error) : output,
+          ...(toolImages.length > 0 ? { images: toolImages } : {}),
           ...(data?.meta ? { meta: data.meta } : {}),
           status: isError ? 'error' : 'ok',
         });
@@ -1238,6 +1266,50 @@ function extractReferencesAndCleanText(rawText, explicitRefs = []) {
   }
   const cleanText = startIdx > 0 ? lines.slice(startIdx).join('\n').trimStart() : String(rawText || '');
   return { cleanText, references: refs };
+}
+
+function extractToolImageAttachments(rawOut) {
+  if (!Array.isArray(rawOut)) return [];
+  const out = [];
+  for (const b of rawOut) {
+    if (!b || typeof b !== 'object' || b.type !== 'image') continue;
+    const att = b.attachment && typeof b.attachment === 'object' ? b.attachment : null;
+    const attId = typeof att?.attachmentId === 'string' && att.attachmentId.trim()
+      ? att.attachmentId.trim()
+      : (typeof b.attachmentId === 'string' && b.attachmentId.trim() ? b.attachmentId.trim() : '');
+    if (!attId) continue;
+    const item = {
+      type: 'image',
+      attachmentId: attId,
+      mediaType: String(att?.mediaType || b.mediaType || b.mimeType || 'image/jpeg'),
+      ...(typeof att?.bytes === 'number' && att.bytes > 0 ? { bytes: att.bytes } : {}),
+      ...(typeof att?.width === 'number' && att.width > 0 ? { width: att.width } : {}),
+      ...(typeof att?.height === 'number' && att.height > 0 ? { height: att.height } : {}),
+      ...(typeof att?.name === 'string' && att.name ? { name: att.name } : {}),
+    };
+    out.push(item);
+  }
+  return out;
+}
+
+function extractSubagentSessionId(toolName, data, args = null, parsedOut = null) {
+  const direct = data?.subagentSessionId ??
+    data?.childSessionId ??
+    parsedOut?.subagentSessionId ??
+    parsedOut?.childSessionId ??
+    parsedOut?.conversationId;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const n = String(toolName || '').toLowerCase();
+  if (n.includes('subagent') || n === 'task' || n === 'delegate' || n === 'send_message') {
+    const candidate = args?.subagentSessionId ??
+      args?.sessionId ??
+      args?.conversationId ??
+      args?.recipient ??
+      parsedOut?.sessionId ??
+      parsedOut?.agentId;
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return '';
 }
 
 function extractText(data) {

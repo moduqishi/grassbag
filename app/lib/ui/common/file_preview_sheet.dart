@@ -13,6 +13,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../chat/latex_math_view.dart';
 import '../web/web_embed.dart';
 import 'archive_preview_utils.dart';
 import 'file_preview_panes.dart';
@@ -1279,6 +1280,20 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
   }
 
+  void _quoteRichSnippetToChat(String rawSelected) {
+    final selected = rawSelected.trim();
+    if (selected.isEmpty) return;
+    final refLabel = _resolvedPath.isNotEmpty ? _resolvedPath : _effectiveName;
+    ref.read(appProvider.notifier).insertComposerQuote(
+          selected,
+          sourceLabel: refLabel.isNotEmpty ? refLabel : null,
+        );
+    GrassBagHaptics.selection();
+    if (mounted && MediaQuery.sizeOf(context).width < 840 && Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
+  }
+
   Future<void> _convertOfficeToPdf() async {
     if (_convertingOfficePdf || _resolvedPath.isEmpty) return;
     setState(() {
@@ -2306,24 +2321,28 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
             markdown: _officeDocxMarkdown!,
             fontSize: _fontSize,
             currentWorkspacePath: _resolvedPath,
+            onQuoteSelectedText: _quoteRichSnippetToChat,
           );
         }
         if (_officeXlsxSheets != null && _officeXlsxSheets!.isNotEmpty) {
           return XlsxWorkbookPreviewPane(
             sheets: _officeXlsxSheets!,
             tableBuilder: (rows) => _CompactTableCard(rows: rows),
+            onQuoteSelectedText: _quoteRichSnippetToChat,
           );
         }
         if (_officePptxSlides != null && _officePptxSlides!.isNotEmpty) {
           return PptxDeckPreviewPane(
             slides: _officePptxSlides!,
             fontSize: _fontSize,
+            onQuoteSelectedText: _quoteRichSnippetToChat,
           );
         }
         if (_officeRtfText != null && _officeRtfText!.isNotEmpty) {
           return PlainTextReadingPane(
             text: _officeRtfText!,
             fontSize: _fontSize,
+            onQuoteSelectedText: _quoteRichSnippetToChat,
           );
         }
       }
@@ -2413,7 +2432,11 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
 
     if (showingDiff && matchingDiff != null) {
-      return _InlineDiffPreviewPane(record: matchingDiff, fontSize: _fontSize);
+      return _InlineDiffPreviewPane(
+        record: matchingDiff,
+        fontSize: _fontSize,
+        onQuoteSelectedText: _quoteRichSnippetToChat,
+      );
     }
 
     if (showingHtmlRich) {
@@ -2429,6 +2452,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         markdown: _rawText,
         fontSize: _fontSize,
         currentWorkspacePath: _resolvedPath,
+        onQuoteSelectedText: _quoteRichSnippetToChat,
       );
     }
 
@@ -2436,11 +2460,15 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       return PlainTextReadingPane(
         text: _rawText,
         fontSize: _fontSize,
+        onQuoteSelectedText: _quoteRichSnippetToChat,
       );
     }
 
     if (showingCsvRich && _csvRows != null) {
-      return _CsvTablePreviewPane(rows: _csvRows!);
+      return _CsvTablePreviewPane(
+        rows: _csvRows!,
+        onQuoteSelectedText: _quoteRichSnippetToChat,
+      );
     }
 
     final lines = _activeCodeLines;
@@ -3012,11 +3040,13 @@ class _RichMarkdownPreviewPane extends StatefulWidget {
     required this.markdown,
     this.fontSize = 12.0,
     this.currentWorkspacePath = '',
+    this.onQuoteSelectedText,
   });
 
   final String markdown;
   final double fontSize;
   final String currentWorkspacePath;
+  final ValueChanged<String>? onQuoteSelectedText;
 
   @override
   State<_RichMarkdownPreviewPane> createState() => _RichMarkdownPreviewPaneState();
@@ -3024,6 +3054,7 @@ class _RichMarkdownPreviewPane extends StatefulWidget {
 
 class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
   final List<TapGestureRecognizer> _recognizers = <TapGestureRecognizer>[];
+  String _selectedText = '';
 
   void _clearRecognizers() {
     for (final r in _recognizers) {
@@ -3159,10 +3190,62 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
         continue;
       }
 
-      // Fenced code block
+      // Display LaTeX math block (`$$...$$` or `\[...\]`)
+      if (trimmed.startsWith(r'$$') || trimmed.startsWith(r'\[')) {
+        final closer = trimmed.startsWith(r'\[') ? r'\]' : r'$$';
+        final rest = trimmed.substring(2).trim();
+        final closerIdx = rest.indexOf(closer);
+        String formula;
+        if (closerIdx >= 0 && closerIdx == rest.length - closer.length) {
+          formula = rest.substring(0, closerIdx).trim();
+          i++;
+        } else {
+          final mathLines = <String>[if (rest.isNotEmpty) rest];
+          i++;
+          while (i < lines.length) {
+            final ct = lines[i].trim();
+            final cp = ct.indexOf(closer);
+            if (cp >= 0) {
+              final before = ct.substring(0, cp).trim();
+              if (before.isNotEmpty) mathLines.add(before);
+              i++;
+              break;
+            }
+            mathLines.add(lines[i]);
+            i++;
+          }
+          formula = mathLines.join('\n').trim();
+        }
+        if (formula.isNotEmpty) {
+          widgets.add(
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: t.fill1,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: t.sep, width: 0.6),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: GrassBagLatexMath(
+                    latex: formula,
+                    isDisplay: true,
+                    fontSize: 15.5 * scale,
+                    color: t.text,
+                  ),
+                ),
+              ),
+            ),
+          );
+          continue;
+        }
+      }
+
+      // Fenced code block (with Mermaid / SVG preview & `lang:filepath` extraction!)
       if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
         final fence = trimmed.substring(0, 3);
-        final lang = trimmed.substring(3).trim();
+        final rawLang = trimmed.substring(3).trim();
         final codeLines = <String>[];
         i++;
         while (i < lines.length && !lines[i].trim().startsWith(fence)) {
@@ -3170,6 +3253,41 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
           i++;
         }
         if (i < lines.length) i++;
+        final codeBody = codeLines.join('\n');
+        final meta = splitFenceInfoAndFilePath(rawLang, codeBody);
+        final lang = meta.lang;
+        final lowerLang = lang.toLowerCase();
+        if (lowerLang == 'mermaid' || lowerLang == 'mmd') {
+          widgets.add(
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Container(
+                height: 240,
+                decoration: BoxDecoration(
+                  color: t.codeBg,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: t.sep, width: 0.6),
+                ),
+                child: MermaidDiagramPreviewPane(
+                  source: codeBody,
+                  interactive: false,
+                  onTapFullscreen: () => showGrassBagSheet(
+                    context,
+                    title: 'Mermaid 架构图预览',
+                    subtitle: '支持双指缩放与拖拽浏览',
+                    icon: CupertinoIcons.flowchart,
+                    expandable: true,
+                    initialExpanded: true,
+                    wideLayout: true,
+                    scrollableBody: false,
+                    bodyBuilder: (_) => MermaidDiagramPreviewPane(source: codeBody),
+                  ),
+                ),
+              ),
+            ),
+          );
+          continue;
+        }
         final blockStates = computeBlockCommentStates(codeLines, lang);
         widgets.add(
           Padding(
@@ -3183,7 +3301,7 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (lang.isNotEmpty)
+                  if (lang.isNotEmpty || meta.filePath != null)
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                       decoration: BoxDecoration(
@@ -3191,7 +3309,9 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
                         borderRadius: const BorderRadius.vertical(top: Radius.circular(12)),
                       ),
                       child: Text(
-                        lang,
+                        meta.filePath != null && lang.isNotEmpty
+                            ? '$lang · ${meta.filePath}'
+                            : (meta.filePath ?? lang),
                         style: TextStyle(
                           fontFamily: 'monospace',
                           fontSize: 10.5 * scale,
@@ -3305,8 +3425,8 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
         continue;
       }
 
-      // Pipe table
-      if (trimmed.startsWith('|') &&
+      // Pipe table (supports leading-pipe & pipe-less GFM tables + `:---:` / `---:` alignments)
+      if (trimmed.contains('|') &&
           i + 1 < lines.length &&
           RegExp(r'^\|?[\s:|-]+\|[\s:|-]*$').hasMatch(lines[i + 1].trim())) {
         final tableRows = <List<String>>[];
@@ -3318,6 +3438,13 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
         }
 
         tableRows.add(splitPipe(lines[i]));
+        final sepCells = splitPipe(lines[i + 1]);
+        final alignments = <TextAlign>[
+          for (final spec in sepCells)
+            (spec.startsWith(':') && spec.endsWith(':'))
+                ? TextAlign.center
+                : (spec.endsWith(':') ? TextAlign.right : TextAlign.left),
+        ];
         i += 2; // skip separator
         while (i < lines.length && lines[i].trim().contains('|')) {
           tableRows.add(splitPipe(lines[i]));
@@ -3326,31 +3453,80 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
         widgets.add(
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),
-            child: _CompactTableCard(rows: tableRows),
+            child: _CompactTableCard(rows: tableRows, alignments: alignments),
           ),
         );
         continue;
       }
 
-      // Blockquote
+      // Blockquote + GitHub Alert callouts (`> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]`, `> [!CAUTION]`)
       if (trimmed.startsWith('>')) {
         final quoteLines = <String>[];
         while (i < lines.length && lines[i].trim().startsWith('>')) {
           quoteLines.add(lines[i].trim().replaceFirst(RegExp(r'^>\s?'), ''));
           i++;
         }
+        final joinedQuote = quoteLines.join('\n').trimLeft();
+        final alertM = RegExp(
+          r'^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+|$)',
+          caseSensitive: false,
+        ).firstMatch(joinedQuote);
+        final alertKind = alertM?.group(1)?.toUpperCase();
+        final bodyQuote = alertM != null ? joinedQuote.substring(alertM.end).trim() : joinedQuote;
+        final (accentCol, bgCol, alertIcon, alertTitle) = switch (alertKind) {
+          'TIP' => (t.ok, t.okSoft, CupertinoIcons.lightbulb_fill, '提示'),
+          'IMPORTANT' => (
+              const Color(0xFF8B5CF6),
+              const Color(0xFF8B5CF6).withValues(alpha: t.isDark ? 0.16 : 0.10),
+              CupertinoIcons.exclamationmark_circle_fill,
+              '重要',
+            ),
+          'WARNING' => (t.warn, t.warnSoft, CupertinoIcons.exclamationmark_triangle_fill, '注意'),
+          'CAUTION' => (t.err, t.errSoft, CupertinoIcons.xmark_octagon_fill, '警告'),
+          'NOTE' => (t.primary, t.primarySoft, CupertinoIcons.info_circle_fill, '备注'),
+          _ => (
+              t.primary,
+              t.primary.withValues(alpha: t.isDark ? 0.10 : 0.06),
+              null,
+              null,
+            ),
+        };
         widgets.add(
           Container(
             margin: const EdgeInsets.symmetric(vertical: 5),
-            padding: const EdgeInsets.fromLTRB(11, 6, 10, 6),
+            padding: const EdgeInsets.fromLTRB(11, 7, 10, 7),
             decoration: BoxDecoration(
-              color: t.primary.withValues(alpha: t.isDark ? 0.10 : 0.06),
-              border: Border(left: BorderSide(color: t.primary, width: 3)),
-              borderRadius: const BorderRadius.horizontal(right: Radius.circular(8)),
+              color: bgCol,
+              border: Border(left: BorderSide(color: accentCol, width: 3.2)),
+              borderRadius: const BorderRadius.horizontal(right: Radius.circular(10)),
             ),
-            child: Text.rich(
-              _buildInlineMdSpan(quoteLines.join('\n'), t,
-                  baseSize: 13.0 * scale, baseColor: t.text2),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (alertTitle != null && alertIcon != null) ...[
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(alertIcon, size: 13 * scale, color: accentCol),
+                      const SizedBox(width: 5),
+                      Text(
+                        alertTitle,
+                        style: TextStyle(
+                          fontSize: 11.8 * scale,
+                          fontWeight: FontWeight.w700,
+                          color: accentCol,
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (bodyQuote.isNotEmpty) const SizedBox(height: 4),
+                ],
+                if (bodyQuote.isNotEmpty)
+                  Text.rich(
+                    _buildInlineMdSpan(bodyQuote, t, baseSize: 13.0 * scale, baseColor: t.text2),
+                  ),
+              ],
             ),
           ),
         );
@@ -3441,7 +3617,14 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
     }
 
     return SelectionArea(
-      contextMenuBuilder: buildGrassBagSelectableContextMenu,
+      onSelectionChanged: (c) => _selectedText = c?.plainText ?? '',
+      contextMenuBuilder: widget.onQuoteSelectedText == null
+          ? buildGrassBagSelectableContextMenu
+          : buildGrassBagSelectableContextMenuWithQuote(
+              quoteLabel: '引用到对话',
+              getSelectedText: () => _selectedText,
+              onQuoteSelectedText: widget.onQuoteSelectedText!,
+            ),
       child: ListView(
         padding: const EdgeInsets.all(14),
         physics: const BouncingScrollPhysics(),
@@ -3465,7 +3648,7 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
     );
     final spans = <InlineSpan>[];
     final tokenRe = RegExp(
-      r'`([^`]+)`|\*\*([^*]+)\*\*|(?<![a-zA-Z0-9_])__([^_]+)__(?![a-zA-Z0-9_])|~~([^~]+)~~|\*([^*]+)\*|\[([^\]]+)\]\(([^)]+)\)',
+      r'`([^`]+)`|\\\(([^)\n]+)\\\)|(?<![\\A-Za-z0-9])\$(?![\s$])([^$\n`]+?)(?<![\s\\])\$(?![0-9A-Za-z])|\*\*([^*]+)\*\*|(?<![a-zA-Z0-9_])__([^_]+)__(?![a-zA-Z0-9_])|~~([^~]+)~~|\*([^*]+)\*|\[([^\]]+)\]\(([^)]+)\)',
     );
     var cursor = 0;
     for (final m in tokenRe.allMatches(text)) {
@@ -3485,36 +3668,55 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
           ),
         );
       } else if (m.group(2) != null || m.group(3) != null) {
+        final formula = (m.group(2) ?? m.group(3))!.trim();
+        final useBaseline = GrassBagLatexMath.prefersBaselineAlignment(formula);
+        spans.add(
+          WidgetSpan(
+            alignment: useBaseline ? PlaceholderAlignment.baseline : PlaceholderAlignment.middle,
+            baseline: useBaseline ? TextBaseline.alphabetic : null,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 1.5),
+              child: GrassBagLatexMath(
+                latex: formula,
+                isDisplay: false,
+                fontSize: baseSize,
+                color: t.isDark ? t.primaryHi : t.primary,
+                selectableCopyText: m.group(0),
+              ),
+            ),
+          ),
+        );
+      } else if (m.group(4) != null || m.group(5) != null) {
         spans.add(
           TextSpan(
-            text: m.group(2) ?? m.group(3),
+            text: m.group(4) ?? m.group(5),
             style: const TextStyle(fontWeight: FontWeight.w700),
           ),
         );
-      } else if (m.group(4) != null) {
+      } else if (m.group(6) != null) {
         spans.add(
           TextSpan(
-            text: m.group(4),
+            text: m.group(6),
             style: TextStyle(
               decoration: TextDecoration.lineThrough,
               color: t.text3,
             ),
           ),
         );
-      } else if (m.group(5) != null) {
+      } else if (m.group(7) != null) {
         spans.add(
           TextSpan(
-            text: m.group(5),
+            text: m.group(7),
             style: const TextStyle(fontStyle: FontStyle.italic),
           ),
         );
-      } else if (m.group(6) != null && m.group(7) != null) {
-        final targetUrl = m.group(7)!;
+      } else if (m.group(8) != null && m.group(9) != null) {
+        final targetUrl = m.group(9)!;
         final recognizer = TapGestureRecognizer()..onTap = () => _handleLinkTap(targetUrl);
         _recognizers.add(recognizer);
         spans.add(
           TextSpan(
-            text: m.group(6),
+            text: m.group(8),
             recognizer: recognizer,
             style: TextStyle(
               color: t.isDark ? t.primaryHi : t.primary,
@@ -3533,19 +3735,37 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
 }
 
 /// Interactive horizontal+vertical scrollable CSV/TSV table previewer.
-class _CsvTablePreviewPane extends StatelessWidget {
-  const _CsvTablePreviewPane({required this.rows});
+class _CsvTablePreviewPane extends StatefulWidget {
+  const _CsvTablePreviewPane({
+    required this.rows,
+    this.onQuoteSelectedText,
+  });
   final List<List<String>> rows;
+  final ValueChanged<String>? onQuoteSelectedText;
+
+  @override
+  State<_CsvTablePreviewPane> createState() => _CsvTablePreviewPaneState();
+}
+
+class _CsvTablePreviewPaneState extends State<_CsvTablePreviewPane> {
+  String _selectedText = '';
 
   @override
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.all(8),
       child: SelectionArea(
-        contextMenuBuilder: buildGrassBagSelectableContextMenu,
+        onSelectionChanged: (c) => _selectedText = c?.plainText ?? '',
+        contextMenuBuilder: widget.onQuoteSelectedText == null
+            ? buildGrassBagSelectableContextMenu
+            : buildGrassBagSelectableContextMenuWithQuote(
+                quoteLabel: '引用到对话',
+                getSelectedText: () => _selectedText,
+                onQuoteSelectedText: widget.onQuoteSelectedText!,
+              ),
         child: SingleChildScrollView(
           physics: const BouncingScrollPhysics(),
-          child: _CompactTableCard(rows: rows),
+          child: _CompactTableCard(rows: widget.rows),
         ),
       ),
     );
@@ -3553,8 +3773,12 @@ class _CsvTablePreviewPane extends StatelessWidget {
 }
 
 class _CompactTableCard extends StatelessWidget {
-  const _CompactTableCard({required this.rows});
+  const _CompactTableCard({
+    required this.rows,
+    this.alignments = const [],
+  });
   final List<List<String>> rows;
+  final List<TextAlign> alignments;
 
   @override
   Widget build(BuildContext context) {
@@ -3593,6 +3817,7 @@ class _CompactTableCard extends StatelessWidget {
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6.5),
                         child: Text(
                           c < rows[r].length ? rows[r][c] : '',
+                          textAlign: c < alignments.length ? alignments[c] : TextAlign.left,
                           style: TextStyle(
                             fontSize: 11.8,
                             fontWeight: r == 0 ? FontWeight.w700 : FontWeight.w400,
@@ -3611,19 +3836,28 @@ class _CompactTableCard extends StatelessWidget {
 }
 
 /// In-place Diff view toggled inside the unified previewer (zero post-pop context bug!).
-class _InlineDiffPreviewPane extends StatelessWidget {
+class _InlineDiffPreviewPane extends StatefulWidget {
   const _InlineDiffPreviewPane({
     required this.record,
     required this.fontSize,
+    this.onQuoteSelectedText,
   });
 
   final WorkspaceDiffRecord record;
   final double fontSize;
+  final ValueChanged<String>? onQuoteSelectedText;
+
+  @override
+  State<_InlineDiffPreviewPane> createState() => _InlineDiffPreviewPaneState();
+}
+
+class _InlineDiffPreviewPaneState extends State<_InlineDiffPreviewPane> {
+  String _selectedText = '';
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final raw = record.unifiedDiff.trim();
+    final raw = widget.record.unifiedDiff.trim();
     if (raw.isEmpty) {
       return Center(
         child: Text(
@@ -3637,11 +3871,19 @@ class _InlineDiffPreviewPane extends StatelessWidget {
       builder: (ctx, box) {
         var maxPx = box.maxWidth.isFinite ? box.maxWidth : 320.0;
         for (final l in lines) {
-          final px = estimateMonospaceLinePx(l, fontSize: fontSize) + 40.0;
+          final px = estimateMonospaceLinePx(l, fontSize: widget.fontSize) + 40.0;
           if (px > maxPx) maxPx = px;
         }
         return SelectionArea(
-          contextMenuBuilder: buildGrassBagSelectableContextMenu,
+          onSelectionChanged: (c) => _selectedText = c?.plainText ?? '',
+          contextMenuBuilder: widget.onQuoteSelectedText == null
+              ? buildGrassBagSelectableContextMenu
+              : buildGrassBagSelectableContextMenuWithQuote(
+                  quoteLabel: '引用到对话',
+                  getSelectedText: () => _selectedText,
+                  onQuoteSelectedText: (sel) =>
+                      widget.onQuoteSelectedText!('```diff\n$sel\n```'),
+                ),
           child: SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             physics: const BouncingScrollPhysics(),
@@ -3676,7 +3918,7 @@ class _InlineDiffPreviewPane extends StatelessWidget {
                       overflow: TextOverflow.visible,
                       style: TextStyle(
                         fontFamily: 'monospace',
-                        fontSize: fontSize,
+                        fontSize: widget.fontSize,
                         height: 1.48,
                         fontWeight: isHunk ? FontWeight.w600 : FontWeight.w400,
                         color: isAdd

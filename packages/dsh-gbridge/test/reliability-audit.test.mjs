@@ -329,3 +329,118 @@ test('B-1: POST /sessions surfaces setupWarnings instead of swallowing post-crea
   assert.ok(parsed.warnings.some((w) => w.step === 'model' && w.message.includes('quota')));
   assert.ok(parsed.warnings.some((w) => w.step === 'permission' && w.message.includes('locked')));
 });
+
+test('POST /sessions self-heals unknown preset (cordis/lcs), EROFS workspace cwd, and unroutable provider', async () => {
+  const router = new Router();
+  const calls = [];
+  const gateway = {
+    has: (ep) => [
+      'session/create',
+      'agentPresets/list',
+      'session/selectModel',
+      'session/modelCatalog',
+      'commands/execute',
+    ].includes(ep),
+    async call(ep, args) {
+      calls.push({ ep, args });
+      if (ep === 'session/create') {
+        if (args.cwd === '/root/workspace') {
+          const err = new Error("EROFS: read-only file system, mkdir '/root/workspace'");
+          err.details = { upstreamCode: 'gateway/internal' };
+          throw err;
+        }
+        if (args.agentPreset === 'cordis') {
+          const err = new Error('Unknown agent preset: cordis');
+          err.details = { upstreamCode: 'agent-preset/not-found' };
+          throw err;
+        }
+        return { sessionId: 'sess-healed-1', agentPreset: args.agentPreset || 'standard' };
+      }
+      if (ep === 'agentPresets/list') {
+        return { presets: [{ id: 'standard' }, { id: 'minimal' }] };
+      }
+      if (ep === 'session/selectModel') {
+        if (args.provider === 'deepseek') {
+          throw new Error('provider deepseek has no configured API key');
+        }
+        return { selected: args };
+      }
+      if (ep === 'session/modelCatalog') {
+        return {
+          default: { provider: 'deepseek', model: 'deepseek-chat' },
+          routableProviders: ['deepseek-account'],
+          groups: [
+            { id: 'deepseek', name: 'API', models: [{ id: 'deepseek-chat', name: 'DeepSeek V3' }] },
+            { id: 'deepseek-account', name: 'Account', models: [{ id: 'deepseek-chat', name: 'DeepSeek V3' }] },
+          ],
+        };
+      }
+      if (ep === 'commands/execute') {
+        // Strictly reject extra top-level keys like `sessionId`!
+        const keys = Object.keys(args).sort();
+        assert.deepEqual(keys, ['agentId', 'line', 'submittedAttachments']);
+        return { kind: 'success', text: 'ok' };
+      }
+      return {};
+    },
+  };
+  registerChatAndInteractionsDomain(router, { ctx: {}, gateway, hub: { publish() {} }, normalizer: {} });
+
+  // 1) POST /sessions recovers from both EROFS cwd and unknown 'cordis' preset + selects routable deepseek-account!
+  const req = new EventEmitter();
+  req.method = 'POST';
+  req.url = '/sessions';
+  let statusCode = 0;
+  let bodyText = '';
+  const res = {
+    writableEnded: false,
+    writeHead(code) { statusCode = code; },
+    end(chunk) {
+      bodyText = String(chunk || '');
+      this.writableEnded = true;
+    },
+  };
+  const match = router.match('POST', '/sessions');
+  const p = match.route.handler(req, res, { params: match.params, searchParams: new URLSearchParams(), peer: null });
+  req.emit('data', Buffer.from(JSON.stringify({
+    cwd: '/root/workspace',
+    autoCreateWorkspace: false,
+    presetId: 'cordis',
+    provider: 'deepseek',
+    model: 'deepseek-chat',
+  })));
+  req.emit('end');
+  await p;
+
+  assert.equal(statusCode, 201);
+  const parsed = JSON.parse(bodyText);
+  assert.equal(parsed.session.sessionId, 'sess-healed-1');
+  assert.ok(parsed.warnings.some((w) => w.step === 'workspace'));
+  assert.ok(parsed.warnings.some((w) => w.step === 'preset' && w.fallback === 'standard'));
+  assert.ok(parsed.warnings.some((w) => w.step === 'model' && w.fallback === 'deepseek-account/deepseek-chat'));
+
+  // 2) POST /sessions/:id/commands strips extra body keys & `sessionId` for assertExactArguments
+  const cmdReq = new EventEmitter();
+  cmdReq.method = 'POST';
+  cmdReq.url = '/sessions/sess-healed-1/commands';
+  let cmdCode = 0;
+  const cmdRes = {
+    writableEnded: false,
+    writeHead(code) { cmdCode = code; },
+    end() { this.writableEnded = true; },
+  };
+  const cmdMatch = router.match('POST', '/sessions/sess-healed-1/commands');
+  const cmdP = cmdMatch.route.handler(cmdReq, cmdRes, {
+    params: cmdMatch.params,
+    searchParams: new URLSearchParams(),
+    peer: null,
+  });
+  cmdReq.emit('data', Buffer.from(JSON.stringify({
+    command: 'compact',
+    extraUnexpectedField: true,
+    sessionId: 'sess-healed-1',
+  })));
+  cmdReq.emit('end');
+  await cmdP;
+  assert.equal(cmdCode, 200);
+});

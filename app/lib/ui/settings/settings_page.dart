@@ -276,7 +276,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             24,
                             MediaQuery.viewPaddingOf(context).top + 12,
                             24,
-                            12,
+                            10,
                           ),
                           child: SizedBox(
                             height: 44,
@@ -1011,7 +1011,7 @@ class _SettingsNavList extends ConsumerWidget {
                   enablePointerGlow: false,
                   haptic: true,
                   child: GrassBagFresnelGlassSurface(
-                    borderRadius: 14,
+                    borderRadius: 12,
                     innerWell: true,
                     interactive: true,
                     tintColor: hostDisconnected ? t.warnSoft : null,
@@ -1250,6 +1250,8 @@ class _SettingsDetailBody extends ConsumerWidget {
                 s.accent,
                 s.glassTier,
                 s.glassOpticalStrength,
+                s.hapticsEnabled,
+                s.thermalGlassThrottled,
               ),
             SettingsSection.diagnostics => (
                 s.liveCapabilities,
@@ -1647,7 +1649,10 @@ class _SettingsDetailBody extends ConsumerWidget {
             ),
             const SizedBox(height: 18),
             GrassBagGroupedSection(
-              header: '色彩模式',
+              header: '色彩与触感',
+              footer: state.thermalGlassThrottled
+                  ? '系统检测到高负载发热或省电模式已激活，已自动将液态折射降级为磨砂玻璃以降低 GPU 功耗。'
+                  : null,
               children: [
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(
@@ -1664,6 +1669,21 @@ class _SettingsDetailBody extends ConsumerWidget {
                     value: state.isDark,
                     tier: state.glassTier,
                     onChanged: ctrl.setDark,
+                  ),
+                ),
+                GrassBagListTile(
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.hand_draw_fill,
+                    color: t.primary,
+                    size: 32,
+                    iconSize: 16,
+                  ),
+                  title: const Text('触感反馈'),
+                  subtitle: const Text('发送、切换分支、审批与滑动快跳时的清脆震动反馈'),
+                  trailing: GrassBagGlassSwitch(
+                    value: state.hapticsEnabled,
+                    tier: state.glassTier,
+                    onChanged: ctrl.setHapticsEnabled,
                   ),
                 ),
               ],
@@ -2899,40 +2919,53 @@ class _DioramaOpticsBackdropPainter extends CustomPainter {
         ).createShader(rect),
     );
 
-    // 4. Delicate luminous refraction rings + diagonal optical prism hairs — gives curved
-    // glass bevels unmistakable high-contrast geometry to bend & disperse (Kyant0 lens proof!).
+    // 4. Crisp Kyant-style optical refraction grid + concentric caustic rings + chromatic diagonal
+    // bars so curved 32pt glass bevels visibly bend lines and split RGB spectrum fringes!
+    final gridPaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.85
+      ..color = Colors.white.withValues(alpha: 0.24 - 0.11 * d);
+    const cols = 10;
+    for (var i = 1; i < cols; i++) {
+      final gx = w * (i / cols);
+      canvas.drawLine(Offset(gx, h * 0.14), Offset(gx, h * 0.90), gridPaint);
+    }
+    for (var j = 1; j <= 3; j++) {
+      final gy = h * (0.20 + j * 0.20);
+      canvas.drawLine(Offset(w * 0.06, gy), Offset(w * 0.94, gy), gridPaint);
+    }
     final arcPaint = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.15
-      ..color = Colors.white.withValues(alpha: 0.46 + (0.16 - 0.46) * d);
-    canvas.drawCircle(Offset(w * 0.82, h * 0.28), 36, arcPaint);
+      ..strokeWidth = 1.35
+      ..color = Colors.white.withValues(alpha: 0.56 + (0.22 - 0.56) * d);
+    canvas.drawCircle(Offset(w * 0.80, h * 0.30), 34, arcPaint);
     canvas.drawCircle(
-      Offset(w * 0.82, h * 0.28),
-      58,
-      arcPaint..color = Colors.white.withValues(alpha: 0.30 + (0.10 - 0.30) * d),
+      Offset(w * 0.80, h * 0.30),
+      56,
+      arcPaint..color = Colors.white.withValues(alpha: 0.36 + (0.14 - 0.36) * d),
     );
     canvas.drawCircle(
-      Offset(w * 0.18, h * 0.82),
-      48,
-      arcPaint..color = primaryHi.withValues(alpha: 0.34 + (0.24 - 0.34) * d),
+      Offset(w * 0.20, h * 0.80),
+      46,
+      arcPaint..color = primaryHi.withValues(alpha: 0.44 + (0.32 - 0.44) * d),
     );
     final prismHair = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.35
+      ..strokeWidth = 2.0
       ..shader = LinearGradient(
         begin: Alignment.topLeft,
         end: Alignment.bottomRight,
         colors: [
           Colors.transparent,
-          primaryHi.withValues(alpha: 0.44 + (0.34 - 0.44) * d),
-          Colors.white.withValues(alpha: 0.56 + (0.24 - 0.56) * d),
-          ok.withValues(alpha: 0.34 + (0.26 - 0.34) * d),
+          primaryHi.withValues(alpha: 0.62 + (0.48 - 0.62) * d),
+          Colors.white.withValues(alpha: 0.72 + (0.38 - 0.72) * d),
+          ok.withValues(alpha: 0.52 + (0.40 - 0.52) * d),
           Colors.transparent,
         ],
-        stops: const [0.0, 0.28, 0.52, 0.76, 1.0],
+        stops: const [0.0, 0.26, 0.52, 0.78, 1.0],
       ).createShader(rect);
-    canvas.drawLine(Offset(w * 0.06, h * 0.16), Offset(w * 0.48, h * 0.96), prismHair);
-    canvas.drawLine(Offset(w * 0.54, h * 0.04), Offset(w * 0.94, h * 0.88), prismHair);
+    canvas.drawLine(Offset(w * 0.08, h * 0.14), Offset(w * 0.48, h * 0.96), prismHair);
+    canvas.drawLine(Offset(w * 0.52, h * 0.04), Offset(w * 0.92, h * 0.88), prismHair);
   }
 
   @override

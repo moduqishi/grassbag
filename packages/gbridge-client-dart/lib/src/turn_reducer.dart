@@ -396,6 +396,8 @@ class TurnStreamReducer {
           nextAssistantText = '';
         }
         final existIdx = steps.indexWhere((s) => s is ToolStep && s.callId == callId);
+        final prevSub = existIdx >= 0 ? (steps[existIdx] as ToolStep).subagentSessionId : null;
+        final prevImages = existIdx >= 0 ? (steps[existIdx] as ToolStep).images : const <Map<String, dynamic>>[];
         final toolStep = ToolStep(
           callId: callId,
           name: name,
@@ -403,6 +405,8 @@ class TurnStreamReducer {
           status: 'running',
           summary: (data['summary'] ?? '').toString(),
           hasFullOutput: data['hasFullOutput'] == true,
+          subagentSessionId: data['subagentSessionId']?.toString() ?? prevSub,
+          images: prevImages,
         );
         if (existIdx >= 0) {
           steps[existIdx] = toolStep;
@@ -433,6 +437,10 @@ class TurnStreamReducer {
         final isError = data['isError'] == true || data['status'] == 'error';
         final steps = List<NormalizedStep>.of(cur.steps);
         final existIdx = steps.indexWhere((s) => s is ToolStep && s.callId == callId);
+        final rawImages = data['images'];
+        final incomingImages = rawImages is List
+            ? rawImages.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList(growable: false)
+            : const <Map<String, dynamic>>[];
         if (existIdx >= 0) {
           final prev = steps[existIdx] as ToolStep;
           steps[existIdx] = prev.copyWith(
@@ -441,6 +449,7 @@ class TurnStreamReducer {
             hasFullOutput: data['hasFullOutput'] == true || prev.hasFullOutput,
             durationMs: fallbackDur ?? prev.durationMs,
             subagentSessionId: data['subagentSessionId']?.toString() ?? prev.subagentSessionId,
+            images: incomingImages.isNotEmpty ? incomingImages : prev.images,
           );
         } else {
           final name = (data['name'] ?? 'tool').toString();
@@ -453,6 +462,7 @@ class TurnStreamReducer {
             hasFullOutput: data['hasFullOutput'] == true,
             durationMs: fallbackDur,
             subagentSessionId: data['subagentSessionId']?.toString(),
+            images: incomingImages,
           ));
         }
         _turns[idx] = cur.copyWith(
@@ -1114,8 +1124,19 @@ class TurnStreamReducer {
         final ti = target.indexWhere((x) => x is ToolStep && x.callId == s.callId);
         if (ti >= 0) {
           final prev = target[ti] as ToolStep;
-          target[ti] = (s.durationMs == null && prev.durationMs != null)
-              ? s.copyWith(durationMs: prev.durationMs)
+          final keepDur = s.durationMs ?? prev.durationMs;
+          final keepSub = (s.subagentSessionId != null && s.subagentSessionId!.isNotEmpty)
+              ? s.subagentSessionId
+              : prev.subagentSessionId;
+          final keepImages = s.images.isNotEmpty ? s.images : prev.images;
+          target[ti] = (keepDur != s.durationMs ||
+                  keepSub != s.subagentSessionId ||
+                  !identical(keepImages, s.images))
+              ? s.copyWith(
+                  durationMs: keepDur,
+                  subagentSessionId: keepSub,
+                  images: keepImages,
+                )
               : s;
         } else {
           target.add(s);
@@ -1488,7 +1509,8 @@ class TurnStreamReducer {
             x.summary != y.summary ||
             x.hasFullOutput != y.hasFullOutput ||
             x.durationMs != y.durationMs ||
-            x.subagentSessionId != y.subagentSessionId) {
+            x.subagentSessionId != y.subagentSessionId ||
+            x.images.length != y.images.length) {
           return false;
         }
       } else if (x is ReasoningStep && y is ReasoningStep) {
@@ -1607,14 +1629,17 @@ class TurnStreamReducer {
           final keepSub = (s.subagentSessionId != null && s.subagentSessionId!.isNotEmpty)
               ? s.subagentSessionId
               : prev.subagentSessionId;
+          final keepImages = s.images.isNotEmpty ? s.images : prev.images;
           if (keepDur != s.durationMs ||
               keepHasFull != s.hasFullOutput ||
-              keepSub != s.subagentSessionId) {
+              keepSub != s.subagentSessionId ||
+              !identical(keepImages, s.images)) {
             out ??= List<NormalizedStep>.of(nextSteps);
             out[i] = s.copyWith(
               durationMs: keepDur,
               hasFullOutput: keepHasFull,
               subagentSessionId: keepSub,
+              images: keepImages,
             );
           }
         }

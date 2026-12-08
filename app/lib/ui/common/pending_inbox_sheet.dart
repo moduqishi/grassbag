@@ -120,6 +120,55 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
     }
   }
 
+  List<({String questionId, String label})> _extractSingleSelectQuickOptions(PendingInteraction item) {
+    final qs = item.payload['questions'];
+    if (qs is! List || qs.length != 1 || qs.first is! Map) return const [];
+    final qMap = qs.first as Map;
+    final multi = qMap['multiSelect'] == true ||
+        qMap['is_multi_select'] == true ||
+        qMap['multiple'] == true;
+    if (multi) return const [];
+    final qId = (qMap['id'] ?? 'q0').toString();
+    final rawOpts = qMap['options'] ?? qMap['choices'];
+    if (rawOpts is! List || rawOpts.isEmpty) return const [];
+    final out = <({String questionId, String label})>[];
+    for (final opt in rawOpts.take(4)) {
+      final label = opt is Map
+          ? (opt['label'] ?? opt['title'] ?? opt['value'] ?? '').toString().trim()
+          : opt.toString().trim();
+      if (label.isNotEmpty) {
+        out.add((questionId: qId, label: label));
+      }
+    }
+    return out;
+  }
+
+  Future<void> _resolveQuickQuestionOption(
+    String interactionId,
+    String questionId,
+    String optionLabel,
+  ) async {
+    if (_busyInteractionIds.contains(interactionId)) return;
+    setState(() => _busyInteractionIds.add(interactionId));
+    try {
+      await ref.read(appProvider.notifier).resolveUserQuestionById(
+        interactionId,
+        {
+          'answers': [
+            {
+              'id': questionId,
+              'selected': [optionLabel],
+            },
+          ],
+        },
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _busyInteractionIds.remove(interactionId));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final slice = ref.watch(
@@ -451,6 +500,54 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 12.5, height: 1.4, color: t.text),
                     ),
+                    () {
+                      final quickOpts = _extractSingleSelectQuickOptions(item);
+                      final qBusy = _busyInteractionIds.contains(item.id);
+                      if (quickOpts.isEmpty) return const SizedBox.shrink();
+                      return Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final opt in quickOpts)
+                              GrassBagSpringTap(
+                                haptic: true,
+                                enabled: connected && !qBusy,
+                                onTap: () {
+                                  if (!connected || qBusy) return;
+                                  unawaited(
+                                    _resolveQuickQuestionOption(
+                                      item.id,
+                                      opt.questionId,
+                                      opt.label,
+                                    ),
+                                  );
+                                },
+                                child: GrassBagFresnelGlassSurface(
+                                  isPill: true,
+                                  innerWell: true,
+                                  interactive: true,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  child: Text(
+                                    opt.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: connected ? t.primary : t.text3,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      );
+                    }(),
                     const SizedBox(height: 9),
                     GrassBagPrimaryGlassButton(
                       label: '前往回答',

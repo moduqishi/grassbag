@@ -31,6 +31,7 @@ class SessionDetailContent extends ConsumerStatefulWidget {
     required this.onOpenHostDetail,
     this.onClose,
     this.initialTab = 0,
+    this.paneWidth = 368.0,
   });
 
   final bool isTabletPane;
@@ -39,6 +40,7 @@ class SessionDetailContent extends ConsumerStatefulWidget {
   final ValueChanged<String> onOpenHostDetail;
   final VoidCallback? onClose;
   final int initialTab;
+  final double paneWidth;
 
   @override
   ConsumerState<SessionDetailContent> createState() => _SessionDetailContentState();
@@ -327,16 +329,62 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
   }
 
   void _openSubagentPromptSheet(BuildContext context, SubagentItem sub) {
+    final s = ref.read(appProvider);
+    if (!s.isDshConnected) {
+      ref.read(appProvider.notifier).showToast(
+            '当前未连接到主机，无法向子代理发送补充指令',
+            tone: ToastTone.warn,
+          );
+      return;
+    }
+    final draftCtrl = TextEditingController();
     showGrassBagSheet<void>(
       context,
       title: '向 ${sub.name} 发送补充指令',
       subtitle: '${sub.role} · ${sub.model}',
-      bodyBuilder: (ctx) => _SubagentPromptSheetBody(sub: sub),
-    );
+      onWillDismiss: () async {
+        if (draftCtrl.text.trim().isEmpty) return true;
+        return showGrassBagConfirmDialog(
+          context,
+          title: '放弃未发送的指令？',
+          message: '关闭后当前已输入的子代理补充指令将被丢弃。',
+          confirmLabel: '放弃内容',
+          isDestructive: true,
+        );
+      },
+      bodyBuilder: (ctx) => _SubagentPromptSheetBody(
+        sub: sub,
+        controller: draftCtrl,
+      ),
+    ).whenComplete(draftCtrl.dispose);
+  }
+
+  void _quoteFromWorkbenchAndReturn(String snippet, {String? sourceLabel}) {
+    final trimmed = snippet.trim();
+    if (trimmed.isEmpty) return;
+    ref.read(appProvider.notifier).insertComposerQuote(
+          trimmed,
+          sourceLabel: sourceLabel,
+        );
+    GrassBagHaptics.selection();
+    if (!widget.isTabletPane && mounted && Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<int>(
+      appProvider.select((s) => s.workbenchTabSignal),
+      (prev, next) {
+        if (prev != next && mounted) {
+          final target = ref.read(appProvider).requestedWorkbenchTab;
+          if (target != null) {
+            _selectTab(target.clamp(0, _tabLabels.length - 1));
+          }
+        }
+      },
+    );
     ref.listen<ConnectionPhase>(
       appProvider.select((s) => s.connectionPhase),
       (prev, next) {
@@ -397,7 +445,12 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             hasActiveSession: activeSess != null,
             activeSessionTitle: activeSess?.title,
             isStreaming: s.isStreaming,
+            planMode: s.planMode,
             activeWorkspace: s.activeWorkspaceDisplayName,
+            diffsBadgeCount: s.workspaceDiffs.length,
+            progressBadgeCount: s.todos.where((e) => !e.done).length +
+                s.goals.where((g) => !g.isCompleted).length,
+            subagentsBadgeCount: s.subagents.length,
             tabPayload: switch (_tab) {
               0 => (
                   s.workspaceFiles,
@@ -441,6 +494,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
         RepaintBoundary(
           child: _WorkbenchTelemetryCard(
             isTimelineTab: _tab == 4,
+            onOpenDiffs: () => _selectTab(1),
             onOpenTimeline: () => _selectTab(4),
           ),
         ),
@@ -493,9 +547,20 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
         ],
         const SizedBox(height: 12),
 
-        // Real Kyant0 Liquid Glass scrollable segmented tab bar!
+        // Real Kyant0 Liquid Glass scrollable segmented tab bar with live counts!
         GrassBagSegmentedControl(
-          labels: _tabLabels,
+          labels: [
+            '文件',
+            state.workspaceDiffs.isNotEmpty ? '改动 ${state.workspaceDiffs.length}' : '改动',
+            '终端',
+            () {
+              final n = state.todos.where((e) => !e.done).length +
+                  state.goals.where((g) => !g.isCompleted).length;
+              return n > 0 ? '进度 $n' : '进度';
+            }(),
+            '轨迹',
+            state.subagents.isNotEmpty ? '子代理 ${state.subagents.length}' : '子代理',
+          ],
           selectedIndex: _tab,
           tier: state.glassTier,
           height: 38,
@@ -535,6 +600,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                               isStreaming: s.isStreaming,
                               modelName: s.modelName,
                               modelEffort: s.modelEffort,
+                              allowedPrefixes: s.sessionAllowedCommandPrefixes,
                             );
                           },
                         ),
@@ -559,7 +625,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
 
     if (widget.isTabletPane) {
       return Container(
-        width: 348,
+        width: widget.paneWidth,
         decoration: BoxDecoration(
           color: t.sidebarDocked,
           border: Border(left: BorderSide(color: t.sep, width: 0.5)),
@@ -1723,6 +1789,41 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                           Row(
                             mainAxisAlignment: MainAxisAlignment.end,
                             children: [
+                              if (!diff.binary && diff.unifiedDiff.trim().isNotEmpty) ...[
+                                GrassBagSpringTap(
+                                  pressedScale: 0.95,
+                                  haptic: true,
+                                  onTap: () {
+                                    final rawLines = diff.unifiedDiff.trim().split('\n');
+                                    final clipped = rawLines.length > 44
+                                        ? '${rawLines.take(44).join('\n')}\n... (已截断)'
+                                        : rawLines.join('\n');
+                                    _quoteFromWorkbenchAndReturn(
+                                      '```diff\n$clipped\n```',
+                                      sourceLabel: diff.path,
+                                    );
+                                  },
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(CupertinoIcons.quote_bubble, size: 12, color: t.primary),
+                                        const SizedBox(width: 3.5),
+                                        Text(
+                                          '引用补丁',
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: t.primary,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                              ],
                               if (diff.summary != '已删除') ...[
                                 GrassBagSpringTap(
                                   pressedScale: 0.95,
@@ -1790,6 +1891,63 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (state.planMode) ...[
+          GrassBagCard(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            child: Row(
+              children: [
+                GrassBagSquircleIcon(
+                  icon: CupertinoIcons.list_bullet_indent,
+                  color: t.dusk,
+                  size: 32,
+                  iconSize: 15,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '计划模式开启中',
+                        style: TextStyle(
+                          fontSize: 13.2,
+                          fontWeight: FontWeight.w700,
+                          color: t.dusk,
+                        ),
+                      ),
+                      const SizedBox(height: 1.5),
+                      Text(
+                        '当前仅输出执行方案不直接改文件，可在输入框上方审阅勾选步骤并执行',
+                        style: TextStyle(fontSize: 11.5, color: t.text3),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                GrassBagSpringTap(
+                  haptic: true,
+                  onTap: () => unawaited(ctrl.setPlanMode(false)),
+                  child: GrassBagFresnelGlassSurface(
+                    isPill: true,
+                    innerWell: true,
+                    interactive: true,
+                    tintColor: t.duskSoft,
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                    child: Text(
+                      '退出计划',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: t.dusk,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         GrassBagCard(
           padding: const EdgeInsets.all(15),
           child: Column(
@@ -2066,6 +2224,63 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (state.planMode) ...[
+          GrassBagCard(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            child: Row(
+              children: [
+                GrassBagSquircleIcon(
+                  icon: CupertinoIcons.list_bullet_indent,
+                  color: t.dusk,
+                  size: 32,
+                  iconSize: 15,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '计划模式开启中',
+                        style: TextStyle(
+                          fontSize: 13.2,
+                          fontWeight: FontWeight.w700,
+                          color: t.dusk,
+                        ),
+                      ),
+                      const SizedBox(height: 1.5),
+                      Text(
+                        '当前仅输出执行方案不直接改文件，可在输入框上方审阅勾选步骤并执行',
+                        style: TextStyle(fontSize: 11.5, color: t.text3),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                GrassBagSpringTap(
+                  haptic: true,
+                  onTap: () => unawaited(ctrl.setPlanMode(false)),
+                  child: GrassBagFresnelGlassSurface(
+                    isPill: true,
+                    innerWell: true,
+                    interactive: true,
+                    tintColor: t.duskSoft,
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                    child: Text(
+                      '退出计划',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: t.dusk,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         GrassBagCard(
           padding: const EdgeInsets.all(15),
           child: Column(
@@ -2183,7 +2398,16 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                             child: rowInner,
                           ),
                   );
-                  if (isLiveAgentSynced) return rowBody;
+                  if (isLiveAgentSynced) {
+                    return GrassBagSpringTap(
+                      haptic: true,
+                      onTap: () => _quoteFromWorkbenchAndReturn(
+                        item.title,
+                        sourceLabel: item.done ? '已完成步骤' : '待办步骤',
+                      ),
+                      child: rowBody,
+                    );
+                  }
                   return GrassBagSpringTap(
                     onTap: () => ctrl.toggleTodo(item.id),
                     haptic: true,
@@ -2405,6 +2629,25 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                 ),
                               ),
                             ),
+                            if (g.isBlocked || g.isPaused || g.isDisarmed)
+                              GrassBagSpringTap(
+                                haptic: true,
+                                onTap: () => _quoteFromWorkbenchAndReturn(
+                                  '目标「${g.title}」（状态：${g.statusLabel}）${g.blockedReasonMessage?.isNotEmpty == true ? '：${g.blockedReasonMessage}' : ''}',
+                                  sourceLabel: '长期目标',
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                                  child: Text(
+                                    '引用到对话',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: t.primary,
+                                    ),
+                                  ),
+                                ),
+                              ),
                           ] else
                             Text(
                               '已完成目标',
@@ -3058,16 +3301,41 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                 ),
                               ),
                               const SizedBox(height: 12),
-                              GrassBagSecondaryGlassButton(
-                                label: '复制思考全文',
-                                icon: CupertinoIcons.doc_on_doc,
-                                tier: state.glassTier,
-                                insideGlass: true,
-                                onTap: () {
-                                  Clipboard.setData(ClipboardData(text: fullText));
-                                  ref.read(appProvider.notifier).showToast('已复制思考内容', tone: ToastTone.ok);
-                                  Navigator.of(sheetCtx).pop();
-                                },
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: GrassBagSecondaryGlassButton(
+                                      label: '引用到对话',
+                                      icon: CupertinoIcons.quote_bubble,
+                                      tier: state.glassTier,
+                                      insideGlass: true,
+                                      accentForeground: true,
+                                      onTap: () {
+                                        Navigator.of(sheetCtx).pop();
+                                        _quoteFromWorkbenchAndReturn(
+                                          fullText,
+                                          sourceLabel: '思考过程',
+                                        );
+                                      },
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: GrassBagSecondaryGlassButton(
+                                      label: '复制思考全文',
+                                      icon: CupertinoIcons.doc_on_doc,
+                                      tier: state.glassTier,
+                                      insideGlass: true,
+                                      onTap: () {
+                                        Clipboard.setData(ClipboardData(text: fullText));
+                                        ref
+                                            .read(appProvider.notifier)
+                                            .showToast('已复制思考内容', tone: ToastTone.ok);
+                                        Navigator.of(sheetCtx).pop();
+                                      },
+                                    ),
+                                  ),
+                                ],
                               ),
                             ],
                           );
@@ -3212,19 +3480,48 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                   ),
                                   if (combinedCopy.isNotEmpty) ...[
                                     const SizedBox(height: 12),
-                                    GrassBagSecondaryGlassButton(
-                                      label: '复制执行详情',
-                                      icon: CupertinoIcons.doc_on_doc,
-                                      tier: state.glassTier,
-                                      insideGlass: true,
-                                      onTap: () {
-                                        Clipboard.setData(ClipboardData(text: combinedCopy));
-                                        ref.read(appProvider.notifier).showToast(
-                                              '已复制步骤详情',
-                                              tone: ToastTone.ok,
-                                            );
-                                        Navigator.of(sheetCtx).pop();
-                                      },
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: GrassBagSecondaryGlassButton(
+                                            label: '引用到对话',
+                                            icon: CupertinoIcons.quote_bubble,
+                                            tier: state.glassTier,
+                                            insideGlass: true,
+                                            accentForeground: true,
+                                            onTap: () {
+                                              final lines = effectiveText.isNotEmpty
+                                                  ? effectiveText.split('\n')
+                                                  : combinedCopy.split('\n');
+                                              final tail = lines.length > 40
+                                                  ? lines.sublist(lines.length - 40).join('\n')
+                                                  : lines.join('\n');
+                                              Navigator.of(sheetCtx).pop();
+                                              _quoteFromWorkbenchAndReturn(
+                                                '```text\n$tail\n```',
+                                                sourceLabel: step.title,
+                                              );
+                                            },
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          child: GrassBagSecondaryGlassButton(
+                                            label: '复制执行详情',
+                                            icon: CupertinoIcons.doc_on_doc,
+                                            tier: state.glassTier,
+                                            insideGlass: true,
+                                            onTap: () {
+                                              Clipboard.setData(ClipboardData(text: combinedCopy));
+                                              ref.read(appProvider.notifier).showToast(
+                                                    '已复制步骤详情',
+                                                    tone: ToastTone.ok,
+                                                  );
+                                              Navigator.of(sheetCtx).pop();
+                                            },
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ],
                                 ],
@@ -3241,6 +3538,83 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
         ],
 
         // 6. Session Environment & Quick Actions
+        if (state.sessionAllowedCommandPrefixes.isNotEmpty) ...[
+          GrassBagGroupedSection(
+            header: '本会话已自动放行命令前缀',
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final prefix in state.sessionAllowedCommandPrefixes)
+                          GrassBagFresnelGlassSurface(
+                            isPill: true,
+                            innerWell: true,
+                            tintColor: t.okSoft,
+                            padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  CupertinoIcons.chevron_left_slash_chevron_right,
+                                  size: 12,
+                                  color: t.ok,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  prefix,
+                                  style: TextStyle(
+                                    fontFamily: 'monospace',
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.text,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                GrassBagSpringTap(
+                                  haptic: true,
+                                  onTap: () => ctrl.revokeAllowedCommandPrefix(prefix),
+                                  child: Icon(
+                                    CupertinoIcons.xmark_circle_fill,
+                                    size: 15,
+                                    color: t.text3,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                    if (state.sessionAllowedCommandPrefixes.length >= 2) ...[
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: GrassBagSpringTap(
+                          haptic: true,
+                          onTap: ctrl.clearAllowedCommandPrefixesForActiveSession,
+                          child: Text(
+                            '全部收回',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: t.err,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
         GrassBagGroupedSection(
           header: '会话环境与快捷入口',
           children: [
@@ -3520,10 +3894,12 @@ class _WorkbenchTelemetryCard extends ConsumerWidget {
   const _WorkbenchTelemetryCard({
     required this.isTimelineTab,
     required this.onOpenTimeline,
+    this.onOpenDiffs,
   });
 
   final bool isTimelineTab;
   final VoidCallback onOpenTimeline;
+  final VoidCallback? onOpenDiffs;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -3670,9 +4046,32 @@ class _WorkbenchTelemetryCard extends ConsumerWidget {
             const SizedBox(height: 8),
             Row(
               children: [
+                if (onOpenDiffs != null) ...[
+                  GrassBagSpringTap(
+                    haptic: true,
+                    enablePointerGlow: false,
+                    onTap: onOpenDiffs!,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      child: Text(
+                        '改动 ${slice.diffsLen}',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: slice.diffsLen > 0 ? FontWeight.w600 : FontWeight.w400,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: slice.diffsLen > 0 ? t.primary : t.text3,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Text(
+                    ' · ',
+                    style: TextStyle(fontSize: 11, color: t.text3),
+                  ),
+                ],
                 Expanded(
                   child: Text(
-                    '改动 ${slice.diffsLen} · 步骤 $totalSteps · 轮次 ${tel.turnsCount > 0 ? tel.turnsCount : slice.turnsLen}',
+                    '${onOpenDiffs == null ? '改动 ${slice.diffsLen} · ' : ''}步骤 $totalSteps · 轮次 ${tel.turnsCount > 0 ? tel.turnsCount : slice.turnsLen}',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -4240,22 +4639,29 @@ class _AddGoalSheetBodyState extends ConsumerState<_AddGoalSheetBody> {
 }
 
 class _SubagentPromptSheetBody extends ConsumerStatefulWidget {
-  const _SubagentPromptSheetBody({required this.sub});
+  const _SubagentPromptSheetBody({
+    required this.sub,
+    this.controller,
+  });
 
   final SubagentItem sub;
+  final TextEditingController? controller;
 
   @override
   ConsumerState<_SubagentPromptSheetBody> createState() => _SubagentPromptSheetBodyState();
 }
 
 class _SubagentPromptSheetBodyState extends ConsumerState<_SubagentPromptSheetBody> {
-  final TextEditingController _textCtrl = TextEditingController();
+  late final TextEditingController _ownCtrl = TextEditingController();
+  TextEditingController get _textCtrl => widget.controller ?? _ownCtrl;
   bool _sending = false;
   String? _err;
 
   @override
   void dispose() {
-    _textCtrl.dispose();
+    if (widget.controller == null) {
+      _ownCtrl.dispose();
+    }
     super.dispose();
   }
 
@@ -4273,6 +4679,7 @@ class _SubagentPromptSheetBodyState extends ConsumerState<_SubagentPromptSheetBo
     final ok = await ref.read(appProvider.notifier).promptSubagent(widget.sub.id, msg);
     if (!mounted) return;
     if (ok) {
+      _textCtrl.clear();
       Navigator.of(context).pop();
     } else {
       setState(() {

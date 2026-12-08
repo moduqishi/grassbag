@@ -285,7 +285,7 @@ export class GatewayAdapter {
       const schemaType = only.schema?.type;
       const isObj = schemaType === 'object' || (Array.isArray(schemaType) && schemaType.includes('object')) ||
         Boolean(only.schema?.properties) || Boolean(only.schema?.anyOf) || Boolean(only.schema?.oneOf);
-      if (isObj || only.wire === 'request' || only.wire === '_request' || only.wire === 'input') {
+      if (isObj || only.wire === 'request' || only.wire === '_request' || only.wire === 'input' || only.wire === 'patch') {
         return { [only.wire]: clean };
       }
       const keys = Object.keys(clean);

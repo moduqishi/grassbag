@@ -373,7 +373,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
         ? body.cwd.trim()
         : (typeof body.workspaceId === 'string' && body.workspaceId.startsWith('/') ? body.workspaceId.trim() : '');
       if (targetDir && body.autoCreateWorkspace !== false) {
-        const ws = await ensureExplicitWorkspaceForPath(ctx, gateway, targetDir, { peer });
+        const ws = await ensureExplicitWorkspaceForPath(ctx, gateway, targetDir, { peer }).catch(() => null);
         if (ws?.workspaceId) {
           resolvedWorkspaceId = ws.workspaceId;
         }
@@ -386,9 +386,10 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       createArgs.cwd = body.cwd.trim();
     }
     if (typeof body.sessionId === 'string' && body.sessionId) createArgs.sessionId = body.sessionId;
-    const preset = body.agentPreset ?? body.presetId;
-    if (typeof preset === 'string' && preset) {
-      createArgs.agentPreset = preset;
+    const rawPreset = body.agentPreset ?? body.presetId;
+    const cleanPreset = typeof rawPreset === 'string' ? rawPreset.trim() : '';
+    if (cleanPreset && cleanPreset !== 'default') {
+      createArgs.agentPreset = cleanPreset;
     }
     // Always wait once for DSH's root loader + local/bundled presets before `session/create`:
     // 1. Even when `agentPreset` is omitted, `selectedDefault` may be a local preset (e.g. `lcs`).
@@ -397,9 +398,72 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     const { ensurePresetsReady } = await loadPresetManager();
     await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
 
-    const created = await gateway.call('session/create', createArgs, { peer });
-    const createdId = created?.sessionId ?? created?.id;
     const warnings = [];
+    const isPresetCreateError = (err) => {
+      const code = String(err?.details?.upstreamCode || err?.code || '');
+      const msg = String(err?.message || err || '');
+      return /agent-preset\/(not-found|invalid|broken)|unknown agent preset|preset .* not found/i.test(`${code} ${msg}`);
+    };
+    const isWorkspaceCreateError = (err) => {
+      const code = String(err?.details?.upstreamCode || err?.code || '');
+      const msg = String(err?.message || err || '');
+      return /workspace\/(not-found|invalid)|ENOENT|EACCES|EROFS|EPERM|not a directory|directory .* does not exist/i.test(`${code} ${msg}`);
+    };
+    const resolveFallbackLivePreset = async (rejectedPreset) => {
+      if (!gateway.has('agentPresets/list')) return 'standard';
+      const rawRoster = await gateway.call('agentPresets/list', {}, { peer }).catch(() => null);
+      const list = Array.isArray(rawRoster)
+        ? rawRoster
+        : (Array.isArray(rawRoster?.presets) ? rawRoster.presets : (Array.isArray(rawRoster?.items) ? rawRoster.items : []));
+      const liveIds = list
+        .filter((item) => item && !item.broken && typeof (item.id ?? item.agentPreset) === 'string')
+        .map((item) => String(item.id ?? item.agentPreset).trim())
+        .filter((id) => id && id !== rejectedPreset);
+      if (liveIds.includes('standard')) return 'standard';
+      if (liveIds.includes('minimal')) return 'minimal';
+      return liveIds[0] || null;
+    };
+
+    let attemptArgs = { ...createArgs };
+    let created;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        created = await gateway.call('session/create', attemptArgs, { peer });
+        break;
+      } catch (err) {
+        if (attempt < 2 && (attemptArgs.workspaceId || attemptArgs.cwd) && isWorkspaceCreateError(err)) {
+          warnings.push({
+            step: 'workspace',
+            message: String(err?.message || err || 'workspace unavailable; fell back to host default workspace'),
+          });
+          const nextArgs = { ...attemptArgs };
+          delete nextArgs.workspaceId;
+          delete nextArgs.cwd;
+          resolvedWorkspaceId = null;
+          attemptArgs = nextArgs;
+          continue;
+        }
+        if (attempt < 2 && isPresetCreateError(err)) {
+          const failedPreset = attemptArgs.agentPreset || '';
+          const fallbackPreset = await resolveFallbackLivePreset(failedPreset);
+          warnings.push({
+            step: 'preset',
+            message: String(err?.message || err || 'agent preset unavailable; fell back to live preset'),
+            ...(fallbackPreset ? { fallback: fallbackPreset } : {}),
+          });
+          const nextArgs = { ...attemptArgs };
+          if (fallbackPreset && fallbackPreset !== failedPreset) {
+            nextArgs.agentPreset = fallbackPreset;
+          } else {
+            delete nextArgs.agentPreset;
+          }
+          attemptArgs = nextArgs;
+          continue;
+        }
+        throw err;
+      }
+    }
+    const createdId = created?.sessionId ?? created?.id;
     if (createdId) {
       const postOps = [];
       if (typeof body.title === 'string' && body.title.trim() && gateway.has('session/rename')) {
@@ -424,17 +488,80 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
         }
       }
       if (typeof body.model === 'string' && body.model.trim() && typeof body.provider === 'string' && body.provider.trim() && gateway.has('session/selectModel')) {
+        const requestedProvider = body.provider.trim();
+        const requestedModel = body.model.trim();
+        const requestedEffort = typeof body.reasoningEffort === 'string' && body.reasoningEffort.trim()
+          ? body.reasoningEffort.trim()
+          : '';
         postOps.push(
-          gateway.call('session/selectModel', {
-            sessionId: createdId,
-            provider: body.provider.trim(),
-            model: body.model.trim(),
-            ...(typeof body.reasoningEffort === 'string' && body.reasoningEffort.trim()
-              ? { reasoningEffort: body.reasoningEffort.trim() }
-              : {}),
-          }, { peer }).catch((err) => {
-            warnings.push({ step: 'model', message: String(err?.message || err || 'model selection failed') });
-          }),
+          (async () => {
+            try {
+              await gateway.call('session/selectModel', {
+                sessionId: createdId,
+                provider: requestedProvider,
+                model: requestedModel,
+                ...(requestedEffort ? { reasoningEffort: requestedEffort } : {}),
+              }, { peer });
+              return;
+            } catch (firstErr) {
+              if (requestedEffort) {
+                try {
+                  await gateway.call('session/selectModel', {
+                    sessionId: createdId,
+                    provider: requestedProvider,
+                    model: requestedModel,
+                  }, { peer });
+                  return;
+                } catch {
+                  // Fall through to catalog routable-model recovery.
+                }
+              }
+              if (gateway.has('session/modelCatalog')) {
+                const catalog = await gateway.call('session/modelCatalog', {}, { peer }).catch(() => null);
+                const routable = new Set(Array.isArray(catalog?.routableProviders) ? catalog.routableProviders : []);
+                const groups = Array.isArray(catalog?.groups) ? catalog.groups : [];
+                const isGroupRoutable = (gid) => routable.size === 0 || routable.has(gid);
+                let fallbackSel = null;
+                for (const g of groups) {
+                  if (!g || !isGroupRoutable(g.id) || !Array.isArray(g.models)) continue;
+                  const sameModel = g.models.find((m) => m?.id === requestedModel);
+                  if (sameModel) {
+                    fallbackSel = { provider: g.id, model: sameModel.id };
+                    break;
+                  }
+                }
+                if (!fallbackSel && catalog?.default?.provider && catalog?.default?.model && isGroupRoutable(catalog.default.provider)) {
+                  fallbackSel = { provider: catalog.default.provider, model: catalog.default.model };
+                }
+                if (!fallbackSel) {
+                  for (const g of groups) {
+                    if (g && isGroupRoutable(g.id) && Array.isArray(g.models) && g.models.length > 0 && g.models[0]?.id) {
+                      fallbackSel = { provider: g.id, model: g.models[0].id };
+                      break;
+                    }
+                  }
+                }
+                if (fallbackSel && (fallbackSel.provider !== requestedProvider || fallbackSel.model !== requestedModel)) {
+                  try {
+                    await gateway.call('session/selectModel', {
+                      sessionId: createdId,
+                      provider: fallbackSel.provider,
+                      model: fallbackSel.model,
+                    }, { peer });
+                    warnings.push({
+                      step: 'model',
+                      fallback: `${fallbackSel.provider}/${fallbackSel.model}`,
+                      message: `requested ${requestedProvider}/${requestedModel} unavailable; fell back to ${fallbackSel.provider}/${fallbackSel.model}`,
+                    });
+                    return;
+                  } catch {
+                    // Record original error below.
+                  }
+                }
+              }
+              warnings.push({ step: 'model', message: String(firstErr?.message || firstErr || 'model selection failed') });
+            }
+          })(),
         );
       }
       if (postOps.length > 0) {
@@ -581,13 +708,18 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
   }, { domain: 'chat' });
 
   // Lazy full tool output expansion (auto-rehydrates from session/page on cache miss)
-  router.get('/sessions/:id/tools/:callId', async (_req, res, { params, peer }) => {
+  router.get('/sessions/:id/tools/:callId', async (_req, res, { params, searchParams, peer }) => {
     let cached = normalizer.getToolOutput(params.id, params.callId);
     if (!cached && gateway.has('session/page')) {
       const isModernPage = usesAddressEnvelope(gateway, 'session/page');
+      const rawBefore = searchParams.get('beforeSeq') || searchParams.get('cursor');
+      const beforeNum = rawBefore ? Number(rawBefore) : NaN;
+      const cursorOpt = Number.isFinite(beforeNum) && beforeNum > 0
+        ? (isModernPage ? { cursor: String(Math.trunc(beforeNum) + 5) } : { beforeSeq: Math.trunc(beforeNum) + 5 })
+        : {};
       const args = isModernPage
-        ? { address: { kind: 'session', sessionId: params.id }, maxMessages: 200 }
-        : { sessionId: params.id, limit: 200 };
+        ? { address: { kind: 'session', sessionId: params.id }, maxMessages: 240, ...cursorOpt }
+        : { sessionId: params.id, limit: 240, ...cursorOpt };
       const page = await gateway.call('session/page', args, { peer }).catch(() => null);
       const rawEvents = Array.isArray(page)
         ? page
@@ -785,10 +917,13 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
 
   router.post('/sessions/:id/fork', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req);
+    const forkDesc = gateway.typert?.local?.get?.('session/fork');
+    const forkProps = forkDesc?.parameters?.[0]?.codec?.jsonSchema?.properties;
+    const supportsAllowMigration = Boolean(forkProps && Object.hasOwn(forkProps, 'allowMigration'));
     const forkArgs = {
       sessionId: params.id,
       ...(typeof body.atSeq === 'number' && Number.isFinite(body.atSeq) ? { atSeq: body.atSeq } : {}),
-      ...(body.allowMigration !== undefined ? { allowMigration: Boolean(body.allowMigration) } : {}),
+      ...(supportsAllowMigration && body.allowMigration !== undefined ? { allowMigration: Boolean(body.allowMigration) } : {}),
     };
     const result = await gateway.call('session/fork', forkArgs, { peer });
     const forkedId = result?.sessionId ?? result?.id;
@@ -803,9 +938,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     const rawLine = String(body.line ?? body.command ?? '').trim();
     const normalizedLine = rawLine && !rawLine.startsWith('/') ? `/${rawLine}` : rawLine;
     const result = await gateway.call('commands/execute', {
-      ...body,
       agentId: params.id,
-      sessionId: params.id,
       line: normalizedLine,
       submittedAttachments: Array.isArray(body.submittedAttachments) ? body.submittedAttachments : [],
     }, { peer });

@@ -57,9 +57,10 @@ ParsedFileAnchor parseFilePathAnchor(String raw) {
     }
   }
 
-  // Colon style: foo.dart:12:5 or foo.dart:12-34 (avoid stripping Windows drive `C:\`).
+  // Colon style: foo.dart:12:5, foo.dart:12-34, or foo.dart:L10-L25 (avoid stripping Windows drive `C:\`).
   if (startLine == null) {
-    final colonMatch = RegExp(r':(\d+)(?:-(\d+)|:\d+)?$').firstMatch(s);
+    final colonMatch =
+        RegExp(r':L?(\d+)(?:\s*-\s*L?(\d+)|:\d+)?$', caseSensitive: false).firstMatch(s);
     if (colonMatch != null && colonMatch.start > 1) {
       startLine = int.tryParse(colonMatch.group(1) ?? '');
       endLine = int.tryParse(colonMatch.group(2) ?? '') ?? startLine;
@@ -73,6 +74,64 @@ ParsedFileAnchor parseFilePathAnchor(String raw) {
     endLine = tmp;
   }
   return ParsedFileAnchor(path: s, startLine: startLine, endLine: endLine);
+}
+
+final RegExp _fenceAttrPathRe = RegExp(
+  r'''(?:title|file|filename|filepath|path)\s*=\s*["']([^"'\n]+)["']''',
+  caseSensitive: false,
+);
+final RegExp _firstLineFileCommentRe = RegExp(
+  r'''^(?://|#|--|/\*|<!--)\s*(?:file|filepath|filename|path)\s*:\s*([^\s*>\n]+?)(?:\s*(?:\*/|-->))?\s*$''',
+  caseSensitive: false,
+);
+
+/// Extracts `(lang, filePath)` from a Markdown code fence info string (`dart:lib/main.dart`,
+/// `ts title="src/app.ts"`, `python scripts/build.py`) or an optional line-1 `// filepath: ...` comment.
+({String lang, String? filePath}) splitFenceInfoAndFilePath(String rawInfo, [String code = '']) {
+  final trimmed = rawInfo.trim();
+  String lang = '';
+  String? filePath;
+
+  if (trimmed.isNotEmpty) {
+    final attrMatch = _fenceAttrPathRe.firstMatch(trimmed);
+    if (attrMatch != null) {
+      filePath = attrMatch.group(1)?.trim();
+    }
+    final firstWhitespace = trimmed.indexOf(RegExp(r'\s'));
+    final head = firstWhitespace >= 0 ? trimmed.substring(0, firstWhitespace) : trimmed;
+    final colonIdx = head.indexOf(':');
+    if (colonIdx > 0 && colonIdx < head.length - 1) {
+      lang = head.substring(0, colonIdx).trim();
+      filePath ??= head.substring(colonIdx + 1).trim();
+    } else if (head.contains('/') || head.contains('.')) {
+      // Bare filename fence like ```lib/main.dart or ```Dockerfile
+      filePath ??= head;
+      final dot = head.lastIndexOf('.');
+      lang = (dot > 0 && dot < head.length - 1) ? head.substring(dot + 1).trim() : head;
+    } else {
+      lang = head;
+      if (filePath == null && firstWhitespace >= 0) {
+        final rest = trimmed.substring(firstWhitespace + 1).trim();
+        if (!rest.contains('=') &&
+            !rest.contains(' ') &&
+            (rest.contains('/') || rest.contains('.'))) {
+          filePath = rest;
+        }
+      }
+    }
+  }
+
+  if ((filePath == null || filePath.isEmpty) && code.isNotEmpty) {
+    final nl = code.indexOf('\n');
+    final firstLine = (nl >= 0 ? code.substring(0, nl) : code).trim();
+    final cm = _firstLineFileCommentRe.firstMatch(firstLine);
+    if (cm != null) {
+      filePath = cm.group(1)?.trim();
+    }
+  }
+
+  final cleanPath = (filePath != null && filePath.isNotEmpty) ? filePath : null;
+  return (lang: lang, filePath: cleanPath);
 }
 
 String _extractLowerExt(String nameOrPath) {

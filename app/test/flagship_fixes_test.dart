@@ -465,22 +465,22 @@ void main() {
           final sheet = GrassBagGlassConfig.sheetSettings(tok, GrassBagGlassTier.liquid);
           final prism = GrassBagGlassConfig.prismLensSettings(tok, GrassBagGlassTier.liquid);
           expect(surf.lensModel, GlassLensModel.paraxial);
-          expect(surf.saturation, inInclusiveRange(1.05, 1.25));
-          expect(surf.thickness, inInclusiveRange(15.0, 24.0));
-          expect(surf.refractiveIndex, inInclusiveRange(1.16, 1.28));
-          expect(surf.chromaticAberration, 0.0); // Zero RGB triple-ghosting at default strength!
-          expect(surf.blur, inInclusiveRange(3.0, 5.5));
-          expect(surf.frost, 0.0);
-          expect(surf.glassColor.a, lessThanOrEqualTo(brightness == Brightness.dark ? 0.40 : 0.28));
-          expect(elev.frost, greaterThanOrEqualTo(10.0));
-          expect(elev.blur, greaterThanOrEqualTo(8.5));
-          expect(elev.frostClamp, 0.0);
+          expect(surf.saturation, greaterThanOrEqualTo(1.40));
+          expect(surf.thickness, inInclusiveRange(26.0, 36.0));
+          expect(surf.refractiveIndex, inInclusiveRange(1.20, 1.32));
+          expect(surf.chromaticAberration, greaterThan(0.01));
+          expect(surf.blur, lessThanOrEqualTo(1.5));
+          expect(surf.frost, lessThanOrEqualTo(10.0));
+          expect(surf.glassColor.a, lessThanOrEqualTo(brightness == Brightness.dark ? 0.20 : 0.32));
+          expect(elev.frost, greaterThanOrEqualTo(12.0));
+          expect(elev.blur, lessThanOrEqualTo(1.5));
+          expect(elev.frostClamp, closeTo(brightness == Brightness.dark ? -0.45 : 0.40, 0.01));
           expect(elev.glassColor.a, greaterThan(surf.glassColor.a));
-          expect(sheet.blur, greaterThanOrEqualTo(12.0));
-          expect(sheet.frost, greaterThanOrEqualTo(12.0));
-          expect(sheet.frostClamp, 0.0);
-          expect(sheet.thickness, inInclusiveRange(18.0, 26.0));
-          expect(sheet.glassColor.a, greaterThanOrEqualTo(0.72));
+          expect(sheet.blur, lessThanOrEqualTo(2.0));
+          expect(sheet.frost, greaterThanOrEqualTo(14.0));
+          expect(sheet.frostClamp, closeTo(brightness == Brightness.dark ? -0.45 : 0.40, 0.01));
+          expect(sheet.thickness, inInclusiveRange(28.0, 38.0));
+          expect(sheet.glassColor.a, greaterThanOrEqualTo(0.52));
           expect(prism.blur, lessThanOrEqualTo(2.5));
           expect(prism.refractiveIndex, greaterThanOrEqualTo(1.20));
         }

@@ -571,40 +571,39 @@ void main() {
   });
 
   group('Liquid Glass Optics & Deep UX Polish Regression Suite', () {
-    test('Zero-ghosting Liquid Glass invariants prevent sharp-text bleed & sibling pill melting', () {
+    test('Kyant + iOS 27 Liquid Glass invariants preserve sharp bevel refraction & non-melting sibling pills', () {
       for (final brightness in [Brightness.light, Brightness.dark]) {
         final tokens = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
 
-        // Floating nav chrome: crisp bokeh, zero default CA ghosting, calm thickness
         final nav = GrassBagGlassConfig.navBarSettings(
           tokens,
           GrassBagGlassTier.liquid,
           opticalStrength: 0.5,
         );
-        expect(nav.blur, inInclusiveRange(5.0, 7.0));
-        expect(nav.chromaticAberration, 0.0);
-        expect(nav.frostClamp, 0.0);
-        expect(nav.refractiveIndex, greaterThanOrEqualTo(1.19));
+        expect(nav.blur, lessThanOrEqualTo(1.5));
+        expect(nav.thickness, greaterThanOrEqualTo(28.0));
+        expect(nav.chromaticAberration, greaterThan(0.01));
+        expect(nav.frostClamp, closeTo(tokens.isDark ? -0.45 : 0.40, 0.01));
+        expect(nav.refractiveIndex, greaterThanOrEqualTo(1.24));
 
-        // Elevated chrome & sheets: real smooth blur + frost, zero frostClamp slab clipping
         final elevated = GrassBagGlassConfig.surfaceSettings(
           tokens,
           GrassBagGlassTier.liquid,
           elevated: true,
           opticalStrength: 0.5,
         );
-        expect(elevated.blur, greaterThanOrEqualTo(9.0));
+        expect(elevated.blur, lessThanOrEqualTo(1.5));
         expect(elevated.frost, greaterThanOrEqualTo(12.0));
-        expect(elevated.frostClamp, 0.0);
+        expect(elevated.frostClamp, closeTo(tokens.isDark ? -0.45 : 0.40, 0.01));
 
         final sheet = GrassBagGlassConfig.sheetSettings(
           tokens,
           GrassBagGlassTier.liquid,
           opticalStrength: 0.5,
         );
-        expect(sheet.blur, greaterThanOrEqualTo(13.0));
+        expect(sheet.blur, lessThanOrEqualTo(2.0));
         expect(sheet.frost, greaterThanOrEqualTo(14.0));
-        expect(sheet.frostClamp, 0.0);
+        expect(sheet.frostClamp, closeTo(tokens.isDark ? -0.45 : 0.40, 0.01));
       }
 
       // Default shared glass bar keeps blendAmount == 0.0 so adjacent 8–10dp pills stay razor-crisp
@@ -668,7 +667,7 @@ void main() {
         // Workspace capsule must tightly hug its content instead of stretching across the 360dp phone!
         final wsPill = find.ancestor(
           of: find.textContaining('在「demo」中'),
-          matching: find.byType(GrassBagFresnelGlassSurface),
+          matching: find.byType(GrassBagGlassPillButton),
         );
         expect(wsPill, findsOneWidget);
         final wsRect = tester.getRect(wsPill);

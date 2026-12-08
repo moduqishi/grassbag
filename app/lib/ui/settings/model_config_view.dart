@@ -1625,6 +1625,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
   bool _userEditedNewModelParams = false;
   List<Map<String, dynamic>> _discoveredPool = const [];
   final Set<String> _selectedDiscoveredIds = <String>{};
+  bool _userTouchedDiscoveredSelection = false;
+  bool _setAsDefaultAfterSave = false;
 
   late String _protocol;
   late final String _generatedFallbackId;
@@ -2336,12 +2338,18 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         return;
       }
     }
-    // Never auto-commit _discoveredPool on Save — built-in providers must not silently override
-    // DSH's built-in catalog with arbitrary models merely because the user tested connectivity!
+    final isCustomProvider = widget.isCustomNew || !_isBuiltinProvider(pid);
+    // Auto-commit user-selected (or custom-provider discovered) models on Save so users who
+    // pulled models on a custom relay and clicked Save directly never hit an empty-models error,
+    // while built-in providers remain untouched unless the user explicitly toggled discovered pills!
+    if (_selectedDiscoveredIds.isNotEmpty &&
+        widget.settingsNs == 'llm-pi-ai' &&
+        (isCustomProvider || _userTouchedDiscoveredSelection)) {
+      _commitSelectedDiscoveredModels(all: false);
+    }
     if (_showAddModel && _newModelIdCtrl.text.trim().isNotEmpty) {
       if (!_addCustomModel()) return;
     }
-    final isCustomProvider = widget.isCustomNew || !_isBuiltinProvider(pid);
     if (isCustomProvider && widget.settingsNs == 'llm-pi-ai' && _models.isEmpty) {
       setState(() {
         _showAddModel = true;
@@ -2382,6 +2390,32 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
     }
 
     if (!mounted || err != null) return;
+    if (_setAsDefaultAfterSave) {
+      final updatedGroups = ref.read(appProvider).modelGroups;
+      final group = updatedGroups.where((g) => g.id == pid).firstOrNull;
+      final firstEntry = group != null && group.models.isNotEmpty ? group.models.first : null;
+      if (firstEntry != null) {
+        await ref.read(appProvider.notifier).setModel(
+              firstEntry.name,
+              firstEntry.shortLabel,
+              provider: pid,
+              modelId: firstEntry.id,
+              effortId: firstEntry.defaultEffort,
+            );
+      } else if (_models.isNotEmpty) {
+        final firstId = (_models.first['id'] ?? '').toString().trim();
+        final firstName = (_models.first['name'] ?? firstId).toString().trim();
+        if (firstId.isNotEmpty) {
+          await ref.read(appProvider.notifier).setModel(
+                firstName.isNotEmpty ? firstName : firstId,
+                firstName.isNotEmpty ? firstName : firstId,
+                provider: pid,
+                modelId: firstId,
+              );
+        }
+      }
+    }
+    if (!mounted) return;
     widget.dirtyNotifier?.value = false;
     if (mounted) Navigator.of(context).pop();
   }
@@ -3225,12 +3259,16 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                                     _FilterPill(
                                       label: dm['id']?.toString() ?? '',
                                       active: _selectedDiscoveredIds.contains(dm['id']?.toString()),
-                                      onTap: () => setState(() {
-                                        final id = dm['id']?.toString() ?? '';
-                                        if (!_selectedDiscoveredIds.add(id)) {
-                                          _selectedDiscoveredIds.remove(id);
-                                        }
-                                      }),
+                                      onTap: () {
+                                        setState(() {
+                                          _userTouchedDiscoveredSelection = true;
+                                          final id = dm['id']?.toString() ?? '';
+                                          if (!_selectedDiscoveredIds.add(id)) {
+                                            _selectedDiscoveredIds.remove(id);
+                                          }
+                                        });
+                                        _markDirty();
+                                      },
                                     ),
                                 ],
                               ),
@@ -3507,6 +3545,36 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
           ),
           const SizedBox(height: 10),
         ],
+        if (widget.settingsNs == 'llm-pi-ai')
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: GrassBagFresnelGlassSurface(
+              borderRadius: 14,
+              innerWell: true,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  Icon(CupertinoIcons.sparkles, size: 14.5, color: t.primary),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '保存后设为当前默认模型',
+                      style: TextStyle(
+                        fontSize: 12.8,
+                        fontWeight: FontWeight.w500,
+                        color: t.text,
+                      ),
+                    ),
+                  ),
+                  GrassBagGlassSwitch(
+                    value: _setAsDefaultAfterSave,
+                    tier: tier,
+                    onChanged: (v) => setState(() => _setAsDefaultAfterSave = v),
+                  ),
+                ],
+              ),
+            ),
+          ),
         Row(
           children: [
             if (alreadyHasKey && existingCred != null && existingCred.envRef.isNotEmpty) ...[

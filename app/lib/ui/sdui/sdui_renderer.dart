@@ -5,9 +5,11 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../services/native_bridge.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
+import '../web/web_embed.dart';
 import 'schemastery_form.dart';
 
 typedef SduiActionCallback = FutureOr<String?> Function(String actionId, Map<String, dynamic>? payload);
@@ -251,7 +253,17 @@ class SduiNodeRenderer extends StatelessWidget {
                 baseline: TextBaseline.alphabetic,
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
-                  onTap: () {
+                  onTap: () async {
+                    var opened = openUrlInNewTab(rawUrl);
+                    if (!opened && GrassBagNativeBridge.instance.isAndroidNative) {
+                      opened = await GrassBagNativeBridge.instance.openExternalUrl(rawUrl);
+                    }
+                    if (!opened) {
+                      await Clipboard.setData(ClipboardData(text: rawUrl));
+                      onCopied?.call('已复制链接：$rawUrl');
+                    }
+                  },
+                  onLongPress: () {
                     Clipboard.setData(ClipboardData(text: rawUrl));
                     onCopied?.call('已复制链接：$rawUrl');
                   },

@@ -1422,15 +1422,27 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
 
   router.post('/subagents/:id/interrupt', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req);
-    const ep = gateway.has('subagents/interruptByUser')
-      ? 'subagents/interruptByUser'
-      : 'subagents/interruptByParent';
-    const result = await gateway.call(ep, {
-      childSessionId: params.id,
-      subagentId: params.id,
-      ...(body.parentSessionId ? { parentSessionId: String(body.parentSessionId) } : {}),
-      mode: body.mode || 'continuable',
-    }, { peer });
+    let result;
+    if (gateway.has('subagents/interruptByUser')) {
+      result = await gateway.call('subagents/interruptByUser', {
+        childSessionId: params.id,
+      }, { peer });
+    } else if (body.parentSessionId && gateway.has('subagents/interruptByParent')) {
+      result = await gateway.call('subagents/interruptByParent', {
+        childSessionId: params.id,
+        parentSessionId: String(body.parentSessionId),
+        mode: body.mode || 'continuable',
+      }, { peer }).catch(async () => {
+        if (gateway.has('session/cancel')) {
+          return gateway.call('session/cancel', { sessionId: params.id }, { peer });
+        }
+        throw new GbridgeError(501, 'gbridge/endpoint_unsupported', 'subagent interrupt failed');
+      });
+    } else if (gateway.has('session/cancel')) {
+      result = await gateway.call('session/cancel', { sessionId: params.id }, { peer });
+    } else {
+      throw new GbridgeError(501, 'gbridge/endpoint_unsupported', 'host DSH does not expose subagent interrupt');
+    }
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'subagents' });
 

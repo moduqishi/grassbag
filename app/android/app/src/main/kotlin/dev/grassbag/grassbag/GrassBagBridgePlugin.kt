@@ -1,12 +1,16 @@
 package dev.grassbag.grassbag
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -15,7 +19,10 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.drawable.ColorDrawable
 import android.graphics.pdf.PdfRenderer
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.ExifInterface
+import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -31,11 +38,19 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import android.util.Log
+import android.view.DragEvent
+import android.view.View
 import android.webkit.CookieManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -56,7 +71,10 @@ import java.net.NetworkInterface
 import java.net.Proxy
 import java.net.Socket
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 
@@ -122,6 +140,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private var pendingNotificationPayload: Map<String, String>? = null
     @Volatile
     private var pendingPairLinkUri: String? = null
+    private val pendingSharedPayloads = ArrayList<Map<String, Any?>>()
     @Volatile
     private var cachedVersionInfo: Map<String, Any>? = null
     @Volatile
@@ -129,6 +148,20 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     @Volatile
     private var lastObservedNetworkHandle: Long? = null
     private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    @Volatile
+    private var activeWavRecording = false
+    private var wavRecordThread: Thread? = null
+    private var wavBufferStream: ByteArrayOutputStream? = null
+    private var ttsEngine: TextToSpeech? = null
+    @Volatile
+    private var ttsReady = false
+    private var pendingTtsSpeech: Pair<String, String>? = null
+    @Volatile
+    private var currentTtsUtteranceId: String? = null
+    private var windowDragListenerAttached = false
+    private var powerSaveReceiver: BroadcastReceiver? = null
+    private var thermalListenerObj: Any? = null
     private val runtimeListener: (String, Map<String, Any?>) -> Unit = { type, payload ->
         sendEvent(type, payload)
     }
@@ -244,9 +277,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         synchronized(lifecycleLock) {
             detached = false
         }
+        activePlugin = this
         GrassBagAccessibilityService.addStateListener(a11yStateListener)
         SafetyGate.addEmergencyStopListener(emergencyStopListener)
         SafetyGate.addPauseListener(pauseStateListener)
+        registerPowerThermalMonitors()
+        registerWindowDragAndDropListener()
         bgPool.execute {
             try {
                 val rt = RuntimeController.getInstance(activity.applicationContext, vault)
@@ -305,6 +341,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             detached = true
             runtime
         }
+        if (activePlugin === this) {
+            activePlugin = null
+        }
+        unregisterWindowDragAndDropListener()
+        unregisterPowerThermalMonitors()
+        teardownSpeechAndTts()
         GrassBagAccessibilityService.removeStateListener(a11yStateListener)
         SafetyGate.removeEmergencyStopListener(emergencyStopListener)
         SafetyGate.removePauseListener(pauseStateListener)
@@ -336,6 +378,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         eventSink = events
         lastEmittedA11yConnected = null
         emitAccessibilityStateIfChanged(force = true)
+        emitPowerThermalState()
+        flushPendingNotificationActions()
+        flushPendingSharedPayloads()
         runtime?.let { rt ->
             runBg { replayCurrentRuntimeSnapshot(rt) }
         }
@@ -345,6 +390,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         if (detached) return
         cachedShizukuInstalled = null
         emitAccessibilityStateIfChanged(force = false)
+        emitPowerThermalState()
+        flushPendingNotificationActions()
+        flushPendingSharedPayloads()
         // Throttled off-UI native container health check on resume so hung Node or missing
         // `bridge.sock` self-heals immediately without waiting for manual restart.
         runtime?.let { rt ->
@@ -363,6 +411,14 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     fun handleNotificationIntent(intent: Intent?) {
         if (intent == null) return
+        val act = intent.action ?: ""
+        if (act == Intent.ACTION_SEND ||
+            act == Intent.ACTION_SEND_MULTIPLE ||
+            act == Intent.ACTION_PROCESS_TEXT
+        ) {
+            handleIncomingShareOrProcessText(intent, act)
+            return
+        }
         // Handle `grassbag://pair?...` deep links from system camera / chat apps FIRST.
         val dataUri = intent.data
         if (dataUri != null &&
@@ -1459,9 +1515,83 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         }.getOrElse { err ->
                             "error:${err.message ?: err.javaClass.simpleName}"
                         }
-                        replySafe(result) { it.success(outcome) }
+                    replySafe(result) { it.success(outcome) }
                     }
                 }
+            }
+            "share.takePending" -> {
+                val list = synchronized(lifecycleLock) {
+                    if (pendingSharedPayloads.isEmpty()) {
+                        emptyList<Map<String, Any?>>()
+                    } else {
+                        val copy = ArrayList(pendingSharedPayloads)
+                        pendingSharedPayloads.clear()
+                        copy
+                    }
+                }
+                replySafe(result) { it.success(list) }
+            }
+            "service.takePendingNotificationActions" -> {
+                val list = drainQueuedNotificationActions()
+                replySafe(result) { it.success(list) }
+            }
+            "device.powerThermalStatus" -> {
+                replySafe(result) { it.success(readPowerThermalSnapshot()) }
+            }
+            "speech.isAvailable" -> {
+                mainHandler.post {
+                    val ok = !detached && runCatching {
+                        SpeechRecognizer.isRecognitionAvailable(activity.applicationContext)
+                    }.getOrDefault(false)
+                    replySafe(result) { it.success(ok) }
+                }
+            }
+            "speech.startListening" -> {
+                val localeTag = call.argument<String>("locale")?.trim().orEmpty()
+                startNativeSpeechRecognition(localeTag, result)
+            }
+            "speech.stopListening" -> {
+                mainHandler.post {
+                    runCatching { speechRecognizer?.stopListening() }
+                    replySafe(result) { it.success(true) }
+                }
+            }
+            "speech.cancelListening" -> {
+                mainHandler.post {
+                    runCatching { speechRecognizer?.cancel() }
+                    replySafe(result) { it.success(true) }
+                }
+            }
+            "speech.startWavRecording" -> {
+                startNativeWavRecording(result)
+            }
+            "speech.stopWavRecording" -> {
+                stopNativeWavRecording(result)
+            }
+            "tts.speak" -> {
+                val text = call.argument<String>("text")?.trim().orEmpty()
+                val utteranceId = call.argument<String>("utteranceId")?.trim()?.ifEmpty { "gb-tts" } ?: "gb-tts"
+                speakWithNativeTts(text, utteranceId, result)
+            }
+            "tts.stop" -> {
+                mainHandler.post {
+                    pendingTtsSpeech = null
+                    val stoppedId = currentTtsUtteranceId
+                    currentTtsUtteranceId = null
+                    runCatching { ttsEngine?.stop() }
+                    sendEvent(
+                        "tts.state",
+                        if (!stoppedId.isNullOrEmpty()) {
+                            mapOf("state" to "stopped", "utteranceId" to stoppedId)
+                        } else {
+                            mapOf("state" to "stopped")
+                        }
+                    )
+                    replySafe(result) { it.success(true) }
+                }
+            }
+            "clipboard.readItem" -> {
+                readClipboardBinaryItem(result)
             }
             else -> replySafe(result) { it.notImplemented() }
         }
@@ -2582,6 +2712,670 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         )
     }
 
+    private fun readPowerThermalSnapshot(): Map<String, Any> {
+        val pm = activity.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val powerSave = runCatching { pm?.isPowerSaveMode == true }.getOrDefault(false)
+        val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE }
+                .getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+        } else {
+            0
+        }
+        return mapOf(
+            "powerSaveMode" to powerSave,
+            "thermalStatus" to thermal,
+            "shouldThrottleGlass" to (powerSave || thermal >= 2)
+        )
+    }
+
+    private fun emitPowerThermalState() {
+        if (detached || eventSink == null) return
+        sendEvent("device.power_thermal", readPowerThermalSnapshot())
+    }
+
+    private fun registerPowerThermalMonitors() {
+        val ctx = activity.applicationContext
+        runCatching {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    emitPowerThermalState()
+                }
+            }
+            powerSaveReceiver = receiver
+            ctx.registerReceiver(receiver, IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED))
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return@runCatching
+                val listener = PowerManager.OnThermalStatusChangedListener { _ ->
+                    emitPowerThermalState()
+                }
+                thermalListenerObj = listener
+                pm.addThermalStatusListener(listener)
+            }
+        }
+    }
+
+    private fun unregisterPowerThermalMonitors() {
+        val ctx = activity.applicationContext
+        powerSaveReceiver?.let { r ->
+            powerSaveReceiver = null
+            runCatching { ctx.unregisterReceiver(r) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val listener = thermalListenerObj as? PowerManager.OnThermalStatusChangedListener
+            thermalListenerObj = null
+            if (listener != null) {
+                val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                runCatching { pm?.removeThermalStatusListener(listener) }
+            }
+        }
+    }
+
+    private fun flushPendingNotificationActions() {
+        if (detached || eventSink == null) return
+        val actions = drainQueuedNotificationActions()
+        for (item in actions) {
+            sendEvent("notification.action", item)
+        }
+    }
+
+    private fun flushPendingSharedPayloads() {
+        if (detached || eventSink == null) return
+        val items = synchronized(lifecycleLock) {
+            if (pendingSharedPayloads.isEmpty()) return
+            val copy = ArrayList(pendingSharedPayloads)
+            pendingSharedPayloads.clear()
+            copy
+        }
+        for (item in items) {
+            sendEvent("share.incoming", item)
+        }
+    }
+
+    private fun handleIncomingShareOrProcessText(intent: Intent, action: String) {
+        val textParts = ArrayList<String>()
+        if (action == Intent.ACTION_PROCESS_TEXT && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val sel = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.trim().orEmpty()
+            if (sel.isNotEmpty()) textParts.add(sel)
+        } else {
+            val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+            val body = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+            if (subject.isNotEmpty() && !body.contains(subject)) textParts.add(subject)
+            if (body.isNotEmpty()) textParts.add(body)
+        }
+
+        val uris = LinkedHashSet<Uri>()
+        if (action == Intent.ACTION_SEND) {
+            val single = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (single != null) uris.add(single)
+        } else if (action == Intent.ACTION_SEND_MULTIPLE) {
+            val multi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+            }
+            multi?.forEach { if (it != null) uris.add(it) }
+        }
+        val clip = intent.clipData
+        if (clip != null && uris.isEmpty() && action != Intent.ACTION_PROCESS_TEXT) {
+            for (i in 0 until minOf(clip.itemCount, 8)) {
+                clip.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        }
+
+        // Scrub the consumed share intent so configuration changes or resume never replay it.
+        intent.action = Intent.ACTION_MAIN
+        intent.removeExtra(Intent.EXTRA_TEXT)
+        intent.removeExtra(Intent.EXTRA_SUBJECT)
+        intent.removeExtra(Intent.EXTRA_STREAM)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            intent.removeExtra(Intent.EXTRA_PROCESS_TEXT)
+        }
+        intent.clipData = null
+
+        val joinedText = textParts.joinToString("\n").trim()
+        if (joinedText.isEmpty() && uris.isEmpty()) return
+
+        runBg {
+            val files = ArrayList<Map<String, Any?>>()
+            for (uri in uris.take(8)) {
+                val picked = runCatching { readPickedUri(uri) }.getOrNull()
+                if (picked != null && picked["error"] == null) {
+                    files.add(picked)
+                }
+            }
+            if (joinedText.isEmpty() && files.isEmpty()) return@runBg
+            val payload = mapOf<String, Any?>(
+                "kind" to if (action == Intent.ACTION_PROCESS_TEXT) "process_text" else "share",
+                "text" to joinedText,
+                "files" to files
+            )
+            if (eventSink != null && !detached) {
+                sendEvent("share.incoming", payload)
+            } else {
+                synchronized(lifecycleLock) {
+                    while (pendingSharedPayloads.size >= 8) {
+                        pendingSharedPayloads.removeAt(0)
+                    }
+                    pendingSharedPayloads.add(payload)
+                }
+            }
+        }
+    }
+
+    private fun registerWindowDragAndDropListener() {
+        mainHandler.post {
+            if (detached || windowDragListenerAttached) return@post
+            val decor = activity.window?.decorView ?: return@post
+            windowDragListenerAttached = true
+            decor.setOnDragListener { _, event ->
+                if (detached || event == null) return@setOnDragListener false
+                when (event.action) {
+                    DragEvent.ACTION_DRAG_STARTED -> {
+                        val desc = event.clipDescription
+                        val accepts = desc != null && desc.mimeTypeCount > 0
+                        if (accepts) {
+                            sendEvent("drag.state", mapOf("active" to true))
+                        }
+                        accepts
+                    }
+                    DragEvent.ACTION_DRAG_ENTERED -> {
+                        sendEvent("drag.state", mapOf("active" to true))
+                        true
+                    }
+                    DragEvent.ACTION_DRAG_LOCATION -> true
+                    DragEvent.ACTION_DRAG_EXITED -> {
+                        sendEvent("drag.state", mapOf("active" to false))
+                        true
+                    }
+                    DragEvent.ACTION_DRAG_ENDED -> {
+                        sendEvent("drag.state", mapOf("active" to false))
+                        true
+                    }
+                    DragEvent.ACTION_DROP -> {
+                        sendEvent("drag.state", mapOf("active" to false))
+                        val clip = event.clipData ?: return@setOnDragListener false
+                        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                            runCatching { activity.requestDragAndDropPermissions(event) }.getOrNull()
+                        } else null
+                        val uris = LinkedHashSet<Uri>()
+                        val texts = ArrayList<String>()
+                        for (i in 0 until minOf(clip.itemCount, 8)) {
+                            val item = clip.getItemAt(i) ?: continue
+                            val u = item.uri
+                            if (u != null) {
+                                uris.add(u)
+                            } else {
+                                val txt = item.text?.toString()?.trim().orEmpty()
+                                if (txt.isNotEmpty()) texts.add(txt)
+                            }
+                        }
+                        if (uris.isEmpty() && texts.isEmpty()) {
+                            runCatching { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) perm?.release() }
+                            return@setOnDragListener false
+                        }
+                        val joinedText = texts.joinToString("\n").trim()
+                        runBg {
+                            try {
+                                val files = ArrayList<Map<String, Any?>>()
+                                for (uri in uris.take(8)) {
+                                    val picked = runCatching { readPickedUri(uri) }.getOrNull()
+                                    if (picked != null && picked["error"] == null) {
+                                        files.add(picked)
+                                    }
+                                }
+                                if (joinedText.isEmpty() && files.isEmpty()) return@runBg
+                                val payload = mapOf<String, Any?>(
+                                    "kind" to "drop",
+                                    "text" to joinedText,
+                                    "files" to files
+                                )
+                                if (eventSink != null && !detached) {
+                                    sendEvent("share.incoming", payload)
+                                } else {
+                                    synchronized(lifecycleLock) {
+                                        while (pendingSharedPayloads.size >= 8) {
+                                            pendingSharedPayloads.removeAt(0)
+                                        }
+                                        pendingSharedPayloads.add(payload)
+                                    }
+                                }
+                            } finally {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                                    runCatching { perm?.release() }
+                                }
+                            }
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun unregisterWindowDragAndDropListener() {
+        windowDragListenerAttached = false
+        mainHandler.post {
+            runCatching { activity.window?.decorView?.setOnDragListener(null) }
+        }
+    }
+
+    private fun readClipboardBinaryItem(result: MethodChannel.Result) {
+        mainHandler.post {
+            if (detached) {
+                replySafe(result) { it.success(null) }
+                return@post
+            }
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = runCatching { cm?.primaryClip }.getOrNull()
+            if (clip == null || clip.itemCount <= 0) {
+                replySafe(result) { it.success(null) }
+                return@post
+            }
+            var targetUri: Uri? = null
+            for (i in 0 until clip.itemCount) {
+                val u = clip.getItemAt(i)?.uri ?: continue
+                val mime = runCatching { activity.contentResolver.getType(u) }.getOrNull()?.lowercase().orEmpty()
+                if (mime.isEmpty() || !mime.startsWith("text/plain")) {
+                    targetUri = u
+                    break
+                }
+            }
+            if (targetUri == null) {
+                replySafe(result) { it.success(null) }
+                return@post
+            }
+            val uriToRead = targetUri
+            runBg(result) {
+                val picked = runCatching { readPickedUri(uriToRead) }.getOrNull()
+                if (picked != null && picked["error"] == null && picked["bytes"] != null) {
+                    replySafe(result) { it.success(picked) }
+                } else {
+                    replySafe(result) { it.success(null) }
+                }
+            }
+        }
+    }
+
+    private fun startNativeSpeechRecognition(localeTag: String, result: MethodChannel.Result) {
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            replySafe(result) {
+                it.success(mapOf("ok" to false, "error" to "permission_denied"))
+            }
+            return
+        }
+        mainHandler.post {
+            if (detached) {
+                replySafe(result) { it.success(mapOf("ok" to false, "error" to "detached")) }
+                return@post
+            }
+            val ok = runCatching {
+                if (!SpeechRecognizer.isRecognitionAvailable(activity.applicationContext)) {
+                    replySafe(result) { it.success(mapOf("ok" to false, "error" to "unavailable")) }
+                    return@post
+                }
+                runCatching { speechRecognizer?.destroy() }
+                val recognizer = SpeechRecognizer.createSpeechRecognizer(activity.applicationContext)
+                speechRecognizer = recognizer
+                recognizer.setRecognitionListener(object : RecognitionListener {
+                    override fun onReadyForSpeech(params: Bundle?) {
+                        sendEvent("speech.state", mapOf("state" to "listening"))
+                    }
+                    override fun onBeginningOfSpeech() {
+                        sendEvent("speech.state", mapOf("state" to "speaking"))
+                    }
+                    override fun onRmsChanged(rmsdB: Float) {
+                        val v = rmsdB.toDouble()
+                        sendEvent("speech.rms", mapOf("rms" to v, "rmsDb" to v))
+                    }
+                    override fun onBufferReceived(buffer: ByteArray?) {}
+                    override fun onEndOfSpeech() {
+                        sendEvent("speech.state", mapOf("state" to "processing"))
+                    }
+                    override fun onError(error: Int) {
+                        val msg = when (error) {
+                            SpeechRecognizer.ERROR_NO_MATCH -> "未识别到清晰语音"
+                            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "未检测到说话声音"
+                            SpeechRecognizer.ERROR_AUDIO -> "麦克风采集异常"
+                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "语音识别网络超时"
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "缺少麦克风权限"
+                            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "语音识别服务正忙"
+                            else -> "语音识别已结束 ($error)"
+                        }
+                        sendEvent("speech.error", mapOf("code" to error, "message" to msg))
+                    }
+                    override fun onResults(results: Bundle?) {
+                        val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val text = list?.firstOrNull()?.trim().orEmpty()
+                        sendEvent("speech.final", mapOf("text" to text))
+                    }
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        val list = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        val text = list?.firstOrNull()?.trim().orEmpty()
+                        if (text.isNotEmpty()) {
+                            sendEvent("speech.partial", mapOf("text" to text))
+                        }
+                    }
+                    override fun onEvent(eventType: Int, params: Bundle?) {}
+                })
+                val recIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                    val lang = if (localeTag.isEmpty() || localeTag.equals("auto", ignoreCase = true)) {
+                        Locale.getDefault().toLanguageTag()
+                    } else {
+                        localeTag
+                    }
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                }
+                recognizer.startListening(recIntent)
+                true
+            }.getOrDefault(false)
+            replySafe(result) {
+                it.success(mapOf("ok" to ok, if (!ok) "error" to "start_failed" else "started" to true))
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startNativeWavRecording(result: MethodChannel.Result) {
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            replySafe(result) { it.success(mapOf("ok" to false, "error" to "permission_denied")) }
+            return
+        }
+        if (activeWavRecording) {
+            replySafe(result) { it.success(mapOf("ok" to true, "alreadyRecording" to true)) }
+            return
+        }
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) {
+            replySafe(result) { it.success(mapOf("ok" to false, "error" to "audio_init_failed")) }
+            return
+        }
+        val recorder = runCatching {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuf * 2, 8192)
+            )
+        }.getOrNull()
+        if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { recorder?.release() }
+            replySafe(result) { it.success(mapOf("ok" to false, "error" to "recorder_uninitialized")) }
+            return
+        }
+        val pcmOut = ByteArrayOutputStream(sampleRate * 2 * 15)
+        wavBufferStream = pcmOut
+        activeWavRecording = true
+        val worker = Thread({
+            val buf = ByteArray(2048)
+            var lastRmsEmit = 0L
+            try {
+                recorder.startRecording()
+                sendEvent("speech.state", mapOf("state" to "listening"))
+                // Cap single recording at 90s (~2.8 MB PCM) to bound memory safely.
+                val maxBytes = sampleRate * 2 * 90
+                while (activeWavRecording && !detached && pcmOut.size() < maxBytes) {
+                    val read = recorder.read(buf, 0, buf.size)
+                    if (read > 0) {
+                        synchronized(pcmOut) {
+                            pcmOut.write(buf, 0, read)
+                        }
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastRmsEmit >= 60L) {
+                            lastRmsEmit = now
+                            var sumSq = 0.0
+                            var samples = 0
+                            var i = 0
+                            while (i + 1 < read) {
+                                val sample = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toDouble()
+                                sumSq += sample * sample
+                                samples++
+                                i += 2
+                            }
+                            if (samples > 0) {
+                                val rms = kotlin.math.sqrt(sumSq / samples) / 32768.0
+                                val db = (20.0 * kotlin.math.log10(maxOf(rms, 1e-4)) + 45.0).coerceIn(-2.0, 12.0)
+                                sendEvent("speech.rms", mapOf("rms" to db, "rmsDb" to db))
+                            }
+                        }
+                    }
+                }
+                if (activeWavRecording && !detached && pcmOut.size() >= maxBytes) {
+                    activeWavRecording = false
+                    sendEvent("speech.state", mapOf("state" to "max_duration_reached"))
+                }
+            } catch (_: Throwable) {
+            } finally {
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+            }
+        }, "grassbag-wav-rec").apply { isDaemon = true }
+        wavRecordThread = worker
+        worker.start()
+        replySafe(result) { it.success(mapOf("ok" to true)) }
+    }
+
+    private fun stopNativeWavRecording(result: MethodChannel.Result) {
+        activeWavRecording = false
+        val worker = wavRecordThread
+        wavRecordThread = null
+        val pcmStream = wavBufferStream
+        wavBufferStream = null
+        runBg(result) {
+            runCatching { worker?.join(800L) }
+            val pcm = if (pcmStream != null) {
+                synchronized(pcmStream) { pcmStream.toByteArray() }
+            } else ByteArray(0)
+            if (pcm.isEmpty()) {
+                replySafe(result) { it.success(null) }
+                return@runBg
+            }
+            val wav = wrapPcm16MonoAsWav(pcm, 16000)
+            replySafe(result) { it.success(wav) }
+        }
+    }
+
+    private fun wrapPcm16MonoAsWav(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        val byteRate = sampleRate * 2
+        header.put("RIFF".toByteArray(Charsets.US_ASCII))
+        header.putInt(36 + pcm.size)
+        header.put("WAVE".toByteArray(Charsets.US_ASCII))
+        header.put("fmt ".toByteArray(Charsets.US_ASCII))
+        header.putInt(16)
+        header.putShort(1) // PCM
+        header.putShort(1) // Mono
+        header.putInt(sampleRate)
+        header.putInt(byteRate)
+        header.putShort(2) // Block align
+        header.putShort(16) // Bits per sample
+        header.put("data".toByteArray(Charsets.US_ASCII))
+        header.putInt(pcm.size)
+        val out = ByteArray(44 + pcm.size)
+        System.arraycopy(header.array(), 0, out, 0, 44)
+        System.arraycopy(pcm, 0, out, 44, pcm.size)
+        return out
+    }
+
+    private fun splitTextIntoTtsChunks(raw: String, maxChunkLen: Int = 1800): List<String> {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return emptyList()
+        if (clean.length <= maxChunkLen) return listOf(clean)
+        val out = ArrayList<String>()
+        var cursor = 0
+        val n = clean.length
+        while (cursor < n) {
+            val endLimit = minOf(n, cursor + maxChunkLen)
+            if (endLimit >= n) {
+                val tail = clean.substring(cursor).trim()
+                if (tail.isNotEmpty()) out.add(tail)
+                break
+            }
+            var splitAt = -1
+            for (i in endLimit - 1 downTo cursor + (maxChunkLen / 3)) {
+                val ch = clean[i]
+                if (ch == '。' || ch == '！' || ch == '？' || ch == '\n' ||
+                    ch == '.' || ch == '!' || ch == '?' || ch == '；' || ch == ';'
+                ) {
+                    splitAt = i + 1
+                    break
+                }
+            }
+            if (splitAt <= cursor) {
+                for (i in endLimit - 1 downTo cursor + (maxChunkLen / 2)) {
+                    val ch = clean[i]
+                    if (ch == '，' || ch == ',' || ch == ' ' || ch == '、') {
+                        splitAt = i + 1
+                        break
+                    }
+                }
+            }
+            if (splitAt <= cursor) splitAt = endLimit
+            val slice = clean.substring(cursor, splitAt).trim()
+            if (slice.isNotEmpty()) out.add(slice)
+            cursor = splitAt
+        }
+        return out
+    }
+
+    private fun enqueueChunkedTts(eng: TextToSpeech, text: String, baseUtteranceId: String): Boolean {
+        val chunks = splitTextIntoTtsChunks(text, 1800)
+        if (chunks.isEmpty()) return false
+        currentTtsUtteranceId = baseUtteranceId
+        val total = chunks.size
+        for (idx in chunks.indices) {
+            val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            val chunkId = "$baseUtteranceId#$idx/$total"
+            val code = eng.speak(chunks[idx], mode, null, chunkId)
+            if (code == TextToSpeech.ERROR) {
+                if (idx == 0) {
+                    currentTtsUtteranceId = null
+                    sendEvent("tts.state", mapOf("state" to "error", "utteranceId" to baseUtteranceId))
+                    return false
+                }
+                break
+            }
+        }
+        return true
+    }
+
+    private fun parseTtsChunkId(rawId: String?): Triple<String, Int, Int> {
+        val raw = rawId.orEmpty()
+        val hash = raw.indexOf('#')
+        if (hash < 0) return Triple(raw, 0, 1)
+        val base = raw.substring(0, hash)
+        val rest = raw.substring(hash + 1)
+        val slash = rest.indexOf('/')
+        if (slash < 0) return Triple(base, 0, 1)
+        val idx = rest.substring(0, slash).toIntOrNull() ?: 0
+        val total = rest.substring(slash + 1).toIntOrNull() ?: 1
+        return Triple(base, idx, maxOf(1, total))
+    }
+
+    private fun speakWithNativeTts(text: String, utteranceId: String, result: MethodChannel.Result) {
+        if (text.isEmpty()) {
+            replySafe(result) { it.success(false) }
+            return
+        }
+        mainHandler.post {
+            if (detached) {
+                replySafe(result) { it.success(false) }
+                return@post
+            }
+            val existing = ttsEngine
+            if (existing != null && ttsReady) {
+                val ok = enqueueChunkedTts(existing, text, utteranceId)
+                replySafe(result) { it.success(ok) }
+                return@post
+            }
+            pendingTtsSpeech = Pair(text, utteranceId)
+            currentTtsUtteranceId = utteranceId
+            if (existing == null) {
+                ttsReady = false
+                ttsEngine = TextToSpeech(activity.applicationContext) { status ->
+                    mainHandler.post {
+                        val targetId = pendingTtsSpeech?.second ?: utteranceId
+                        if (detached || status != TextToSpeech.SUCCESS) {
+                            ttsReady = false
+                            pendingTtsSpeech = null
+                            currentTtsUtteranceId = null
+                            sendEvent("tts.state", mapOf("state" to "error", "utteranceId" to targetId))
+                            return@post
+                        }
+                        val eng = ttsEngine ?: return@post
+                        ttsReady = true
+                        runCatching { eng.language = Locale.getDefault() }
+                        eng.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(id: String?) {
+                                val (baseId, idx, _) = parseTtsChunkId(id)
+                                if (idx == 0) {
+                                    sendEvent("tts.state", mapOf("state" to "speaking", "utteranceId" to baseId))
+                                }
+                            }
+                            override fun onDone(id: String?) {
+                                val (baseId, idx, total) = parseTtsChunkId(id)
+                                if (idx >= total - 1) {
+                                    if (currentTtsUtteranceId == baseId) currentTtsUtteranceId = null
+                                    sendEvent("tts.state", mapOf("state" to "done", "utteranceId" to baseId))
+                                }
+                            }
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(id: String?) {
+                                val (baseId, _, _) = parseTtsChunkId(id)
+                                if (currentTtsUtteranceId == baseId) currentTtsUtteranceId = null
+                                sendEvent("tts.state", mapOf("state" to "error", "utteranceId" to baseId))
+                            }
+                            override fun onStop(id: String?, interrupted: Boolean) {
+                                val (baseId, _, _) = parseTtsChunkId(id)
+                                if (currentTtsUtteranceId == baseId) currentTtsUtteranceId = null
+                                sendEvent("tts.state", mapOf("state" to "stopped", "utteranceId" to baseId))
+                            }
+                        })
+                        val queued = pendingTtsSpeech
+                        pendingTtsSpeech = null
+                        if (queued != null) {
+                            enqueueChunkedTts(eng, queued.first, queued.second)
+                        }
+                    }
+                }
+            }
+            replySafe(result) { it.success(true) }
+        }
+    }
+
+    private fun teardownSpeechAndTts() {
+        activeWavRecording = false
+        wavBufferStream = null
+        wavRecordThread = null
+        pendingTtsSpeech = null
+        mainHandler.post {
+            runCatching { speechRecognizer?.cancel() }
+            runCatching { speechRecognizer?.destroy() }
+            speechRecognizer = null
+            runCatching { ttsEngine?.stop() }
+            runCatching { ttsEngine?.shutdown() }
+            ttsEngine = null
+            ttsReady = false
+        }
+    }
+
     companion object {
         const val METHOD_CHANNEL = "dev.grassbag/native"
         const val EVENT_CHANNEL = "dev.grassbag/native_events"
@@ -2590,5 +3384,42 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         private const val REQ_CAMERA = 4102
         private const val REQ_RUNTIME_PERM = 4103
         private const val REQ_CAMERA_PERM = 4104
+
+        @Volatile
+        private var activePlugin: GrassBagBridgePlugin? = null
+        private val pendingNotificationActionQueue = ArrayList<Map<String, String>>()
+
+        fun dispatchNotificationAction(payload: Map<String, String>) {
+            val live = activePlugin
+            if (MainActivity.isMainActivityResumed &&
+                live != null &&
+                !live.detached &&
+                live.eventSink != null
+            ) {
+                live.sendEvent("notification.action", payload)
+                return
+            }
+            synchronized(pendingNotificationActionQueue) {
+                while (pendingNotificationActionQueue.size >= 16) {
+                    pendingNotificationActionQueue.removeAt(0)
+                }
+                pendingNotificationActionQueue.add(payload)
+            }
+            // If Flutter engine is alive in background with an attached EventSink, also push
+            // opportunistically while keeping a duplicate-safe ID handled by Dart, OR let
+            // foreground resume drain `pendingNotificationActionQueue` reliably!
+            if (live != null && !live.detached && live.eventSink != null) {
+                live.sendEvent("notification.action", payload)
+            }
+        }
+
+        fun drainQueuedNotificationActions(): List<Map<String, String>> {
+            synchronized(pendingNotificationActionQueue) {
+                if (pendingNotificationActionQueue.isEmpty()) return emptyList()
+                val copy = ArrayList(pendingNotificationActionQueue)
+                pendingNotificationActionQueue.clear()
+                return copy
+            }
+        }
     }
 }

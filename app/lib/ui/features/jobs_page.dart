@@ -578,6 +578,52 @@ class _JobCard extends StatelessWidget {
                   ),
                 ),
               ),
+              if ((expanded || isFailed || isKilled) && job.outputLines.isNotEmpty)
+                GrassBagSpringTap(
+                  enablePointerGlow: false,
+                  haptic: true,
+                  onTap: () {
+                    final start = job.outputLines.length > 40 ? job.outputLines.length - 40 : 0;
+                    final tail = job.outputLines.sublist(start).join('\n').trim();
+                    final snippet = '```text\n\$ ${job.command}\n$tail\n```';
+                    ProviderScope.containerOf(context, listen: false)
+                        .read(appProvider.notifier)
+                        .insertComposerQuote(
+                          snippet,
+                          sourceLabel: job.command,
+                        );
+                    GrassBagHaptics.selection();
+                    if (Navigator.of(context).canPop()) {
+                      Navigator.of(context).popUntil((r) => r.isFirst);
+                    }
+                  },
+                  child: GrassBagFresnelGlassSurface(
+                    isPill: true,
+                    innerWell: true,
+                    interactive: true,
+                    tintColor: (isFailed || isKilled) ? t.errSoft : t.primarySoft,
+                    padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 5),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          CupertinoIcons.quote_bubble,
+                          size: 11.5,
+                          color: (isFailed || isKilled) ? t.err : t.primary,
+                        ),
+                        const SizedBox(width: 4),
+                        Text(
+                          (isFailed || isKilled) ? '引用日志排查' : '引用到对话',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: (isFailed || isKilled) ? t.err : t.primary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               if (expanded && job.outputLines.isNotEmpty)
                 GrassBagSpringTap(
                   enablePointerGlow: false,

@@ -873,10 +873,12 @@ class XlsxWorkbookPreviewPane extends StatefulWidget {
     super.key,
     required this.sheets,
     required this.tableBuilder,
+    this.onQuoteSelectedText,
   });
 
   final List<XlsxSheetData> sheets;
   final Widget Function(List<List<String>> rows) tableBuilder;
+  final ValueChanged<String>? onQuoteSelectedText;
 
   @override
   State<XlsxWorkbookPreviewPane> createState() => _XlsxWorkbookPreviewPaneState();
@@ -958,8 +960,8 @@ class _XlsxWorkbookPreviewPaneState extends State<XlsxWorkbookPreviewPane> {
                 )
               : Padding(
                   padding: const EdgeInsets.all(8),
-                  child: SelectionArea(
-                    contextMenuBuilder: buildGrassBagSelectableContextMenu,
+                  child: _PreviewQuoteSelectionArea(
+                    onQuoteSelectedText: widget.onQuoteSelectedText,
                     child: SingleChildScrollView(
                       physics: const BouncingScrollPhysics(),
                       child: widget.tableBuilder(sheet.rows),
@@ -977,10 +979,12 @@ class PptxDeckPreviewPane extends StatelessWidget {
     super.key,
     required this.slides,
     required this.fontSize,
+    this.onQuoteSelectedText,
   });
 
   final List<PptxSlideData> slides;
   final double fontSize;
+  final ValueChanged<String>? onQuoteSelectedText;
 
   @override
   Widget build(BuildContext context) {
@@ -991,8 +995,8 @@ class PptxDeckPreviewPane extends StatelessWidget {
       );
     }
     final scale = (fontSize / 12.0).clamp(0.85, 1.45);
-    return SelectionArea(
-      contextMenuBuilder: buildGrassBagSelectableContextMenu,
+    return _PreviewQuoteSelectionArea(
+      onQuoteSelectedText: onQuoteSelectedText,
       child: ListView.separated(
         padding: const EdgeInsets.all(12),
         physics: const BouncingScrollPhysics(),
@@ -1090,10 +1094,12 @@ class PlainTextReadingPane extends StatelessWidget {
     super.key,
     required this.text,
     required this.fontSize,
+    this.onQuoteSelectedText,
   });
 
   final String text;
   final double fontSize;
+  final ValueChanged<String>? onQuoteSelectedText;
 
   @override
   Widget build(BuildContext context) {
@@ -1104,8 +1110,8 @@ class PlainTextReadingPane extends StatelessWidget {
         child: Text('空文本文件', style: TextStyle(fontSize: 13, color: t.text3)),
       );
     }
-    return SelectionArea(
-      contextMenuBuilder: buildGrassBagSelectableContextMenu,
+    return _PreviewQuoteSelectionArea(
+      onQuoteSelectedText: onQuoteSelectedText,
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 18),
         physics: const BouncingScrollPhysics(),
@@ -1118,6 +1124,43 @@ class PlainTextReadingPane extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _PreviewQuoteSelectionArea extends StatefulWidget {
+  const _PreviewQuoteSelectionArea({
+    required this.child,
+    this.onQuoteSelectedText,
+  });
+
+  final Widget child;
+  final ValueChanged<String>? onQuoteSelectedText;
+
+  @override
+  State<_PreviewQuoteSelectionArea> createState() => _PreviewQuoteSelectionAreaState();
+}
+
+class _PreviewQuoteSelectionAreaState extends State<_PreviewQuoteSelectionArea> {
+  String _selectedText = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final cb = widget.onQuoteSelectedText;
+    if (cb == null) {
+      return SelectionArea(
+        contextMenuBuilder: buildGrassBagSelectableContextMenu,
+        child: widget.child,
+      );
+    }
+    return SelectionArea(
+      onSelectionChanged: (c) => _selectedText = c?.plainText ?? '',
+      contextMenuBuilder: buildGrassBagSelectableContextMenuWithQuote(
+        quoteLabel: '引用到对话',
+        getSelectedText: () => _selectedText,
+        onQuoteSelectedText: cb,
+      ),
+      child: widget.child,
     );
   }
 }

@@ -1272,6 +1272,176 @@ class GrassBagNativeBridge {
     });
     return res ?? 'error:bridge_unavailable';
   }
+
+  // ---------------------------------------------------------------------------
+  // System Share / PROCESS_TEXT Intake, Notification Quick Actions, Speech & Thermal
+  // ---------------------------------------------------------------------------
+  Future<List<IncomingSharedPayload>> takePendingSharedPayloads() async {
+    if (!isAndroidNative) return const [];
+    final res = await _safeInvoke<List<Object?>>('share.takePending');
+    if (res == null || res.isEmpty) return const [];
+    final out = <IncomingSharedPayload>[];
+    for (final item in res) {
+      if (item is Map) {
+        final parsed = await decodeIncomingSharedPayload(item);
+        if (parsed != null) out.add(parsed);
+      }
+    }
+    return out;
+  }
+
+  Future<IncomingSharedPayload?> decodeIncomingSharedPayload(Map<Object?, Object?> raw) async {
+    final kind = raw['kind']?.toString() ?? 'share';
+    final text = raw['text']?.toString().trim() ?? '';
+    final rawFiles = raw['files'];
+    final attachments = <PickedAttachment>[];
+    if (rawFiles is List) {
+      for (final f in rawFiles) {
+        if (f is! Map) continue;
+        final rawBytes = f['bytes'];
+        final bytes = rawBytes is Uint8List
+            ? rawBytes
+            : (rawBytes is List<int>
+                ? Uint8List.fromList(rawBytes)
+                : await _safeBase64DecodeAsync(f['base64']?.toString() ?? ''));
+        if (bytes.isEmpty) continue;
+        attachments.add(
+          PickedAttachment(
+            name: f['name']?.toString() ?? 'shared_file',
+            mimeType: f['mimeType']?.toString() ?? 'application/octet-stream',
+            size: (f['size'] as num?)?.toInt() ?? bytes.length,
+            bytes: bytes,
+          ),
+        );
+      }
+    }
+    if (text.isEmpty && attachments.isEmpty) return null;
+    return IncomingSharedPayload(kind: kind, text: text, files: attachments);
+  }
+
+  Future<List<Map<String, String>>> takePendingNotificationActions() async {
+    if (!isAndroidNative) return const [];
+    final res = await _safeInvoke<List<Object?>>('service.takePendingNotificationActions');
+    if (res == null || res.isEmpty) return const [];
+    final out = <Map<String, String>>[];
+    for (final raw in res) {
+      if (raw is Map) {
+        final map = <String, String>{};
+        raw.forEach((k, v) {
+          final key = k?.toString() ?? '';
+          final val = v?.toString() ?? '';
+          if (key.isNotEmpty && val.isNotEmpty) map[key] = val;
+        });
+        if (map.isNotEmpty) out.add(map);
+      }
+    }
+    return out;
+  }
+
+  Future<({bool powerSaveMode, int thermalStatus, bool shouldThrottleGlass})>
+      getPowerThermalStatus() async {
+    if (!isAndroidNative) {
+      return (powerSaveMode: false, thermalStatus: 0, shouldThrottleGlass: false);
+    }
+    final res = await _safeInvoke<Map<Object?, Object?>>('device.powerThermalStatus');
+    if (res == null) {
+      return (powerSaveMode: false, thermalStatus: 0, shouldThrottleGlass: false);
+    }
+    final powerSave = res['powerSaveMode'] == true;
+    final thermal = (res['thermalStatus'] as num?)?.toInt() ?? 0;
+    final throttle = res['shouldThrottleGlass'] == true || powerSave || thermal >= 2;
+    return (
+      powerSaveMode: powerSave,
+      thermalStatus: thermal,
+      shouldThrottleGlass: throttle,
+    );
+  }
+
+  Future<bool> isNativeSpeechAvailable() async {
+    if (!isAndroidNative) return false;
+    return (await _safeInvoke<bool>('speech.isAvailable')) == true;
+  }
+
+  Future<({bool ok, String? error})> startSpeechListening({String locale = ''}) async {
+    if (!isAndroidNative) return (ok: false, error: 'unsupported_platform');
+    final res = await _safeInvoke<Map<Object?, Object?>>(
+      'speech.startListening',
+      {if (locale.isNotEmpty) 'locale': locale},
+    );
+    if (res == null) return (ok: false, error: 'bridge_unavailable');
+    return (ok: res['ok'] == true, error: res['error']?.toString());
+  }
+
+  Future<void> stopSpeechListening() async {
+    if (!isAndroidNative) return;
+    await _safeInvoke<bool>('speech.stopListening');
+  }
+
+  Future<void> cancelSpeechListening() async {
+    if (!isAndroidNative) return;
+    await _safeInvoke<bool>('speech.cancelListening');
+  }
+
+  Future<({bool ok, String? error})> startWavRecording() async {
+    if (!isAndroidNative) return (ok: false, error: 'unsupported_platform');
+    final res = await _safeInvoke<Map<Object?, Object?>>('speech.startWavRecording');
+    if (res == null) return (ok: false, error: 'bridge_unavailable');
+    return (ok: res['ok'] == true, error: res['error']?.toString());
+  }
+
+  Future<Uint8List?> stopWavRecording() async {
+    if (!isAndroidNative) return null;
+    final res = await _safeInvoke<Object?>('speech.stopWavRecording');
+    if (res is Uint8List) return res;
+    if (res is List<int>) return Uint8List.fromList(res);
+    return null;
+  }
+
+  Future<bool> speakTts(String text, {String utteranceId = 'gb-tts'}) async {
+    if (!isAndroidNative || text.trim().isEmpty) return false;
+    return (await _safeInvoke<bool>('tts.speak', {
+          'text': text.trim(),
+          'utteranceId': utteranceId,
+        })) ==
+        true;
+  }
+
+  Future<void> stopTts() async {
+    if (!isAndroidNative) return;
+    await _safeInvoke<bool>('tts.stop');
+  }
+
+  /// Reads an image or non-plain-text binary file URI currently on the Android system clipboard.
+  Future<PickedAttachment?> readClipboardBinaryItem() async {
+    if (!isAndroidNative) return null;
+    final raw = await _safeInvoke<Map<Object?, Object?>>('clipboard.readItem');
+    if (raw == null) return null;
+    final rawBytes = raw['bytes'];
+    final bytes = rawBytes is Uint8List
+        ? rawBytes
+        : (rawBytes is List<int>
+            ? Uint8List.fromList(rawBytes)
+            : await _safeBase64DecodeAsync(raw['base64']?.toString() ?? ''));
+    if (bytes.isEmpty) return null;
+    return PickedAttachment(
+      name: raw['name']?.toString() ?? 'clipboard_image.png',
+      mimeType: raw['mimeType']?.toString() ?? 'image/png',
+      size: (raw['size'] as num?)?.toInt() ?? bytes.length,
+      bytes: bytes,
+    );
+  }
+}
+
+class IncomingSharedPayload {
+  const IncomingSharedPayload({
+    required this.kind,
+    required this.text,
+    required this.files,
+  });
+
+  final String kind; // share | process_text
+  final String text;
+  final List<PickedAttachment> files;
 }
 
 class AppPackageVersion {

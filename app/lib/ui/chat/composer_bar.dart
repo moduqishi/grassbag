@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:gbridge_client/gbridge_client.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/native_bridge.dart';
@@ -24,18 +25,22 @@ class EditingMessageContext {
     required this.turnId,
     required this.originalText,
     required this.stashedDraft,
+    this.turnIndex = -1,
     this.forkBeforeTurnId,
     this.isFirstTurn = false,
     this.originalAttachmentCount = 0,
+    this.stashedAttachments = const [],
     this.references = const [],
   });
 
   final String turnId;
   final String originalText;
   final String stashedDraft;
+  final int turnIndex;
   final String? forkBeforeTurnId;
   final bool isFirstTurn;
   final int originalAttachmentCount;
+  final List<ComposerAttachment> stashedAttachments;
   final List<Map<String, dynamic>> references;
 
   bool get canForkBefore => forkBeforeTurnId != null && forkBeforeTurnId!.isNotEmpty;
@@ -463,6 +468,178 @@ class ChatComposerDock extends ConsumerStatefulWidget {
     return null;
   }
 
+  @visibleForTesting
+  static List<String> extractPlanSteps(String rawProse) {
+    if (rawProse.trim().isEmpty) return const [];
+    final lines = rawProse.split('\n');
+    final steps = <String>[];
+    var inFence = false;
+    final numberedRe = RegExp(r'^\s*(\d+)[.)、]\s+(.+)$');
+    final bulletRe = RegExp(r'^\s*[-*+]\s+(?:\[[ xX]\]\s+)?(.+)$');
+    final numberedOnly = <String>[];
+    final bulletsOnly = <String>[];
+
+    for (final rawLine in lines) {
+      final trimmed = rawLine.trim();
+      if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence || trimmed.isEmpty) continue;
+      final leadingSpaces = rawLine.length - rawLine.trimLeft().length;
+      if (leadingSpaces > 3) continue;
+
+      final nm = numberedRe.firstMatch(rawLine);
+      if (nm != null) {
+        final item = (nm.group(2) ?? '').trim().replaceAll(RegExp(r'\*\*|__|`'), '');
+        if (item.length >= 3) numberedOnly.add(item);
+        continue;
+      }
+      final bm = bulletRe.firstMatch(rawLine);
+      if (bm != null) {
+        final item = (bm.group(1) ?? '').trim().replaceAll(RegExp(r'\*\*|__|`'), '');
+        if (item.length >= 3) bulletsOnly.add(item);
+      }
+    }
+    if (numberedOnly.length >= 2) {
+      steps.addAll(numberedOnly.take(16));
+    } else if (bulletsOnly.length >= 2) {
+      steps.addAll(bulletsOnly.take(16));
+    }
+    return steps;
+  }
+
+  /// Returns a contextual parameter hint when the user has typed a slash command followed
+  /// by trailing space (e.g. `/compact `, `/goal `, `/model `, `/plan `, `/skill:foo `).
+  @visibleForTesting
+  static String? slashCommandArgumentHintFor(String rawText) {
+    if (rawText.isEmpty || rawText.contains('\n')) return null;
+    final m = RegExp(r'^\s*[/／]([a-zA-Z0-9_:.-]+)[ \t]+$').firstMatch(rawText);
+    if (m == null) return null;
+    final cmd = (m.group(1) ?? '').toLowerCase();
+    if (cmd.startsWith('skill:')) {
+      return '补充本次技能的执行说明，或直接回车运行';
+    }
+    return switch (cmd) {
+      'compact' => '可选：输入需重点保留的上下文，或直接回车压缩',
+      'goal' => '输入长期目标描述，或 pause / resume / clear',
+      'model' => '输入模型关键词切换，或退格回车打开模型面板',
+      'plan' => '输入规划需求，或输入 on / off 切换计划模式',
+      'review' => '可选：输入审查关注点或分支范围，或直接回车审查',
+      'memory' => '输入要记住的偏好规则，或查看当前记忆',
+      _ => null,
+    };
+  }
+
+  /// Splits an `@` mention query like `composer:L10-L25`, `foo.dart:42`, or `bar#L5-L12`
+  /// into `(query: 'composer', lineSuffix: ':L10-L25')` so search matches the file path
+  /// and completion preserves the line-range anchor!
+  @visibleForTesting
+  static ({String query, String lineSuffix}) splitMentionQueryAndLineAnchor(String rawQuery) {
+    final trimmed = rawQuery.trim();
+    if (trimmed.isEmpty || trimmed.toLowerCase().startsWith('session:')) {
+      return (query: trimmed, lineSuffix: '');
+    }
+    final m = RegExp(
+      r'^(.+?)(?::[lL]?(\d+)(?:\s*-\s*[lL]?(\d+))?|#[lL](\d+)(?:\s*-\s*[lL]?(\d+))?)$',
+    ).firstMatch(trimmed);
+    if (m == null) {
+      return (query: trimmed, lineSuffix: '');
+    }
+    final baseQuery = (m.group(1) ?? '').trim();
+    if (baseQuery.isEmpty) {
+      return (query: trimmed, lineSuffix: '');
+    }
+    final startStr = m.group(2) ?? m.group(4);
+    final endStr = m.group(3) ?? m.group(5);
+    final start = startStr != null ? int.tryParse(startStr) : null;
+    final end = endStr != null ? int.tryParse(endStr) : null;
+    if (start == null || start <= 0) {
+      return (query: trimmed, lineSuffix: '');
+    }
+    final suffix = (end != null && end > start) ? ':L$start-L$end' : ':L$start';
+    return (query: baseQuery, lineSuffix: suffix);
+  }
+
+  static String _extractWordBoundaryInitials(String name) {
+    if (name.isEmpty) return '';
+    final buf = StringBuffer();
+    for (var i = 0; i < name.length; i++) {
+      final cu = name.codeUnitAt(i);
+      final isAlphaNum =
+          (cu >= 0x30 && cu <= 0x39) || (cu >= 0x41 && cu <= 0x5A) || (cu >= 0x61 && cu <= 0x7A);
+      if (!isAlphaNum) continue;
+      if (i == 0) {
+        buf.writeCharCode(cu | 0x20);
+        continue;
+      }
+      final prev = name.codeUnitAt(i - 1);
+      final prevIsSep = prev == 0x5F /* _ */ ||
+          prev == 0x2D /* - */ ||
+          prev == 0x2F /* / */ ||
+          prev == 0x2E /* . */ ||
+          prev == 0x20;
+      final isCamelTransition =
+          (cu >= 0x41 && cu <= 0x5A) && (prev >= 0x61 && prev <= 0x7A);
+      if (prevIsSep || isCamelTransition) {
+        buf.writeCharCode(cu | 0x20);
+      }
+    }
+    return buf.toString();
+  }
+
+  static bool _isSubsequenceLow(String needle, String haystack) {
+    var ni = 0;
+    for (var hi = 0; hi < haystack.length && ni < needle.length; hi++) {
+      if (haystack.codeUnitAt(hi) == needle.codeUnitAt(ni)) {
+        ni++;
+      }
+    }
+    return ni == needle.length;
+  }
+
+  /// Ranks an `@` mention candidate (`0` = best, `-1` = no match), supporting prefix,
+  /// substring, word-boundary acronym initials (e.g. `tpw` -> `turn_process_widget.dart`),
+  /// multi-token queries, and fuzzy subsequence matching.
+  @visibleForTesting
+  static int scoreMentionCandidate(String rawQuery, String path, String label) {
+    final q = splitMentionQueryAndLineAnchor(rawQuery).query.trim().toLowerCase();
+    if (q.isEmpty) return 0;
+    final slash = path.lastIndexOf('/');
+    final rawBase = slash >= 0 ? path.substring(slash + 1) : path;
+    final pLow = path.toLowerCase();
+    final lLow = label.toLowerCase();
+    final base = rawBase.toLowerCase();
+    if (base.startsWith(q) || lLow.startsWith(q)) return 0;
+    if (base.contains(q) || lLow.contains(q)) return 1;
+    if (q.length >= 2) {
+      final dot = rawBase.lastIndexOf('.');
+      final stem = dot > 0 ? rawBase.substring(0, dot) : rawBase;
+      final baseInitials = _extractWordBoundaryInitials(stem);
+      if (baseInitials.startsWith(q) ||
+          (q.length >= 3 && _isSubsequenceLow(q, baseInitials))) {
+        return 2;
+      }
+      final pathInitials = _extractWordBoundaryInitials(path);
+      if (pathInitials.endsWith(q) || pathInitials.contains(q)) {
+        return 2;
+      }
+    }
+    if (pLow.contains(q)) return 3;
+    final tokens = q.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
+    if (tokens.length > 1) {
+      final combined = '$pLow $lLow';
+      if (tokens.every(combined.contains)) return 4;
+    }
+    if (q.length >= 2 &&
+        (_isSubsequenceLow(q, base) ||
+            _isSubsequenceLow(q, lLow) ||
+            _isSubsequenceLow(q, pLow))) {
+      return 5;
+    }
+    return -1;
+  }
+
   @override
   ConsumerState<ChatComposerDock> createState() => _ChatComposerDockState();
 }
@@ -614,6 +791,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     if (editCtx == null) return;
     if (haptic) GrassBagHaptics.selection();
     widget.editingContextNotifier!.value = null;
+    if (editCtx.stashedAttachments.isNotEmpty || ref.read(appProvider).pendingAttachments.isNotEmpty) {
+      ref.read(appProvider.notifier).setPendingAttachments(editCtx.stashedAttachments);
+    }
     final restore = editCtx.stashedDraft;
     widget.controller.value = TextEditingValue(
       text: restore,
@@ -753,6 +933,25 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       }
     }
 
+    if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.keyV) {
+      final keys = HardwareKeyboard.instance.logicalKeysPressed;
+      final cmdOrCtrl = HardwareKeyboard.instance.isMetaPressed ||
+          HardwareKeyboard.instance.isControlPressed ||
+          keys.contains(LogicalKeyboardKey.metaLeft) ||
+          keys.contains(LogicalKeyboardKey.metaRight) ||
+          keys.contains(LogicalKeyboardKey.controlLeft) ||
+          keys.contains(LogicalKeyboardKey.controlRight);
+      final shift = HardwareKeyboard.instance.isShiftPressed ||
+          keys.contains(LogicalKeyboardKey.shiftLeft) ||
+          keys.contains(LogicalKeyboardKey.shiftRight);
+      final alt = HardwareKeyboard.instance.isAltPressed ||
+          keys.contains(LogicalKeyboardKey.altLeft) ||
+          keys.contains(LogicalKeyboardKey.altRight);
+      if (cmdOrCtrl && !shift && !alt) {
+        unawaited(_checkBinaryClipboardOnHardwarePaste());
+      }
+    }
+
     // Desktop power-user shortcut: press ArrowUp in an empty composer to quickly edit the last prompt!
     if (_isDesktopPlatform &&
         event is KeyDownEvent &&
@@ -765,21 +964,37 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         for (var i = snap.turns.length - 1; i >= 0; i--) {
           final turn = snap.turns[i];
           final txt = turn.userMessage?.text.trim() ?? '';
-          if (txt.isNotEmpty) {
+          final attCount = turn.userMessage?.attachments.length ?? 0;
+          if (txt.isNotEmpty || attCount > 0) {
             final forkBeforeId = i > 0 ? snap.turns[i - 1].turnId : null;
+            final stashedAtts = List<ComposerAttachment>.of(snap.pendingAttachments);
             widget.editingContextNotifier!.value = EditingMessageContext(
               turnId: turn.turnId,
               originalText: txt,
               stashedDraft: '',
+              turnIndex: i,
               forkBeforeTurnId: forkBeforeId,
               isFirstTurn: i == 0,
-              originalAttachmentCount: turn.userMessage?.attachments.length ?? 0,
+              originalAttachmentCount: attCount,
+              stashedAttachments: stashedAtts,
               references: turn.userMessage?.references ?? const [],
             );
             widget.controller.value = TextEditingValue(
               text: txt,
               selection: TextSelection.collapsed(offset: txt.length),
             );
+            if (attCount > 0) {
+              unawaited(
+                ref.read(appProvider.notifier).reconstructTurnAttachments(turn).then((rehydrated) {
+                  if (!mounted) return;
+                  if (widget.editingContextNotifier?.value?.turnId == turn.turnId) {
+                    ref.read(appProvider.notifier).setPendingAttachments(rehydrated);
+                  }
+                }),
+              );
+            } else if (stashedAtts.isNotEmpty) {
+              ref.read(appProvider.notifier).setPendingAttachments(const []);
+            }
             return KeyEventResult.handled;
           }
         }
@@ -1007,12 +1222,44 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     });
   }
 
+  Future<bool> _tryPasteClipboardBinaryAttachment({bool showEmptyToast = false}) async {
+    final picked = await GrassBagNativeBridge.instance.readClipboardBinaryItem();
+    if (!mounted) return false;
+    final ctrl = ref.read(appProvider.notifier);
+    if (picked != null && picked.bytes.isNotEmpty) {
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      GrassBagHaptics.confirm();
+      ctrl.addPendingAttachment(
+        ComposerAttachment(
+          id: 'paste-$ts',
+          name: picked.name.isNotEmpty ? picked.name : 'clipboard-$ts.png',
+          mimeType: picked.mimeType.isNotEmpty ? picked.mimeType : 'image/png',
+          sizeBytes: picked.size > 0 ? picked.size : picked.bytes.length,
+          bytes: picked.bytes,
+        ),
+      );
+      ctrl.showToast('已从剪贴板添加附件：${picked.name}', tone: ToastTone.ok);
+      return true;
+    }
+    if (showEmptyToast) {
+      ctrl.showToast('剪贴板暂无可粘贴的文字或图片', tone: ToastTone.info);
+    }
+    return false;
+  }
+
+  Future<void> _checkBinaryClipboardOnHardwarePaste() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) return;
+    if ((data?.text ?? '').isNotEmpty) return;
+    await _tryPasteClipboardBinaryAttachment(showEmptyToast: false);
+  }
+
   Future<void> _pasteClipboardIntoComposer() async {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final raw = data?.text ?? '';
     if (!mounted) return;
     if (raw.isEmpty) {
-      ref.read(appProvider.notifier).showToast('剪贴板暂无可粘贴的文字', tone: ToastTone.info);
+      await _tryPasteClipboardBinaryAttachment(showEmptyToast: true);
       return;
     }
     final val = widget.controller.value;
@@ -1239,7 +1486,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                       textAlignVertical: TextAlignVertical.top,
                       keyboardType: TextInputType.multiline,
                       textInputAction: TextInputAction.newline,
-                      contextMenuBuilder: buildGrassBagEditableContextMenu,
+                      contextMenuBuilder: buildGrassBagEditableContextMenuWithPasteFallback(
+                        onEmptyPlainClipboardPaste: () =>
+                            _tryPasteClipboardBinaryAttachment(showEmptyToast: true),
+                      ),
                       contentInsertionConfiguration: ContentInsertionConfiguration(
                         allowedMimeTypes: const [
                           'image/png',
@@ -1638,7 +1888,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           icon: CupertinoIcons.compass_fill,
           onTap: () => showPresetSheet(context, ref),
         ),
-        if (snap.speechConfigured)
+        if (snap.speechConfigured || GrassBagNativeBridge.instance.isAndroidNative)
           GrassBagContextMenuItem(
             label: '语音输入',
             subtitle: '实时听写并插入当前光标位置',
@@ -1814,11 +2064,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       items: [
         GrassBagContextMenuItem(
           label: '粘贴剪贴板内容',
-          subtitle: '插入剪贴板文字到输入框',
+          subtitle: '插入剪贴板文字或截图附件',
           icon: CupertinoIcons.doc_on_clipboard,
           onTap: () => unawaited(_pasteClipboardIntoComposer()),
         ),
-        if (snap.speechConfigured)
+        if (snap.speechConfigured || GrassBagNativeBridge.instance.isAndroidNative)
           GrassBagContextMenuItem(
             label: '语音输入',
             subtitle: '开始实时语音听写',
@@ -1854,33 +2104,174 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     );
   }
 
+  void _insertVoiceTranscriptAtCursor(String text) {
+    final val = widget.controller.value;
+    final cur = val.text;
+    final sel = val.selection;
+    final start = sel.isValid ? sel.start.clamp(0, cur.length) : cur.length;
+    final end = sel.isValid ? sel.end.clamp(start, cur.length) : cur.length;
+    final needsLeadSpace = start > 0 &&
+        cur.codeUnitAt(start - 1) != 0x20 &&
+        cur.codeUnitAt(start - 1) != 0x0A;
+    final insert = needsLeadSpace ? ' $text' : text;
+    final updated = cur.replaceRange(start, end, insert);
+    widget.controller.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(
+        offset: start + insert.length,
+      ),
+    );
+  }
+
   void _openVoiceInput() {
     if (_plusOpen) _setPlusOpen(false);
     HapticFeedback.selectionClick();
     showVoiceInputSheet(
       context,
       ref,
+      existingDraftPreview: widget.controller.text,
       onTranscriptConfirmed: (text) {
-        final val = widget.controller.value;
-        final cur = val.text;
-        final sel = val.selection;
-        final start = sel.isValid ? sel.start.clamp(0, cur.length) : cur.length;
-        final end = sel.isValid ? sel.end.clamp(start, cur.length) : cur.length;
-        final needsLeadSpace = start > 0 &&
-            cur.codeUnitAt(start - 1) != 0x20 &&
-            cur.codeUnitAt(start - 1) != 0x0A;
-        final insert = needsLeadSpace ? ' $text' : text;
-        final updated = cur.replaceRange(start, end, insert);
-        widget.controller.value = TextEditingValue(
-          text: updated,
-          selection: TextSelection.collapsed(
-            offset: start + insert.length,
-          ),
-        );
+        _insertVoiceTranscriptAtCursor(text);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) widget.focusNode.requestFocus();
         });
       },
+      onSendDirectly: (text) {
+        if (text.trim().isEmpty) return;
+        final snap = ref.read(appProvider);
+        if (widget.controller.text.trim().isNotEmpty ||
+            snap.pendingAttachments.isNotEmpty ||
+            _pickedReferences.isNotEmpty ||
+            _activeQuote != null) {
+          _insertVoiceTranscriptAtCursor(text.trim());
+          unawaited(_submit());
+          return;
+        }
+        unawaited(
+          ref.read(appProvider.notifier).sendPrompt(text.trim()).then((sent) {
+            if (sent && mounted) widget.onMessageSent?.call();
+          }),
+        );
+      },
+    );
+  }
+
+  void _showAllowedCommandPrefixesSheet(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    showGrassBagSheet<void>(
+      context,
+      title: '本会话已放行命令前缀',
+      subtitle: '匹配以下前缀的命令在本会话内自动放行，可随时逐项收回',
+      icon: CupertinoIcons.checkmark_shield_fill,
+      preferredHeight: 320,
+      bodyBuilder: (sheetCtx) => Consumer(
+        builder: (ctx, sheetRef, _) {
+          final prefixes =
+              sheetRef.watch(appProvider.select((s) => s.sessionAllowedCommandPrefixes));
+          final tier = sheetRef.watch(appProvider.select((s) => s.glassTier));
+          final ctrl = sheetRef.read(appProvider.notifier);
+          if (prefixes.isEmpty) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(vertical: 16),
+              child: Text(
+                '当前会话暂无已自动放行的命令前缀。',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13, color: t.text3),
+              ),
+            );
+          }
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 220),
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final p in prefixes)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: GrassBagFresnelGlassSurface(
+                            borderRadius: 14,
+                            innerWell: true,
+                            padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+                            child: Row(
+                              children: [
+                                Icon(
+                                  CupertinoIcons.chevron_left_slash_chevron_right,
+                                  size: 13.5,
+                                  color: t.primary,
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    p,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: t.text,
+                                    ),
+                                  ),
+                                ),
+                                GrassBagSpringTap(
+                                  haptic: true,
+                                  onTap: () {
+                                    ctrl.revokeAllowedCommandPrefix(p);
+                                    if (sheetRef.read(appProvider).sessionAllowedCommandPrefixes.isEmpty) {
+                                      Navigator.of(sheetCtx).pop();
+                                    }
+                                  },
+                                  child: GrassBagFresnelGlassSurface(
+                                    isPill: true,
+                                    innerWell: true,
+                                    tintColor: t.errSoft,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 5,
+                                    ),
+                                    child: Text(
+                                      '收回',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.err,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              if (prefixes.length >= 2) ...[
+                const SizedBox(height: 6),
+                GrassBagSecondaryGlassButton(
+                  label: '全部收回 (${prefixes.length})',
+                  icon: CupertinoIcons.trash,
+                  height: 40,
+                  tier: tier,
+                  insideGlass: true,
+                  destructive: true,
+                  onTap: () {
+                    ctrl.clearAllowedCommandPrefixesForActiveSession();
+                    Navigator.of(sheetCtx).pop();
+                  },
+                ),
+              ],
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -2031,7 +2422,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         _mentionTrigger != '@') {
       _needsRefFetchAfterComposing = false;
       _refDebounceTimer?.cancel();
-      final q = nextQuery;
+      final q = ChatComposerDock.splitMentionQueryAndLineAnchor(nextQuery).query;
       final seq = ++_refReqSeq;
       final reqHostId = ref.read(appProvider).activeHostId;
       _loadingRefs = true;
@@ -2131,6 +2522,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
         }
       } else if (activeTrigger == '@') {
         final isSessionRef = refItem != null && refItem['kind'] == 'session';
+        final lineSuffix =
+            ChatComposerDock.splitMentionQueryAndLineAnchor(_mentionQuery).lineSuffix;
+        final effectiveReplacement = (!isSessionRef &&
+                lineSuffix.isNotEmpty &&
+                !replacement.contains(':L'))
+            ? '$replacement$lineSuffix'
+            : replacement;
         final val = widget.controller.value;
         final raw = val.text;
         final cursor = val.selection.isValid
@@ -2154,7 +2552,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             );
           } else {
             final hasNextSpace = afterToken.startsWith(' ');
-            final insert = hasNextSpace ? '@$replacement' : '@$replacement ';
+            final insert =
+                hasNextSpace ? '@$effectiveReplacement' : '@$effectiveReplacement ';
             final updated = raw.replaceRange(start, tokenEnd, insert);
             final nextOffset =
                 (start + insert.length + (hasNextSpace ? 1 : 0)).clamp(0, updated.length);
@@ -2165,7 +2564,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           }
         }
         if (refItem != null && (refItem['path'] ?? '').isNotEmpty) {
-          final path = refItem['path']!;
+          final path = isSessionRef ? refItem['path']! : effectiveReplacement;
           if (!_pickedReferences.any((r) => r['path'] == path)) {
             _pickedReferences.add({
               'kind': refItem['kind'] ?? 'file',
@@ -2490,6 +2889,21 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       showRemoteHostAuthSheet(context, ref, appSnapshot.activeHost);
       return;
     }
+    if ((text == '/model' || text == '／model') && !hasAtt) {
+      ctrl.setComposerDraftForScope(appSnapshot.activeHostId, appSnapshot.activeSessionId, '');
+      _suppressDraftSync = true;
+      widget.controller.clear();
+      _suppressDraftSync = false;
+      setState(() {
+        _hasText = false;
+        _mentionTrigger = null;
+        _mentionQuery = '';
+        _mentionStartOffset = -1;
+      });
+      _syncSuggestionsNotifier(false);
+      showModelSheet(context, ref, onOpenModelSettings: widget.onOpenModelSettings);
+      return;
+    }
     final isSlashPrompt = text.startsWith('/') || text.startsWith('／');
     if (!isSlashPrompt &&
         appSnapshot.isDshConnected &&
@@ -2518,11 +2932,17 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     final startSessionId = appSnapshot.activeSessionId;
     var expectedRenderGen = appSnapshot.sessionRenderGen;
     final editCtx = widget.editingContextNotifier?.value;
-    final shouldForkBefore =
-        editCtx != null && _editBranchResend && editCtx.canForkBefore && !appSnapshot.isStreaming;
-    final shouldRestartFirstTurn =
-        editCtx != null && _editBranchResend && !editCtx.canForkBefore && editCtx.isFirstTurn && !appSnapshot.isStreaming;
-    final savedAttachments = (shouldForkBefore || shouldRestartFirstTurn)
+    final resolvedEditTurnIdx = editCtx == null
+        ? -1
+        : (editCtx.turnIndex >= 0
+            ? editCtx.turnIndex
+            : appSnapshot.turns.indexWhere((t) => t.turnId == editCtx.turnId));
+    final shouldBranchEdit = editCtx != null &&
+        _editBranchResend &&
+        editCtx.canBranchOrRestart &&
+        !appSnapshot.isStreaming &&
+        resolvedEditTurnIdx >= 0;
+    final savedAttachments = shouldBranchEdit
         ? List<ComposerAttachment>.of(appSnapshot.pendingAttachments)
         : const <ComposerAttachment>[];
     // Preserve soft-keyboard focus across keyboard Send and Send-orb tap so users
@@ -2589,24 +3009,24 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     });
     _activeSuggestionIdxNotifier.value = 0;
     _syncSuggestionsNotifier(false);
-    if (shouldForkBefore && editCtx.forkBeforeTurnId != null) {
+    if (shouldBranchEdit) {
       _forkingForEditSend = true;
-      late final bool forked;
+      late final bool branched;
       try {
-        forked = await ctrl.forkActiveSession(
-          turnId: editCtx.forkBeforeTurnId,
-          syncAfter: false,
-        );
+        branched = await ctrl.branchForEditedTurn(resolvedEditTurnIdx);
       } finally {
         _forkingForEditSend = false;
       }
       if (!mounted) return;
-      if (!forked) {
+      if (!branched) {
         _pickedReferences
           ..clear()
           ..addAll(savedRefs);
         _stashedPickedReferences = savedStashedRefs;
         _stashedQuote = savedStashedQuote;
+        if (savedAttachments.isNotEmpty) {
+          ctrl.setPendingAttachments(savedAttachments);
+        }
         setState(() {
           _submitting = false;
           _activeQuote = savedQuote;
@@ -2621,16 +3041,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       }
       expectedRenderGen = ref.read(appProvider).sessionRenderGen;
       _lastSeenRenderGen = expectedRenderGen;
-      _flushDraftSync();
-    } else if (shouldRestartFirstTurn) {
-      _forkingForEditSend = true;
-      try {
-        ctrl.startNewChat();
-      } finally {
-        _forkingForEditSend = false;
+      if (resolvedEditTurnIdx > 0) {
+        _flushDraftSync();
       }
-      expectedRenderGen = ref.read(appProvider).sessionRenderGen;
-      _lastSeenRenderGen = expectedRenderGen;
     }
     final sent = await ref.read(appProvider.notifier).sendPrompt(
           promptToSend,
@@ -2679,8 +3092,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           widget.controller.text,
         );
       }
-      // If the user edited-and-resent in place (without forking/restarting), restore any stashed draft, refs & quote!
-      if (editCtx != null && !shouldForkBefore && !shouldRestartFirstTurn) {
+      // If the user edited-and-resent in place (without forking/restarting), restore any stashed draft, attachments, refs & quote!
+      if (editCtx != null && !shouldBranchEdit) {
+        if (editCtx.stashedAttachments.isNotEmpty) {
+          ctrl.setPendingAttachments(editCtx.stashedAttachments);
+        }
         if (widget.controller.text.isEmpty &&
             (editCtx.stashedDraft.isNotEmpty ||
                 savedStashedRefs.isNotEmpty ||
@@ -2709,7 +3125,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       if (savedQuote != null) {
         setState(() => _activeQuote = savedQuote);
       }
-      if (editCtx != null && !shouldForkBefore && !shouldRestartFirstTurn) {
+      if (editCtx != null && !shouldBranchEdit) {
         _stashedPickedReferences = savedStashedRefs;
         _stashedQuote = savedStashedQuote;
         _hadEditingContext = true;
@@ -2793,9 +3209,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
               turnId: activeEdit.turnId,
               originalText: activeEdit.originalText,
               stashedDraft: draft,
+              turnIndex: activeEdit.turnIndex,
               forkBeforeTurnId: activeEdit.forkBeforeTurnId,
               isFirstTurn: activeEdit.isFirstTurn,
               originalAttachmentCount: activeEdit.originalAttachmentCount,
+              stashedAttachments: activeEdit.stashedAttachments,
               references: activeEdit.references,
             );
           }
@@ -2828,10 +3246,17 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             glassTier: s.glassTier,
             activePermission: s.activePermission,
             planMode: s.planMode,
+            planReadyProse: (!s.isStreaming &&
+                    s.planMode &&
+                    s.turns.isNotEmpty &&
+                    !s.turns.last.hasError)
+                ? s.turns.last.combinedAssistantProse.trim()
+                : '',
             speechConfigured: s.speechConfigured,
             pendingApprovalCommand: s.pendingApprovalCommand,
             pendingApprovalInteractionId: s.pendingApprovalInteractionId,
             pendingApprovalToolName: s.pendingApprovalToolName,
+            pendingApprovalSubagentLabel: s.pendingApprovalSubagentLabel,
             activePendingInteractionCount: s.activePendingInteractionCount,
             activePendingInteractionIndex: s.activePendingInteractionIndex,
             activeQuestion: s.activeQuestion,
@@ -2844,6 +3269,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             isStreaming: s.isStreaming,
             isStopping: s.isStopping,
             isCompactingContext: s.isCompactingContext,
+            isTtsSpeaking: s.isTtsSpeaking,
+            allowedCommandPrefixCount: s.sessionAllowedCommandPrefixes.length,
             canCycleEffort: model != null && model.efforts.length >= 2,
             enterToSend: s.enterToSend,
             busyEnterMode: s.busyEnterMode,
@@ -2920,6 +3347,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     final showReadOnlyPill =
         perm.id == 'read-only' && !showExpandedTakeover && !state.isEmptyChat && !_plusOpen;
     final showPlanPill = state.planMode && !showExpandedTakeover && !_plusOpen;
+    final showTtsPill = state.isTtsSpeaking && !showExpandedTakeover && !_plusOpen;
+    final showAllowedPrefixesPill = state.allowedCommandPrefixCount > 0 &&
+        !showExpandedTakeover &&
+        !state.isEmptyChat &&
+        !_plusOpen;
     final showCompactNudgePill = state.contextPctHigh >= 80 &&
         !_compactNudgeDismissed &&
         !state.isStreaming &&
@@ -2929,8 +3361,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     if (state.contextPctHigh < 80 && _compactNudgeDismissed) {
       _compactNudgeDismissed = false;
     }
-    final hasStatusPills =
-        showRiskPill || showReadOnlyPill || showPlanPill || showCompactNudgePill || state.isCompactingContext;
+    final hasStatusPills = showRiskPill ||
+        showReadOnlyPill ||
+        showPlanPill ||
+        showTtsPill ||
+        showAllowedPrefixesPill ||
+        showCompactNudgePill ||
+        state.isCompactingContext;
     final screenW = MediaQuery.sizeOf(context).width;
     final isWide = screenW >= 540;
 
@@ -3212,6 +3649,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         final leafActiveSessionId = _mentionTrigger == '@'
                             ? leafRef.watch(appProvider.select((s) => s.activeSessionId))
                             : null;
+                        final leafTurns = _mentionTrigger == '@'
+                            ? leafRef.watch(appProvider.select((s) => s.turns))
+                            : const <NormalizedTurn>[];
                         return ValueListenableBuilder<int>(
                           valueListenable: _suggestionTickNotifier,
                           builder: (context, _, __) {
@@ -3226,43 +3666,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     final seen = <String>{};
                                     final candidates =
                                         <({Map<String, String> item, int rank, int sectionOrder})>[];
-                                    bool isSubsequence(String needle, String haystack) {
-                                      var ni = 0;
-                                      for (var hi = 0;
-                                          hi < haystack.length && ni < needle.length;
-                                          hi++) {
-                                        if (haystack.codeUnitAt(hi) == needle.codeUnitAt(ni)) {
-                                          ni++;
-                                        }
-                                      }
-                                      return ni == needle.length;
-                                    }
-                                    int rankFor(String path, String label) {
-                                      final q = _mentionQuery.trim();
-                                      if (q.isEmpty) return 0;
-                                      final pLow = path.toLowerCase();
-                                      final lLow = label.toLowerCase();
-                                      final slash = pLow.lastIndexOf('/');
-                                      final base = slash >= 0 ? pLow.substring(slash + 1) : pLow;
-                                      if (base.startsWith(q) || lLow.startsWith(q)) return 0;
-                                      if (base.contains(q) || lLow.contains(q)) return 1;
-                                      if (pLow.contains(q)) return 2;
-                                      final tokens = q
-                                          .split(RegExp(r'\s+'))
-                                          .where((w) => w.isNotEmpty)
-                                          .toList();
-                                      if (tokens.length > 1) {
-                                        final combined = '$pLow $lLow';
-                                        if (tokens.every(combined.contains)) return 3;
-                                      }
-                                      if (q.length >= 2 &&
-                                          (isSubsequence(q, base) ||
-                                              isSubsequence(q, lLow) ||
-                                              isSubsequence(q, pLow))) {
-                                        return 4;
-                                      }
-                                      return -1;
-                                    }
+                                    int rankFor(String path, String label) =>
+                                        ChatComposerDock.scoreMentionCandidate(
+                                          _mentionQuery,
+                                          path,
+                                          label,
+                                        );
                                     // 1. Modified workspace files (0ms instant, highest Codex relevance!)
                                     for (final d in leafWorkspaceDiffs) {
                                       final p = d.path.trim();
@@ -3280,6 +3689,59 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             'kind': 'file',
                                             'section': 'modified',
                                             'diffBadge': badge,
+                                          },
+                                          rank: rank,
+                                          sectionOrder: 0,
+                                        ));
+                                      }
+                                    }
+                                    // 1b. Recent conversation-touched files (deliverables, @refs, tool file paths)
+                                    final recentTurnPaths = <String>[];
+                                    for (var ti = leafTurns.length - 1;
+                                        ti >= 0 && recentTurnPaths.length < 8;
+                                        ti--) {
+                                      final turn = leafTurns[ti];
+                                      for (final deliv in turn.deliverables) {
+                                        final dp = (deliv['path'] ?? '').toString().trim();
+                                        if (dp.isNotEmpty &&
+                                            !dp.startsWith('http') &&
+                                            !recentTurnPaths.contains(dp)) {
+                                          recentTurnPaths.add(dp);
+                                        }
+                                      }
+                                      final uRefs = turn.userMessage?.references ?? const [];
+                                      for (final r in uRefs) {
+                                        if (r['kind'] == 'session') continue;
+                                        final rp = _parseFileLineRange(
+                                          (r['path'] ?? '').toString(),
+                                        ).filePath;
+                                        if (rp.isNotEmpty && !recentTurnPaths.contains(rp)) {
+                                          recentTurnPaths.add(rp);
+                                        }
+                                      }
+                                      for (final step in turn.steps) {
+                                        if (step is ToolStep) {
+                                          final hit = RegExp(
+                                            r"""(?:^|[\s`'"(])([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]{1,8})(?:$|[\s`'")\],:])""",
+                                          ).firstMatch('${step.title} ${step.summary}');
+                                          final fp = (hit?.group(1) ?? '').trim();
+                                          if (fp.contains('/') &&
+                                              !fp.startsWith('http') &&
+                                              !recentTurnPaths.contains(fp)) {
+                                            recentTurnPaths.add(fp);
+                                          }
+                                        }
+                                      }
+                                    }
+                                    for (final p in recentTurnPaths) {
+                                      final rank = rankFor(p, '');
+                                      if (rank >= 0 && seen.add(p)) {
+                                        candidates.add((
+                                          item: {
+                                            'path': p,
+                                            'kind': 'file',
+                                            'section': 'recent',
+                                            'diffBadge': '近期',
                                           },
                                           rank: rank,
                                           sectionOrder: 0,
@@ -3328,6 +3790,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     }
                                     // 4. 0ms local recent sessions (so `@` always surfaces conversations!)
                                     var localSessAdded = 0;
+                                    final cleanMentionQ =
+                                        ChatComposerDock.splitMentionQueryAndLineAnchor(
+                                          _mentionQuery,
+                                        ).query;
                                     for (final s in leafSessions) {
                                       if (s.archived || s.id == leafActiveSessionId) continue;
                                       final p = 'session:${s.id}';
@@ -3343,14 +3809,22 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                           rank: rank,
                                           sectionOrder: 2,
                                         ));
-                                        if (++localSessAdded >= 6 && _mentionQuery.isEmpty) break;
+                                        if (++localSessAdded >= 6 && cleanMentionQ.isEmpty) break;
                                       }
                                     }
-                                    if (_mentionQuery.isNotEmpty) {
+                                    if (cleanMentionQ.isNotEmpty) {
                                       candidates.sort((a, b) {
                                         final byRank = a.rank.compareTo(b.rank);
                                         if (byRank != 0) return byRank;
-                                        return a.sectionOrder.compareTo(b.sectionOrder);
+                                        final bySec = a.sectionOrder.compareTo(b.sectionOrder);
+                                        if (bySec != 0) return bySec;
+                                        final ap = a.item['path'] ?? '';
+                                        final bp = b.item['path'] ?? '';
+                                        final aBase = ap.substring(ap.lastIndexOf('/') + 1);
+                                        final bBase = bp.substring(bp.lastIndexOf('/') + 1);
+                                        final byBaseLen = aBase.length.compareTo(bBase.length);
+                                        if (byBaseLen != 0) return byBaseLen;
+                                        return ap.length.compareTo(bp.length);
                                       });
                                     } else {
                                       candidates.sort(
@@ -3689,6 +4163,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                               curSection != prevSection;
                                                           final sectionTitle = switch (curSection) {
                                                             'modified' => '已修改文件',
+                                                            'recent' => '近期提及',
                                                             'session' => '历史对话',
                                                             _ => '工作区文件',
                                                           };
@@ -3713,7 +4188,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                               : (lastSlash > 0
                                                                   ? rawPath.substring(0, lastSlash)
                                                                   : '');
-                                                          final q = _mentionQuery.trim().toLowerCase();
+                                                          final q = ChatComposerDock
+                                                              .splitMentionQueryAndLineAnchor(
+                                                                _mentionQuery,
+                                                              )
+                                                              .query
+                                                              .trim()
+                                                              .toLowerCase();
                                                           final basePrimaryStyle = TextStyle(
                                                             fontFamily: isSess ? null : 'monospace',
                                                             fontSize: 12.5,
@@ -3949,7 +4430,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     child: _PlusDeckContent(
                                       onClose: () => _setPlusOpen(false),
                                       onOpenTerminal: widget.onOpenTerminal,
-                                      onOpenVoice: state.speechConfigured ? _openVoiceInput : null,
+                                      onOpenVoice: (state.speechConfigured ||
+                                              GrassBagNativeBridge.instance.isAndroidNative)
+                                          ? _openVoiceInput
+                                          : null,
                                       onTriggerMention: () => _triggerQuickInsertToken('@'),
                                       onTriggerSlash: () => _triggerQuickInsertToken('/'),
                                     ),
@@ -4275,62 +4759,51 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                               useOwnLayer: false,
                                               padding: const EdgeInsets.symmetric(horizontal: 12),
                                               onTap: () {
-                                                // Avoid firing hardcoded execution prompts on accidental single tap
-                                                // beside the '×' button — open a crisp 2-action confirm sheet!
                                                 final canApproveNow =
-                                                    !state.isEmptyChat && !state.isStreaming;
+                                                    state.planReadyProse.isNotEmpty;
+                                                final parsedSteps = canApproveNow
+                                                    ? ChatComposerDock.extractPlanSteps(
+                                                        state.planReadyProse,
+                                                      )
+                                                    : const <String>[];
                                                 showGrassBagSheet<void>(
                                                   context,
-                                                  title: '计划模式',
+                                                  title: canApproveNow ? '审阅并批准计划' : '计划模式',
                                                   subtitle: canApproveNow
-                                                      ? '方案确认无误后，可退出计划模式并开始执行'
-                                                      : '当前为只规划不改动模式，助手会先给出步骤方案',
+                                                      ? (parsedSteps.isNotEmpty
+                                                          ? '可勾选本次要执行的步骤，或补充微调要求后开始执行'
+                                                          : '确认方案无误或补充微调说明后，退出计划模式并执行')
+                                                      : '当前为只规划不改动模式，助手输出完整方案后可在此审阅并执行',
                                                   icon: CupertinoIcons.list_bullet_indent,
-                                                  preferredHeight: canApproveNow ? 228 : 186,
-                                                  bodyBuilder: (sheetCtx) => Column(
-                                                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                                                    mainAxisSize: MainAxisSize.min,
-                                                    children: [
-                                                      if (canApproveNow) ...[
-                                                        GrassBagPrimaryGlassButton(
-                                                          label: '批准方案并开始执行',
-                                                          icon: CupertinoIcons.play_arrow_solid,
-                                                          height: 44,
-                                                          tier: state.glassTier,
-                                                          insideGlass: true,
-                                                          onTap: () {
-                                                            Navigator.of(sheetCtx).pop();
-                                                            HapticFeedback.mediumImpact();
-                                                            unawaited(() async {
-                                                              final ok =
-                                                                  await ctrl.setPlanMode(false);
-                                                              if (!mounted) return;
-                                                              if (!ok) {
-                                                                ctrl.showToast(
-                                                                  '退出计划模式失败，未开始执行，请稍后重试',
-                                                                  tone: ToastTone.warn,
-                                                                );
-                                                                return;
-                                                              }
-                                                              await ctrl
-                                                                  .sendPrompt('请按上述方案开始执行。');
-                                                            }());
-                                                          },
-                                                        ),
-                                                        const SizedBox(height: 10),
-                                                      ],
-                                                      GrassBagSecondaryGlassButton(
-                                                        label: '仅退出计划模式',
-                                                        icon: CupertinoIcons.xmark,
-                                                        height: 42,
-                                                        tier: state.glassTier,
-                                                        insideGlass: true,
-                                                        onTap: () {
-                                                          Navigator.of(sheetCtx).pop();
-                                                          unawaited(ctrl.setPlanMode(false));
-                                                        },
-                                                      ),
-                                                    ],
+                                                  preferredHeight: canApproveNow
+                                                      ? (parsedSteps.isNotEmpty ? 460 : 300)
+                                                      : 186,
+                                                  bodyBuilder: (sheetCtx) =>
+                                                      _InteractivePlanApprovalSheetBody(
+                                                    canApproveNow: canApproveNow,
+                                                    parsedSteps: parsedSteps,
+                                                    tier: state.glassTier,
+                                                    onApproveExecute: (executionPrompt) {
+                                                      Navigator.of(sheetCtx).pop();
+                                                      GrassBagHaptics.confirm();
+                                                      unawaited(() async {
+                                                        final ok =
+                                                            await ctrl.setPlanMode(false);
+                                                        if (!mounted) return;
+                                                        if (!ok) {
+                                                          ctrl.showToast(
+                                                            '退出计划模式失败，未开始执行，请稍后重试',
+                                                            tone: ToastTone.warn,
+                                                          );
+                                                          return;
+                                                        }
+                                                        await ctrl.sendPrompt(executionPrompt);
+                                                      }());
+                                                    },
+                                                    onExitOnly: () {
+                                                      Navigator.of(sheetCtx).pop();
+                                                      unawaited(ctrl.setPlanMode(false));
+                                                    },
                                                   ),
                                                 );
                                               },
@@ -4341,7 +4814,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                       size: 13.5, color: t.dusk),
                                                   const SizedBox(width: 6),
                                                   Text(
-                                                    (!state.isEmptyChat && !state.isStreaming)
+                                                    state.planReadyProse.isNotEmpty
                                                         ? '计划模式 · 批准并执行'
                                                         : '计划模式',
                                                     style: TextStyle(
@@ -4387,6 +4860,71 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                   ),
                                                   const SizedBox(width: 2),
                                                   Icon(CupertinoIcons.chevron_right, size: 12, color: t.warn),
+                                                ],
+                                              ),
+                                            ),
+                                          if (showTtsPill)
+                                            GrassBagGlassPillButton(
+                                              key: const ValueKey('composer-tts-speaking-pill'),
+                                              tier: state.glassTier,
+                                              height: 34,
+                                              useOwnLayer: false,
+                                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                                              onTap: () => unawaited(ctrl.stopSpeakingTurn()),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  GrassBagStatusDot(
+                                                    color: t.primary,
+                                                    pulsing: true,
+                                                    size: 7,
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                  Icon(
+                                                    CupertinoIcons.speaker_2_fill,
+                                                    size: 13.5,
+                                                    color: t.primary,
+                                                  ),
+                                                  const SizedBox(width: 5),
+                                                  Text(
+                                                    '正在朗读 · 停止',
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: t.primary,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          if (showAllowedPrefixesPill)
+                                            GrassBagGlassPillButton(
+                                              key: const ValueKey('composer-allowed-prefixes-pill'),
+                                              tier: state.glassTier,
+                                              height: 34,
+                                              useOwnLayer: false,
+                                              padding: const EdgeInsets.symmetric(horizontal: 11),
+                                              onTap: () => _showAllowedCommandPrefixesSheet(context),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    CupertinoIcons.checkmark_shield_fill,
+                                                    size: 13.5,
+                                                    color: t.ok,
+                                                  ),
+                                                  const SizedBox(width: 5),
+                                                  Text(
+                                                    '已放行 ${state.allowedCommandPrefixCount} 项命令',
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight: FontWeight.w600,
+                                                      fontFeatures: const [
+                                                        FontFeature.tabularFigures(),
+                                                      ],
+                                                      color: t.ok,
+                                                    ),
+                                                  ),
                                                 ],
                                               ),
                                             ),
@@ -4471,6 +5009,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                       ),
                       command: state.pendingApprovalCommand!,
                       toolName: state.pendingApprovalToolName,
+                      subagentLabel: state.pendingApprovalSubagentLabel,
+                      approvablePrefix: GrassBagController.extractApprovableCommandPrefix(
+                        state.pendingApprovalCommand,
+                        state.pendingApprovalToolName,
+                      ),
                       workspaceName: state.activeWorkspace,
                       isDirectMode: state.hostDirectMode,
                       pendingCount: state.activePendingInteractionCount,
@@ -4490,6 +5033,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                       maxHeight: takeoverMaxH,
                       tier: state.glassTier,
                       onDecision: ctrl.resolveApproval,
+                      onApprovePrefix: ctrl.approveWithCommandPrefix,
+                      onDenyWithFeedback: ctrl.denyApprovalWithFeedback,
                     )
                   : (showQuestion && !_takeoverCollapsed)
                       ? _UserQuestionTakeoverCard(
@@ -4554,7 +5099,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                             )
                           : GlassBackdropGroup(
                               key: const ValueKey('composer-pill-group'),
-                              enabled: false,
+                              enabled: true,
+                              joinEnclosing: true,
                               child: GestureDetector(
                                 behavior: HitTestBehavior.translucent,
                                 onVerticalDragStart: (_) {
@@ -4622,10 +5168,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     tier: state.glassTier,
                                     borderRadius: 28,
                                     elevated: true,
-                                    // Smooth calibrated Regular Liquid Glass over scrolling chat & moving IME:
-                                    // crystal clear readability without sharp-text ghosting or scanlines!
-                                    useCardQuality: true,
-                                    interactiveGlow: false,
+                                    // True Kyant/iOS 27 premium refractive Liquid Glass on the hero
+                                    // composer capsule (shares the shell's single Impeller backdrop read!):
+                                    useCardQuality: false,
+                                    interactiveGlow: true,
                                     padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
                                     child: Column(
                                   mainAxisSize: MainAxisSize.min,
@@ -4641,10 +5187,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                               key: const ValueKey('composer-offline-unsent-strip'),
                                               padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
                                       child: GrassBagFresnelGlassSurface(
-                                        borderRadius: 14,
+                                        borderRadius: 18,
                                         innerWell: true,
                                         tintColor: t.warnSoft,
-                                        padding: const EdgeInsets.fromLTRB(10, 5, 4, 5),
+                                        padding: const EdgeInsets.fromLTRB(11, 5.5, 5, 5.5),
                                         child: Row(
                                           children: [
                                             Icon(
@@ -5873,7 +6419,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                               onSubmitted: state.enterToSend
                                                   ? (_) => unawaited(_submit())
                                                   : null,
-                                              contextMenuBuilder: buildGrassBagEditableContextMenu,
+                                              contextMenuBuilder:
+                                                  buildGrassBagEditableContextMenuWithPasteFallback(
+                                                onEmptyPlainClipboardPaste: () =>
+                                                    _tryPasteClipboardBinaryAttachment(
+                                                  showEmptyToast: true,
+                                                ),
+                                              ),
                                               contentInsertionConfiguration:
                                                   ContentInsertionConfiguration(
                                                 allowedMimeTypes: const <String>[
@@ -5963,15 +6515,48 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                 final newlineCount = '\n'.allMatches(val.text).length;
                                                 final showExpand = len >= 90 || newlineCount >= 2;
                                                 final showCount = len >= 2000;
-                                                if (!showExpand && !showCount) {
+                                                final slashArgHint =
+                                                    ChatComposerDock.slashCommandArgumentHintFor(
+                                                  val.text,
+                                                );
+                                                if (!showExpand && !showCount && slashArgHint == null) {
                                                   return const SizedBox.shrink();
                                                 }
                                                 final warn = len >= 8000;
                                                 return Padding(
                                                   padding: const EdgeInsets.only(top: 2),
                                                   child: Row(
-                                                    mainAxisAlignment: MainAxisAlignment.end,
                                                     children: [
+                                                      if (slashArgHint != null)
+                                                        Expanded(
+                                                          child: Row(
+                                                            children: [
+                                                              Icon(
+                                                                CupertinoIcons.command,
+                                                                size: 11,
+                                                                color: t.primary.withValues(alpha: 0.78),
+                                                              ),
+                                                              const SizedBox(width: 4),
+                                                              Expanded(
+                                                                child: Text(
+                                                                  slashArgHint,
+                                                                  key: const ValueKey(
+                                                                    'composer-slash-arg-hint',
+                                                                  ),
+                                                                  maxLines: 1,
+                                                                  overflow: TextOverflow.ellipsis,
+                                                                  style: TextStyle(
+                                                                    fontSize: 11,
+                                                                    fontWeight: FontWeight.w500,
+                                                                    color: t.text3,
+                                                                  ),
+                                                                ),
+                                                              ),
+                                                            ],
+                                                          ),
+                                                        )
+                                                      else
+                                                        const Spacer(),
                                                       if (showCount) ...[
                                                         Text(
                                                           '$len 字',
@@ -6254,7 +6839,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                 ),
                                               ),
                                               if (showEffortChip) ...[
-                                                const SizedBox(width: 5),
+                                                const SizedBox(width: 4),
                                                 Semantics(
                                                   button: state.canCycleEffort,
                                                   label: '思考深度：$effortBadge',
@@ -6287,61 +6872,69 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                     onHorizontalDragCancel: state.canCycleEffort
                                                         ? () => _effortScrubAccum = 0.0
                                                         : null,
-                                                    child: GrassBagFresnelGlassSurface(
-                                                      isPill: true,
-                                                      innerWell: true,
-                                                      tintColor: t.primarySoft,
+                                                    child: Padding(
                                                       padding: const EdgeInsets.symmetric(
-                                                        horizontal: 6.5,
-                                                        vertical: 2.5,
+                                                        horizontal: 3,
+                                                        vertical: 4,
                                                       ),
-                                                      child: AnimatedSwitcher(
-                                                        duration: GrassBagMotion.duration(
-                                                          context,
-                                                          const Duration(milliseconds: 200),
-                                                        ),
-                                                        switchInCurve:
-                                                            GrassBagMotion.nonOverlappingInCurve,
-                                                        switchOutCurve:
-                                                            GrassBagMotion.nonOverlappingOutCurve,
-                                                        transitionBuilder: (child, anim) =>
-                                                            FadeTransition(
-                                                          opacity: anim,
-                                                          child: ScaleTransition(
-                                                            scale: Tween<double>(
-                                                              begin: 0.88,
-                                                              end: 1.0,
-                                                            ).animate(anim),
-                                                            child: child,
+                                                      child: Row(
+                                                        mainAxisSize: MainAxisSize.min,
+                                                        children: [
+                                                          Container(
+                                                            width: 1.0,
+                                                            height: 11.0,
+                                                            margin: const EdgeInsets.only(right: 5.5),
+                                                            color: t.sep,
                                                           ),
-                                                        ),
-                                                        child: Row(
-                                                          key: ValueKey(
-                                                            'effort:$effortBadge:${state.activeEffortDepth}',
-                                                          ),
-                                                          mainAxisSize: MainAxisSize.min,
-                                                          children: [
-                                                            if (state.activeEffortDepth >= 0 &&
-                                                                !tightRow) ...[
-                                                              GrassBagEffortDepthBars(
-                                                                level: state.activeEffortDepth,
-                                                                activeColor: t.primary,
-                                                                inactiveColor: t.primary
-                                                                    .withValues(alpha: 0.24),
-                                                                compact: true,
-                                                              ),
-                                                              const SizedBox(width: 4),
-                                                            ],
-                                                            Text(
-                                                              effortBadge!,
-                                                              style: TextStyle(
-                                                                fontSize: 10.5,
-                                                                fontWeight: FontWeight.w600,
-                                                                color: t.primary,
+                                                          AnimatedSwitcher(
+                                                            duration: GrassBagMotion.duration(
+                                                              context,
+                                                              const Duration(milliseconds: 200),
+                                                            ),
+                                                            switchInCurve:
+                                                                GrassBagMotion.nonOverlappingInCurve,
+                                                            switchOutCurve:
+                                                                GrassBagMotion.nonOverlappingOutCurve,
+                                                            transitionBuilder: (child, anim) =>
+                                                                FadeTransition(
+                                                              opacity: anim,
+                                                              child: ScaleTransition(
+                                                                scale: Tween<double>(
+                                                                  begin: 0.88,
+                                                                  end: 1.0,
+                                                                ).animate(anim),
+                                                                child: child,
                                                               ),
                                                             ),
-                                                          ],
-                                                        ),
+                                                            child: Row(
+                                                              key: ValueKey(
+                                                                'effort:$effortBadge:${state.activeEffortDepth}',
+                                                              ),
+                                                              mainAxisSize: MainAxisSize.min,
+                                                              children: [
+                                                                if (state.activeEffortDepth >= 0 &&
+                                                                    !tightRow) ...[
+                                                                  GrassBagEffortDepthBars(
+                                                                    level: state.activeEffortDepth,
+                                                                    activeColor: t.primary,
+                                                                    inactiveColor: t.primary
+                                                                        .withValues(alpha: 0.24),
+                                                                    compact: true,
+                                                                  ),
+                                                                  const SizedBox(width: 4),
+                                                                ],
+                                                                Text(
+                                                                  effortBadge!,
+                                                                  style: TextStyle(
+                                                                    fontSize: 11,
+                                                                    fontWeight: FontWeight.w600,
+                                                                    color: t.primary,
+                                                                  ),
+                                                                ),
+                                                              ],
+                                                            ),
+                                                          ),
+                                                        ],
                                                       ),
                                                     ),
                                                   ),
@@ -6450,7 +7043,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   padding: const EdgeInsets.only(right: 4),
                                   child: Tooltip(
                                     message: '点击选择发送方式（插话/排队/打断）· 长按切换默认',
-                                    child: GestureDetector(
+                                    child: GrassBagSpringTap(
+                                      onTap: () {
+                                        _setStreamModeDeckOpen(!_streamModeDeckOpen);
+                                      },
                                       onLongPress: () {
                                         HapticFeedback.mediumImpact();
                                         final next = state.busyEnterMode == 'steer' ? 'queue' : 'steer';
@@ -6460,14 +7056,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                           tone: ToastTone.info,
                                         );
                                       },
-                                      child: GrassBagSpringTap(
-                                        onTap: () {
-                                          _setStreamModeDeckOpen(!_streamModeDeckOpen);
-                                        },
-                                        pressedScale: 0.94,
-                                        enablePointerGlow: false,
-                                        haptic: true,
-                                        child: GrassBagFresnelGlassSurface(
+                                      pressedScale: 0.94,
+                                      enablePointerGlow: false,
+                                      haptic: true,
+                                      child: GrassBagFresnelGlassSurface(
                                           isPill: true,
                                           innerWell: true,
                                           interactive: false,
@@ -6521,21 +7113,22 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     ),
                                   ),
                                 ),
-                              ),
 
-                              // Concentric Action Orb (Send / Steer / Queue / Stop / Mic when speech is configured)
+                              // Concentric Action Orb (Send / Steer / Queue / Stop / Mic when voice is available)
                               () {
+                                final voiceAvailable = state.speechConfigured ||
+                                    GrassBagNativeBridge.instance.isAndroidNative;
                                 final isStopOrb = (state.isStreaming || state.isStopping) && !hasText;
                                 final isFollowUpSend = state.isStreaming && hasText;
                                 final isOfflineDraft = !state.isDshConnected && !state.isStreaming;
                                 final showPrimarySpinner = _submitting && !isStopOrb;
                                 final orbInteractive = !state.isStopping &&
-                                    (hasText || state.isStreaming || state.speechConfigured);
+                                    (hasText || state.isStreaming || voiceAvailable);
                                 final orbEnabled = isStopOrb
                                     ? !state.isStopping
                                     : (!state.isStopping &&
                                         !_submitting &&
-                                        (hasText || state.speechConfigured));
+                                        (hasText || voiceAvailable));
                                 final primaryActive =
                                     (hasText && !state.isStopping && !isOfflineDraft) ||
                                     showPrimarySpinner;
@@ -6554,7 +7147,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                 ? (state.busyEnterMode == 'steer' ? '插话发送' : '排队发送')
                                                 : (hasText
                                                     ? '发送消息'
-                                                    : (state.speechConfigured ? '语音输入' : '发送消息')))));
+                                                    : (voiceAvailable ? '语音输入' : '发送消息')))));
                                 final effectiveTier =
                                     resolveEffectiveGlassTier(context, state.glassTier);
                                 final orbChild = AnimatedSwitcher(
@@ -6604,7 +7197,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                   ? sendIcon
                                                   : isStopOrb
                                                       ? CupertinoIcons.stop_fill
-                                                      : (state.speechConfigured
+                                                      : (voiceAvailable
                                                           ? CupertinoIcons.mic_fill
                                                           : CupertinoIcons.arrow_up),
                                               key: ValueKey(
@@ -6614,7 +7207,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                         : 'send')
                                                     : (isStopOrb
                                                         ? 'stop'
-                                                        : (state.speechConfigured
+                                                        : (voiceAvailable
                                                             ? 'mic'
                                                             : 'send')),
                                               ),
@@ -6625,7 +7218,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                   ? (isOfflineDraft ? t.warn : t.onPrimary)
                                                   : isStopOrb
                                                       ? t.err
-                                                      : (state.speechConfigured
+                                                      : (voiceAvailable
                                                           ? t.text
                                                           : t.text3),
                                             ),
@@ -6640,7 +7233,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     return;
                                   } else if (hasText) {
                                     _submit();
-                                  } else if (state.speechConfigured) {
+                                  } else if (voiceAvailable) {
                                     _openVoiceInput();
                                   }
                                 }
@@ -7320,6 +7913,8 @@ class _ApprovalTakeoverCard extends StatefulWidget {
     super.key,
     required this.command,
     required this.toolName,
+    this.subagentLabel,
+    this.approvablePrefix,
     required this.workspaceName,
     required this.isDirectMode,
     this.pendingCount = 1,
@@ -7329,10 +7924,14 @@ class _ApprovalTakeoverCard extends StatefulWidget {
     this.maxHeight = 560.0,
     required this.tier,
     required this.onDecision,
+    this.onApprovePrefix,
+    this.onDenyWithFeedback,
   });
 
   final String command;
   final String? toolName;
+  final String? subagentLabel;
+  final String? approvablePrefix;
   final String workspaceName;
   final bool isDirectMode;
   final int pendingCount;
@@ -7342,6 +7941,8 @@ class _ApprovalTakeoverCard extends StatefulWidget {
   final double maxHeight;
   final GrassBagGlassTier tier;
   final Future<bool> Function(String) onDecision;
+  final Future<bool> Function(String prefix)? onApprovePrefix;
+  final Future<bool> Function(String feedback)? onDenyWithFeedback;
 
   @override
   State<_ApprovalTakeoverCard> createState() => _ApprovalTakeoverCardState();
@@ -7351,6 +7952,9 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
   DateTime _mountedAt = DateTime.now();
   bool _decided = false;
   bool _copied = false;
+  bool _showDenyFeedback = false;
+  bool _hasFeedbackText = false;
+  final TextEditingController _feedbackCtrl = TextEditingController();
   Timer? _copiedResetTimer;
 
   static final RegExp _dangerCmdPattern = RegExp(
@@ -7359,11 +7963,26 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
   );
 
   @override
+  void initState() {
+    super.initState();
+    _feedbackCtrl.addListener(_onFeedbackChanged);
+  }
+
+  void _onFeedbackChanged() {
+    final next = _feedbackCtrl.text.trim().isNotEmpty;
+    if (next != _hasFeedbackText && mounted) {
+      setState(() => _hasFeedbackText = next);
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant _ApprovalTakeoverCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.command != widget.command || oldWidget.toolName != widget.toolName) {
       _decided = false;
       _copied = false;
+      _showDenyFeedback = false;
+      _feedbackCtrl.clear();
       _mountedAt = DateTime.now();
     }
   }
@@ -7371,7 +7990,30 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
   @override
   void dispose() {
     _copiedResetTimer?.cancel();
+    _feedbackCtrl.removeListener(_onFeedbackChanged);
+    _feedbackCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _handleApprovePrefix(String prefix) async {
+    if (_decided || widget.onApprovePrefix == null) return;
+    if (DateTime.now().difference(_mountedAt).inMilliseconds < 260) return;
+    setState(() => _decided = true);
+    final ok = await widget.onApprovePrefix!(prefix);
+    if (!ok && mounted) {
+      setState(() => _decided = false);
+    }
+  }
+
+  Future<void> _handleDenyWithFeedback() async {
+    if (_decided || widget.onDenyWithFeedback == null) return;
+    final note = _feedbackCtrl.text.trim();
+    if (note.isEmpty) return;
+    setState(() => _decided = true);
+    final ok = await widget.onDenyWithFeedback!(note);
+    if (!ok && mounted) {
+      setState(() => _decided = false);
+    }
   }
 
   Future<void> _handleTap(String action) async {
@@ -7553,6 +8195,36 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
                           ),
                         ),
                         const SizedBox(height: 3),
+                        if (widget.subagentLabel != null &&
+                            widget.subagentLabel!.trim().isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 3),
+                            child: GrassBagFresnelGlassSurface(
+                              isPill: true,
+                              innerWell: true,
+                              tintColor: t.duskSoft,
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(CupertinoIcons.sparkles, size: 11, color: t.dusk),
+                                  const SizedBox(width: 4),
+                                  Flexible(
+                                    child: Text(
+                                      '子代理「${widget.subagentLabel!.trim()}」请求确认',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.dusk,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         Row(
                           children: [
                             Flexible(
@@ -7765,8 +8437,139 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
                     ),
                   ),
                 ),
-              SizedBox(height: compactCard ? 10 : 15),
-              if (showAllowSession && compactCard)
+              SizedBox(height: compactCard ? 10 : 12),
+              if (!compactCard &&
+                  ((widget.approvablePrefix != null &&
+                          widget.onApprovePrefix != null &&
+                          showAllowSession &&
+                          !isDangerCmd) ||
+                      widget.onDenyWithFeedback != null))
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 9),
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      if (widget.approvablePrefix != null &&
+                          widget.onApprovePrefix != null &&
+                          showAllowSession &&
+                          !isDangerCmd)
+                        GrassBagSpringTap(
+                          haptic: true,
+                          enabled: !_decided,
+                          onTap: () {
+                            if (_decided) return;
+                            unawaited(_handleApprovePrefix(widget.approvablePrefix!));
+                          },
+                          child: GrassBagFresnelGlassSurface(
+                            isPill: true,
+                            innerWell: true,
+                            interactive: true,
+                            tintColor: t.primarySoft,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(CupertinoIcons.checkmark_seal_fill,
+                                    size: 12.5, color: t.primary),
+                                const SizedBox(width: 5),
+                                Text(
+                                  '本会话放行「${widget.approvablePrefix}」前缀',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.primary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      if (widget.onDenyWithFeedback != null)
+                        GrassBagSpringTap(
+                          haptic: true,
+                          enabled: !_decided,
+                          onTap: () {
+                            if (_decided) return;
+                            setState(() => _showDenyFeedback = !_showDenyFeedback);
+                          },
+                          child: GrassBagFresnelGlassSurface(
+                            isPill: true,
+                            innerWell: true,
+                            interactive: true,
+                            tintColor: _showDenyFeedback ? t.errSoft : t.fill2,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  _showDenyFeedback
+                                      ? CupertinoIcons.chevron_up
+                                      : CupertinoIcons.chat_bubble_text,
+                                  size: 12,
+                                  color: _showDenyFeedback ? t.err : t.text2,
+                                ),
+                                const SizedBox(width: 5),
+                                Text(
+                                  _showDenyFeedback ? '收起指导说明' : '拒绝并指导替代方案…',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: _showDenyFeedback ? t.err : t.text2,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              if (_showDenyFeedback && widget.onDenyWithFeedback != null) ...[
+                GrassBagTextField(
+                  controller: _feedbackCtrl,
+                  autofocus: true,
+                  minLines: 1,
+                  maxLines: 3,
+                  textInputAction: TextInputAction.send,
+                  onSubmitted: (_) => unawaited(_handleDenyWithFeedback()),
+                  placeholder: '告诉助手改用什么方案（例如：不要删库，改用软删除标记）…',
+                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                  insideGlass: true,
+                ),
+                const SizedBox(height: 9),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GrassBagSecondaryGlassButton(
+                        label: '取消',
+                        height: 40,
+                        tier: widget.tier,
+                        insideGlass: true,
+                        enabled: !_decided,
+                        onTap: () => setState(() => _showDenyFeedback = false),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      flex: 2,
+                      child: GrassBagPrimaryGlassButton(
+                        label: _decided ? '发送中…' : '拒绝并发送指导',
+                        icon: _decided ? null : CupertinoIcons.arrow_turn_down_right,
+                        color: t.err,
+                        foregroundColor: Colors.white,
+                        height: 40,
+                        tier: widget.tier,
+                        insideGlass: true,
+                        enabled: !_decided && _hasFeedbackText,
+                        onTap: (!_decided && _hasFeedbackText)
+                            ? () => unawaited(_handleDenyWithFeedback())
+                            : null,
+                      ),
+                    ),
+                  ],
+                ),
+              ] else if (showAllowSession && compactCard)
                 Row(
                   children: [
                     Expanded(
@@ -8089,16 +8892,38 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: Text(
-                      multiQ ? '${widget.question.title}（共 ${items.length} 题）' : widget.question.title,
-                      maxLines: compactCard ? 1 : 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: compactCard ? 14.5 : 15.5,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.2,
-                        color: t.text,
-                      ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          multiQ
+                              ? '${widget.question.title}（共 ${items.length} 题）'
+                              : widget.question.title,
+                          maxLines: compactCard ? 1 : 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: compactCard ? 14.5 : 15.5,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.2,
+                            color: t.text,
+                          ),
+                        ),
+                        if (widget.question.subagentLabel != null &&
+                            widget.question.subagentLabel!.trim().isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            '来自子代理「${widget.question.subagentLabel!.trim()}」',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: t.dusk,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                   if (widget.pendingCount > 1) ...[
@@ -8481,6 +9306,20 @@ class _CordisRunTakeoverCardState extends State<_CordisRunTakeoverCard> {
                             color: t.text,
                           ),
                         ),
+                        if (request.subagentLabel != null &&
+                            request.subagentLabel!.trim().isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            '来自子代理「${request.subagentLabel!.trim()}」',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: t.dusk,
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 3),
                         Text(
                           '${request.pluginName} · ${request.summary.isNotEmpty ? request.summary : '助手按需加载扩展能力以完成任务'}',
@@ -9036,8 +9875,8 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
         tier: slice.glassTier,
         borderRadius: 18,
         elevated: true,
-        useCardQuality: true,
-        interactiveGlow: false,
+        useCardQuality: false,
+        interactiveGlow: true,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         child: Row(
           children: [
@@ -9592,6 +10431,215 @@ class _StreamSendModeRow extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _InteractivePlanApprovalSheetBody extends StatefulWidget {
+  const _InteractivePlanApprovalSheetBody({
+    required this.canApproveNow,
+    required this.parsedSteps,
+    required this.tier,
+    required this.onApproveExecute,
+    required this.onExitOnly,
+  });
+
+  final bool canApproveNow;
+  final List<String> parsedSteps;
+  final GrassBagGlassTier tier;
+  final ValueChanged<String> onApproveExecute;
+  final VoidCallback onExitOnly;
+
+  @override
+  State<_InteractivePlanApprovalSheetBody> createState() =>
+      _InteractivePlanApprovalSheetBodyState();
+}
+
+class _InteractivePlanApprovalSheetBodyState extends State<_InteractivePlanApprovalSheetBody> {
+  late final List<bool> _checked = List<bool>.filled(widget.parsedSteps.length, true);
+  final TextEditingController _noteCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _noteCtrl.dispose();
+    super.dispose();
+  }
+
+  int get _checkedCount => _checked.where((v) => v).length;
+
+  String _buildExecutionPrompt() {
+    final steps = widget.parsedSteps;
+    final note = _noteCtrl.text.trim();
+    if (steps.isEmpty) {
+      if (note.isEmpty) return '请按上述方案开始执行。';
+      return '请按上述方案开始执行，并注意以下补充要求：\n$note';
+    }
+    final allChecked = _checkedCount == steps.length;
+    if (allChecked && note.isEmpty) {
+      return '请按上述方案全部步骤开始执行。';
+    }
+    final buf = StringBuffer();
+    if (allChecked) {
+      buf.writeln('请按上述方案全部步骤开始执行。');
+    } else {
+      buf.writeln('请按以下审阅筛选后的计划步骤执行：');
+      for (var i = 0; i < steps.length; i++) {
+        if (_checked[i]) {
+          buf.writeln('- [执行] ${i + 1}. ${steps[i]}');
+        }
+      }
+      final skipped = <String>[
+        for (var i = 0; i < steps.length; i++)
+          if (!_checked[i]) '${i + 1}. ${steps[i]}',
+      ];
+      if (skipped.isNotEmpty) {
+        buf.writeln('\n本次暂不执行以下步骤（请跳过）：');
+        for (final s in skipped) {
+          buf.writeln('- [跳过] $s');
+        }
+      }
+    }
+    if (note.isNotEmpty) {
+      buf.writeln('\n补充微调要求：\n$note');
+    }
+    return buf.toString().trim();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final steps = widget.parsedSteps;
+    final checkedCount = _checkedCount;
+    final canRun = widget.canApproveNow && (steps.isEmpty || checkedCount > 0);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (widget.canApproveNow && steps.isNotEmpty) ...[
+          Row(
+            children: [
+              Text(
+                '方案步骤（已选 $checkedCount / ${steps.length}）',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: t.text2,
+                ),
+              ),
+              const Spacer(),
+              GrassBagSpringTap(
+                haptic: true,
+                onTap: () {
+                  final target = checkedCount < steps.length;
+                  setState(() {
+                    for (var i = 0; i < _checked.length; i++) {
+                      _checked[i] = target;
+                    }
+                  });
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                  child: Text(
+                    checkedCount < steps.length ? '全选步骤' : '取消全选',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: t.primary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 210),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var i = 0; i < steps.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 6),
+                    GrassBagSpringTap(
+                      haptic: true,
+                      onTap: () => setState(() => _checked[i] = !_checked[i]),
+                      child: GrassBagFresnelGlassSurface(
+                        borderRadius: 12,
+                        innerWell: true,
+                        tintColor: _checked[i] ? t.primarySoft : t.fill1,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1),
+                              child: Icon(
+                                _checked[i]
+                                    ? CupertinoIcons.checkmark_circle_fill
+                                    : CupertinoIcons.circle,
+                                size: 16.5,
+                                color: _checked[i] ? t.primary : t.text3,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '${i + 1}. ${steps[i]}',
+                                style: TextStyle(
+                                  fontSize: 12.8,
+                                  height: 1.38,
+                                  fontWeight:
+                                      _checked[i] ? FontWeight.w600 : FontWeight.w400,
+                                  color: _checked[i] ? t.text : t.text3,
+                                  decoration:
+                                      _checked[i] ? null : TextDecoration.lineThrough,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
+        if (widget.canApproveNow) ...[
+          GrassBagTextField(
+            controller: _noteCtrl,
+            minLines: 1,
+            maxLines: 3,
+            placeholder: '补充微调要求（可选，如：先保留旧接口兼容）…',
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+            insideGlass: true,
+          ),
+          const SizedBox(height: 12),
+          GrassBagPrimaryGlassButton(
+            label: steps.isEmpty
+                ? '批准方案并开始执行'
+                : '批准所选步骤并执行 ($checkedCount/${steps.length})',
+            icon: CupertinoIcons.play_arrow_solid,
+            height: 44,
+            tier: widget.tier,
+            insideGlass: true,
+            enabled: canRun,
+            onTap: canRun ? () => widget.onApproveExecute(_buildExecutionPrompt()) : null,
+          ),
+          const SizedBox(height: 10),
+        ],
+        GrassBagSecondaryGlassButton(
+          label: '仅退出计划模式',
+          icon: CupertinoIcons.xmark,
+          height: 42,
+          tier: widget.tier,
+          insideGlass: true,
+          onTap: widget.onExitOnly,
+        ),
+      ],
     );
   }
 }

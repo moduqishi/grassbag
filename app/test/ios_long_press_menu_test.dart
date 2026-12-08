@@ -752,8 +752,9 @@ void main() {
           opticalStrength: 1.0,
         );
         expect(zeroSurf.chromaticAberration, 0.0);
-        expect(midSurf.chromaticAberration, 0.0);
-        expect(maxSurf.chromaticAberration, inInclusiveRange(0.02, 0.08));
+        expect(midSurf.chromaticAberration, greaterThan(0.01));
+        expect(maxSurf.chromaticAberration, greaterThan(midSurf.chromaticAberration));
+        expect(maxSurf.chromaticAberration, inInclusiveRange(0.04, 0.12));
         expect(maxSurf.refractiveIndex, greaterThan(midSurf.refractiveIndex));
         expect(maxSurf.thickness, greaterThan(midSurf.thickness));
 
@@ -768,12 +769,10 @@ void main() {
           opticalStrength: 1.0,
         );
         expect(zeroSheet.chromaticAberration, 0.0);
-        expect(maxSheet.chromaticAberration, inInclusiveRange(0.01, 0.05));
+        expect(maxSheet.chromaticAberration, inInclusiveRange(0.03, 0.07));
         expect(maxSheet.refractiveIndex, greaterThan(zeroSheet.refractiveIndex));
         expect(maxSheet.thickness, greaterThan(zeroSheet.thickness));
 
-        // Apple HIG iOS 26/27 airy navBarSettings: crisp smooth bokeh + zero default RGB ghosting
-        // (whitenGated: true in Light, deep obsidian tint in Dark).
         final navZero = GrassBagGlassConfig.navBarSettings(
           tok,
           GrassBagGlassTier.liquid,
@@ -790,16 +789,17 @@ void main() {
           opticalStrength: 1.0,
         );
         expect(navMid.lensModel, GlassLensModel.paraxial);
-        expect(navMid.blur, inInclusiveRange(5.0, 7.0));
+        expect(navMid.blur, lessThanOrEqualTo(1.5));
         expect(navZero.chromaticAberration, 0.0);
-        expect(navMid.chromaticAberration, 0.0);
-        expect(navMax.chromaticAberration, inInclusiveRange(0.02, 0.06));
+        expect(navMid.chromaticAberration, greaterThan(0.01));
+        expect(navMax.chromaticAberration, greaterThan(navMid.chromaticAberration));
         expect(navMax.refractiveIndex, greaterThan(navMid.refractiveIndex));
         if (tok.isDark) {
-          expect(navMid.glassColor.a, greaterThanOrEqualTo(0.48));
-          expect(navMid.rimLight, greaterThanOrEqualTo(0.70));
+          expect(navMid.glassColor.a, lessThanOrEqualTo(0.20));
+          expect(navMid.bodyShade, greaterThanOrEqualTo(0.22));
+          expect(navMid.rimLight, greaterThanOrEqualTo(0.95));
         } else {
-          expect(navMid.glassColor.a, inInclusiveRange(0.20, 0.36));
+          expect(navMid.glassColor.a, inInclusiveRange(0.24, 0.42));
           expect(navMid.whitenGated, isTrue);
           expect(navMid.shadow, isNotEmpty);
         }
@@ -882,8 +882,8 @@ void main() {
       }
 
       final baseline = probeSettings();
-      expect(baseline.chromaticAberration, 0.0);
-      expect(baseline.refractiveIndex, closeTo(1.22, 0.02));
+      expect(baseline.chromaticAberration, closeTo(0.030, 0.005));
+      expect(baseline.refractiveIndex, closeTo(1.26, 0.02));
 
       // Tap near the right edge of the slider -> jumps high, updates live chrome, persists!
       final sliderRect = tester.getRect(find.byKey(const ValueKey('glass-optical-strength-slider')));
@@ -892,7 +892,8 @@ void main() {
 
       final boosted = container.read(appProvider).glassOpticalStrength;
       expect(boosted, greaterThan(0.85));
-      expect(probeSettings().chromaticAberration, inInclusiveRange(0.03, 0.06));
+      expect(probeSettings().chromaticAberration, greaterThan(baseline.chromaticAberration));
+      expect(probeSettings().chromaticAberration, inInclusiveRange(0.06, 0.10));
       expect(probeSettings().refractiveIndex, greaterThan(baseline.refractiveIndex));
       expect(find.byKey(const ValueKey('glass-optical-strength-reset')), findsOneWidget);
 
@@ -913,7 +914,7 @@ void main() {
 
       await tester.pumpWidget(buildApp(restarted));
       await tester.pumpAndSettle();
-      expect(probeSettings().chromaticAberration, inInclusiveRange(0.03, 0.06));
+      expect(probeSettings().chromaticAberration, inInclusiveRange(0.06, 0.10));
 
       // Verify export/import roundtrip preserves glassOpticalStrength
       final exported = restarted.read(appProvider.notifier).exportConfigJson();

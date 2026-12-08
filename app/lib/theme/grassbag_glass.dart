@@ -3819,14 +3819,36 @@ class _GrassBagListTileState extends State<GrassBagListTile> {
   final ValueNotifier<bool> _pressedNotifier = ValueNotifier<bool>(false);
   final ValueNotifier<bool> _hoveredNotifier = ValueNotifier<bool>(false);
   late final Listenable _interactionListenable;
+  ValueNotifier<bool>? _ancestorLongPressNotifier;
   Timer? _pressDelayTimer;
   Timer? _quickFlashTimer;
   bool _didShowPress = false;
+
+  void _onAncestorLongPressChanged() {
+    if (!mounted) return;
+    final active = _ancestorLongPressNotifier?.value == true;
+    _pressDelayTimer?.cancel();
+    _pressDelayTimer = null;
+    if (_pressedNotifier.value != active) {
+      _pressedNotifier.value = active;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     _interactionListenable = Listenable.merge([_pressedNotifier, _hoveredNotifier]);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final next = _GrassBagLongPressChargeScope.maybeOf(context);
+    if (!identical(next, _ancestorLongPressNotifier)) {
+      _ancestorLongPressNotifier?.removeListener(_onAncestorLongPressChanged);
+      _ancestorLongPressNotifier = next;
+      _ancestorLongPressNotifier?.addListener(_onAncestorLongPressChanged);
+    }
   }
 
   @override
@@ -3884,6 +3906,7 @@ class _GrassBagListTileState extends State<GrassBagListTile> {
 
   @override
   void dispose() {
+    _ancestorLongPressNotifier?.removeListener(_onAncestorLongPressChanged);
     _pressDelayTimer?.cancel();
     _quickFlashTimer?.cancel();
     _pressedNotifier.dispose();
@@ -4192,6 +4215,9 @@ class _GrassBagLongPressChargeScope extends InheritedNotifier<ValueNotifier<bool
         ?.notifier;
   }
 }
+
+bool isGrassBagLongPressActive(BuildContext context) =>
+    _GrassBagLongPressChargeScope.maybeOf(context)?.value == true;
 
 class _SpringTickProxy extends ChangeNotifier {
   void notify() => notifyListeners();
@@ -6629,7 +6655,7 @@ class _GrassBagGlassLongPressTriggerState
 
   void _startChargeTimer() {
     _chargeTimer?.cancel();
-    final delayMs = math.min(105, widget.holdDuration.inMilliseconds ~/ 3);
+    final delayMs = math.min(75, widget.holdDuration.inMilliseconds ~/ 4);
     _chargeTimer = Timer(Duration(milliseconds: delayMs), () {
       if (!mounted || _activePointerId == null || _menuOpen) return;
       if (MediaQuery.disableAnimationsOf(context)) return;
@@ -6638,7 +6664,7 @@ class _GrassBagGlassLongPressTriggerState
       _ensureChargeSpring();
       _chargeSpring!.spring = GlassSpring.smooth(
         duration: Duration(
-          milliseconds: math.max(140, widget.holdDuration.inMilliseconds - delayMs),
+          milliseconds: math.max(130, widget.holdDuration.inMilliseconds - delayMs),
         ),
       );
       _chargeSpring!.animateTo(1.0);
@@ -6660,8 +6686,13 @@ class _GrassBagGlassLongPressTriggerState
       _cancelCharge();
       return;
     }
+    // Run `onWillOpen` BEFORE measuring so closing transient popovers (`_plusOpen`, etc.)
+    // starts immediately and is tracked live across subsequent layout frames!
+    widget.onWillOpen?.call();
+
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
     final overlayBox = overlay?.context.findRenderObject() as RenderBox?;
+    final ancestorScrollPos = Scrollable.maybeOf(context)?.position;
     Rect? measureTargetInOverlay() {
       if (!mounted) return null;
       final box = context.findRenderObject();
@@ -6680,8 +6711,19 @@ class _GrassBagGlassLongPressTriggerState
         ? overlayBox.globalToLocal(fingerGlobalPos)
         : fingerGlobalPos;
     final pointerId = interactiveScrub ? _activePointerId : null;
-    _cancelCharge(snap: true);
-    widget.onWillOpen?.call();
+    _chargeTimer?.cancel();
+    _chargeTimer = null;
+    _charging = false;
+    final spring = _chargeSpring;
+    if (spring != null) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        spring.setValue(0.0);
+      } else {
+        // Settle smoothly back to resting scale while keeping `_menuOpen` active state in place!
+        spring.spring = GlassSpring.snappy(duration: const Duration(milliseconds: 180));
+        spring.animateTo(0.0);
+      }
+    }
 
     final menuKey = GlobalKey<_GrassBagGlassContextMenuViewState>();
     _activeMenuKey = menuKey;
@@ -6701,10 +6743,8 @@ class _GrassBagGlassLongPressTriggerState
       preferAbove: spec.preferAbove,
       targetRect: targetRect,
       resolveTargetRect: measureTargetInOverlay,
+      ancestorScrollPosition: ancestorScrollPos,
       globalAnchor: targetRect.center,
-      liftedTriggerBuilder: widget.liftedBuilder,
-      liftedBorderRadius: widget.anticipationBorderRadius,
-      liftedIsCircle: widget.isCircle,
       interactiveScrub: interactiveScrub,
       scrubPointerId: pointerId,
       initialFingerPosition: fingerInOverlay,
@@ -6724,6 +6764,7 @@ class _GrassBagGlassLongPressTriggerState
         _menuOpen = false;
         _syncChargeOrOpen();
       }
+      _cancelCharge();
     });
   }
 
@@ -6741,46 +6782,29 @@ class _GrassBagGlassLongPressTriggerState
   @override
   Widget build(BuildContext context) {
     if (!widget.enabled) return widget.child;
-    final t = GrassBagTokens.of(context);
-    final hasLiftedSpotlight = widget.liftedBuilder != null;
 
+    // Native iOS 26 `UIMenu` in-place trigger architecture:
+    // - NEVER hides the real widget (`NO Visibility(visible: false)`) and NEVER clones a fake
+    //   widget into the root Overlay — preserving 100% exact pixel alignment, parent scroll clip,
+    //   loose/intrinsic constraints, and shared `GrassBagGlassBarLayer` / `composer-pill` optics!
+    // - Smooth inward tactile press (`0.93` on circle buttons, `0.968` on pills/rows) with zero
+    //   vertical jump and zero tacky border box, settling cleanly back to `1.0` as the menu blooms.
     final animatedChild = _GrassBagLongPressChargeScope(
       notifier: _chargeOrOpenNotifier,
       child: ListenableBuilder(
         listenable: _tickProxy,
-        child: Visibility(
-          visible: !(_menuOpen && hasLiftedSpotlight),
-          maintainSize: true,
-          maintainAnimation: true,
-          maintainState: true,
-          child: widget.child,
-        ),
+        child: widget.child,
         builder: (context, child) {
-          final c = (_chargeSpring?.value ?? 0.0).clamp(0.0, 1.25);
+          final c = (_chargeSpring?.value ?? 0.0).clamp(0.0, 1.15);
           final active = c >= 0.002;
-          final scale = active ? 1.0 + 0.028 * c : 1.0;
-          final liftY = active ? -1.4 * c : 0.0;
-          // Constant tree depth (Transform -> CustomPaint -> child) so starting/cancelling
-          // a long-press NEVER remounts LiquidGlassLayer or inner stateful triggers!
+          final pressDelta = widget.isCircle ? 0.072 : 0.032;
+          final scale = active ? (1.0 - pressDelta * c) : 1.0;
           return Transform(
             alignment: Alignment.center,
             transform: active
-                ? (Matrix4.identity()
-                  ..translateByDouble(0.0, liftY, 0.0, 1.0)
-                  ..scaleByDouble(scale, scale, 1.0, 1.0))
+                ? (Matrix4.identity()..scaleByDouble(scale, scale, 1.0, 1.0))
                 : Matrix4.identity(),
-            child: CustomPaint(
-              foregroundPainter: active
-                  ? _LongPressChargeHaloPainter(
-                      progress: c.clamp(0.0, 1.0),
-                      color: t.primaryHi,
-                      isDark: t.isDark,
-                      isCircle: widget.isCircle,
-                      borderRadius: widget.anticipationBorderRadius,
-                    )
-                  : null,
-              child: child!,
-            ),
+            child: child!,
           );
         },
       ),
@@ -6875,54 +6899,6 @@ class _GrassBagGlassLongPressTriggerState
   }
 }
 
-class _LongPressChargeHaloPainter extends CustomPainter {
-  const _LongPressChargeHaloPainter({
-    required this.progress,
-    required this.color,
-    required this.isDark,
-    required this.isCircle,
-    required this.borderRadius,
-  });
-
-  final double progress;
-  final Color color;
-  final bool isDark;
-  final bool isCircle;
-  final double borderRadius;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (progress <= 0.01) return;
-    final rect = Offset.zero & size;
-    final glowPaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.4
-      ..color = color.withValues(alpha: (isDark ? 0.42 : 0.34) * progress);
-    final fillPaint = Paint()
-      ..style = PaintingStyle.fill
-      ..color = color.withValues(alpha: (isDark ? 0.12 : 0.08) * progress);
-    if (isCircle) {
-      final center = rect.center;
-      final radius = math.min(size.width, size.height) * 0.5;
-      canvas.drawCircle(center, radius, fillPaint);
-      canvas.drawCircle(center, radius - 0.5, glowPaint);
-    } else {
-      final r = math.min(borderRadius, math.min(size.width, size.height) * 0.5);
-      final shape = RSuperellipse.fromRectAndRadius(rect, Radius.circular(r));
-      canvas.drawRSuperellipse(shape, fillPaint);
-      canvas.drawRSuperellipse(shape.deflate(0.5), glowPaint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _LongPressChargeHaloPainter oldDelegate) =>
-      oldDelegate.progress != progress ||
-      oldDelegate.color != color ||
-      oldDelegate.isDark != isDark ||
-      oldDelegate.isCircle != isCircle ||
-      oldDelegate.borderRadius != borderRadius;
-}
-
 /// Anchored Apple iOS 26/27 floating Liquid Glass popup context menu with:
 /// - Underdamped iOS 27 spring bloom from the trigger's exact bounding rect
 /// - Continuous translucent sliding Liquid Glass selection lens (`AnimatedPositioned`)
@@ -6958,21 +6934,33 @@ Future<void> showGrassBagGlassContextMenu(
 
 VoidCallback? _activeGlassContextMenuClose;
 
+/// True while an iOS-style [showGrassBagGlassContextMenu] overlay is currently mounted.
+/// Allows underlying text fields to keep focus (zero soft-keyboard collapse on mobile!)
+/// while ignoring hardware send/navigation shortcuts behind the open menu.
+bool get isGrassBagContextMenuOpen => _activeGlassContextMenuClose != null;
+
+/// Dismisses any currently mounted [showGrassBagGlassContextMenu] overlay.
+bool dismissActiveGrassBagContextMenu() {
+  final close = _activeGlassContextMenuClose;
+  if (close == null) return false;
+  close();
+  return true;
+}
+
 Future<void> _showGrassBagGlassContextMenuInternal(
   BuildContext context, {
   required List<GrassBagContextMenuItem> items,
+  required List<GrassBagContextMenuQuickAction> quickActions,
   required GrassBagGlassTier tier,
-  List<GrassBagContextMenuQuickAction> quickActions = const [],
   Offset? globalAnchor,
   Rect? targetRect,
   Rect? Function()? resolveTargetRect,
+  Listenable? ancestorScrollPosition,
   String? headerTitle,
   String? headerSubtitle,
   double? menuWidth,
   bool? preferAbove,
   Widget Function(BuildContext context)? liftedTriggerBuilder,
-  double? liftedBorderRadius,
-  bool liftedIsCircle = false,
   bool interactiveScrub = false,
   int? scrubPointerId,
   Offset? initialFingerPosition,
@@ -6983,7 +6971,6 @@ Future<void> _showGrassBagGlassContextMenuInternal(
   final overlay = Overlay.maybeOf(context, rootOverlay: true);
   if (overlay == null) return;
   _activeGlassContextMenuClose?.call();
-  GrassBagHaptics.boundary();
   final reduceMotion = GrassBagMotion.reduceMotion(context);
   final overlayBox = overlay.context.findRenderObject();
   Rect? resolvedInitialRect = targetRect;
@@ -7003,6 +6990,7 @@ Future<void> _showGrassBagGlassContextMenuInternal(
       resolvedFinger = overlayBox.globalToLocal(resolvedFinger);
     }
   }
+  GrassBagHaptics.boundary();
   final capturedThemes = InheritedTheme.capture(
     from: context,
     to: overlay.context,
@@ -7039,7 +7027,7 @@ Future<void> _showGrassBagGlassContextMenuInternal(
 
   // Hosted directly in the root Overlay (instead of Navigator.push) so active
   // touch pointers are NEVER cancelled by NavigatorState._cancelActivePointers()
-  // — enabling true native iOS 27 continuous press-hold-slide-release scrubbing!
+  // — enabling true native iOS 26/27 continuous press-hold-slide-release scrubbing!
   entry = OverlayEntry(
     builder: (overlayContext) => capturedThemes.wrap(
       _GrassBagGlassContextMenuView(
@@ -7051,13 +7039,11 @@ Future<void> _showGrassBagGlassContextMenuInternal(
         globalAnchor: resolvedAnchor,
         targetRect: resolvedInitialRect,
         resolveTargetRect: resolveTargetRect,
+        ancestorScrollPosition: ancestorScrollPosition,
         headerTitle: headerTitle,
         headerSubtitle: headerSubtitle,
         menuWidth: menuWidth,
         preferAbove: preferAbove,
-        liftedTriggerBuilder: liftedTriggerBuilder,
-        liftedBorderRadius: liftedBorderRadius,
-        liftedIsCircle: liftedIsCircle,
         interactiveScrub: interactiveScrub,
         scrubPointerId: scrubPointerId,
         initialFingerPosition: resolvedFinger,
@@ -7083,13 +7069,11 @@ class _GrassBagGlassContextMenuView extends StatefulWidget {
     this.globalAnchor,
     this.targetRect,
     this.resolveTargetRect,
+    this.ancestorScrollPosition,
     this.headerTitle,
     this.headerSubtitle,
     this.menuWidth,
     this.preferAbove,
-    this.liftedTriggerBuilder,
-    this.liftedBorderRadius,
-    this.liftedIsCircle = false,
     this.interactiveScrub = false,
     this.scrubPointerId,
     this.initialFingerPosition,
@@ -7104,13 +7088,11 @@ class _GrassBagGlassContextMenuView extends StatefulWidget {
   final Offset? globalAnchor;
   final Rect? targetRect;
   final Rect? Function()? resolveTargetRect;
+  final Listenable? ancestorScrollPosition;
   final String? headerTitle;
   final String? headerSubtitle;
   final double? menuWidth;
   final bool? preferAbove;
-  final Widget Function(BuildContext context)? liftedTriggerBuilder;
-  final double? liftedBorderRadius;
-  final bool liftedIsCircle;
   final bool interactiveScrub;
   final int? scrubPointerId;
   final Offset? initialFingerPosition;
@@ -7124,7 +7106,7 @@ class _GrassBagGlassContextMenuViewState
     extends State<_GrassBagGlassContextMenuView>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   static const Curve _bloomCurve = _GrassBagSpringBloomCurve();
-  static const double _menuInnerRadius = 19.0; // Concentric: 26pt platter - 7pt inset
+  static const double _menuInnerRadius = 14.0; // Concentric: 20pt platter - 6pt inset
   static const double _scrubArmDistance = 14.0;
 
   late final SingleSpringController _rowTopSpring;
@@ -7156,7 +7138,18 @@ class _GrassBagGlassContextMenuViewState
 
   late final AnimationController _controller;
   late CurvedAnimation _scrimCurve;
-  late CurvedAnimation _springBloomAnim;
+
+  void _refreshLiveTargetRect() {
+    if (!mounted || _didPop) return;
+    final refreshed = widget.resolveTargetRect?.call();
+    if (refreshed == null) return;
+    final prev = _liveTargetRect;
+    if (prev == null ||
+        (refreshed.topLeft - prev.topLeft).distance > 0.4 ||
+        (refreshed.bottomRight - prev.bottomRight).distance > 0.4) {
+      setState(() => _liveTargetRect = refreshed);
+    }
+  }
 
   @override
   void initState() {
@@ -7175,51 +7168,44 @@ class _GrassBagGlassContextMenuViewState
       vsync: this,
       duration: widget.reduceMotion
           ? const Duration(milliseconds: 80)
-          : const Duration(milliseconds: 300),
+          : const Duration(milliseconds: 260),
       reverseDuration: widget.reduceMotion
           ? const Duration(milliseconds: 70)
-          : const Duration(milliseconds: 190),
-    );
+          : const Duration(milliseconds: 175),
+    )..addListener(_refreshLiveTargetRect);
     _rowTopSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 190)),
+      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 180)),
       initialValue: 0.0,
     );
     _rowHeightSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 190)),
-      initialValue: 44.0,
+      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 180)),
+      initialValue: 42.0,
     );
     _quickLeftSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 190)),
+      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 180)),
       initialValue: 0.0,
     );
     _quickWidthSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 190)),
+      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 180)),
       initialValue: 64.0,
     );
-    _initAnimations();
-    _controller.forward();
-    WidgetsBinding.instance.addObserver(this);
-    HardwareKeyboard.instance.addHandler(_handleKeyEvent);
-    if (_usingPointerRouter) {
-      GestureBinding.instance.pointerRouter.addGlobalRoute(_handleGlobalPointer);
-    }
-  }
-
-  void _initAnimations() {
     _scrimCurve = CurvedAnimation(
       parent: _controller,
       curve: Curves.easeOutCubic,
       reverseCurve: Curves.easeInCubic,
     );
-    _springBloomAnim = CurvedAnimation(
-      parent: _controller,
-      curve: _bloomCurve,
-      reverseCurve: Curves.easeInCubic,
-    );
+    _controller.forward();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _refreshLiveTargetRect());
+    widget.ancestorScrollPosition?.addListener(_refreshLiveTargetRect);
+    WidgetsBinding.instance.addObserver(this);
+    HardwareKeyboard.instance.addHandler(_handleKeyEvent);
+    if (_usingPointerRouter) {
+      GestureBinding.instance.pointerRouter.addGlobalRoute(_handleGlobalPointer);
+    }
   }
 
   @override
@@ -7254,13 +7240,14 @@ class _GrassBagGlassContextMenuViewState
 
   @override
   void dispose() {
+    widget.ancestorScrollPosition?.removeListener(_refreshLiveTargetRect);
     WidgetsBinding.instance.removeObserver(this);
     HardwareKeyboard.instance.removeHandler(_handleKeyEvent);
     if (_usingPointerRouter) {
       GestureBinding.instance.pointerRouter.removeGlobalRoute(_handleGlobalPointer);
     }
+    _controller.removeListener(_refreshLiveTargetRect);
     _scrimCurve.dispose();
-    _springBloomAnim.dispose();
     _controller.dispose();
     _menuScrollCtrl.dispose();
     _rowTopSpring.dispose();
@@ -7550,9 +7537,11 @@ class _GrassBagGlassContextMenuViewState
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final size = MediaQuery.sizeOf(context);
-    final safePad = MediaQuery.paddingOf(context);
-    final effectiveBottom = math.max(safePad.bottom, MediaQuery.viewInsetsOf(context).bottom);
+    final pad = MediaQuery.paddingOf(context);
+    final viewPad = MediaQuery.viewPaddingOf(context);
+    final viewInsets = MediaQuery.viewInsetsOf(context);
+    final safeTop = math.max(pad.top, viewPad.top) + 8.0;
+    final safeBottom = math.max(math.max(pad.bottom, viewPad.bottom), viewInsets.bottom) + 8.0;
     final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.45);
     final reduceMotion = GrassBagMotion.reduceMotion(context);
 
@@ -7560,126 +7549,26 @@ class _GrassBagGlassContextMenuViewState
         (widget.headerSubtitle != null && widget.headerSubtitle!.trim().isNotEmpty);
     final hasQuick = widget.quickActions.isNotEmpty;
 
-    final double menuW = (widget.menuWidth ?? (hasQuick ? 256.0 : 244.0))
-        .clamp(210.0, math.max(210.0, size.width - 24.0))
-        .toDouble();
-
     final estHeaderH = hasHeader
         ? ((widget.headerSubtitle != null && widget.headerSubtitle!.trim().isNotEmpty)
-            ? 46.0
-            : 34.0)
+            ? 44.0
+            : 32.0)
         : 0.0;
-    final estQuickH = hasQuick ? 68.0 : 0.0;
+    final estQuickH = hasQuick ? 66.0 : 0.0;
     final estItemsH = widget.items.fold<double>(
-      14.0,
+      12.0,
       (acc, it) =>
           acc +
-          (it.subtitle != null && it.subtitle!.isNotEmpty ? 54.0 : 44.0) +
+          (it.subtitle != null && it.subtitle!.isNotEmpty ? 52.0 : 42.0) +
           (it.dividerBefore ? 7.0 : 0.0),
     );
     final estH = (estHeaderH + estQuickH + estItemsH) * textScale;
 
     final targetRect = widget.resolveTargetRect?.call() ?? _liveTargetRect ?? widget.targetRect;
-    final bool openDown;
-    final double left;
-    final double? topPos;
-    final double? bottomPos;
-    final double maxPlatterH;
-    final double alignX;
-
-    if (targetRect != null) {
-      final spaceAbove = math.max(0.0, targetRect.top - safePad.top - 20.0);
-      final spaceBelow =
-          math.max(0.0, (size.height - effectiveBottom) - targetRect.bottom - 20.0);
-      if (widget.preferAbove == true) {
-        openDown = spaceAbove < math.min(estH, 140.0) && spaceBelow > spaceAbove;
-      } else if (widget.preferAbove == false) {
-        openDown = spaceBelow >= math.min(estH, 140.0) || spaceBelow >= spaceAbove;
-      } else {
-        openDown = spaceBelow >= estH || spaceBelow >= spaceAbove;
-      }
-
-      final triggerCenterX = targetRect.center.dx;
-      final isWideTrigger = targetRect.width > menuW * 0.72;
-      final double anchorX;
-      final double rawLeft;
-      if (isWideTrigger && widget.initialFingerPosition != null) {
-        // Wide row (e.g. session drawer row, workbench file row): bloom horizontally right
-        // under the user's thumb so single-gesture vertical scrubbing never misses!
-        anchorX = _initialFingerPos.dx.clamp(targetRect.left + 16.0, targetRect.right - 16.0);
-        final minRowLeft = math.min(targetRect.left, targetRect.right - menuW);
-        final maxRowLeft = math.max(targetRect.left, targetRect.right - menuW);
-        rawLeft = (anchorX - menuW * 0.5).clamp(minRowLeft, maxRowLeft);
-      } else {
-        anchorX = triggerCenterX;
-        if (targetRect.left < 28.0 || triggerCenterX < size.width * 0.36) {
-          rawLeft = targetRect.left;
-        } else if ((size.width - targetRect.right) < 28.0 || triggerCenterX > size.width * 0.64) {
-          rawLeft = targetRect.right - menuW;
-        } else {
-          rawLeft = triggerCenterX - menuW * 0.5;
-        }
-      }
-      left = rawLeft.clamp(12.0, math.max(12.0, size.width - menuW - 12.0));
-      alignX = ((anchorX - left) / menuW * 2.0 - 1.0).clamp(-0.92, 0.92);
-
-      if (openDown) {
-        // Never push the menu upward ON TOP of the trigger / user's thumb!
-        final desiredTop = math.max(safePad.top + 12.0, targetRect.bottom + 8.0);
-        final availBelow = size.height - effectiveBottom - desiredTop - 12.0;
-        topPos = availBelow >= 96.0
-            ? desiredTop
-            : math.max(
-                safePad.top + 12.0,
-                math.min(desiredTop, size.height - effectiveBottom - math.min(estH, 180.0) - 12.0),
-              );
-        bottomPos = null;
-        maxPlatterH = math.max(96.0, size.height - effectiveBottom - topPos - 12.0);
-      } else {
-        final desiredBottom = math.max(effectiveBottom + 12.0, size.height - targetRect.top + 8.0);
-        final availAbove = size.height - desiredBottom - safePad.top - 12.0;
-        bottomPos = availAbove >= 96.0
-            ? desiredBottom
-            : math.max(
-                effectiveBottom + 12.0,
-                math.min(desiredBottom, size.height - safePad.top - math.min(estH, 180.0) - 12.0),
-              );
-        topPos = null;
-        maxPlatterH = math.max(96.0, size.height - bottomPos - safePad.top - 12.0);
-      }
-    } else {
-      final availH = math.max(120.0, size.height - safePad.top - effectiveBottom - 24.0);
-      final menuH = math.min(estH, availH);
-      final rawAnchor = widget.globalAnchor ?? Offset(size.width * 0.5, size.height * 0.45);
-      final openRight = rawAnchor.dx + menuW + 14 <= size.width;
-      final spaceAbove = math.max(0.0, rawAnchor.dy - safePad.top - 18.0);
-      final spaceBelow = math.max(0.0, size.height - effectiveBottom - rawAnchor.dy - 18.0);
-      openDown = widget.preferAbove == true
-          ? (spaceAbove < math.min(menuH, 140.0) && spaceBelow > spaceAbove)
-          : (spaceBelow >= menuH || spaceBelow >= spaceAbove);
-      left = (openRight ? rawAnchor.dx - 16 : rawAnchor.dx - menuW + 16)
-          .clamp(12.0, math.max(12.0, size.width - menuW - 12.0));
-      if (openDown) {
-        topPos = (rawAnchor.dy + 8.0).clamp(
-          safePad.top + 12.0,
-          math.max(safePad.top + 12.0, size.height - effectiveBottom - math.min(menuH, 180.0) - 12.0),
-        );
-        bottomPos = null;
-        maxPlatterH = math.max(96.0, size.height - effectiveBottom - topPos - 12.0);
-      } else {
-        bottomPos = (size.height - rawAnchor.dy + 8.0).clamp(
-          effectiveBottom + 12.0,
-          math.max(effectiveBottom + 12.0, size.height - safePad.top - math.min(menuH, 180.0) - 12.0),
-        );
-        topPos = null;
-        maxPlatterH = math.max(96.0, size.height - bottomPos - safePad.top - 12.0);
-      }
-      alignX = ((rawAnchor.dx - left) / menuW * 2.0 - 1.0).clamp(-0.92, 0.92);
-    }
-
-    final alignY = openDown ? -0.94 : 0.94;
+    // Whisper-clean iOS 26 `UIMenu` ambient barrier so the real in-place trigger and its native
+    // Liquid Glass bar shine right through without dark-scrim distortion or fake overlay clones!
     final scrimColor =
-        t.isDark ? const Color(0x4E05080F) : const Color(0x1E0D1A2B);
+        t.isDark ? const Color(0x22040810) : const Color(0x0E0B1524);
 
     final hoveredRowIsDestructive = _hoveredRowIndex != null &&
         _hoveredRowIndex! < widget.items.length &&
@@ -7688,335 +7577,450 @@ class _GrassBagGlassContextMenuViewState
         _hoveredQuickIndex! < widget.quickActions.length &&
         widget.quickActions[_hoveredQuickIndex!].destructive;
 
-    final platterContent = Material(
-      type: MaterialType.transparency,
-      child: GrassBagGlass(
-        tier: widget.tier,
-        borderRadius: 26,
-        elevated: true,
-        useSheetSettings: true,
-        interactiveGlow: false,
-        clipBehavior: Clip.antiAlias,
-        padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 7),
-        child: ConstrainedBox(
-          key: _scrollViewportKey,
-          constraints: BoxConstraints(maxHeight: maxPlatterH),
-          child: SingleChildScrollView(
-            controller: _menuScrollCtrl,
-            physics: const BouncingScrollPhysics(),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (hasHeader) ...[
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 5, 12, 7),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (widget.headerTitle != null &&
-                            widget.headerTitle!.trim().isNotEmpty)
-                          Text(
-                            widget.headerTitle!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12.0,
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: -0.1,
-                              color: t.text2,
-                            ),
-                          ),
-                        if (widget.headerSubtitle != null &&
-                            widget.headerSubtitle!.trim().isNotEmpty)
-                          Padding(
-                            padding: const EdgeInsets.only(top: 1.5),
-                            child: Text(
-                              widget.headerSubtitle!,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w500,
-                                color: t.text3,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  Divider(
-                    height: 0.5,
-                    thickness: 0.5,
-                    indent: 8,
-                    endIndent: 8,
-                    color: t.sep,
-                  ),
-                  const SizedBox(height: 4),
-                ],
-                if (hasQuick) ...[
-                  Stack(
-                    key: _quickStripKey,
-                    children: [
-                      if (_hoveredQuickRect != null)
-                        ListenableBuilder(
-                          listenable: Listenable.merge([_quickLeftSpring, _quickWidthSpring]),
-                          builder: (_, child) => Positioned(
-                            left: _quickLeftSpring.value,
-                            top: _hoveredQuickRect!.top,
-                            width: math.max(0.0, _quickWidthSpring.value),
-                            height: _hoveredQuickRect!.height,
-                            child: child!,
-                          ),
-                          child: IgnorePointer(
-                            child: AnimatedOpacity(
-                              opacity: _hoveredQuickIndex != null ? 1.0 : 0.0,
-                              duration: GrassBagMotion.duration(
-                                context,
-                                const Duration(milliseconds: 110),
-                              ),
-                              child: _LiquidMenuSelectionLens(
-                                borderRadius: _menuInnerRadius,
-                                destructive: hoveredQuickIsDestructive,
-                              ),
-                            ),
-                          ),
-                        ),
-                      Row(
-                        children: [
-                          for (var i = 0; i < widget.quickActions.length; i++) ...[
-                            if (i > 0) const SizedBox(width: 4),
-                            Expanded(
-                              child: _GrassBagContextMenuQuickTile(
-                                key: _quickKeys[i],
-                                action: widget.quickActions[i],
-                                activeHover: _hoveredQuickIndex == i,
-                                onHoverChanged: (hovering) {
-                                  if (hovering) {
-                                    _setHoveredQuick(i);
-                                  } else if (_hoveredQuickIndex == i) {
-                                    _setHoveredQuick(null);
-                                  }
-                                },
-                                onSelect: () => _activateQuickAction(i),
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ],
-                  ),
-                  if (widget.items.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Divider(
-                      height: 0.5,
-                      thickness: 0.5,
-                      indent: 8,
-                      endIndent: 8,
-                      color: t.sep,
-                    ),
-                    const SizedBox(height: 4),
-                  ],
-                ],
-                if (widget.items.isNotEmpty)
-                  Stack(
-                    key: _listStackKey,
-                    children: [
-                      if (_hoveredRowRect != null)
-                        ListenableBuilder(
-                          listenable: Listenable.merge([_rowTopSpring, _rowHeightSpring]),
-                          builder: (_, child) => Positioned(
-                            left: 0,
-                            right: 0,
-                            top: _rowTopSpring.value,
-                            height: math.max(0.0, _rowHeightSpring.value),
-                            child: child!,
-                          ),
-                          child: IgnorePointer(
-                            child: AnimatedOpacity(
-                              opacity: _hoveredRowIndex != null ? 1.0 : 0.0,
-                              duration: GrassBagMotion.duration(
-                                context,
-                                const Duration(milliseconds: 110),
-                              ),
-                              child: _LiquidMenuSelectionLens(
-                                borderRadius: _menuInnerRadius,
-                                destructive: hoveredRowIsDestructive,
-                              ),
-                            ),
-                          ),
-                        ),
-                      Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (var i = 0; i < widget.items.length; i++) ...[
-                            if (widget.items[i].dividerBefore && i > 0)
-                              Padding(
-                                padding: const EdgeInsets.symmetric(vertical: 3.5),
-                                child: Divider(
-                                  height: 0.5,
-                                  thickness: 0.5,
-                                  indent: 10,
-                                  endIndent: 10,
-                                  color: t.sep,
-                                ),
-                              ),
-                            _GrassBagContextMenuRow(
-                              key: _rowKeys[i],
-                              item: widget.items[i],
-                              activeHover: _hoveredRowIndex == i,
-                              onHoverChanged: (hovering) {
-                                if (hovering) {
-                                  _setHoveredRow(i);
-                                } else if (_hoveredRowIndex == i) {
-                                  _setHoveredRow(null);
-                                }
-                              },
-                              onSelect: () => _activateRow(i),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ],
-                  ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-
-    // CRITICAL: Never wrap in `FocusScope(autofocus: true)` — stealing focus dismisses the soft
-    // keyboard on mobile, dropping the real composer 300px while leaving the lifted button & menu
-    // stranded in mid-air! `HardwareKeyboard.instance` already handles `Escape` cleanly.
     return Semantics(
       scopesRoute: true,
       explicitChildNodes: true,
       child: IgnorePointer(
         ignoring: _didPop,
-        child: Stack(
-          children: [
-          // 1. Whisper-clean iOS 27 dimming scrim
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: _dismiss,
-              child: AnimatedBuilder(
-                animation: _scrimCurve,
-                builder: (_, __) => ColoredBox(
-                  color: scrimColor.withValues(alpha: scrimColor.a * _scrimCurve.value),
-                ),
-              ),
-            ),
-          ),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final mqSize = MediaQuery.sizeOf(context);
+            final overlaySize = Size(
+              constraints.maxWidth.isFinite && constraints.maxWidth > 0
+                  ? constraints.maxWidth
+                  : mqSize.width,
+              constraints.maxHeight.isFinite && constraints.maxHeight > 0
+                  ? constraints.maxHeight
+                  : mqSize.height,
+            );
+            final double menuW = (widget.menuWidth ?? (hasQuick ? 248.0 : 236.0))
+                .clamp(204.0, math.max(204.0, overlaySize.width - 20.0))
+                .toDouble();
 
-          // 2. Lifted Trigger Spotlight floating above the scrim with matching superellipse
-          //    shape and luminous Fresnel rim handoff from the long-press charge halo!
-          if (targetRect != null && widget.liftedTriggerBuilder != null)
-            Positioned(
-              left: targetRect.left,
-              top: targetRect.top,
-              width: targetRect.width,
-              height: targetRect.height,
-              child: AnimatedBuilder(
-                animation: _springBloomAnim,
-                builder: (ctx, child) {
-                  final v = _springBloomAnim.value;
-                  final vClamped = v.clamp(0.0, 1.0);
-                  final liftScale = reduceMotion ? 1.0 : (1.0 + 0.028 * v);
-                  final liftDy = reduceMotion ? 0.0 : (openDown ? -1.5 : 1.5) * v;
-                  final pillFallback = math.min(targetRect.width, targetRect.height) * 0.5;
-                  final resolvedRadius = widget.liftedBorderRadius ?? pillFallback;
-                  final ShapeBorder liftShape = widget.liftedIsCircle
-                      ? const CircleBorder()
-                      : RoundedSuperellipseBorder(
-                          borderRadius: BorderRadius.circular(resolvedRadius),
-                        );
-                  return Transform(
-                    alignment: Alignment.center,
-                    transform: Matrix4.identity()
-                      ..translateByDouble(0.0, liftDy, 0.0, 1.0)
-                      ..scaleByDouble(liftScale, liftScale, 1.0, 1.0),
-                    child: DecoratedBox(
-                      decoration: ShapeDecoration(
-                        shape: liftShape,
-                        shadows: [
-                          BoxShadow(
-                            color: Colors.black.withValues(
-                              alpha: (t.isDark ? 0.40 : 0.15) * vClamped,
+            const double gap = 6.0;
+            final placement = _GrassBagContextMenuLayoutDelegate.resolveGeometry(
+              overlaySize: overlaySize,
+              menuWidth: menuW,
+              estimatedHeight: estH,
+              safeTop: safeTop,
+              safeBottom: safeBottom,
+              gap: gap,
+              targetRect: targetRect,
+              globalAnchor: widget.globalAnchor,
+              initialFingerPosition: widget.initialFingerPosition != null ? _initialFingerPos : null,
+              preferAbove: widget.preferAbove,
+            );
+
+            final platterContent = SizedBox(
+              width: menuW,
+              child: Material(
+                type: MaterialType.transparency,
+                child: GrassBagGlass(
+                  tier: widget.tier,
+                  borderRadius: 20,
+                  elevated: true,
+                  useSheetSettings: true,
+                  interactiveGlow: false,
+                  clipBehavior: Clip.antiAlias,
+                  padding: const EdgeInsets.all(6),
+                  child: ConstrainedBox(
+                    key: _scrollViewportKey,
+                    constraints: BoxConstraints(maxHeight: placement.maxPlatterHeight),
+                    child: SingleChildScrollView(
+                      controller: _menuScrollCtrl,
+                      physics: const BouncingScrollPhysics(),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (hasHeader) ...[
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(11, 4, 11, 6),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (widget.headerTitle != null &&
+                                      widget.headerTitle!.trim().isNotEmpty)
+                                    Text(
+                                      widget.headerTitle!,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12.0,
+                                        fontWeight: FontWeight.w600,
+                                        letterSpacing: -0.1,
+                                        color: t.text2,
+                                      ),
+                                    ),
+                                  if (widget.headerSubtitle != null &&
+                                      widget.headerSubtitle!.trim().isNotEmpty)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 1.5),
+                                      child: Text(
+                                        widget.headerSubtitle!,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w500,
+                                          color: t.text3,
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
                             ),
-                            blurRadius: 22.0,
-                            spreadRadius: 0.0,
-                            blurStyle: BlurStyle.outer,
-                            offset: const Offset(0, 6),
-                          ),
+                            Divider(
+                              height: 0.5,
+                              thickness: 0.5,
+                              indent: 6,
+                              endIndent: 6,
+                              color: t.sep,
+                            ),
+                            const SizedBox(height: 4),
+                          ],
+                          if (hasQuick) ...[
+                            Stack(
+                              key: _quickStripKey,
+                              children: [
+                                if (_hoveredQuickRect != null)
+                                  ListenableBuilder(
+                                    listenable: Listenable.merge([_quickLeftSpring, _quickWidthSpring]),
+                                    builder: (_, child) => Positioned(
+                                      left: _quickLeftSpring.value,
+                                      top: _hoveredQuickRect!.top,
+                                      width: math.max(0.0, _quickWidthSpring.value),
+                                      height: _hoveredQuickRect!.height,
+                                      child: child!,
+                                    ),
+                                    child: IgnorePointer(
+                                      child: AnimatedOpacity(
+                                        opacity: _hoveredQuickIndex != null ? 1.0 : 0.0,
+                                        duration: GrassBagMotion.duration(
+                                          context,
+                                          const Duration(milliseconds: 110),
+                                        ),
+                                        child: _LiquidMenuSelectionLens(
+                                          borderRadius: _menuInnerRadius,
+                                          destructive: hoveredQuickIsDestructive,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                Row(
+                                  children: [
+                                    for (var i = 0; i < widget.quickActions.length; i++) ...[
+                                      if (i > 0) const SizedBox(width: 4),
+                                      Expanded(
+                                        child: _GrassBagContextMenuQuickTile(
+                                          key: _quickKeys[i],
+                                          action: widget.quickActions[i],
+                                          activeHover: _hoveredQuickIndex == i,
+                                          onHoverChanged: (hovering) {
+                                            if (hovering) {
+                                              _setHoveredQuick(i);
+                                            } else if (_hoveredQuickIndex == i) {
+                                              _setHoveredQuick(null);
+                                            }
+                                          },
+                                          onSelect: () => _activateQuickAction(i),
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ],
+                            ),
+                            if (widget.items.isNotEmpty) ...[
+                              const SizedBox(height: 5),
+                              Divider(
+                                height: 0.5,
+                                thickness: 0.5,
+                                indent: 6,
+                                endIndent: 6,
+                                color: t.sep,
+                              ),
+                              const SizedBox(height: 3),
+                            ],
+                          ],
+                          if (widget.items.isNotEmpty)
+                            Stack(
+                              key: _listStackKey,
+                              children: [
+                                if (_hoveredRowRect != null)
+                                  ListenableBuilder(
+                                    listenable: Listenable.merge([_rowTopSpring, _rowHeightSpring]),
+                                    builder: (_, child) => Positioned(
+                                      left: 0,
+                                      right: 0,
+                                      top: _rowTopSpring.value,
+                                      height: math.max(0.0, _rowHeightSpring.value),
+                                      child: child!,
+                                    ),
+                                    child: IgnorePointer(
+                                      child: AnimatedOpacity(
+                                        opacity: _hoveredRowIndex != null ? 1.0 : 0.0,
+                                        duration: GrassBagMotion.duration(
+                                          context,
+                                          const Duration(milliseconds: 110),
+                                        ),
+                                        child: _LiquidMenuSelectionLens(
+                                          borderRadius: _menuInnerRadius,
+                                          destructive: hoveredRowIsDestructive,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    for (var i = 0; i < widget.items.length; i++) ...[
+                                      if (widget.items[i].dividerBefore && i > 0)
+                                        Padding(
+                                          padding: const EdgeInsets.symmetric(vertical: 3),
+                                          child: Divider(
+                                            height: 0.5,
+                                            thickness: 0.5,
+                                            indent: 8,
+                                            endIndent: 8,
+                                            color: t.sep,
+                                          ),
+                                        ),
+                                      _GrassBagContextMenuRow(
+                                        key: _rowKeys[i],
+                                        item: widget.items[i],
+                                        activeHover: _hoveredRowIndex == i,
+                                        onHoverChanged: (hovering) {
+                                          if (hovering) {
+                                            _setHoveredRow(i);
+                                          } else if (_hoveredRowIndex == i) {
+                                            _setHoveredRow(null);
+                                          }
+                                        },
+                                        onSelect: () => _activateRow(i),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ],
+                            ),
                         ],
                       ),
-                      child: CustomPaint(
-                        foregroundPainter: vClamped > 0.02
-                            ? GrassBagFresnelRimPainter(
-                                isDark: t.isDark,
-                                borderRadius: resolvedRadius,
-                                isCircle: widget.liftedIsCircle,
-                                isPill: !widget.liftedIsCircle && resolvedRadius >= pillFallback - 0.5,
-                                accent: t.primaryHi,
-                                tinted: true,
-                                paintTopSheen: false,
-                                strokeWidth: 1.0 * vClamped,
-                              )
-                            : null,
-                        child: child,
-                      ),
-                    ),
-                  );
-                },
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _dismiss,
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: IgnorePointer(
-                      child: widget.liftedTriggerBuilder!(context),
                     ),
                   ),
                 ),
               ),
-            ),
+            );
 
-          // 3. Anchored iOS 27 Liquid Glass Platter with UV-safe elastic spring bloom
-          Positioned(
-            left: left,
-            top: topPos,
-            bottom: bottomPos,
-            width: menuW,
-            child: AnimatedBuilder(
-              animation: _springBloomAnim,
-              child: GrassBagMaterializeTransition(
-                animation: _controller,
-                tier: widget.tier,
-                alignment: Alignment(alignX, alignY),
-                scaleFrom: reduceMotion ? 1.0 : 0.88,
-                scaleCurve: reduceMotion ? Curves.easeOut : _bloomCurve,
-                contentSigma: 0.0,
-                child: platterContent,
-              ),
-              builder: (context, child) {
-                if (reduceMotion) return child!;
-                final dy = (openDown ? -7.0 : 7.0) * (1.0 - _springBloomAnim.value.clamp(0.0, 1.12));
-                return Transform.translate(
-                  offset: Offset(0, dy),
-                  child: child,
-                );
-              },
-            ),
-          ),
-        ],
+            return Stack(
+              children: [
+                Positioned.fill(
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _dismiss,
+                    child: AnimatedBuilder(
+                      animation: _scrimCurve,
+                      builder: (_, __) => ColoredBox(
+                        color: scrimColor.withValues(alpha: scrimColor.a * _scrimCurve.value),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned.fill(
+                  child: CustomSingleChildLayout(
+                    delegate: _GrassBagContextMenuLayoutDelegate(
+                      placement: placement,
+                      menuWidth: menuW,
+                      safeTop: safeTop,
+                      safeBottom: safeBottom,
+                      gap: gap,
+                      targetRect: targetRect,
+                      globalAnchor: widget.globalAnchor,
+                    ),
+                    child: GrassBagMaterializeTransition(
+                      animation: _controller,
+                      tier: widget.tier,
+                      alignment: Alignment(
+                        placement.alignX,
+                        placement.openDown ? -1.0 : 1.0,
+                      ),
+                      scaleFrom: reduceMotion ? 1.0 : 0.86,
+                      scaleCurve: reduceMotion ? Curves.easeOut : _bloomCurve,
+                      contentSigma: 0.0,
+                      child: platterContent,
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
         ),
       ),
     );
   }
+}
+
+class _ContextMenuPlacementSpec {
+  const _ContextMenuPlacementSpec({
+    required this.openDown,
+    required this.left,
+    required this.alignX,
+    required this.maxPlatterHeight,
+  });
+
+  final bool openDown;
+  final double left;
+  final double alignX;
+  final double maxPlatterHeight;
+}
+
+class _GrassBagContextMenuLayoutDelegate extends SingleChildLayoutDelegate {
+  const _GrassBagContextMenuLayoutDelegate({
+    required this.placement,
+    required this.menuWidth,
+    required this.safeTop,
+    required this.safeBottom,
+    required this.gap,
+    required this.targetRect,
+    required this.globalAnchor,
+  });
+
+  final _ContextMenuPlacementSpec placement;
+  final double menuWidth;
+  final double safeTop;
+  final double safeBottom;
+  final double gap;
+  final Rect? targetRect;
+  final Offset? globalAnchor;
+
+  static const double _kEdgeMargin = 10.0;
+
+  static _ContextMenuPlacementSpec resolveGeometry({
+    required Size overlaySize,
+    required double menuWidth,
+    required double estimatedHeight,
+    required double safeTop,
+    required double safeBottom,
+    required double gap,
+    required Rect? targetRect,
+    required Offset? globalAnchor,
+    required Offset? initialFingerPosition,
+    required bool? preferAbove,
+  }) {
+    final bool openDown;
+    final double rawLeft;
+    final double anchorX;
+    final double maxPlatterH;
+
+    if (targetRect != null) {
+      final availAbove = math.max(0.0, targetRect.top - gap - safeTop);
+      final availBelow =
+          math.max(0.0, (overlaySize.height - safeBottom) - (targetRect.bottom + gap));
+      if (preferAbove == true) {
+        openDown = availAbove < math.min(estimatedHeight, 150.0) && availBelow > availAbove;
+      } else if (preferAbove == false) {
+        openDown = availBelow >= math.min(estimatedHeight, 150.0) || availBelow >= availAbove;
+      } else {
+        openDown = availBelow >= estimatedHeight || availBelow >= availAbove;
+      }
+      final chosenSideAvail = openDown ? availBelow : availAbove;
+      maxPlatterH = math.max(96.0, chosenSideAvail);
+
+      final isWideRow = targetRect.width >= menuWidth * 0.85;
+      if (isWideRow) {
+        if (targetRect.width > menuWidth + 64.0 &&
+            initialFingerPosition != null &&
+            initialFingerPosition.dx > targetRect.left + menuWidth * 0.72) {
+          // Extra-wide full-bleed row pressed on the right half: anchor under thumb within row bounds.
+          anchorX = initialFingerPosition.dx.clamp(targetRect.left + 16.0, targetRect.right - 16.0);
+          final minRowLeft = math.min(targetRect.left, targetRect.right - menuWidth);
+          final maxRowLeft = math.max(targetRect.left, targetRect.right - menuWidth);
+          rawLeft = (anchorX - menuWidth * 0.5).clamp(minRowLeft, maxRowLeft);
+        } else {
+          // Standard sidebar/card row (e.g. 276dp SessionsDrawer row): flush left with row!
+          rawLeft = targetRect.left;
+          anchorX = targetRect.left + math.min(36.0, menuWidth * 0.25);
+        }
+      } else {
+        // Native iOS `UIMenu` control edge alignment (never drifts when label length changes!):
+        if (targetRect.left < overlaySize.width * 0.34) {
+          rawLeft = targetRect.left;
+          anchorX = targetRect.center.dx;
+        } else if (targetRect.right > overlaySize.width * 0.66) {
+          rawLeft = targetRect.right - menuWidth;
+          anchorX = targetRect.center.dx;
+        } else {
+          rawLeft = targetRect.center.dx - menuWidth * 0.5;
+          anchorX = targetRect.center.dx;
+        }
+      }
+    } else {
+      final anchor = globalAnchor ?? Offset(overlaySize.width * 0.5, overlaySize.height * 0.45);
+      final availAbove = math.max(0.0, anchor.dy - gap - safeTop);
+      final availBelow = math.max(0.0, (overlaySize.height - safeBottom) - (anchor.dy + gap));
+      openDown = preferAbove == true
+          ? (availAbove < math.min(estimatedHeight, 150.0) && availBelow > availAbove)
+          : (availBelow >= estimatedHeight || availBelow >= availAbove);
+      maxPlatterH = math.max(96.0, openDown ? availBelow : availAbove);
+      final openRight = anchor.dx + menuWidth + _kEdgeMargin <= overlaySize.width;
+      rawLeft = openRight ? anchor.dx : (anchor.dx - menuWidth);
+      anchorX = anchor.dx;
+    }
+
+    final left = rawLeft
+        .clamp(
+          _kEdgeMargin,
+          math.max(_kEdgeMargin, overlaySize.width - menuWidth - _kEdgeMargin),
+        )
+        .toDouble();
+    final alignX = ((anchorX - left) / menuWidth * 2.0 - 1.0).clamp(-0.92, 0.92).toDouble();
+    return _ContextMenuPlacementSpec(
+      openDown: openDown,
+      left: left,
+      alignX: alignX,
+      maxPlatterHeight: maxPlatterH,
+    );
+  }
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
+    return BoxConstraints(
+      minWidth: menuWidth,
+      maxWidth: menuWidth,
+      maxHeight: math.max(96.0, constraints.maxHeight - safeTop - safeBottom),
+    );
+  }
+
+  @override
+  Offset getPositionForChild(Size size, Size childSize) {
+    final minY = safeTop;
+    final maxY = math.max(minY, size.height - safeBottom - childSize.height);
+    final double rawY;
+    if (targetRect != null) {
+      rawY = placement.openDown
+          ? (targetRect!.bottom + gap)
+          : (targetRect!.top - gap - childSize.height);
+    } else {
+      final anchor = globalAnchor ?? Offset(size.width * 0.5, size.height * 0.45);
+      rawY = placement.openDown
+          ? (anchor.dy + gap)
+          : (anchor.dy - gap - childSize.height);
+    }
+    return Offset(placement.left, rawY.clamp(minY, maxY));
+  }
+
+  @override
+  bool shouldRelayout(covariant _GrassBagContextMenuLayoutDelegate oldDelegate) =>
+      oldDelegate.placement.openDown != placement.openDown ||
+      oldDelegate.placement.left != placement.left ||
+      oldDelegate.placement.maxPlatterHeight != placement.maxPlatterHeight ||
+      oldDelegate.menuWidth != menuWidth ||
+      oldDelegate.safeTop != safeTop ||
+      oldDelegate.safeBottom != safeBottom ||
+      oldDelegate.targetRect != targetRect ||
+      oldDelegate.globalAnchor != globalAnchor;
 }
 
 /// Luminous translucent Apple iOS 27 sliding glass lens highlight pill gliding smoothly
@@ -8119,7 +8123,7 @@ class _GrassBagContextMenuQuickTileState
               decoration: ShapeDecoration(
                 color: widget.activeHover ? Colors.transparent : baseFill,
                 shape: RoundedSuperellipseBorder(
-                  borderRadius: BorderRadius.circular(19),
+                  borderRadius: BorderRadius.circular(14),
                   side: BorderSide(
                     color: a.selected && !widget.activeHover
                         ? (a.accentColor ?? t.primary).withValues(alpha: t.isDark ? 0.30 : 0.22)
@@ -8231,13 +8235,13 @@ class _GrassBagContextMenuRowState extends State<_GrassBagContextMenuRow> {
             child: AnimatedContainer(
               duration: GrassBagMotion.duration(context, const Duration(milliseconds: 110)),
               curve: Curves.easeOutCubic,
-              constraints: const BoxConstraints(minHeight: 44),
+              constraints: const BoxConstraints(minHeight: 42),
               alignment: Alignment.centerLeft,
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
               decoration: ShapeDecoration(
                 color: staticSelectedBg,
                 shape: RoundedSuperellipseBorder(
-                  borderRadius: BorderRadius.circular(19),
+                  borderRadius: BorderRadius.circular(14),
                   side: BorderSide(
                     color: item.selected && !widget.activeHover
                         ? accent.withValues(alpha: t.isDark ? 0.28 : 0.20)
@@ -8983,14 +8987,10 @@ class _GrassBagGlassSelectionToolbarState extends State<_GrassBagGlassSelectionT
     if (widget.buttonItems.isEmpty) return const SizedBox.shrink();
     final t = GrassBagTokens.of(context);
     final pad = MediaQuery.paddingOf(context);
+    final viewPad = MediaQuery.viewPaddingOf(context);
     final insets = MediaQuery.viewInsetsOf(context);
-    final topClearance = pad.top + 10.0;
-    final bottomClearance = math.max(pad.bottom, insets.bottom) + 12.0;
-    final primary = widget.anchors.primaryAnchor;
-    final secondary = widget.anchors.secondaryAnchor ?? primary;
-    // Estimate whether the toolbar fits above so the bloom origin matches placement!
-    final fitsAboveEst = (primary.dy - 12.0 - 42.0) >= topClearance;
-
+    final topClearance = math.max(pad.top, viewPad.top) + 10.0;
+    final bottomClearance = math.max(math.max(pad.bottom, viewPad.bottom), insets.bottom) + 12.0;
     final tier = resolveAmbientGlassTier(context);
 
     final toolbar = Material(
@@ -9029,21 +9029,35 @@ class _GrassBagGlassSelectionToolbarState extends State<_GrassBagGlassSelectionT
       ),
     );
 
-    return CustomSingleChildLayout(
-      delegate: _GrassBagSelectionToolbarLayoutDelegate(
-        primaryAnchor: primary,
-        secondaryAnchor: secondary,
-        topClearance: topClearance,
-        bottomClearance: bottomClearance,
-      ),
-      child: GrassBagMaterializeTransition(
-        animation: _animCtrl,
-        tier: tier,
-        alignment: fitsAboveEst ? Alignment.bottomCenter : Alignment.topCenter,
-        scaleFrom: GrassBagMotion.reduceMotion(context) ? 1.0 : 0.92,
-        contentSigma: 0.0,
-        child: toolbar,
-      ),
+    return Builder(
+      builder: (hostContext) {
+        Offset primary = widget.anchors.primaryAnchor;
+        Offset secondary = widget.anchors.secondaryAnchor ?? primary;
+        final overlayBox = Overlay.maybeOf(hostContext, rootOverlay: true)
+            ?.context
+            .findRenderObject();
+        if (overlayBox is RenderBox && overlayBox.hasSize && overlayBox.attached) {
+          primary = overlayBox.globalToLocal(primary);
+          secondary = overlayBox.globalToLocal(secondary);
+        }
+        final fitsAboveEst = (primary.dy - 12.0 - 42.0) >= topClearance;
+        return CustomSingleChildLayout(
+          delegate: _GrassBagSelectionToolbarLayoutDelegate(
+            primaryAnchor: primary,
+            secondaryAnchor: secondary,
+            topClearance: topClearance,
+            bottomClearance: bottomClearance,
+          ),
+          child: GrassBagMaterializeTransition(
+            animation: _animCtrl,
+            tier: tier,
+            alignment: fitsAboveEst ? Alignment.bottomCenter : Alignment.topCenter,
+            scaleFrom: GrassBagMotion.reduceMotion(hostContext) ? 1.0 : 0.92,
+            contentSigma: 0.0,
+            child: toolbar,
+          ),
+        );
+      },
     );
   }
 }

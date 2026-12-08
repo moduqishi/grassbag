@@ -107,6 +107,8 @@ class GbridgeStreamClient {
   void sendTerminalInput(String terminalId, String data) {}
   void sendTerminalResize(String terminalId, int cols, int rows) {}
   void sendPing([String? id]) {}
+  void pauseReconnect() {}
+  void resumeReconnect() {}
   void reconnectNow() {}
   Future<bool> checkLiveness({
     Duration timeout = const Duration(seconds: 3),

@@ -62,6 +62,7 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
     ['feedback', has('messageFeedback/put')],
     ['commands', has('commands/execute')],
     ['skills', has('skills/list')],
+    ['ephemeral', has('session/create')],
   ]);
 
   const filesFeatures = featuresOf([
@@ -124,7 +125,7 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
     domains: {
       chat: { ok: has('session/list') && has('session/prompt'), features: chatFeatures },
       files: { ok: has('workspaceFiles/list') || has('directoryPicker/list'), features: filesFeatures },
-      terminal: { ok: has('terminal/list') || has('terminal/create'), features: has('terminal/resize') ? ['multiTab', 'resize'] : ['multiTab'] },
+      terminal: { ok: has('terminal/list') || has('terminal/create'), features: (has('terminal/attach') || has('terminal/resize')) ? ['multiTab', 'resize'] : ['multiTab'] },
       subagents: { ok: has('subagents/prompt') || has('session/projections'), features: subagentFeatures },
       jobs: { ok: has('job/kill') || has('job/follow') },
       schedule: { ok: has('schedule/catalog') },
@@ -147,7 +148,7 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
   };
 }
 
-export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVersion, bootId, phoneState, isLocalAndroid }) {
+export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSessions = null, sdui, bridgeVersion, bootId, phoneState, isLocalAndroid }) {
   // Register built-in Host Inspector SDUI surface as live proof of SDUI v1.
   sdui.register({
     id: 'host-diagnostics',
@@ -302,7 +303,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
 
     const [sessionsRes, wsSnapRes, modelsRes, accountRes] = await Promise.allSettled([
       gateway.has('session/list')
-        ? gateway.call('session/list', includeArchived ? { includeArchived: true } : {}, { peer })
+        ? gateway.call('session/list', {}, { peer })
         : [],
       readWorkspaceRegistrySnapshot(ctx, gateway, peer),
       resolveBootstrapModels(),
@@ -311,18 +312,28 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
 
     const sessionsOk = sessionsRes.status === 'fulfilled';
     const rawList = sessionsOk ? sessionsRes.value : [];
-    const rawSessions = Array.isArray(rawList)
+    const rawSessionsUnfiltered = Array.isArray(rawList)
       ? rawList
       : (Array.isArray(rawList?.items)
           ? rawList.items
           : (Array.isArray(rawList?.sessions) ? rawList.sessions : []));
+    const rawSessions = ephemeralSessions
+      ? ephemeralSessions.filterRawSessions(rawSessionsUnfiltered)
+      : rawSessionsUnfiltered;
     const wsSnapOk = wsSnapRes.status === 'fulfilled';
-    const wsSnap = wsSnapOk
+    const rawWsSnap = wsSnapOk
       ? wsSnapRes.value
       : { workspaces: [], archivedSessionIds: [], pinnedSessionIds: [] };
+    const wsSnap = ephemeralSessions
+      ? {
+          ...rawWsSnap,
+          archivedSessionIds: ephemeralSessions.filterSessionIdList(rawWsSnap.archivedSessionIds),
+          pinnedSessionIds: ephemeralSessions.filterSessionIdList(rawWsSnap.pinnedSessionIds),
+        }
+      : rawWsSnap;
 
-    const sessions = buildSessionsListData({ rawSessions, wsSnap, includeArchived });
-    const workspacesData = buildWorkspacesListData({ wsSnap, rawSessions });
+    const sessions = buildSessionsListData({ rawSessions, wsSnap, includeArchived, ephemeralSessions });
+    const workspacesData = buildWorkspacesListData({ wsSnap, rawSessions, ephemeralSessions });
     const modelsOk = modelsRes.status === 'fulfilled' && modelsRes.value !== null;
     const account = accountRes.status === 'fulfilled' ? accountRes.value : null;
 
@@ -373,7 +384,10 @@ export function registerMetaDomain(router, { ctx, gateway, hub, sdui, bridgeVers
         const items = Array.isArray(list)
           ? list
           : (Array.isArray(list?.items) ? list.items : (Array.isArray(list?.sessions) ? list.sessions : null));
-        if (items) overview.sessionsCount = items.length;
+        if (items) {
+          const visible = ephemeralSessions ? ephemeralSessions.filterRawSessions(items) : items;
+          overview.sessionsCount = visible.length;
+        }
       }).catch(() => {}));
     }
     await Promise.allSettled(tasks);

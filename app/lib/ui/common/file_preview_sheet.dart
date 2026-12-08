@@ -38,6 +38,10 @@ class FilePreviewSource {
     this.bytes,
     this.attachmentId,
     this.mimeType,
+    this.sessionId,
+    this.sizeBytes,
+    this.width,
+    this.height,
   });
 
   const FilePreviewSource.workspace({
@@ -76,12 +80,20 @@ class FilePreviewSource {
     required String attachmentId,
     Uint8List? localBytes,
     String? mimeType,
+    String? sessionId,
+    int? sizeBytes,
+    int? width,
+    int? height,
   }) : this._(
           kind: FilePreviewSourceKind.sessionAttachment,
           name: name,
           attachmentId: attachmentId,
           bytes: localBytes,
           mimeType: mimeType,
+          sessionId: sessionId,
+          sizeBytes: sizeBytes,
+          width: width,
+          height: height,
         );
 
   final FilePreviewSourceKind kind;
@@ -91,6 +103,10 @@ class FilePreviewSource {
   final Uint8List? bytes;
   final String? attachmentId;
   final String? mimeType;
+  final String? sessionId;
+  final int? sizeBytes;
+  final int? width;
+  final int? height;
 }
 
 /// Opens the unified flagship workspace file preview sheet from any page.
@@ -164,6 +180,10 @@ void showSessionAttachmentPreviewSheet(
   String? mimeType,
   String? sizeLabel,
   Uint8List? localBytes,
+  String? sessionId,
+  int? sizeBytes,
+  int? width,
+  int? height,
 }) {
   final sub = [
     if (mimeType != null && mimeType.isNotEmpty) mimeType,
@@ -176,6 +196,10 @@ void showSessionAttachmentPreviewSheet(
       attachmentId: attachmentId,
       localBytes: localBytes,
       mimeType: mimeType,
+      sessionId: sessionId,
+      sizeBytes: sizeBytes,
+      width: width,
+      height: height,
     ),
     title: name,
     subtitle: sub.isEmpty ? '对话附件' : sub,
@@ -680,7 +704,14 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         if ((bytes == null || bytes.isEmpty) &&
             src.attachmentId != null &&
             src.attachmentId!.isNotEmpty) {
-          bytes = await ctrl.downloadSessionAttachment(src.attachmentId!);
+          bytes = await ctrl.downloadSessionAttachment(
+            src.attachmentId!,
+            sessionId: src.sessionId,
+            mediaType: src.mimeType,
+            sizeBytes: src.sizeBytes,
+            width: src.width,
+            height: src.height,
+          );
         }
         if (!mounted) return;
         if (bytes == null) {
@@ -939,22 +970,63 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         if (!mounted) return;
       }
 
+      var accumulatedTxt = txt;
+      var effectiveEof = page['eof'] != false;
+      var curNextOffset = fetchOffset + (pageLines > 0 ? pageLines : (txt.isEmpty ? 0 : txt.split('\n').length));
+      var latestTotalLines = totalLines;
+      final isWholeDocRichFormat = fetchOffset == 1 &&
+          widget.initialLine == null &&
+          (_fileKind == PreviewFileKind.svg ||
+              _fileKind == PreviewFileKind.json ||
+              _fileKind == PreviewFileKind.xml ||
+              _fileKind == PreviewFileKind.html ||
+              _fileKind == PreviewFileKind.markdown ||
+              _fileKind == PreviewFileKind.csv);
+      if (!isError &&
+          !isBin &&
+          !effectiveEof &&
+          isWholeDocRichFormat &&
+          (pageBytes == null || pageBytes <= 512 * 1024) &&
+          (latestTotalLines == null || latestTotalLines <= 4000)) {
+        var extraPages = 0;
+        while (!effectiveEof && extraPages < 9 && accumulatedTxt.length <= 512 * 1024) {
+          extraPages++;
+          final more = await ctrl.readWorkspaceFilePage(
+            targetPath,
+            offset: curNextOffset,
+            limit: pageLimit,
+          );
+          if (!mounted) return;
+          if (more['error'] == true) break;
+          final moreChunk = (more['text'] ?? '').toString();
+          final moreLines = (more['lines'] as num?)?.toInt() ??
+              (moreChunk.isEmpty ? 0 : moreChunk.split('\n').length);
+          latestTotalLines = (more['totalLines'] as num?)?.toInt() ?? latestTotalLines;
+          if (moreChunk.isNotEmpty) {
+            final sep = (accumulatedTxt.isEmpty || accumulatedTxt.endsWith('\n')) ? '' : '\n';
+            accumulatedTxt = '$accumulatedTxt$sep$moreChunk';
+          }
+          effectiveEof = more['eof'] != false || moreLines == 0;
+          curNextOffset += moreLines > 0 ? moreLines : pageLimit;
+        }
+      }
+
       setState(() {
         _loading = false;
         _firstLineNumber = fetchOffset;
         _binary = isBin;
         _binaryBytes = fetchedBin;
         _byteSize = pageBytes ?? fetchedBin?.length ?? _byteSize;
-        _totalLines = totalLines;
+        _totalLines = latestTotalLines;
         if (isError) {
           _error = txt.isNotEmpty ? txt : '读取文件失败';
           _eof = true;
         } else if (isBin) {
           _eof = true;
         } else {
-          _ingestTextContent(txt, setInitialRichMode: true);
-          _eof = page['eof'] != false;
-          _nextOffset = fetchOffset + (pageLines > 0 ? pageLines : _lines.length);
+          _ingestTextContent(accumulatedTxt, setInitialRichMode: true);
+          _eof = effectiveEof;
+          _nextOffset = curNextOffset;
           if (_eof && _totalLines == null && fetchOffset == 1) {
             _totalLines = _lines.length;
           }
@@ -3055,6 +3127,17 @@ class _RichMarkdownPreviewPane extends StatefulWidget {
 class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
   final List<TapGestureRecognizer> _recognizers = <TapGestureRecognizer>[];
   String _selectedText = '';
+  String? _cachedRawMarkdown;
+  List<String> _cachedNormalizedLines = const <String>[];
+
+  List<String> _getNormalizedLines(String raw) {
+    if (identical(_cachedRawMarkdown, raw) || _cachedRawMarkdown == raw) {
+      return _cachedNormalizedLines;
+    }
+    _cachedRawMarkdown = raw;
+    _cachedNormalizedLines = raw.replaceAll('\r\n', '\n').split('\n');
+    return _cachedNormalizedLines;
+  }
 
   void _clearRecognizers() {
     for (final r in _recognizers) {
@@ -3082,18 +3165,57 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
     if (target.startsWith('#') || target.startsWith('mailto:') || target.startsWith('javascript:')) {
       return;
     }
-    // Resolve relative path against currentWorkspacePath if present.
-    final resolved = _resolveRelativeWorkspacePath(widget.currentWorkspacePath, target);
+    var linkPath = target;
+    if (linkPath.startsWith('file://')) {
+      final uri = Uri.tryParse(linkPath);
+      if (uri != null) {
+        try {
+          linkPath = uri.toFilePath(windows: false);
+        } catch (_) {
+          linkPath = Uri.decodeFull(uri.path);
+        }
+      }
+    }
+    int? initialLine;
+    final hashIdx = linkPath.indexOf('#');
+    if (hashIdx >= 0) {
+      final frag = linkPath.substring(hashIdx + 1);
+      final lineMatch = RegExp(r'^L(\d+)', caseSensitive: false).firstMatch(frag);
+      if (lineMatch != null) {
+        initialLine = int.tryParse(lineMatch.group(1)!);
+      }
+      linkPath = linkPath.substring(0, hashIdx);
+    }
+    if (linkPath.trim().isEmpty) return;
+    // Resolve relative or absolute path against currentWorkspacePath cleanly.
+    final resolved = _resolveRelativeWorkspacePath(widget.currentWorkspacePath, linkPath);
     if (resolved.isNotEmpty) {
-      showWorkspaceFilePreviewSheet(context, path: resolved);
+      showWorkspaceFilePreviewSheet(
+        context,
+        path: resolved,
+        initialLine: initialLine,
+      );
     }
   }
 
   static String _resolveRelativeWorkspacePath(String currentPath, String link) {
     final cleanLink = link.replaceAll('\\', '/').trim();
     if (cleanLink.isEmpty) return '';
-    if (cleanLink.startsWith('/')) return cleanLink.replaceFirst(RegExp(r'^/+'), '');
-    final baseParts = currentPath.replaceAll('\\', '/').split('/').where((s) => s.isNotEmpty).toList();
+    if (cleanLink.startsWith('/')) {
+      final normParts = <String>[];
+      for (final seg in cleanLink.split('/')) {
+        if (seg.isEmpty || seg == '.') continue;
+        if (seg == '..') {
+          if (normParts.isNotEmpty) normParts.removeLast();
+        } else {
+          normParts.add(seg);
+        }
+      }
+      return '/${normParts.join('/')}';
+    }
+    final normCurrent = currentPath.replaceAll('\\', '/').trim();
+    final isAbsBase = normCurrent.startsWith('/');
+    final baseParts = normCurrent.split('/').where((s) => s.isNotEmpty).toList();
     if (baseParts.isNotEmpty) baseParts.removeLast(); // drop current filename
     for (final seg in cleanLink.split('/')) {
       if (seg.isEmpty || seg == '.') continue;
@@ -3103,7 +3225,8 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
         baseParts.add(seg);
       }
     }
-    return baseParts.join('/');
+    final joined = baseParts.join('/');
+    return isAbsBase ? '/$joined' : joined;
   }
 
   @override
@@ -3111,7 +3234,7 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
     _clearRecognizers();
     final t = GrassBagTokens.of(context);
     final scale = (widget.fontSize / 12.0).clamp(0.84, 1.5);
-    final lines = widget.markdown.replaceAll('\r\n', '\n').split('\n');
+    final lines = _getNormalizedLines(widget.markdown);
     final widgets = <Widget>[];
 
     var i = 0;

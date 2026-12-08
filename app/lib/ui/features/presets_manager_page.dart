@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -10,7 +9,9 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../common/archive_preview_utils.dart';
 import '../common/grassbag_sheets.dart';
+import '../web/web_embed.dart';
 
 /// Full Local Agent Preset Import & Management Page.
 class PresetsManagerPage extends ConsumerStatefulWidget {
@@ -587,12 +588,18 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
       if (!mounted) return;
       ctrl.showToast(shared ? '已调起系统分享 $filename' : '已导出 $filename (${bytes.length} B)');
     } else {
+      final saved = downloadWebBytes(filename, bytes, mimeType: 'application/zip');
+      if (saved) {
+        ctrl.showToast('已导出 $filename (${bytes.length} B)', tone: ToastTone.ok);
+        return;
+      }
       final yamlText = _detail?.rawPatchYaml ?? _detail?.content ?? '';
       if (yamlText.isNotEmpty) {
         await Clipboard.setData(ClipboardData(text: yamlText));
-        ctrl.showToast('已导出预设包（${bytes.length} B），同时已复制 YAML 到剪贴板');
+        if (!mounted) return;
+        ctrl.showToast('已复制预设 YAML 到剪贴板（当前平台暂不支持直接保存 .zip）');
       } else {
-        ctrl.showToast('已生成导出压缩包 $filename (${bytes.length} B)');
+        ctrl.showToast('当前平台暂不支持直接写入 $filename', tone: ToastTone.warn);
       }
     }
   }
@@ -973,7 +980,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
 
 /// Modal sheet for importing a local preset file (`.zip`, `.tgz`, `.yml`, `.json`, `.md`) or pasted content.
 void showImportPresetSheet(BuildContext context, WidgetRef ref) {
-  final dirty = ValueNotifier<bool>(false);
+  var isDirty = false;
   showGrassBagSheet<void>(
     context,
     title: '导入本地预设',
@@ -982,7 +989,7 @@ void showImportPresetSheet(BuildContext context, WidgetRef ref) {
     expandable: true,
     preferredHeight: 540,
     onWillDismiss: () async {
-      if (!dirty.value || !context.mounted) return true;
+      if (!isDirty || !context.mounted) return true;
       return showGrassBagConfirmDialog(
         context,
         title: '放弃未导入的预设内容？',
@@ -991,13 +998,15 @@ void showImportPresetSheet(BuildContext context, WidgetRef ref) {
         isDestructive: true,
       );
     },
-    bodyBuilder: (sheetCtx) => _ImportPresetSheetBody(dirtyNotifier: dirty),
-  ).whenComplete(dirty.dispose);
+    bodyBuilder: (sheetCtx) => _ImportPresetSheetBody(
+      onDirtyChanged: (v) => isDirty = v,
+    ),
+  );
 }
 
 class _ImportPresetSheetBody extends ConsumerStatefulWidget {
-  const _ImportPresetSheetBody({this.dirtyNotifier});
-  final ValueNotifier<bool>? dirtyNotifier;
+  const _ImportPresetSheetBody({this.onDirtyChanged});
+  final ValueChanged<bool>? onDirtyChanged;
 
   @override
   ConsumerState<_ImportPresetSheetBody> createState() => _ImportPresetSheetBodyState();
@@ -1030,7 +1039,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
       return;
     }
     setState(() => _picked = picked);
-    widget.dirtyNotifier?.value = true;
+    widget.onDirtyChanged?.call(true);
   }
 
   Future<void> _submit() async {
@@ -1053,7 +1062,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
       if (!mounted) return;
       setState(() => _busy = false);
       if (res != null) {
-        widget.dirtyNotifier?.value = false;
+        widget.onDirtyChanged?.call(false);
         Navigator.of(context).pop();
       }
     } else {
@@ -1074,7 +1083,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
       if (!mounted) return;
       setState(() => _busy = false);
       if (res != null) {
-        widget.dirtyNotifier?.value = false;
+        widget.onDirtyChanged?.call(false);
         Navigator.of(context).pop();
       }
     }
@@ -1189,6 +1198,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
                         controller: _pasteCtrl,
                         maxLines: 6,
                         minLines: 4,
+                        onChanged: (v) => widget.onDirtyChanged?.call(v.trim().isNotEmpty || _picked != null),
                         style: TextStyle(fontSize: 13, color: t.text, height: 1.4),
                         decoration: InputDecoration(
                           hintText: '粘贴人设提示词原文、preset-*.insert.yml 或 JSON…',
@@ -1272,7 +1282,7 @@ void showEditLocalPresetSheet(
   final title = isEdit
       ? '编辑本地预设'
       : (cloneFrom != null ? '克隆为本地预设' : '新建本地预设');
-  final dirty = ValueNotifier<bool>(false);
+  var isDirty = false;
   showGrassBagSheet<void>(
     context,
     title: title,
@@ -1283,7 +1293,7 @@ void showEditLocalPresetSheet(
     expandable: true,
     preferredHeight: 620,
     onWillDismiss: () async {
-      if (!dirty.value || !context.mounted) return true;
+      if (!isDirty || !context.mounted) return true;
       return showGrassBagConfirmDialog(
         context,
         title: '放弃未保存的预设修改？',
@@ -1295,21 +1305,21 @@ void showEditLocalPresetSheet(
     bodyBuilder: (sheetCtx) => _EditLocalPresetBody(
       existing: existing,
       cloneFrom: cloneFrom,
-      dirtyNotifier: dirty,
+      onDirtyChanged: (v) => isDirty = v,
     ),
-  ).whenComplete(dirty.dispose);
+  );
 }
 
 class _EditLocalPresetBody extends ConsumerStatefulWidget {
   const _EditLocalPresetBody({
     this.existing,
     this.cloneFrom,
-    this.dirtyNotifier,
+    this.onDirtyChanged,
   });
 
   final PresetDetail? existing;
   final PresetDetail? cloneFrom;
-  final ValueNotifier<bool>? dirtyNotifier;
+  final ValueChanged<bool>? onDirtyChanged;
 
   @override
   ConsumerState<_EditLocalPresetBody> createState() => _EditLocalPresetBodyState();
@@ -1348,7 +1358,7 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
     _personaCtrl = TextEditingController(text: _initialPersona);
     _rawYamlCtrl = TextEditingController(text: _initialRawYaml);
     _setAsDefault = widget.existing?.isDefault ?? false;
-    void markDirty() => widget.dirtyNotifier?.value = true;
+    void markDirty() => widget.onDirtyChanged?.call(true);
     _idCtrl.addListener(markDirty);
     _nameCtrl.addListener(markDirty);
     _descCtrl.addListener(markDirty);
@@ -1377,7 +1387,14 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
       ref.read(appProvider.notifier).showToast('所选文件为空', tone: ToastTone.warn);
       return;
     }
-    final text = utf8.decode(picked.bytes, allowMalformed: true);
+    if (looksLikeBinaryBytesSmart(picked.bytes)) {
+      ref.read(appProvider.notifier).showToast(
+            '所选文件为二进制压缩包或非文本文件，请改用「导入本地预设」',
+            tone: ToastTone.warn,
+          );
+      return;
+    }
+    final text = decodeTextBytesSmart(picked.bytes);
     setState(() => _personaCtrl.text = text);
     ref.read(appProvider.notifier).showToast('已载入提示词文件 ${picked.name}');
   }
@@ -1419,7 +1436,7 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
     if (!mounted) return;
     setState(() => _busy = false);
     if (res != null) {
-      widget.dirtyNotifier?.value = false;
+      widget.onDirtyChanged?.call(false);
       Navigator.of(context).pop();
     }
   }

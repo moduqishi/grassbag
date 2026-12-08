@@ -166,9 +166,17 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
 
   bool get _supportsNativeWebView =>
       !kIsWeb &&
+      WebViewPlatform.instance != null &&
       (defaultTargetPlatform == TargetPlatform.android ||
           defaultTargetPlatform == TargetPlatform.iOS ||
           defaultTargetPlatform == TargetPlatform.macOS);
+
+  static void _safeSetWebViewBackground(WebViewController? ctrl, Color color) {
+    if (ctrl == null) return;
+    try {
+      unawaited(ctrl.setBackgroundColor(color).catchError((_) {}));
+    } catch (_) {}
+  }
 
   String get _fallbackUrl {
     if (widget.initialUrl != null && widget.initialUrl!.isNotEmpty) {
@@ -204,7 +212,6 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
         final isDarkNow = ref.read(appProvider).isDark;
         final ctrl = WebViewController()
           ..setJavaScriptMode(JavaScriptMode.unrestricted)
-          ..setBackgroundColor(isDarkNow ? const Color(0xFF141B26) : const Color(0xFFF6F9FC))
           ..setNavigationDelegate(
             NavigationDelegate(
               onProgress: (progress) {
@@ -282,6 +289,10 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
               },
             ),
           );
+        _safeSetWebViewBackground(
+          ctrl,
+          isDarkNow ? const Color(0xFF141B26) : const Color(0xFFF6F9FC),
+        );
         _webController = ctrl;
       } catch (_) {
         _webController = null;
@@ -603,7 +614,8 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
     });
     ref.listen<bool>(appProvider.select((s) => s.isDark), (prev, next) {
       if (prev != null && prev != next) {
-        _webController?.setBackgroundColor(
+        _safeSetWebViewBackground(
+          _webController,
           next ? const Color(0xFF141B26) : const Color(0xFFF6F9FC),
         );
       }

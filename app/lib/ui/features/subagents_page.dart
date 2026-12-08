@@ -223,16 +223,21 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                                       child: RepaintBoundary(
                                         child: SubagentLineageCard(
                                           item: sub,
-                                          onPrompt: () {
-                                            if (!state.isDshConnected) {
-                                              ctrl.showToast(
-                                                '当前未连接主机，无法向子代理发送补充指令',
-                                                tone: ToastTone.warn,
-                                              );
-                                              return;
-                                            }
-                                            _openPromptSheet(context, sub);
-                                          },
+                                          onPrompt: (sub.status.toLowerCase() == 'running' ||
+                                                  sub.status.toLowerCase() == 'pending' ||
+                                                  sub.status.toLowerCase() == 'queued' ||
+                                                  sub.status.toLowerCase() == 'waiting')
+                                              ? () {
+                                                  if (!state.isDshConnected) {
+                                                    ctrl.showToast(
+                                                      '当前未连接主机，无法向子代理发送补充指令',
+                                                      tone: ToastTone.warn,
+                                                    );
+                                                    return;
+                                                  }
+                                                  _openPromptSheet(context, sub);
+                                                }
+                                              : null,
                                           onInterrupt: (state.isDshConnected &&
                                                   sub.status.toLowerCase() == 'running')
                                               ? () async {
@@ -310,7 +315,7 @@ class SubagentLineageCard extends StatelessWidget {
   });
 
   final SubagentItem item;
-  final VoidCallback onPrompt;
+  final VoidCallback? onPrompt;
   final VoidCallback? onInterrupt;
   final VoidCallback? onInspect;
 
@@ -471,34 +476,38 @@ class SubagentLineageCard extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(height: 11),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              GrassBagSpringTap(
-                onTap: onPrompt,
-                enablePointerGlow: false,
-                haptic: true,
-                child: GrassBagFresnelGlassSurface(
-                  isPill: true,
-                  innerWell: true,
-                  interactive: true,
-                  tintColor: t.primarySoft,
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(CupertinoIcons.chat_bubble_text_fill, size: 12, color: t.primary),
-                      const SizedBox(width: 5),
-                      Text(
-                        '补充指令',
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
+          if ((onPrompt != null && (isRunning || isPending)) ||
+              onInspect != null ||
+              onInterrupt != null) ...[
+            const SizedBox(height: 11),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (onPrompt != null && (isRunning || isPending))
+                  GrassBagSpringTap(
+                    onTap: onPrompt!,
+                    enablePointerGlow: false,
+                    haptic: true,
+                    child: GrassBagFresnelGlassSurface(
+                      isPill: true,
+                      innerWell: true,
+                      interactive: true,
+                      tintColor: t.primarySoft,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(CupertinoIcons.chat_bubble_text_fill, size: 12, color: t.primary),
+                          const SizedBox(width: 5),
+                          Text(
+                            '补充指令',
+                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
+                          ),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
-                ),
-              ),
               if (onInspect != null)
                 GrassBagSpringTap(
                   onTap: onInspect!,
@@ -546,8 +555,9 @@ class SubagentLineageCard extends StatelessWidget {
                     ),
                   ),
                 ),
-            ],
-          ),
+              ],
+            ),
+          ],
         ],
       ),
     );

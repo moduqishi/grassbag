@@ -57,6 +57,17 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
     super.dispose();
   }
 
+  Future<void> _loadMarketWithIndexes({String? query}) async {
+    final ctrl = ref.read(appProvider.notifier);
+    if (ref.read(appProvider).marketIndexes.isEmpty) {
+      await ctrl.loadPluginMarketIndexes(silent: true);
+      if (!mounted) return;
+    } else {
+      unawaited(ctrl.loadPluginMarketIndexes(silent: true));
+    }
+    await _runMarketSearch(query ?? _marketQuery);
+  }
+
   Future<void> _runMarketSearch(
     String query, {
     String? indexUrl,
@@ -158,7 +169,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         });
         unawaited(ref.read(appProvider.notifier).refreshPluginsAndCordis(silent: true));
         if (_tab == 1 && connected) {
-          unawaited(_runMarketSearch(''));
+          unawaited(_loadMarketWithIndexes(query: ''));
         }
       }
     });
@@ -167,7 +178,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         final s = ref.read(appProvider);
         if (_tab == 1 && (s.marketError != null || (s.marketPlugins.isEmpty && !s.searchingMarket))) {
           _initialMarketLoaded = true;
-          unawaited(_runMarketSearch(_marketQuery));
+          unawaited(_loadMarketWithIndexes(query: _marketQuery));
         } else if (s.plugins.isEmpty) {
           unawaited(ref.read(appProvider.notifier).refreshPluginsAndCordis(silent: true));
         }
@@ -283,8 +294,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                                             state.marketPlugins.isEmpty &&
                                             !state.searchingMarket) {
                                           _initialMarketLoaded = true;
-                                          unawaited(ctrl.loadPluginMarketIndexes(silent: true));
-                                          unawaited(_runMarketSearch(_marketQuery));
+                                          unawaited(_loadMarketWithIndexes(query: _marketQuery));
                                         }
                                       },
                                     ),
@@ -339,8 +349,7 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
                       useOwnLayer: false,
                       onTap: () {
                         if (_tab == 1) {
-                          unawaited(ctrl.loadPluginMarketIndexes(silent: true));
-                          unawaited(_runMarketSearch(_marketQuery));
+                          unawaited(_loadMarketWithIndexes(query: _marketQuery));
                         } else {
                           unawaited(ctrl.refreshPluginsAndCordis());
                         }
@@ -1876,7 +1885,10 @@ class _MarketPluginDetailSheetBodyState extends ConsumerState<_MarketPluginDetai
                         final ok = await ctrl.installPluginWithLogs(specToInstall);
                         if (!mounted) return;
                         setState(() => _installing = false);
-                        if (ok) nav.pop();
+                        final postState = ref.read(appProvider);
+                        final needsBuild = postState.pendingBuildPackages.isNotEmpty ||
+                            postState.activeInstallState == 'needs-build-approval';
+                        if (ok || needsBuild) nav.pop();
                       },
               ),
             ),

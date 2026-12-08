@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -509,7 +510,13 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     if (savedCollapsed != null && savedCollapsed.isNotEmpty) {
       _collapsedGroups.addAll(savedCollapsed);
     }
-    widget.backHandlerNotifier?.value = _handleDrawerBack;
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) widget.backHandlerNotifier?.value = _handleDrawerBack;
+      });
+    } else {
+      widget.backHandlerNotifier?.value = _handleDrawerBack;
+    }
   }
 
   @override
@@ -589,8 +596,11 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           destructive: true,
           dividerBefore: true,
           onTap: () async {
+            final hostIdBefore = ref.read(appProvider).activeHostId;
             await Future<void>.delayed(const Duration(milliseconds: 90));
-            if (!mounted || !context.mounted) return;
+            if (!mounted || !context.mounted || ref.read(appProvider).activeHostId != hostIdBefore) {
+              return;
+            }
             final branchMeta = _cachedBranchBadgeBySessionId[s.id];
             final hasSiblings = (branchMeta?.familyIds.length ?? 0) >= 2;
             final ok = await showGrassBagConfirmDialog(
@@ -602,7 +612,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
               confirmLabel: '删除',
               isDestructive: true,
             );
-            if (ok) ctrl.deleteSessionsBatch({s.id});
+            if (ok && mounted && ref.read(appProvider).activeHostId == hostIdBefore) {
+              ctrl.deleteSessionsBatch({s.id});
+            }
           },
         ),
         if (_cachedBranchBadgeBySessionId[s.id] != null &&
@@ -613,9 +625,12 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
             icon: CupertinoIcons.trash,
             destructive: true,
             onTap: () async {
+              final hostIdBefore = ref.read(appProvider).activeHostId;
               final familyIds = Set<String>.of(_cachedBranchBadgeBySessionId[s.id]!.familyIds);
               await Future<void>.delayed(const Duration(milliseconds: 90));
-              if (!mounted || !context.mounted) return;
+              if (!mounted || !context.mounted || ref.read(appProvider).activeHostId != hostIdBefore) {
+                return;
+              }
               final ok = await showGrassBagConfirmDialog(
                 context,
                 title: '删除整组 ${familyIds.length} 个分支？',
@@ -623,7 +638,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 confirmLabel: '全部删除',
                 isDestructive: true,
               );
-              if (ok) ctrl.deleteSessionsBatch(familyIds);
+              if (ok && mounted && ref.read(appProvider).activeHostId == hostIdBefore) {
+                ctrl.deleteSessionsBatch(familyIds);
+              }
             },
           ),
       ],
@@ -681,6 +698,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           hostHasError: s.hostHasError(s.activeHost),
           connectionPhase: s.connectionPhase,
           glassTier: s.glassTier,
+          isTemporaryChat: s.isTemporaryChat,
         ),
       ),
     );
@@ -690,6 +708,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
       _collapsedBeforeMultiSelect = null;
       _lastAutoExpandedSessionId = null;
       _selectedIds.clear();
+      _expandedBranchRoots.clear();
+      _expandedBranchRootsVersion++;
       _collapsedGroups
         ..clear()
         ..addAll(_persistedCollapsedByHost[state.activeHostId] ?? const <String>{});
@@ -820,6 +840,49 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                           ),
                         ),
                       ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Tooltip(
+                  message: state.isTemporaryChat ? '退出临时聊天并清理' : '开启临时聊天（无痕）',
+                  child: GrassBagSpringTap(
+                    key: const ValueKey('drawer-temp-chat-btn'),
+                    onTap: () {
+                      if (state.isTemporaryChat) {
+                        ctrl.exitTemporaryChat();
+                      } else {
+                        ctrl.startTemporaryChat();
+                      }
+                      widget.onCloseDrawer?.call();
+                    },
+                    pressedScale: 0.9,
+                    enablePointerGlow: false,
+                    haptic: true,
+                    child: Container(
+                      width: 34,
+                      height: 34,
+                      alignment: Alignment.center,
+                      decoration: state.isTemporaryChat
+                          ? BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.14),
+                              border: Border.all(
+                                color: t.dusk.withValues(alpha: t.isDark ? 0.45 : 0.32),
+                                width: 0.7,
+                              ),
+                            )
+                          : null,
+                      child: state.isTemporaryChat
+                          ? Icon(CupertinoIcons.eye_slash_fill, size: 15.5, color: t.dusk)
+                          : GrassBagFresnelGlassSurface(
+                              isCircle: true,
+                              innerWell: true,
+                              width: 34,
+                              height: 34,
+                              alignment: Alignment.center,
+                              child: Icon(CupertinoIcons.eye_slash, size: 15.5, color: t.text2),
+                            ),
                     ),
                   ),
                 ),
@@ -1301,6 +1364,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             enablePointerGlow: false,
                             haptic: true,
                             onTap: () async {
+                              final hostIdBefore = ref.read(appProvider).activeHostId;
                               final ids = Set<String>.of(_selectedIds);
                               final ok = await showGrassBagConfirmDialog(
                                 context,
@@ -1309,7 +1373,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 confirmLabel: '删除 (${ids.length})',
                                 isDestructive: true,
                               );
-                              if (!ok || !mounted) return;
+                              if (!ok || !mounted || ref.read(appProvider).activeHostId != hostIdBefore) {
+                                return;
+                              }
                               ctrl.deleteSessionsBatch(ids);
                               setState(_exitMultiSelectRestoringCollapsed);
                             },
@@ -2650,49 +2716,59 @@ class _SessionListRowState extends State<_SessionListRow> {
                   : null;
               widget.onMoreActions(d.globalPosition, rect);
             },
-      child: ValueListenableBuilder<bool>(
-        valueListenable: _pressed,
-        child: rowContent,
-        builder: (_, pressed, child) => AnimatedScale(
-          scale: pressed && !GrassBagMotion.reduceMotion(context) ? 0.985 : 1.0,
-          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 110)),
-          curve: Curves.easeOutCubic,
-          child: AnimatedContainer(
-            duration: GrassBagMotion.duration(context, const Duration(milliseconds: 120)),
-            curve: Curves.easeOutCubic,
-            constraints: BoxConstraints(
-              minHeight: (showSnippet || showMetaLine) ? 54 : 44,
-            ),
-            padding: EdgeInsets.fromLTRB(
-              13,
-              (showSnippet || showMetaLine) ? 7.5 : 3.5,
-              10,
-              (showSnippet || showMetaLine) ? 7.5 : 3.5,
-            ),
-            decoration: ShapeDecoration(
-              // Always provide a 2-stop LinearGradient so AnimatedContainer -> ShapeDecoration.lerp
-              // never trips `!(color != null && gradient != null)` when switching active sessions.
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: highlighted
-                    ? [
-                        t.primary.withValues(alpha: t.isDark ? 0.24 : 0.14),
-                        t.primary.withValues(alpha: t.isDark ? 0.12 : 0.07),
-                      ]
-                    : [
-                        pressed ? t.fill2 : (_hovered ? t.fill1 : Colors.transparent),
-                        pressed ? t.fill2 : (_hovered ? t.fill1 : Colors.transparent),
-                      ],
-              ),
-              shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(18),
-              ),
-            ),
-            child: child,
-          ),
-            ),
-          ),
+      child: Builder(
+        builder: (rowCtx) {
+          final menuActive = isGrassBagLongPressActive(rowCtx);
+          return ValueListenableBuilder<bool>(
+            valueListenable: _pressed,
+            child: rowContent,
+            builder: (_, pressed, child) {
+              final showActiveFill = pressed || menuActive;
+              return AnimatedScale(
+                scale: pressed && !menuActive && !GrassBagMotion.reduceMotion(rowCtx)
+                    ? 0.985
+                    : 1.0,
+                duration: GrassBagMotion.duration(rowCtx, const Duration(milliseconds: 110)),
+                curve: Curves.easeOutCubic,
+                child: AnimatedContainer(
+                  duration: GrassBagMotion.duration(rowCtx, const Duration(milliseconds: 120)),
+                  curve: Curves.easeOutCubic,
+                  constraints: BoxConstraints(
+                    minHeight: (showSnippet || showMetaLine) ? 54 : 44,
+                  ),
+                  padding: EdgeInsets.fromLTRB(
+                    13,
+                    (showSnippet || showMetaLine) ? 7.5 : 3.5,
+                    10,
+                    (showSnippet || showMetaLine) ? 7.5 : 3.5,
+                  ),
+                  decoration: ShapeDecoration(
+                    // Always provide a 2-stop LinearGradient so AnimatedContainer -> ShapeDecoration.lerp
+                    // never trips `!(color != null && gradient != null)` when switching active sessions.
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: highlighted
+                          ? [
+                              t.primary.withValues(alpha: t.isDark ? 0.24 : 0.14),
+                              t.primary.withValues(alpha: t.isDark ? 0.12 : 0.07),
+                            ]
+                          : [
+                              showActiveFill ? t.fill2 : (_hovered ? t.fill1 : Colors.transparent),
+                              showActiveFill ? t.fill2 : (_hovered ? t.fill1 : Colors.transparent),
+                            ],
+                    ),
+                    shape: RoundedSuperellipseBorder(
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                  ),
+                  child: child,
+                ),
+              );
+            },
+          );
+        },
+      ),
         );
 
     return Padding(

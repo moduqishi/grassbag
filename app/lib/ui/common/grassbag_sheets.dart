@@ -1041,8 +1041,6 @@ Future<T?> showGrassBagSheet<T>(
   Future<bool> Function()? onWillDismiss,
 }) async {
   final t = GrassBagTokens.of(context);
-  final container = ProviderScope.containerOf(context, listen: false);
-  final tier = resolveEffectiveGlassTier(context, container.read(appProvider).glassTier);
   final reduceMotion = GrassBagMotion.reduceMotion(context);
   final scrimColor = t.isDark ? const Color(0x82080C14) : const Color(0x46121E2D);
 
@@ -1065,30 +1063,46 @@ Future<T?> showGrassBagSheet<T>(
                 ((morphFromRect.center.dy / sz.height) * 2.0 - 1.0).clamp(-0.85, 0.85),
               )
             : null;
-        return _GrassBagSheetRouteTransition(
-          animation: anim,
-          isDesktopDialog: isDesktopDialog,
-          tier: tier,
-          scrimColor: scrimColor,
-          alignment: morphAlignment ?? Alignment.center,
-          child: child,
+        return Consumer(
+          builder: (cCtx, ref, _) {
+            final glassSlice = ref.watch(
+              appProvider.select((s) => (s.glassTier, s.thermalGlassThrottled)),
+            );
+            final liveTier = resolveEffectiveGlassTier(cCtx, glassSlice.$1);
+            return _GrassBagSheetRouteTransition(
+              animation: anim,
+              isDesktopDialog: isDesktopDialog,
+              tier: liveTier,
+              scrimColor: scrimColor,
+              alignment: morphAlignment ?? Alignment.center,
+              child: child,
+            );
+          },
         );
       },
       pageBuilder: (dialogCtx, _, __) {
-        return _IntrinsicLiquidGlassSheet(
-          title: title,
-          subtitle: subtitle,
-          icon: icon,
-          iconColor: iconColor,
-          tier: tier,
-          preferredHeight: preferredHeight,
-          expandable: expandable,
-          initialExpanded: initialExpanded,
-          wideLayout: wideLayout,
-          scrollableBody: scrollableBody,
-          shrinkWrapBody: shrinkWrapBody,
-          onWillDismiss: onWillDismiss,
-          bodyBuilder: bodyBuilder,
+        return Consumer(
+          builder: (cCtx, ref, _) {
+            final glassSlice = ref.watch(
+              appProvider.select((s) => (s.glassTier, s.thermalGlassThrottled)),
+            );
+            final liveTier = resolveEffectiveGlassTier(cCtx, glassSlice.$1);
+            return _IntrinsicLiquidGlassSheet(
+              title: title,
+              subtitle: subtitle,
+              icon: icon,
+              iconColor: iconColor,
+              tier: liveTier,
+              preferredHeight: preferredHeight,
+              expandable: expandable,
+              initialExpanded: initialExpanded,
+              wideLayout: wideLayout,
+              scrollableBody: scrollableBody,
+              shrinkWrapBody: shrinkWrapBody,
+              onWillDismiss: onWillDismiss,
+              bodyBuilder: bodyBuilder,
+            );
+          },
         );
       },
     );

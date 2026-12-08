@@ -1274,24 +1274,60 @@ class TurnStreamReducer {
       final nextStatus = (snap.status == 'error' || snap.status == 'cancelled')
           ? snap.status
           : (cur.isStreaming ? 'streaming' : snap.status);
-      final nextAssistantText = promotedNarration
+      final settledToolStatus = nextStatus == 'cancelled'
+          ? 'cancelled'
+          : (nextStatus == 'error' ? 'error' : 'ok');
+      final settledMergedSteps = nextStatus == 'streaming'
+          ? mergedSteps
+          : mergedSteps
+              .map((s) {
+                if (s is ToolStep && s.status == 'running') {
+                  _toolStartedAtMs.remove(s.callId);
+                  return s.copyWith(status: settledToolStatus);
+                }
+                if (s is ReasoningStep && !s.isIntermediateProse && s.collapsedPreview.isEmpty) {
+                  return s.copyWith(collapsedPreview: _previewLine(s.text));
+                }
+                return s;
+              })
+              .toList(growable: false);
+      var nextAssistantText = promotedNarration
           ? snap.assistantText
           : (snap.assistantText.length >= cur.assistantText.length
               ? snap.assistantText
               : cur.assistantText);
+      var finalSteps = settledMergedSteps;
+      if (nextStatus != 'streaming' && nextAssistantText.trim().isEmpty) {
+        final copy = List<NormalizedStep>.of(settledMergedSteps);
+        for (var i = copy.length - 1; i >= 0; i--) {
+          final s = copy[i];
+          if (s is ReasoningStep && s.isIntermediateProse && s.text.trim().isNotEmpty) {
+            nextAssistantText = s.text;
+            copy.removeAt(i);
+            finalSteps = copy;
+            break;
+          }
+        }
+      }
       _turns[idx] = cur.copyWith(
         assistantMessageId: snap.assistantMessageId ?? cur.assistantMessageId,
         seqEnd: effSeq > cur.seqEnd ? effSeq : cur.seqEnd,
         status: nextStatus,
         isSteer: cur.isSteer || snap.isSteer,
         userMessage: _mergeUserMessages(cur.userMessage, snap.userMessage),
-        steps: List.unmodifiable(mergedSteps),
+        steps: List.unmodifiable(finalSteps),
         assistantText: nextAssistantText,
         usage: snap.usage ?? cur.usage,
         deliverables: snap.deliverables.isNotEmpty ? snap.deliverables : cur.deliverables,
         errorCode: snap.errorCode ?? cur.errorCode,
         errorMessage: snap.errorMessage ?? cur.errorMessage,
       );
+      if (nextStatus != 'streaming') {
+        _finalizeOpenReasoningSteps(idx);
+        if (idx == _turns.length - 1) {
+          _uncommittedReasoningId = null;
+        }
+      }
       _invalidateCache();
       return true;
     }

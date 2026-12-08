@@ -1089,7 +1089,7 @@ class PptxDeckPreviewPane extends StatelessWidget {
 // 4. Plain Text Reading Pane & Binary Hex+ASCII Inspector Pane
 // ═══════════════════════════════════════════════════════════════════════════
 
-class PlainTextReadingPane extends StatelessWidget {
+class PlainTextReadingPane extends StatefulWidget {
   const PlainTextReadingPane({
     super.key,
     required this.text,
@@ -1102,26 +1102,89 @@ class PlainTextReadingPane extends StatelessWidget {
   final ValueChanged<String>? onQuoteSelectedText;
 
   @override
+  State<PlainTextReadingPane> createState() => _PlainTextReadingPaneState();
+}
+
+class _PlainTextReadingPaneState extends State<PlainTextReadingPane> {
+  static const int _chunkThresholdChars = 16384;
+  static const int _targetChunkChars = 3200;
+  List<String>? _cachedChunks;
+
+  @override
+  void initState() {
+    super.initState();
+    _recomputeChunks();
+  }
+
+  @override
+  void didUpdateWidget(covariant PlainTextReadingPane oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.text != widget.text) {
+      _recomputeChunks();
+    }
+  }
+
+  void _recomputeChunks() {
+    final src = widget.text;
+    if (src.length <= _chunkThresholdChars) {
+      _cachedChunks = null;
+      return;
+    }
+    final lines = src.split('\n');
+    final chunks = <String>[];
+    final buf = StringBuffer();
+    for (var i = 0; i < lines.length; i++) {
+      if (buf.isNotEmpty) buf.write('\n');
+      buf.write(lines[i]);
+      if (buf.length >= _targetChunkChars &&
+          (lines[i].trim().isEmpty || buf.length >= _targetChunkChars * 2)) {
+        chunks.add(buf.toString());
+        buf.clear();
+      }
+    }
+    if (buf.isNotEmpty) {
+      chunks.add(buf.toString());
+    }
+    _cachedChunks = chunks;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final bodySize = (fontSize + 1.8).clamp(12.0, 20.0);
-    if (text.trim().isEmpty) {
+    final bodySize = (widget.fontSize + 1.8).clamp(12.0, 20.0);
+    if (widget.text.trim().isEmpty) {
       return Center(
         child: Text('空文本文件', style: TextStyle(fontSize: 13, color: t.text3)),
       );
     }
+    final textStyle = TextStyle(
+      fontSize: bodySize,
+      height: 1.66,
+      color: t.text,
+    );
+    final chunks = _cachedChunks;
+    if (chunks != null && chunks.length > 1) {
+      return _PreviewQuoteSelectionArea(
+        onQuoteSelectedText: widget.onQuoteSelectedText,
+        child: ListView.builder(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 18),
+          physics: const BouncingScrollPhysics(),
+          itemCount: chunks.length,
+          itemBuilder: (_, idx) => Padding(
+            padding: EdgeInsets.only(bottom: idx == chunks.length - 1 ? 0 : 4),
+            child: Text(chunks[idx], style: textStyle),
+          ),
+        ),
+      );
+    }
     return _PreviewQuoteSelectionArea(
-      onQuoteSelectedText: onQuoteSelectedText,
+      onQuoteSelectedText: widget.onQuoteSelectedText,
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 18),
         physics: const BouncingScrollPhysics(),
         child: Text(
-          text,
-          style: TextStyle(
-            fontSize: bodySize,
-            height: 1.66,
-            color: t.text,
-          ),
+          widget.text,
+          style: textStyle,
         ),
       ),
     );

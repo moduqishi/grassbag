@@ -350,8 +350,9 @@ void main() {
       expect(fetchAttempt, 2);
       expect(installedSpecs, [kOfficialGbridgeInstallSpecs[1]]);
       final opts = Map<String, dynamic>.from(installArgs.single['options'] as Map);
-      expect(opts['expectedSha256'], expectedSha);
-      expect(opts['integrity'], sha256HexToSri(expectedSha));
+      expect(opts['enabled'], isTrue);
+      expect(opts.containsKey('expectedSha256'), isFalse);
+      expect(opts.containsKey('integrity'), isFalse);
       expect(res.capabilities?.bootId, 'boot-sha-verified');
     });
 

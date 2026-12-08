@@ -128,7 +128,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
         qMap['is_multi_select'] == true ||
         qMap['multiple'] == true;
     if (multi) return const [];
-    final qId = (qMap['id'] ?? 'q0').toString();
+    final qId = (qMap['id'] ?? qMap['questionId'] ?? 'q-0').toString();
     final rawOpts = qMap['options'] ?? qMap['choices'];
     if (rawOpts is! List || rawOpts.isEmpty) return const [];
     final out = <({String questionId, String label})>[];

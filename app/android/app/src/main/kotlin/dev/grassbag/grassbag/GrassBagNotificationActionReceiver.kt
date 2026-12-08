@@ -25,13 +25,16 @@ class GrassBagNotificationActionReceiver : BroadcastReceiver() {
         }
 
         if (interactionId.isEmpty() || (decision != "allow" && decision != "deny")) return
+        val pendingAsync = goAsync()
         GrassBagBridgePlugin.dispatchNotificationAction(
+            context.applicationContext,
             mapOf(
                 "interactionId" to interactionId,
                 "decision" to decision,
                 "hostId" to hostId,
                 "sessionId" to sessionId,
-            )
+            ),
+            onSettled = { runCatching { pendingAsync?.finish() } }
         )
     }
 

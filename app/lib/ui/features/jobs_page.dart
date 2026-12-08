@@ -74,7 +74,7 @@ class _JobsPageState extends ConsumerState<JobsPage> {
 
   void _reconcileRunningSubscriptions(List<BackgroundJobRecord> jobs) {
     final running = jobs
-        .where((j) => j.status.toLowerCase() == 'running')
+        .where((j) => !GrassBagController.isTerminalJobStatus(j.status))
         .toList(growable: false);
     final runningIds = <String>{};
     for (final job in running) {
@@ -91,10 +91,11 @@ class _JobsPageState extends ConsumerState<JobsPage> {
   }
 
   void _syncJobSubscription(BackgroundJobRecord job, bool expanded) {
-    if (expanded && job.status.toLowerCase() == 'running') {
+    if (expanded && !GrassBagController.isTerminalJobStatus(job.status)) {
       if (!_subscribedJobs.containsKey(job.id)) {
-        _subscribedJobs[job.id] = job.sessionId;
-        _ctrl.subscribeJobStream(job.id, sessionId: job.sessionId);
+        final effSid = job.sessionId ?? ref.read(appProvider).activeSessionId ?? '';
+        _subscribedJobs[job.id] = effSid;
+        _ctrl.subscribeJobStream(job.id, sessionId: effSid);
       }
     } else if (_subscribedJobs.containsKey(job.id)) {
       final sid = _subscribedJobs.remove(job.id);
@@ -176,10 +177,10 @@ class _JobsPageState extends ConsumerState<JobsPage> {
     final isWide = MediaQuery.sizeOf(context).width >= 760;
 
     final running = state.jobs
-        .where((j) => j.status.toLowerCase() == 'running')
+        .where((j) => !GrassBagController.isTerminalJobStatus(j.status))
         .toList(growable: false);
     final finished = state.jobs
-        .where((j) => j.status.toLowerCase() != 'running')
+        .where((j) => GrassBagController.isTerminalJobStatus(j.status))
         .toList(growable: false);
 
     return GrassBagGlassPage(

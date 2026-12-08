@@ -551,6 +551,11 @@ class _WebRawWebSocket implements GbridgeRawWebSocket {
     _ws.setProperty(
       'onerror'.toJS,
       ((JSAny? _) {
+        final rsAny = _ws.getProperty<JSAny?>('readyState'.toJS);
+        final readyState = (rsAny != null && rsAny.isA<JSNumber>()) ? (rsAny as JSNumber).toDartInt : 3;
+        if (readyState == 3 && !_messages.isClosed) {
+          unawaited(_messages.close());
+        }
         if (!_done.isCompleted) _done.complete();
       }).toJS,
     );
@@ -615,16 +620,23 @@ class GbridgeStreamClient {
   Timer? _reconnectTimer;
   Timer? _heartbeatTimer;
 
+  static const int maxRemoteAutoReconnectAttempts = 10;
+
   ConnectionPhase _phase = ConnectionPhase.disconnected;
   String? _lastBootId;
   int _lastSeq = 0;
+  int _pendingReplayRemaining = 0;
+  int _pendingReplayTargetSeq = 0;
   int _reconnectAttempt = 0;
   int _connEpoch = 0;
   int _lastAckedSeq = 0;
   Timer? _pongTimeoutTimer;
   Completer<bool>? _livenessProbe;
+  String? _livenessProbeId;
+  bool _livenessProbeRequirePong = false;
   bool _disposed = false;
   bool _manualDisconnect = false;
+  bool _reconnectPaused = false;
   Completer<WelcomeInfo>? _pendingWelcome;
 
   VanillaDshMuxEngine? _vanillaMux;
@@ -675,6 +687,8 @@ class GbridgeStreamClient {
     _pongTimeoutTimer = null;
     final probe = _livenessProbe;
     _livenessProbe = null;
+    _livenessProbeId = null;
+    _livenessProbeRequirePong = false;
     if (probe != null && !probe.isCompleted) probe.complete(false);
     final old = _ws;
     _ws = null;
@@ -711,6 +725,7 @@ class GbridgeStreamClient {
     }
 
     _manualDisconnect = false;
+    _reconnectPaused = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     final epoch = ++_connEpoch;
@@ -836,12 +851,15 @@ class GbridgeStreamClient {
         if (isAuthRejected) {
           _setPhase(ConnectionPhase.needsAuth);
         } else {
-          final willReconnect = autoReconnect && !_manualDisconnect && !_disposed;
-          if (willReconnect) {
+          final willReconnect =
+              autoReconnect && !_manualDisconnect && !_disposed && !_reconnectPaused;
+          if (willReconnect && _reconnectAttempt < maxRemoteAutoReconnectAttempts) {
             _setPhase(ConnectionPhase.reconnecting);
             if (_reconnectTimer == null) _scheduleReconnect();
           } else {
-            _setPhase(ConnectionPhase.error);
+            _setPhase(_reconnectPaused || _reconnectAttempt >= maxRemoteAutoReconnectAttempts
+                ? ConnectionPhase.disconnected
+                : ConnectionPhase.error);
           }
         }
       }
@@ -903,12 +921,36 @@ class GbridgeStreamClient {
     _sendJson({'op': 'ping', if (id != null) 'id': id});
   }
 
+  void pauseReconnect() {
+    if (_vanillaMux != null) {
+      _vanillaMux!.pauseReconnect();
+      return;
+    }
+    _reconnectPaused = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    if (_phase == ConnectionPhase.reconnecting && _activeConnects == 0) {
+      _setPhase(ConnectionPhase.disconnected);
+    }
+  }
+
+  void resumeReconnect() {
+    if (_vanillaMux != null) {
+      _vanillaMux!.resumeReconnect();
+      return;
+    }
+    if (_disposed || _manualDisconnect) return;
+    _reconnectPaused = false;
+    reconnectNow();
+  }
+
   void reconnectNow() {
     if (_vanillaMux != null) {
       _vanillaMux!.reconnectNow();
       return;
     }
     if (_disposed || _manualDisconnect) return;
+    _reconnectPaused = false;
     if (_activeConnects > 0) return;
     if (_phase == ConnectionPhase.connected && _ws != null) {
       unawaited(checkLiveness());
@@ -963,17 +1005,28 @@ class GbridgeStreamClient {
     }
     final epoch = _connEpoch;
     final completer = Completer<bool>();
+    final probeId = 'liveness-${DateTime.now().microsecondsSinceEpoch}';
     _livenessProbe = completer;
-    sendPing('liveness-${DateTime.now().millisecondsSinceEpoch}');
+    _livenessProbeId = probeId;
+    _livenessProbeRequirePong = force;
+    sendPing(probeId);
     try {
       final ok = await completer.future.timeout(timeout, onTimeout: () => false);
-      if (identical(_livenessProbe, completer)) _livenessProbe = null;
+      if (identical(_livenessProbe, completer)) {
+        _livenessProbe = null;
+        _livenessProbeId = null;
+        _livenessProbeRequirePong = false;
+      }
       if (!ok && epoch == _connEpoch && !_disposed && !_manualDisconnect) {
         _handleDisconnect(epoch);
       }
       return ok;
     } catch (_) {
-      if (identical(_livenessProbe, completer)) _livenessProbe = null;
+      if (identical(_livenessProbe, completer)) {
+        _livenessProbe = null;
+        _livenessProbeId = null;
+        _livenessProbeRequirePong = false;
+      }
       return false;
     }
   }
@@ -981,11 +1034,6 @@ class GbridgeStreamClient {
   void _onRawMessage(String raw) {
     _pongTimeoutTimer?.cancel();
     _pongTimeoutTimer = null;
-    final probe = _livenessProbe;
-    if (probe != null && !probe.isCompleted) {
-      _livenessProbe = null;
-      probe.complete(true);
-    }
     Map<String, dynamic> parsed;
     try {
       final decoded = jsonDecode(raw);
@@ -995,16 +1043,33 @@ class GbridgeStreamClient {
       return;
     }
     final frame = StreamFrame.fromJson(parsed);
+    final probe = _livenessProbe;
+    if (probe != null && !probe.isCompleted) {
+      final expectedId = _livenessProbeId;
+      final isMatchingPong = frame.op == 'pong' &&
+          (expectedId == null || parsed['id'] == null || parsed['id'].toString() == expectedId);
+      if (!_livenessProbeRequirePong || isMatchingPong) {
+        _livenessProbe = null;
+        _livenessProbeId = null;
+        _livenessProbeRequirePong = false;
+        probe.complete(true);
+      }
+    }
     if (frame.op == 'welcome') {
       final welcome = WelcomeInfo.fromJson(parsed);
       _lastWelcome = welcome;
       final isSameBoot = _lastBootId != null && _lastBootId == welcome.bootId;
       _lastBootId = welcome.bootId;
+      _pendingReplayRemaining = 0;
+      _pendingReplayTargetSeq = 0;
       if (!isSameBoot || !welcome.resumed) {
         _lastSeq = welcome.currentSeq;
         _lastAckedSeq = _lastSeq;
       } else if (welcome.replayedCount == 0 && welcome.currentSeq > _lastSeq) {
         _lastSeq = welcome.currentSeq;
+      } else if (welcome.replayedCount > 0 && welcome.currentSeq > _lastSeq) {
+        _pendingReplayRemaining = welcome.replayedCount;
+        _pendingReplayTargetSeq = welcome.currentSeq;
       }
       _setPhase(ConnectionPhase.connected);
       for (final ch in _channels) {
@@ -1029,6 +1094,13 @@ class GbridgeStreamClient {
     }
     if (frame.seq != null && frame.seq! > _lastSeq) {
       _lastSeq = frame.seq!;
+      if (_pendingReplayRemaining > 0) {
+        _pendingReplayRemaining--;
+        if (_pendingReplayRemaining == 0 && _pendingReplayTargetSeq > _lastSeq) {
+          _lastSeq = _pendingReplayTargetSeq;
+          _pendingReplayTargetSeq = 0;
+        }
+      }
       if (_lastSeq - _lastAckedSeq >= 20) {
         _lastAckedSeq = _lastSeq;
         _sendJson({'op': 'ack', 'seq': _lastSeq});
@@ -1075,7 +1147,7 @@ class GbridgeStreamClient {
       ));
     }
     _pendingWelcome = null;
-    if (_disposed || _manualDisconnect) {
+    if (_disposed || _manualDisconnect || _reconnectPaused) {
       _setPhase(ConnectionPhase.disconnected);
       return;
     }
@@ -1083,7 +1155,7 @@ class GbridgeStreamClient {
       _setPhase(ConnectionPhase.needsAuth);
       return;
     }
-    if (autoReconnect) {
+    if (autoReconnect && _reconnectAttempt < maxRemoteAutoReconnectAttempts) {
       // If WS closed before welcome (browser hides HTTP 401/403 status), probe HTTP capabilities once
       // so invalid/expired credentials stop reconnecting and surface `needsAuth`.
       if (pending != null) {
@@ -1118,7 +1190,7 @@ class GbridgeStreamClient {
       }
     } catch (_) {}
     if (probeEpoch != _connEpoch) return;
-    if (!_disposed && !_manualDisconnect && autoReconnect) {
+    if (!_disposed && !_manualDisconnect && !_reconnectPaused && autoReconnect) {
       _setPhase(ConnectionPhase.reconnecting);
       if (_reconnectTimer == null) _scheduleReconnect();
     }
@@ -1126,6 +1198,11 @@ class GbridgeStreamClient {
 
   void _scheduleReconnect() {
     _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    if (_reconnectPaused || _reconnectAttempt >= maxRemoteAutoReconnectAttempts) {
+      _setPhase(ConnectionPhase.disconnected);
+      return;
+    }
     final baseMs = (600 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(600, 15000);
     final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4; // +/- 20% jitter
     final delayMs = (baseMs * jitterFactor).round().clamp(450, 18000);
@@ -1160,6 +1237,7 @@ class GbridgeStreamClient {
 
   Future<void> disconnect() async {
     _manualDisconnect = true;
+    _reconnectPaused = false;
     _connEpoch++;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
@@ -1169,6 +1247,8 @@ class GbridgeStreamClient {
     _pongTimeoutTimer = null;
     final probe = _livenessProbe;
     _livenessProbe = null;
+    _livenessProbeId = null;
+    _livenessProbeRequirePong = false;
     if (probe != null && !probe.isCompleted) probe.complete(false);
     final pending = _pendingWelcome;
     _pendingWelcome = null;

@@ -216,7 +216,7 @@ String _pickLocalizedDesc(dynamic raw) {
 /// discriminated object unions (`oneOf`), consts, secrets, bounds, and localized descriptions.
 Map<String, dynamic> normalizeSchemasteryToJsonSchema(Map<String, dynamic> raw) {
   if (!raw.containsKey('uid') || raw['refs'] is! Map) {
-    return raw;
+    return Map<String, dynamic>.from(_deepCopyDynamic(raw) as Map);
   }
   final refs = <String, Map<String, dynamic>>{};
   for (final e in (raw['refs'] as Map).entries) {
@@ -492,8 +492,8 @@ dynamic buildDefaultValueForSchema(Map<String, dynamic> schema) {
       return schema['constValue'];
     case 'oneOf':
       final variants = schema['variants'];
-      if (variants is List && variants.isNotEmpty && variants.first is Map<String, dynamic>) {
-        return buildDefaultValueForSchema(variants.first as Map<String, dynamic>);
+      if (variants is List && variants.isNotEmpty && variants.first is Map) {
+        return buildDefaultValueForSchema(Map<String, dynamic>.from(variants.first as Map));
       }
       return <String, dynamic>{};
     case 'object':
@@ -2024,9 +2024,13 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     dynamic current,
   ) {
     final t = GrassBagTokens.of(context);
-    final variants = (schema['variants'] as List)
-        .whereType<Map<String, dynamic>>()
-        .toList(growable: false);
+    final rawVariants = schema['variants'];
+    final variants = rawVariants is List
+        ? [
+            for (final v in rawVariants)
+              if (v is Map) Map<String, dynamic>.from(v),
+          ]
+        : const <Map<String, dynamic>>[];
     if (variants.isEmpty) return const SizedBox.shrink();
     final curMap = current is Map ? Map<String, dynamic>.from(current) : <String, dynamic>{};
 
@@ -2087,9 +2091,13 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                   context,
                   title: '$title (${variantLabels[activeIdx]})',
                   schema: activeVariant,
-                  initialValue: curMap.isEmpty
-                      ? Map<String, dynamic>.from(buildDefaultValueForSchema(activeVariant) as Map)
-                      : curMap,
+                  initialValue: () {
+                    if (curMap.isNotEmpty) return curMap;
+                    final def = buildDefaultValueForSchema(activeVariant);
+                    return def is Map
+                        ? Map<String, dynamic>.from(def)
+                        : <String, dynamic>{};
+                  }(),
                   pathPrefix: path,
                   onApply: (updated) => _writePath(path, updated),
                 ),
@@ -2121,7 +2129,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                     if (widget.readOnly || i == activeIdx) return;
                     final target = variants[i];
                     final fresh = buildDefaultValueForSchema(target);
-                    final nextMap = fresh is Map<String, dynamic>
+                    final nextMap = fresh is Map
                         ? Map<String, dynamic>.from(fresh)
                         : <String, dynamic>{};
                     final targetProps = target['properties'];

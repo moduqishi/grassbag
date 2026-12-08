@@ -5,8 +5,10 @@ import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
+import { Transform } from 'node:stream';
 import { promisify } from 'node:util';
-import { GbridgeError, readJsonBody, sendBinary, sendJson } from '../http-util.js';
+import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, readJsonBody, sendBinary, sendJson } from '../http-util.js';
+import { isEphemeralScratchPath } from '../ephemeral-sessions.js';
 import { logSuppressed } from '../diagnostics.js';
 
 let archiveInspectorModulePromise = null;
@@ -450,13 +452,15 @@ async function fallbackGitDiff(dirPath, scope = 'uncommitted') {
   return { base: null, source: 'git-cli', files };
 }
 
-async function listRecentSessionIds(gateway, peer, limit = 8) {
+async function listRecentSessionIds(gateway, peer, limit = 8, ephemeralSessions = null) {
   if (!gateway?.has('session/list')) return [];
   const raw = await gateway.call('session/list', {}, { peer }).catch(() => null);
-  const list = Array.isArray(raw)
+  const rawList = Array.isArray(raw)
     ? raw
     : (Array.isArray(raw?.items) ? raw.items : (Array.isArray(raw?.sessions) ? raw.sessions : []));
+  const list = ephemeralSessions ? ephemeralSessions.filterRawSessions(rawList) : rawList;
   return list
+    .filter((s) => !isEphemeralScratchPath(s?.cwd ?? s?.projections?.values?.workingDirectory ?? ''))
     .map((s) => ({
       id: String(s?.sessionId ?? s?.id ?? ''),
       updatedAt: Number(s?.updatedAt ?? s?.createdAt ?? 0),
@@ -523,9 +527,12 @@ function resolveScheduleTarget(body) {
   return { kind: 'new_once' };
 }
 
-export function buildWorkspacesListData({ wsSnap = null, rawSessions = [] } = {}) {
+export function buildWorkspacesListData({ wsSnap = null, rawSessions = [], ephemeralSessions = null } = {}) {
   const safeSnap = wsSnap ?? { workspaces: [], archivedSessionIds: [], pinnedSessionIds: [] };
-  const explicit = safeSnap.workspaces ?? [];
+  const explicit = (safeSnap.workspaces ?? []).filter(
+    (w) => !isEphemeralScratchPath(w?.rootPath ?? w?.path ?? ''),
+  );
+  const visibleSessions = ephemeralSessions ? ephemeralSessions.filterRawSessions(rawSessions) : rawSessions;
   // Deduplicate `safeRealpath` calls per unique path so 50 sessions sharing `/root/workspace`
   // trigger ONE `realpathSync` instead of 50 redundant container syscalls during `/bootstrap`!
   const realpathMemo = new Map();
@@ -545,11 +552,11 @@ export function buildWorkspacesListData({ wsSnap = null, rawSessions = [] } = {}
   );
 
   const derived = [];
-  if (Array.isArray(rawSessions) && rawSessions.length > 0) {
+  if (Array.isArray(visibleSessions) && visibleSessions.length > 0) {
     const byCwd = new Map();
-    for (const s of rawSessions) {
+    for (const s of visibleSessions) {
       const cwd = s?.cwd ?? s?.projections?.values?.workingDirectory;
-      if (typeof cwd !== 'string' || !cwd.trim()) continue;
+      if (typeof cwd !== 'string' || !cwd.trim() || isEphemeralScratchPath(cwd)) continue;
       const canon = cachedSafeRealpath(cwd);
       if (seenPaths.has(canon)) continue;
       const ts = Number(s?.updatedAt ?? 0);
@@ -601,12 +608,16 @@ export function buildWorkspacesListData({ wsSnap = null, rawSessions = [] } = {}
   }
   return {
     workspaces,
-    archivedSessionIds: safeSnap.archivedSessionIds ?? [],
-    pinnedSessionIds: safeSnap.pinnedSessionIds ?? [],
+    archivedSessionIds: ephemeralSessions
+      ? ephemeralSessions.filterSessionIdList(safeSnap.archivedSessionIds ?? [])
+      : (safeSnap.archivedSessionIds ?? []),
+    pinnedSessionIds: ephemeralSessions
+      ? ephemeralSessions.filterSessionIdList(safeSnap.pinnedSessionIds ?? [])
+      : (safeSnap.pinnedSessionIds ?? []),
   };
 }
 
-export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = null, isLocalAndroid = false }) {
+export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephemeralSessions = null, phoneState = null, isLocalAndroid = false }) {
   const MAX_TRACKED_ENTRIES = 512;
   const terminalSessionMap = new Map();
   const jobSessionMap = new Map();
@@ -621,6 +632,25 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
     }
   };
 
+  ephemeralSessions?.addSessionCleanupHook?.(async (targetSids, { peer } = {}) => {
+    for (const [termId, ownerSid] of [...terminalSessionMap.entries()]) {
+      if (targetSids.has(ownerSid)) {
+        terminalSessionMap.delete(termId);
+        if (gateway?.has?.('terminal/close')) {
+          await gateway.call('terminal/close', { agentId: ownerSid, id: termId }, { peer }).catch(() => {});
+        }
+      }
+    }
+    for (const [jobId, ownerSid] of [...jobSessionMap.entries()]) {
+      if (targetSids.has(ownerSid)) {
+        jobSessionMap.delete(jobId);
+        if (gateway?.has?.('job/kill')) {
+          await gateway.call('job/kill', { request: { sessionId: ownerSid, jobId } }, { peer }).catch(() => {});
+        }
+      }
+    }
+  });
+
   // ---------------- Workspaces & Files ----------------
   router.get('/workspaces', async (_req, res, { peer }) => {
     const [wsSnap, rawSessionsResp] = await Promise.all([
@@ -634,7 +664,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
       : (Array.isArray(rawSessionsResp?.items)
           ? rawSessionsResp.items
           : (Array.isArray(rawSessionsResp?.sessions) ? rawSessionsResp.sessions : []));
-    const data = buildWorkspacesListData({ wsSnap, rawSessions });
+    const data = buildWorkspacesListData({ wsSnap, rawSessions, ephemeralSessions });
     sendJson(res, 200, { v: 1, ...data });
   }, { domain: 'files' });
 
@@ -667,7 +697,8 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
       const entity = reg.get(norm.workspaceId);
       if (entity && typeof entity.attachSession === 'function') {
         const rawSessions = await gateway.call('session/list', {}, { peer }).catch(() => null);
-        const sessions = Array.isArray(rawSessions) ? rawSessions : (rawSessions?.items ?? rawSessions?.sessions ?? []);
+        const rawList = Array.isArray(rawSessions) ? rawSessions : (rawSessions?.items ?? rawSessions?.sessions ?? []);
+        const sessions = ephemeralSessions ? ephemeralSessions.filterRawSessions(rawList) : rawList;
         const targetPath = safeRealpath(norm.path);
         for (const s of sessions) {
           const sid = s?.sessionId ?? s?.id;
@@ -691,7 +722,9 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
     const rawSessions = gateway.has('session/list')
       ? await gateway.call('session/list', {}, { peer }).catch(() => [])
       : [];
-    const sessions = Array.isArray(rawSessions) ? rawSessions : (rawSessions?.items ?? rawSessions?.sessions ?? []);
+    const rawList = Array.isArray(rawSessions) ? rawSessions : (rawSessions?.items ?? rawSessions?.sessions ?? []);
+    const sessions = (ephemeralSessions ? ephemeralSessions.filterRawSessions(rawList) : rawList)
+      .filter((s) => !isEphemeralScratchPath(s?.cwd ?? s?.projections?.values?.workingDirectory ?? ''));
     const reg = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
     const createdWorkspaces = [];
     let attachedCount = 0;
@@ -905,9 +938,11 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
   }
 
   router.get('/workspaces/:id/files/tree', async (_req, res, { params, searchParams, peer }) => {
-    const relPath = searchParams.get('path') || '.';
+    const rawRel = searchParams.get('path');
+    const relPath = rawRel && rawRel.trim() ? rawRel.trim() : '.';
     const { sid, dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
-    const scopeId = sid || (!params.id.startsWith('/') ? params.id : null);
+    // DSH 0.2.2-rc.5 `workspaceFileScopeId` ONLY resolves a SessionId (never `ws-...` WorkspaceId).
+    const scopeId = sid || (!params.id.startsWith('/') && !params.id.startsWith('ws-') ? params.id : null);
     if (scopeId && gateway.has('workspaceFiles/list')) {
       try {
         const entries = await gateway.call('workspaceFiles/list', {
@@ -938,17 +973,24 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
     const offset = parseIntClamped(searchParams.get('offset') ?? 1, 1, 1, 1000000);
     const limit = parseIntClamped(searchParams.get('limit') ?? 400, 400, 1, 5000);
     const { sid, dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
-    const scopeId = sid || (!params.id.startsWith('/') ? params.id : null);
+    const scopeId = sid || (!params.id.startsWith('/') && !params.id.startsWith('ws-') ? params.id : null);
     const ep = binary && gateway.has('workspaceFiles/readBytes') ? 'workspaceFiles/readBytes' : 'workspaceFiles/read';
     if (scopeId && gateway.has(ep)) {
       try {
-        const data = await gateway.call(ep, {
-          workspaceFileScopeId: scopeId,
-          workspaceId: params.id,
-          path,
-          range: { offset, limit },
-          options: {},
-        }, { peer });
+        const rpcArgs = ep === 'workspaceFiles/readBytes'
+          ? {
+              workspaceFileScopeId: scopeId,
+              workspaceId: params.id,
+              path,
+              options: {},
+            }
+          : {
+              workspaceFileScopeId: scopeId,
+              workspaceId: params.id,
+              path,
+              range: { offset, limit },
+            };
+        const data = await gateway.call(ep, rpcArgs, { peer });
         const rawBytes = (Buffer.isBuffer(data) || data instanceof Uint8Array)
           ? data
           : ((Buffer.isBuffer(data?.data) || data?.data instanceof Uint8Array) ? data.data : null);
@@ -1025,8 +1067,29 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
       const slice = [];
       let lineNo = 0;
       let hasMoreAfter = false;
-      const rs = createReadStream(fullPath, { encoding: isUtf16Le ? 'utf16le' : 'utf8' });
-      const rl = createInterface({ input: rs, crlfDelay: Infinity });
+      const rs = isUtf16Be
+        ? createReadStream(fullPath, { start: 2 })
+        : createReadStream(fullPath, { encoding: isUtf16Le ? 'utf16le' : 'utf8' });
+      let lineStream = rs;
+      if (isUtf16Be) {
+        let carry = null;
+        const swapper = new Transform({
+          transform(chunk, _enc, cb) {
+            const buf = carry ? Buffer.concat([carry, chunk]) : Buffer.from(chunk);
+            const evenLen = buf.length & ~1;
+            carry = evenLen < buf.length ? Buffer.from(buf.subarray(evenLen)) : null;
+            if (evenLen > 0) {
+              const body = buf.subarray(0, evenLen);
+              body.swap16();
+              this.push(body.toString('utf16le'));
+            }
+            cb();
+          },
+        });
+        rs.pipe(swapper);
+        lineStream = swapper;
+      }
+      const rl = createInterface({ input: lineStream, crlfDelay: Infinity });
       try {
         for await (const line of rl) {
           lineNo += 1;
@@ -1265,9 +1328,12 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
       return;
     }
     const liveIds = listLiveAgentIdsIfAvailable();
-    const targetSids = liveIds !== null
-      ? liveIds.slice(0, 6)
-      : await listRecentSessionIds(gateway, peer, 6);
+    const visibleLiveIds = liveIds !== null && ephemeralSessions
+      ? ephemeralSessions.filterSessionIdList(liveIds)
+      : liveIds;
+    const targetSids = visibleLiveIds !== null
+      ? visibleLiveIds.slice(0, 6)
+      : await listRecentSessionIds(gateway, peer, 6, ephemeralSessions);
     if (targetSids.length === 0) {
       sendJson(res, 200, { v: 1, terminals: [] });
       return;
@@ -1298,7 +1364,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
   router.get('/terminals/shells', async (_req, res, { searchParams, peer }) => {
     let agentId = searchParams.get('agentId') || searchParams.get('sessionId') || undefined;
     if (!agentId) {
-      const recent = await listRecentSessionIds(gateway, peer, 1);
+      const recent = await listRecentSessionIds(gateway, peer, 1, ephemeralSessions);
       agentId = recent[0];
     }
     if (agentId) {
@@ -1324,7 +1390,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
     const body = await readJsonBody(req);
     let agentId = body.agentId ?? body.sessionId;
     if (!agentId) {
-      const recent = await listRecentSessionIds(gateway, peer, 1);
+      const recent = await listRecentSessionIds(gateway, peer, 1, ephemeralSessions);
       agentId = recent[0];
     }
     if (!agentId) {
@@ -1366,15 +1432,20 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
       typeof body.cols === 'number' &&
       typeof body.rows === 'number' &&
       Number.isFinite(body.cols) &&
-      Number.isFinite(body.rows) &&
-      gateway.has('terminal/resize')
+      Number.isFinite(body.rows)
     ) {
-      results.resize = await gateway.call('terminal/resize', {
-        id: params.id,
-        terminalId: params.id,
-        cols: Math.max(10, Math.min(500, Math.round(body.cols))),
-        rows: Math.max(4, Math.min(200, Math.round(body.rows))),
-      }, { peer });
+      const cols = Math.max(10, Math.min(500, Math.round(body.cols)));
+      const rows = Math.max(4, Math.min(200, Math.round(body.rows)));
+      if (typeof hub?.sendTerminalResize === 'function' && hub.sendTerminalResize(params.id, cols, rows)) {
+        results.resize = { ok: true, via: 'uplink', cols, rows };
+      } else if (gateway.has('terminal/resize')) {
+        results.resize = await gateway.call('terminal/resize', {
+          id: params.id,
+          terminalId: params.id,
+          cols,
+          rows,
+        }, { peer });
+      }
     }
     // Note: in DSH 0.2.2-rc.5 `terminal/retain` is a stream endpoint (`mode: 'stream'`) managed via
     // WS terminal channel subscriptions; never invoke it as unary RPC.
@@ -1384,7 +1455,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
   router.delete('/terminals/:id', async (_req, res, { params, searchParams, peer }) => {
     let agentId = searchParams.get('agentId') || searchParams.get('sessionId') || terminalSessionMap.get(params.id);
     if (!agentId) {
-      const recent = await listRecentSessionIds(gateway, peer, 1);
+      const recent = await listRecentSessionIds(gateway, peer, 1, ephemeralSessions);
       agentId = recent[0];
     }
     const result = await gateway.call('terminal/close', {
@@ -1402,20 +1473,41 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
   }, { domain: 'subagents' });
 
   router.post('/subagents/:id/prompt', async (req, res, { params, peer }) => {
-    const body = await readJsonBody(req);
-    const requestObj = body.request && typeof body.request === 'object'
-      ? { childSessionId: params.id, ...body.request }
-      : {
-          requestId: body.requestId || randomUUID(),
-          childSessionId: params.id,
-          ...(body.parentSessionId ? { parentSessionId: String(body.parentSessionId) } : {}),
-          mode: body.mode || 'continuable',
-          delivery: body.delivery === 'queue' ? 'queue' : 'steer',
-          content: Array.isArray(body.content)
-            ? body.content
-            : [{ type: 'text', text: String(body.text ?? '') }],
-          ...(body.clientTimeZone ? { clientTimeZone: body.clientTimeZone } : {}),
-        };
+    const body = await readJsonBody(req, Math.max(DEFAULT_MAX_UPLOAD_BYTES, 16 * 1024 * 1024));
+    const src = body.request && typeof body.request === 'object' ? body.request : body;
+    const allowedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+    const rawParts = Array.isArray(src.content)
+      ? src.content
+      : [{ type: 'text', text: String(src.text ?? body.text ?? '') }];
+    const content = [];
+    for (const p of rawParts) {
+      if (!p || typeof p !== 'object') continue;
+      if (p.type === 'text' && typeof p.text === 'string') {
+        content.push({ type: 'text', text: p.text });
+      } else if (p.type === 'image') {
+        let mt = String(p.mediaType || p.mimeType || '').toLowerCase();
+        if (mt === 'image/jpg') mt = 'image/jpeg';
+        if (allowedImageMimes.has(mt) && typeof p.data === 'string' && p.data) {
+          content.push({
+            type: 'image',
+            mediaType: mt,
+            data: p.data,
+            ...(typeof p.name === 'string' && p.name ? { name: p.name } : {}),
+          });
+        }
+      }
+    }
+    // DSH 0.2.2-rc.5 `subagents/prompt` strictCodec allows ONLY:
+    // `{ requestId, childSessionId, delivery, content, clientTimeZone? }` (NO `mode` or `parentSessionId`).
+    const requestObj = {
+      requestId: String(src.requestId || body.requestId || randomUUID()),
+      childSessionId: params.id,
+      delivery: src.delivery === 'queue' ? 'queue' : 'steer',
+      content: content.length > 0 ? content : [{ type: 'text', text: '' }],
+      ...(typeof (src.clientTimeZone ?? body.clientTimeZone) === 'string' && (src.clientTimeZone ?? body.clientTimeZone)
+        ? { clientTimeZone: String(src.clientTimeZone ?? body.clientTimeZone) }
+        : {}),
+    };
     const result = await gateway.call('subagents/prompt', { request: requestObj }, { peer });
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'subagents' });
@@ -1471,7 +1563,9 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
     const liveIds = !explicitSid ? listLiveAgentIdsIfAvailable() : null;
     const sids = explicitSid
       ? [explicitSid]
-      : (liveIds !== null ? liveIds.slice(0, 8) : await listRecentSessionIds(gateway, peer, 8));
+      : ((liveIds !== null && ephemeralSessions ? ephemeralSessions.filterSessionIdList(liveIds) : liveIds) !== null
+          ? (ephemeralSessions ? ephemeralSessions.filterSessionIdList(liveIds) : liveIds).slice(0, 8)
+          : await listRecentSessionIds(gateway, peer, 8, ephemeralSessions));
     if (sids.length === 0) {
       sendJson(res, 200, { v: 1, jobs: [] });
       return;
@@ -1507,7 +1601,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, phoneState = nul
     const body = await readJsonBody(req).catch(() => ({}));
     let sessionId = body?.sessionId || searchParams.get('sessionId') || jobSessionMap.get(params.id);
     if (!sessionId) {
-      const recent = await listRecentSessionIds(gateway, peer, 1);
+      const recent = await listRecentSessionIds(gateway, peer, 1, ephemeralSessions);
       sessionId = recent[0];
     }
     const result = await gateway.call('job/kill', {

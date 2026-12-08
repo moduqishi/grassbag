@@ -24,13 +24,17 @@ class VanillaDshMuxEngine {
     this.autoReconnect = true,
     this.coalesceWindow = const Duration(milliseconds: 16),
     this.onAutoApprove,
+    this.onPassWaterfall,
   });
+
+  static const int maxAutoReconnectAttempts = 10;
 
   final Future<GbridgeRawWebSocket> Function(String path) openSocket;
   final VanillaDshNormalizer normalizer;
   final bool autoReconnect;
   final Duration coalesceWindow;
   final Future<void> Function(String clientId, String eventId)? onAutoApprove;
+  final Future<void> Function(String clientId, String eventId)? onPassWaterfall;
 
   final _framesController = StreamController<StreamFrame>.broadcast();
   final _phaseController = StreamController<ConnectionPhase>.broadcast();
@@ -69,6 +73,7 @@ class VanillaDshMuxEngine {
   bool _hasConnectedOnce = false;
   bool _disposed = false;
   bool _manualDisconnect = false;
+  bool _reconnectPaused = false;
   final Map<String, Set<String>> _sessionAlwaysAllowed = <String, Set<String>>{};
   final Set<String> _cancelledAutoApproveIds = <String>{};
   Timer? _idleWatchdogTimer;
@@ -159,6 +164,7 @@ class VanillaDshMuxEngine {
       );
     }
     _manualDisconnect = false;
+    _reconnectPaused = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     final epoch = ++_connEpoch;
@@ -253,19 +259,27 @@ class VanillaDshMuxEngine {
           _pendingImmediateReconnect = false;
           _setPhase(ConnectionPhase.needsAuth);
         } else {
-          final willReconnect = autoReconnect && !_manualDisconnect && !_disposed;
+          final willReconnect =
+              autoReconnect && !_manualDisconnect && !_disposed && !_reconnectPaused;
           if (willReconnect) {
-            _setPhase(ConnectionPhase.reconnecting);
             if (_pendingImmediateReconnect) {
               _pendingImmediateReconnect = false;
               _reconnectAttempt = 0;
+              _setPhase(ConnectionPhase.reconnecting);
               _scheduleReconnect(immediate: true);
-            } else if (_reconnectTimer == null) {
-              _scheduleReconnect();
+            } else if (_reconnectAttempt >= maxAutoReconnectAttempts) {
+              _reconnectTimer?.cancel();
+              _reconnectTimer = null;
+              _setPhase(ConnectionPhase.disconnected);
+            } else {
+              _setPhase(ConnectionPhase.reconnecting);
+              if (_reconnectTimer == null) {
+                _scheduleReconnect();
+              }
             }
           } else {
             _pendingImmediateReconnect = false;
-            _setPhase(ConnectionPhase.error);
+            _setPhase(_reconnectPaused ? ConnectionPhase.disconnected : ConnectionPhase.error);
           }
         }
       }
@@ -319,6 +333,11 @@ class VanillaDshMuxEngine {
   }) async {
     // Reuse the primary multiplexed `/api/remote.mux` socket as soon as it is open
     // (even while `$events` handshake is completing) to avoid spawning a second throwaway WS!
+    if (_ws == null && _activeConnects > 0 && _pendingWelcome != null) {
+      try {
+        await _pendingWelcome!.future.timeout(const Duration(milliseconds: 1200));
+      } catch (_) {}
+    }
     if (_ws == null) {
       // Open a short-lived mux connection if the main stream isn't connected yet.
       final deadline = DateTime.now().add(timeout);
@@ -344,6 +363,22 @@ class VanillaDshMuxEngine {
         }
         final sid = 'oneshot-${++_streamSeq}';
         final completer = Completer<dynamic>();
+        unawaited(
+          tempWs.done.then(
+            (_) {
+              if (!completer.isCompleted) {
+                completer.completeError(const GbridgeException(
+                  status: 0,
+                  code: 'gbridge/ws_closed',
+                  message: 'throwaway mux socket closed before response',
+                ));
+              }
+            },
+            onError: (Object e) {
+              if (!completer.isCompleted) completer.completeError(e);
+            },
+          ),
+        );
         final sub = tempWs.messages.listen(
           (raw) {
             try {
@@ -478,8 +513,42 @@ class VanillaDshMuxEngine {
     });
   }
 
+  void purgeSession(String sid) {
+    if (sid.isEmpty) return;
+    unsubscribe('session:$sid');
+    _activeTurns.remove(sid);
+    _activeTurnHasInput.remove(sid);
+    _inboxTrackers.remove(sid);
+    _sessionAlwaysAllowed.remove(sid);
+    normalizer.purgeSession(sid);
+    final staleInteractionIds = <String>[
+      for (final entry in _pendingInteractions.entries)
+        if (entry.value.sessionId == sid) entry.key,
+    ];
+    for (final id in staleInteractionIds) {
+      markInteractionResolved(id, reason: 'session_removed');
+    }
+  }
+
+  void pauseReconnect() {
+    _reconnectPaused = true;
+    _pendingImmediateReconnect = false;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    if (_phase == ConnectionPhase.reconnecting && _activeConnects == 0) {
+      _setPhase(ConnectionPhase.disconnected);
+    }
+  }
+
+  void resumeReconnect() {
+    if (_disposed || _manualDisconnect) return;
+    _reconnectPaused = false;
+    reconnectNow();
+  }
+
   void reconnectNow() {
     if (_disposed || _manualDisconnect) return;
+    _reconnectPaused = false;
     if (_activeConnects > 0) {
       _pendingImmediateReconnect = true;
       return;
@@ -819,7 +888,11 @@ class VanillaDshMuxEngine {
             ? (raw['id'] ?? raw['sessionId'])?.toString()
             : raw?.toString();
         if (sid != null && sid.isNotEmpty) {
-          _sessionAlwaysAllowed.remove(sid);
+          if (ev == 'api-session/removed') {
+            purgeSession(sid);
+          } else {
+            _sessionAlwaysAllowed.remove(sid);
+          }
         }
       }
       final mapped = _mapHostEmitEvent(ev, args);
@@ -832,7 +905,13 @@ class VanillaDshMuxEngine {
           (frame['eventId'] ?? 'ev-${DateTime.now().microsecondsSinceEpoch}').toString();
       final kind = ev == 'approval/request'
           ? 'approval'
-          : (ev == 'user-questions/request' ? 'user_questions' : 'request');
+          : ((ev == 'user-questions/request' || ev == 'ui/ask-user-questions')
+              ? 'user_questions'
+              : 'request');
+      if (kind == 'request' && _eventsClientId != null && onPassWaterfall != null) {
+        unawaited(onPassWaterfall!(_eventsClientId!, eventId).catchError((_) {}));
+        return;
+      }
       final payloadRaw = frame['request'] ?? frame['payload'] ?? frame;
       final payload = payloadRaw is Map ? _asStringMap(payloadRaw) : <String, dynamic>{};
       final sessionId = (frame['agentId'] ?? payload['sessionId'])?.toString();
@@ -1004,15 +1083,31 @@ class VanillaDshMuxEngine {
           if (tid != null) 'turnId': tid,
           'chunk': {'type': 'turn/start', 'turn': frame['turn'], 'step': frame['step']},
         });
-      } else if (fType == 'end' &&
-          frame['outcome'] is Map &&
-          (frame['outcome'] as Map)['kind'] == 'abandoned') {
-        _flushCoalescedDelta(channel);
-        _publish(channel, 'turn.delta', {
-          'sessionId': targetId,
-          if (activeTid != null) 'turnId': activeTid,
-          'chunk': {'type': 'assistant-stream/abandoned', 'turn': frame['turn'], 'step': frame['step']},
-        });
+      } else if (fType == 'end' && frame['outcome'] is Map) {
+        final outcomeMap = frame['outcome'] as Map;
+        final outcomeKind = outcomeMap['kind']?.toString() ?? '';
+        if (outcomeKind == 'abandoned') {
+          _flushCoalescedDelta(channel);
+          _publish(channel, 'turn.delta', {
+            'sessionId': targetId,
+            if (activeTid != null) 'turnId': activeTid,
+            'chunk': {'type': 'assistant-stream/abandoned', 'turn': frame['turn'], 'step': frame['step']},
+          });
+        } else if (outcomeKind == 'error') {
+          _flushCoalescedDelta(channel);
+          final fail = normalizer.extractFailureForSession(targetId, outcomeMap, _asStringMap(outcomeMap));
+          _publish(channel, 'turn.delta', {
+            'sessionId': targetId,
+            if (activeTid != null) 'turnId': activeTid,
+            'chunk': {
+              'type': 'assistant-stream/error',
+              'turn': frame['turn'],
+              'step': frame['step'],
+              if (fail != null) 'message': fail.message,
+              if (fail?.code != null) 'code': fail!.code,
+            },
+          });
+        }
       }
       return;
     }
@@ -1302,6 +1397,10 @@ class VanillaDshMuxEngine {
       batch.textBuf.write(text);
     }
     batch.lastActivity = activity;
+    if (batch.textBuf.length >= 262144) {
+      _flushCoalescedDelta(channel);
+      return true;
+    }
     _coalesceTimer ??= Timer(coalesceWindow, _flushAllCoalescedDeltas);
     return true;
   }
@@ -1399,7 +1498,7 @@ class VanillaDshMuxEngine {
     });
   }
 
-  void _closeCurrentSocket() {
+  void _closeCurrentSocket({bool clearCordisRuns = false}) {
     _flushAllCoalescedDeltas();
     _idleWatchdogTimer?.cancel();
     _idleWatchdogTimer = null;
@@ -1432,7 +1531,10 @@ class VanillaDshMuxEngine {
     _eventsClientId = null;
     _settlingInteractionIds.clear();
     if (_pendingInteractions.isNotEmpty) {
-      final staleIds = _pendingInteractions.keys.toList(growable: false);
+      final staleIds = <String>[
+        for (final entry in _pendingInteractions.entries)
+          if (clearCordisRuns || entry.value.kind != 'cordis_run') entry.key,
+      ];
       for (final id in staleIds) {
         markInteractionResolved(id, reason: 'disconnected');
       }
@@ -1453,7 +1555,12 @@ class VanillaDshMuxEngine {
     if (epoch != _connEpoch) return;
     // Advance epoch immediately so duplicate onError/onDone/ws.done callbacks are strict no-ops.
     _connEpoch++;
-    _closeCurrentSocket();
+    final willAutoReconnect = !_disposed &&
+        !_manualDisconnect &&
+        !_reconnectPaused &&
+        autoReconnect &&
+        _reconnectAttempt < maxAutoReconnectAttempts;
+    _closeCurrentSocket(clearCordisRuns: !willAutoReconnect);
     final pending = _pendingWelcome;
     if (pending != null && !pending.isCompleted) {
       pending.completeError(const GbridgeException(
@@ -1463,20 +1570,25 @@ class VanillaDshMuxEngine {
       ));
     }
     _pendingWelcome = null;
-    if (_disposed || _manualDisconnect) {
+    if (!willAutoReconnect) {
       _setPhase(ConnectionPhase.disconnected);
       return;
     }
-    if (autoReconnect) {
-      _setPhase(ConnectionPhase.reconnecting);
-      if (_reconnectTimer == null) _scheduleReconnect();
-    } else {
-      _setPhase(ConnectionPhase.disconnected);
-    }
+    _setPhase(ConnectionPhase.reconnecting);
+    if (_reconnectTimer == null) _scheduleReconnect();
   }
 
   void _scheduleReconnect({bool immediate = false}) {
     _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    if (_reconnectPaused) {
+      _setPhase(ConnectionPhase.disconnected);
+      return;
+    }
+    if (!immediate && _reconnectAttempt >= maxAutoReconnectAttempts) {
+      _setPhase(ConnectionPhase.disconnected);
+      return;
+    }
     final int delayMs;
     if (immediate) {
       delayMs = 0;
@@ -1508,10 +1620,11 @@ class VanillaDshMuxEngine {
 
   Future<void> disconnect() async {
     _manualDisconnect = true;
+    _reconnectPaused = false;
     _connEpoch++;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
-    _closeCurrentSocket();
+    _closeCurrentSocket(clearCordisRuns: true);
     final pending = _pendingWelcome;
     _pendingWelcome = null;
     if (pending != null && !pending.isCompleted) {

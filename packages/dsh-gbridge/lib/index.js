@@ -31,6 +31,7 @@ import {
 } from './domains/chat.js';
 import { registerWorkspaceDomain } from './domains/workspace.js';
 import { registerSystemDomain } from './domains/system.js';
+import { EphemeralSessionManager } from './ephemeral-sessions.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 
 let presetManagerModulePromise = null;
@@ -707,7 +708,14 @@ export function createGbridgeCore(ctx, options = {}) {
   const logger = options.logger ?? ctx.logger ?? console;
   const gateway = options.gateway ?? new GatewayAdapter(ctx);
   const normalizer = new SessionNormalizer();
-  const hub = new StreamHub({ bootId, gateway, normalizer, logger, ctx });
+  const ephemeralSessions = options.ephemeralSessions ?? new EphemeralSessionManager({
+    bootId,
+    dshHome: options.dshHome,
+    ephemeralRootDir: options.ephemeralRootDir,
+    orphanTtlMs: options.ephemeralOrphanTtlMs,
+    logger,
+  });
+  const hub = new StreamHub({ bootId, gateway, normalizer, ephemeralSessions, logger, ctx });
   const sdui = new SduiRegistry();
   let legacyRepairPromise = null;
   let triggerLegacyRepairNow = null;
@@ -775,7 +783,21 @@ export function createGbridgeCore(ctx, options = {}) {
   let pairingController = options.pairingController ?? null;
 
   const router = new Router();
-  const deps = { ctx, gateway, hub, normalizer, sdui, bridgeVersion: PKG_VERSION, bootId, phoneState, isLocalAndroid, waitForLegacyImageRepair };
+  const deps = {
+    ctx,
+    gateway,
+    hub,
+    normalizer,
+    ephemeralSessions,
+    sdui,
+    bridgeVersion: PKG_VERSION,
+    bootId,
+    phoneState,
+    isLocalAndroid,
+    waitForLegacyImageRepair,
+  };
+  ephemeralSessions.attachRuntimeDeps(deps);
+  ephemeralSessions.sweepOrphanedOnBoot();
 
   registerIsolated('meta', () => registerMetaDomain(router, deps), logger);
   registerIsolated('chat', () => registerChatAndInteractionsDomain(router, deps), logger);
@@ -935,6 +957,7 @@ export function createGbridgeCore(ctx, options = {}) {
   };
 
   const dispose = () => {
+    ephemeralSessions.dispose();
     hub.dispose();
     phoneState.dispose();
     gateway.dispose?.();
@@ -949,6 +972,7 @@ export function createGbridgeCore(ctx, options = {}) {
     udsToken: capturedBridgeToken,
     gateway,
     normalizer,
+    ephemeralSessions,
     hub,
     sdui,
     phoneState,

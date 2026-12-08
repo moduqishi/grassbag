@@ -1514,6 +1514,10 @@ String _normalizeRelayBaseUrl(String raw) {
   return s;
 }
 
+class _DirtyTracker {
+  bool value = false;
+}
+
 /// All-in-One Visual Provider & Custom Model Workbench Sheet.
 /// Owns its own [ConsumerState] `ref` and controllers (zero disposed-ref risk!).
 void showVisualProviderEditorSheet(
@@ -1526,7 +1530,7 @@ void showVisualProviderEditorSheet(
   String? initialProtocol,
   bool isCustomNew = false,
 }) {
-  final dirtyNotifier = ValueNotifier<bool>(false);
+  final dirtyNotifier = _DirtyTracker();
   unawaited(
     showGrassBagSheet<void>(
       context,
@@ -1561,7 +1565,7 @@ void showVisualProviderEditorSheet(
         isCustomNew: isCustomNew,
         dirtyNotifier: dirtyNotifier,
       ),
-    ).whenComplete(dirtyNotifier.dispose),
+    ),
   );
 }
 
@@ -1586,7 +1590,7 @@ class _VisualProviderEditorBody extends ConsumerStatefulWidget {
   final String initialEnvRef;
   final String? initialProtocol;
   final bool isCustomNew;
-  final ValueNotifier<bool>? dirtyNotifier;
+  final _DirtyTracker? dirtyNotifier;
 
   @override
   ConsumerState<_VisualProviderEditorBody> createState() => _VisualProviderEditorBodyState();
@@ -3672,7 +3676,7 @@ void showModelParamsEditorSheet(
   required String providerId,
   required ModelCatalogEntry entry,
 }) {
-  final dirty = ValueNotifier<bool>(false);
+  final dirty = _DirtyTracker();
   showGrassBagSheet<void>(
     context,
     title: '编辑模型参数',
@@ -3694,7 +3698,7 @@ void showModelParamsEditorSheet(
       entry: entry,
       dirtyNotifier: dirty,
     ),
-  ).whenComplete(dirty.dispose);
+  );
 }
 
 class _ModelParamsEditorBody extends ConsumerStatefulWidget {
@@ -3706,7 +3710,7 @@ class _ModelParamsEditorBody extends ConsumerStatefulWidget {
 
   final String providerId;
   final ModelCatalogEntry entry;
-  final ValueNotifier<bool>? dirtyNotifier;
+  final _DirtyTracker? dirtyNotifier;
 
   @override
   ConsumerState<_ModelParamsEditorBody> createState() => _ModelParamsEditorBodyState();

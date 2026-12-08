@@ -708,9 +708,20 @@ export class SessionNormalizer {
                   : {}),
               }))
           : [];
+        const submittedFallback = Array.isArray(msg?.submittedAttachments) && msg.submittedAttachments.length > 0
+          ? msg.submittedAttachments
+          : (Array.isArray(data?.submittedAttachments) ? data.submittedAttachments : []);
+        const normSubmitted = submittedFallback
+          .filter((a) => a && typeof a === 'object')
+          .map((a) => ({
+            id: a.receiptId || a.attachmentId || a.id || a.name,
+            ...(a.receiptId ? { receiptId: String(a.receiptId) } : {}),
+            name: a.name || a.filename || (a.receiptId ? `file-${String(a.receiptId).slice(0, 8)}` : 'attachment'),
+            ...(a.mediaType || a.mimeType ? { mimeType: a.mediaType || a.mimeType } : {}),
+          }));
         const mergedAttachments = Array.isArray(msg?.attachments) && msg.attachments.length > 0
           ? msg.attachments
-          : contentAttachments;
+          : (contentAttachments.length > 0 ? contentAttachments : normSubmitted);
         if (!isHumanUserMessage(msg, data, text) && mergedAttachments.length === 0) {
           continue;
         }
@@ -1154,6 +1165,18 @@ export class SessionNormalizer {
   clearSessionStat(sessionId) {
     this.turnStats.delete(sessionId);
     this.sessionFailureContexts.delete(sessionId);
+  }
+
+  purgeSession(sessionId) {
+    if (!sessionId) return;
+    const prefix = `${sessionId}:`;
+    for (const [key, entry] of [...this.toolOutputs.entries()]) {
+      if (key.startsWith(prefix)) {
+        this.toolOutputs.delete(key);
+        this.toolOutputBytes = Math.max(0, this.toolOutputBytes - (entry?.bytes || 0));
+      }
+    }
+    this.clearSessionStat(sessionId);
   }
 }
 

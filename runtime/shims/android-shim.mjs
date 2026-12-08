@@ -108,20 +108,136 @@ let lastNetGenKey = '';
 const NET_GEN_FILE = process.env.GBRIDGE_NET_GEN_FILE || '/run/grassbag/net-gen';
 // Node 24 (Undici v7) stores its live Agent on `undici.globalDispatcher.2` while keeping a v6
 // `Dispatcher1Wrapper` on `undici.globalDispatcher.1`; Node 20/22 (Undici v6) uses `.1` directly.
+const UNDICI_DISPATCHER_V7_SYM = Symbol.for('undici.globalDispatcher.2');
+const UNDICI_DISPATCHER_V6_SYM = Symbol.for('undici.globalDispatcher.1');
 const UNDICI_DISPATCHER_SYMS = [
-  Symbol.for('undici.globalDispatcher.2'),
-  Symbol.for('undici.globalDispatcher.1'),
+  UNDICI_DISPATCHER_V7_SYM,
+  UNDICI_DISPATCHER_V6_SYM,
 ];
 let lastDispatcherResetAtMs = 0;
+let lastAppliedProxyUrl = String(
+  process.env.HTTPS_PROXY ||
+    process.env.HTTP_PROXY ||
+    process.env.https_proxy ||
+    process.env.http_proxy ||
+    '',
+).trim();
+
+/**
+ * Gracefully drains per-origin keep-alive `Pool` / `Client` entries inside an Undici
+ * `Agent` or `EnvHttpProxyAgent` WITHOUT ever calling `agent.close()` / `agent.destroy()`.
+ *
+ * CRITICAL: Calling `.close()` on a global Undici `Agent` marks the `Agent` itself as
+ * `destroyed = true`, causing Node 24's `Dispatcher1Wrapper` (`undici.globalDispatcher.1`,
+ * used by DSH's userland `undici@6` and LLM SDKs) or any cached SDK dispatcher reference
+ * to fail permanently with `UND_ERR_DESTROYED: The client is destroyed`!
+ * Evicting and closing only the inner `Symbol(clients)` per-origin pools recycles all
+ * poisoned sockets while keeping the `Agent` alive (`destroyed === false`) and preserving
+ * DSH's custom `createPolicyDispatcher` proxy factories.
+ */
+function drainUndiciDispatcherPools(dispatcher, visited = new Set()) {
+  if (!dispatcher || typeof dispatcher !== 'object' || visited.has(dispatcher)) {
+    return 0;
+  }
+  visited.add(dispatcher);
+  let drained = 0;
+  try {
+    for (const sym of Reflect.ownKeys(dispatcher)) {
+      if (typeof sym !== 'symbol') continue;
+      const desc = String(sym);
+      if (desc === 'Symbol(clients)') {
+        const clientsMap = dispatcher[sym];
+        if (clientsMap instanceof Map && clientsMap.size > 0) {
+          const entries = [...clientsMap.entries()];
+          for (const [origin, pool] of entries) {
+            clientsMap.delete(origin);
+            drained++;
+            try {
+              if (pool && typeof pool.close === 'function') {
+                Promise.resolve(pool.close()).catch(() => {});
+              }
+            } catch {}
+          }
+        }
+      } else if (
+        desc === 'Symbol(no proxy agent)' ||
+        desc === 'Symbol(http proxy agent)' ||
+        desc === 'Symbol(https proxy agent)' ||
+        desc === 'Symbol(proxy agent)'
+      ) {
+        drained += drainUndiciDispatcherPools(dispatcher[sym], visited);
+      }
+    }
+  } catch {}
+  return drained;
+}
+
+function repairDestroyedDispatcherIfNeeded(proxyChanged = false) {
+  try {
+    const s2 = globalThis[UNDICI_DISPATCHER_V7_SYM];
+    const s1 = globalThis[UNDICI_DISPATCHER_V6_SYM];
+    const s2Dead = Boolean(s2 && (s2.destroyed === true || s2.closed === true));
+    const s1IsWrapper = s1?.constructor?.name === 'Dispatcher1Wrapper';
+    const s1Dead = Boolean(s1 && !s1IsWrapper && (s1.destroyed === true || s1.closed === true));
+
+    // Re-instantiate `EnvHttpProxyAgent` when its env vars changed, or heal if any external
+    // caller closed the global built-in dispatcher. Always update `.2` and `.1` in lock-step
+    // and NEVER call `.close()` on the previous agent (drain its per-origin pools instead).
+    const s2IsEnvProxy = s2?.constructor?.name === 'EnvHttpProxyAgent';
+    if (s2 && (s2Dead || (proxyChanged && s2IsEnvProxy))) {
+      const Ctor = s2.constructor;
+      if (typeof Ctor === 'function') {
+        let next = null;
+        try {
+          next = s2IsEnvProxy
+            ? new Ctor()
+            : new Ctor({
+                keepAliveTimeout: 15_000,
+                keepAliveMaxTimeout: 30_000,
+                connect: { timeout: 15_000 },
+              });
+        } catch {
+          try { next = new Ctor(); } catch {}
+        }
+        if (next && next !== s2) {
+          globalThis[UNDICI_DISPATCHER_V7_SYM] = next;
+          if (s1IsWrapper && typeof s1.constructor === 'function') {
+            try {
+              globalThis[UNDICI_DISPATCHER_V6_SYM] = new s1.constructor(next);
+            } catch {}
+          } else if (s1 === s2) {
+            globalThis[UNDICI_DISPATCHER_V6_SYM] = next;
+          }
+          drainUndiciDispatcherPools(s2);
+          return true;
+        }
+      }
+    }
+    if (s1Dead && typeof s1.constructor === 'function') {
+      // Do not overwrite custom factory agents unless already destroyed.
+      let nextS1 = null;
+      try { nextS1 = new s1.constructor(); } catch {}
+      if (nextS1 && nextS1 !== s1) {
+        globalThis[UNDICI_DISPATCHER_V6_SYM] = nextS1;
+        drainUndiciDispatcherPools(s1);
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
 
 function resetUndiciGlobalDispatcher(proxyInfo = null) {
   const now = Date.now();
   if (!proxyInfo && now - lastDispatcherResetAtMs < 400) return false;
   lastDispatcherResetAtMs = now;
   try {
-    if (proxyInfo && typeof proxyInfo === 'object') {
-      const proxyUrl = typeof proxyInfo.proxyUrl === 'string' ? proxyInfo.proxyUrl.trim() : '';
+    let proxyChanged = false;
+    if (proxyInfo && typeof proxyInfo === 'object' && typeof proxyInfo.proxyUrl === 'string') {
+      const proxyUrl = proxyInfo.proxyUrl.trim();
       const noProxy = typeof proxyInfo.noProxy === 'string' ? proxyInfo.noProxy.trim() : '';
+      proxyChanged = proxyUrl !== lastAppliedProxyUrl;
+      lastAppliedProxyUrl = proxyUrl;
       if (proxyUrl) {
         process.env.HTTP_PROXY = proxyUrl;
         process.env.HTTPS_PROXY = proxyUrl;
@@ -130,47 +246,23 @@ function resetUndiciGlobalDispatcher(proxyInfo = null) {
         process.env.NO_PROXY = noProxy || '127.0.0.1,localhost,::1';
         process.env.no_proxy = process.env.NO_PROXY;
         process.env.NODE_USE_ENV_PROXY = '1';
-      } else if (proxyInfo.proxyUrl === '') {
+      } else {
         delete process.env.HTTP_PROXY;
         delete process.env.HTTPS_PROXY;
         delete process.env.http_proxy;
         delete process.env.https_proxy;
       }
     }
-    let targetSym = null;
-    let cur = null;
+    const repaired = repairDestroyedDispatcherIfNeeded(proxyChanged);
+    const visited = new Set();
+    let drained = 0;
     for (const sym of UNDICI_DISPATCHER_SYMS) {
       const candidate = globalThis[sym];
       if (candidate && typeof candidate === 'object') {
-        targetSym = sym;
-        cur = candidate;
-        break;
+        drained += drainUndiciDispatcherPools(candidate, visited);
       }
     }
-    if (!cur || !targetSym) return false;
-    const Ctor = cur.constructor;
-    if (typeof Ctor === 'function') {
-      let next = null;
-      try {
-        next = new Ctor({
-          keepAliveTimeout: 15_000,
-          keepAliveMaxTimeout: 30_000,
-          connect: { timeout: 15_000 },
-        });
-      } catch {
-        try { next = new Ctor(); } catch {}
-      }
-      if (next && next !== cur) {
-        globalThis[targetSym] = next;
-        // Gracefully drain/close idle keep-alive sockets on the stale dispatcher without aborting in-flight streams!
-        try {
-          if (typeof cur.close === 'function') {
-            Promise.resolve(cur.close()).catch(() => {});
-          }
-        } catch {}
-        return true;
-      }
-    }
+    return repaired || drained > 0 || proxyChanged;
   } catch {}
   return false;
 }
@@ -191,6 +283,14 @@ function parseNetGenContent(raw) {
   return { gen: text };
 }
 
+function shouldApplyNetGenReset(hadPrev, force, info) {
+  if (hadPrev || force) return true;
+  if (info && typeof info.proxyUrl === 'string') {
+    return info.proxyUrl.trim() !== lastAppliedProxyUrl;
+  }
+  return false;
+}
+
 function syncNetGenSync(force = false) {
   if (!isLocalAndroid && !process.env.GBRIDGE_NET_GEN_FILE) return false;
   try {
@@ -201,7 +301,7 @@ function syncNetGenSync(force = false) {
     const hadPrev = lastNetGenKey.length > 0;
     lastNetGenKey = key;
     const info = parseNetGenContent(raw);
-    if (hadPrev || force || (info && typeof info.proxyUrl === 'string')) {
+    if (shouldApplyNetGenReset(hadPrev, force, info)) {
       syncDnsFromResolvConf(true);
       return resetUndiciGlobalDispatcher(info);
     }
@@ -222,7 +322,7 @@ function syncNetGenAsync(force = false) {
       const hadPrev = lastNetGenKey.length > 0;
       lastNetGenKey = res.key;
       const info = parseNetGenContent(res.raw);
-      if (hadPrev || force || (info && typeof info.proxyUrl === 'string')) {
+      if (shouldApplyNetGenReset(hadPrev, force, info)) {
         syncDnsFromResolvConfAsync(true);
         resetUndiciGlobalDispatcher(info);
       }

@@ -33,6 +33,7 @@ class VanillaDshAdapter {
   final Map<String, ({DateTime expiresAt, dynamic value})> _readCache = {};
   final Map<String, Future<dynamic>> _inFlightReads = {};
   final Map<String, int> _cacheGen = {};
+  final Set<String> _ephemeralSessionIds = <String>{};
 
   void _invalidateCacheKey(String key) {
     _cacheGen[key] = (_cacheGen[key] ?? 0) + 1;
@@ -132,6 +133,8 @@ class VanillaDshAdapter {
     }
   }
 
+  final Map<String, String> _terminalSessionMap = <String, String>{};
+  final Map<String, String> _jobSessionMap = <String, String>{};
   final Set<String> _unsupportedDomains = <String>{};
 
   void _recordUnsupportedIfMissing(String method, Object error) {
@@ -186,7 +189,7 @@ class VanillaDshAdapter {
       domains: {
         'chat': const DomainCapability(
           ok: true,
-          features: ['streaming', 'turns', 'search', 'fork', 'queue', 'export_markdown'],
+          features: ['streaming', 'turns', 'search', 'fork', 'queue', 'export_markdown', 'ephemeral'],
         ),
         'interactions': const DomainCapability(ok: true, features: ['approval', 'user_questions']),
         'workspaces': const DomainCapability(ok: true, features: ['list', 'create', 'rename', 'delete', 'browse']),
@@ -373,7 +376,7 @@ class VanillaDshAdapter {
       if (item is! Map) continue;
       final m = Map<String, dynamic>.from(_asMap(item));
       final sid = (m['sessionId'] ?? m['id'] ?? '').toString();
-      if (sid.isEmpty) continue;
+      if (sid.isEmpty || _ephemeralSessionIds.contains(sid)) continue;
       final isArchived = m['archived'] == true || archivedSet.contains(sid);
       if (!includeArchived && isArchived) continue;
       final mappedWs = sessionToWs[sid];
@@ -402,15 +405,17 @@ class VanillaDshAdapter {
     String? provider,
     String? model,
     String? reasoningEffort,
+    bool ephemeral = false,
   }) async {
     // DSH session/create rejects passing BOTH workspaceId and cwd simultaneously.
-    var useWorkspaceId = workspaceId != null && workspaceId.isNotEmpty;
+    // In Direct Mode ephemeral chats, never bind to an explicit persistent workspace!
+    var useWorkspaceId = !ephemeral && workspaceId != null && workspaceId.isNotEmpty;
     final cleanPreset = (presetId != null && presetId.trim().isNotEmpty && presetId.trim() != 'default')
         ? presetId.trim()
         : null;
     var req = <String, dynamic>{
       if (useWorkspaceId) 'workspaceId': workspaceId,
-      if (!useWorkspaceId && cwd != null && cwd.isNotEmpty) 'cwd': cwd,
+      if (!ephemeral && !useWorkspaceId && cwd != null && cwd.isNotEmpty) 'cwd': cwd,
       if (cleanPreset != null) 'agentPreset': cleanPreset,
     };
     final setupWarnings = <Map<String, String>>[];
@@ -456,7 +461,7 @@ class VanillaDshAdapter {
 
     dynamic raw;
     String? effectiveWorkspaceId = useWorkspaceId ? workspaceId : null;
-    String? effectiveCwd = !useWorkspaceId ? cwd : null;
+    String? effectiveCwd = (!ephemeral && !useWorkspaceId) ? cwd : null;
     for (var attempt = 0; attempt < 3; attempt++) {
       try {
         raw = await rpc('session/create', {'request': req});
@@ -495,8 +500,11 @@ class VanillaDshAdapter {
     final m = _asMap(raw);
     final sid = (m['sessionId'] ?? m['id'] ?? '').toString();
     if (sid.isNotEmpty) {
+      if (ephemeral) {
+        _ephemeralSessionIds.add(sid);
+      }
       final setupFutures = <Future<Object?>>[];
-      if (title != null && title.trim().isNotEmpty) {
+      if (!ephemeral && title != null && title.trim().isNotEmpty) {
         setupFutures.add(
           rpc('session/rename', {
             'request': {'sessionId': sid, 'title': title.trim()},
@@ -599,9 +607,10 @@ class VanillaDshAdapter {
     return SessionSummary.fromJson({
       ...m,
       'sessionId': sid,
-      if (title != null && title.isNotEmpty) 'title': title,
+      if (!ephemeral && title != null && title.isNotEmpty) 'title': title,
       if (effectiveWorkspaceId != null) 'workspaceId': effectiveWorkspaceId,
       if (effectiveCwd != null) 'cwd': effectiveCwd,
+      if (ephemeral) 'ephemeral': true,
       if (setupWarnings.isNotEmpty) 'setupWarnings': setupWarnings,
     });
   }
@@ -610,12 +619,19 @@ class VanillaDshAdapter {
     final raw = await rpc('session/search', {
       'request': {
         'query': query,
-        if (limit != null) 'limit': limit,
       },
     });
     final m = _asMap(raw);
     final items = _asList(m['items'] ?? m['results'] ?? raw);
-    return items.whereType<Map>().map(_asMap).toList(growable: false);
+    final list = items
+        .whereType<Map>()
+        .map(_asMap)
+        .where((it) => !_ephemeralSessionIds.contains((it['sessionId'] ?? it['id'] ?? '').toString()))
+        .toList(growable: false);
+    if (limit != null && limit > 0 && list.length > limit) {
+      return list.sublist(0, limit);
+    }
+    return list;
   }
 
   Future<Map<String, dynamic>> patchSession(
@@ -645,11 +661,64 @@ class VanillaDshAdapter {
     return results;
   }
 
-  Future<Map<String, dynamic>> deleteSession(String sessionId) async {
+  Future<Map<String, dynamic>> deleteSession(
+    String sessionId, {
+    bool ephemeral = false,
+  }) async {
+    final wasEphemeral = _ephemeralSessionIds.remove(sessionId) || ephemeral;
+    if (wasEphemeral) {
+      await cancelSession(sessionId, clearQueue: true).catchError((_) => const <String, dynamic>{});
+      try {
+        final delRes = await rpc('session/delete', {
+          'request': {'sessionId': sessionId},
+        });
+        mux.purgeSession(sessionId);
+        normalizer.purgeSession(sessionId);
+        _terminalSessionMap.removeWhere((_, sid) => sid == sessionId);
+        _jobSessionMap.removeWhere((_, sid) => sid == sessionId);
+        _invalidateCacheKey('session/list');
+        return {
+          'v': 1,
+          'ok': true,
+          'deleted': true,
+          'ephemeral': true,
+          if (delRes != null) 'result': delRes,
+        };
+      } catch (_) {
+        // Stock DSH 0.2.x stops session activity via `workspace/archiveSession`, then we scrub
+        // `sessionId` out of `archivedSessionIds` via `workspace/unarchiveSession`.
+      }
+      final res = await rpc('workspace/archiveSession', {
+        'request': {'sessionId': sessionId, 'stopActivity': true},
+      });
+      await rpc('workspace/unarchiveSession', {
+        'request': {'sessionId': sessionId},
+      }).catchError((_) => null);
+      await rpc('workspace/unpinSession', {
+        'request': {'sessionId': sessionId},
+      }).catchError((_) => null);
+      mux.purgeSession(sessionId);
+      normalizer.purgeSession(sessionId);
+      _terminalSessionMap.removeWhere((_, sid) => sid == sessionId);
+      _jobSessionMap.removeWhere((_, sid) => sid == sessionId);
+      _invalidateCacheKey('session/list');
+      return {
+        'v': 1,
+        'ok': true,
+        'archived': true,
+        'ephemeral': true,
+        if (res != null) 'result': res,
+      };
+    }
     // Stock DSH uses archive for session removal in workspace controller; never swallow errors!
     final res = await rpc('workspace/archiveSession', {
       'request': {'sessionId': sessionId},
     });
+    mux.purgeSession(sessionId);
+    normalizer.purgeSession(sessionId);
+    _terminalSessionMap.removeWhere((_, sid) => sid == sessionId);
+    _jobSessionMap.removeWhere((_, sid) => sid == sessionId);
+    _invalidateCacheKey('session/list');
     return {'v': 1, 'ok': true, 'archived': true, if (res != null) 'result': res};
   }
 
@@ -663,25 +732,14 @@ class VanillaDshAdapter {
     final req = <String, dynamic>{
       'address': {'kind': 'session', 'sessionId': sessionId},
       'maxMessages': limit,
-      if (beforeSeq != null)
-        'beforeSeq': beforeSeq
-      else if (before != null && before.isNotEmpty)
-        'cursor': before,
+      if (beforeSeq != null && beforeSeq > 0) 'beforeSeq': beforeSeq,
     };
     Future<dynamic> loadPage() async {
       try {
         return await rpc('session/page', {'request': req});
       } on GbridgeException catch (e) {
         if (e.status == 404 || e.code.contains('arguments-invalid')) {
-          return rpc('session/events', {
-            'request': {
-              'address': {'kind': 'session', 'sessionId': sessionId},
-              if (beforeSeq != null)
-                'beforeSeq': beforeSeq
-              else if (before != null && before.isNotEmpty)
-                'cursor': before,
-            },
-          });
+          return rpc('session/events', {'request': req});
         }
         rethrow;
       }
@@ -862,8 +920,6 @@ class VanillaDshAdapter {
             'type': 'file',
             'receiptId': receiptId,
           });
-        } else if (rawAttId != null && rawAttId.isNotEmpty) {
-          content.add({'type': 'image', 'attachment': {'attachmentId': rawAttId, 'name': name}});
         } else if (name.isNotEmpty) {
           attachmentNotes.add('[附件: $name${mime.isNotEmpty ? ' ($mime)' : ''}]');
         }
@@ -965,25 +1021,57 @@ class VanillaDshAdapter {
         if (drained.queue != null) 'queue': drained.queue,
       };
     }
-    if (rawAction is String) {
-      final kind = switch (rawAction) {
-        'promote' => 'steer',
-        'delete' => 'remove',
-        _ => rawAction,
-      };
-      if (kind == 'edit') {
-        final rawText = (normalized.remove('text') ?? normalized['content'])?.toString();
-        final rawContent = normalized.remove('content');
-        final contentList = rawContent is List
-            ? rawContent
-            : (rawText != null ? <Map<String, dynamic>>[{'type': 'text', 'text': rawText}] : const <dynamic>[]);
-        normalized['action'] = {'kind': 'edit', 'content': contentList};
-      } else {
-        normalized['action'] = {'kind': kind};
+    final kind = switch (rawKind ?? '') {
+      'promote' => 'steer',
+      'delete' => 'remove',
+      final k => k,
+    };
+    final itemId = (normalized['itemId'] ?? normalized['id'] ?? '').toString().trim();
+    Map<String, dynamic> cleanAction;
+    if (kind == 'edit') {
+      final rawText = (normalized['text'] ??
+              (rawAction is Map ? rawAction['text'] : null) ??
+              (normalized['content'] is String ? normalized['content'] : null))
+          ?.toString();
+      final rawContent = rawAction is Map && rawAction['content'] is List
+          ? rawAction['content'] as List
+          : (normalized['content'] is List ? normalized['content'] as List : null);
+      final contentList = <Map<String, dynamic>>[];
+      if (rawContent != null) {
+        for (final entry in rawContent) {
+          if (entry is String && entry.isNotEmpty) {
+            contentList.add({'type': 'text', 'text': entry});
+          } else if (entry is Map) {
+            final em = _asMap(entry);
+            final t = em['type']?.toString() ?? 'text';
+            if (t == 'text') {
+              contentList.add({'type': 'text', 'text': (em['text'] ?? '').toString()});
+            } else if (t == 'file' && em['receiptId'] != null) {
+              contentList.add({'type': 'file', 'receiptId': em['receiptId'].toString()});
+            } else if (t == 'image' && em['data'] != null && em['mediaType'] != null) {
+              contentList.add({
+                'type': 'image',
+                'mediaType': em['mediaType'].toString(),
+                'data': em['data'].toString(),
+                if (em['name'] != null) 'name': em['name'].toString(),
+              });
+            }
+          }
+        }
       }
+      if (contentList.isEmpty && rawText != null) {
+        contentList.add({'type': 'text', 'text': rawText});
+      }
+      cleanAction = {'kind': 'edit', 'content': contentList};
+    } else {
+      cleanAction = {'kind': kind};
     }
     final res = await rpc('session/updateQueue', {
-      'request': {'sessionId': sessionId, ...normalized},
+      'request': {
+        'sessionId': sessionId,
+        'itemId': itemId,
+        'action': cleanAction,
+      },
     });
     final queue = await _fetchAuthoritativeQueue(sessionId);
     return {
@@ -1068,12 +1156,48 @@ class VanillaDshAdapter {
     Map<String, dynamic>? args,
   }) async {
     final line = command.startsWith('/') ? command : '/$command';
+    const allowedImageMimes = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'};
+    final submitted = <Map<String, dynamic>>[];
+    final rawAtts = args?['submittedAttachments'] ?? args?['attachments'];
+    if (rawAtts is List) {
+      for (final raw in rawAtts) {
+        if (raw is! Map) continue;
+        final att = _cleanAttachmentForWire(_asMap(raw));
+        var mime = (att['mediaType'] ?? att['mimeType'] ?? '').toString().toLowerCase();
+        if (mime == 'image/jpg') mime = 'image/jpeg';
+        final inlineData = att['data'] is String && (att['data'] as String).isNotEmpty
+            ? att['data'] as String
+            : null;
+        final receiptId = att['receiptId']?.toString().trim();
+        final name = (att['name'] ?? att['filename'] ?? '').toString().trim();
+        if (inlineData != null && allowedImageMimes.contains(mime)) {
+          submitted.add({
+            'type': 'image',
+            'mediaType': mime,
+            'data': inlineData,
+            if (name.isNotEmpty) 'name': name,
+          });
+        } else if (receiptId != null && receiptId.isNotEmpty) {
+          submitted.add({'type': 'file', 'receiptId': receiptId});
+        }
+      }
+    }
     final res = await rpc('commands/execute', {
       'agentId': sessionId,
       'line': line,
-      'submittedAttachments': const <dynamic>[],
+      'submittedAttachments': submitted,
     });
-    return {'v': 1, 'result': res};
+    final resMap = _asMap(res);
+    final inner = resMap['result'] is Map ? _asMap(resMap['result']) : resMap;
+    final kind = inner['kind']?.toString() ?? 'success';
+    final text = (inner['text'] ?? resMap['text'] ?? inner['message'])?.toString() ?? '';
+    return {
+      'v': 1,
+      'ok': kind != 'error',
+      'kind': kind,
+      'text': text,
+      'result': res,
+    };
   }
 
   Future<Map<String, dynamic>> listSkills({String? sessionId}) async {
@@ -1255,9 +1379,51 @@ class VanillaDshAdapter {
     Object? decision,
     Object? answers,
     Map<String, dynamic>? outcome,
+    String? sessionId,
+    String? callId,
   }) async {
     final pending = mux.takePendingInteraction(interactionId);
-    if (pending == null) return const {'v': 1, 'ok': false};
+    if (pending == null) {
+      final fallbackSid = (sessionId ??
+              outcome?['sessionId']?.toString() ??
+              (answers is Map ? answers['sessionId']?.toString() : null))
+          ?.trim();
+      final rawAns = answers ?? (outcome?['answers']);
+      if (fallbackSid != null && fallbackSid.isNotEmpty && rawAns != null) {
+        final Map<String, dynamic> answerPayload;
+        if (rawAns is List) {
+          answerPayload = {'answers': rawAns};
+        } else if (rawAns is Map && rawAns['answers'] is List) {
+          answerPayload = _asMap(rawAns);
+        } else if (rawAns is Map) {
+          answerPayload = {
+            'answers': [
+              for (final e in rawAns.entries)
+                if (e.key.toString() != 'sessionId')
+                  {
+                    'id': e.key.toString(),
+                    'selected': e.value is List
+                        ? (e.value as List).map((x) => x.toString()).toList()
+                        : [e.value.toString()],
+                  },
+            ],
+          };
+        } else {
+          answerPayload = {'answers': const <dynamic>[]};
+        }
+        final res = await rpc('userQuestions/answer', {
+          'agentId': fallbackSid,
+          'callId': (callId != null && callId.isNotEmpty) ? callId : interactionId,
+          'answer': answerPayload,
+        });
+        return {'v': 1, 'ok': true, 'settled': true, 'continuedAnswer': true, 'result': res};
+      }
+      throw const GbridgeException(
+        status: 404,
+        code: 'interactions/not_found',
+        message: 'Interaction not found or already settled',
+      );
+    }
     var resolved = false;
     try {
       if (pending.kind == 'cordis_run') {
@@ -1266,21 +1432,30 @@ class VanillaDshAdapter {
         Map<String, dynamic> resolution;
         if (isAllow) {
           String? pluginRunId;
+          String? hostHalfErrMsg;
           final p = pending.payload;
           if (p['pluginId'] != null && p['packageId'] != null) {
+            final safeMode = p['mode']?.toString() == 'update' ? 'update' : 'run';
             final runRes = _asMap(await rpc('dynamicCordisRunner/runHostHalf', {
-              'agentId': pending.sessionId ?? p['agentId'],
-              'pluginId': p['pluginId'],
-              'packageId': p['packageId'],
-              'mode': p['mode'] ?? 'host',
+              'agentId': (pending.sessionId ?? p['agentId'] ?? '').toString(),
+              'pluginId': p['pluginId'].toString(),
+              'packageId': p['packageId'].toString(),
+              'mode': safeMode,
               'requestId': interactionId,
               'approveFutureVersions': d == 'always',
             }));
             pluginRunId = (runRes['pluginRunId'] ?? runRes['id'])?.toString();
+            if ((pluginRunId == null || pluginRunId.isEmpty) && runRes['message'] != null) {
+              hostHalfErrMsg = runRes['message'].toString();
+            }
           }
-          resolution = pluginRunId != null && pluginRunId.isNotEmpty
+          resolution = (pluginRunId != null && pluginRunId.isNotEmpty)
               ? {'ok': true, 'pluginRunId': pluginRunId}
-              : {'ok': true, 'approved': true};
+              : {
+                  'ok': false,
+                  'reason': 'host-half-failed',
+                  if (hostHalfErrMsg != null && hostHalfErrMsg.isNotEmpty) 'message': hostHalfErrMsg,
+                };
         } else {
           resolution = {'ok': false, 'reason': 'rejected'};
         }
@@ -1309,48 +1484,87 @@ class VanillaDshAdapter {
       } else if (decision?.toString().trim().toLowerCase() == 'pass') {
         effectiveOutcome = const {'kind': 'next'};
       } else if (pending.kind == 'user_questions') {
+        final qs = pending.payload['questions'] is List
+            ? pending.payload['questions'] as List
+            : const <dynamic>[];
+        String resolveQId(int idx) {
+          if (idx >= 0 && idx < qs.length && qs[idx] is Map) {
+            final qm = qs[idx] as Map;
+            final qid = (qm['id'] ?? qm['questionId'])?.toString().trim();
+            if (qid != null && qid.isNotEmpty) return qid;
+          }
+          return 'q-$idx';
+        }
         final dLow = decision?.toString().trim().toLowerCase() ?? '';
-        if (answers == null &&
-            (dLow == 'cancel' || dLow == 'cancelled' || dLow == 'dismiss' || dLow == 'skip')) {
+        if (answers == null && (dLow == 'cancel' || dLow == 'cancelled' || dLow == 'dismiss')) {
           effectiveOutcome = const {'kind': 'next'};
+        } else if (answers == null && dLow == 'skip') {
+          effectiveOutcome = {
+            'kind': 'result',
+            'value': {
+              'answers': [
+                for (var idx = 0; idx < qs.length; idx++)
+                  {'id': resolveQId(idx), 'selected': const <String>[]},
+              ],
+            },
+          };
         } else {
           final rawVal = answers ?? decision;
-          final qs = pending.payload['questions'] is List
-              ? pending.payload['questions'] as List
-              : const <dynamic>[];
-          final firstQId = qs.isNotEmpty && qs.first is Map && (qs.first as Map)['id'] != null
-              ? (qs.first as Map)['id'].toString()
-              : 'q-0';
-          Object? formattedVal = rawVal;
+          final firstQId = resolveQId(0);
+          var answerList = <Map<String, dynamic>>[];
           if (rawVal is List) {
             final structured = rawVal.every((a) => a is Map && a['id'] is String);
-            formattedVal = {
-              'answers': structured
-                  ? rawVal
-                  : [
-                      {'id': firstQId, 'selected': rawVal.map((e) => e.toString()).toList()},
-                    ],
-            };
+            answerList = structured
+                ? rawVal.map((a) => _asMap(a)).toList()
+                : [
+                    {'id': firstQId, 'selected': rawVal.map((e) => e.toString()).toList()},
+                  ];
           } else if (rawVal is String) {
-            formattedVal = {
-              'answers': [
-                {'id': firstQId, 'selected': [rawVal], 'custom': rawVal},
-              ],
-            };
-          } else if (rawVal is Map && !rawVal.containsKey('answers')) {
-            formattedVal = {
-              'answers': [
-                for (final entry in rawVal.entries)
-                  {
-                    'id': entry.key.toString(),
-                    'selected': entry.value is List
-                        ? (entry.value as List).map((e) => e.toString()).toList()
-                        : [entry.value.toString()],
-                  },
-              ],
-            };
+            final firstQ = qs.isNotEmpty && qs.first is Map ? qs.first as Map : const <dynamic, dynamic>{};
+            final rawOpts = firstQ['options'] is List
+                ? firstQ['options'] as List
+                : (firstQ['choices'] is List ? firstQ['choices'] as List : const <dynamic>[]);
+            final optLabels = <String>{
+              for (final o in rawOpts)
+                (o is String
+                        ? o
+                        : (o is Map ? (o['label'] ?? o['value'] ?? o['title'] ?? '').toString() : ''))
+                    .trim(),
+            }..remove('');
+            final isKnownOpt = optLabels.contains(rawVal);
+            answerList = [
+              {
+                'id': firstQId,
+                'selected': isKnownOpt ? <String>[rawVal] : const <String>[],
+                if (!isKnownOpt) 'custom': rawVal,
+              },
+            ];
+          } else if (rawVal is Map && rawVal['answers'] is List) {
+            answerList = (rawVal['answers'] as List).whereType<Map>().map(_asMap).toList();
+          } else if (rawVal is Map) {
+            answerList = [
+              for (final entry in rawVal.entries)
+                {
+                  'id': entry.key.toString(),
+                  'selected': entry.value is List
+                      ? (entry.value as List).map((e) => e.toString()).toList()
+                      : [entry.value.toString()],
+                },
+            ];
           }
-          effectiveOutcome = {'kind': 'result', 'value': formattedVal};
+          if (qs.length > 1) {
+            final covered = answerList.map((a) => a['id']?.toString() ?? '').toSet();
+            for (var idx = 0; idx < qs.length; idx++) {
+              final qid = resolveQId(idx);
+              if (!covered.contains(qid)) {
+                answerList.add({'id': qid, 'selected': const <String>[]});
+              }
+            }
+          }
+          effectiveOutcome = {
+            'kind': 'result',
+            'value': {'answers': answerList},
+          };
         }
       } else if (pending.kind == 'approval') {
         final d = decision?.toString().toLowerCase() ?? 'deny';
@@ -1455,9 +1669,21 @@ class VanillaDshAdapter {
 
   Future<Map<String, dynamic>> createWorkspace({required String path, String? name}) async {
     final res = await rpc('workspace/create', {
-      'request': {'path': path, if (name != null && name.isNotEmpty) 'title': name},
+      'request': {'path': path},
     });
-    return {'v': 1, 'workspace': res, ..._asMap(res)};
+    var wsMap = _asMap(res);
+    final wsId = (wsMap['workspaceId'] ?? wsMap['id'] ?? '').toString().trim();
+    final trimmedName = name?.trim();
+    if (trimmedName != null && trimmedName.isNotEmpty && wsId.isNotEmpty) {
+      try {
+        final renamed = await rpc('workspace/rename', {
+          'request': {'workspaceId': wsId, 'title': trimmedName},
+        });
+        final rm = _asMap(renamed);
+        wsMap = {...wsMap, ...rm, 'title': trimmedName, 'name': trimmedName};
+      } catch (_) {}
+    }
+    return {'v': 1, 'workspace': wsMap.isEmpty ? res : wsMap, ...wsMap};
   }
 
   Future<Map<String, dynamic>> patchWorkspace(
@@ -1509,14 +1735,166 @@ class VanillaDshAdapter {
     return {'v': 1, 'path': res?.toString() ?? path};
   }
 
+  Future<String?> _resolveSessionIdForWorkspace(String workspaceId, String? sessionId) async {
+    if (sessionId != null && sessionId.isNotEmpty && !sessionId.startsWith('pending-session-')) {
+      return sessionId;
+    }
+    if (workspaceId.startsWith('session-')) {
+      return workspaceId;
+    }
+    if (workspaceId.isNotEmpty) {
+      try {
+        final snap = await _readWorkspaceSnapshot();
+        for (final ws in snap.workspaces) {
+          final id = (ws['workspaceId'] ?? ws['id'] ?? '').toString();
+          final wsPath = (ws['path'] ?? ws['rootPath'] ?? '').toString();
+          if (id == workspaceId || (wsPath.isNotEmpty && wsPath == workspaceId)) {
+            final sids = _asList(ws['sessionIds'])
+                .map((e) => e.toString())
+                .where((s) => s.isNotEmpty && !s.startsWith('pending-session-'));
+            if (sids.isNotEmpty) return sids.first;
+          }
+        }
+      } catch (_) {}
+    }
+    return _resolveFallbackSessionId(null);
+  }
+
+  static int _findBytePattern(Uint8List haystack, List<int> needle, int start) {
+    final maxStart = haystack.length - needle.length;
+    for (var i = start; i <= maxStart; i++) {
+      var match = true;
+      for (var j = 0; j < needle.length; j++) {
+        if (haystack[i + j] != needle[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return i;
+    }
+    return -1;
+  }
+
+  Uint8List? _parseTypertBinaryResponse(Uint8List rawBytes) {
+    if (rawBytes.isEmpty) return null;
+    var firstNonWs = 0;
+    while (firstNonWs < rawBytes.length &&
+        (rawBytes[firstNonWs] == 0x20 ||
+            rawBytes[firstNonWs] == 0x09 ||
+            rawBytes[firstNonWs] == 0x0A ||
+            rawBytes[firstNonWs] == 0x0D)) {
+      firstNonWs++;
+    }
+    if (firstNonWs >= rawBytes.length) return null;
+
+    // 1) Pure JSON response (`application/json`).
+    if (rawBytes[firstNonWs] == 0x7B /* '{' */) {
+      final decoded = jsonDecode(utf8.decode(rawBytes, allowMalformed: true));
+      final m = _asMap(decoded);
+      final result = m['result'];
+      if (result is Map) {
+        if (result['ok'] == false) {
+          final err = result['error'];
+          final code = (err is Map ? err['code']?.toString() : null) ?? 'dsh/rpc_error';
+          final msg = (err is Map ? err['message']?.toString() : err?.toString()) ?? 'readBytes failed';
+          throw GbridgeException(status: _mapCodeToStatus(code), code: code, message: msg);
+        }
+        final val = _asMap(result['value']);
+        final data = val['data'] ?? val['bytes'] ?? val['base64'];
+        if (data is List) return Uint8List.fromList(data.whereType<int>().toList(growable: false));
+        if (data is String && data.isNotEmpty) return base64Decode(data);
+        if (val['bytesLength'] == 0) return Uint8List(0);
+      }
+      return null;
+    }
+
+    // 2) `multipart/form-data` Typert binary RPC response (`metadata` + `bytes-0`).
+    if (firstNonWs + 2 < rawBytes.length &&
+        rawBytes[firstNonWs] == 0x2D &&
+        rawBytes[firstNonWs + 1] == 0x2D) {
+      var lineEnd = firstNonWs;
+      while (lineEnd < rawBytes.length && rawBytes[lineEnd] != 0x0D && rawBytes[lineEnd] != 0x0A) {
+        lineEnd++;
+      }
+      if (lineEnd <= firstNonWs + 2) return null;
+      final delim = rawBytes.sublist(firstNonWs, lineEnd);
+      final crlfDelim = <int>[0x0D, 0x0A, ...delim];
+      final lfDelim = <int>[0x0A, ...delim];
+
+      Uint8List? binaryPart;
+      var metadataOk = false;
+      var metadataZeroLen = false;
+      var pos = lineEnd;
+      while (pos < rawBytes.length) {
+        if (pos + 1 < rawBytes.length && rawBytes[pos] == 0x2D && rawBytes[pos + 1] == 0x2D) {
+          break; // `--boundary--` closing marker
+        }
+        if (pos < rawBytes.length && rawBytes[pos] == 0x0D) pos++;
+        if (pos < rawBytes.length && rawBytes[pos] == 0x0A) pos++;
+        if (pos >= rawBytes.length) break;
+
+        var hdrEnd = _findBytePattern(rawBytes, const [0x0D, 0x0A, 0x0D, 0x0A], pos);
+        var hdrSepLen = 4;
+        if (hdrEnd < 0) {
+          hdrEnd = _findBytePattern(rawBytes, const [0x0A, 0x0A], pos);
+          hdrSepLen = 2;
+        }
+        if (hdrEnd < 0) break;
+
+        final headersText = utf8.decode(rawBytes.sublist(pos, hdrEnd), allowMalformed: true).toLowerCase();
+        final bodyStart = hdrEnd + hdrSepLen;
+
+        var nextBoundary = _findBytePattern(rawBytes, crlfDelim, bodyStart);
+        var boundaryPrefixLen = 2;
+        if (nextBoundary < 0) {
+          nextBoundary = _findBytePattern(rawBytes, lfDelim, bodyStart);
+          boundaryPrefixLen = 1;
+        }
+        if (nextBoundary < 0) break;
+
+        final bodyEnd = nextBoundary;
+        if (headersText.contains('name="metadata"') || headersText.contains("name='metadata'")) {
+          final metaJson = jsonDecode(utf8.decode(rawBytes.sublist(bodyStart, bodyEnd), allowMalformed: true));
+          final mm = _asMap(metaJson);
+          final res = mm['result'];
+          if (res is Map) {
+            if (res['ok'] == false) {
+              final err = res['error'];
+              final code = (err is Map ? err['code']?.toString() : null) ?? 'dsh/rpc_error';
+              final msg = (err is Map ? err['message']?.toString() : err?.toString()) ?? 'readBytes failed';
+              throw GbridgeException(status: _mapCodeToStatus(code), code: code, message: msg);
+            }
+            metadataOk = res['ok'] == true;
+            final val = _asMap(res['value']);
+            if (val['bytesLength'] == 0) metadataZeroLen = true;
+          }
+        } else if (headersText.contains('name="bytes-0"') ||
+            headersText.contains("name='bytes-0'") ||
+            headersText.contains('name="bytes"')) {
+          binaryPart = Uint8List.fromList(rawBytes.sublist(bodyStart, bodyEnd));
+        }
+
+        pos = nextBoundary + boundaryPrefixLen + delim.length;
+      }
+      if (binaryPart != null) return binaryPart;
+      if (metadataOk && metadataZeroLen) return Uint8List(0);
+    }
+    return null;
+  }
+
   Future<Map<String, dynamic>> getWorkspaceFileTree(
     String workspaceId, {
     String? path,
     String? sessionId,
   }) async {
+    final scopeId = await _resolveSessionIdForWorkspace(workspaceId, sessionId);
+    if (scopeId == null || scopeId.isEmpty) {
+      return const {'v': 1, 'entries': <dynamic>[], 'files': <dynamic>[]};
+    }
+    final cleanPath = (path == null || path.trim().isEmpty) ? '.' : path.trim();
     final res = await rpc('workspaceFiles/list', {
-      'workspaceFileScopeId': (sessionId != null && sessionId.isNotEmpty) ? sessionId : workspaceId,
-      'path': path ?? '',
+      'workspaceFileScopeId': scopeId,
+      'path': cleanPath,
     });
     if (res is List) {
       return {'v': 1, 'entries': res, 'files': res};
@@ -1531,8 +1909,16 @@ class VanillaDshAdapter {
     int? limit,
     String? sessionId,
   }) async {
+    final scopeId = await _resolveSessionIdForWorkspace(workspaceId, sessionId);
+    if (scopeId == null || scopeId.isEmpty) {
+      throw const GbridgeException(
+        status: 400,
+        code: 'gbridge/validation_error',
+        message: 'A live session is required to read workspace files in direct mode',
+      );
+    }
     final res = await rpc('workspaceFiles/read', {
-      'workspaceFileScopeId': (sessionId != null && sessionId.isNotEmpty) ? sessionId : workspaceId,
+      'workspaceFileScopeId': scopeId,
       'path': path,
       'range': {
         'offset': offset ?? 1,
@@ -1547,25 +1933,32 @@ class VanillaDshAdapter {
     String path, {
     String? sessionId,
   }) async {
-    final scopeId = (sessionId != null && sessionId.isNotEmpty)
-        ? sessionId
-        : (workspaceId.isNotEmpty && !workspaceId.startsWith('/') ? workspaceId : null);
-    if (scopeId != null) {
+    final scopeId = await _resolveSessionIdForWorkspace(workspaceId, sessionId);
+    if (scopeId != null && scopeId.isNotEmpty) {
       try {
-        final raw = await rpc('workspaceFiles/readBytes', {
-          'workspaceFileScopeId': scopeId,
-          'path': path,
-          'options': const <String, dynamic>{},
-        });
-        if (raw is Uint8List) return raw;
-        if (raw is List) return Uint8List.fromList(raw.whereType<int>().toList(growable: false));
-        final m = _asMap(raw);
-        final data = m['data'] ?? m['bytes'] ?? m['base64'];
-        if (data is Uint8List) return data;
-        if (data is List) return Uint8List.fromList(data.whereType<int>().toList(growable: false));
-        if (data is String && data.isNotEmpty) {
-          return base64Decode(data);
-        }
+        final rawResp = await transport.requestBytes(
+          'POST',
+          '/api/workspaceFiles/readBytes',
+          bodyBytes: Uint8List.fromList(
+            utf8.encode(
+              jsonEncode({
+                'type': 'client-request',
+                'rpcId': 'gb-dir-${DateTime.now().microsecondsSinceEpoch}-${++_rpcSeq}',
+                'method': 'workspaceFiles/readBytes',
+                'payload': {
+                  'args': {
+                    'workspaceFileScopeId': scopeId,
+                    'path': path,
+                    'options': const <String, dynamic>{},
+                  },
+                },
+              }),
+            ),
+          ),
+          contentType: 'application/json',
+        );
+        final parsed = _parseTypertBinaryResponse(rawResp);
+        if (parsed != null) return parsed;
       } catch (_) {}
     }
     var resolvedPath = path;
@@ -1584,10 +1977,11 @@ class VanillaDshAdapter {
     final validScope = const {'uncommitted', 'unstaged', 'staged'}.contains(scope)
         ? scope!
         : 'uncommitted';
-    if (sessionId != null && sessionId.isNotEmpty) {
+    final resolvedSid = await _resolveSessionIdForWorkspace(workspaceId, sessionId);
+    if (resolvedSid != null && resolvedSid.isNotEmpty) {
       try {
         final diff = await rpc('forgePanel/localDiff', {
-          'sessionId': sessionId,
+          'sessionId': resolvedSid,
           'scope': {'kind': validScope},
         });
         final m = _asMap(diff);
@@ -1625,10 +2019,53 @@ class VanillaDshAdapter {
   // ---------------------------------------------------------------------------
   // Terminals
   // ---------------------------------------------------------------------------
+  Future<List<dynamic>> _listTerminalsForSession(String sid) async {
+    dynamic res;
+    try {
+      res = await rpc('terminal/list', {'agentId': sid});
+    } catch (err) {
+      if (!_isSchemaMismatchError(err)) return const <dynamic>[];
+      res = await rpc('terminal/list', {'sessionId': sid}).catchError((_) => const <dynamic>[]);
+    }
+    final list = _asList(res);
+    return [
+      for (final item in list)
+        if (item is Map)
+          () {
+            final m = _asMap(item);
+            final tid = (m['id'] ?? m['terminalId'] ?? '').toString();
+            if (tid.isNotEmpty) _terminalSessionMap[tid] = sid;
+            return <String, dynamic>{
+              ...m,
+              'agentId': m['agentId'] ?? sid,
+              'sessionId': m['sessionId'] ?? sid,
+            };
+          }(),
+    ];
+  }
+
   Future<Map<String, dynamic>> listTerminals({String? sessionId}) async {
-    if (sessionId == null || sessionId.isEmpty) return const {'v': 1, 'terminals': []};
-    final res = await rpc('terminal/list', {'sessionId': sessionId}).catchError((_) => const <dynamic>[]);
-    return {'v': 1, 'terminals': _asList(res)};
+    if (sessionId != null && sessionId.isNotEmpty && !sessionId.startsWith('pending-session-')) {
+      final items = await _listTerminalsForSession(sessionId);
+      return {'v': 1, 'terminals': items};
+    }
+    final sessions = await listSessions().catchError((_) => const <SessionSummary>[]);
+    if (sessions.isEmpty) return const {'v': 1, 'terminals': []};
+    final probeIds = sessions.take(6).map((s) => s.id).where((id) => id.isNotEmpty).toList(growable: false);
+    final batches = await Future.wait(probeIds.map(_listTerminalsForSession));
+    final seen = <String>{};
+    final merged = <Map<String, dynamic>>[];
+    for (final batch in batches) {
+      for (final item in batch) {
+        if (item is Map<String, dynamic>) {
+          final tid = (item['id'] ?? item['terminalId'] ?? '').toString();
+          if (tid.isEmpty || seen.add(tid)) {
+            merged.add(item);
+          }
+        }
+      }
+    }
+    return {'v': 1, 'terminals': merged};
   }
 
   Future<Map<String, dynamic>> createTerminal({
@@ -1638,11 +2075,7 @@ class VanillaDshAdapter {
     int? cols,
     int? rows,
   }) async {
-    String? agentId = (sessionId != null && sessionId.isNotEmpty) ? sessionId : null;
-    if (agentId == null) {
-      final sessions = await listSessions().catchError((_) => const <SessionSummary>[]);
-      if (sessions.isNotEmpty) agentId = sessions.first.id;
-    }
+    final agentId = await _resolveFallbackSessionId(sessionId);
     if (agentId == null || agentId.isEmpty) {
       throw const GbridgeException(
         status: 400,
@@ -1661,21 +2094,27 @@ class VanillaDshAdapter {
       },
     });
     final m = _asMap(res);
+    final finalId = (m['id'] ?? id).toString();
+    _terminalSessionMap[finalId] = agentId;
     return {
       'v': 1,
       'terminal': {
         ...m,
-        'id': m['id'] ?? id,
+        'id': finalId,
         'agentId': agentId,
         'sessionId': agentId,
       },
-      'id': m['id'] ?? id,
+      'id': finalId,
     };
   }
 
   Future<Map<String, dynamic>> closeTerminal(String terminalId, {String? sessionId}) async {
+    final agentId = (sessionId != null && sessionId.isNotEmpty && !sessionId.startsWith('pending-session-'))
+        ? sessionId
+        : (_terminalSessionMap[terminalId] ?? await _resolveFallbackSessionId(null));
+    _terminalSessionMap.remove(terminalId);
     await rpc('terminal/close', {
-      if (sessionId != null && sessionId.isNotEmpty) 'agentId': sessionId,
+      if (agentId != null && agentId.isNotEmpty) 'agentId': agentId,
       'id': terminalId,
     });
     return const {'v': 1, 'ok': true};
@@ -1689,28 +2128,26 @@ class VanillaDshAdapter {
     int? rows,
     bool? retain,
   }) async {
-    final hasSid = sessionId != null && sessionId.isNotEmpty;
-    if (title != null && title.isNotEmpty) {
+    final agentId = (sessionId != null && sessionId.isNotEmpty && !sessionId.startsWith('pending-session-'))
+        ? sessionId
+        : (_terminalSessionMap[terminalId] ?? await _resolveFallbackSessionId(null));
+    if (title != null && title.isNotEmpty && agentId != null && agentId.isNotEmpty) {
       await rpc('terminal/rename', {
-        if (hasSid) 'agentId': sessionId,
+        'agentId': agentId,
         'id': terminalId,
         'title': title,
       }).catchError((_) => null);
     }
     if (cols != null && rows != null && cols > 0 && rows > 0) {
-      await rpc('terminal/resize', {
-        if (hasSid) 'agentId': sessionId,
-        'id': terminalId,
-        'cols': cols,
-        'rows': rows,
-      }).catchError((_) => null);
+      mux.sendTerminalResize(terminalId, cols, rows);
     }
     return const {'v': 1, 'ok': true};
   }
 
   Future<Map<String, dynamic>> listTerminalShells({String? sessionId}) async {
-    if (sessionId == null || sessionId.isEmpty) return const {'v': 1, 'shells': []};
-    final res = await rpc('terminal/shells', {'agentId': sessionId}).catchError((_) => const <dynamic>[]);
+    final agentId = await _resolveFallbackSessionId(sessionId);
+    if (agentId == null || agentId.isEmpty) return const {'v': 1, 'shells': []};
+    final res = await rpc('terminal/shells', {'agentId': agentId}).catchError((_) => const <dynamic>[]);
     return {'v': 1, 'shells': _asList(res)};
   }
 
@@ -1736,8 +2173,18 @@ class VanillaDshAdapter {
   }
 
   Future<Map<String, dynamic>> selectModel(String sessionId, Map<String, dynamic> body) async {
+    final src = body['request'] is Map ? _asMap(body['request']) : body;
+    final provider = (src['provider'] ?? src['providerId'] ?? '').toString().trim();
+    final model = (src['model'] ?? src['modelId'] ?? '').toString().trim();
+    final rawEffort = src['reasoningEffort'];
+    final effort = rawEffort is String ? rawEffort.trim() : '';
     final res = await rpc('session/selectModel', {
-      'request': {'sessionId': sessionId, ...body},
+      'request': {
+        'sessionId': sessionId,
+        'provider': provider,
+        'model': model,
+        if (effort.isNotEmpty) 'reasoningEffort': effort,
+      },
     });
     return {'v': 1, 'result': res};
   }
@@ -1760,12 +2207,11 @@ class VanillaDshAdapter {
 
   Future<Map<String, dynamic>> discoverProviderModels(Map<String, dynamic> body) async {
     final settingsNs = (body['settingsNs'] ?? body['ns'] ?? 'llm-pi-ai').toString();
-    final req = body['request'] is Map
-        ? _asMap(body['request'])
-        : <String, dynamic>{
-            for (final k in const ['provider', 'baseURL', 'api', 'apiKey', 'apiKeyEnv'])
-              if (body[k] != null && body[k].toString().isNotEmpty) k: body[k],
-          };
+    final src = body['request'] is Map ? _asMap(body['request']) : body;
+    final req = <String, dynamic>{
+      for (final k in const ['provider', 'baseURL', 'api', 'apiKey'])
+        if (src[k] != null && src[k].toString().isNotEmpty) k: src[k],
+    };
     final res = await rpc('llm/discoverModels', {
       'settingsNs': settingsNs,
       'request': req,
@@ -2307,11 +2753,15 @@ class VanillaDshAdapter {
     String language = 'zh-CN',
     bool refresh = false,
   }) async {
-    final res = await rpc('pluginManager/readBundleDetail', {
-      'name': name,
-      'language': language,
-      if (refresh) 'options': {'refresh': true},
-    }).catchError((_) => const <String, dynamic>{'status': 'none'});
+    final cacheKey = 'pluginManager/readBundleDetail:$name:$language';
+    if (refresh) _invalidateCacheKey(cacheKey);
+    final res = await _cachedRead<dynamic>(
+      cacheKey,
+      () => rpc('pluginManager/readBundleDetail', {
+        'name': name,
+        'language': language,
+      }),
+    ).catchError((_) => const <String, dynamic>{'status': 'none'});
     return {'v': 1, 'name': name, 'detail': res};
   }
 
@@ -2395,14 +2845,38 @@ class VanillaDshAdapter {
     if (url.isEmpty || name.isEmpty) {
       return {'v': 1, 'name': name, 'detail': const {'status': 'none'}};
     }
-    final entry = await rpc('pluginMarket/entry', {'url': url, 'name': name}).catchError((_) => null);
+    var version = body['version']?.toString().trim() ?? '';
+    Map<String, dynamic>? entry;
+    try {
+      final searched = await searchPluginMarket({'url': url, 'q': name, 'limit': 10});
+      final resMap = _asMap(searched['result']);
+      final items = _asList(resMap['entries'] ?? resMap['items'] ?? searched['result']);
+      for (final raw in items) {
+        if (raw is! Map) continue;
+        final m = _asMap(raw);
+        if ((m['name'] ?? '').toString().trim() == name) {
+          entry = m;
+          if (version.isEmpty) {
+            version = (m['version'] ?? m['latestVersion'] ?? '').toString().trim();
+          }
+          break;
+        }
+      }
+    } catch (_) {}
+    if (version.isEmpty) {
+      return {
+        'v': 1,
+        'url': url,
+        'name': name,
+        'entry': entry,
+        'detail': const {'status': 'none'},
+      };
+    }
     final detail = await rpc('pluginMarket/readEntryDetail', {
       'url': url,
       'name': name,
-      if (body['version'] != null && body['version'].toString().trim().isNotEmpty)
-        'version': body['version'].toString().trim(),
+      'version': version,
       'language': (body['language'] ?? 'zh-CN').toString(),
-      if (body['refresh'] == true) 'options': {'refresh': true},
     }).catchError((_) => const <String, dynamic>{'status': 'none'});
     return {'v': 1, 'url': url, 'name': name, 'entry': entry, 'detail': detail};
   }
@@ -2426,23 +2900,69 @@ class VanillaDshAdapter {
     return {'v': 1, 'providers': res};
   }
 
-  Future<Map<String, dynamic>> listJobs({String? sessionId}) async {
+  Future<List<Map<String, dynamic>>> _listJobsForSession(String sid) async {
     try {
       final res = await mux.readFirstStreamItem('job/list', {
-        'request': {if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId},
+        'request': {'sessionId': sid},
       });
       final m = _asMap(res);
-      return {'v': 1, 'jobs': _asList(m['jobs'] ?? m['items'] ?? res)};
+      final rawList = _asList(m['jobs'] ?? m['items'] ?? res);
+      return [
+        for (final item in rawList)
+          if (item is Map)
+            () {
+              final jm = _asMap(item);
+              final jid = (jm['jobId'] ?? jm['id'] ?? '').toString();
+              if (jid.isNotEmpty) _jobSessionMap[jid] = sid;
+              return <String, dynamic>{
+                ...jm,
+                'sessionId': jm['sessionId'] ?? sid,
+              };
+            }(),
+      ];
     } catch (_) {
-      return const {'v': 1, 'jobs': []};
+      return const <Map<String, dynamic>>[];
     }
   }
 
+  Future<Map<String, dynamic>> listJobs({String? sessionId}) async {
+    if (sessionId != null && sessionId.isNotEmpty && !sessionId.startsWith('pending-session-')) {
+      final jobs = await _listJobsForSession(sessionId);
+      return {'v': 1, 'jobs': jobs};
+    }
+    final sessions = await listSessions().catchError((_) => const <SessionSummary>[]);
+    if (sessions.isEmpty) return const {'v': 1, 'jobs': []};
+    final runningFirst = <SessionSummary>[
+      ...sessions.where((s) => s.running),
+      ...sessions.where((s) => !s.running),
+    ];
+    final probeIds = runningFirst
+        .take(6)
+        .map((s) => s.id)
+        .where((id) => id.isNotEmpty)
+        .toList(growable: false);
+    final batches = await Future.wait(probeIds.map(_listJobsForSession));
+    final seen = <String>{};
+    final merged = <Map<String, dynamic>>[];
+    for (final batch in batches) {
+      for (final jm in batch) {
+        final jid = (jm['jobId'] ?? jm['id'] ?? '').toString();
+        if (jid.isEmpty || seen.add(jid)) {
+          merged.add(jm);
+        }
+      }
+    }
+    return {'v': 1, 'jobs': merged};
+  }
+
   Future<Map<String, dynamic>> killJob(String jobId, {String? sessionId}) async {
+    final resolvedSid = (sessionId != null && sessionId.isNotEmpty && !sessionId.startsWith('pending-session-'))
+        ? sessionId
+        : (_jobSessionMap[jobId] ?? await _resolveFallbackSessionId(null));
     final res = await rpc('job/kill', {
       'request': {
         'jobId': jobId,
-        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+        if (resolvedSid != null && resolvedSid.isNotEmpty) 'sessionId': resolvedSid,
       },
     });
     return {'v': 1, 'result': res};
@@ -2606,6 +3126,7 @@ class VanillaDshAdapter {
     String? parentSessionId,
     String delivery = 'steer',
   }) async {
+    final safeDelivery = delivery == 'next_turn' || delivery == 'queue' ? 'next_turn' : 'steer';
     final res = await rpc('subagents/prompt', {
       'request': {
         'requestId': 'gb-sub-${DateTime.now().microsecondsSinceEpoch}',
@@ -2613,14 +3134,21 @@ class VanillaDshAdapter {
         'content': [
           {'type': 'text', 'text': text},
         ],
-        'delivery': delivery,
-        if (parentSessionId != null) 'parentSessionId': parentSessionId,
+        'delivery': safeDelivery,
       },
     });
     return {'v': 1, 'result': res};
   }
 
   Future<Map<String, dynamic>> interruptSubagent(String subagentId, {String? parentSessionId}) async {
+    try {
+      final res = await rpc('subagents/interruptByUser', {
+        'childSessionId': subagentId,
+      });
+      return {'v': 1, 'result': res};
+    } catch (err) {
+      if (!_isSchemaMismatchError(err)) rethrow;
+    }
     if (parentSessionId != null && parentSessionId.isNotEmpty) {
       try {
         final res = await rpc('subagents/interruptByParent', {
@@ -2649,17 +3177,47 @@ class VanillaDshAdapter {
 
   Future<Map<String, dynamic>> dynamicCordisAction(String id, String action, {String? agentId}) async {
     final normalized = action.trim().toLowerCase();
+    if (normalized == 'run' || normalized == 'start') {
+      String? resolvedAgentId = agentId;
+      String? packageId;
+      var mode = 'run';
+      final inv = await listDynamicCordis();
+      for (final raw in _asList(inv['inventory'])) {
+        if (raw is! Map) continue;
+        final item = _asMap(raw);
+        final pid = (item['pluginId'] ?? item['id'] ?? '').toString();
+        if (pid == id) {
+          resolvedAgentId ??= (item['agentId'] ?? item['sessionId'])?.toString();
+          packageId = (item['packageId'] ?? item['latestPackageId'])?.toString();
+          if (item['mode']?.toString() == 'update') mode = 'update';
+          break;
+        }
+      }
+      resolvedAgentId ??= await _resolveFallbackSessionId(null);
+      final res = await rpc('dynamicCordisRunner/runHostHalf', {
+        'agentId': resolvedAgentId ?? '',
+        'pluginId': id,
+        'packageId': packageId ?? id,
+        'mode': mode,
+        'requestId': null,
+        'approveFutureVersions': false,
+      });
+      return {'v': 1, 'result': res};
+    }
     final ep = switch (normalized) {
       'stop' => 'dynamicCordisRunner/stopFromPanel',
       'undefine' => 'dynamicCordisRunner/undefineFromPanel',
-      'run' || 'start' => 'dynamicCordisRunner/runHostHalf',
       _ => throw GbridgeException(
           status: 400,
           code: 'gbridge/validation_error',
           message: 'Unsupported dynamic Cordis action "$action"',
         ),
     };
-    final res = await rpc(ep, {'pluginId': id, if (agentId != null) 'agentId': agentId});
+    final resolvedAgentId = agentId ?? await _resolveFallbackSessionId(null);
+    final res = await rpc(ep, {
+      'pluginId': id,
+      if (resolvedAgentId != null && resolvedAgentId.isNotEmpty) 'agentId': resolvedAgentId,
+    });
     return {'v': 1, 'result': res};
   }
 
@@ -2691,13 +3249,14 @@ class VanillaDshAdapter {
   }
 
   Future<Map<String, dynamic>> transcribeSpeech(Map<String, dynamic> body) async {
-    final req = body['request'] is Map
-        ? _asMap(body['request'])
-        : <String, dynamic>{
-            'audioBase64': (body['audioBase64'] ?? body['audio'] ?? body['data'] ?? '').toString(),
-            if (body['language'] != null) 'language': body['language'].toString(),
-            if (body['mimeType'] != null) 'mimeType': body['mimeType'].toString(),
-          };
+    final src = body['request'] is Map ? _asMap(body['request']) : body;
+    final req = <String, dynamic>{
+      'audioBase64': (src['audioBase64'] ?? src['audio'] ?? src['data'] ?? '').toString(),
+      if (src['providerId'] != null && src['providerId'].toString().trim().isNotEmpty)
+        'providerId': src['providerId'].toString().trim(),
+      if (src['language'] != null && src['language'].toString().trim().isNotEmpty)
+        'language': src['language'].toString().trim(),
+    };
     final result = await rpc('speech/transcribe', {'request': req});
     return {'v': 1, 'result': result};
   }
@@ -2762,43 +3321,95 @@ class VanillaDshAdapter {
     int? width,
     int? height,
   }) async {
-    var attachmentObj = <String, dynamic>{
+    const allowedImageMimes = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'};
+    var normMime = (mediaType ?? '').split(';').first.trim().toLowerCase();
+    if (normMime == 'image/jpg') normMime = 'image/jpeg';
+
+    var rawFound = <String, dynamic>{
       'attachmentId': attachmentId,
-      if (mediaType != null && mediaType.isNotEmpty) 'mediaType': mediaType,
+      if (normMime.isNotEmpty) 'mediaType': normMime,
       if (bytes != null && bytes > 0) 'bytes': bytes,
       if (width != null && width > 0) 'width': width,
       if (height != null && height > 0) 'height': height,
     };
-    if (sessionId != null && sessionId.isNotEmpty && (bytes == null || bytes <= 0)) {
+
+    final resolvedSid = (sessionId != null && sessionId.isNotEmpty && !sessionId.startsWith('pending-session-'))
+        ? sessionId
+        : await _resolveFallbackSessionId(null);
+
+    final needsLookup = bytes == null ||
+        bytes <= 0 ||
+        width == null ||
+        width <= 0 ||
+        height == null ||
+        height <= 0 ||
+        !allowedImageMimes.contains(normMime);
+
+    if (resolvedSid != null && resolvedSid.isNotEmpty && needsLookup) {
       try {
         final page = await rpc('session/page', {
           'request': {
-            'address': {'kind': 'session', 'sessionId': sessionId},
-            'maxMessages': 120,
+            'address': {'kind': 'session', 'sessionId': resolvedSid},
+            'maxMessages': 240,
           },
         });
         final records = page is List ? page : _asList(_asMap(page)['records'] ?? _asMap(page)['events']);
+        var matched = false;
         for (final raw in records) {
+          if (matched) break;
           final rec = _asMap(raw);
           final ev = rec['type'] == 'event' && rec['event'] is Map ? _asMap(rec['event']) : rec;
           final data = _asMap(ev['data']);
-          final content = data['content'] ?? _asMap(data['message'])['content'] ?? ev['content'];
-          if (content is! List) continue;
-          for (final p in content) {
-            final pm = _asMap(p);
-            final att = pm['attachment'] is Map ? _asMap(pm['attachment']) : (pm['attachmentId'] != null ? pm : null);
-            if (att != null && att['attachmentId']?.toString() == attachmentId) {
-              attachmentObj = {...attachmentObj, ...att};
-              break;
+          final candidateLists = <Object?>[
+            data['content'],
+            _asMap(data['message'])['content'],
+            ev['content'],
+            data['output'],
+            _asMap(data['result'])['content'],
+            data['result'],
+          ];
+          for (final parts in candidateLists) {
+            if (parts is! List) continue;
+            for (final p in parts) {
+              final pm = _asMap(p);
+              final att = pm['attachment'] is Map
+                  ? _asMap(pm['attachment'])
+                  : (pm['attachmentId'] != null ? pm : null);
+              if (att != null && att['attachmentId']?.toString() == attachmentId) {
+                rawFound = {...rawFound, ...att};
+                matched = true;
+                break;
+              }
             }
+            if (matched) break;
           }
         }
       } catch (_) {}
     }
+
+    var finalMime = (rawFound['mediaType'] ?? normMime).toString().toLowerCase();
+    if (finalMime == 'image/jpg') finalMime = 'image/jpeg';
+    if (!allowedImageMimes.contains(finalMime)) finalMime = 'image/png';
+    final rawBytesNum = rawFound['bytes'];
+    final rawWidthNum = rawFound['width'];
+    final rawHeightNum = rawFound['height'];
+    final cleanAttachment = <String, dynamic>{
+      'attachmentId': (rawFound['attachmentId'] ?? attachmentId).toString(),
+      'mediaType': finalMime,
+      'bytes': (rawBytesNum is num && rawBytesNum > 0) ? rawBytesNum.toInt() : 1,
+      'width': (rawWidthNum is num && rawWidthNum > 0) ? rawWidthNum.toInt() : 1,
+      'height': (rawHeightNum is num && rawHeightNum > 0) ? rawHeightNum.toInt() : 1,
+      if (rawFound['name'] is String && (rawFound['name'] as String).isNotEmpty)
+        'name': rawFound['name'],
+    };
+    final effectiveSid = (resolvedSid != null && resolvedSid.isNotEmpty)
+        ? resolvedSid
+        : 'session-00000000-0000-4000-8000-000000000000';
+
     final res = await rpc('session/attachment', {
       'request': {
-        if (sessionId != null) 'sessionId': sessionId,
-        'attachment': attachmentObj,
+        'sessionId': effectiveSid,
+        'attachment': cleanAttachment,
       },
     });
     final m = _asMap(res);

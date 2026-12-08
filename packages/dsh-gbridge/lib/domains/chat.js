@@ -24,6 +24,7 @@ import {
   extractQueueFromInboxProjection,
   readLiveSessionQueue,
 } from '../inbox-queue.js';
+import { isEphemeralScratchPath } from '../ephemeral-sessions.js';
 import { logSuppressed } from '../diagnostics.js';
 
 let _presetManagerPromise = null;
@@ -261,8 +262,10 @@ function sanitizeSessionTitle(rawTitle, cwd) {
   return str.length > 72 ? `${str.slice(0, 71)}…` : str;
 }
 
-export function buildSessionsListData({ rawSessions = [], wsSnap = null, workspaceId = null, includeArchived = false } = {}) {
+export function buildSessionsListData({ rawSessions = [], wsSnap = null, workspaceId = null, includeArchived = false, ephemeralSessions = null } = {}) {
   const safeSnap = wsSnap ?? { workspaces: [], archivedSessionIds: [], pinnedSessionIds: [] };
+  const visibleRaw = (ephemeralSessions ? ephemeralSessions.filterRawSessions(rawSessions) : rawSessions)
+    .filter((s) => !isEphemeralScratchPath(s?.cwd ?? s?.projections?.values?.workingDirectory ?? s?.projections?.workingDirectory ?? ''));
   const sessionToWs = new Map();
   for (const w of safeSnap.workspaces ?? []) {
     if (!w.workspaceId) continue;
@@ -273,7 +276,7 @@ export function buildSessionsListData({ rawSessions = [], wsSnap = null, workspa
   const archivedSet = new Set(safeSnap.archivedSessionIds ?? []);
   const pinnedSet = new Set(safeSnap.pinnedSessionIds ?? []);
 
-  let sessions = rawSessions.map((s) => {
+  let sessions = visibleRaw.map((s) => {
     if (!s || typeof s !== 'object') return s;
     const sid = String(s.sessionId ?? s.id ?? '');
     const membership = sessionToWs.get(sid);
@@ -332,14 +335,14 @@ async function drainPendingUserQueue(ctx, gateway, sessionId, peer) {
   return { removedCount, queue: remaining };
 }
 
-export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, normalizer, waitForLegacyImageRepair }) {
+export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, normalizer, ephemeralSessions = null, waitForLegacyImageRepair }) {
   // ---------------- Sessions ----------------
   router.get('/sessions', async (_req, res, { searchParams, peer }) => {
-    const args = {};
-    if (searchParams.get('workspaceId')) args.workspaceId = searchParams.get('workspaceId');
-    if (searchParams.get('includeArchived') === 'true') args.includeArchived = true;
+    // DSH 0.2.2-rc.5 `session/list` strictCodec accepts ONLY `{ cursor?: string }` — never pass
+    // `workspaceId` or `includeArchived` (which throw `400 gateway/arguments-invalid`).
+    // `buildSessionsListData` filters both cleanly in memory!
     const [raw, wsSnap] = await Promise.all([
-      gateway.call('session/list', args, { peer }),
+      gateway.call('session/list', {}, { peer }),
       readWorkspaceRegistrySnapshot(ctx, gateway, peer).catch(() => ({
         workspaces: [],
         archivedSessionIds: [],
@@ -354,36 +357,44 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       wsSnap,
       workspaceId: searchParams.get('workspaceId') || null,
       includeArchived: searchParams.get('includeArchived') === 'true',
+      ephemeralSessions,
     });
     sendJson(res, 200, { v: 1, sessions });
   }, { domain: 'chat' });
 
   router.post('/sessions', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
+    const isEphemeral = body.ephemeral === true;
     const createArgs = {};
 
     // DSH 0.2.x `session/create` accepts EITHER `workspaceId` OR `cwd`, NEVER both!
-    // Always prefer an explicit DSH `workspaceId` (auto-ensuring a real Workspace for `cwd`)
-    // so new sessions immediately appear grouped in BOTH GrassBag AND Official DSH WebUI (never "未分组")!
+    // Ephemeral sessions ALWAYS run inside a dedicated isolated `0o700` scratch directory and
+    // NEVER register with `workspaceRegistry` so zero project files or history leak onto disk.
     let resolvedWorkspaceId = null;
-    if (typeof body.workspaceId === 'string' && body.workspaceId.trim() && !body.workspaceId.startsWith('/')) {
-      resolvedWorkspaceId = body.workspaceId.trim();
+    let ephemeralAlloc = null;
+    if (isEphemeral && ephemeralSessions) {
+      ephemeralAlloc = ephemeralSessions.allocateScratchDir();
+      createArgs.cwd = ephemeralAlloc.workDir;
     } else {
-      const targetDir = (typeof body.cwd === 'string' && body.cwd.trim())
-        ? body.cwd.trim()
-        : (typeof body.workspaceId === 'string' && body.workspaceId.startsWith('/') ? body.workspaceId.trim() : '');
-      if (targetDir && body.autoCreateWorkspace !== false) {
-        const ws = await ensureExplicitWorkspaceForPath(ctx, gateway, targetDir, { peer }).catch(() => null);
-        if (ws?.workspaceId) {
-          resolvedWorkspaceId = ws.workspaceId;
+      if (typeof body.workspaceId === 'string' && body.workspaceId.trim() && !body.workspaceId.startsWith('/')) {
+        resolvedWorkspaceId = body.workspaceId.trim();
+      } else {
+        const targetDir = (typeof body.cwd === 'string' && body.cwd.trim())
+          ? body.cwd.trim()
+          : (typeof body.workspaceId === 'string' && body.workspaceId.startsWith('/') ? body.workspaceId.trim() : '');
+        if (targetDir && body.autoCreateWorkspace !== false) {
+          const ws = await ensureExplicitWorkspaceForPath(ctx, gateway, targetDir, { peer }).catch(() => null);
+          if (ws?.workspaceId) {
+            resolvedWorkspaceId = ws.workspaceId;
+          }
         }
       }
-    }
 
-    if (resolvedWorkspaceId) {
-      createArgs.workspaceId = resolvedWorkspaceId;
-    } else if (typeof body.cwd === 'string' && body.cwd.trim()) {
-      createArgs.cwd = body.cwd.trim();
+      if (resolvedWorkspaceId) {
+        createArgs.workspaceId = resolvedWorkspaceId;
+      } else if (typeof body.cwd === 'string' && body.cwd.trim()) {
+        createArgs.cwd = body.cwd.trim();
+      }
     }
     if (typeof body.sessionId === 'string' && body.sessionId) createArgs.sessionId = body.sessionId;
     const rawPreset = body.agentPreset ?? body.presetId;
@@ -426,47 +437,67 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
 
     let attemptArgs = { ...createArgs };
     let created;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        created = await gateway.call('session/create', attemptArgs, { peer });
-        break;
-      } catch (err) {
-        if (attempt < 2 && (attemptArgs.workspaceId || attemptArgs.cwd) && isWorkspaceCreateError(err)) {
-          warnings.push({
-            step: 'workspace',
-            message: String(err?.message || err || 'workspace unavailable; fell back to host default workspace'),
-          });
-          const nextArgs = { ...attemptArgs };
-          delete nextArgs.workspaceId;
-          delete nextArgs.cwd;
-          resolvedWorkspaceId = null;
-          attemptArgs = nextArgs;
-          continue;
-        }
-        if (attempt < 2 && isPresetCreateError(err)) {
-          const failedPreset = attemptArgs.agentPreset || '';
-          const fallbackPreset = await resolveFallbackLivePreset(failedPreset);
-          warnings.push({
-            step: 'preset',
-            message: String(err?.message || err || 'agent preset unavailable; fell back to live preset'),
-            ...(fallbackPreset ? { fallback: fallbackPreset } : {}),
-          });
-          const nextArgs = { ...attemptArgs };
-          if (fallbackPreset && fallbackPreset !== failedPreset) {
-            nextArgs.agentPreset = fallbackPreset;
-          } else {
-            delete nextArgs.agentPreset;
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          created = await gateway.call('session/create', attemptArgs, { peer });
+          break;
+        } catch (err) {
+          if (!isEphemeral && attempt < 2 && (attemptArgs.workspaceId || attemptArgs.cwd) && isWorkspaceCreateError(err)) {
+            warnings.push({
+              step: 'workspace',
+              message: String(err?.message || err || 'workspace unavailable; fell back to host default workspace'),
+            });
+            const nextArgs = { ...attemptArgs };
+            delete nextArgs.workspaceId;
+            delete nextArgs.cwd;
+            resolvedWorkspaceId = null;
+            attemptArgs = nextArgs;
+            continue;
           }
-          attemptArgs = nextArgs;
-          continue;
+          if (attempt < 2 && isPresetCreateError(err)) {
+            const failedPreset = attemptArgs.agentPreset || '';
+            const fallbackPreset = await resolveFallbackLivePreset(failedPreset);
+            warnings.push({
+              step: 'preset',
+              message: String(err?.message || err || 'agent preset unavailable; fell back to live preset'),
+              ...(fallbackPreset ? { fallback: fallbackPreset } : {}),
+            });
+            const nextArgs = { ...attemptArgs };
+            if (fallbackPreset && fallbackPreset !== failedPreset) {
+              nextArgs.agentPreset = fallbackPreset;
+            } else {
+              delete nextArgs.agentPreset;
+            }
+            attemptArgs = nextArgs;
+            continue;
+          }
+          throw err;
         }
-        throw err;
       }
+    } catch (createErr) {
+      if (ephemeralAlloc && ephemeralSessions) {
+        ephemeralSessions.abortPendingAllocation(ephemeralAlloc);
+      }
+      throw createErr;
     }
     const createdId = created?.sessionId ?? created?.id;
+    if (isEphemeral && ephemeralAlloc && ephemeralSessions) {
+      if (createdId) {
+        ephemeralSessions.registerSession(createdId, ephemeralAlloc, {
+          ctx,
+          gateway,
+          hub,
+          normalizer,
+          drainPendingUserQueue,
+        });
+      } else {
+        ephemeralSessions.abortPendingAllocation(ephemeralAlloc);
+      }
+    }
     if (createdId) {
       const postOps = [];
-      if (typeof body.title === 'string' && body.title.trim() && gateway.has('session/rename')) {
+      if (!isEphemeral && typeof body.title === 'string' && body.title.trim() && gateway.has('session/rename')) {
         postOps.push(
           gateway.call('session/rename', { sessionId: createdId, title: body.title.trim() }, { peer }).catch((err) => {
             warnings.push({ step: 'title', message: String(err?.message || err || 'rename failed') });
@@ -573,6 +604,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       session: {
         ...(created && typeof created === 'object' ? created : { sessionId: createdId }),
         ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+        ...(ephemeralAlloc ? { cwd: ephemeralAlloc.workDir, ephemeral: true } : (isEphemeral ? { ephemeral: true } : {})),
         ...(warnings.length > 0 ? { setupWarnings: warnings } : {}),
       },
       ...(warnings.length > 0 ? { warnings } : {}),
@@ -589,10 +621,16 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     }
     if (gateway.has('session/search')) {
       try {
-        const result = await gateway.call('session/search', { query: q, limit }, { peer });
-        const items = Array.isArray(result)
+        // DSH 0.2.2-rc.5 `session/search` strictCodec accepts ONLY `{ request: { query: string } }`.
+        const result = await gateway.call('session/search', { query: q }, { peer });
+        const rawItems = Array.isArray(result)
           ? result
           : (result?.items ?? result?.results ?? []);
+        const items = rawItems.filter((it) => {
+          const sid = it?.sessionId ?? it?.id ?? '';
+          const cwd = it?.cwd ?? it?.workingDirectory ?? '';
+          return !(ephemeralSessions?.isEphemeralSession(sid, cwd) || isEphemeralScratchPath(cwd));
+        });
         sendJson(res, 200, { v: 1, results: items.slice(0, limit) });
         return;
       } catch {
@@ -600,9 +638,11 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       }
     }
     const raw = await gateway.call('session/list', {}, { peer }).catch(() => []);
-    const list = Array.isArray(raw)
+    const rawList = Array.isArray(raw)
       ? raw
       : (Array.isArray(raw?.items) ? raw.items : (Array.isArray(raw?.sessions) ? raw.sessions : []));
+    const list = (ephemeralSessions ? ephemeralSessions.filterRawSessions(rawList) : rawList)
+      .filter((s) => !isEphemeralScratchPath(s?.cwd ?? s?.projections?.values?.workingDirectory ?? ''));
     const needle = q.toLowerCase();
     const results = list
       .map((s) => {
@@ -629,6 +669,10 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
 
   router.patch('/sessions/:id', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req);
+    if (ephemeralSessions?.isEphemeralSession(params.id)) {
+      sendJson(res, 200, { v: 1, sessionId: params.id, ephemeral: true, results: {} });
+      return;
+    }
     const results = {};
     const ops = [];
     if (typeof body.title === 'string') {
@@ -658,12 +702,13 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.round(rawLimit))) : 40;
     const before = searchParams.get('before') || undefined;
     const isModernPage = usesAddressEnvelope(gateway, 'session/page');
+    const beforeNum = before !== undefined ? Number(before) : NaN;
     const args = isModernPage
       ? {
           address: { kind: 'session', sessionId: params.id },
           maxMessages: limit,
-          ...(before
-            ? (Number.isFinite(Number(before)) ? { beforeSeq: Number(before) } : { cursor: before })
+          ...(Number.isFinite(beforeNum) && beforeNum > 0
+            ? { beforeSeq: Math.trunc(beforeNum) }
             : {}),
         }
       : { sessionId: params.id, limit, ...(before ? { before } : {}) };
@@ -715,7 +760,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       const rawBefore = searchParams.get('beforeSeq') || searchParams.get('cursor');
       const beforeNum = rawBefore ? Number(rawBefore) : NaN;
       const cursorOpt = Number.isFinite(beforeNum) && beforeNum > 0
-        ? (isModernPage ? { cursor: String(Math.trunc(beforeNum) + 5) } : { beforeSeq: Math.trunc(beforeNum) + 5 })
+        ? { beforeSeq: Math.trunc(beforeNum) + 5 }
         : {};
       const args = isModernPage
         ? { address: { kind: 'session', sessionId: params.id }, maxMessages: 240, ...cursorOpt }
@@ -756,8 +801,34 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     }
     let promptArgs;
     if (usesContentPromptEnvelope(gateway)) {
+      const allowedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+      const sanitizePromptPart = (part) => {
+        if (!part || typeof part !== 'object') return null;
+        if (part.type === 'text' && typeof part.text === 'string') {
+          return { type: 'text', text: part.text };
+        }
+        if (part.type === 'file' && typeof part.receiptId === 'string' && part.receiptId) {
+          return { type: 'file', receiptId: part.receiptId };
+        }
+        if (part.type === 'image') {
+          let mt = String(part.mediaType || part.mimeType || '').toLowerCase();
+          if (mt === 'image/jpg') mt = 'image/jpeg';
+          if (allowedImageMimes.has(mt) && typeof part.data === 'string' && part.data.length > 0) {
+            return {
+              type: 'image',
+              mediaType: mt,
+              data: part.data,
+              ...(typeof part.name === 'string' && part.name ? { name: part.name } : {}),
+            };
+          }
+          if (typeof part.receiptId === 'string' && part.receiptId) {
+            return { type: 'file', receiptId: part.receiptId };
+          }
+        }
+        return null;
+      };
       const content = Array.isArray(body.content)
-        ? [...body.content]
+        ? body.content.map(sanitizePromptPart).filter(Boolean)
         : [
             ...(body.text !== undefined && String(body.text).trim().length > 0
               ? [{ type: 'text', text: String(body.text) }]
@@ -837,6 +908,22 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
         ...(mode === 'steer' || mode === 'queue' ? { delivery: mode } : {}),
       };
     }
+    if (ephemeralSessions?.isEphemeralSession(params.id)) {
+      if (Array.isArray(body.content)) {
+        for (const p of body.content) {
+          if (p && p.type === 'image' && typeof p.data === 'string' && p.data.length > 0) {
+            ephemeralSessions.trackAttachmentBase64(params.id, p.data);
+          }
+        }
+      }
+      if (Array.isArray(body.attachments)) {
+        for (const att of body.attachments) {
+          if (att && typeof att.data === 'string' && att.data.length > 0) {
+            ephemeralSessions.trackAttachmentBase64(params.id, att.data);
+          }
+        }
+      }
+    }
     const result = await gateway.call('session/prompt', promptArgs, { peer });
     const wantQueueLookup = mode === 'steer' || mode === 'queue' || mode === 'interrupt';
     const queue = wantQueueLookup
@@ -868,28 +955,48 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       });
       return;
     }
-    let action = body.action;
-    if (typeof action === 'string') {
-      if (action === 'edit') {
-        action = {
+    const srcReq = body.request && typeof body.request === 'object' ? body.request : body;
+    let rawAction = srcReq.action ?? body.action;
+    let cleanAction;
+    if (typeof rawAction === 'string') {
+      if (rawAction === 'edit') {
+        const rawBlocks = Array.isArray(srcReq.content ?? body.content)
+          ? (srcReq.content ?? body.content)
+          : [{ type: 'text', text: String(srcReq.text ?? body.text ?? '') }];
+        cleanAction = {
           kind: 'edit',
-          content: Array.isArray(body.content)
-            ? body.content
-            : [{ type: 'text', text: String(body.text ?? '') }],
+          content: rawBlocks
+            .filter((b) => b && typeof b === 'object')
+            .map((b) => ({ type: 'text', text: String(b.text ?? '') })),
         };
       } else {
-        // DSH session/updateQueue Zod enum accepts 'edit' | 'remove' | 'steer' (not 'promote' / 'delete').
-        const kind = action === 'promote' ? 'steer' : (action === 'delete' ? 'remove' : action);
-        action = { kind };
+        const kind = rawAction === 'promote' ? 'steer' : (rawAction === 'delete' ? 'remove' : rawAction);
+        cleanAction = { kind };
       }
-    }
-    const reqPayload = body.request && typeof body.request === 'object'
-      ? { sessionId: params.id, ...body.request }
-      : {
-          sessionId: params.id,
-          itemId: String(body.itemId ?? body.id ?? ''),
-          action,
+    } else if (rawAction && typeof rawAction === 'object') {
+      const rawKind = String(rawAction.kind ?? '');
+      const kind = rawKind === 'promote' ? 'steer' : (rawKind === 'delete' ? 'remove' : rawKind);
+      if (kind === 'edit') {
+        const rawBlocks = Array.isArray(rawAction.content)
+          ? rawAction.content
+          : [{ type: 'text', text: String(rawAction.text ?? srcReq.text ?? body.text ?? '') }];
+        cleanAction = {
+          kind: 'edit',
+          content: rawBlocks
+            .filter((b) => b && typeof b === 'object')
+            .map((b) => ({ type: 'text', text: String(b.text ?? '') })),
         };
+      } else {
+        cleanAction = { kind };
+      }
+    } else {
+      cleanAction = { kind: 'remove' };
+    }
+    const reqPayload = {
+      sessionId: params.id,
+      itemId: String(srcReq.itemId ?? srcReq.id ?? body.itemId ?? body.id ?? ''),
+      action: cleanAction,
+    };
     const result = await gateway.call('session/updateQueue', { request: reqPayload }, { peer });
     const queue = await resolveAuthoritativeQueue(ctx, gateway, params.id, peer);
     sendJson(res, 200, {
@@ -916,6 +1023,9 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
   }, { domain: 'chat' });
 
   router.post('/sessions/:id/fork', async (req, res, { params, peer }) => {
+    if (ephemeralSessions?.isEphemeralSession(params.id)) {
+      throw new GbridgeError(400, 'gbridge/ephemeral_unsupported', 'temporary chat sessions cannot be forked');
+    }
     const body = await readJsonBody(req);
     const forkDesc = gateway.typert?.local?.get?.('session/fork');
     const forkProps = forkDesc?.parameters?.[0]?.codec?.jsonSchema?.properties;
@@ -934,13 +1044,44 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
   }, { domain: 'chat' });
 
   router.post('/sessions/:id/commands', async (req, res, { params, peer }) => {
-    const body = await readJsonBody(req);
+    const body = await readJsonBody(req, Math.max(DEFAULT_MAX_UPLOAD_BYTES, 16 * 1024 * 1024));
     const rawLine = String(body.line ?? body.command ?? '').trim();
     const normalizedLine = rawLine && !rawLine.startsWith('/') ? `/${rawLine}` : rawLine;
+    const allowedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+    const rawAtts = Array.isArray(body.submittedAttachments)
+      ? body.submittedAttachments
+      : (Array.isArray(body.attachments) ? body.attachments : []);
+    const submittedAttachments = [];
+    for (const att of rawAtts) {
+      if (!att || typeof att !== 'object') continue;
+      let mt = String(att.mediaType || att.mimeType || '').toLowerCase();
+      if (mt === 'image/jpg') mt = 'image/jpeg';
+      const inlineData = typeof att.data === 'string' && att.data.length > 0 ? att.data : null;
+      const receiptId = att.receiptId || (att.attachmentId && !String(att.attachmentId).startsWith('att-') ? att.attachmentId : null);
+      if (inlineData && allowedImageMimes.has(mt)) {
+        if (ephemeralSessions?.isEphemeralSession(params.id)) {
+          ephemeralSessions.trackAttachmentBase64(params.id, inlineData);
+        }
+        const name = typeof (att.name ?? att.filename) === 'string' && String(att.name ?? att.filename).trim()
+          ? String(att.name ?? att.filename).trim()
+          : undefined;
+        submittedAttachments.push({
+          type: 'image',
+          mediaType: mt,
+          data: inlineData,
+          ...(name ? { name } : {}),
+        });
+      } else if (receiptId) {
+        submittedAttachments.push({
+          type: 'file',
+          receiptId: String(receiptId),
+        });
+      }
+    }
     const result = await gateway.call('commands/execute', {
       agentId: params.id,
       line: normalizedLine,
-      submittedAttachments: Array.isArray(body.submittedAttachments) ? body.submittedAttachments : [],
+      submittedAttachments,
     }, { peer });
     const inner = result?.result ?? result;
     const isErr = inner?.kind === 'error';
@@ -1141,9 +1282,26 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     });
   }, { domain: 'chat' });
 
-  router.delete('/sessions/:id', async (_req, res, { params, peer }) => {
+  router.delete('/sessions/:id', async (_req, res, { params, searchParams, peer }) => {
+    const wantEphemeral =
+      searchParams.get('ephemeral') === 'true' ||
+      Boolean(ephemeralSessions?.isEphemeralSession(params.id));
+    if (wantEphemeral && ephemeralSessions) {
+      const purged = await ephemeralSessions.purgeSession(params.id, {
+        ctx,
+        gateway,
+        hub,
+        normalizer,
+        peer,
+        drainPendingUserQueue,
+      });
+      sendJson(res, 200, { v: 1, deleted: true, ephemeral: true, purged });
+      return;
+    }
     if (gateway.has('session/delete')) {
       const result = await gateway.call('session/delete', { sessionId: params.id }, { peer });
+      hub?.purgeSession?.(params.id);
+      normalizer?.purgeSession?.(params.id);
       sendJson(res, 200, { v: 1, deleted: true, result });
       return;
     }
@@ -1152,6 +1310,8 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
         sessionId: params.id,
         stopActivity: true,
       }, { peer });
+      hub?.purgeSession?.(params.id);
+      normalizer?.purgeSession?.(params.id);
       sendJson(res, 200, { v: 1, deleted: true, archived: true, result });
       return;
     }
@@ -1162,7 +1322,8 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     let sid = searchParams.get('sessionId') || searchParams.get('agentId');
     if (!sid && gateway.has('session/list')) {
       const list = await gateway.call('session/list', {}, { peer }).catch(() => []);
-      const items = Array.isArray(list) ? list : (list?.items ?? list?.sessions ?? []);
+      const rawItems = Array.isArray(list) ? list : (list?.items ?? list?.sessions ?? []);
+      const items = ephemeralSessions ? ephemeralSessions.filterRawSessions(rawItems) : rawItems;
       sid = items[0]?.sessionId ?? items[0]?.id ?? null;
     }
     if (!sid) {
@@ -1188,7 +1349,8 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     let sid = searchParams.get('sessionId');
     if (!sid && gateway.has('session/list')) {
       const list = await gateway.call('session/list', {}, { peer }).catch(() => []);
-      const items = Array.isArray(list) ? list : (list?.items ?? list?.sessions ?? []);
+      const rawItems = Array.isArray(list) ? list : (list?.items ?? list?.sessions ?? []);
+      const items = ephemeralSessions ? ephemeralSessions.filterRawSessions(rawItems) : rawItems;
       sid = items[0]?.sessionId ?? items[0]?.id ?? null;
     }
     if (!sid) {
@@ -1215,6 +1377,9 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
             data: String(body.data ?? ''),
             ...(body.filename || body.name ? { name: String(body.filename ?? body.name) } : {}),
           };
+      if (ephemeralSessions?.isEphemeralSession(agentId) && typeof uploadReq?.data === 'string') {
+        ephemeralSessions.trackAttachmentBase64(String(agentId), uploadReq.data);
+      }
       const result = await callFileUploadWithRepair(gateway, {
         agentId: String(agentId),
         request: uploadReq,
@@ -1233,6 +1398,9 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     const sessionId = searchParams.get('sessionId') || searchParams.get('agentId') || undefined;
     if (!sessionId) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'query param sessionId is required for binary upload');
+    }
+    if (ephemeralSessions?.isEphemeralSession(sessionId)) {
+      ephemeralSessions.trackAttachmentBuffer(String(sessionId), raw);
     }
     const result = await callFileUploadWithRepair(gateway, {
       agentId: String(sessionId),
@@ -1274,9 +1442,25 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
         return false;
       }
     })();
+    const allowedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+    let normMedia = mediaType === 'image/jpg' ? 'image/jpeg' : mediaType;
+    const sanitizeImageAttachmentRef = (src) => {
+      let mt = String(src?.mediaType || normMedia || '').toLowerCase();
+      if (mt === 'image/jpg') mt = 'image/jpeg';
+      if (!allowedImageMimes.has(mt)) mt = 'image/png';
+      const out = {
+        attachmentId: String(src?.attachmentId || params.id),
+        mediaType: mt,
+        bytes: Number(src?.bytes ?? bytes) > 0 ? Math.trunc(Number(src?.bytes ?? bytes)) : 1,
+        width: Number(src?.width ?? width) > 0 ? Math.trunc(Number(src?.width ?? width)) : 1,
+        height: Number(src?.height ?? height) > 0 ? Math.trunc(Number(src?.height ?? height)) : 1,
+      };
+      if (typeof src?.name === 'string' && src.name) out.name = src.name;
+      return out;
+    };
     let attachmentObj = {
       attachmentId: params.id,
-      mediaType,
+      mediaType: normMedia,
       ...(bytes > 0 ? { bytes } : {}),
       ...(width > 0 ? { width } : {}),
       ...(height > 0 ? { height } : {}),
@@ -1287,22 +1471,31 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       try {
         const isModernPage = usesAddressEnvelope(gateway, 'session/page');
         const pageArgs = isModernPage
-          ? { address: { kind: 'session', sessionId }, maxMessages: 160 }
-          : { sessionId, limit: 160 };
+          ? { address: { kind: 'session', sessionId }, maxMessages: 240 }
+          : { sessionId, limit: 240 };
         const page = await gateway.call('session/page', pageArgs, { peer });
         const events = Array.isArray(page) ? page : (page?.records ?? page?.events ?? page?.items ?? []);
         for (const rawEv of events) {
           const ev = rawEv?.type === 'event' && rawEv.event ? rawEv.event : rawEv;
-          const parts = ev?.data?.content ?? ev?.data?.message?.content ?? ev?.content ?? [];
-          if (!Array.isArray(parts)) continue;
-          for (const p of parts) {
-            const att = p?.attachment ?? (p?.attachmentId ? p : null);
-            if (att && String(att.attachmentId) === params.id) {
-              attachmentObj = { ...attachmentObj, ...att };
-              if (p?.type === 'file' || !String(att.mediaType || mediaType).startsWith('image/')) {
-                verifiedSessionFileRef = att;
+          const candidateLists = [
+            ev?.data?.content,
+            ev?.data?.message?.content,
+            ev?.content,
+            ev?.data?.output,
+            ev?.data?.result?.content,
+            ev?.data?.result,
+          ];
+          for (const parts of candidateLists) {
+            if (!Array.isArray(parts)) continue;
+            for (const p of parts) {
+              const att = p?.attachment ?? (p?.attachmentId ? p : null);
+              if (att && String(att.attachmentId) === params.id) {
+                attachmentObj = { ...attachmentObj, ...att };
+                if (p?.type === 'file' || !String(att.mediaType || normMedia).startsWith('image/')) {
+                  verifiedSessionFileRef = att;
+                }
+                return { partType: p?.type || '', ref: att };
               }
-              return { partType: p?.type || '', ref: att };
             }
           }
         }
@@ -1311,7 +1504,12 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       }
       return null;
     };
-    if (usesReqEnvelope && sessionId && bytes <= 0) {
+    const needsRefLookup =
+      bytes <= 0 ||
+      width <= 0 ||
+      height <= 0 ||
+      !allowedImageMimes.has(normMedia);
+    if (usesReqEnvelope && sessionId && needsRefLookup) {
       await lookupSessionRef();
     }
     const readNonImageFromAttachmentsStore = async (ref) => {
@@ -1337,8 +1535,9 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
         return;
       }
     }
+    const effectiveSid = sessionId || 'session-00000000-0000-4000-8000-000000000000';
     const callArgs = usesReqEnvelope
-      ? { request: { sessionId, attachment: attachmentObj } }
+      ? { request: { sessionId: effectiveSid, attachment: sanitizeImageAttachmentRef(attachmentObj) } }
       : { attachmentId: params.id, ...(sessionId ? { sessionId } : {}) };
     let result;
     try {
@@ -1384,10 +1583,29 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     sendJson(res, 200, { v: 1, items: hub.listPendingInteractions() });
   }, { domain: 'chat' });
 
-  router.post('/interactions/:id/respond', async (req, res, { params }) => {
+  router.post('/interactions/:id/respond', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req);
     const settled = await hub.respondInteraction(params.id, body);
     if (!settled) {
+      // Fallback for timed-out (`state: 'continued'`) `ask_user_question` prompts via `userQuestions/answer`.
+      if (body?.sessionId && gateway.has('userQuestions/answer')) {
+        const callId = String(body.callId || params.id);
+        const rawAns = body.answers ?? body.answer;
+        if (rawAns !== undefined) {
+          const answerPayload = Array.isArray(rawAns)
+            ? { answers: rawAns }
+            : (rawAns && typeof rawAns === 'object' && Array.isArray(rawAns.answers)
+                ? rawAns
+                : { answers: [] });
+          const result = await gateway.call('userQuestions/answer', {
+            agentId: String(body.sessionId),
+            callId,
+            answer: answerPayload,
+          }, { peer });
+          sendJson(res, 200, { v: 1, id: params.id, settled: true, continuedAnswer: true, result });
+          return;
+        }
+      }
       throw new GbridgeError(404, 'interactions/not_found', `pending interaction "${params.id}" not found or already settled`);
     }
     sendJson(res, 200, { v: 1, ...settled });

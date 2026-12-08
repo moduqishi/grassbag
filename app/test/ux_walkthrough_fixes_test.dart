@@ -396,11 +396,14 @@ void main() {
           );
       await tester.pumpAndSettle();
 
-      // Mobile top bar exposes visible search button directly!
-      final searchBtn = find.byKey(const ValueKey('top-inchat-search-btn'));
-      expect(searchBtn, findsOneWidget);
+      // Top search button was intentionally removed to keep the header clean and dead-centered;
+      // in-chat search remains directly accessible via the centered title pill quick-action menu!
+      expect(find.byKey(const ValueKey('top-inchat-search-btn')), findsNothing);
 
-      await tester.tap(searchBtn);
+      await tester.longPress(find.text('架构讨论'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('搜索'));
       await tester.pumpAndSettle();
 
       // Search bar explicitly states loaded scope AND offers "继续查找更早记录" when hasMoreTurns is true
@@ -424,8 +427,8 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 450));
 
-      // Focus composer first, then open title long-press menu -> menu MUST release composer focus
-      // so hardware shortcuts never accidentally send while menu is open!
+      // Focus composer first, then open title long-press menu -> menu preserves FocusNode (zero
+      // soft-keyboard collapse!) while blocking hardware shortcuts from sending behind the overlay!
       await tester.tap(find.byType(TextField));
       await tester.pump();
       await tester.enterText(find.byType(TextField), '回车快捷发送校验');
@@ -437,7 +440,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.text('大纲'), findsOneWidget);
       final tfDuringMenu = tester.widget<TextField>(find.byType(TextField));
-      expect(tfDuringMenu.focusNode?.hasFocus, isFalse);
+      expect(tfDuringMenu.focusNode?.hasFocus, isTrue);
 
       // Pressing Ctrl+Enter while menu is open MUST NOT submit behind the overlay!
       await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);

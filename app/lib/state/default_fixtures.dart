@@ -22,6 +22,12 @@ const kDefaultSlashCommands = <SlashCommandItem>[
     category: '对话',
   ),
   SlashCommandItem(
+    command: '/temp',
+    title: '临时聊天模式',
+    desc: '不保存对话记录与任何文件，关闭对话即自动销毁',
+    category: '模式',
+  ),
+  SlashCommandItem(
     command: '/fork',
     title: '分叉当前对话',
     desc: '基于当前进度创建独立实验分支',

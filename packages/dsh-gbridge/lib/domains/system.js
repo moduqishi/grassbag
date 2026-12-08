@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { GbridgeError, isPlainObject, readJsonBody, sendBinary, sendJson } from '../http-util.js';
+import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, isPlainObject, readJsonBody, sendBinary, sendJson } from '../http-util.js';
 import { detectDshVersion } from './meta.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 
@@ -467,16 +467,15 @@ export function buildAccountClientMeta(input) {
   };
 }
 
-export async function fetchModelsPayload({ gateway, peer, ctx = null, sessionId = null, isLocalAndroid = false } = {}) {
-  const inflightKey = sessionId ? String(sessionId) : '__global__';
+export async function fetchModelsPayload({ gateway, peer, ctx = null, isLocalAndroid = false } = {}) {
+  const inflightKey = '__global__';
   let byKey = gateway ? MODELS_INFLIGHT_MAP.get(gateway) : null;
   if (byKey && byKey.has(inflightKey)) {
     return byKey.get(inflightKey);
   }
   const run = (async () => {
-    const args = sessionId ? { sessionId } : {};
     const [catalog, providers, configurable] = await Promise.allSettled([
-      gateway.call('session/modelCatalog', args, { peer }),
+      gateway.call('session/modelCatalog', {}, { peer }),
       gateway.has('llm/listProviders') ? gateway.call('llm/listProviders', {}, { peer }) : [],
       gateway.has('llm/listConfigurableProviders') ? gateway.call('llm/listConfigurableProviders', {}, { peer }) : [],
     ]);
@@ -487,9 +486,7 @@ export async function fetchModelsPayload({ gateway, peer, ctx = null, sessionId 
       providers: providers.status === 'fulfilled' ? providers.value : [],
       configurable: configurable.status === 'fulfilled' ? configurable.value : [],
     };
-    if (!sessionId) {
-      writeCachedModelsPayload({ gateway, ctx, payload, isLocalAndroid });
-    }
+    writeCachedModelsPayload({ gateway, ctx, payload, isLocalAndroid });
     return payload;
   })();
   if (gateway) {
@@ -587,7 +584,15 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
 
   router.put('/sessions/:id/model', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req);
-    const result = await gateway.call('session/selectModel', { sessionId: params.id, ...body }, { peer });
+    const selectArgs = {
+      sessionId: params.id,
+      provider: String(body.provider ?? ''),
+      model: String(body.model ?? ''),
+      ...(typeof body.reasoningEffort === 'string' && body.reasoningEffort.trim()
+        ? { reasoningEffort: body.reasoningEffort.trim() }
+        : {}),
+    };
+    const result = await gateway.call('session/selectModel', selectArgs, { peer });
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'settings' });
 
@@ -910,7 +915,6 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       const detail = await gateway.call('pluginManager/readBundleDetail', {
         name: pkgName,
         language,
-        ...(refresh ? { options: { refresh: true } } : {}),
       }, { peer });
       sendJson(res, 200, { v: 1, name: pkgName, detail });
       return;
@@ -1091,21 +1095,37 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       }
     }
 
+    let resolvedVersion = version;
     let entry = null;
     if (url && gateway.has('pluginMarket/entry')) {
       entry = await gateway.call('pluginMarket/entry', { url, name }, { peer }).catch((err) => {
         logSuppressed(ctx?.logger, 'system', err, { level: 'debug', detail: `pluginMarket/entry(${name}) failed` });
         return null;
       });
+      if (!resolvedVersion && entry?.version) {
+        resolvedVersion = String(entry.version);
+      }
+    }
+    if (url && !resolvedVersion && gateway.has('pluginMarket/search')) {
+      const searchRes = await gateway.call('pluginMarket/search', {
+        url,
+        query: { sort: { kind: 'relevance' }, offset: 0, limit: 10, text: name },
+      }, { peer }).catch(() => null);
+      const items = Array.isArray(searchRes) ? searchRes : (searchRes?.items ?? searchRes?.entries ?? []);
+      const hit = items.find((it) => String(it?.name ?? '') === name) ?? items[0];
+      if (hit) {
+        entry ??= hit;
+        const v = hit.version ?? hit.latestVersion;
+        if (typeof v === 'string' && v.trim()) resolvedVersion = v.trim();
+      }
     }
     let detail = null;
-    if (url && gateway.has('pluginMarket/readEntryDetail')) {
+    if (url && resolvedVersion && gateway.has('pluginMarket/readEntryDetail')) {
       detail = await gateway.call('pluginMarket/readEntryDetail', {
         url,
         name,
-        ...(version ? { version } : {}),
+        version: resolvedVersion,
         language,
-        ...(refresh ? { options: { refresh: true } } : {}),
       }, { peer }).catch((err) => {
         logSuppressed(ctx?.logger, 'system', err, { level: 'debug', detail: `pluginMarket/readEntryDetail(${name}) failed` });
         return null;
@@ -1321,11 +1341,32 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     }
     const body = await readJsonBody(req);
     let agentId = body.agentId ? String(body.agentId) : null;
-    if (!agentId && gateway.has('dynamicCordisRunner/inventory')) {
+    let invHit = null;
+    if (gateway.has('dynamicCordisRunner/inventory')) {
       const inv = await gateway.call('dynamicCordisRunner/inventory', {}, { peer }).catch(() => []);
       const list = Array.isArray(inv) ? inv : (inv?.items ?? inv?.plugins ?? []);
-      const hit = list.find((it) => String(it?.pluginId ?? it?.id ?? '') === params.id);
-      if (hit?.agentId) agentId = String(hit.agentId);
+      invHit = list.find((it) => String(it?.pluginId ?? it?.id ?? '') === params.id) ?? null;
+      if (!agentId && invHit?.agentId) agentId = String(invHit.agentId);
+    }
+    if (ep === 'dynamicCordisRunner/runHostHalf') {
+      const packageId = String(
+        body.packageId ?? invHit?.latestPackageId ?? invHit?.currentPackageId ?? invHit?.packageId ?? '',
+      ).trim();
+      const mode = body.mode === 'update'
+        ? 'update'
+        : ((invHit?.currentPackageId && invHit?.latestPackageId && invHit.currentPackageId !== invHit.latestPackageId)
+            ? 'update'
+            : 'run');
+      const result = await gateway.call(ep, {
+        agentId: agentId || '',
+        pluginId: params.id,
+        packageId,
+        mode,
+        requestId: body.requestId ?? null,
+        approveFutureVersions: Boolean(body.approveFutureVersions),
+      }, { peer });
+      sendJson(res, 200, { v: 1, result });
+      return;
     }
     const result = await gateway.call(ep, {
       pluginId: params.id,
@@ -1682,7 +1723,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.post('/presets', async (req, res, { peer }) => {
-    const body = await readJsonBody(req, 4 * 1024 * 1024);
+    const body = await readJsonBody(req, 10 * 1024 * 1024);
     const { createLocalPreset, ensurePresetsReady } = await loadPresetManager();
     await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const result = await createLocalPreset({ ctx, gateway, hub, peer, body });
@@ -1773,7 +1814,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.put('/presets/:id', async (req, res, { params, peer }) => {
-    const body = await readJsonBody(req, 4 * 1024 * 1024);
+    const body = await readJsonBody(req, 10 * 1024 * 1024);
     const { ensurePresetsReady, updateLocalPreset } = await loadPresetManager();
     await ensurePresetsReady({ ctx, gateway, hub, peer, logger: ctx?.logger });
     const result = await updateLocalPreset({ ctx, gateway, hub, peer, presetId: params.id, body });
@@ -1827,14 +1868,17 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'experimental' });
 
   router.post('/speech/transcribe', async (req, res, { peer }) => {
-    const body = await readJsonBody(req);
-    const reqPayload = isPlainObject(body?.request)
-      ? body.request
-      : {
-          audioBase64: String(body?.audioBase64 ?? body?.audio ?? body?.data ?? ''),
-          ...(body?.language ? { language: String(body.language) } : {}),
-          ...(body?.mimeType ? { mimeType: String(body.mimeType) } : {}),
-        };
+    const body = await readJsonBody(req, DEFAULT_MAX_UPLOAD_BYTES);
+    const src = isPlainObject(body?.request) ? body.request : body;
+    const reqPayload = {
+      audioBase64: String(src?.audioBase64 ?? src?.audio ?? src?.data ?? ''),
+      ...(typeof src?.providerId === 'string' && src.providerId.trim()
+        ? { providerId: src.providerId.trim() }
+        : {}),
+      ...(typeof src?.language === 'string' && src.language.trim()
+        ? { language: src.language.trim() }
+        : {}),
+    };
     const result = await gateway.call('speech/transcribe', { request: reqPayload }, { peer });
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'experimental' });

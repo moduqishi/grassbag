@@ -102,7 +102,10 @@ class GrassBagStorage {
     try {
       final decoded = jsonDecode(raw);
       if (decoded is List) {
-        return decoded.whereType<Map<String, dynamic>>().toList(growable: false);
+        return decoded
+            .whereType<Map>()
+            .map((m) => Map<String, dynamic>.from(m))
+            .toList(growable: false);
       }
       return null;
     } catch (_) {
@@ -186,40 +189,60 @@ class GrassBagStorage {
     }
   }
 
+  static Future<void> _webSecretLock = Future<void>.value();
+
+  static Future<T> _serializeWebSecretOp<T>(Future<T> Function() op) {
+    final completer = Completer<T>();
+    _webSecretLock = _webSecretLock.then((_) async {
+      try {
+        completer.complete(await op());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
   Future<String?> loadWebSecret(String key) async {
+    await _webSecretLock;
     final map = await _loadWebSecretsMap();
     return map[key];
   }
 
   Future<Map<String, String?>> loadWebSecretsBatch(List<String> keys) async {
     if (keys.isEmpty) return const {};
+    await _webSecretLock;
     final map = await _loadWebSecretsMap();
     return <String, String?>{for (final k in keys) k: map[k]};
   }
 
-  Future<void> saveWebSecret(String key, String value) async {
-    final p = await _prefs();
-    if (p == null) return;
-    try {
-      final map = await _loadWebSecretsMap();
-      map[key] = value;
-      await p.setString(_kWebSecretsKey, jsonEncode(map));
-    } catch (_) {}
+  Future<void> saveWebSecret(String key, String value) {
+    return _serializeWebSecretOp(() async {
+      final p = await _prefs();
+      if (p == null) return;
+      try {
+        final map = await _loadWebSecretsMap();
+        map[key] = value;
+        await p.setString(_kWebSecretsKey, jsonEncode(map));
+      } catch (_) {}
+    });
   }
 
-  Future<void> deleteWebSecret(String key) async {
-    final p = await _prefs();
-    if (p == null) return;
-    try {
-      final map = await _loadWebSecretsMap();
-      if (map.remove(key) != null) {
-        if (map.isEmpty) {
-          await p.remove(_kWebSecretsKey);
-        } else {
-          await p.setString(_kWebSecretsKey, jsonEncode(map));
+  Future<void> deleteWebSecret(String key) {
+    return _serializeWebSecretOp(() async {
+      final p = await _prefs();
+      if (p == null) return;
+      try {
+        final map = await _loadWebSecretsMap();
+        if (map.remove(key) != null) {
+          if (map.isEmpty) {
+            await p.remove(_kWebSecretsKey);
+          } else {
+            await p.setString(_kWebSecretsKey, jsonEncode(map));
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    });
   }
 
   Future<Map<String, dynamic>> loadOfflineHistory() async {

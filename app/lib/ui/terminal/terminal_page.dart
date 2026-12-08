@@ -51,13 +51,16 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   int _tabLabelSeq = 1;
   _ModLatch _ctrl = _ModLatch.off;
   _ModLatch _alt = _ModLatch.off;
-  bool _imeTextMode = false;
+  bool _imeTextMode = kIsWeb ||
+      (defaultTargetPlatform != TargetPlatform.android &&
+          defaultTargetPlatform != TargetPlatform.iOS);
   double _fontSize = 12.5;
   final ScrollController _extraKeysScrollCtrl = ScrollController();
   GbridgeClient? _attachedClient;
   String _boundHostId = '';
   StreamSubscription<NativeEvent>? _nativeSub;
   StreamSubscription<StreamFrame>? _wsSub;
+  StreamSubscription<WelcomeInfo>? _welcomeSub;
   final Map<String, StringBuffer> _ptyBuffers = <String, StringBuffer>{};
   Timer? _ptyFlushTimer;
   bool _bypassLatchTransform = false;
@@ -209,10 +212,26 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   void _ensureWsSubscription(GbridgeClient client) {
     if (identical(_attachedClient, client) && _wsSub != null) return;
     unawaited(_wsSub?.cancel());
+    unawaited(_welcomeSub?.cancel());
     _attachedClient = client;
     _wsSub = client.stream.frames.listen((frame) {
       if (!mounted || !identical(_attachedClient, client)) return;
       _onWsFrame(client, frame);
+    });
+    _welcomeSub = client.stream.welcomes.listen((_) {
+      if (!mounted || !identical(_attachedClient, client)) return;
+      for (final t in _tabs) {
+        if (!t.closed &&
+            !t.exited &&
+            t.backend == _TermBackend.remoteWs &&
+            identical(t.ownerClient, client) &&
+            t.remoteTermId != null &&
+            t.remoteTermId!.isNotEmpty) {
+          t.sentCols = t.lastCols;
+          t.sentRows = t.lastRows;
+          client.stream.sendTerminalResize(t.remoteTermId!, t.lastCols, t.lastRows);
+        }
+      }
     });
   }
 
@@ -376,15 +395,17 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     _ctrl = _ModLatch.off;
     _alt = _ModLatch.off;
     unawaited(_wsSub?.cancel());
+    unawaited(_welcomeSub?.cancel());
     _wsSub = null;
+    _welcomeSub = null;
     _attachedClient = null;
     _initTabsForActiveHost();
     if (mounted) {
       setState(() {});
-      _teardownTabs(oldTabs, deferResourceDispose: true);
+      _teardownTabs(oldTabs, deferResourceDispose: true, closeRemotePty: false);
       _focusTab(_activeIndex);
     } else {
-      _teardownTabs(oldTabs);
+      _teardownTabs(oldTabs, closeRemotePty: false);
     }
   }
 
@@ -456,6 +477,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     _ptyBuffers.clear();
     unawaited(_nativeSub?.cancel());
     unawaited(_wsSub?.cancel());
+    unawaited(_welcomeSub?.cancel());
     // Detach WS subscriptions cleanly on exit WITHOUT killing still-running remote PTYs!
     _teardownTabs(List<_LocalTermTab>.of(_tabs), closeRemotePty: false);
     _tabs.clear();
@@ -468,9 +490,16 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     required String terminalId,
     String? sessionId,
   }) {
-    final cleanSid = (sessionId != null && !sessionId.startsWith('pending-session-'))
+    final activeSid = ref.read(appProvider).activeSessionId;
+    final cleanSid = (sessionId != null &&
+            sessionId.trim().isNotEmpty &&
+            !sessionId.startsWith('pending-session-'))
         ? sessionId.trim()
-        : null;
+        : ((activeSid != null &&
+                activeSid.trim().isNotEmpty &&
+                !activeSid.startsWith('pending-session-'))
+            ? activeSid.trim()
+            : null);
     tab.backend = _TermBackend.remoteWs;
     tab.ownerClient = client;
     tab.remoteTermId = terminalId;
@@ -547,15 +576,15 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     if (target == null) return;
 
     if (type == 'term.snapshot') {
+      if (target.exited) return;
       target.streamRetryTimer?.cancel();
       target.streamRetryTimer = null;
       target.streamRetryCount = 0;
       target.streamReconnecting = false;
       final screen = data?['data']?.toString() ?? data?['screen']?.toString() ?? '';
-      if ((target.exited || target.disconnected) && mounted) {
+      if (target.disconnected && mounted) {
         setState(() {
-          target!.exited = false;
-          target.disconnected = false;
+          target!.disconnected = false;
         });
       }
       if (screen.isNotEmpty) {
@@ -568,9 +597,12 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       target.streamRetryTimer?.cancel();
       target.streamRetryTimer = null;
       target.streamReconnecting = false;
+      if (target.wsChannel != null && target.wsChannel!.isNotEmpty) {
+        sourceClient.stream.unsubscribe(target.wsChannel!);
+      }
       _flushPtyBuffers();
       final code = data?['exitCode'] ?? data?['code'];
-      final exitNote = code != null ? '[远端 PTY 已退出 code=$code]' : '[远端 PTY 已退出]';
+      final exitNote = code != null ? '[远端 PTY 已退出 code=$code · 按回车或点击右上角重启]' : '[远端 PTY 已退出 · 按回车或点击右上角重启]';
       target.terminal.write('\r\n\x1b[90m$exitNote\x1b[0m\r\n');
       if (!target.exited) {
         setState(() => target!.exited = true);
@@ -581,6 +613,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       target.streamRetryTimer?.cancel();
       target.streamRetryTimer = null;
       target.streamReconnecting = false;
+      if (target.wsChannel != null && target.wsChannel!.isNotEmpty) {
+        sourceClient.stream.unsubscribe(target.wsChannel!);
+      }
       _flushPtyBuffers();
       final msg = data?['message']?.toString() ?? data?['error']?.toString() ?? '远端 PTY 不可用';
       target.terminal.write('\r\n\x1b[31m[$msg]\x1b[0m\r\n');
@@ -590,6 +625,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       return;
     }
     if (type == 'terminal.stream_error' || type == 'terminal.stream_end') {
+      if (target.exited) return;
       _flushPtyBuffers();
       final msg = data?['message']?.toString() ??
           data?['error']?.toString() ??
@@ -630,16 +666,16 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
 
     final chunk = data?['data']?.toString() ?? data?['chunk']?.toString() ?? '';
     if (chunk.isNotEmpty) {
+      if (target.exited) return;
       if (target.streamRetryCount > 0 || target.streamReconnecting) {
         target.streamRetryTimer?.cancel();
         target.streamRetryTimer = null;
         target.streamRetryCount = 0;
         target.streamReconnecting = false;
       }
-      if ((target.exited || target.disconnected) && mounted) {
+      if (target.disconnected && mounted) {
         setState(() {
-          target!.exited = false;
-          target.disconnected = false;
+          target!.disconnected = false;
         });
       }
       _enqueuePtyChunk(target, chunk);
@@ -737,6 +773,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
           presetId: 'standard',
         );
         if (!mounted || tab.closed || !identical(ref.read(appProvider.notifier).liveClient, client)) {
+          unawaited(
+            client.deleteSession(created.id).catchError((_) => const <String, dynamic>{}),
+          );
           return;
         }
         sid = created.id;
@@ -944,6 +983,14 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       },
       onOutput: (rawData) {
         if (!mounted || tab.closed || tab.hostId != ref.read(appProvider).activeHostId) return;
+        if (tab.exited) {
+          if ((rawData == '\r' || rawData == '\n') &&
+              _tabs.isNotEmpty &&
+              identical(_tabs[_activeIndex], tab)) {
+            _restartActiveTab();
+          }
+          return;
+        }
         final data = _applyLatchesToInput(rawData);
         final live = ref.read(appProvider.notifier).liveClient;
         if (tab.backend == _TermBackend.remoteWs) {
@@ -1275,6 +1322,13 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
             label: '粘贴剪贴板',
             icon: CupertinoIcons.doc_on_clipboard,
             onTap: () => unawaited(_pasteClipboard()),
+          ),
+          GrassBagContextMenuItem(
+            label: _imeTextMode ? '中文/语音输入模式（已开启）' : '切换中文/语音输入模式',
+            subtitle: _imeTextMode ? '支持拼音选词与语音听写，轻点切回极速直输' : '适合输入中文路径、提交说明或语音听写',
+            icon: CupertinoIcons.globe,
+            selected: _imeTextMode,
+            onTap: () => _sendExtraKey('ime_toggle'),
           ),
           GrassBagContextMenuItem(
             label: '字号大小 (${_fontSize.toStringAsFixed(1)} pt)',

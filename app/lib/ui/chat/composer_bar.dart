@@ -31,6 +31,7 @@ class EditingMessageContext {
     this.originalAttachmentCount = 0,
     this.stashedAttachments = const [],
     this.references = const [],
+    this.pendingAttachmentsHydration,
   });
 
   final String turnId;
@@ -42,6 +43,7 @@ class EditingMessageContext {
   final int originalAttachmentCount;
   final List<ComposerAttachment> stashedAttachments;
   final List<Map<String, dynamic>> references;
+  final Future<List<ComposerAttachment>>? pendingAttachmentsHydration;
 
   bool get canForkBefore => forkBeforeTurnId != null && forkBeforeTurnId!.isNotEmpty;
   bool get canBranchOrRestart => canForkBefore || isFirstTurn;
@@ -274,6 +276,9 @@ class ChatComposerDock extends ConsumerStatefulWidget {
     this.showScrollToBottomListenable,
     this.hasNewBelowListenable,
     this.onScrollToBottom,
+    this.onJumpPreviousTurn,
+    this.onOpenTurnOutline,
+    this.onJumpToTurn,
     this.composerHeightNotifier,
     this.suggestionsOpenNotifier,
     this.editingContextNotifier,
@@ -291,6 +296,9 @@ class ChatComposerDock extends ConsumerStatefulWidget {
   final ValueListenable<bool>? showScrollToBottomListenable;
   final ValueListenable<bool>? hasNewBelowListenable;
   final VoidCallback? onScrollToBottom;
+  final VoidCallback? onJumpPreviousTurn;
+  final VoidCallback? onOpenTurnOutline;
+  final ValueChanged<String>? onJumpToTurn;
   final ValueNotifier<double>? composerHeightNotifier;
   final ValueNotifier<bool>? suggestionsOpenNotifier;
   final ValueNotifier<EditingMessageContext?>? editingContextNotifier;
@@ -408,11 +416,16 @@ class ChatComposerDock extends ConsumerStatefulWidget {
   @visibleForTesting
   static ({String trigger, String query, int start})? detectActiveMentionTrigger(
     String raw,
-    int cursor,
-  ) {
+    int cursor, {
+    TextRange composing = TextRange.empty,
+  }) {
     final c = cursor.clamp(0, raw.length);
     final beforeCursor = c == raw.length ? raw : raw.substring(0, c);
     if (beforeCursor.isEmpty) return null;
+    final hasActiveComposing = composing.isValid && !composing.isCollapsed;
+    bool isInsideComposing(int idx) =>
+        hasActiveComposing && idx >= composing.start && idx < composing.end;
+
     // 1. Slash command at start of input (supports both `/` and full-width `／`).
     var firstNonWs = 0;
     while (firstNonWs < beforeCursor.length &&
@@ -426,14 +439,24 @@ class ChatComposerDock extends ConsumerStatefulWidget {
         final querySlice = beforeCursor.substring(firstNonWs + 1);
         var validSlash = true;
         for (var i = 0; i < querySlice.length; i++) {
+          final absIdx = firstNonWs + 1 + i;
           final cu = querySlice.codeUnitAt(i);
-          if (cu == 0x2F || cu == 0xFF0F || isMentionBoundaryCodeUnit(cu)) {
+          if (cu == 0x2F || cu == 0xFF0F) {
+            validSlash = false;
+            break;
+          }
+          if (isMentionBoundaryCodeUnit(cu) &&
+              !(isInsideComposing(absIdx) && (cu == 0x20 || cu == 0x27))) {
             validSlash = false;
             break;
           }
         }
         if (validSlash) {
-          return (trigger: '/', query: querySlice.toLowerCase(), start: firstNonWs);
+          var slashQuery = querySlice.toLowerCase();
+          if (hasActiveComposing && composing.end > firstNonWs + 1) {
+            slashQuery = slashQuery.replaceAll(' ', '').replaceAll("'", '');
+          }
+          return (trigger: '/', query: slashQuery, start: firstNonWs);
         }
       }
     }
@@ -456,13 +479,20 @@ class ChatComposerDock extends ConsumerStatefulWidget {
               prev == 0x2D;
           if (isEmailPre) return null;
         }
+        var rawQuery = beforeCursor.substring(scan + 1).toLowerCase();
+        if (hasActiveComposing && composing.end > scan + 1) {
+          rawQuery = rawQuery.replaceAll(' ', '').replaceAll("'", '');
+        }
         return (
           trigger: '@',
-          query: beforeCursor.substring(scan + 1).toLowerCase(),
+          query: rawQuery,
           start: scan,
         );
       }
-      if (isMentionBoundaryCodeUnit(cu)) return null;
+      if (isMentionBoundaryCodeUnit(cu) &&
+          !(isInsideComposing(scan) && (cu == 0x20 || cu == 0x27))) {
+        return null;
+      }
       scan--;
     }
     return null;
@@ -708,7 +738,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   static bool _isInstantSlashCommand(String command, {required bool isEmptyChat}) {
     // Exclude `/compact` & `/goal` from instant execution so users can pass arguments
     // (e.g. `/compact focus on auth`) and `/p` + Enter never accidentally triggers compaction!
-    return const {'/new', '/plan', '/status'}.contains(command) ||
+    return const {'/new', '/temp', '/incognito', '/ephemeral', '/plan', '/status'}.contains(command) ||
         (!isEmptyChat && const {'/fork', '/export', '/stop'}.contains(command));
   }
 
@@ -852,6 +882,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   KeyEventResult _handleComposerKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
+    }
+    if (isGrassBagContextMenuOpen) {
+      if (event.logicalKey == LogicalKeyboardKey.escape) {
+        dismissActiveGrassBagContextMenu();
+      }
+      return KeyEventResult.handled;
     }
     // CRITICAL CJK IME guard: NEVER steal ArrowUp/ArrowDown/Escape/Enter while Pinyin/Kana/Hangul
     // composition is active (or within the 110ms post-commit window on macOS/Web/Android IMEs)!
@@ -2138,20 +2174,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       },
       onSendDirectly: (text) {
         if (text.trim().isEmpty) return;
-        final snap = ref.read(appProvider);
-        if (widget.controller.text.trim().isNotEmpty ||
-            snap.pendingAttachments.isNotEmpty ||
-            _pickedReferences.isNotEmpty ||
-            _activeQuote != null) {
-          _insertVoiceTranscriptAtCursor(text.trim());
-          unawaited(_submit());
-          return;
-        }
-        unawaited(
-          ref.read(appProvider.notifier).sendPrompt(text.trim()).then((sent) {
-            if (sent && mounted) widget.onMessageSent?.call();
-          }),
-        );
+        _insertVoiceTranscriptAtCursor(text.trim());
+        unawaited(_submit());
       },
     );
   }
@@ -2386,7 +2410,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     var nextQuery = '';
     var nextStart = -1;
     if (!_suppressMentionReopen) {
-      final detected = ChatComposerDock.detectActiveMentionTrigger(raw, cursor);
+      final detected = ChatComposerDock.detectActiveMentionTrigger(
+        raw,
+        cursor,
+        composing: val.composing,
+      );
       if (detected != null) {
         nextTrigger = detected.trigger;
         nextQuery = detected.query;
@@ -2766,6 +2794,19 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 
   Future<void> _submit({String mode = 'auto'}) async {
     if (_submitting) return;
+    final pendingEditHydration = widget.editingContextNotifier?.value?.pendingAttachmentsHydration;
+    if (pendingEditHydration != null) {
+      try {
+        final hydratedAtts = await pendingEditHydration.timeout(
+          const Duration(seconds: 4),
+          onTimeout: () => const <ComposerAttachment>[],
+        );
+        if (!mounted) return;
+        if (hydratedAtts.isNotEmpty && ref.read(appProvider).pendingAttachments.isEmpty) {
+          ref.read(appProvider.notifier).setPendingAttachments(hydratedAtts);
+        }
+      } catch (_) {}
+    }
     final rawText = widget.controller.text;
     final text = rawText.trim();
     final appSnapshot = ref.read(appProvider);
@@ -3215,12 +3256,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
               originalAttachmentCount: activeEdit.originalAttachmentCount,
               stashedAttachments: activeEdit.stashedAttachments,
               references: activeEdit.references,
+              pendingAttachmentsHydration: activeEdit.pendingAttachmentsHydration,
             );
           }
           return;
         }
-        // Protect live typing during cold-start hydration (<400ms before first debounced sync).
-        if (_hasUnsyncedDraftEdit && widget.controller.text.isNotEmpty) return;
+        // Protect live typing (including deleting the entire draft!) during cold-start hydration.
+        if (_hasUnsyncedDraftEdit) return;
         if (draft.isNotEmpty && draft != widget.controller.text) {
           _setControllerDraftSafely(draft);
         }
@@ -3266,6 +3308,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             queuedMessages: s.queuedMessages,
             activeWorkspace: s.activeWorkspaceDisplayName,
             isEmptyChat: s.isEmptyChat,
+            isTemporaryChat: s.isTemporaryChat,
+            hasTurns: s.turns.isNotEmpty,
+            hasMultiTurns: s.turns.length >= 2,
             isStreaming: s.isStreaming,
             isStopping: s.isStopping,
             isCompactingContext: s.isCompactingContext,
@@ -3510,15 +3555,75 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                     : const EdgeInsets.only(bottom: 10),
                 child: Align(
                   alignment: Alignment.centerRight,
-                  child: Tooltip(
-                    message: showActivityPill ? '回到底部查看最新回复' : '回到底部',
-                    child: inlineWithPills
-                        ? dropletButton
-                        : GlassBackdropGroup(
-                            enabled: false,
-                            child: dropletButton,
+                  child: inlineWithPills
+                      ? Tooltip(
+                          message: showActivityPill ? '回到底部查看最新回复' : '回到底部',
+                          child: dropletButton,
+                        )
+                      : GlassBackdropGroup(
+                          enabled: false,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (widget.onJumpPreviousTurn != null && state.hasTurns) ...[
+                                () {
+                                  final prevBtn = GrassBagGlassCircleButton(
+                                    key: const ValueKey('scroll-prev-turn-droplet'),
+                                    icon: CupertinoIcons.chevron_up,
+                                    iconSize: 17.5,
+                                    size: showActivityPill ? 40 : 42,
+                                    useOwnLayer: true,
+                                    tooltip: state.hasMultiTurns
+                                        ? '回到本轮/上一轮提问 · 长按打开大纲'
+                                        : '回到本轮开头',
+                                    tier: state.glassTier,
+                                    onTap: widget.onJumpPreviousTurn!,
+                                  );
+                                  if (widget.onOpenTurnOutline == null) return prevBtn;
+                                  return GrassBagGlassLongPressTrigger(
+                                    tier: state.glassTier,
+                                    isCircle: true,
+                                    menuBuilder: (_) => GrassBagLongPressMenuSpec(
+                                      menuWidth: 224.0,
+                                      preferAbove: true,
+                                      items: [
+                                        GrassBagContextMenuItem(
+                                          label: '提问大纲',
+                                          subtitle: '查看全部轮次并快速定位',
+                                          icon: CupertinoIcons.list_number,
+                                          onTap: widget.onOpenTurnOutline!,
+                                        ),
+                                        GrassBagContextMenuItem(
+                                          label: '收起全部思考与过程',
+                                          subtitle: '一键折叠已展开的思考和工具卡片',
+                                          icon: CupertinoIcons.chevron_compact_up,
+                                          onTap: () {
+                                            ctrl.collapseAllTurnProcesses();
+                                            ctrl.showToast('已收起全部思考与过程', tone: ToastTone.ok);
+                                          },
+                                        ),
+                                      ],
+                                    ),
+                                    liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                      icon: CupertinoIcons.chevron_up,
+                                      iconSize: 17.5,
+                                      size: showActivityPill ? 40 : 42,
+                                      useOwnLayer: true,
+                                      tier: state.glassTier,
+                                      onTap: () {},
+                                    ),
+                                    child: prevBtn,
+                                  );
+                                }(),
+                                const SizedBox(width: 8),
+                              ],
+                              Tooltip(
+                                message: showActivityPill ? '回到底部查看最新回复' : '回到底部',
+                                child: dropletButton,
+                              ),
+                            ],
                           ),
-                  ),
+                        ),
                 ),
               )
             : const SizedBox.shrink(key: ValueKey('scroll-down-empty')),
@@ -5537,40 +5642,60 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             ),
                                             const SizedBox(width: 8),
                                             Expanded(
-                                              child: Column(
-                                                crossAxisAlignment: CrossAxisAlignment.start,
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  Row(
-                                                    children: [
-                                                      Icon(
-                                                        CupertinoIcons.quote_bubble_fill,
-                                                        size: 11,
-                                                        color: t.primary,
-                                                      ),
-                                                      const SizedBox(width: 4),
-                                                      Text(
-                                                        _activeQuote!.sourceLabel ?? '引用回复',
-                                                        style: TextStyle(
-                                                          fontSize: 11.0,
-                                                          fontWeight: FontWeight.w700,
+                                              child: GestureDetector(
+                                                key: const ValueKey('composer-quote-jump-target'),
+                                                behavior: HitTestBehavior.opaque,
+                                                onTap: (_activeQuote!.turnId != null &&
+                                                        widget.onJumpToTurn != null)
+                                                    ? () {
+                                                        GrassBagHaptics.selection();
+                                                        widget.onJumpToTurn!(_activeQuote!.turnId!);
+                                                      }
+                                                    : null,
+                                                child: Column(
+                                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                                  mainAxisSize: MainAxisSize.min,
+                                                  children: [
+                                                    Row(
+                                                      children: [
+                                                        Icon(
+                                                          CupertinoIcons.quote_bubble_fill,
+                                                          size: 11,
                                                           color: t.primary,
                                                         ),
-                                                      ),
-                                                    ],
-                                                  ),
-                                                  const SizedBox(height: 1.5),
-                                                  Text(
-                                                    _activeQuote!.text.replaceAll('\n', ' '),
-                                                    maxLines: 2,
-                                                    overflow: TextOverflow.ellipsis,
-                                                    style: TextStyle(
-                                                      fontSize: 12,
-                                                      height: 1.32,
-                                                      color: t.text2,
+                                                        const SizedBox(width: 4),
+                                                        Text(
+                                                          _activeQuote!.sourceLabel ?? '引用回复',
+                                                          style: TextStyle(
+                                                            fontSize: 11.0,
+                                                            fontWeight: FontWeight.w700,
+                                                            color: t.primary,
+                                                          ),
+                                                        ),
+                                                        if (_activeQuote!.turnId != null &&
+                                                            widget.onJumpToTurn != null) ...[
+                                                          const SizedBox(width: 4),
+                                                          Icon(
+                                                            CupertinoIcons.arrow_up_right,
+                                                            size: 10,
+                                                            color: t.primary.withValues(alpha: 0.72),
+                                                          ),
+                                                        ],
+                                                      ],
                                                     ),
-                                                  ),
-                                                ],
+                                                    const SizedBox(height: 1.5),
+                                                    Text(
+                                                      _activeQuote!.text.replaceAll('\n', ' '),
+                                                      maxLines: 2,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: TextStyle(
+                                                        fontSize: 12,
+                                                        height: 1.32,
+                                                        color: t.text2,
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
                                               ),
                                             ),
                                             Tooltip(
@@ -6058,11 +6183,21 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                 haptic: true,
                                                                 onTap: () {
                                                                   final first = ordered.first;
+                                                                  if (first.hasAttachments) {
+                                                                    ctrl.showToast(
+                                                                      '该排队消息含附件，将在连接恢复或上一轮结束后自动发出',
+                                                                      tone: ToastTone.info,
+                                                                    );
+                                                                    return;
+                                                                  }
                                                                   unawaited(() async {
-                                                                    await ctrl.removeQueuedMessage(first.id);
-                                                                    if (!mounted) return;
+                                                                    final removed = await ctrl.removeQueuedMessage(first.id);
+                                                                    if (!mounted || !removed) return;
                                                                     if (first.hasText) {
-                                                                      await ctrl.sendPrompt(first.text);
+                                                                      await ctrl.sendPrompt(
+                                                                        first.text,
+                                                                        includePendingAttachments: false,
+                                                                      );
                                                                     }
                                                                   }());
                                                                 },
@@ -6417,7 +6552,15 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                               // keeping the Android/iOS soft keyboard smoothly open across messages!
                                               onEditingComplete: () {},
                                               onSubmitted: state.enterToSend
-                                                  ? (_) => unawaited(_submit())
+                                                  ? (_) {
+                                                      if (isGrassBagContextMenuOpen) return;
+                                                      final comp = widget.controller.value.composing;
+                                                      if (comp.isValid && !comp.isCollapsed) return;
+                                                      final now = DateTime.now().millisecondsSinceEpoch;
+                                                      if ((now - _lastImeComposingEndMs) < 110) return;
+                                                      if (_mentionTrigger != null) return;
+                                                      unawaited(_submit());
+                                                    }
                                                   : null,
                                               contextMenuBuilder:
                                                   buildGrassBagEditableContextMenuWithPasteFallback(
@@ -6486,13 +6629,19 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                                 : '生成中，输入内容可排队发送…')
                                                                             : (state.planMode
                                                                                 ? '计划模式：先出方案，确认后执行…'
-                                                                                : (isDesktopPlatform
-                                                                                    ? (state.enterToSend
-                                                                                        ? '给 GrassBag 发消息…（Enter 发送 · Shift+Enter 换行）'
-                                                                                        : '给 GrassBag 发消息…（⌘/Ctrl+Enter 发送 · Enter 换行）')
-                                                                                    : (state.enterToSend
-                                                                                        ? '给 GrassBag 发消息…（回车发送）'
-                                                                                        : '给 GrassBag 发消息…'))))))))),
+                                                                                : (state.isTemporaryChat
+                                                                                    ? (isDesktopPlatform
+                                                                                        ? (state.enterToSend
+                                                                                            ? '发送临时消息（关闭自动清理 · Enter 发送）'
+                                                                                            : '发送临时消息（关闭自动清理 · ⌘/Ctrl+Enter 发送）')
+                                                                                        : '发送临时消息（不保存记录与文件）…')
+                                                                                    : (isDesktopPlatform
+                                                                                        ? (state.enterToSend
+                                                                                            ? '给 GrassBag 发消息…（Enter 发送 · Shift+Enter 换行）'
+                                                                                            : '给 GrassBag 发消息…（⌘/Ctrl+Enter 发送 · Enter 换行）')
+                                                                                        : (state.enterToSend
+                                                                                            ? '给 GrassBag 发消息…（回车发送）'
+                                                                                            : '给 GrassBag 发消息…')))))))))),
                                                 hintStyle: TextStyle(
                                                   fontSize: 15,
                                                   letterSpacing: -0.15,

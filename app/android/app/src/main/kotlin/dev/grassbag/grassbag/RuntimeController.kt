@@ -2843,9 +2843,17 @@ class RuntimeController private constructor(
                                 File(targetSlotDir, ".extract-complete").writeText(wantSha.ifBlank { "ok" })
                             }
                             var firstErr: Throwable? = null
-                            runCatching { fRootfs.get() }.onFailure { firstErr = it.cause ?: it }
+                            var rootfsOk = false
+                            runCatching { fRootfs.get(); rootfsOk = true }.onFailure { firstErr = it.cause ?: it }
+                            if (rootfsOk) {
+                                val baseSha = baseArt.optString("sha256", "")
+                                if (baseSha.isNotEmpty()) st.put("baseRootfsSha256", baseSha)
+                            }
                             runCatching { fEngine.get() }.onFailure { if (firstErr == null) firstErr = it.cause ?: it }
-                            firstErr?.let { throw it }
+                            if (firstErr != null) {
+                                if (rootfsOk) writeMeta(st)
+                                throw firstErr!!
+                            }
 
                             etcPrepared = false
                             ptySupportedCache = null
@@ -3335,8 +3343,13 @@ class RuntimeController private constructor(
         val myPgid = readProcStat(android.os.Process.myPid())?.second ?: -1
         val targetPgid = if (pid != null && pid > 1) readProcStat(pid)?.second ?: -1 else -1
         val canKillGroup = targetPgid > 1 && targetPgid != myPgid
+        val descendants = if (!canKillGroup && pid != null && pid > 1) findDescendantPids(pid) else emptyList()
         if (canKillGroup) {
             runCatching { Os.kill(-targetPgid, 15) }
+        } else {
+            for (child in descendants.asReversed()) {
+                runCatching { Os.kill(child, 15) }
+            }
         }
         runCatching { proc.destroy() }
         if (graceMs > 0L) {
@@ -3350,8 +3363,37 @@ class RuntimeController private constructor(
         }
         if (canKillGroup) {
             runCatching { Os.kill(-targetPgid, 9) }
+        } else {
+            for (child in descendants.asReversed()) {
+                runCatching { Os.kill(child, 9) }
+            }
         }
         runCatching { proc.destroyForcibly() }
+    }
+
+    /**
+     * Sweeps any orphaned same-UID DSH engine processes (`@deepseek-ai/dsh` / `--port 13080`)
+     * that escaped `dsh-engine.pid` recording (e.g. cold-boot timeout before V8 wrote the PID file).
+     */
+    private fun sweepOrphanedEngineProcesses() {
+        val myPid = android.os.Process.myPid()
+        val myUid = Os.getuid()
+        runCatching {
+            File("/proc").listFiles()?.forEach { entry ->
+                val p = entry.name.toIntOrNull() ?: return@forEach
+                if (p <= 1 || p == myPid) return@forEach
+                val st = runCatching { Os.lstat(entry.absolutePath) }.getOrNull() ?: return@forEach
+                if (st.st_uid != myUid) return@forEach
+                val cmdBytes = runCatching { File(entry, "cmdline").readBytes() }.getOrNull() ?: return@forEach
+                if (cmdBytes.isEmpty()) return@forEach
+                val cmdline = cmdBytes.toString(Charsets.UTF_8).replace('\u0000', ' ')
+                if ((cmdline.contains("@deepseek-ai/dsh") || cmdline.contains("android-shim.mjs")) &&
+                    (cmdline.contains("13080") || cmdline.contains("dsh web"))
+                ) {
+                    killProcessGroupSafe(p)
+                }
+            }
+        }
     }
 
     private fun killRecordedEnginePid() {
@@ -3413,6 +3455,7 @@ class RuntimeController private constructor(
                 }
             }
             killRecordedEnginePid()
+            sweepOrphanedEngineProcesses()
             dshProcess = null
             adoptedRunning = false
             dshWebUrl = null
@@ -4071,6 +4114,7 @@ class RuntimeController private constructor(
             // Always kill any lingering recorded engine PID BEFORE removing `pidFile` / `bridge.sock`
             // so a surviving orphan can NEVER hold `:13080` and trigger permanent EADDRINUSE!
             killRecordedEnginePid()
+            sweepOrphanedEngineProcesses()
             runCatching { if (bridgeSocket.exists()) bridgeSocket.delete() }
             runCatching { if (pidFile.exists()) pidFile.delete() }
             engineState = "starting"
@@ -4636,10 +4680,11 @@ class RuntimeController private constructor(
                 // Stop engine OUTSIDE bootstrapLock to prevent AB-BA inversion with syncFastOverlaysIfNeeded().
                 stopEngineSync(keepForegroundService = true)
                 synchronized(bootstrapLock) {
-                    sendProgress("rebuild", 15, "保留 /root 数据卷，清理旧容器根文件系统…")
-                    TarGzExtractor.deleteTreeNoFollow(ubuntuRoot)
+                    sendProgress("rebuild", 15, "保留 /root 数据卷，准备非破坏式重部署容器根文件系统…")
+                    // Clear baseRootfsSha256 without pre-deleting `ubuntuRoot` so `bootstrapRuntime`'s
+                    // atomic download + `stageRoot` swap preserves the working container if offline or cancelled!
+                    updateMeta { it.remove("baseRootfsSha256") }
                     TarGzExtractor.deleteTreeNoFollow(File(containersRoot, "tawcroot"))
-                    ubuntuRoot.mkdirs()
                     etcPrepared = false
                     ptySupportedCache = null
                     cachedInstalledToolkits = null

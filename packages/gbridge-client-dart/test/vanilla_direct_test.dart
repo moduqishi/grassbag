@@ -1768,6 +1768,12 @@ void main() {
               return;
             }
             val = {'id': args['agentPreset'], 'content': 'name: standard'};
+          } else if (method == 'subagents/interruptByUser') {
+            if (args.keys.toSet().difference({'childSessionId'}).isNotEmpty) {
+              fail('gateway/arguments-invalid', 'invalid interruptByUser keys');
+              return;
+            }
+            val = {'accepted': true};
           } else if (method == 'subagents/interruptByParent') {
             if (args.keys.toSet().difference({'childSessionId', 'parentSessionId', 'mode'}).isNotEmpty) {
               fail('gateway/arguments-invalid', 'invalid interruptByParent keys');

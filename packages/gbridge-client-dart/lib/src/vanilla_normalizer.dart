@@ -688,7 +688,8 @@ class VanillaDshNormalizer {
             contentAttachments.add(att);
           }
         }
-        final rawAtts = msg['attachments'];
+        final rawAtts =
+            msg['attachments'] ?? msg['submittedAttachments'] ?? data['submittedAttachments'];
         final mergedAttachments = (rawAtts is List && rawAtts.isNotEmpty)
             ? rawAtts
             : contentAttachments;
@@ -1221,6 +1222,19 @@ class VanillaDshNormalizer {
   void clearSessionStat(String sessionId) {
     _turnStats.remove(sessionId);
     _sessionFailureContexts.remove(sessionId);
+  }
+
+  void purgeSession(String sessionId) {
+    if (sessionId.isEmpty) return;
+    clearSessionStat(sessionId);
+    final prefix = '$sessionId:';
+    final staleKeys = _toolOutputs.keys.where((k) => k.startsWith(prefix)).toList(growable: false);
+    for (final k in staleKeys) {
+      final removed = _toolOutputs.remove(k);
+      if (removed != null) {
+        _toolOutputBytes = (_toolOutputBytes - removed.bytes).clamp(0, maxCacheBytes * 4);
+      }
+    }
   }
 
   static List<Map<String, dynamic>> _extractToolImageAttachments(Object? rawOut) {

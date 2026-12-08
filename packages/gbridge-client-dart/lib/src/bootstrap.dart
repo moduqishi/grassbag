@@ -739,15 +739,12 @@ class RemoteBootstrapClient {
     String? registryUrl,
     String? expectedSha256,
   }) async {
-    final sri = expectedSha256 != null ? sha256HexToSri(expectedSha256) : '';
     final args = <String, dynamic>{
       'spec': spec,
       'options': <String, dynamic>{
         'enabled': true,
         'requestId': requestId,
         if (registryUrl != null && registryUrl.isNotEmpty) 'registry': registryUrl,
-        if (expectedSha256 != null && expectedSha256.isNotEmpty) 'expectedSha256': expectedSha256,
-        if (sri.isNotEmpty) 'integrity': sri,
       },
     };
     try {
@@ -859,10 +856,14 @@ class RemoteBootstrapClient {
         const [];
   }
 
-  Future<SessionSummary> createVanillaSession({String? workspaceId, String? title}) async {
+  Future<SessionSummary> createVanillaSession({
+    String? workspaceId,
+    String? title,
+    bool ephemeral = false,
+  }) async {
     final req = <String, dynamic>{
-      if (workspaceId != null) 'workspaceId': workspaceId,
-      if (title != null) 'title': title,
+      if (!ephemeral && workspaceId != null) 'workspaceId': workspaceId,
+      if (!ephemeral && title != null) 'title': title,
     };
     Map<String, dynamic> res;
     try {
@@ -872,7 +873,11 @@ class RemoteBootstrapClient {
       res = await _typertRpc('session/create', req);
     }
     final raw = res['session'] ?? res['value'] ?? res;
-    return SessionSummary.fromJson(raw is Map<String, dynamic> ? raw : res);
+    final map = raw is Map<String, dynamic> ? raw : res;
+    return SessionSummary.fromJson({
+      ...map,
+      if (ephemeral) 'ephemeral': true,
+    });
   }
 
   Future<Map<String, dynamic>> sendVanillaPrompt(String sessionId, String text) async {
@@ -900,6 +905,36 @@ class RemoteBootstrapClient {
     } catch (err) {
       if (!_isSchemaMismatch(err)) rethrow;
       return _typertRpc('session/cancel', {'sessionId': sessionId});
+    }
+  }
+
+  Future<Map<String, dynamic>> deleteVanillaSession(
+    String sessionId, {
+    bool ephemeral = false,
+  }) async {
+    if (ephemeral) {
+      await cancelVanillaSession(sessionId).catchError((_) => const <String, dynamic>{});
+    }
+    try {
+      return await _typertRpc('session/delete', {
+        'request': {'sessionId': sessionId},
+      });
+    } catch (_) {
+      Map<String, dynamic> archived;
+      try {
+        archived = await _typertRpc('workspace/archiveSession', {
+          'request': {'sessionId': sessionId, if (ephemeral) 'stopActivity': true},
+        });
+      } catch (err) {
+        if (!_isSchemaMismatch(err)) rethrow;
+        archived = await _typertRpc('workspace/archiveSession', {'sessionId': sessionId});
+      }
+      if (ephemeral) {
+        await _typertRpc('workspace/unarchiveSession', {
+          'request': {'sessionId': sessionId},
+        }).catchError((_) => const <String, dynamic>{});
+      }
+      return archived;
     }
   }
 

@@ -337,13 +337,13 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
           );
       return;
     }
-    final draftCtrl = TextEditingController();
+    var hasDraft = false;
     showGrassBagSheet<void>(
       context,
       title: '向 ${sub.name} 发送补充指令',
       subtitle: '${sub.role} · ${sub.model}',
       onWillDismiss: () async {
-        if (draftCtrl.text.trim().isEmpty) return true;
+        if (!hasDraft || !context.mounted) return true;
         return showGrassBagConfirmDialog(
           context,
           title: '放弃未发送的指令？',
@@ -354,9 +354,9 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       },
       bodyBuilder: (ctx) => _SubagentPromptSheetBody(
         sub: sub,
-        controller: draftCtrl,
+        onDraftChanged: (dirty) => hasDraft = dirty,
       ),
-    ).whenComplete(draftCtrl.dispose);
+    );
   }
 
   void _quoteFromWorkbenchAndReturn(String snippet, {String? sourceLabel}) {
@@ -444,6 +444,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             activeSessionId: s.activeSessionId,
             hasActiveSession: activeSess != null,
             activeSessionTitle: activeSess?.title,
+            isTemporaryChat: s.isTemporaryChat,
             isStreaming: s.isStreaming,
             planMode: s.planMode,
             activeWorkspace: s.activeWorkspaceDisplayName,
@@ -500,50 +501,65 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
         ),
         if (state.activeSession != null) ...[
           const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: GrassBagSecondaryGlassButton(
-                  label: '重命名对话',
-                  icon: CupertinoIcons.pencil,
-                  height: 34,
-                  tier: state.glassTier,
-                  insideGlass: true,
-                  onTap: () {
-                    final active = ref.read(appProvider).activeSession;
-                    if (active != null) {
-                      showRenameSessionSheet(context, ref, active);
-                    }
-                  },
+          if (state.isTemporaryChat)
+            GrassBagSecondaryGlassButton(
+              label: '结束临时聊天并立即清理记录与文件',
+              icon: CupertinoIcons.trash,
+              height: 34,
+              tier: state.glassTier,
+              insideGlass: true,
+              onTap: () {
+                ctrl.exitTemporaryChat();
+                if (!widget.isTabletPane && Navigator.of(context).canPop()) {
+                  Navigator.of(context).pop();
+                }
+              },
+            )
+          else
+            Row(
+              children: [
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: '重命名对话',
+                    icon: CupertinoIcons.pencil,
+                    height: 34,
+                    tier: state.glassTier,
+                    insideGlass: true,
+                    onTap: () {
+                      final active = ref.read(appProvider).activeSession;
+                      if (active != null) {
+                        showRenameSessionSheet(context, ref, active);
+                      }
+                    },
+                  ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: GrassBagSecondaryGlassButton(
-                  label: _forking ? '分支中…' : '分支副本',
-                  icon: CupertinoIcons.arrow_branch,
-                  height: 34,
-                  tier: state.glassTier,
-                  insideGlass: true,
-                  enabled: !state.isStreaming && !_forking,
-                  onTap: (state.isStreaming || _forking)
-                      ? null
-                      : () async {
-                          final navigator = Navigator.of(context);
-                          setState(() => _forking = true);
-                          try {
-                            final ok = await ctrl.forkActiveSession();
-                            if (ok && mounted && !widget.isTabletPane) {
-                              navigator.pop();
+                const SizedBox(width: 8),
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: _forking ? '分支中…' : '分支副本',
+                    icon: CupertinoIcons.arrow_branch,
+                    height: 34,
+                    tier: state.glassTier,
+                    insideGlass: true,
+                    enabled: !state.isStreaming && !_forking,
+                    onTap: (state.isStreaming || _forking)
+                        ? null
+                        : () async {
+                            final navigator = Navigator.of(context);
+                            setState(() => _forking = true);
+                            try {
+                              final ok = await ctrl.forkActiveSession();
+                              if (ok && mounted && !widget.isTabletPane) {
+                                navigator.pop();
+                              }
+                            } finally {
+                              if (mounted) setState(() => _forking = false);
                             }
-                          } finally {
-                            if (mounted) setState(() => _forking = false);
-                          }
-                        },
+                          },
+                  ),
                 ),
-              ),
-            ],
-          ),
+              ],
+            ),
         ],
         const SizedBox(height: 12),
 
@@ -2075,6 +2091,14 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                         ),
                         subtitle: Text(cwd.isNotEmpty ? '$cwd · $statusZh' : '$termId · $statusZh'),
                         onTap: () {
+                          if (status == 'exited') {
+                            ref.read(appProvider.notifier).showToast(
+                                  '该远程终端已结束，正在打开新终端',
+                                  tone: ToastTone.info,
+                                );
+                            widget.onOpenTerminal();
+                            return;
+                          }
                           if (termId.isNotEmpty) {
                             Navigator.of(context).push(
                               GrassBagPageRoute<void>(
@@ -2089,7 +2113,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                             widget.onOpenTerminal();
                           }
                         },
-                        trailing: termId.isNotEmpty
+                        trailing: (termId.isNotEmpty && status != 'exited')
                             ? GrassBagSpringTap(
                                 enablePointerGlow: false,
                                 haptic: true,
@@ -3858,8 +3882,13 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
         for (final sub in state.subagents) ...[
           SubagentLineageCard(
             item: sub,
-            onPrompt: () => _openSubagentPromptSheet(context, sub),
-            onInterrupt: sub.status.toLowerCase() == 'running'
+            onPrompt: (sub.status.toLowerCase() == 'running' ||
+                    sub.status.toLowerCase() == 'pending' ||
+                    sub.status.toLowerCase() == 'queued' ||
+                    sub.status.toLowerCase() == 'waiting')
+                ? () => _openSubagentPromptSheet(context, sub)
+                : null,
+            onInterrupt: (state.isDshConnected && sub.status.toLowerCase() == 'running')
                 ? () async {
                     final ok = await showGrassBagConfirmDialog(
                       context,
@@ -3876,6 +3905,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                     ctrl.openSubagentSession(
                       sub.id,
                       childTitle: sub.name,
+                      worktree: sub.worktreeBranch,
                     );
                     if (!widget.isTabletPane) Navigator.of(context).pop();
                   }
@@ -4641,27 +4671,24 @@ class _AddGoalSheetBodyState extends ConsumerState<_AddGoalSheetBody> {
 class _SubagentPromptSheetBody extends ConsumerStatefulWidget {
   const _SubagentPromptSheetBody({
     required this.sub,
-    this.controller,
+    this.onDraftChanged,
   });
 
   final SubagentItem sub;
-  final TextEditingController? controller;
+  final ValueChanged<bool>? onDraftChanged;
 
   @override
   ConsumerState<_SubagentPromptSheetBody> createState() => _SubagentPromptSheetBodyState();
 }
 
 class _SubagentPromptSheetBodyState extends ConsumerState<_SubagentPromptSheetBody> {
-  late final TextEditingController _ownCtrl = TextEditingController();
-  TextEditingController get _textCtrl => widget.controller ?? _ownCtrl;
+  final TextEditingController _textCtrl = TextEditingController();
   bool _sending = false;
   String? _err;
 
   @override
   void dispose() {
-    if (widget.controller == null) {
-      _ownCtrl.dispose();
-    }
+    _textCtrl.dispose();
     super.dispose();
   }
 
@@ -4679,7 +4706,7 @@ class _SubagentPromptSheetBodyState extends ConsumerState<_SubagentPromptSheetBo
     final ok = await ref.read(appProvider.notifier).promptSubagent(widget.sub.id, msg);
     if (!mounted) return;
     if (ok) {
-      _textCtrl.clear();
+      widget.onDraftChanged?.call(false);
       Navigator.of(context).pop();
     } else {
       setState(() {
@@ -4704,7 +4731,8 @@ class _SubagentPromptSheetBodyState extends ConsumerState<_SubagentPromptSheetBo
           minLines: 2,
           maxLines: 3,
           hasError: _err != null,
-          onChanged: (_) {
+          onChanged: (v) {
+            widget.onDraftChanged?.call(v.trim().isNotEmpty);
             if (_err != null) setState(() => _err = null);
           },
           placeholder: '输入要追加给该子代理的指令…',

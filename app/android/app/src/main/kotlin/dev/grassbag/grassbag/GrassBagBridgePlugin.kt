@@ -149,6 +149,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private var lastObservedNetworkHandle: Long? = null
     private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var speechRecognizer: SpeechRecognizer? = null
+    private val wavRecordLock = Any()
+    private val storageLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
     @Volatile
     private var activeWavRecording = false
     private var wavRecordThread: Thread? = null
@@ -634,7 +636,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             .ifEmpty { "GrassBag-Backup.gbag.enc" }
                         val shareDir = File(activity.cacheDir, "share").apply { mkdirs() }
                         val dest = File(shareDir, safeName)
-                        dest.writeBytes(src.readBytes())
+                        src.copyTo(dest, overwrite = true)
                         val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", dest)
                         val intent = Intent(Intent.ACTION_SEND).apply {
                             type = "application/octet-stream"
@@ -748,8 +750,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     val content = if (name == null) {
                         null
                     } else {
-                        val f = File(File(activity.applicationContext.filesDir, "gb_cache"), name)
-                        runCatching { if (f.isFile) f.readText(Charsets.UTF_8) else null }.getOrNull()
+                        val lock = storageLocks.computeIfAbsent(name) { Any() }
+                        synchronized(lock) {
+                            val f = File(File(activity.applicationContext.filesDir, "gb_cache"), name)
+                            runCatching { if (f.isFile) f.readText(Charsets.UTF_8) else null }.getOrNull()
+                        }
                     }
                     replySafe(result) { it.success(content) }
                 }
@@ -761,17 +766,24 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     val ok = if (name == null || data == null) {
                         false
                     } else {
-                        runCatching {
-                            val dir = File(activity.applicationContext.filesDir, "gb_cache").apply { mkdirs() }
-                            val target = File(dir, name)
-                            val tmp = File(dir, "$name.tmp")
-                            tmp.writeText(data, Charsets.UTF_8)
-                            if (!tmp.renameTo(target)) {
-                                target.writeText(data, Charsets.UTF_8)
-                                runCatching { tmp.delete() }
-                            }
-                            true
-                        }.getOrDefault(false)
+                        val lock = storageLocks.computeIfAbsent(name) { Any() }
+                        synchronized(lock) {
+                            runCatching {
+                                val dir = File(activity.applicationContext.filesDir, "gb_cache").apply { mkdirs() }
+                                val target = File(dir, name)
+                                val tmp = File(dir, "$name.${Thread.currentThread().id}.tmp")
+                                tmp.outputStream().use { out ->
+                                    out.write(data.toByteArray(Charsets.UTF_8))
+                                    out.flush()
+                                    runCatching { out.fd.sync() }
+                                }
+                                if (!tmp.renameTo(target)) {
+                                    target.writeText(data, Charsets.UTF_8)
+                                    runCatching { tmp.delete() }
+                                }
+                                true
+                            }.getOrDefault(false)
+                        }
                     }
                     replySafe(result) { it.success(ok) }
                 }
@@ -780,8 +792,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val name = sanitizeCacheFileName(call.argument<String>("name"))
                 runBg(result) {
                     if (name != null) {
-                        val f = File(File(activity.applicationContext.filesDir, "gb_cache"), name)
-                        runCatching { if (f.exists()) f.delete() }
+                        val lock = storageLocks.computeIfAbsent(name) { Any() }
+                        synchronized(lock) {
+                            val f = File(File(activity.applicationContext.filesDir, "gb_cache"), name)
+                            runCatching { if (f.exists()) f.delete() }
+                        }
                     }
                     replySafe(result) { it.success(true) }
                 }
@@ -984,18 +999,18 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val holdWifiLock = call.argument<Boolean>("holdWifiLock") ?: (wakeLockMs > 0L)
                 val releaseWakeLock = call.argument<Boolean>("releaseWakeLock") ?: false
                 val forceReleaseWakeLock = call.argument<Boolean>("forceReleaseWakeLock") ?: false
-                runBg(result) {
-                    GrassBagEngineService.startOrUpdate(
-                        ctx = activity.applicationContext,
-                        heading = title,
-                        detail = text,
-                        wakeLockMs = wakeLockMs,
-                        releaseWakeLock = releaseWakeLock,
-                        holdWifiLock = holdWifiLock,
-                        forceReleaseWakeLock = forceReleaseWakeLock
-                    )
-                    replySafe(result) { it.success(true) }
-                }
+                // Start FGS synchronously on the main thread inside the foreground lifecycle window
+                // before `onPause()` finishes so Android 12-15 never throws ForegroundServiceStartNotAllowedException.
+                GrassBagEngineService.startOrUpdate(
+                    ctx = activity.applicationContext,
+                    heading = title,
+                    detail = text,
+                    wakeLockMs = wakeLockMs,
+                    releaseWakeLock = releaseWakeLock,
+                    holdWifiLock = holdWifiLock,
+                    forceReleaseWakeLock = forceReleaseWakeLock
+                )
+                replySafe(result) { it.success(true) }
             }
             "service.stop" -> {
                 runBg(result) {
@@ -1137,6 +1152,28 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     }.onFailure {
                         replySafe(result) { it.success(false) }
                     }
+                }
+            }
+            "ephemeral.clearTempFiles" -> {
+                runBg(result) {
+                    runCatching {
+                        closeAllPdfDocs()
+                        activity.applicationContext
+                            .getSharedPreferences(PREFS_CAMERA_STATE, Context.MODE_PRIVATE)
+                            .edit()
+                            .remove("pending_path")
+                            .apply()
+                        listOf(
+                            File(activity.cacheDir, "camera"),
+                            File(activity.cacheDir, "pdf_preview"),
+                            File(activity.cacheDir, "share"),
+                        ).forEach { dir ->
+                            dir.listFiles()?.forEach { f ->
+                                runCatching { f.deleteRecursively() }
+                            }
+                        }
+                    }
+                    replySafe(result) { it.success(true) }
                 }
             }
             "pdf.open" -> {
@@ -1532,7 +1569,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 replySafe(result) { it.success(list) }
             }
             "service.takePendingNotificationActions" -> {
-                val list = drainQueuedNotificationActions()
+                val list = drainQueuedNotificationActions(activity.applicationContext)
                 replySafe(result) { it.success(list) }
             }
             "device.powerThermalStatus" -> {
@@ -1921,6 +1958,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             val camDir = File(activity.cacheDir, "camera").apply { mkdirs() }
             val photo = File(camDir, "gb_photo_${System.currentTimeMillis()}.jpg")
             pendingCameraFile = photo
+            activity.applicationContext
+                .getSharedPreferences(PREFS_CAMERA_STATE, Context.MODE_PRIVATE)
+                .edit()
+                .putString("pending_path", photo.absolutePath)
+                .apply()
             val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", photo)
             val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
                 putExtra(MediaStore.EXTRA_OUTPUT, uri)
@@ -1931,31 +1973,69 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }.onFailure {
             pendingPickResult = null
             pendingCameraFile = null
+            activity.applicationContext
+                .getSharedPreferences(PREFS_CAMERA_STATE, Context.MODE_PRIVATE)
+                .edit()
+                .remove("pending_path")
+                .apply()
             replySafe(result) { it.success(null) }
         }
     }
 
     fun handleActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        val res = pendingPickResult ?: return false
         if (requestCode != REQ_PICK_FILE && requestCode != REQ_CAMERA) return false
+        val camPrefs = activity.applicationContext.getSharedPreferences(PREFS_CAMERA_STATE, Context.MODE_PRIVATE)
+        val persistedCamPath = if (requestCode == REQ_CAMERA) camPrefs.getString("pending_path", null) else null
+        if (requestCode == REQ_CAMERA) {
+            camPrefs.edit().remove("pending_path").apply()
+        }
+        val res = pendingPickResult
         pendingPickResult = null
+        val restoredPhoto = pendingCameraFile ?: persistedCamPath?.let { File(it) }
+        pendingCameraFile = null
+
+        if (res == null) {
+            if (requestCode == REQ_CAMERA) {
+                if (resultCode == Activity.RESULT_OK && restoredPhoto != null && restoredPhoto.exists()) {
+                    runBg {
+                        val payload = readAndCompressCameraPhoto(restoredPhoto)
+                        if (payload != null && payload["error"] == null) {
+                            val shareMap = mapOf<String, Any?>(
+                                "kind" to "share",
+                                "text" to "",
+                                "files" to listOf(payload),
+                            )
+                            if (eventSink != null && !detached) {
+                                sendEvent("share.incoming", shareMap)
+                            } else {
+                                synchronized(lifecycleLock) {
+                                    while (pendingSharedPayloads.size >= 8) pendingSharedPayloads.removeAt(0)
+                                    pendingSharedPayloads.add(shareMap)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    restoredPhoto?.let { runCatching { it.delete() } }
+                }
+                return true
+            }
+            return false
+        }
 
         if (resultCode != Activity.RESULT_OK) {
-            pendingCameraFile?.let { runCatching { it.delete() } }
-            pendingCameraFile = null
+            restoredPhoto?.let { runCatching { it.delete() } }
             replySafe(res) { it.success(null) }
             return true
         }
 
         if (requestCode == REQ_CAMERA) {
-            val photo = pendingCameraFile
-            pendingCameraFile = null
-            if (photo == null || !photo.exists()) {
+            if (restoredPhoto == null || !restoredPhoto.exists()) {
                 replySafe(res) { it.success(null) }
                 return true
             }
             runBg(res) {
-                val payload = readAndCompressCameraPhoto(photo)
+                val payload = readAndCompressCameraPhoto(restoredPhoto)
                 replySafe(res) { it.success(payload) }
             }
             return true
@@ -2774,7 +2854,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     private fun flushPendingNotificationActions() {
         if (detached || eventSink == null) return
-        val actions = drainQueuedNotificationActions()
+        val actions = drainQueuedNotificationActions(activity.applicationContext)
         for (item in actions) {
             sendEvent("notification.action", item)
         }
@@ -2845,10 +2925,24 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
         runBg {
             val files = ArrayList<Map<String, Any?>>()
+            var rejectedCount = 0
             for (uri in uris.take(8)) {
                 val picked = runCatching { readPickedUri(uri) }.getOrNull()
                 if (picked != null && picked["error"] == null) {
                     files.add(picked)
+                } else {
+                    rejectedCount++
+                }
+            }
+            if (rejectedCount > 0) {
+                mainHandler.post {
+                    runCatching {
+                        android.widget.Toast.makeText(
+                            activity.applicationContext,
+                            "有 $rejectedCount 个分享文件超出体积上限或无法读取，已跳过",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             }
             if (joinedText.isEmpty() && files.isEmpty()) return@runBg
@@ -3092,84 +3186,97 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             replySafe(result) { it.success(mapOf("ok" to false, "error" to "permission_denied")) }
             return
         }
-        if (activeWavRecording) {
-            replySafe(result) { it.success(mapOf("ok" to true, "alreadyRecording" to true)) }
-            return
-        }
-        val sampleRate = 16000
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) {
-            replySafe(result) { it.success(mapOf("ok" to false, "error" to "audio_init_failed")) }
-            return
-        }
-        val recorder = runCatching {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBuf * 2, 8192)
-            )
-        }.getOrNull()
-        if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
-            runCatching { recorder?.release() }
-            replySafe(result) { it.success(mapOf("ok" to false, "error" to "recorder_uninitialized")) }
-            return
-        }
-        val pcmOut = ByteArrayOutputStream(sampleRate * 2 * 15)
-        wavBufferStream = pcmOut
-        activeWavRecording = true
-        val worker = Thread({
-            val buf = ByteArray(2048)
-            var lastRmsEmit = 0L
-            try {
-                recorder.startRecording()
-                sendEvent("speech.state", mapOf("state" to "listening"))
-                // Cap single recording at 90s (~2.8 MB PCM) to bound memory safely.
-                val maxBytes = sampleRate * 2 * 90
-                while (activeWavRecording && !detached && pcmOut.size() < maxBytes) {
-                    val read = recorder.read(buf, 0, buf.size)
-                    if (read > 0) {
-                        synchronized(pcmOut) {
-                            pcmOut.write(buf, 0, read)
-                        }
-                        val now = SystemClock.elapsedRealtime()
-                        if (now - lastRmsEmit >= 60L) {
-                            lastRmsEmit = now
-                            var sumSq = 0.0
-                            var samples = 0
-                            var i = 0
-                            while (i + 1 < read) {
-                                val sample = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toDouble()
-                                sumSq += sample * sample
-                                samples++
-                                i += 2
+        runBg(result) {
+            synchronized(wavRecordLock) {
+                if (activeWavRecording) {
+                    replySafe(result) { it.success(mapOf("ok" to true, "alreadyRecording" to true)) }
+                    return@runBg
+                }
+                wavRecordThread?.let { prev ->
+                    runCatching { prev.join(1000L) }
+                    wavRecordThread = null
+                }
+                val sampleRate = 16000
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBuf <= 0) {
+                    replySafe(result) { it.success(mapOf("ok" to false, "error" to "audio_init_failed")) }
+                    return@runBg
+                }
+                val recorder = runCatching {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        maxOf(minBuf * 2, 8192)
+                    )
+                }.getOrNull()
+                if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    runCatching { recorder?.release() }
+                    replySafe(result) { it.success(mapOf("ok" to false, "error" to "recorder_uninitialized")) }
+                    return@runBg
+                }
+                val pcmOut = ByteArrayOutputStream(sampleRate * 2 * 15)
+                wavBufferStream = pcmOut
+                activeWavRecording = true
+                val worker = Thread({
+                    val buf = ByteArray(2048)
+                    var lastRmsEmit = 0L
+                    try {
+                        recorder.startRecording()
+                        sendEvent("speech.state", mapOf("state" to "listening"))
+                        // Cap single recording at 90s (~2.8 MB PCM) to bound memory safely.
+                        val maxBytes = sampleRate * 2 * 90
+                        while (activeWavRecording && !detached && pcmOut.size() < maxBytes) {
+                            val read = recorder.read(buf, 0, buf.size)
+                            if (read < 0) {
+                                activeWavRecording = false
+                                sendEvent("speech.error", mapOf("error" to "audio_read_error_$read"))
+                                break
                             }
-                            if (samples > 0) {
-                                val rms = kotlin.math.sqrt(sumSq / samples) / 32768.0
-                                val db = (20.0 * kotlin.math.log10(maxOf(rms, 1e-4)) + 45.0).coerceIn(-2.0, 12.0)
-                                sendEvent("speech.rms", mapOf("rms" to db, "rmsDb" to db))
+                            if (read > 0) {
+                                synchronized(pcmOut) {
+                                    pcmOut.write(buf, 0, read)
+                                }
+                                val now = SystemClock.elapsedRealtime()
+                                if (now - lastRmsEmit >= 60L) {
+                                    lastRmsEmit = now
+                                    var sumSq = 0.0
+                                    var samples = 0
+                                    var i = 0
+                                    while (i + 1 < read) {
+                                        val sample = ((buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)).toShort().toDouble()
+                                        sumSq += sample * sample
+                                        samples++
+                                        i += 2
+                                    }
+                                    if (samples > 0) {
+                                        val rms = kotlin.math.sqrt(sumSq / samples) / 32768.0
+                                        val db = (20.0 * kotlin.math.log10(maxOf(rms, 1e-4)) + 45.0).coerceIn(-2.0, 12.0)
+                                        sendEvent("speech.rms", mapOf("rms" to db, "rmsDb" to db))
+                                    }
+                                }
                             }
                         }
+                        if (activeWavRecording && !detached && pcmOut.size() >= maxBytes) {
+                            activeWavRecording = false
+                            sendEvent("speech.state", mapOf("state" to "max_duration_reached"))
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        runCatching { recorder.stop() }
+                        runCatching { recorder.release() }
                     }
-                }
-                if (activeWavRecording && !detached && pcmOut.size() >= maxBytes) {
-                    activeWavRecording = false
-                    sendEvent("speech.state", mapOf("state" to "max_duration_reached"))
-                }
-            } catch (_: Throwable) {
-            } finally {
-                runCatching { recorder.stop() }
-                runCatching { recorder.release() }
+                }, "grassbag-wav-rec").apply { isDaemon = true }
+                wavRecordThread = worker
+                worker.start()
+                replySafe(result) { it.success(mapOf("ok" to true)) }
             }
-        }, "grassbag-wav-rec").apply { isDaemon = true }
-        wavRecordThread = worker
-        worker.start()
-        replySafe(result) { it.success(mapOf("ok" to true)) }
+        }
     }
 
     private fun stopNativeWavRecording(result: MethodChannel.Result) {
@@ -3316,6 +3423,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             ttsReady = false
                             pendingTtsSpeech = null
                             currentTtsUtteranceId = null
+                            runCatching { ttsEngine?.shutdown() }
+                            ttsEngine = null
                             sendEvent("tts.state", mapOf("state" to "error", "utteranceId" to targetId))
                             return@post
                         }
@@ -3384,40 +3493,148 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         private const val REQ_CAMERA = 4102
         private const val REQ_RUNTIME_PERM = 4103
         private const val REQ_CAMERA_PERM = 4104
+        private const val PREFS_CAMERA_STATE = "gb_camera_state"
+        private const val PREFS_PENDING_NOTIF_ACTIONS = "gb_pending_notif_actions"
 
         @Volatile
         private var activePlugin: GrassBagBridgePlugin? = null
         private val pendingNotificationActionQueue = ArrayList<Map<String, String>>()
 
-        fun dispatchNotificationAction(payload: Map<String, String>) {
+        fun dispatchNotificationAction(
+            ctx: Context,
+            payload: Map<String, String>,
+            onSettled: (() -> Unit)? = null
+        ) {
             val live = activePlugin
-            if (MainActivity.isMainActivityResumed &&
-                live != null &&
-                !live.detached &&
-                live.eventSink != null
-            ) {
+            if (live != null && !live.detached && live.eventSink != null) {
+                // Deliver ONCE directly over live EventSink (do NOT leave a duplicate in the queue
+                // that would re-fire after Dart's 180s dedupe window expires!).
                 live.sendEvent("notification.action", payload)
+                onSettled?.invoke()
                 return
             }
-            synchronized(pendingNotificationActionQueue) {
-                while (pendingNotificationActionQueue.size >= 16) {
-                    pendingNotificationActionQueue.removeAt(0)
-                }
-                pendingNotificationActionQueue.add(payload)
+            val hostId = payload["hostId"].orEmpty()
+            val interactionId = payload["interactionId"].orEmpty()
+            val decision = payload["decision"].orEmpty()
+            if ((hostId.isEmpty() || hostId == "local") && interactionId.isNotEmpty() && decision.isNotEmpty()) {
+                Thread({
+                    val respondedOverUds = respondLocalUdsInteractionDirect(ctx, interactionId, decision)
+                    if (!respondedOverUds) {
+                        enqueuePersistedNotificationAction(ctx, payload)
+                    }
+                    onSettled?.invoke()
+                }, "gb-notif-uds").start()
+                return
             }
-            // If Flutter engine is alive in background with an attached EventSink, also push
-            // opportunistically while keeping a duplicate-safe ID handled by Dart, OR let
-            // foreground resume drain `pendingNotificationActionQueue` reliably!
-            if (live != null && !live.detached && live.eventSink != null) {
-                live.sendEvent("notification.action", payload)
+            enqueuePersistedNotificationAction(ctx, payload)
+            onSettled?.invoke()
+        }
+
+        private fun respondLocalUdsInteractionDirect(
+            ctx: Context,
+            interactionId: String,
+            decision: String
+        ): Boolean {
+            return runCatching {
+                val sockFile = File(ctx.filesDir, "containers/ubuntu-rootfs/run/grassbag/bridge.sock")
+                if (!sockFile.exists()) return false
+                val tokenFile = File(ctx.filesDir, "containers/ubuntu-rootfs/run/grassbag/bridge.token")
+                val token = if (tokenFile.isFile) tokenFile.readText(Charsets.UTF_8).trim() else ""
+                val bodyBytes = JSONObject().put("decision", decision).toString().toByteArray(Charsets.UTF_8)
+                val encodedId = java.net.URLEncoder.encode(interactionId, "UTF-8")
+                val reqHeader = buildString {
+                    append("POST /gbridge/v1/interactions/$encodedId/respond HTTP/1.1\r\n")
+                    append("Host: localhost\r\n")
+                    if (token.isNotEmpty()) append("Authorization: Bearer $token\r\n")
+                    append("Content-Type: application/json\r\n")
+                    append("Content-Length: ${bodyBytes.size}\r\n")
+                    append("Connection: close\r\n\r\n")
+                }.toByteArray(Charsets.UTF_8)
+                android.net.LocalSocket().use { sock ->
+                    sock.connect(
+                        android.net.LocalSocketAddress(
+                            sockFile.absolutePath,
+                            android.net.LocalSocketAddress.Namespace.FILESYSTEM
+                        )
+                    )
+                    sock.soTimeout = 4000
+                    sock.outputStream.write(reqHeader)
+                    sock.outputStream.write(bodyBytes)
+                    sock.outputStream.flush()
+                    val statusLine = sock.inputStream.bufferedReader(Charsets.UTF_8).readLine().orEmpty()
+                    statusLine.contains(" 200 ") || statusLine.contains(" 204 ")
+                }
+            }.getOrDefault(false)
+        }
+
+        private fun enqueuePersistedNotificationAction(ctx: Context, payload: Map<String, String>) {
+            synchronized(pendingNotificationActionQueue) {
+                val merged = readPersistedActionsLocked(ctx)
+                merged.add(payload)
+                while (merged.size > 16) merged.removeAt(0)
+                pendingNotificationActionQueue.clear()
+                pendingNotificationActionQueue.addAll(merged)
+                writePersistedActionsLocked(ctx, merged)
             }
         }
 
-        fun drainQueuedNotificationActions(): List<Map<String, String>> {
+        private fun readPersistedActionsLocked(ctx: Context): ArrayList<Map<String, String>> {
+            val out = ArrayList<Map<String, String>>()
+            val seen = HashSet<String>()
+            for (m in pendingNotificationActionQueue) {
+                val key = "${m["hostId"]}:${m["interactionId"]}:${m["decision"]}"
+                if (seen.add(key)) out.add(m)
+            }
+            runCatching {
+                val prefs = ctx.getSharedPreferences(PREFS_PENDING_NOTIF_ACTIONS, Context.MODE_PRIVATE)
+                val raw = prefs.getString("items", null)
+                if (!raw.isNullOrEmpty()) {
+                    val arr = org.json.JSONArray(raw)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val m = mapOf(
+                            "interactionId" to obj.optString("interactionId", ""),
+                            "decision" to obj.optString("decision", ""),
+                            "hostId" to obj.optString("hostId", ""),
+                            "sessionId" to obj.optString("sessionId", ""),
+                        )
+                        val key = "${m["hostId"]}:${m["interactionId"]}:${m["decision"]}"
+                        if (m["interactionId"]?.isNotEmpty() == true && seen.add(key)) {
+                            out.add(m)
+                        }
+                    }
+                }
+            }
+            return out
+        }
+
+        private fun writePersistedActionsLocked(ctx: Context, list: List<Map<String, String>>) {
+            runCatching {
+                val prefs = ctx.getSharedPreferences(PREFS_PENDING_NOTIF_ACTIONS, Context.MODE_PRIVATE)
+                if (list.isEmpty()) {
+                    prefs.edit().remove("items").apply()
+                } else {
+                    val arr = org.json.JSONArray()
+                    for (m in list) {
+                        arr.put(JSONObject(m))
+                    }
+                    prefs.edit().putString("items", arr.toString()).apply()
+                }
+            }
+        }
+
+        fun drainQueuedNotificationActions(ctx: Context? = null): List<Map<String, String>> {
             synchronized(pendingNotificationActionQueue) {
-                if (pendingNotificationActionQueue.isEmpty()) return emptyList()
-                val copy = ArrayList(pendingNotificationActionQueue)
+                val resolvedCtx = ctx ?: activePlugin?.activity?.applicationContext
+                val copy = if (resolvedCtx != null) {
+                    readPersistedActionsLocked(resolvedCtx)
+                } else {
+                    ArrayList(pendingNotificationActionQueue)
+                }
                 pendingNotificationActionQueue.clear()
+                if (resolvedCtx != null) {
+                    writePersistedActionsLocked(resolvedCtx, emptyList())
+                }
                 return copy
             }
         }

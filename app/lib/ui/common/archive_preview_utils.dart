@@ -727,9 +727,11 @@ Uint8List? extractArchiveEntryBytes(
 // Smart Text Decoding (UTF-8 BOM / UTF-16 LE / UTF-16 BE)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Decodes raw file bytes into text, transparently handling UTF-8 BOM and
-/// Windows UTF-16 LE / BE BOM without corrupting characters.
+/// Decodes raw file bytes into text, transparently handling UTF-8 BOM,
+/// Windows UTF-16 LE / BE (with or without BOM), and Latin-1 fallback without
+/// corrupting characters with replacement diamonds.
 String decodeTextBytesSmart(Uint8List bytes) {
+  if (bytes.isEmpty) return '';
   if (bytes.length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
     return utf8.decode(Uint8List.sublistView(bytes, 3), allowMalformed: true);
   }
@@ -747,15 +749,65 @@ String decodeTextBytesSmart(Uint8List bytes) {
     }
     return String.fromCharCodes(codeUnits);
   }
-  return utf8.decode(bytes, allowMalformed: true);
+  // Heuristic detection for BOM-less UTF-16LE / UTF-16BE ASCII-heavy text files.
+  final samplePairs = math.min(bytes.length ~/ 2, 256);
+  if (samplePairs >= 4 && bytes.length.isEven) {
+    var evenZeros = 0;
+    var oddZeros = 0;
+    for (var i = 0; i < samplePairs; i++) {
+      if (bytes[i * 2] == 0) evenZeros++;
+      if (bytes[i * 2 + 1] == 0) oddZeros++;
+    }
+    if (oddZeros >= (samplePairs * 0.6) && evenZeros <= (samplePairs * 0.1)) {
+      final codeUnits = <int>[];
+      for (var i = 0; i + 1 < bytes.length; i += 2) {
+        codeUnits.add(bytes[i] | (bytes[i + 1] << 8));
+      }
+      return String.fromCharCodes(codeUnits);
+    }
+    if (evenZeros >= (samplePairs * 0.6) && oddZeros <= (samplePairs * 0.1)) {
+      final codeUnits = <int>[];
+      for (var i = 0; i + 1 < bytes.length; i += 2) {
+        codeUnits.add((bytes[i] << 8) | bytes[i + 1]);
+      }
+      return String.fromCharCodes(codeUnits);
+    }
+  }
+  try {
+    return utf8.decode(bytes);
+  } on FormatException {
+    final decoded = utf8.decode(bytes, allowMalformed: true);
+    var replacementCount = 0;
+    for (final cu in decoded.codeUnits) {
+      if (cu == 0xFFFD) replacementCount++;
+    }
+    // High density of invalid UTF-8 sequences without NUL bytes -> clean Latin-1 fallback.
+    if (decoded.isNotEmpty && (replacementCount / decoded.length) > 0.08) {
+      return latin1.decode(bytes);
+    }
+    return decoded;
+  }
 }
 
-/// Returns true when bytes appear to be binary (ignoring valid UTF-16 BOM text files).
+/// Returns true when bytes appear to be binary (ignoring valid UTF-16 LE/BE text files).
 bool looksLikeBinaryBytesSmart(Uint8List bytes) {
   if (bytes.isEmpty) return false;
   if (bytes.length >= 2 &&
       ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF))) {
     return false;
+  }
+  final samplePairs = math.min(bytes.length ~/ 2, 256);
+  if (samplePairs >= 4 && bytes.length.isEven) {
+    var evenZeros = 0;
+    var oddZeros = 0;
+    for (var i = 0; i < samplePairs; i++) {
+      if (bytes[i * 2] == 0) evenZeros++;
+      if (bytes[i * 2 + 1] == 0) oddZeros++;
+    }
+    if ((oddZeros >= (samplePairs * 0.6) && evenZeros <= (samplePairs * 0.1)) ||
+        (evenZeros >= (samplePairs * 0.6) && oddZeros <= (samplePairs * 0.1))) {
+      return false;
+    }
   }
   final sampleLen = math.min(bytes.length, 4096);
   var bad = 0;

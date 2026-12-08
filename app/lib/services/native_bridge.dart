@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../data/grassbag_storage.dart';
+import '../ui/web/web_embed.dart';
 
 @immutable
 class NativeRuntimeStatus {
@@ -748,12 +749,12 @@ class GrassBagNativeBridge {
     await _safeInvoke<bool>('term.close', {'tabId': tabId});
   }
 
-  /// When set in unit tests, routes non-Android secret persistence through [GrassBagStorage]
-  /// identically to Flutter Web (`kIsWeb`), allowing VM tests to verify Web credential reload.
+  /// When set in unit tests on simulated Android target platform, routes secret persistence
+  /// through [GrassBagStorage] identically to Web / Desktop / iOS.
   @visibleForTesting
   static bool useWebSecretFallbackForTest = false;
 
-  bool get _useWebSecretStorage => kIsWeb || useWebSecretFallbackForTest;
+  bool get _useWebSecretStorage => !isAndroidNative || useWebSecretFallbackForTest;
 
   // Hardware Keystore Vault (Android) with origin-scoped browser storage fallback on Web
   Future<void> putSecret(String key, String value) async {
@@ -1022,6 +1023,25 @@ class GrassBagNativeBridge {
   }
 
   Future<PickedAttachment?> pickAttachment({String mime = '*/*'}) async {
+    if (!isAndroidNative) {
+      if (kIsWeb) {
+        final webPicked = await pickWebFile(accept: mime);
+        if (webPicked == null) return null;
+        return PickedAttachment(
+          name: webPicked.name,
+          mimeType: webPicked.mimeType,
+          size: webPicked.bytes.length,
+          bytes: webPicked.bytes,
+        );
+      }
+      return PickedAttachment(
+        name: 'file',
+        mimeType: mime,
+        size: 0,
+        bytes: Uint8List(0),
+        error: '当前桌面平台暂未挂载原生文件选择器，可直接粘贴文本内容或通过工作区 @ 引用文件',
+      );
+    }
     final res = await _safeInvoke<Map<Object?, Object?>>('picker.pickFile', {'mime': mime});
     if (res == null) return null;
     final err = res['error']?.toString();
@@ -1047,6 +1067,15 @@ class GrassBagNativeBridge {
   }
 
   Future<PickedAttachment?> takePhotoAttachment() async {
+    if (!isAndroidNative) {
+      return PickedAttachment(
+        name: 'photo.jpg',
+        mimeType: 'image/jpeg',
+        size: 0,
+        bytes: Uint8List(0),
+        error: '当前平台暂不支持直接调起相机拍照，请直接粘贴或上传图片文件',
+      );
+    }
     final res = await _safeInvoke<Map<Object?, Object?>>('picker.takePhoto');
     if (res == null) return null;
     final err = res['error']?.toString();
@@ -1073,6 +1102,13 @@ class GrassBagNativeBridge {
 
   Future<void> shareText(String text) async {
     await _safeInvoke<bool>('device.shareText', {'text': text});
+  }
+
+  /// Purges any local Android temporary camera/PDF-preview/share files cached in `activity.cacheDir`
+  /// when closing an ephemeral/temporary chat session.
+  Future<void> clearEphemeralTempFiles() async {
+    if (!isAndroidNative) return;
+    await _safeInvoke<bool>('ephemeral.clearTempFiles');
   }
 
   /// Opens PDF bytes with Android's built-in `PdfRenderer` (zero external native libs).

@@ -213,6 +213,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     } else if (state == AppLifecycleState.resumed) {
       ref.read(appProvider.notifier).handleAppResumed();
+    } else if (state == AppLifecycleState.detached) {
+      ref.read(appProvider.notifier).handleAppDetached();
     }
   }
 
@@ -444,6 +446,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       tolerance: const Tolerance(distance: 0.005, velocity: 0.02),
     );
     _drawerCtrl.animateWith(sim);
+  }
+
+  void _closePopoversKeepKeyboard() {
+    if (_plusOpenNotifier.value) _plusOpenNotifier.value = false;
+    if (_suggestionsOpenNotifier.value) _suggestionsOpenNotifier.value = false;
   }
 
   void _dismissKeyboardAndPopovers() {
@@ -693,10 +700,20 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   /// Zero-clipboard direct excerpt quotation: docks a sleek removable Quote Reply Card
   /// inside the composer without polluting the text field with raw `> ...` markers!
   void _quoteIntoComposer(String rawExcerpt) {
+    _quoteRichIntoComposer(rawExcerpt);
+  }
+
+  void _quoteRichIntoComposer(
+    String rawExcerpt, {
+    String? sourceLabel,
+    String? turnId,
+  }) {
     final trimmed = rawExcerpt.trim();
     if (trimmed.isEmpty) return;
     ref.read(appProvider.notifier).insertComposerQuote(
           trimmed,
+          sourceLabel: sourceLabel,
+          turnId: turnId,
           showFeedbackToast: false,
         );
   }
@@ -868,14 +885,24 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final gen = ++_programmaticScrollGen;
 
     void converge(int remainingPasses, double targetOffset, {required bool animateFirst}) {
-      if (!mounted || gen != _programmaticScrollGen || !_scrollCtrl.hasClients) return;
+      if (!mounted ||
+          gen != _programmaticScrollGen ||
+          !_scrollCtrl.hasClients ||
+          _scrollCtrl.positions.length != 1) {
+        return;
+      }
       final livePos = _scrollCtrl.position;
       final clamped = targetOffset.clamp(livePos.minScrollExtent, livePos.maxScrollExtent);
       void afterMove() {
         if (gen != _programmaticScrollGen) return;
         _isProgrammaticScroll = false;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || gen != _programmaticScrollGen || !_scrollCtrl.hasClients) return;
+          if (!mounted ||
+              gen != _programmaticScrollGen ||
+              !_scrollCtrl.hasClients ||
+              _scrollCtrl.positions.length != 1) {
+            return;
+          }
           final mountedCtx =
               (_turnItemKeys[targetStableKey] ?? _turnItemKeys[turnId])?.currentContext;
           if (mountedCtx != null && mountedCtx.mounted) {
@@ -966,6 +993,68 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     }
     return bestId;
+  }
+
+  void _stepToAdjacentTurn(int delta) {
+    final turns = ref.read(appProvider).turns;
+    if (turns.isEmpty) return;
+    final screenH = MediaQuery.sizeOf(context).height;
+    final probeY = _lastListTopPad + 88.0;
+
+    int? currentIdx;
+    double? currentTopY;
+    double bestDist = double.infinity;
+    for (var i = 0; i < turns.length; i++) {
+      final t = turns[i];
+      final ro = (_turnItemKeys[t.stableKey] ?? _turnItemKeys[t.turnId])
+          ?.currentContext
+          ?.findRenderObject();
+      if (ro is RenderBox && ro.hasSize && ro.attached) {
+        final top = ro.localToGlobal(Offset.zero).dy;
+        final bot = top + ro.size.height;
+        if (bot >= 0 && top <= screenH) {
+          if (probeY >= top && probeY <= bot) {
+            currentIdx = i;
+            currentTopY = top;
+            break;
+          }
+          final dist = (top - probeY).abs();
+          if (dist < bestDist) {
+            bestDist = dist;
+            currentIdx = i;
+            currentTopY = top;
+          }
+        }
+      }
+    }
+
+    int fallbackIdx = turns.length - 1;
+    if (currentIdx == null && _scrollCtrl.hasClients && _scrollCtrl.positions.length == 1) {
+      final pos = _scrollCtrl.position;
+      final span = pos.maxScrollExtent - pos.minScrollExtent;
+      final frac = span > 1.0 ? ((pos.pixels - pos.minScrollExtent) / span).clamp(0.0, 1.0) : 1.0;
+      fallbackIdx = (frac * (turns.length - 1)).round().clamp(0, turns.length - 1);
+    }
+    final resolvedIdx = currentIdx ?? fallbackIdx;
+
+    if (delta < 0) {
+      if (currentTopY != null && currentTopY < _lastListTopPad - 72.0) {
+        GrassBagHaptics.selection();
+        _jumpToTurnById(turns[resolvedIdx].turnId);
+        return;
+      }
+      final prevIdx = (resolvedIdx - 1).clamp(0, turns.length - 1);
+      GrassBagHaptics.selection();
+      _jumpToTurnById(turns[prevIdx].turnId);
+    } else if (delta > 0) {
+      if (resolvedIdx + 1 < turns.length) {
+        GrassBagHaptics.selection();
+        _jumpToTurnById(turns[resolvedIdx + 1].turnId);
+      } else {
+        GrassBagHaptics.selection();
+        _jumpBackToBottom();
+      }
+    }
   }
 
   void _showTurnOutlineSheet() {
@@ -1216,6 +1305,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final stashedAtts = existingEdit != null
         ? existingEdit.stashedAttachments
         : List<ComposerAttachment>.of(snap.pendingAttachments);
+    Future<List<ComposerAttachment>>? hydrationFuture;
+    if (attCount > 0) {
+      hydrationFuture = ref.read(appProvider.notifier).reconstructTurnAttachments(turn);
+    }
     _editingContextNotifier.value = EditingMessageContext(
       turnId: turn.turnId,
       originalText: txt,
@@ -1226,14 +1319,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       originalAttachmentCount: attCount,
       stashedAttachments: stashedAtts,
       references: turn.userMessage?.references ?? const [],
+      pendingAttachmentsHydration: hydrationFuture,
     );
     _composerCtrl.value = TextEditingValue(
       text: txt,
       selection: TextSelection.collapsed(offset: txt.length),
     );
-    if (attCount > 0) {
+    if (hydrationFuture != null) {
       unawaited(
-        ref.read(appProvider.notifier).reconstructTurnAttachments(turn).then((rehydrated) {
+        hydrationFuture.then((rehydrated) {
           if (!mounted) return;
           if (_editingContextNotifier.value?.turnId == turn.turnId) {
             ref.read(appProvider.notifier).setPendingAttachments(rehydrated);
@@ -1728,7 +1822,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       items: [
         GrassBagContextMenuItem(
           label: '空白新对话',
-          subtitle: '在当前工作区开启全新对话',
+          subtitle: appState.isTemporaryChat ? '结束临时聊天并回到常规工作区' : '在当前工作区开启全新对话',
           icon: CupertinoIcons.square_pencil,
           accentColor: t.primary,
           onTap: () {
@@ -1736,6 +1830,30 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             ctrl.startNewChat();
           },
         ),
+        GrassBagContextMenuItem(
+          label: appState.isTemporaryChat ? '开启全新临时聊天' : '临时聊天（无痕）',
+          subtitle: '不保存记录与文件，关闭对话自动清理',
+          icon: CupertinoIcons.eye_slash_fill,
+          accentColor: t.dusk,
+          onTap: () {
+            _dismissKeyboardAndPopovers();
+            if (appState.isTemporaryChat && !appState.isEmptyChat) {
+              ctrl.exitTemporaryChat(silent: true);
+            }
+            ctrl.startTemporaryChat();
+          },
+        ),
+        if (appState.isTemporaryChat)
+          GrassBagContextMenuItem(
+            label: '结束临时聊天并清理',
+            subtitle: '立即销毁当前记录与临时沙箱文件',
+            icon: CupertinoIcons.trash,
+            destructive: true,
+            onTap: () {
+              _dismissKeyboardAndPopovers();
+              ctrl.exitTemporaryChat();
+            },
+          ),
         GrassBagContextMenuItem(
           label: '计划模式新对话',
           subtitle: '先共同制定计划再执行改动',
@@ -1747,7 +1865,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             unawaited(ctrl.setPlanMode(true));
           },
         ),
-        if (!appState.isEmptyChat)
+        if (!appState.isEmptyChat && !appState.isTemporaryChat)
           GrassBagContextMenuItem(
             label: '创建分支对话 (Fork)',
             subtitle: '保留当前上下文分叉继续',
@@ -1828,10 +1946,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final multiHost = !host.isLocal || appState.hosts.length > 1;
 
     return GrassBagLongPressMenuSpec(
-      headerTitle: active.title,
-      headerSubtitle: appState.activeWorkspaceDisplayName.isNotEmpty
-          ? '${appState.activeWorkspaceDisplayName} · ${host.name}'
-          : host.name,
+      headerTitle: appState.isTemporaryChat ? '临时聊天（无痕）' : active.title,
+      headerSubtitle: appState.isTemporaryChat
+          ? '不保存记录与文件 · 关闭自动清理'
+          : (appState.activeWorkspaceDisplayName.isNotEmpty
+              ? '${appState.activeWorkspaceDisplayName} · ${host.name}'
+              : host.name),
       menuWidth: 266.0,
       preferAbove: false,
       quickActions: [
@@ -1845,11 +1965,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           icon: CupertinoIcons.list_number,
           onTap: _showTurnOutlineSheet,
         ),
-        GrassBagContextMenuQuickAction(
-          label: '分支',
-          icon: CupertinoIcons.arrow_branch,
-          onTap: () => unawaited(ctrl.forkActiveSession()),
-        ),
+        if (!appState.isTemporaryChat)
+          GrassBagContextMenuQuickAction(
+            label: '分支',
+            icon: CupertinoIcons.arrow_branch,
+            onTap: () => unawaited(ctrl.forkActiveSession()),
+          ),
         GrassBagContextMenuQuickAction(
           label: '终端',
           icon: CupertinoIcons.chevron_left_slash_chevron_right,
@@ -1857,6 +1978,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         ),
       ],
       items: [
+        if (appState.isTemporaryChat)
+          GrassBagContextMenuItem(
+            label: '结束临时聊天并清理',
+            subtitle: '立即销毁本轮对话记录与全部临时文件',
+            icon: CupertinoIcons.trash,
+            destructive: true,
+            onTap: () {
+              _dismissKeyboardAndPopovers();
+              ctrl.exitTemporaryChat();
+            },
+          ),
         if (isTab)
           GrassBagContextMenuItem(
             label: wbOpen ? '收起右侧工作台' : '展开右侧工作台',
@@ -1878,23 +2010,38 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             icon: CupertinoIcons.sidebar_right,
             onTap: _openSessionDetail,
           ),
-        GrassBagContextMenuItem(
-          label: '重命名对话',
-          icon: CupertinoIcons.pencil,
-          onTap: () => showRenameSessionSheet(context, ref, active),
-        ),
-        GrassBagContextMenuItem(
-          label: '导出为 Markdown',
-          icon: CupertinoIcons.share,
-          onTap: () => ctrl.exportActiveSession(),
-        ),
-        if (!host.directMode)
+        if (!appState.isTemporaryChat)
           GrassBagContextMenuItem(
-            label: '导出完整会话 ZIP',
-            subtitle: '含对话全文、附件与子代理记录',
-            icon: CupertinoIcons.archivebox,
-            onTap: () => unawaited(ctrl.exportActiveSessionZip()),
+            label: '重命名对话',
+            icon: CupertinoIcons.pencil,
+            onTap: () => showRenameSessionSheet(context, ref, active),
           ),
+        if (appState.expandedStepIds.isNotEmpty ||
+            appState.expandedTurnProcessIds.isNotEmpty ||
+            !appState.autoFoldSteps)
+          GrassBagContextMenuItem(
+            label: '收起全部思考与过程',
+            subtitle: '一键折叠已展开的思考与工具执行详情',
+            icon: CupertinoIcons.chevron_compact_up,
+            onTap: () {
+              ctrl.collapseAllTurnProcesses();
+              ctrl.showToast('已收起全部思考与过程', tone: ToastTone.ok);
+            },
+          ),
+        if (!appState.isTemporaryChat) ...[
+          GrassBagContextMenuItem(
+            label: '导出为 Markdown',
+            icon: CupertinoIcons.share,
+            onTap: () => ctrl.exportActiveSession(),
+          ),
+          if (!host.directMode)
+            GrassBagContextMenuItem(
+              label: '导出完整会话 ZIP',
+              subtitle: '含对话全文、附件与子代理记录',
+              icon: CupertinoIcons.archivebox,
+              onTap: () => unawaited(ctrl.exportActiveSessionZip()),
+            ),
+        ],
         if (multiHost)
           GrassBagContextMenuItem(
             label: '切换主机 · ${host.name}',
@@ -2287,9 +2434,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           final sess = s.activeSession;
           return (
             isEmptyChat: s.isEmptyChat,
+            isTemporaryChat: s.isTemporaryChat,
             activeSessionId: s.activeSessionId,
-            activeSessionTitle: sess?.title ?? s.activeChildTitle ?? '新对话',
-            activeWorkspaceName: s.activeWorkspaceDisplayName,
+            activeSessionTitle: s.isTemporaryChat
+                ? '临时聊天'
+                : (sess?.title ?? s.activeChildTitle ?? '新对话'),
+            activeWorkspaceName: s.isTemporaryChat
+                ? '无痕沙箱 · 关闭自动清理'
+                : s.activeWorkspaceDisplayName,
             hasActiveSession: sess != null || s.activeSessionId != null,
             parentSessionId: s.parentSessionId,
             parentSessionTitle: s.parentSessionTitle,
@@ -2496,6 +2648,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               onOpenTerminal: _openTerminal,
               onPrefillPrompt: _prefillComposer,
               onQuoteExcerpt: _quoteIntoComposer,
+              onQuoteRichExcerpt: _quoteRichIntoComposer,
               onEditTurn: _startEditingTurn,
               onTypingActiveChanged: _handleTypingActiveChanged,
               editingContextListenable: _editingContextNotifier,
@@ -2662,367 +2815,383 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                         tier: shellSlice.glassTier,
                         child: Builder(
                           builder: (_) {
+                            // Exact Apple iOS NavigationBar symmetric Stack geometry:
+                            // Left & right chrome buttons sit pinned at 0..leftChromeW and
+                            // rightChromeW..end, while the center title slot uses symmetric
+                            // `left: sideClearance, right: sideClearance` so the title pill's
+                            // horizontal midpoint is mathematically locked to `barWidth / 2.0`
+                            // across EVERY phone, split-screen, tablet, and desktop state!
                             final leftChromeW = showTopLeftBtn
-                                ? ((isTab && !shellSlice.tabletSidebarOpen) ? 108.0 : 54.0)
+                                ? ((isTab && !shellSlice.tabletSidebarOpen) ? 106.0 : 52.0)
                                 : 0.0;
-                            final showInChatSearchBtn =
-                                !shellSlice.isEmptyChat && shellSlice.hasActiveSession;
-                            final rightChromeW = (showInChatSearchBtn ? 52.0 : 0.0) +
-                                (showTopRightBtn ? 54.0 : 0.0);
+                            final rightChromeW = showTopRightBtn ? 52.0 : 0.0;
+                            final sideClearance = math.max(leftChromeW, rightChromeW);
                             final showStackedHeader = !shellSlice.isEmptyChat &&
                                 (shellSlice.activeWorkspaceName.isNotEmpty ||
                                     !shellSlice.hostIsLocal ||
                                     shellSlice.hostsCount > 1);
                             final showHostInSub =
                                 !shellSlice.hostIsLocal || shellSlice.hostsCount > 1;
-                            return Row(
+                            return Stack(
+                              alignment: Alignment.center,
                               children: [
-                                if (showTopLeftBtn) ...[
-                                  SizedBox(
-                                    width: 44,
-                                    height: 44,
-                                    child: Stack(
-                                      clipBehavior: Clip.none,
+                                if (!hideCenterTitle)
+                                  Positioned(
+                                    top: 0,
+                                    bottom: 0,
+                                    left: sideClearance,
+                                    right: sideClearance,
+                                    child: Center(
+                                      child: Builder(
+                                        builder: (pillCtx) {
+                                          final clampedTitleScaler =
+                                              MediaQuery.textScalerOf(pillCtx)
+                                                  .clamp(maxScaleFactor: 1.15);
+                                          final pillContent = AnimatedSize(
+                                            duration: GrassBagMotion.duration(
+                                              context,
+                                              const Duration(milliseconds: 220),
+                                              reduced: const Duration(milliseconds: 1),
+                                            ),
+                                            curve: Curves.easeOutCubic,
+                                            alignment: Alignment.center,
+                                            child: AnimatedSwitcher(
+                                              duration: GrassBagMotion.duration(
+                                                context,
+                                                const Duration(milliseconds: 200),
+                                              ),
+                                              switchInCurve:
+                                                  GrassBagMotion.nonOverlappingInCurve,
+                                              switchOutCurve:
+                                                  GrassBagMotion.nonOverlappingOutCurve,
+                                              child: showStackedHeader
+                                                  ? Column(
+                                                      key: ValueKey(
+                                                        'stacked:${shellSlice.hostId}:${shellSlice.activeWorkspaceName}:${shellSlice.activeSessionTitle}',
+                                                      ),
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      mainAxisAlignment: MainAxisAlignment.center,
+                                                      crossAxisAlignment: CrossAxisAlignment.center,
+                                                      children: [
+                                                        Row(
+                                                          mainAxisSize: MainAxisSize.min,
+                                                          children: [
+                                                            GrassBagStatusDot(
+                                                              size: 6.5,
+                                                              color: shellSlice.isTemporaryChat
+                                                                  ? t.dusk
+                                                                  : hostDotColor,
+                                                              pulsing: !hostHealthy &&
+                                                                  !hostHasErr &&
+                                                                  hostIsConnecting,
+                                                            ),
+                                                            const SizedBox(width: 6.5),
+                                                            if (shellSlice.isTemporaryChat) ...[
+                                                              Icon(
+                                                                CupertinoIcons.eye_slash_fill,
+                                                                size: 13.0,
+                                                                color: t.dusk,
+                                                              ),
+                                                              const SizedBox(width: 4),
+                                                            ],
+                                                            Flexible(
+                                                              child: Text(
+                                                                shellSlice.activeSessionTitle,
+                                                                maxLines: 1,
+                                                                overflow: TextOverflow.ellipsis,
+                                                                textAlign: TextAlign.center,
+                                                                textScaler: clampedTitleScaler,
+                                                                style: TextStyle(
+                                                                  fontSize: 13.5,
+                                                                  fontWeight: FontWeight.w600,
+                                                                  height: 1.12,
+                                                                  letterSpacing: -0.25,
+                                                                  color: t.text,
+                                                                ),
+                                                              ),
+                                                            ),
+                                                            if (isTab &&
+                                                                shellSlice.hasActiveSession) ...[
+                                                              const SizedBox(width: 4),
+                                                              Icon(
+                                                                CupertinoIcons.chevron_down,
+                                                                size: 10.5,
+                                                                color: t.text2,
+                                                              ),
+                                                            ] else if (!isTab &&
+                                                                shellSlice.hasActiveSession) ...[
+                                                              const SizedBox(width: 4),
+                                                              Icon(
+                                                                CupertinoIcons.chevron_right,
+                                                                size: 10.5,
+                                                                color: t.text2,
+                                                              ),
+                                                            ],
+                                                          ],
+                                                        ),
+                                                        const SizedBox(height: 1.5),
+                                                        Row(
+                                                          mainAxisSize: MainAxisSize.min,
+                                                          children: [
+                                                            Flexible(
+                                                              child: _HeaderLiveSubtitle(
+                                                                workspaceName:
+                                                                    shellSlice.activeWorkspaceName,
+                                                                fallbackHostName:
+                                                                    shellSlice.hostName,
+                                                                showHostName: showHostInSub,
+                                                                hostIsLocal: shellSlice.hostIsLocal,
+                                                                textScaler: clampedTitleScaler,
+                                                              ),
+                                                            ),
+                                                          ],
+                                                        ),
+                                                      ],
+                                                    )
+                                                  : Row(
+                                                      key: ValueKey(
+                                                        shellSlice.isEmptyChat
+                                                            ? 'host:${shellSlice.hostId}:${shellSlice.hostName}'
+                                                            : '${shellSlice.hostId}:${shellSlice.activeSessionTitle}',
+                                                      ),
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        GrassBagStatusDot(
+                                                          size: 7.0,
+                                                          color: shellSlice.isTemporaryChat
+                                                              ? t.dusk
+                                                              : hostDotColor,
+                                                          pulsing: !hostHealthy &&
+                                                              !hostHasErr &&
+                                                              hostIsConnecting,
+                                                        ),
+                                                        const SizedBox(width: 6.5),
+                                                        if (shellSlice.isTemporaryChat) ...[
+                                                          Icon(
+                                                            CupertinoIcons.eye_slash_fill,
+                                                            size: 14.0,
+                                                            color: t.dusk,
+                                                          ),
+                                                          const SizedBox(width: 5),
+                                                        ],
+                                                        Flexible(
+                                                          child: Text(
+                                                            shellSlice.isEmptyChat
+                                                                ? (shellSlice.isTemporaryChat
+                                                                    ? '临时聊天 · ${shellSlice.hostName}'
+                                                                    : shellSlice.hostName)
+                                                                : shellSlice.activeSessionTitle,
+                                                            maxLines: 1,
+                                                            overflow: TextOverflow.ellipsis,
+                                                            textAlign: TextAlign.center,
+                                                            textScaler: clampedTitleScaler,
+                                                            style: TextStyle(
+                                                              fontSize: 15.0,
+                                                              fontWeight: FontWeight.w600,
+                                                              letterSpacing: -0.25,
+                                                              color: t.text,
+                                                            ),
+                                                          ),
+                                                        ),
+                                                        if (!shellSlice.isEmptyChat)
+                                                          _HeaderLiveStatusChip(
+                                                            textScaler: clampedTitleScaler,
+                                                          ),
+                                                        if (shellSlice.isEmptyChat ||
+                                                            (shellSlice.hasActiveSession &&
+                                                                isTab)) ...[
+                                                          const SizedBox(width: 4.5),
+                                                          Icon(
+                                                            CupertinoIcons.chevron_down,
+                                                            size: 11.5,
+                                                            color: t.text2,
+                                                          ),
+                                                        ] else if (!isTab &&
+                                                            shellSlice.hasActiveSession) ...[
+                                                          const SizedBox(width: 4),
+                                                          Icon(
+                                                            CupertinoIcons.chevron_right,
+                                                            size: 11.5,
+                                                            color: t.text2,
+                                                          ),
+                                                        ],
+                                                      ],
+                                                    ),
+                                            ),
+                                          );
+                                          final pillButton = Tooltip(
+                                            message: shellSlice.isEmptyChat
+                                                ? '点击管理主机 · 长按快速切换'
+                                                : (isTab ? '对话操作与详情' : '点击打开工作台 · 长按更多操作'),
+                                            child: GrassBagGlassPillButton(
+                                              key: _titlePillKey,
+                                              tier: shellSlice.glassTier,
+                                              height: 44,
+                                              useOwnLayer: false,
+                                              padding: const EdgeInsets.symmetric(horizontal: 14),
+                                              onTap: shellSlice.isEmptyChat
+                                                  ? () {
+                                                      _dismissKeyboardAndPopovers();
+                                                      showHostQuickSheet(
+                                                        context,
+                                                        ref,
+                                                        onOpenHostSettings: () => _openSettings(
+                                                          initialSection: SettingsSection.hosts,
+                                                        ),
+                                                      );
+                                                    }
+                                                  : () {
+                                                      _dismissKeyboardAndPopovers();
+                                                      _openSessionTitleAction();
+                                                    },
+                                              child: pillContent,
+                                            ),
+                                          );
+                                          return GrassBagGlassLongPressTrigger(
+                                            tier: shellSlice.glassTier,
+                                            anticipationBorderRadius: 22.0,
+                                            onWillOpen: _closePopoversKeepKeyboard,
+                                            menuBuilder: _buildTitlePillLongPressMenu,
+                                            liftedBuilder: (_) => GrassBagGlassPillButton(
+                                              tier: shellSlice.glassTier,
+                                              height: 44,
+                                              useOwnLayer: true,
+                                              padding: const EdgeInsets.symmetric(horizontal: 14),
+                                              onTap: () {},
+                                              child: pillContent,
+                                            ),
+                                            child: pillButton,
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                if (showTopLeftBtn)
+                                  Positioned(
+                                    top: 0,
+                                    bottom: 0,
+                                    left: 0,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
                                       children: [
-                                        GrassBagGlassCircleButton(
-                                          key: ValueKey('top-left-$isTab'),
-                                          icon: isTab
-                                              ? CupertinoIcons.sidebar_left
-                                              : CupertinoIcons.line_horizontal_3,
-                                          iconSize: 20.5,
-                                          useOwnLayer: false,
-                                          tooltip: isTab ? '展开侧边栏' : '打开侧边栏',
-                                          tier: shellSlice.glassTier,
-                                          onTap: () {
-                                            _dismissKeyboardAndPopovers();
-                                            if (isTab) {
-                                              if (!canDualPane && shellSlice.tabletWorkbenchOpen) {
-                                                ctrl.setTabletWorkbenchOpen(false);
-                                              }
-                                              ctrl.setTabletSidebarOpen(true);
-                                            } else {
-                                              _openPhoneDrawer();
-                                            }
-                                          },
-                                        ),
-                                        const Positioned(
-                                          top: -1,
-                                          right: -1,
-                                          child: IgnorePointer(
-                                            child: _DrawerButtonStatusBadge(),
+                                        SizedBox(
+                                          width: 44,
+                                          height: 44,
+                                          child: Stack(
+                                            clipBehavior: Clip.none,
+                                            children: [
+                                              GrassBagGlassCircleButton(
+                                                key: ValueKey('top-left-$isTab'),
+                                                icon: isTab
+                                                    ? CupertinoIcons.sidebar_left
+                                                    : CupertinoIcons.line_horizontal_3,
+                                                iconSize: 20.5,
+                                                useOwnLayer: false,
+                                                tooltip: isTab ? '展开侧边栏' : '打开侧边栏',
+                                                tier: shellSlice.glassTier,
+                                                onTap: () {
+                                                  _dismissKeyboardAndPopovers();
+                                                  if (isTab) {
+                                                    if (!canDualPane &&
+                                                        shellSlice.tabletWorkbenchOpen) {
+                                                      ctrl.setTabletWorkbenchOpen(false);
+                                                    }
+                                                    ctrl.setTabletSidebarOpen(true);
+                                                  } else {
+                                                    _openPhoneDrawer();
+                                                  }
+                                                },
+                                              ),
+                                              const Positioned(
+                                                top: -1,
+                                                right: -1,
+                                                child: IgnorePointer(
+                                                  child: _DrawerButtonStatusBadge(),
+                                                ),
+                                              ),
+                                            ],
                                           ),
                                         ),
+                                        if (isTab && !shellSlice.tabletSidebarOpen) ...[
+                                          const SizedBox(width: 10),
+                                          SizedBox(
+                                            width: 44,
+                                            height: 44,
+                                            child: GrassBagGlassLongPressTrigger(
+                                              tier: shellSlice.glassTier,
+                                              isCircle: true,
+                                              onWillOpen: _closePopoversKeepKeyboard,
+                                              menuBuilder: _buildNewChatLongPressMenu,
+                                              liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                                icon: CupertinoIcons.square_pencil,
+                                                iconSize: 19.5,
+                                                useOwnLayer: true,
+                                                tier: shellSlice.glassTier,
+                                                onTap: () {},
+                                              ),
+                                              child: GrassBagGlassCircleButton(
+                                                key: const ValueKey('top-left-tab-new-chat'),
+                                                icon: CupertinoIcons.square_pencil,
+                                                iconSize: 19.5,
+                                                useOwnLayer: false,
+                                                tooltip: '新对话 · 长按更多方式',
+                                                tier: shellSlice.glassTier,
+                                                onTap: () {
+                                                  _dismissKeyboardAndPopovers();
+                                                  ctrl.startNewChat();
+                                                },
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                       ],
                                     ),
                                   ),
-                                  const SizedBox(width: 10),
-                                  if (isTab && !shellSlice.tabletSidebarOpen) ...[
-                                    SizedBox(
+                                if (showTopRightBtn)
+                                  Positioned(
+                                    top: 0,
+                                    bottom: 0,
+                                    right: 0,
+                                    child: SizedBox(
                                       width: 44,
                                       height: 44,
                                       child: GrassBagGlassLongPressTrigger(
                                         tier: shellSlice.glassTier,
                                         isCircle: true,
-                                        onWillOpen: _dismissKeyboardAndPopovers,
+                                        enabled: !isTab,
+                                        onWillOpen: _closePopoversKeepKeyboard,
                                         menuBuilder: _buildNewChatLongPressMenu,
                                         liftedBuilder: (_) => GrassBagGlassCircleButton(
                                           icon: CupertinoIcons.square_pencil,
-                                          iconSize: 19.5,
+                                          iconSize: 20.0,
                                           useOwnLayer: true,
                                           tier: shellSlice.glassTier,
                                           onTap: () {},
                                         ),
                                         child: GrassBagGlassCircleButton(
-                                          key: const ValueKey('top-left-tab-new-chat'),
-                                          icon: CupertinoIcons.square_pencil,
-                                          iconSize: 19.5,
+                                          key: ValueKey('top-right-$isTab'),
+                                          icon: isTab
+                                              ? CupertinoIcons.sidebar_right
+                                              : CupertinoIcons.square_pencil,
+                                          iconSize: 20.0,
                                           useOwnLayer: false,
-                                          tooltip: '新对话 · 长按更多方式',
+                                          tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
                                           tier: shellSlice.glassTier,
                                           onTap: () {
                                             _dismissKeyboardAndPopovers();
-                                            ctrl.startNewChat();
+                                            if (isTab) {
+                                              if (!canDualPane && shellSlice.tabletSidebarOpen) {
+                                                ctrl.setTabletSidebarOpen(false);
+                                              }
+                                              ctrl.setTabletWorkbenchOpen(true);
+                                            } else {
+                                              ctrl.startNewChat();
+                                            }
                                           },
                                         ),
                                       ),
                                     ),
-                                    const SizedBox(width: 10),
-                                  ],
-                                ],
-                                if (!hideCenterTitle &&
-                                    MediaQuery.sizeOf(context).width >= 520 &&
-                                    leftChromeW < rightChromeW)
-                                  SizedBox(width: rightChromeW - leftChromeW),
-                                Expanded(
-                                  child: hideCenterTitle
-                                      ? const SizedBox.shrink()
-                                      : Center(
-                                          child: Builder(
-                                            builder: (pillCtx) {
-                                              final clampedTitleScaler =
-                                                  MediaQuery.textScalerOf(pillCtx)
-                                                      .clamp(maxScaleFactor: 1.15);
-                                              final pillContent = AnimatedSize(
-                                                duration: GrassBagMotion.duration(
-                                                  context,
-                                                  const Duration(milliseconds: 220),
-                                                  reduced: const Duration(milliseconds: 1),
-                                                ),
-                                                curve: Curves.easeOutCubic,
-                                                alignment: Alignment.center,
-                                                child: AnimatedSwitcher(
-                                                  duration: GrassBagMotion.duration(
-                                                    context,
-                                                    const Duration(milliseconds: 200),
-                                                  ),
-                                                  switchInCurve:
-                                                      GrassBagMotion.nonOverlappingInCurve,
-                                                  switchOutCurve:
-                                                      GrassBagMotion.nonOverlappingOutCurve,
-                                                  child: showStackedHeader
-                                                    ? Column(
-                                                        key: ValueKey(
-                                                          'stacked:${shellSlice.hostId}:${shellSlice.activeWorkspaceName}:${shellSlice.activeSessionTitle}',
-                                                        ),
-                                                        mainAxisSize: MainAxisSize.min,
-                                                        mainAxisAlignment: MainAxisAlignment.center,
-                                                        children: [
-                                                          Row(
-                                                            mainAxisSize: MainAxisSize.min,
-                                                            children: [
-                                                              GrassBagStatusDot(
-                                                                size: 6.5,
-                                                                color: hostDotColor,
-                                                                pulsing: !hostHealthy &&
-                                                                    !hostHasErr &&
-                                                                    hostIsConnecting,
-                                                              ),
-                                                              const SizedBox(width: 6),
-                                                              Flexible(
-                                                                child: Text(
-                                                                  shellSlice.activeSessionTitle,
-                                                                  maxLines: 1,
-                                                                  overflow: TextOverflow.ellipsis,
-                                                                  textScaler: clampedTitleScaler,
-                                                                  style: TextStyle(
-                                                                    fontSize: 13.5,
-                                                                    fontWeight: FontWeight.w600,
-                                                                    height: 1.12,
-                                                                    letterSpacing: -0.25,
-                                                                    color: t.text,
-                                                                  ),
-                                                                ),
-                                                              ),
-                                                              if (isTab &&
-                                                                  shellSlice.hasActiveSession) ...[
-                                                                const SizedBox(width: 4),
-                                                                Icon(
-                                                                  CupertinoIcons.chevron_down,
-                                                                  size: 11.0,
-                                                                  color: t.text2,
-                                                                ),
-                                                              ] else if (!isTab &&
-                                                                  shellSlice.hasActiveSession) ...[
-                                                                const SizedBox(width: 4),
-                                                                Icon(
-                                                                  CupertinoIcons.chevron_right,
-                                                                  size: 11.0,
-                                                                  color: t.text2,
-                                                                ),
-                                                              ],
-                                                            ],
-                                                          ),
-                                                          const SizedBox(height: 1.5),
-                                                          Row(
-                                                            mainAxisSize: MainAxisSize.min,
-                                                            children: [
-                                                              Flexible(
-                                                                child: _HeaderLiveSubtitle(
-                                                                  workspaceName: shellSlice.activeWorkspaceName,
-                                                                  fallbackHostName: shellSlice.hostName,
-                                                                  showHostName: showHostInSub,
-                                                                  hostIsLocal: shellSlice.hostIsLocal,
-                                                                  textScaler: clampedTitleScaler,
-                                                                ),
-                                                              ),
-                                                            ],
-                                                          ),
-                                                        ],
-                                                      )
-                                                    : Row(
-                                                        key: ValueKey(
-                                                          shellSlice.isEmptyChat
-                                                              ? 'host:${shellSlice.hostId}:${shellSlice.hostName}'
-                                                              : '${shellSlice.hostId}:${shellSlice.activeSessionTitle}',
-                                                        ),
-                                                        mainAxisSize: MainAxisSize.min,
-                                                        children: [
-                                                          GrassBagStatusDot(
-                                                            size: 7.5,
-                                                            color: hostDotColor,
-                                                            pulsing: !hostHealthy &&
-                                                                !hostHasErr &&
-                                                                hostIsConnecting,
-                                                          ),
-                                                          const SizedBox(width: 7),
-                                                          Flexible(
-                                                            child: Text(
-                                                              shellSlice.isEmptyChat
-                                                                  ? shellSlice.hostName
-                                                                  : shellSlice.activeSessionTitle,
-                                                              maxLines: 1,
-                                                              overflow: TextOverflow.ellipsis,
-                                                              textScaler: clampedTitleScaler,
-                                                              style: TextStyle(
-                                                                fontSize: 15.0,
-                                                                fontWeight: FontWeight.w600,
-                                                                letterSpacing: -0.25,
-                                                                color: t.text,
-                                                              ),
-                                                            ),
-                                                          ),
-                                                          if (!shellSlice.isEmptyChat)
-                                                            _HeaderLiveStatusChip(
-                                                              textScaler: clampedTitleScaler,
-                                                            ),
-                                                          if (shellSlice.isEmptyChat ||
-                                                              (shellSlice.hasActiveSession && isTab)) ...[
-                                                            const SizedBox(width: 5),
-                                                            Icon(
-                                                              CupertinoIcons.chevron_down,
-                                                              size: 12.0,
-                                                              color: t.text2,
-                                                            ),
-                                                          ] else if (!isTab &&
-                                                              shellSlice.hasActiveSession) ...[
-                                                            const SizedBox(width: 4),
-                                                            Icon(
-                                                              CupertinoIcons.chevron_right,
-                                                              size: 11.5,
-                                                              color: t.text2,
-                                                            ),
-                                                          ],
-                                                        ],
-                                                      ),
-                                                ),
-                                              );
-                                              final pillButton = Tooltip(
-                                                message: shellSlice.isEmptyChat
-                                                    ? '点击管理主机 · 长按快速切换'
-                                                    : (isTab ? '对话操作与详情' : '点击打开工作台 · 长按更多操作'),
-                                                child: GrassBagGlassPillButton(
-                                                  key: _titlePillKey,
-                                                  tier: shellSlice.glassTier,
-                                                  height: 44,
-                                                  useOwnLayer: false,
-                                                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                                                  onTap: shellSlice.isEmptyChat
-                                                      ? () {
-                                                          _dismissKeyboardAndPopovers();
-                                                          showHostQuickSheet(
-                                                            context,
-                                                            ref,
-                                                            onOpenHostSettings: () => _openSettings(
-                                                              initialSection: SettingsSection.hosts,
-                                                            ),
-                                                          );
-                                                        }
-                                                      : () {
-                                                          _dismissKeyboardAndPopovers();
-                                                          _openSessionTitleAction();
-                                                        },
-                                                  child: pillContent,
-                                                ),
-                                              );
-                                              return GrassBagGlassLongPressTrigger(
-                                                tier: shellSlice.glassTier,
-                                                anticipationBorderRadius: 22.0,
-                                                onWillOpen: _dismissKeyboardAndPopovers,
-                                                menuBuilder: _buildTitlePillLongPressMenu,
-                                                liftedBuilder: (_) => GrassBagGlassPillButton(
-                                                  tier: shellSlice.glassTier,
-                                                  height: 44,
-                                                  useOwnLayer: true,
-                                                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                                                  onTap: () {},
-                                                  child: pillContent,
-                                                ),
-                                                child: pillButton,
-                                              );
-                                            },
-                                          ),
-                                        ),
-                                ),
-                                if (!hideCenterTitle &&
-                                    MediaQuery.sizeOf(context).width >= 520 &&
-                                    rightChromeW < leftChromeW)
-                                  SizedBox(width: leftChromeW - rightChromeW),
-                                if (showInChatSearchBtn) ...[
-                                  const SizedBox(width: 8),
-                                  SizedBox(
-                                    width: 44,
-                                    height: 44,
-                                    child: Center(
-                                      child: GrassBagGlassCircleButton(
-                                        key: const ValueKey('top-inchat-search-btn'),
-                                        icon: _inChatSearchOpen
-                                            ? CupertinoIcons.xmark
-                                            : CupertinoIcons.search,
-                                        iconSize: _inChatSearchOpen ? 17.0 : 19.5,
-                                        iconColor: _inChatSearchOpen ? t.primary : null,
-                                        size: 44,
-                                        useOwnLayer: false,
-                                        tooltip: _inChatSearchOpen ? '收起搜索' : '搜索本对话',
-                                        tier: shellSlice.glassTier,
-                                        onTap: _inChatSearchOpen
-                                            ? _closeInChatSearch
-                                            : _openInChatSearch,
-                                      ),
-                                    ),
                                   ),
-                                ],
-                                if (showTopRightBtn) ...[
-                                  const SizedBox(width: 10),
-                                  SizedBox(
-                                    width: 44,
-                                    height: 44,
-                                    child: GrassBagGlassLongPressTrigger(
-                                      tier: shellSlice.glassTier,
-                                      isCircle: true,
-                                      enabled: !isTab,
-                                      onWillOpen: _dismissKeyboardAndPopovers,
-                                      menuBuilder: _buildNewChatLongPressMenu,
-                                      liftedBuilder: (_) => GrassBagGlassCircleButton(
-                                        icon: CupertinoIcons.square_pencil,
-                                        iconSize: 20.0,
-                                        useOwnLayer: true,
-                                        tier: shellSlice.glassTier,
-                                        onTap: () {},
-                                      ),
-                                      child: GrassBagGlassCircleButton(
-                                        key: ValueKey('top-right-$isTab'),
-                                        icon: isTab
-                                            ? CupertinoIcons.sidebar_right
-                                            : CupertinoIcons.square_pencil,
-                                        iconSize: 20.0,
-                                        useOwnLayer: false,
-                                        tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
-                                        tier: shellSlice.glassTier,
-                                        onTap: () {
-                                          _dismissKeyboardAndPopovers();
-                                          if (isTab) {
-                                            if (!canDualPane && shellSlice.tabletSidebarOpen) {
-                                              ctrl.setTabletSidebarOpen(false);
-                                            }
-                                            ctrl.setTabletWorkbenchOpen(true);
-                                          } else {
-                                            ctrl.startNewChat();
-                                          }
-                                        },
-                                      ),
-                                    ),
-                                  ),
-                                ],
                               ],
                             );
                           },
@@ -3048,6 +3217,80 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        GrassBagSmoothDisclosure(
+                          expanded: shellSlice.isTemporaryChat && !shellSlice.isEmptyChat,
+                          fade: true,
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 520),
+                                child: GrassBagFresnelGlassSurface(
+                                  borderRadius: 999,
+                                  padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        CupertinoIcons.eye_slash_fill,
+                                        size: 14,
+                                        color: t.dusk,
+                                      ),
+                                      const SizedBox(width: 7),
+                                      Expanded(
+                                        child: Text(
+                                          '临时聊天 · 不保存对话记录与任何文件',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12.0,
+                                            fontWeight: FontWeight.w500,
+                                            color: t.text2,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      GrassBagSpringTap(
+                                        key: const ValueKey('exit-temp-chat-btn'),
+                                        pressedScale: 0.94,
+                                        haptic: true,
+                                        onTap: () {
+                                          _dismissKeyboardAndPopovers();
+                                          ctrl.exitTemporaryChat();
+                                        },
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 4.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: t.dusk.withValues(
+                                              alpha: t.isDark ? 0.22 : 0.14,
+                                            ),
+                                            borderRadius: BorderRadius.circular(999),
+                                            border: Border.all(
+                                              color: t.dusk.withValues(
+                                                alpha: t.isDark ? 0.38 : 0.28,
+                                              ),
+                                              width: 0.6,
+                                            ),
+                                          ),
+                                          child: Text(
+                                            '结束并清理',
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: t.dusk,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                         GrassBagSmoothDisclosure(
                           expanded: _inChatSearchOpen && !shellSlice.isEmptyChat,
                           fade: false,
@@ -3767,6 +4010,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       hasNewBelowListenable: _hasNewBelowNotifier,
                       composerHeightNotifier: _composerHeightNotifier,
                       onScrollToBottom: _jumpBackToBottom,
+                      onJumpPreviousTurn: () => _stepToAdjacentTurn(-1),
+                      onOpenTurnOutline: _showTurnOutlineSheet,
+                      onJumpToTurn: (turnId) => _jumpToTurnById(turnId),
                       // Scroll-to-bottom on send is driven deterministically by `scrollSignal`
                       // right when the optimistic bubble mounts, so post-network `onMessageSent`
                       // never yanks a user who deliberately scrolled up while waiting.
@@ -4085,6 +4331,16 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
           ctrl.startNewChat();
         },
+        const SingleActivator(LogicalKeyboardKey.keyN, meta: true, shift: true): () {
+          if (_inChatSearchOpen) _closeInChatSearch();
+          if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
+          ctrl.toggleTemporaryChatMode();
+        },
+        const SingleActivator(LogicalKeyboardKey.keyN, control: true, shift: true): () {
+          if (_inChatSearchOpen) _closeInChatSearch();
+          if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
+          ctrl.toggleTemporaryChatMode();
+        },
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true): _openInChatSearch,
         const SingleActivator(LogicalKeyboardKey.keyF, control: true): _openInChatSearch,
         const SingleActivator(LogicalKeyboardKey.keyB, meta: true): () {
@@ -4142,6 +4398,22 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             ref,
             onOpenModelSettings: () => _openSettings(initialSection: SettingsSection.model),
           );
+        },
+        const SingleActivator(LogicalKeyboardKey.arrowUp, alt: true): () {
+          final primaryCtx = FocusManager.instance.primaryFocus?.context;
+          final activeEditable = primaryCtx?.findAncestorStateOfType<EditableTextState>();
+          final activeComposing = activeEditable?.currentTextEditingValue.composing ??
+              (_composerFocus.hasFocus ? _composerCtrl.value.composing : TextRange.empty);
+          if (activeComposing.isValid && !activeComposing.isCollapsed) return;
+          _stepToAdjacentTurn(-1);
+        },
+        const SingleActivator(LogicalKeyboardKey.arrowDown, alt: true): () {
+          final primaryCtx = FocusManager.instance.primaryFocus?.context;
+          final activeEditable = primaryCtx?.findAncestorStateOfType<EditableTextState>();
+          final activeComposing = activeEditable?.currentTextEditingValue.composing ??
+              (_composerFocus.hasFocus ? _composerCtrl.value.composing : TextRange.empty);
+          if (activeComposing.isValid && !activeComposing.isCollapsed) return;
+          _stepToAdjacentTurn(1);
         },
         const SingleActivator(LogicalKeyboardKey.escape): () {
           // CRITICAL CJK IME guard: let Escape dismiss Pinyin/Kana candidate popups in ANY
@@ -4947,6 +5219,7 @@ class _ChatCanvasArea extends ConsumerWidget {
     required this.onOpenTerminal,
     required this.onPrefillPrompt,
     required this.onQuoteExcerpt,
+    this.onQuoteRichExcerpt,
     required this.onEditTurn,
     this.onTypingActiveChanged,
     this.editingContextListenable,
@@ -4984,6 +5257,7 @@ class _ChatCanvasArea extends ConsumerWidget {
   final VoidCallback onOpenTerminal;
   final ValueChanged<String> onPrefillPrompt;
   final ValueChanged<String> onQuoteExcerpt;
+  final void Function(String text, {String? sourceLabel, String? turnId})? onQuoteRichExcerpt;
   final ValueChanged<NormalizedTurn> onEditTurn;
   final ValueChanged<bool>? onTypingActiveChanged;
   final ValueListenable<EditingMessageContext?>? editingContextListenable;
@@ -5093,6 +5367,7 @@ class _ChatCanvasArea extends ConsumerWidget {
           onOpenTerminal: onOpenTerminal,
           onPrefillPrompt: onPrefillPrompt,
           onQuoteExcerpt: onQuoteExcerpt,
+          onQuoteRichExcerpt: onQuoteRichExcerpt,
           onEditTurn: onEditTurn,
           onTypingActiveChanged: onTypingActiveChanged,
           onOpenModelSettings: onOpenModelSettings,
@@ -5524,6 +5799,7 @@ class _TurnListItem extends ConsumerWidget {
     required this.onOpenTerminal,
     required this.onPrefillPrompt,
     required this.onQuoteExcerpt,
+    this.onQuoteRichExcerpt,
     required this.onEditTurn,
     this.onTypingActiveChanged,
     required this.onOpenModelSettings,
@@ -5540,6 +5816,7 @@ class _TurnListItem extends ConsumerWidget {
   final VoidCallback onOpenTerminal;
   final ValueChanged<String> onPrefillPrompt;
   final ValueChanged<String> onQuoteExcerpt;
+  final void Function(String text, {String? sourceLabel, String? turnId})? onQuoteRichExcerpt;
   final ValueChanged<NormalizedTurn> onEditTurn;
   final ValueChanged<bool>? onTypingActiveChanged;
   final VoidCallback onOpenModelSettings;
@@ -5574,6 +5851,7 @@ class _TurnListItem extends ConsumerWidget {
       onOpenTerminal: onOpenTerminal,
       onPrefillPrompt: onPrefillPrompt,
       onQuoteExcerpt: onQuoteExcerpt,
+      onQuoteRichExcerpt: onQuoteRichExcerpt,
       onEditTurn: onEditTurn,
       onTypingActiveChanged: onTypingActiveChanged,
       onOpenModelSettings: onOpenModelSettings,
@@ -5652,8 +5930,8 @@ class _KeyboardAwareEmptyStage extends StatefulWidget {
 
 class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
   final ScrollController _emptyScrollCtrl = ScrollController();
-  double _heroHeight = 216.0;
-  double _deckHeight = 224.0;
+  double _heroHeight = 224.0;
+  double _deckHeight = 258.0;
   ValueListenable<double>? _openListen;
   bool _wasKeyboardOpening = false;
 
@@ -6157,6 +6435,7 @@ class _HeaderLiveSubtitle extends ConsumerWidget {
               key: ValueKey('$baseLabel|${color.toARGB32()}'),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
               textScaler: textScaler,
               style: textStyle,
             )

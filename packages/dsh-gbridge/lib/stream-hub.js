@@ -108,6 +108,7 @@ export class StreamHub {
     bootId,
     gateway,
     normalizer,
+    ephemeralSessions = null,
     logger,
     ctx,
     replayCapacity = DEFAULT_REPLAY_CAPACITY,
@@ -116,6 +117,7 @@ export class StreamHub {
     this.bootId = bootId || randomUUID();
     this.gateway = gateway;
     this.normalizer = normalizer;
+    this.ephemeralSessions = ephemeralSessions ?? null;
     this.logger = logger;
     this.ctx = ctx ?? null;
     this.replayCapacity = replayCapacity;
@@ -268,7 +270,8 @@ export class StreamHub {
         if (staleClientId) {
           for (const [id, item] of [...this.pendingInteractions.entries()]) {
             if (item.gatewayClientId === staleClientId) {
-              this.pendingInteractions.delete(id);
+              item._waitAbort?.abort?.();
+      this.pendingInteractions.delete(id);
               this.publish('host', 'interaction.resolved', { id, kind: item.kind, reason: 'host_disconnected' });
             }
           }
@@ -324,7 +327,13 @@ export class StreamHub {
       }
       if (ev === 'api-session/removed' || ev === 'api-session/archived') {
         const sid = args[0]?.sessionId ?? args[0]?.id ?? (typeof args[0] === 'string' ? args[0] : null);
-        if (sid) this.sessionAlwaysAllowed.delete(String(sid));
+        if (sid) {
+          if (ev === 'api-session/removed') {
+            this.purgeSession(String(sid));
+          } else {
+            this.sessionAlwaysAllowed.delete(String(sid));
+          }
+        }
       }
       const mapped = mapHostEmitEvent(ev, args);
       if (typeof this.gateway?.invalidateCache === 'function') {
@@ -340,6 +349,7 @@ export class StreamHub {
         const statusSid = args[0] != null ? String(args[0]) : null;
         if (statusSid && args[1] === true) {
           this._clearPendingTurnEndTimer(statusSid);
+          this.ephemeralSessions?.noteSubscriberChange?.(statusSid, { isTurnActive: true });
           try {
             this._onTurnStarted?.({ sessionId: statusSid, turnId: this.activeTurns.get(statusSid) ?? null });
           } catch (err) {
@@ -347,6 +357,7 @@ export class StreamHub {
           }
         } else if (statusSid && args[1] === false) {
           this._clearPendingTurnEndTimer(statusSid);
+          this.ephemeralSessions?.noteSubscriberChange?.(statusSid, { isTurnActive: false });
           // Defer fallback turn-end notification briefly so the authoritative `turn/end` event
           // (carrying error/abort/completed reason) wins first and is never overwritten as 'completed'.
           const fallbackTimer = setTimeout(() => {
@@ -362,6 +373,14 @@ export class StreamHub {
           this.pendingTurnEndTimers.set(statusSid, fallbackTimer);
         }
       }
+      if (ev.startsWith('api-session/') && this.ephemeralSessions) {
+        const firstArg = args[0];
+        const eventSid = firstArg?.sessionId ?? firstArg?.id ?? (typeof firstArg === 'string' ? firstArg : null);
+        const eventCwd = firstArg?.cwd ?? firstArg?.projections?.values?.workingDirectory ?? '';
+        if (eventSid && this.ephemeralSessions.isEphemeralSession(String(eventSid), eventCwd)) {
+          return;
+        }
+      }
       this.publish(mapped.channel, mapped.type, mapped.data);
       return;
     }
@@ -370,9 +389,21 @@ export class StreamHub {
       const eventId = String(frame.eventId || randomUUID());
       const kind = ev === 'approval/request'
         ? 'approval'
-        : ev === 'user-questions/request'
+        : (ev === 'user-questions/request' || ev === 'ui/ask-user-questions')
           ? 'user_questions'
           : 'request';
+      if (kind === 'request' && frame.type === 'waterfall' && this._eventsClientId && frame.eventId) {
+        // Pass unrecognized third-party DSH waterfall hooks cleanly along the chain instead of
+        // misrendering them as tool approvals or answering with invalid `'allowed-once'` strings!
+        this.gateway.respondRemoteEvent(
+          this._eventsClientId,
+          String(frame.eventId),
+          { kind: 'next' },
+          undefined,
+          this._eventsPeer,
+        ).catch(() => {});
+        return;
+      }
       const item = {
         id: eventId,
         kind,
@@ -383,7 +414,37 @@ export class StreamHub {
         sessionId: frame.agentId ?? frame.request?.sessionId ?? null,
         payload: frame.request ?? frame.payload ?? frame,
         createdAt: Date.now(),
+        _waitAbort: null,
       };
+      // Claim timed `ask_user_question` waits (`userQuestions/attachWait`) so DSH pauses its
+      // 120s Host countdown while the user is actively viewing/typing on GrassBag!
+      const waitInfo = item.payload?.wait;
+      if (
+        kind === 'user_questions' &&
+        waitInfo?.timed === true &&
+        waitInfo?.callId &&
+        item.sessionId &&
+        this.gateway?.has('userQuestions/attachWait')
+      ) {
+        const waitAbort = new AbortController();
+        item._waitAbort = waitAbort;
+        Promise.resolve().then(async () => {
+          try {
+            const stream = await this.gateway.stream(
+              'userQuestions/attachWait',
+              { agentId: String(item.sessionId), callId: String(waitInfo.callId) },
+              { signal: waitAbort.signal, peer: item.gatewayPeer },
+            );
+            if (stream && typeof stream[Symbol.asyncIterator] === 'function') {
+              for await (const _ of stream) {
+                if (waitAbort.signal.aborted || this._disposed) break;
+              }
+            }
+          } catch {
+            // Best-effort wait claim; safe to ignore if host already settled or doesn't need claim.
+          }
+        });
+      }
       // Honor prior session-wide "本次均允许" (`always`) for the exact same session & concrete tool!
       // NEVER record/match wildcard '*' or auto-approve `phone_*` tools across turns.
       if (kind === 'approval' && item.sessionId && item.gatewayClientId) {
@@ -414,7 +475,10 @@ export class StreamHub {
     }
     if (frame.type === 'cancel' || frame.type === 'resolved') {
       const eventId = String(frame.eventId || '');
-      if (eventId && this.pendingInteractions.delete(eventId)) {
+      const removed = eventId ? this.pendingInteractions.get(eventId) : null;
+      if (removed) {
+        removed._waitAbort?.abort?.();
+        this.pendingInteractions.delete(eventId);
         this.publish('host', 'interaction.resolved', { id: eventId, reason: frame.reason || 'settled_elsewhere' });
       }
     }
@@ -435,18 +499,30 @@ export class StreamHub {
           let resolution;
           if (isAllow) {
             let pluginRunId = null;
+            let hostHalfErrMsg = null;
             if (this.gateway?.has('dynamicCordisRunner/runHostHalf') && item.payload?.pluginId && item.payload?.packageId) {
+              const rawMode = item.payload.mode;
+              const safeMode = rawMode === 'update' ? 'update' : 'run';
               const runRes = await this.gateway.call('dynamicCordisRunner/runHostHalf', {
-                agentId: item.sessionId ?? item.payload.agentId,
-                pluginId: item.payload.pluginId,
-                packageId: item.payload.packageId,
-                mode: item.payload.mode ?? 'host',
+                agentId: String(item.sessionId ?? item.payload.agentId ?? ''),
+                pluginId: String(item.payload.pluginId),
+                packageId: String(item.payload.packageId),
+                mode: safeMode,
                 requestId: id,
                 approveFutureVersions: decision === 'always',
               }, { signal, peer: item.gatewayPeer });
               pluginRunId = runRes?.pluginRunId ?? runRes?.id ?? null;
+              if (!pluginRunId && runRes?.message) {
+                hostHalfErrMsg = String(runRes.message);
+              }
             }
-            resolution = pluginRunId ? { ok: true, pluginRunId } : { ok: true, approved: true };
+            resolution = pluginRunId
+              ? { ok: true, pluginRunId: String(pluginRunId) }
+              : {
+                  ok: false,
+                  reason: 'host-half-failed',
+                  ...(hostHalfErrMsg ? { message: hostHalfErrMsg } : {}),
+                };
           } else {
             resolution = { ok: false, reason: 'rejected' };
           }
@@ -481,32 +557,64 @@ export class StreamHub {
                 : 'rejected';
             wireOutcome = { kind: 'result', value: normalized };
           } else if (item.kind === 'user_questions') {
+            const qs = Array.isArray(item.payload?.questions) ? item.payload.questions : [];
+            const resolveQId = (q, idx) => String(q?.id ?? q?.questionId ?? `q-${idx}`);
             const dLow = typeof decision === 'string' ? decision.trim().toLowerCase() : '';
-            if (answers === undefined && (dLow === 'cancel' || dLow === 'cancelled' || dLow === 'dismiss' || dLow === 'skip')) {
+            if (answers === undefined && (dLow === 'cancel' || dLow === 'cancelled' || dLow === 'dismiss')) {
               wireOutcome = { kind: 'next' };
+            } else if (answers === undefined && dLow === 'skip') {
+              // Settle explicit user "Skip" across all connected DSH peers (e.g. `dsh tui` / `dsh web`)
+              // instead of handing off `{ kind: 'next' }` and leaving the turn hung!
+              wireOutcome = {
+                kind: 'result',
+                value: {
+                  answers: qs.length > 0
+                    ? qs.map((q, idx) => ({ id: resolveQId(q, idx), selected: [] }))
+                    : [],
+                },
+              };
             } else {
               const rawAns = answers !== undefined ? answers : decision;
-              let wrapped = rawAns;
+              let answerList = [];
               if (Array.isArray(rawAns)) {
-                const qs = Array.isArray(item.payload?.questions) ? item.payload.questions : [];
                 const alreadyStructured = rawAns.every((a) => a && typeof a === 'object' && typeof a.id === 'string');
-                wrapped = {
-                  answers: alreadyStructured
-                    ? rawAns
-                    : [{ id: String(qs[0]?.id ?? 'q-0'), selected: rawAns.map(String) }],
-                };
+                answerList = alreadyStructured
+                  ? rawAns
+                  : [{ id: resolveQId(qs[0], 0), selected: rawAns.map(String) }];
               } else if (typeof rawAns === 'string') {
-                const qs = Array.isArray(item.payload?.questions) ? item.payload.questions : [];
-                wrapped = { answers: [{ id: String(qs[0]?.id ?? 'q-0'), selected: [rawAns], custom: rawAns }] };
-              } else if (rawAns && typeof rawAns === 'object' && !Array.isArray(rawAns.answers)) {
-                wrapped = {
-                  answers: Object.entries(rawAns).map(([qid, val]) => ({
-                    id: qid,
-                    selected: Array.isArray(val) ? val.map(String) : [String(val)],
-                  })),
-                };
+                const firstQ = qs[0];
+                const rawOpts = Array.isArray(firstQ?.options)
+                  ? firstQ.options
+                  : (Array.isArray(firstQ?.choices) ? firstQ.choices : []);
+                const optLabels = new Set(
+                  rawOpts.map((o) => (typeof o === 'string' ? o : String(o?.label ?? o?.value ?? o?.title ?? ''))).filter(Boolean),
+                );
+                const isKnownOpt = optLabels.has(rawAns);
+                answerList = [
+                  {
+                    id: resolveQId(firstQ, 0),
+                    selected: isKnownOpt ? [rawAns] : [],
+                    ...(isKnownOpt ? {} : { custom: rawAns }),
+                  },
+                ];
+              } else if (rawAns && typeof rawAns === 'object' && Array.isArray(rawAns.answers)) {
+                answerList = rawAns.answers;
+              } else if (rawAns && typeof rawAns === 'object') {
+                answerList = Object.entries(rawAns).map(([qid, val]) => ({
+                  id: qid,
+                  selected: Array.isArray(val) ? val.map(String) : [String(val)],
+                }));
               }
-              wireOutcome = { kind: 'result', value: wrapped };
+              if (qs.length > 1) {
+                const byId = new Map(answerList.map((a) => [String(a.id), a]));
+                for (let idx = 0; idx < qs.length; idx++) {
+                  const qid = resolveQId(qs[idx], idx);
+                  if (!byId.has(qid)) {
+                    answerList.push({ id: qid, selected: [] });
+                  }
+                }
+              }
+              wireOutcome = { kind: 'result', value: { answers: answerList } };
             }
           } else {
             wireOutcome = { kind: 'result', value: answers !== undefined ? answers : decision };
@@ -534,6 +642,7 @@ export class StreamHub {
           set.add(toolKey);
         }
       }
+      item._waitAbort?.abort?.();
       this.pendingInteractions.delete(id);
       this.publish('host', 'interaction.resolved', { id, kind: item.kind, settledBy: 'gbridge' });
       return { id, settled: true };
@@ -1029,6 +1138,9 @@ export class StreamHub {
 
   _retainUpstreamStream(channel, clientId, peer, { minSnapshotSeq = 0 } = {}) {
     this.tornDownChannels.delete(channel);
+    if (channel.startsWith('session:')) {
+      this.ephemeralSessions?.noteSubscriberChange?.(channel.slice(8), { hasSubscribers: true });
+    }
     let entry = this.upstreamStreams.get(channel);
     if (entry) {
       if (entry.releaseTimer) {
@@ -1288,11 +1400,16 @@ export class StreamHub {
           ...(tid ? { turnId: tid } : {}),
           chunk: { type: 'turn/start', turn: frame.turn, step: frame.step },
         });
-      } else if (frame?.type === 'end' && frame?.outcome?.kind === 'abandoned') {
+      } else if (frame?.type === 'end' && (frame?.outcome?.kind === 'abandoned' || frame?.outcome?.kind === 'error')) {
         this.publish(channel, 'turn.delta', {
           sessionId: targetId,
           ...(activeTid ? { turnId: activeTid } : {}),
-          chunk: { type: 'assistant-stream/abandoned', turn: frame.turn, step: frame.step },
+          chunk: {
+            type: frame.outcome.kind === 'error' ? 'assistant-stream/error' : 'assistant-stream/abandoned',
+            turn: frame.turn,
+            step: frame.step,
+            ...(frame.outcome?.message ? { message: String(frame.outcome.message) } : {}),
+          },
         });
       }
       return;
@@ -1492,6 +1609,9 @@ export class StreamHub {
     if (!entry) return;
     entry.subscribers.delete(clientId);
     if (entry.subscribers.size === 0) {
+      if (channel.startsWith('session:')) {
+        this.ephemeralSessions?.noteSubscriberChange?.(channel.slice(8), { hasSubscribers: false });
+      }
       const teardown = () => {
         if (this.upstreamStreams.get(channel) !== entry || entry.subscribers.size > 0) return;
         if (entry.reconnectTimer) {
@@ -1633,6 +1753,73 @@ export class StreamHub {
     }
   }
 
+  sendTerminalResize(terminalId, cols, rows) {
+    if (!terminalId) return false;
+    const entry = this._findTerminalUpstream(String(terminalId));
+    if (!entry?.uplink) return false;
+    entry.uplinkSeq = (entry.uplinkSeq || 0) + 1;
+    entry.uplink.push({
+      type: 'resize',
+      sequence: entry.uplinkSeq,
+      cols: Math.max(1, Math.min(500, Math.round(cols))),
+      rows: Math.max(1, Math.min(200, Math.round(rows))),
+    });
+    return true;
+  }
+
+  purgeSession(sessionId) {
+    if (!sessionId) return;
+    const sid = String(sessionId);
+    const channel = `session:${sid}`;
+    this.sessionAlwaysAllowed.delete(sid);
+    this.activeTurns.delete(sid);
+    this.activeTurnHasInput.delete(sid);
+    this.sessionInboxTrackers.delete(sid);
+    this._clearPendingTurnEndTimer(sid);
+    this.normalizer?.purgeSession?.(sid);
+    const up = this.upstreamStreams.get(channel);
+    if (up) {
+      if (up.releaseTimer) clearTimeout(up.releaseTimer);
+      if (up.reconnectTimer) clearTimeout(up.reconnectTimer);
+      up.uplink?.close?.();
+      up.abort.abort();
+      this.upstreamStreams.delete(channel);
+    }
+    this.latestSnapshots.delete(channel);
+    this.evictedSeqByChannel.delete(channel);
+    this.durableEvictedSeqByChannel.delete(channel);
+    this.tornDownChannels.delete(channel);
+    for (let i = this.ringHead; i < this.ring.length; i++) {
+      const slot = this.ring[i];
+      if (slot && slot.frame?.channel === channel) {
+        this.ringBytes = Math.max(0, this.ringBytes - (slot.bytes || 0));
+        this.ring[i] = null;
+      }
+    }
+    for (let i = this.durableRingHead; i < this.durableRing.length; i++) {
+      const slot = this.durableRing[i];
+      if (slot && slot.frame?.channel === channel) {
+        this.durableRingBytes = Math.max(0, this.durableRingBytes - (slot.bytes || 0));
+        this.durableRing[i] = null;
+      }
+    }
+    for (const client of this.clients.values()) {
+      client.channels.delete(channel);
+      for (const [deltaKey, merged] of [...client.pendingDeltas.entries()]) {
+        if (merged?.channel === channel || deltaKey.startsWith(`${channel}:`)) {
+          client.pendingDeltas.delete(deltaKey);
+        }
+      }
+    }
+    for (const [intId, item] of [...this.pendingInteractions.entries()]) {
+      if (item && String(item.sessionId || '') === sid) {
+        item._waitAbort?.abort?.();
+        this.pendingInteractions.delete(intId);
+        this.publish('host', 'interaction.resolved', { id: intId, reason: 'session_removed' });
+      }
+    }
+  }
+
   dispose() {
     this._disposed = true;
     clearInterval(this._heartbeatTimer);
@@ -1645,6 +1832,9 @@ export class StreamHub {
       this._eventsHealthyTimer = null;
     }
     if (this._eventsAbort) this._eventsAbort.abort();
+    for (const item of this.pendingInteractions.values()) {
+      item?._waitAbort?.abort?.();
+    }
     for (const entry of this.upstreamStreams.values()) {
       if (entry.releaseTimer) clearTimeout(entry.releaseTimer);
       if (entry.reconnectTimer) clearTimeout(entry.reconnectTimer);
@@ -1657,6 +1847,8 @@ export class StreamHub {
     this.pendingInteractions.clear();
     this.sessionAlwaysAllowed.clear();
     this.activeTurns.clear();
+    this.activeTurnHasInput.clear();
+    this.sessionInboxTrackers.clear();
     this.tornDownChannels.clear();
     this.ring.length = 0;
     this.ringHead = 0;

@@ -288,6 +288,7 @@ class SessionSummary {
     this.running = false,
     this.pendingApproval = false,
     this.unread = false,
+    this.ephemeral = false,
     this.raw = const {},
   });
 
@@ -347,6 +348,7 @@ class SessionSummary {
       running: json['running'] == true || json['status'] == 'running',
       pendingApproval: json['pendingApproval'] == true || json['hasPendingApproval'] == true,
       unread: json['unread'] == true,
+      ephemeral: json['ephemeral'] == true,
       raw: Map<String, dynamic>.unmodifiable(json),
     );
   }
@@ -369,6 +371,7 @@ class SessionSummary {
   final bool running;
   final bool pendingApproval;
   final bool unread;
+  final bool ephemeral;
   final Map<String, dynamic> raw;
 
   /// Non-fatal post-creation setup warnings (e.g. model/permission/title RPC failed).
@@ -974,8 +977,8 @@ class PendingInteraction {
       kind: json['kind']?.toString() ?? 'request',
       event: json['event']?.toString(),
       sessionId: json['sessionId']?.toString(),
-      payload: json['payload'] is Map<String, dynamic>
-          ? Map<String, dynamic>.unmodifiable(json['payload'] as Map<String, dynamic>)
+      payload: json['payload'] is Map
+          ? Map<String, dynamic>.unmodifiable(Map<String, dynamic>.from(json['payload'] as Map))
           : const {},
       createdAt: (json['createdAt'] as num?)?.toInt(),
     );
@@ -1057,8 +1060,8 @@ class SduiView {
       viewId: (json['viewId'] ?? json['id'] ?? '').toString(),
       title: json['title']?.toString() ?? '',
       subtitle: json['subtitle']?.toString(),
-      root: (json['root'] is Map<String, dynamic>)
-          ? Map<String, dynamic>.unmodifiable(json['root'] as Map<String, dynamic>)
+      root: (json['root'] is Map)
+          ? Map<String, dynamic>.unmodifiable(Map<String, dynamic>.from(json['root'] as Map))
           : const {},
     );
   }
@@ -1102,8 +1105,9 @@ class StreamFrame {
   final Object? data;
   final Map<String, dynamic> raw;
 
-  Map<String, dynamic>? get dataMap =>
-      data is Map<String, dynamic> ? data as Map<String, dynamic> : null;
+  Map<String, dynamic>? get dataMap => data is Map
+      ? (data is Map<String, dynamic> ? data as Map<String, dynamic> : Map<String, dynamic>.from(data as Map))
+      : null;
 }
 
 @immutable
@@ -1125,8 +1129,8 @@ class WelcomeInfo {
       replayedCount: (json['replayedCount'] as num?)?.toInt() ?? 0,
       heartbeatMs: (json['heartbeatMs'] as num?)?.toInt() ?? 20000,
       pendingInteractions: (json['pendingInteractions'] as List<dynamic>?)
-              ?.whereType<Map<String, dynamic>>()
-              .map(PendingInteraction.fromJson)
+              ?.whereType<Map>()
+              .map((m) => PendingInteraction.fromJson(Map<String, dynamic>.from(m)))
               .toList(growable: false) ??
           const [],
     );

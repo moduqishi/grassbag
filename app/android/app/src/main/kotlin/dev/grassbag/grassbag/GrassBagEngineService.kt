@@ -229,7 +229,11 @@ class GrassBagEngineService : Service() {
             // so Android 10-16 never throws ForegroundServiceDidNotStartInTimeException!
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    startForeground(FG_NOTIF_ID, banner, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                    try {
+                        startForeground(FG_NOTIF_ID, banner, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                    } catch (_: Throwable) {
+                        startForeground(FG_NOTIF_ID, banner)
+                    }
                 } else {
                     startForeground(FG_NOTIF_ID, banner)
                 }
@@ -421,11 +425,12 @@ class GrassBagEngineService : Service() {
 
         private fun isProcessForeground(ctx: Context): Boolean {
             return runCatching {
-                val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
+                val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
                 val myPid = android.os.Process.myPid()
-                val proc = am.runningAppProcesses?.firstOrNull { it.pid == myPid } ?: return true
-                proc.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
-            }.getOrDefault(true)
+                val proc = am.runningAppProcesses?.firstOrNull { it.pid == myPid } ?: return false
+                proc.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND &&
+                    MainActivity.isMainActivityResumed
+            }.getOrDefault(false)
         }
 
         private fun canStartForegroundServiceFromBackground(ctx: Context): Boolean {

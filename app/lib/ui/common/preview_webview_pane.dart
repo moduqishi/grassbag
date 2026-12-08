@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -11,8 +12,16 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../web/web_embed.dart';
 import 'preview_highlight_utils.dart';
+import 'qr_temp_file_stub.dart' if (dart.library.io) 'qr_temp_file_io.dart';
 
 bool get _isWebViewPlatformReady => WebViewPlatform.instance != null;
+
+void _safeSetWebViewBg(WebViewController? ctrl, Color color) {
+  if (ctrl == null) return;
+  try {
+    unawaited(ctrl.setBackgroundColor(color).catchError((_) {}));
+  } catch (_) {}
+}
 
 /// Safe inline HTML previewer powered by `webview_flutter` on Android/iOS/macOS,
 /// gracefully falling back to a readable structured text preview on platforms
@@ -48,7 +57,10 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
         _controller != null) {
       setState(() => _loading = true);
       if (oldWidget.isDark != widget.isDark) {
-        _controller!.setBackgroundColor(widget.isDark ? const Color(0xFF141820) : Colors.white);
+        _safeSetWebViewBg(
+          _controller,
+          widget.isDark ? const Color(0xFF141820) : Colors.white,
+        );
       }
       _controller!.loadHtmlString(_prepareHtml(widget.html, isDark: widget.isDark));
     }
@@ -94,7 +106,6 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
     try {
       final ctrl = WebViewController()
         ..setJavaScriptMode(JavaScriptMode.unrestricted)
-        ..setBackgroundColor(widget.isDark ? const Color(0xFF141820) : Colors.white)
         ..setNavigationDelegate(
           NavigationDelegate(
             onPageFinished: (_) {
@@ -122,6 +133,7 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
           ),
         )
         ..loadHtmlString(_prepareHtml(widget.html, isDark: widget.isDark));
+      _safeSetWebViewBg(ctrl, widget.isDark ? const Color(0xFF141820) : Colors.white);
       _controller = ctrl;
     } catch (_) {
       _controller = null;
@@ -275,7 +287,6 @@ class _SvgVectorPreviewPaneState extends State<SvgVectorPreviewPane> {
     try {
       final ctrl = WebViewController()
         ..setJavaScriptMode(JavaScriptMode.disabled)
-        ..setBackgroundColor(Colors.transparent)
         ..setNavigationDelegate(
           NavigationDelegate(
             onPageFinished: (_) {
@@ -286,6 +297,7 @@ class _SvgVectorPreviewPaneState extends State<SvgVectorPreviewPane> {
           ),
         )
         ..loadHtmlString(_wrapSvg(widget.svgMarkup, _backdropMode, widget.isDark));
+      _safeSetWebViewBg(ctrl, Colors.transparent);
       _controller = ctrl;
     } catch (_) {
       _controller = null;
@@ -405,7 +417,9 @@ class MediaWebPreviewPane extends StatefulWidget {
 
 class _MediaWebPreviewPaneState extends State<MediaWebPreviewPane> {
   static const int _maxInlineMediaBytes = 12 * 1024 * 1024;
+  static const int _maxDataUriFallbackBytes = 3 * 1024 * 1024;
   WebViewController? _controller;
+  String? _tempMediaDirPath;
   bool _loading = true;
   bool _inlineSupported = false;
 
@@ -448,23 +462,75 @@ class _MediaWebPreviewPaneState extends State<MediaWebPreviewPane> {
         widget.bytes.length <= _maxInlineMediaBytes &&
         _isWebCompatibleExt(widget.filename);
     if (_inlineSupported) {
-      _initController();
+      unawaited(_initController());
     } else {
       _loading = false;
     }
   }
 
-  void _initController() {
+  @override
+  void dispose() {
+    final dirToClean = _tempMediaDirPath;
+    _tempMediaDirPath = null;
+    unawaited(deleteTempPreviewMediaDir(dirToClean));
+    super.dispose();
+  }
+
+  Future<void> _initController() async {
     try {
       final mime = inferMediaMime(widget.filename, widget.mimeType, widget.isVideo);
-      final b64 = base64Encode(widget.bytes);
-      final bg = widget.isDark ? '#11151d' : '#f4f6fa';
-      final fg = widget.isDark ? '#e6edf3' : '#1f2937';
       final safeName = const HtmlEscape().convert(widget.filename);
-      final tag = widget.isVideo
-          ? '<video controls playsinline preload="metadata" style="width:100%;max-height:78vh;border-radius:12px;background:#000"><source src="data:$mime;base64,$b64" type="$mime"></video>'
-          : '<div style="width:100%;max-width:420px;text-align:center"><div style="font-size:14px;font-weight:600;margin-bottom:16px;word-break:break-all">$safeName</div><audio controls preload="metadata" style="width:100%"><source src="data:$mime;base64,$b64" type="$mime"></audio></div>';
-      final html = '''<!doctype html>
+      final bundle = await writeTempPreviewMediaBundle(
+        bytes: widget.bytes,
+        fileName: widget.filename,
+        mimeType: mime,
+        isVideo: widget.isVideo,
+        isDark: widget.isDark,
+        escapedTitle: safeName,
+      );
+      if (!mounted) {
+        if (bundle != null) {
+          unawaited(deleteTempPreviewMediaDir(bundle.dirPath));
+        }
+        return;
+      }
+
+      if (bundle == null && widget.bytes.length > _maxDataUriFallbackBytes) {
+        setState(() {
+          _controller = null;
+          _loading = false;
+        });
+        return;
+      }
+      _tempMediaDirPath = bundle?.dirPath;
+
+      final ctrl = WebViewController()
+        ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..setNavigationDelegate(
+          NavigationDelegate(
+            onPageFinished: (_) {
+              if (mounted) setState(() => _loading = false);
+            },
+            onNavigationRequest: (req) =>
+                (req.url == 'about:blank' || req.url.startsWith('file://'))
+                    ? NavigationDecision.navigate
+                    : NavigationDecision.prevent,
+          ),
+        );
+      _safeSetWebViewBg(
+        ctrl,
+        widget.isDark ? const Color(0xFF11151D) : const Color(0xFFF4F6FA),
+      );
+      if (bundle != null) {
+        await ctrl.loadFile(bundle.htmlPath);
+      } else {
+        final b64 = base64Encode(widget.bytes);
+        final bg = widget.isDark ? '#11151d' : '#f4f6fa';
+        final fg = widget.isDark ? '#e6edf3' : '#1f2937';
+        final tag = widget.isVideo
+            ? '<video controls playsinline preload="metadata" style="width:100%;max-height:78vh;border-radius:12px;background:#000"><source src="data:$mime;base64,$b64" type="$mime"></video>'
+            : '<div style="width:100%;max-width:420px;text-align:center"><div style="font-size:14px;font-weight:600;margin-bottom:16px;word-break:break-all">$safeName</div><audio controls preload="metadata" style="width:100%"><source src="data:$mime;base64,$b64" type="$mime"></audio></div>';
+        final html = '''<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
@@ -476,24 +542,16 @@ class _MediaWebPreviewPaneState extends State<MediaWebPreviewPane> {
 </head>
 <body>$tag</body>
 </html>''';
-
-      final ctrl = WebViewController()
-        ..setJavaScriptMode(JavaScriptMode.unrestricted)
-        ..setBackgroundColor(widget.isDark ? const Color(0xFF11151D) : const Color(0xFFF4F6FA))
-        ..setNavigationDelegate(
-          NavigationDelegate(
-            onPageFinished: (_) {
-              if (mounted) setState(() => _loading = false);
-            },
-            onNavigationRequest: (req) =>
-                req.url == 'about:blank' ? NavigationDecision.navigate : NavigationDecision.prevent,
-          ),
-        )
-        ..loadHtmlString(html);
-      _controller = ctrl;
+        await ctrl.loadHtmlString(html);
+      }
+      if (!mounted) return;
+      setState(() => _controller = ctrl);
     } catch (_) {
-      _controller = null;
-      _loading = false;
+      if (!mounted) return;
+      setState(() {
+        _controller = null;
+        _loading = false;
+      });
     }
   }
 

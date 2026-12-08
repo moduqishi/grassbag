@@ -95,6 +95,7 @@ class ChatEmptyState extends ConsumerWidget {
           runtimeProgressPct: s.runtimeProgressPct,
           runtimeProgressMsg: s.runtimeProgressMsg,
           runtimeProgressCanCancel: s.runtimeProgressCanCancel,
+          isTemporaryChat: s.isTemporaryChat,
         ),
       ),
     );
@@ -131,60 +132,95 @@ class ChatEmptyState extends ConsumerWidget {
 
     final isDesktopHost = state.isActiveHostDesktop;
     final isConnectingOrHydrating = isHostTransientConnecting || state.hydratingDomains;
-    final suggestions = [
-      (
-        CupertinoIcons.folder_fill,
-        '看看工作区',
-        '查看目录结构与改动',
-        t.ok,
-        '帮我查看当前工作区的目录结构与最近文件改动概览',
-        false,
-      ),
-      (
-        CupertinoIcons.chevron_left_slash_chevron_right,
-        '跑一遍测试',
-        '定位并修复失败项',
-        t.dusk,
-        '运行当前项目的测试或静态检查，定位问题并给出修复方案',
-        false,
-      ),
-      if (isDesktopHost || !isAndroidNative)
-        (
-          CupertinoIcons.arrow_branch,
-          '梳理 Git 改动',
-          '总结未提交变更风险',
-          t.warn,
-          '检查当前工作区的 git 状态与最近提交，总结核心变更与潜在风险',
-          false,
-        )
-      else
-        (
-          CupertinoIcons.tray_full_fill,
-          '整理手机文件',
-          '归类或清理下载目录',
-          t.warn,
-          '帮我查看手机下载目录的大文件，并按类型给出清理或压缩建议',
-          false,
-        ),
-      if (isAndroidNative && state.hostIsLocal)
-        (
-          CupertinoIcons.device_phone_portrait,
-          '操控手机',
-          '填入指令按需修改',
-          t.isDark ? const Color(0xFF56B0EE) : const Color(0xFF1F5F87),
-          '帮我打开系统设置，查看当前网络与电量状态后返回 GrassBag',
-          true,
-        )
-      else
-        (
-          CupertinoIcons.doc_text_fill,
-          '整理项目文档',
-          '梳理架构与接口说明',
-          t.primary,
-          '阅读当前项目核心模块并整理一份清晰的架构与使用说明文档',
-          false,
-        ),
-    ];
+    final suggestions = state.isTemporaryChat
+        ? [
+            (
+              CupertinoIcons.eye_slash_fill,
+              '无痕草拟文案',
+              '敏感内容阅后即焚',
+              t.dusk,
+              '帮我润色或起草一段敏感邮件与沟通要点，无需保留任何记录',
+              true,
+            ),
+            (
+              CupertinoIcons.chevron_left_slash_chevron_right,
+              '快速验证代码',
+              '在隔离沙箱试跑片段',
+              t.primary,
+              '在临时沙箱里写一段脚本验证算法逻辑并输出结果，关闭后自动销毁',
+              true,
+            ),
+            (
+              CupertinoIcons.exclamationmark_triangle_fill,
+              '排查报错堆栈',
+              '粘贴日志定位根因',
+              t.warn,
+              '帮我分析下面这段报错日志与调用栈的根本原因，并给出最小修复方案：\n',
+              true,
+            ),
+            (
+              CupertinoIcons.lightbulb_fill,
+              '临时头脑风暴',
+              '不留历史的快速问答',
+              t.ok,
+              '针对以下问题给我 3 个简洁可落地的方案对比与取舍建议：\n',
+              true,
+            ),
+          ]
+        : [
+            (
+              CupertinoIcons.folder_fill,
+              '看看工作区',
+              '查看目录结构与改动',
+              t.ok,
+              '帮我查看当前工作区的目录结构与最近文件改动概览',
+              false,
+            ),
+            (
+              CupertinoIcons.chevron_left_slash_chevron_right,
+              '跑一遍测试',
+              '定位并修复失败项',
+              t.dusk,
+              '运行当前项目的测试或静态检查，定位问题并给出修复方案',
+              false,
+            ),
+            if (isDesktopHost || !isAndroidNative)
+              (
+                CupertinoIcons.arrow_branch,
+                '梳理 Git 改动',
+                '总结未提交变更风险',
+                t.warn,
+                '检查当前工作区的 git 状态与最近提交，总结核心变更与潜在风险',
+                false,
+              )
+            else
+              (
+                CupertinoIcons.tray_full_fill,
+                '整理手机文件',
+                '归类或清理下载目录',
+                t.warn,
+                '帮我查看手机下载目录的大文件，并按类型给出清理或压缩建议',
+                false,
+              ),
+            if (isAndroidNative && state.hostIsLocal)
+              (
+                CupertinoIcons.device_phone_portrait,
+                '操控手机',
+                '填入指令按需修改',
+                t.isDark ? const Color(0xFF56B0EE) : const Color(0xFF1F5F87),
+                '帮我打开系统设置，查看当前网络与电量状态后返回 GrassBag',
+                true,
+              )
+            else
+              (
+                CupertinoIcons.doc_text_fill,
+                '整理项目文档',
+                '梳理架构与接口说明',
+                t.primary,
+                '阅读当前项目核心模块并整理一份清晰的架构与使用说明文档',
+                false,
+              ),
+          ];
     void handleStarterTap(int i) {
       final item = suggestions[i];
       // Uniformly prefill the composer so the user always sees the instruction, active workspace,
@@ -201,27 +237,118 @@ class ChatEmptyState extends ConsumerWidget {
     final listenable = keyboardProgressListenable;
 
     Widget buildHeroHeader() {
-      const mascot = RepaintBoundary(child: _FloatingMascot(size: 48));
+      final accentColor = state.isTemporaryChat ? t.dusk : t.primary;
+      final mascot = RepaintBoundary(
+        child: SizedBox(
+          width: 64,
+          height: 64,
+          child: Stack(
+            clipBehavior: Clip.none,
+            alignment: Alignment.center,
+            children: [
+              // Subtle ambient aura medallion + delicate Fresnel ring for flagship depth
+              Container(
+                width: 62,
+                height: 62,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      accentColor.withValues(alpha: t.isDark ? 0.22 : 0.13),
+                      accentColor.withValues(alpha: t.isDark ? 0.06 : 0.03),
+                      accentColor.withValues(alpha: 0.0),
+                    ],
+                    stops: const [0.0, 0.68, 1.0],
+                  ),
+                  border: Border.all(
+                    color: accentColor.withValues(alpha: t.isDark ? 0.22 : 0.14),
+                    width: 0.6,
+                  ),
+                ),
+              ),
+              const _FloatingMascot(size: 46),
+              if (state.isTemporaryChat)
+                Positioned(
+                  right: 0,
+                  bottom: 0,
+                  child: Container(
+                    width: 20,
+                    height: 20,
+                    decoration: BoxDecoration(
+                      color: t.dusk,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: t.bgSolid, width: 1.8),
+                    ),
+                    alignment: Alignment.center,
+                    child: const Icon(
+                      CupertinoIcons.eye_slash_fill,
+                      size: 10.5,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      );
       final greetingBlock = RepaintBoundary(
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 5.0,
+                  height: 5.0,
+                  decoration: BoxDecoration(
+                    color: state.isTemporaryChat
+                        ? t.dusk
+                        : (state.hostIsLocal ? t.primary : t.ok),
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 6.0),
+                Text(
+                  state.isTemporaryChat ? '无痕沙箱模式' : _timeGreeting(),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: state.isTemporaryChat ? FontWeight.w600 : FontWeight.w500,
+                    letterSpacing: 0.3,
+                    color: state.isTemporaryChat ? t.dusk : t.text2,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 5.0),
             Text(
-              _timeGreeting(),
+              state.isTemporaryChat ? '临时聊天' : '今天想做点什么？',
+              textAlign: TextAlign.center,
               style: TextStyle(
-                fontSize: 28.0,
-                fontWeight: FontWeight.w300,
-                letterSpacing: -0.5,
+                fontSize: 24.5,
+                fontWeight: FontWeight.w600,
+                letterSpacing: -0.55,
+                height: 1.22,
                 color: t.text,
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.only(top: 5.0, bottom: 16.0),
-              child: Text(
-                '今天想做点什么？',
-                style: TextStyle(fontSize: 14, color: t.text2),
+            if (state.isTemporaryChat)
+              Padding(
+                padding: const EdgeInsets.only(top: 5.0),
+                child: Text(
+                  '不保存对话记录、附件与生成文件，关闭对话即自动清理',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.32,
+                    color: t.dusk,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
               ),
-            ),
+            const SizedBox(height: 16.0),
           ],
         ),
       );
@@ -242,7 +369,7 @@ class ChatEmptyState extends ConsumerWidget {
                   child: mascot,
                 ),
               ),
-              const SizedBox(height: 10.0),
+              const SizedBox(height: 11.0),
               Transform.translate(
                 offset: Offset(0, -2.0 * p),
                 child: Transform.scale(
@@ -267,14 +394,19 @@ class ChatEmptyState extends ConsumerWidget {
           tier: state.glassTier,
           height: 38,
           padding: const EdgeInsets.symmetric(horizontal: 15),
-          onTap: () => (state.activeWorkspace.isEmpty &&
-                  (isHostTransientConnecting || state.hydratingDomains))
-              ? showHostQuickSheet(context, ref)
-              : showWorkspaceSheet(context, ref),
+          onTap: state.isTemporaryChat
+              ? () => ctrl.exitTemporaryChat()
+              : () => (state.activeWorkspace.isEmpty &&
+                      (isHostTransientConnecting || state.hydratingDomains))
+                  ? showHostQuickSheet(context, ref)
+                  : showWorkspaceSheet(context, ref),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (isHostTransientConnecting && state.activeWorkspace.isNotEmpty) ...[
+              if (state.isTemporaryChat) ...[
+                Icon(CupertinoIcons.eye_slash_fill, size: 14.5, color: t.dusk),
+                const SizedBox(width: 7),
+              ] else if (isHostTransientConnecting && state.activeWorkspace.isNotEmpty) ...[
                 GrassBagStatusDot(color: t.primary, pulsing: true, size: 7),
                 const SizedBox(width: 7),
               ] else ...[
@@ -283,48 +415,88 @@ class ChatEmptyState extends ConsumerWidget {
               ],
               Flexible(
                 child: Text(
-                  state.activeWorkspace.isEmpty
-                      ? ((isHostTransientConnecting || state.hydratingDomains)
-                          ? (state.hostIsLocal ? '正在连接本机 DSH…' : '正在连接「${state.hostName}」…')
-                          : '选择工作区')
-                      : '在「${state.activeWorkspace}」中${state.hostIsLocal ? '' : ' · ${state.hostName}'}',
+                  state.isTemporaryChat
+                      ? '独立临时沙箱目录 · 点击退出无痕'
+                      : (state.activeWorkspace.isEmpty
+                          ? ((isHostTransientConnecting || state.hydratingDomains)
+                              ? (state.hostIsLocal ? '正在连接本机 DSH…' : '正在连接「${state.hostName}」…')
+                              : '选择工作区')
+                          : '在「${state.activeWorkspace}」中${state.hostIsLocal ? '' : ' · ${state.hostName}'}'),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w500,
                     letterSpacing: -0.15,
-                    color: t.text,
+                    color: state.isTemporaryChat ? t.dusk : t.text,
                   ),
                 ),
               ),
               const SizedBox(width: 4),
-              Icon(CupertinoIcons.chevron_down, size: 11.5, color: t.text3),
+              Icon(
+                state.isTemporaryChat ? CupertinoIcons.xmark_circle_fill : CupertinoIcons.chevron_down,
+                size: state.isTemporaryChat ? 13.5 : 11.5,
+                color: state.isTemporaryChat ? t.dusk.withValues(alpha: 0.8) : t.text3,
+              ),
             ],
           ),
         ),
-        const SizedBox(height: 9),
+        const SizedBox(height: 10),
 
-        // Whisper-light borderless SetupItem row (Preset & 4-Tier Permission)
-        Wrap(
-          alignment: WrapAlignment.center,
-          spacing: 4,
-          runSpacing: 4,
-          children: [
-            _SetupItem(
-              icon: CupertinoIcons.compass,
-              label: state.activePreset.name,
-              onTap: () => showPresetSheet(context, ref),
+        // Unified single-line segmented metadata capsule (Preset · 4-Tier Permission · Temporary Chat)
+        // Eliminates awkward 2-row orphan chip wrapping on 360–390dp phones while staying dead-centered!
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
+            decoration: BoxDecoration(
+              color: t.isDark
+                  ? Colors.white.withValues(alpha: 0.045)
+                  : Colors.black.withValues(alpha: 0.028),
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: t.sep, width: 0.6),
             ),
-            _SetupItem(
-              icon: perm.risky
-                  ? CupertinoIcons.exclamationmark_shield_fill
-                  : CupertinoIcons.shield,
-              label: perm.name,
-              warnTone: perm.risky,
-              onTap: () => showPermissionSheet(context, ref),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _SetupItem(
+                  icon: CupertinoIcons.compass,
+                  label: state.activePreset.name,
+                  onTap: () => showPresetSheet(context, ref),
+                ),
+                Container(
+                  width: 0.6,
+                  height: 13,
+                  margin: const EdgeInsets.symmetric(horizontal: 2),
+                  color: t.sep,
+                ),
+                _SetupItem(
+                  icon: perm.risky
+                      ? CupertinoIcons.exclamationmark_shield_fill
+                      : CupertinoIcons.shield,
+                  label: perm.name,
+                  warnTone: perm.risky,
+                  onTap: () => showPermissionSheet(context, ref),
+                ),
+                Container(
+                  width: 0.6,
+                  height: 13,
+                  margin: const EdgeInsets.symmetric(horizontal: 2),
+                  color: t.sep,
+                ),
+                _SetupItem(
+                  key: const ValueKey('empty-temp-chat-toggle'),
+                  icon: state.isTemporaryChat
+                      ? CupertinoIcons.eye_slash_fill
+                      : CupertinoIcons.eye_slash,
+                  label: state.isTemporaryChat ? '临时聊天已开启' : '临时聊天',
+                  activeTone: state.isTemporaryChat,
+                  showChevron: false,
+                  onTap: () => ctrl.toggleTemporaryChatMode(),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ],
     );
@@ -555,48 +727,71 @@ class ChatEmptyState extends ConsumerWidget {
               final tipRowContent = RepaintBoundary(
                 child: Padding(
                   padding: const EdgeInsets.only(top: 14),
-                  child: Tooltip(
-                    message: '轻点切换使用提示',
-                    child: GrassBagSpringTap(
-                      onTap: ctrl.nextEmptyTip,
-                      pressedScale: 0.98,
-                      enablePointerGlow: false,
-                      haptic: true,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                        child: Row(
-                          children: [
-                            Icon(CupertinoIcons.lightbulb, size: 14.5, color: t.warn),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: ClipRect(
-                                child: AnimatedSwitcher(
-                                  duration: GrassBagMotion.duration(
-                                    context,
-                                    const Duration(milliseconds: 220),
-                                  ),
-                                  switchInCurve: Curves.linear,
-                                  switchOutCurve: Curves.linear,
-                                  transitionBuilder: (child, anim) => _TipSlideFadeTransition(
-                                    animation: anim,
-                                    child: child,
-                                  ),
-                                  child: Align(
-                                    key: ValueKey(tip),
-                                    alignment: Alignment.centerLeft,
+                  child: Center(
+                    child: Tooltip(
+                      message: '轻点切换使用提示',
+                      child: GrassBagSpringTap(
+                        onTap: ctrl.nextEmptyTip,
+                        pressedScale: 0.97,
+                        enablePointerGlow: false,
+                        haptic: true,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6.5),
+                          decoration: BoxDecoration(
+                            color: t.isDark
+                                ? Colors.white.withValues(alpha: 0.036)
+                                : Colors.black.withValues(alpha: 0.022),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: t.sep.withValues(alpha: 0.72),
+                              width: 0.5,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                CupertinoIcons.sparkles,
+                                size: 13.0,
+                                color: t.primary.withValues(alpha: 0.85),
+                              ),
+                              const SizedBox(width: 6.5),
+                              Flexible(
+                                child: ClipRect(
+                                  child: AnimatedSwitcher(
+                                    duration: GrassBagMotion.duration(
+                                      context,
+                                      const Duration(milliseconds: 220),
+                                    ),
+                                    switchInCurve: Curves.linear,
+                                    switchOutCurve: Curves.linear,
+                                    transitionBuilder: (child, anim) => _TipSlideFadeTransition(
+                                      animation: anim,
+                                      child: child,
+                                    ),
                                     child: Text(
                                       tip,
-                                      maxLines: 2,
+                                      key: ValueKey(tip),
+                                      maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(fontSize: 12, height: 1.38, color: t.text3),
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        height: 1.3,
+                                        color: t.text3,
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 6),
-                            Icon(CupertinoIcons.chevron_right, size: 12, color: t.text3),
-                          ],
+                              const SizedBox(width: 5.5),
+                              Icon(
+                                CupertinoIcons.arrow_2_circlepath,
+                                size: 11.0,
+                                color: t.text3.withValues(alpha: 0.65),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -701,7 +896,7 @@ class ChatEmptyState extends ConsumerWidget {
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const SizedBox(height: 22),
+                                const SizedBox(height: 18),
                                 if (!twoCol)
                                   Column(
                                     children: [
@@ -1236,43 +1431,54 @@ class _LocalRuntimeBanner extends StatelessWidget {
 
 class _SetupItem extends StatelessWidget {
   const _SetupItem({
+    super.key,
     required this.icon,
     required this.label,
     required this.onTap,
     this.warnTone = false,
+    this.activeTone = false,
+    this.showChevron = true,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
   final bool warnTone;
+  final bool activeTone;
+  final bool showChevron;
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
+    final fgColor = warnTone
+        ? t.warn
+        : (activeTone ? t.dusk : t.text2);
     final row = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(icon, size: 13.5, color: warnTone ? t.warn : t.text2),
-        const SizedBox(width: 5),
+        Icon(icon, size: 13.0, color: fgColor),
+        const SizedBox(width: 4.5),
         Flexible(
           child: Text(
             label,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: warnTone ? FontWeight.w600 : FontWeight.w500,
-              color: warnTone ? t.warn : t.text2,
+              fontSize: 12.0,
+              fontWeight: (warnTone || activeTone) ? FontWeight.w600 : FontWeight.w500,
+              letterSpacing: -0.1,
+              color: fgColor,
             ),
           ),
         ),
-        const SizedBox(width: 3),
-        Icon(
-          CupertinoIcons.chevron_down,
-          size: 10.5,
-          color: warnTone ? t.warn : t.text3,
-        ),
+        if (showChevron) ...[
+          const SizedBox(width: 2.5),
+          Icon(
+            CupertinoIcons.chevron_down,
+            size: 10.0,
+            color: warnTone ? t.warn : t.text3,
+          ),
+        ],
       ],
     );
     return GrassBagSpringTap(
@@ -1281,12 +1487,22 @@ class _SetupItem extends StatelessWidget {
       enablePointerGlow: false,
       haptic: true,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 34),
+        constraints: const BoxConstraints(minHeight: 28),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 5),
           decoration: BoxDecoration(
-            color: warnTone ? t.warnSoft : Colors.transparent,
+            color: warnTone
+                ? t.warnSoft
+                : (activeTone
+                    ? t.dusk.withValues(alpha: t.isDark ? 0.20 : 0.13)
+                    : Colors.transparent),
             borderRadius: BorderRadius.circular(999),
+            border: activeTone
+                ? Border.all(
+                    color: t.dusk.withValues(alpha: t.isDark ? 0.34 : 0.26),
+                    width: 0.6,
+                  )
+                : null,
           ),
           child: row,
         ),
@@ -1340,44 +1556,50 @@ class _SuggestionTileState extends State<_SuggestionTile> {
           child: GrassBagCard(
             borderRadius: 20,
             interactive: true,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-            child: Row(
+            padding: const EdgeInsets.fromLTRB(13, 12, 13, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
-                GrassBagSquircleIcon(
-                  icon: widget.icon,
-                  color: widget.accent,
-                  size: 36,
-                  iconSize: 16.5,
+                Row(
+                  children: [
+                    GrassBagSquircleIcon(
+                      icon: widget.icon,
+                      color: widget.accent,
+                      size: 30,
+                      iconSize: 14.5,
+                    ),
+                    const Spacer(),
+                    Icon(
+                      CupertinoIcons.arrow_up_right,
+                      size: 12.0,
+                      color: _hovered
+                          ? widget.accent
+                          : t.text3.withValues(alpha: 0.50),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 9.5),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        widget.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: -0.2,
-                          color: t.text,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        widget.subtitle,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          height: 1.25,
-                          color: t.text3,
-                        ),
-                      ),
-                    ],
+                const SizedBox(height: 10),
+                Text(
+                  widget.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.2,
+                    color: t.text,
+                  ),
+                ),
+                const SizedBox(height: 2.5),
+                Text(
+                  widget.subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.28,
+                    color: t.text3,
                   ),
                 ),
               ],

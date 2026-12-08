@@ -84,6 +84,13 @@ class GbridgeClient {
           'outcome': const {'kind': 'result', 'value': 'allowed-once'},
         });
       },
+      onPassWaterfall: (clientId, eventId) async {
+        await adapter.rpc(r'$events/result', {
+          'clientId': clientId,
+          'eventId': eventId,
+          'outcome': const {'kind': 'next'},
+        });
+      },
     );
     adapter = VanillaDshAdapter(
       transport: _transport,
@@ -256,6 +263,7 @@ class GbridgeClient {
     String? provider,
     String? model,
     String? reasoningEffort,
+    bool ephemeral = false,
   }) async {
     final v = _vanilla;
     if (v != null) {
@@ -268,21 +276,23 @@ class GbridgeClient {
         provider: provider,
         model: model,
         reasoningEffort: reasoningEffort,
+        ephemeral: ephemeral,
       );
     }
     final json = await _transport.requestJson(
       'POST',
       '$prefix/sessions',
       body: {
-        if (workspaceId != null) 'workspaceId': workspaceId,
-        if (cwd != null) 'cwd': cwd,
-        if (title != null) 'title': title,
+        if (!ephemeral && workspaceId != null) 'workspaceId': workspaceId,
+        if (!ephemeral && cwd != null) 'cwd': cwd,
+        if (!ephemeral && title != null) 'title': title,
         if (presetId != null) 'presetId': presetId,
         if (permission != null) 'permission': permission,
         if (provider != null && provider.isNotEmpty) 'provider': provider,
         if (model != null && model.isNotEmpty) 'model': model,
         if (reasoningEffort != null && reasoningEffort.isNotEmpty)
           'reasoningEffort': reasoningEffort,
+        if (ephemeral) 'ephemeral': true,
       },
     );
     final raw = json['session'];
@@ -329,12 +339,16 @@ class GbridgeClient {
     );
   }
 
-  Future<Map<String, dynamic>> deleteSession(String sessionId) {
+  Future<Map<String, dynamic>> deleteSession(
+    String sessionId, {
+    bool ephemeral = false,
+  }) {
     final v = _vanilla;
-    if (v != null) return v.deleteSession(sessionId);
+    if (v != null) return v.deleteSession(sessionId, ephemeral: ephemeral);
     return _transport.requestJson(
       'DELETE',
       '$prefix/sessions/${Uri.encodeComponent(sessionId)}',
+      query: ephemeral ? const {'ephemeral': 'true'} : null,
     );
   }
 
@@ -645,8 +659,8 @@ class GbridgeClient {
     if (v != null) return v.listPendingInteractions();
     final json = await _transport.requestJson('GET', '$prefix/interactions/pending');
     return (json['items'] as List<dynamic>?)
-            ?.whereType<Map<String, dynamic>>()
-            .map(PendingInteraction.fromJson)
+            ?.whereType<Map>()
+            .map((m) => PendingInteraction.fromJson(Map<String, dynamic>.from(m)))
             .toList(growable: false) ??
         const [];
   }
@@ -656,6 +670,8 @@ class GbridgeClient {
     Object? decision,
     Object? answers,
     Map<String, dynamic>? outcome,
+    String? sessionId,
+    String? callId,
   }) {
     final v = _vanilla;
     if (v != null) {
@@ -664,6 +680,8 @@ class GbridgeClient {
         decision: decision,
         answers: answers,
         outcome: outcome,
+        sessionId: sessionId,
+        callId: callId,
       );
     }
     return _transport.requestJson(
@@ -673,6 +691,8 @@ class GbridgeClient {
         if (decision != null) 'decision': decision,
         if (answers != null) 'answers': answers,
         if (outcome != null) 'outcome': outcome,
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+        if (callId != null && callId.isNotEmpty) 'callId': callId,
       },
     );
   }

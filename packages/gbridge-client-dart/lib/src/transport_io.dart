@@ -773,6 +773,13 @@ class GbridgeHttpTransport {
       if (!endpoint.isUnixSocket &&
           isLikelyWsAuthFailure &&
           (endpoint.token?.isNotEmpty ?? false)) {
+        if ((initialStatus == 401 || initialStatus == 403) &&
+            usedCookie != null &&
+            usedCookie.isNotEmpty) {
+          // Evict stale DSH/gbridge session cookies (preserving reverse-proxy SSO cookies)
+          // before re-running token exchange so stale auth cookies don't block or mask renewal!
+          evictDshAuthCookies();
+        }
         final exchanged = await exchangeAuthToken();
         if (exchanged) {
           try {
@@ -780,7 +787,7 @@ class GbridgeHttpTransport {
           } on WebSocketException catch (retryErr) {
             lastWsErr = retryErr;
           }
-        } else if (_lastAuthExchangeRejected && _cookieHeader == usedCookie && _cookieHeader != null) {
+        } else if (_lastAuthExchangeRejected && _cookieHeader != null) {
           evictDshAuthCookies();
         }
       }
@@ -1165,8 +1172,11 @@ class GbridgeStreamClient {
   int _connEpoch = 0;
   int _lastInboundAtMs = 0;
   int _missedHeartbeats = 0;
+  static const int maxRemoteAutoReconnectAttempts = 10;
+
   bool _disposed = false;
   bool _manualDisconnect = false;
+  bool _reconnectPaused = false;
   bool _pendingImmediateReconnect = false;
   Completer<WelcomeInfo>? _pendingWelcome;
 
@@ -1245,6 +1255,7 @@ class GbridgeStreamClient {
       );
     }
     _manualDisconnect = false;
+    _reconnectPaused = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     final epoch = ++_connEpoch;
@@ -1328,19 +1339,28 @@ class GbridgeStreamClient {
           _pendingImmediateReconnect = false;
           _setPhase(ConnectionPhase.needsAuth);
         } else {
-          final willReconnect = autoReconnect && !_manualDisconnect && !_disposed;
+          final isLocalUds = _transport.endpoint.isUnixSocket;
+          final willReconnect =
+              autoReconnect && !_manualDisconnect && !_disposed && !_reconnectPaused;
           if (willReconnect) {
-            _setPhase(ConnectionPhase.reconnecting);
             if (_pendingImmediateReconnect) {
               _pendingImmediateReconnect = false;
               _reconnectAttempt = 0;
+              _setPhase(ConnectionPhase.reconnecting);
               _scheduleReconnect(immediate: true);
-            } else if (_reconnectTimer == null) {
-              _scheduleReconnect();
+            } else if (!isLocalUds && _reconnectAttempt >= maxRemoteAutoReconnectAttempts) {
+              _reconnectTimer?.cancel();
+              _reconnectTimer = null;
+              _setPhase(ConnectionPhase.disconnected);
+            } else {
+              _setPhase(ConnectionPhase.reconnecting);
+              if (_reconnectTimer == null) {
+                _scheduleReconnect();
+              }
             }
           } else {
             _pendingImmediateReconnect = false;
-            _setPhase(ConnectionPhase.error);
+            _setPhase(_reconnectPaused ? ConnectionPhase.disconnected : ConnectionPhase.error);
           }
         }
       }
@@ -1402,6 +1422,30 @@ class GbridgeStreamClient {
     _sendJson({'op': 'ping', if (id != null) 'id': id});
   }
 
+  void pauseReconnect() {
+    if (_vanillaMux != null) {
+      _vanillaMux!.pauseReconnect();
+      return;
+    }
+    _reconnectPaused = true;
+    _pendingImmediateReconnect = false;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    if (_phase == ConnectionPhase.reconnecting && _activeConnects == 0) {
+      _setPhase(ConnectionPhase.disconnected);
+    }
+  }
+
+  void resumeReconnect() {
+    if (_vanillaMux != null) {
+      _vanillaMux!.resumeReconnect();
+      return;
+    }
+    if (_disposed || _manualDisconnect) return;
+    _reconnectPaused = false;
+    reconnectNow();
+  }
+
   /// Immediately wakes up a sleeping backoff reconnect (e.g. on network change or app resume)
   /// or checks liveness if currently connected.
   void reconnectNow() {
@@ -1410,6 +1454,7 @@ class GbridgeStreamClient {
       return;
     }
     if (_disposed || _manualDisconnect) return;
+    _reconnectPaused = false;
     if (_activeConnects > 0) {
       // Remember that the caller wants an immediate retry if the in-flight connect aborts
       // (e.g. right after `resetConnectionPool()` on Android Wi-Fi <-> 5G handoff!).
@@ -1659,7 +1704,7 @@ class GbridgeStreamClient {
       ));
     }
     _pendingWelcome = null;
-    if (_disposed || _manualDisconnect) {
+    if (_disposed || _manualDisconnect || _reconnectPaused) {
       _setPhase(ConnectionPhase.disconnected);
       return;
     }
@@ -1667,7 +1712,8 @@ class GbridgeStreamClient {
       _setPhase(ConnectionPhase.needsAuth);
       return;
     }
-    if (autoReconnect) {
+    final isLocalUds = _transport.endpoint.isUnixSocket;
+    if (autoReconnect && (isLocalUds || _reconnectAttempt < maxRemoteAutoReconnectAttempts)) {
       _setPhase(ConnectionPhase.reconnecting);
       if (_reconnectTimer == null) _scheduleReconnect();
     } else {
@@ -1677,7 +1723,16 @@ class GbridgeStreamClient {
 
   void _scheduleReconnect({bool immediate = false}) {
     _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    if (_reconnectPaused) {
+      _setPhase(ConnectionPhase.disconnected);
+      return;
+    }
     final isLocalUds = _transport.endpoint.isUnixSocket;
+    if (!immediate && !isLocalUds && _reconnectAttempt >= maxRemoteAutoReconnectAttempts) {
+      _setPhase(ConnectionPhase.disconnected);
+      return;
+    }
     final int delayMs;
     if (immediate) {
       delayMs = 0;
@@ -1729,6 +1784,7 @@ class GbridgeStreamClient {
 
   Future<void> disconnect() async {
     _manualDisconnect = true;
+    _reconnectPaused = false;
     _connEpoch++;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;

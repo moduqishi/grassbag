@@ -615,8 +615,11 @@ const Map<String, String> _kBlackboardBold = <String, String>{
 class _LatexParser {
   _LatexParser(this.src);
 
+  static const int _maxParseRecursionDepth = 32;
+
   final String src;
   int pos = 0;
+  int _parseDepth = 0;
 
   bool get eof => pos >= src.length;
 
@@ -649,89 +652,110 @@ class _LatexParser {
     bool stopOnRight = false,
     bool stopOnMiddle = false,
     bool stopOnMatrixSep = false,
+    bool stopOnEndEnv = false,
   }) {
-    final items = <_MathNode>[];
-    while (!eof) {
-      skipSpaces();
-      if (eof) break;
-      final ch = peek();
-      if (stopOnBrace && ch == '}') {
-        break;
+    if (_parseDepth >= _maxParseRecursionDepth) {
+      // Advance safely to avoid infinite recursion on adversarial nested expressions.
+      while (!eof) {
+        final c = peek();
+        if (stopOnBrace && c == '}') break;
+        pos++;
       }
-      if (stopOnMatrixSep && (ch == '&' || (ch == '\\' && peek(1) == '\\'))) {
-        break;
-      }
-      if (stopOnRight && src.startsWith(r'\right', pos) && !_isLetter(peek(6))) {
-        break;
-      }
-      if (stopOnMiddle && src.startsWith(r'\middle', pos) && !_isLetter(peek(7))) {
-        break;
-      }
-      if (src.startsWith(r'\color', pos) && !_isLetter(peek(6))) {
-        pos += 6;
-        final colorSpec = _parseRawBracedString().trim();
-        final rest = _collapse(
-          _parseSequence(
-            stopOnBrace: stopOnBrace,
-            stopOnRight: stopOnRight,
-            stopOnMiddle: stopOnMiddle,
-            stopOnMatrixSep: stopOnMatrixSep,
-          ),
-        );
-        if (colorSpec.isNotEmpty) {
-          items.add(_MathColored(rest, colorSpec));
-        } else {
-          items.add(rest);
-        }
-        break;
-      }
-      if (src.startsWith(r'\over', pos) && !_isLetter(peek(5))) {
-        pos += 5;
-        final numNode = _collapse(List<_MathNode>.of(items));
-        items.clear();
-        final denNode = _collapse(
-          _parseSequence(
-            stopOnBrace: stopOnBrace,
-            stopOnRight: stopOnRight,
-            stopOnMiddle: stopOnMiddle,
-            stopOnMatrixSep: stopOnMatrixSep,
-          ),
-        );
-        items.add(_MathFraction(numNode, denNode));
-        break;
-      }
-      if (src.startsWith(r'\choose', pos) && !_isLetter(peek(7))) {
-        pos += 7;
-        final numNode = _collapse(List<_MathNode>.of(items));
-        items.clear();
-        final denNode = _collapse(
-          _parseSequence(
-            stopOnBrace: stopOnBrace,
-            stopOnRight: stopOnRight,
-            stopOnMiddle: stopOnMiddle,
-            stopOnMatrixSep: stopOnMatrixSep,
-          ),
-        );
-        items.add(
-          _MathFraction(
-            numNode,
-            denNode,
-            hasRule: false,
-            leftDelim: '(',
-            rightDelim: ')',
-          ),
-        );
-        break;
-      }
-
-      final atom = _parseAtomWithScripts();
-      if (atom != null) {
-        items.add(atom);
-      } else {
-        break;
-      }
+      return const <_MathNode>[_MathToken('…')];
     }
-    return items;
+    _parseDepth++;
+    try {
+      final items = <_MathNode>[];
+      while (!eof) {
+        skipSpaces();
+        if (eof) break;
+        final ch = peek();
+        if (stopOnBrace && ch == '}') {
+          break;
+        }
+        if (stopOnMatrixSep && (ch == '&' || (ch == '\\' && peek(1) == '\\'))) {
+          break;
+        }
+        if (stopOnEndEnv && src.startsWith(r'\end', pos) && !_isLetter(peek(4))) {
+          break;
+        }
+        if (stopOnRight && src.startsWith(r'\right', pos) && !_isLetter(peek(6))) {
+          break;
+        }
+        if (stopOnMiddle && src.startsWith(r'\middle', pos) && !_isLetter(peek(7))) {
+          break;
+        }
+        if (src.startsWith(r'\color', pos) && !_isLetter(peek(6))) {
+          pos += 6;
+          final colorSpec = _parseRawBracedString().trim();
+          final rest = _collapse(
+            _parseSequence(
+              stopOnBrace: stopOnBrace,
+              stopOnRight: stopOnRight,
+              stopOnMiddle: stopOnMiddle,
+              stopOnMatrixSep: stopOnMatrixSep,
+              stopOnEndEnv: stopOnEndEnv,
+            ),
+          );
+          if (colorSpec.isNotEmpty) {
+            items.add(_MathColored(rest, colorSpec));
+          } else {
+            items.add(rest);
+          }
+          break;
+        }
+        if (src.startsWith(r'\over', pos) && !_isLetter(peek(5))) {
+          pos += 5;
+          final numNode = _collapse(List<_MathNode>.of(items));
+          items.clear();
+          final denNode = _collapse(
+            _parseSequence(
+              stopOnBrace: stopOnBrace,
+              stopOnRight: stopOnRight,
+              stopOnMiddle: stopOnMiddle,
+              stopOnMatrixSep: stopOnMatrixSep,
+              stopOnEndEnv: stopOnEndEnv,
+            ),
+          );
+          items.add(_MathFraction(numNode, denNode));
+          break;
+        }
+        if (src.startsWith(r'\choose', pos) && !_isLetter(peek(7))) {
+          pos += 7;
+          final numNode = _collapse(List<_MathNode>.of(items));
+          items.clear();
+          final denNode = _collapse(
+            _parseSequence(
+              stopOnBrace: stopOnBrace,
+              stopOnRight: stopOnRight,
+              stopOnMiddle: stopOnMiddle,
+              stopOnMatrixSep: stopOnMatrixSep,
+              stopOnEndEnv: stopOnEndEnv,
+            ),
+          );
+          items.add(
+            _MathFraction(
+              numNode,
+              denNode,
+              hasRule: false,
+              leftDelim: '(',
+              rightDelim: ')',
+            ),
+          );
+          break;
+        }
+
+        final atom = _parseAtomWithScripts();
+        if (atom != null) {
+          items.add(atom);
+        } else {
+          break;
+        }
+      }
+      return items;
+    } finally {
+      _parseDepth--;
+    }
   }
 
   _MathNode? _parseAtomWithScripts() {
@@ -1274,8 +1298,8 @@ class _LatexParser {
       final cellNodes = _parseSequence(
         stopOnBrace: false,
         stopOnMatrixSep: true,
+        stopOnEndEnv: true,
       );
-      // Trim trailing \end{...} if it appeared inside cell scan
       currentRow.add(_collapse(cellNodes));
       skipSpaces();
       if (eof) break;
@@ -1351,6 +1375,9 @@ class _LatexParser {
 }
 
 Widget _buildNode(_MathNode node, _MathRenderContext ctx) {
+  if (ctx.depth > 32) {
+    return Text('…', style: TextStyle(fontSize: ctx.fontSize, color: ctx.color));
+  }
   return switch (node) {
     _MathRow(:final children) => _buildRow(children, ctx),
     _MathSpace(:final em) => em <= 0
@@ -1780,9 +1807,9 @@ Color? _resolveLatexColor(String spec, bool isDark) {
     }
   }
   return switch (clean) {
-    'red' || 'crimson' || 'BrickRed' => isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626),
-    'blue' || 'navy' || 'RoyalBlue' => isDark ? const Color(0xFF60A5FA) : const Color(0xFF2563EB),
-    'green' || 'darkgreen' || 'ForestGreen' =>
+    'red' || 'crimson' || 'brickred' => isDark ? const Color(0xFFF87171) : const Color(0xFFDC2626),
+    'blue' || 'navy' || 'royalblue' => isDark ? const Color(0xFF60A5FA) : const Color(0xFF2563EB),
+    'green' || 'darkgreen' || 'forestgreen' =>
       isDark ? const Color(0xFF34D399) : const Color(0xFF059669),
     'teal' || 'cyan' => isDark ? const Color(0xFF2DD4BF) : const Color(0xFF0D9488),
     'orange' || 'amber' => isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706),

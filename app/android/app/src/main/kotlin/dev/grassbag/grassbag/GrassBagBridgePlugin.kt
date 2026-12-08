@@ -77,6 +77,8 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import org.json.JSONArray
+import org.json.JSONObject
 
 class GrassBagBridgePlugin(private val activity: Activity) :
     MethodChannel.MethodCallHandler,
@@ -3589,7 +3591,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val prefs = ctx.getSharedPreferences(PREFS_PENDING_NOTIF_ACTIONS, Context.MODE_PRIVATE)
                 val raw = prefs.getString("items", null)
                 if (!raw.isNullOrEmpty()) {
-                    val arr = org.json.JSONArray(raw)
+                    val arr = JSONArray(raw)
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
                         val m = mapOf(
@@ -3614,7 +3616,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 if (list.isEmpty()) {
                     prefs.edit().remove("items").apply()
                 } else {
-                    val arr = org.json.JSONArray()
+                    val arr = JSONArray()
                     for (m in list) {
                         arr.put(JSONObject(m))
                     }

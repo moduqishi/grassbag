@@ -370,8 +370,8 @@ void main() {
 
         final scrollCtrl =
             tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
-        // Scroll downward normally via drag so lazy SliverList items are measured & settled.
-        await tester.drag(find.byType(CustomScrollView), const Offset(0, -320));
+        // Conversation opens at bottom; scroll upward slightly into interior so both directions can move.
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, 320));
         await tester.pumpAndSettle();
         final settledOffset = scrollCtrl.offset;
         expect(settledOffset, greaterThan(180.0));

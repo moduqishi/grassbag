@@ -684,6 +684,11 @@ class RuntimeController private constructor(
             runCatching { phoneDaemon.start() }
             runCatching { droidDaemon.start() }
             runCatching {
+                if (isContainerExtracted()) {
+                    ensureContainerAdbOverlaySync()
+                }
+            }
+            runCatching {
                 SafetyGate.init(ctx)
                 SafetyGate.addEmergencyStopListener { sessionIds ->
                     cancelLocalSessionsAsync(sessionIds)
@@ -1656,6 +1661,196 @@ class RuntimeController private constructor(
         return runCatching { Os.lstat(f.absolutePath) != null }.getOrDefault(false)
     }
 
+    fun isContainerAdbReady(): Boolean {
+        if (!isContainerExtracted()) return false
+        val realBin = File(ubuntuRoot, "usr/lib/android-sdk/platform-tools/adb")
+        if (realBin.isFile && realBin.length() > 65536L) return true
+        return containerEntryExists("usr/bin/adb")
+    }
+
+    /**
+     * Atomically overlays pre-installed Ubuntu 24.04 ARM64 `adb` (`runtime/adb-arm64.gbag`) into
+     * `ubuntuRoot` on fresh deployments and APK updates without re-downloading `base-arm64.gbag`.
+     */
+    fun ensureContainerAdbOverlaySync(): Boolean {
+        if (!isContainerExtracted()) return false
+        val manifest = bundled.loadManifest() ?: return isContainerAdbReady()
+        val art = manifest.optJSONObject("artifacts")?.optJSONObject("adbToolkit") ?: return isContainerAdbReady()
+        val assetPath = art.optString("asset", "")
+        if (assetPath.isBlank() || !bundled.hasAsset(assetPath)) return isContainerAdbReady()
+        val wantSha = art.optString("sha256", "")
+        synchronized(bootstrapLock) {
+            if (!isContainerExtracted()) return false
+            val st = readMeta()
+            val prevSha = st.optString("adbToolkitSha256", "")
+            val needAdb = !isContainerAdbReady() || (wantSha.isNotEmpty() && wantSha != prevSha)
+            if (!needAdb) return true
+            return runCatching {
+                File(homeDir, ".android").apply {
+                    mkdirs()
+                    runCatching { Os.chmod(absolutePath, 0x1C0) } // 0700
+                }
+                bundled.openStream(assetPath)?.use { ins ->
+                    TarGzExtractor.extractStream(
+                        compressedStream = ins,
+                        destDir = ubuntuRoot,
+                        expectedSha256 = wantSha,
+                        totalCompressedBytes = art.optLong("bytes", 0L),
+                        freshDir = false
+                    )
+                } ?: error("无法读取 $assetPath")
+                val adbElf = File(ubuntuRoot, "usr/lib/android-sdk/platform-tools/adb")
+                if (adbElf.isFile) {
+                    runCatching { Os.chmod(adbElf.absolutePath, 0x1ED) } // 0755
+                }
+                if (wantSha.isNotEmpty()) {
+                    updateMeta { it.put("adbToolkitSha256", wantSha) }
+                }
+                cachedInstalledToolkits = null
+                appendLog("[runtime] pre-installed container ADB overlay synced (sha=${wantSha.take(12)})")
+                true
+            }.onFailure { err ->
+                Log.w(TAG, "ensureContainerAdbOverlaySync failed: ${err.message}", err)
+            }.getOrDefault(isContainerAdbReady())
+        }
+    }
+
+    data class ContainerExecResult(
+        val ok: Boolean,
+        val exitCode: Int,
+        val stdout: String,
+        val stderr: String,
+        val error: String? = null
+    )
+
+    /**
+     * Executes the pre-installed container `/usr/bin/adb` binary (`HOME=/root`, persistent
+     * `/root/.android/adbkey`) while allowing forked `adb server` (`127.0.0.1:5037`) to survive
+     * across calls and share connections with interactive terminals & DSH agents.
+     */
+    fun execContainerAdbCommandSync(
+        adbArgs: List<String>,
+        timeoutMs: Long = 22_000L
+    ): ContainerExecResult {
+        if (!isContainerExtracted()) {
+            return ContainerExecResult(
+                ok = false,
+                exitCode = 127,
+                stdout = "",
+                stderr = "",
+                error = "本机 Ubuntu 容器尚未部署，请先初始化本机环境（或直接使用 Shizuku 模式授权）"
+            )
+        }
+        if (!ensureContainerAdbOverlaySync() || !isContainerAdbReady()) {
+            return ContainerExecResult(
+                ok = false,
+                exitCode = 127,
+                stdout = "",
+                stderr = "",
+                error = "容器内未找到预装的 ADB 组件，请尝试在设置中重建本机容器"
+            )
+        }
+        File(homeDir, ".android").apply {
+            mkdirs()
+            runCatching { Os.chmod(absolutePath, 0x1C0) }
+        }
+
+        fun runOnce(forceProot: Boolean?): Pair<ContainerExecResult, String> {
+            val fullCmd = listOf("/usr/bin/adb") + adbArgs
+            val (pb, execTag) = buildProotProcess(
+                commandArgs = fullCmd,
+                workDirInsideContainer = "/root",
+                forceProot = forceProot,
+                allowBackgroundDaemon = true,
+                mergeStderr = false
+            )
+            val proc = try {
+                spawnProcess(pb)
+            } catch (t: Throwable) {
+                return ContainerExecResult(
+                    ok = false,
+                    exitCode = -1,
+                    stdout = "",
+                    stderr = "",
+                    error = t.message ?: "无法启动容器 ADB 进程"
+                ) to execTag
+            }
+            runCatching { proc.outputStream.close() }
+            val outBuf = ByteArrayOutputStream()
+            val errBuf = ByteArrayOutputStream()
+            val outThread = Thread({
+                runCatching {
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = proc.inputStream.read(buf)
+                        if (n <= 0) break
+                        if (outBuf.size() < 262_144) {
+                            outBuf.write(buf, 0, minOf(n, 262_144 - outBuf.size()))
+                        }
+                    }
+                }
+            }, "gb-adb-stdout").apply { isDaemon = true; start() }
+            val errThread = Thread({
+                runCatching {
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = proc.errorStream.read(buf)
+                        if (n <= 0) break
+                        if (errBuf.size() < 262_144) {
+                            errBuf.write(buf, 0, minOf(n, 262_144 - errBuf.size()))
+                        }
+                    }
+                }
+            }, "gb-adb-stderr").apply { isDaemon = true; start() }
+
+            val finished = runCatching { proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            if (!finished) {
+                killSubprocessGroup(proc)
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.errorStream.close() }
+                runCatching { outThread.join(400) }
+                runCatching { errThread.join(400) }
+                return ContainerExecResult(
+                    ok = false,
+                    exitCode = -1,
+                    stdout = outBuf.toString(Charsets.UTF_8.name()),
+                    stderr = errBuf.toString(Charsets.UTF_8.name()),
+                    error = "ADB 命令执行超时（超过 ${timeoutMs / 1000} 秒）"
+                ) to execTag
+            }
+            // Wait briefly for stdout/stderr drain, then close streams in case a forked `adb server`
+            // grandchild kept a pipe descriptor open.
+            runCatching { outThread.join(350) }
+            runCatching { errThread.join(350) }
+            if (outThread.isAlive) runCatching { proc.inputStream.close(); outThread.join(200) }
+            if (errThread.isAlive) runCatching { proc.errorStream.close(); errThread.join(200) }
+            val code = runCatching { proc.exitValue() }.getOrDefault(1)
+            val stdout = outBuf.toString(Charsets.UTF_8.name())
+            val stderr = errBuf.toString(Charsets.UTF_8.name())
+            val combined = "$stdout\n$stderr".trim()
+            return ContainerExecResult(
+                ok = code == 0,
+                exitCode = code,
+                stdout = stdout,
+                stderr = stderr,
+                error = if (code == 0) null else combined.ifBlank { "adb exited with code $code" }
+            ) to execTag
+        }
+
+        val (first, usedExec) = runOnce(forceProot = null)
+        if (!first.ok && first.exitCode != -1 && usedExec == "tawcroot" && hasProotBin) {
+            val diag = "${first.stdout}\n${first.stderr}\n${first.error.orEmpty()}"
+            if (diag.contains("Function not implemented", ignoreCase = true) ||
+                diag.contains("Operation not permitted", ignoreCase = true) ||
+                diag.contains("Segmentation fault", ignoreCase = true) ||
+                diag.contains("Bad address", ignoreCase = true)
+            ) {
+                return runOnce(forceProot = true).first
+            }
+        }
+        return first
+    }
+
     fun detectInstalledToolkits(forceRefresh: Boolean = false): List<String> {
         if (!forceRefresh) {
             cachedInstalledToolkits?.let { return it }
@@ -1665,6 +1860,9 @@ class RuntimeController private constructor(
         // Read usr/bin directory listing once (detects both regular files and container-relative
         // alternatives symlinks like /usr/bin/convert without throwing Os.lstat ErrnoExceptions!).
         val binEntries = File(ubuntuRoot, "usr/bin").list()?.toHashSet() ?: emptySet()
+        if (binEntries.contains("adb") || isContainerAdbReady()) {
+            found.add("android-adb")
+        }
         if (binEntries.contains("python3") && binEntries.contains("pip3")) {
             found.add("python-uv")
         }
@@ -1894,6 +2092,9 @@ class RuntimeController private constructor(
             }
             if (shimsUpdated) {
                 if (ubuntuRoot.exists()) ensureContainerEtcFiles(force = true)
+            }
+            if (isContainerExtracted()) {
+                ensureContainerAdbOverlaySync()
             }
         }
         return shimsUpdated || bridgeUpdated
@@ -3051,6 +3252,7 @@ class RuntimeController private constructor(
 
                         updateRelativeSymlink(File(containersRoot, "current"), ubuntuRoot.name)
                         ensureContainerEtcFiles(force = true)
+                        ensureContainerAdbOverlaySync()
 
                         // 3b. Always apply tiny ~102KB APK-bundled dsh-gbridge overlay on top of target slot
                         arts.optJSONObject("gbridge")?.let { art ->
@@ -3536,7 +3738,9 @@ class RuntimeController private constructor(
         includeBridgeSecrets: Boolean = false,
         forceProot: Boolean? = null,
         disableProotSeccomp: Boolean? = null,
-        compileCacheEmpty: Boolean = false
+        compileCacheEmpty: Boolean = false,
+        allowBackgroundDaemon: Boolean = false,
+        mergeStderr: Boolean = true
     ): Pair<ProcessBuilder, String> {
         val nativeLibDir = File(ctx.applicationInfo.nativeLibraryDir)
         val tawcBin = File(nativeLibDir, "libtawcroot.so")
@@ -3615,7 +3819,7 @@ class RuntimeController private constructor(
             args.addAll(commandArgs)
             pb = ProcessBuilder(args)
                 .directory(resolveHostDirForContainerWorkdir(workDirInsideContainer))
-                .redirectErrorStream(true)
+                .redirectErrorStream(mergeStderr)
         } else {
             executorTag = if (effectiveDisableSeccomp) "proot-legacy" else "proot"
             // Keep `/tmp` inside `ubuntuRoot/tmp` for uniform rootfs semantics; `PROOT_TMP_DIR`
@@ -3623,17 +3827,23 @@ class RuntimeController private constructor(
             val args = mutableListOf(
                 prootBin.absolutePath,
                 "-0",
-                "--kill-on-exit",
-                "--link2symlink",
-                "-r", ubuntuRoot.absolutePath,
-                "-b", "/dev",
-                "-b", "/proc",
-                "-b", "${homeDir.absolutePath}:/root",
-                "-b", "${sharedDir.absolutePath}:/root/shared",
-                "-b", "${slotsRoot.absolutePath}:/opt/dsh-slots",
-                "-b", "${shimsRoot.absolutePath}:/opt/shims",
-                "-b", "${runRoot.absolutePath}:/run/grassbag",
-                "-w", workDirInsideContainer
+            )
+            if (!allowBackgroundDaemon) {
+                args.add("--kill-on-exit")
+            }
+            args.addAll(
+                listOf(
+                    "--link2symlink",
+                    "-r", ubuntuRoot.absolutePath,
+                    "-b", "/dev",
+                    "-b", "/proc",
+                    "-b", "${homeDir.absolutePath}:/root",
+                    "-b", "${sharedDir.absolutePath}:/root/shared",
+                    "-b", "${slotsRoot.absolutePath}:/opt/dsh-slots",
+                    "-b", "${shimsRoot.absolutePath}:/opt/shims",
+                    "-b", "${runRoot.absolutePath}:/run/grassbag",
+                    "-w", workDirInsideContainer
+                )
             )
             if (File("/dev/pts").exists()) {
                 args.addAll(listOf("-b", "/dev/pts"))
@@ -3646,7 +3856,7 @@ class RuntimeController private constructor(
                 args.addAll(listOf("/usr/bin/env", "-u", "LD_LIBRARY_PATH"))
             }
             args.addAll(commandArgs)
-            pb = ProcessBuilder(args).redirectErrorStream(true)
+            pb = ProcessBuilder(args).redirectErrorStream(mergeStderr)
         }
 
         // Avoid blocking `spawnProcess()` behind a cold `ConnectivityManager.getLinkProperties` Binder IPC:
@@ -3912,6 +4122,7 @@ class RuntimeController private constructor(
                         }
                     }
                     appendLog("[runtime] adopted existing healthy DSH on :$LOCAL_DSH_PORT (version=$lastCapabilitiesDshVersion)")
+                    worker.execute { runCatching { ensureContainerAdbOverlaySync() } }
                     emit("engine_ready", currentEngineReadyEvent() + ("capabilities" to existingCaps.toString()))
                     return mapOf("ok" to true, "alreadyRunning" to true, "capabilities" to existingCaps.toString(), "status" to getStatus())
                 }
@@ -4731,7 +4942,10 @@ class RuntimeController private constructor(
                     sendProgress("rebuild", 15, "保留 /root 数据卷，准备非破坏式重部署容器根文件系统…")
                     // Clear baseRootfsSha256 without pre-deleting `ubuntuRoot` so `bootstrapRuntime`'s
                     // atomic download + `stageRoot` swap preserves the working container if offline or cancelled!
-                    updateMeta { it.remove("baseRootfsSha256") }
+                    updateMeta {
+                        it.remove("baseRootfsSha256")
+                        it.remove("adbToolkitSha256")
+                    }
                     TarGzExtractor.deleteTreeNoFollow(File(containersRoot, "tawcroot"))
                     etcPrepared = false
                     ptySupportedCache = null
@@ -6025,6 +6239,8 @@ class RuntimeController private constructor(
         fun peekOwnsForegroundService(): Boolean = instance?.ownsForegroundService() == true
 
         fun peekBridgeToken(): String? = instance?.bridgeToken
+
+        fun peekInstance(): RuntimeController? = instance
 
         /**
          * Off-main-thread entrypoint for `GrassBagApplication.onCreate()` / `MainActivity.onCreate()`

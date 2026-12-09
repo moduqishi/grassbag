@@ -1,0 +1,10 @@
+#!/usr/bin/env sh
+SubCmd="${1:-status}"
+if [ "$SubCmd" = "status" ]; then
+  exec node "$(dirname "$0")/droid-rpc.mjs" "adb_status"
+elif [ "$SubCmd" = "shell" ]; then
+  shift
+  exec node "$(dirname "$0")/droid-rpc.mjs" "adb_exec" "$@"
+else
+  exec node "$(dirname "$0")/adb-wrapper.mjs" "$@"
+fi

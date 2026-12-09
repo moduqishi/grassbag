@@ -175,6 +175,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private val a11yStateListener: (Boolean) -> Unit = { connected ->
         sendEvent("accessibility_state", mapOf("connected" to connected))
     }
+    private val adbPrivilegeListener: (Map<String, Any?>) -> Unit = { payload ->
+        sendEvent("adb_privilege_state", payload)
+    }
 
     private fun sanitizeCacheFileName(raw: String?): String? {
         val clean = raw?.trim() ?: return null
@@ -304,6 +307,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             detached = false
         }
         activePlugin = this
+        AdbPrivilegeController.init(activity.applicationContext)
+        AdbPrivilegeController.addListener(adbPrivilegeListener)
         GrassBagAccessibilityService.addStateListener(a11yStateListener)
         SafetyGate.addEmergencyStopListener(emergencyStopListener)
         SafetyGate.addPauseListener(pauseStateListener)
@@ -373,6 +378,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         unregisterWindowDragAndDropListener()
         unregisterPowerThermalMonitors()
         teardownSpeechAndTts()
+        AdbPrivilegeController.removeListener(adbPrivilegeListener)
         GrassBagAccessibilityService.removeStateListener(a11yStateListener)
         SafetyGate.removeEmergencyStopListener(emergencyStopListener)
         SafetyGate.removePauseListener(pauseStateListener)
@@ -407,6 +413,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         lastEmittedA11yConnected = null
         emitAccessibilityStateIfChanged(force = true)
         emitPowerThermalState()
+        runBg {
+            if (!detached) {
+                sendEvent("adb_privilege_state", AdbPrivilegeController.getStatusSync())
+            }
+        }
         flushPendingNotificationActions()
         flushPendingSharedPayloads()
         runtime?.let { rt ->
@@ -419,6 +430,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         cachedShizukuInstalled = null
         emitAccessibilityStateIfChanged(force = false)
         emitPowerThermalState()
+        runBg {
+            if (!detached) {
+                sendEvent("adb_privilege_state", AdbPrivilegeController.getStatusSync())
+            }
+        }
         flushPendingNotificationActions()
         flushPendingSharedPayloads()
         // Throttled off-UI native container health check on resume so hung Node or missing
@@ -1115,6 +1131,90 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 val target = call.argument<String>("target") ?: ""
                 requestRuntimePermission(target, result)
             }
+            "permissions.grantAllViaAdb" -> {
+                runBg(result) {
+                    val res = AdbPrivilegeController.grantAllPermissionsSync().toMutableMap()
+                    emitAccessibilityStateIfChanged(force = true)
+                    res["permissions"] = readPermissionsStatus()
+                    replySafe(result) { it.success(res) }
+                }
+            }
+
+            // Shizuku & Direct Wireless ADB Pairing / Privileged Execution
+            "adb.status" -> {
+                val forceProbe = call.argument<Boolean>("forceProbe") == true
+                runBg(result) {
+                    val st = AdbPrivilegeController.getStatusSync(forceProbeAdb = forceProbe)
+                    replySafe(result) { it.success(st) }
+                }
+            }
+            "adb.requestShizuku" -> {
+                val guarded = wrapOnce(result)
+                AdbPrivilegeController.requestShizukuPermission { res ->
+                    replySafe(guarded) { it.success(res) }
+                }
+            }
+            "adb.startWirelessPairing" -> {
+                runBg(result) {
+                    val res = AdbPrivilegeController.startWirelessPairingModeSync()
+                    replySafe(result) { it.success(res) }
+                }
+            }
+            "adb.stopWirelessPairing" -> {
+                runBg(result) {
+                    val res = AdbPrivilegeController.stopWirelessPairingModeSync(clearMessage = true)
+                    replySafe(result) { it.success(res) }
+                }
+            }
+            "adb.pairWireless" -> {
+                val code = call.argument<String>("code") ?: ""
+                val host = call.argument<String>("host")
+                val port = call.argument<Int>("port")
+                runBg(result) {
+                    val res = AdbPrivilegeController.pairWirelessAdbSync(
+                        rawCodeInput = code,
+                        explicitHost = host,
+                        explicitPort = port
+                    )
+                    replySafe(result) { it.success(res) }
+                }
+            }
+            "adb.connectWireless" -> {
+                val host = call.argument<String>("host")
+                val port = call.argument<Int>("port")
+                runBg(result) {
+                    val res = AdbPrivilegeController.connectWirelessAdbSync(
+                        explicitHost = host,
+                        explicitPort = port
+                    )
+                    replySafe(result) { it.success(res) }
+                }
+            }
+            "adb.disconnectWireless" -> {
+                runBg(result) {
+                    val res = AdbPrivilegeController.disconnectWirelessAdbSync()
+                    replySafe(result) { it.success(res) }
+                }
+            }
+            "adb.execShell" -> {
+                val command = call.argument<String>("command") ?: ""
+                val timeoutMs = (call.argument<Number>("timeoutMs")?.toLong() ?: 22_000L).coerceIn(1_500L, 120_000L)
+                runBg(result) {
+                    val execRes = AdbPrivilegeController.execPrivilegedShellSync(command, timeoutMs = timeoutMs)
+                    replySafe(result) {
+                        it.success(
+                            mapOf(
+                                "ok" to execRes.ok,
+                                "exitCode" to execRes.exitCode,
+                                "stdout" to execRes.stdout,
+                                "stderr" to execRes.stderr,
+                                "channel" to execRes.channel,
+                                "error" to execRes.error
+                            )
+                        )
+                    }
+                }
+            }
 
             // Native attachment pickers (gallery / camera / file)
             "picker.pickFile" -> {
@@ -1803,10 +1903,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         val a11yRunning = GrassBagAccessibilityService.isRunning()
         val a11ySystemBound = GrassBagAccessibilityService.isSystemServiceActive(ctx)
         val a11ySettingOn = GrassBagAccessibilityService.isSettingEnabled(ctx, precheckedSystemBound = a11ySystemBound)
-        val shizukuInstalled = cachedShizukuInstalled ?: runCatching {
-            ctx.packageManager.getPackageInfo("moe.shizuku.privileged.api", 0)
-            true
-        }.getOrDefault(false).also { cachedShizukuInstalled = it }
+        val shizukuInstalled = cachedShizukuInstalled ?: AdbPrivilegeController.isShizukuInstalled(ctx)
+            .also { cachedShizukuInstalled = it }
+        val shizukuRunning = AdbPrivilegeController.isShizukuRunning()
+        val shizukuAuthorized = AdbPrivilegeController.isShizukuAuthorized()
+        val shizukuUid = if (shizukuAuthorized) AdbPrivilegeController.getShizukuUid() else -1
+        val activePrivChannel = AdbPrivilegeController.activePrivilegeChannel()
         return mapOf(
             "accessibilityEnabled" to a11yRunning,
             "accessibilitySettingEnabled" to a11ySettingOn,
@@ -1819,6 +1921,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "notificationsGranted" to notificationsOk,
             "microphoneGranted" to microphoneOk,
             "shizukuInstalled" to shizukuInstalled,
+            "shizukuRunning" to shizukuRunning,
+            "shizukuAuthorized" to shizukuAuthorized,
+            "shizukuUid" to shizukuUid,
+            "adbPrivilegeReady" to (activePrivChannel != "none"),
+            "activePrivilegeChannel" to activePrivChannel,
             "sdkInt" to Build.VERSION.SDK_INT
         )
     }
@@ -1981,8 +2088,54 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             }
             "shizuku" -> {
                 val launch = activity.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
-                if (launch != null) listOf(launch, appDetails) else listOf(appDetails)
+                val web = Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/zh-hans/"))
+                if (launch != null) listOf(launch, web, appDetails) else listOf(web, appDetails)
             }
+            "wireless_debugging", "developer_options" -> {
+                val devEnabled = runCatching {
+                    Settings.Global.getInt(
+                        activity.contentResolver,
+                        Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,
+                        0
+                    ) == 1
+                }.getOrDefault(false)
+                if (!devEnabled && target == "developer_options") {
+                    listOf(
+                        Intent(Settings.ACTION_DEVICE_INFO_SETTINGS),
+                        Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS),
+                        Intent(Settings.ACTION_SETTINGS)
+                    )
+                } else {
+                    val highlightKey = if (target == "wireless_debugging") "toggle_adb_wireless" else "enable_adb"
+                    val highlightArgs = Bundle().apply {
+                        putString(":settings:fragment_args_key", highlightKey)
+                    }
+                    val highlightedDev = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+                        putExtra(":settings:fragment_args_key", highlightKey)
+                        putExtra(":settings:show_fragment_args", highlightArgs)
+                    }
+                    buildList {
+                        if (target == "wireless_debugging") {
+                            // Direct AOSP / OEM SubSettings launch into WirelessDebuggingFragment where available
+                            add(
+                                Intent(Intent.ACTION_MAIN).apply {
+                                    setClassName("com.android.settings", "com.android.settings.SubSettings")
+                                    putExtra(":settings:show_fragment", "com.android.settings.development.WirelessDebuggingFragment")
+                                    putExtra(":settings:show_fragment_title", "无线调试")
+                                }
+                            )
+                        }
+                        add(highlightedDev)
+                        add(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                        add(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS))
+                        add(Intent(Settings.ACTION_SETTINGS))
+                    }
+                }
+            }
+            "device_info" -> listOf(
+                Intent(Settings.ACTION_DEVICE_INFO_SETTINGS),
+                Intent(Settings.ACTION_SETTINGS)
+            )
             else -> listOf(appDetails)
         }
         for (intent in candidates) {

@@ -4813,7 +4813,7 @@ class _GrassBagListTileState extends State<GrassBagListTile> {
     final pressedBg = t.isDark ? Colors.white.withValues(alpha: 0.08) : t.fill1;
     final hoveredBg = t.isDark
         ? Colors.white.withValues(alpha: 0.045)
-        : t.fill1.withValues(alpha: 0.55);
+        : t.fill1.withValues(alpha: t.fill1.a * 0.55);
     final inSection = _GrassBagSectionTileRadiusScope.maybeOf(context) != null;
     final selectedBorder = t.primary.withValues(
       alpha: inSection

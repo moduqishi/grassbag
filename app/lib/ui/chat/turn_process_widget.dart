@@ -827,6 +827,7 @@ class TurnView extends ConsumerWidget {
     this.onOpenModelSettings,
     this.onOpenHostSettings,
     this.onTypingActiveChanged,
+    this.onScrollToTurnTop,
   });
 
   final NormalizedTurn turn;
@@ -842,6 +843,7 @@ class TurnView extends ConsumerWidget {
   final VoidCallback? onOpenModelSettings;
   final VoidCallback? onOpenHostSettings;
   final ValueChanged<bool>? onTypingActiveChanged;
+  final VoidCallback? onScrollToTurnTop;
 
   static List<String> _extractModifiedFiles(List<NormalizedStep> steps) {
     final out = <String>[];
@@ -953,7 +955,6 @@ class TurnView extends ConsumerWidget {
                         (st is ToolStep && s.expandedStepIds.contains(st.callId)),
                   ),
                 ),
-          canTranslateCot: s.connectionPhase == ConnectionPhase.connected,
           glassTier: s.glassTier,
           feedback: s.turnFeedback.isEmpty || s.activeSessionId == null
               ? null
@@ -1083,11 +1084,17 @@ class TurnView extends ConsumerWidget {
       final pos = verticalScrollable.position;
       if (!pos.hasPixels || !pos.hasContentDimensions) return;
       final scrollRo = verticalScrollable.context.findRenderObject();
-      double desiredGlobalY = 84.0;
+      final topInset = math.max(
+        MediaQuery.viewPaddingOf(context).top,
+        MediaQuery.paddingOf(context).top,
+      );
+      double desiredGlobalY = topInset + 88.0;
       if (scrollRo is RenderBox && scrollRo.hasSize && scrollRo.attached) {
         final viewportTop = scrollRo.localToGlobal(Offset.zero).dy;
-        final topPad = MediaQuery.paddingOf(context).top;
-        final safeOffset = math.min(topPad + 76.0, scrollRo.size.height * 0.24);
+        final safeOffset = math.min(
+          topInset + 88.0,
+          math.max(topInset + 64.0, scrollRo.size.height * 0.28),
+        );
         desiredGlobalY = viewportTop + safeOffset;
       }
       final turnTopGlobal = turnRo.localToGlobal(Offset.zero).dy;
@@ -1169,7 +1176,6 @@ class TurnView extends ConsumerWidget {
               isLiveSegment: isLiveSeg,
               isLastProcessSegment: isLastProcessSeg,
               waitingInteractionKind: isLiveSeg ? slice.waitingInteractionKind : null,
-              canTranslateCot: slice.canTranslateCot,
               onToggleOpen: () => ctrl.toggleTurnProcessFor(
                 seg.segmentKey,
                 currentlyOpen: segOpen,
@@ -1183,7 +1189,6 @@ class TurnView extends ConsumerWidget {
                 ],
               ),
               onToggleStep: ctrl.toggleStepExpanded,
-              onToggleTranslate: (stepId, text) => ctrl.translateReasoningStep(stepId, text),
               onOpenTerminal: onOpenTerminal,
               onLoadToolDetail: ctrl.loadToolDetail,
               onSduiAction: (viewId, actionId, payload) =>
@@ -1516,7 +1521,7 @@ class TurnView extends ConsumerWidget {
                   ctrl.showToast('已复制本轮 Markdown', tone: ToastTone.ok);
                 },
                 onQuoteText: (excerpt) => handleQuoteExcerpt(excerpt, sourceLabel: 'AI 回复'),
-                onScrollToTurnTop: scrollToTurnTop,
+                onScrollToTurnTop: onScrollToTurnTop ?? scrollToTurnTop,
                 onOpenSubagent: (step) => ctrl.openSubagentSession(
                   step.subagentSessionId!,
                   childTitle: step.title,
@@ -4192,10 +4197,8 @@ class _TurnProcessBlock extends StatefulWidget {
     this.isLiveSegment = true,
     this.isLastProcessSegment = true,
     this.waitingInteractionKind,
-    required this.canTranslateCot,
     required this.onToggleOpen,
     required this.onToggleStep,
-    required this.onToggleTranslate,
     required this.onOpenTerminal,
     required this.onLoadToolDetail,
     required this.onSduiAction,
@@ -4210,10 +4213,8 @@ class _TurnProcessBlock extends StatefulWidget {
   final bool isLiveSegment;
   final bool isLastProcessSegment;
   final String? waitingInteractionKind;
-  final bool canTranslateCot;
   final VoidCallback onToggleOpen;
   final ValueChanged<String> onToggleStep;
-  final void Function(String stepId, String text) onToggleTranslate;
   final VoidCallback onOpenTerminal;
   final Future<Map<String, dynamic>> Function(String callId, {bool forceRefresh}) onLoadToolDetail;
   final FutureOr<String?> Function(String viewId, String actionId, Map<String, dynamic>? payload)
@@ -4232,10 +4233,8 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
   bool get open => widget.open;
   bool get isLiveSegment => widget.isLiveSegment;
   bool get isLastProcessSegment => widget.isLastProcessSegment;
-  bool get canTranslateCot => widget.canTranslateCot;
   VoidCallback get onToggleOpen => widget.onToggleOpen;
   ValueChanged<String> get onToggleStep => widget.onToggleStep;
-  void Function(String stepId, String text) get onToggleTranslate => widget.onToggleTranslate;
   VoidCallback get onOpenTerminal => widget.onOpenTerminal;
   Future<Map<String, dynamic>> Function(String callId, {bool forceRefresh}) get onLoadToolDetail =>
       widget.onLoadToolDetail;
@@ -4365,8 +4364,7 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
     final hasProcessSearchHit = procSearchQ.isNotEmpty &&
         visibleSteps.any((st) {
           if (st is ReasoningStep) {
-            return st.text.toLowerCase().contains(procSearchQ) ||
-                (st.translatedText?.toLowerCase().contains(procSearchQ) ?? false);
+            return st.text.toLowerCase().contains(procSearchQ);
           }
           if (st is ToolStep) {
             return st.name.toLowerCase().contains(procSearchQ) ||
@@ -4518,7 +4516,6 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                     lastVisibleStep: lastVisibleStep,
                     runningTool: runningTool,
                     segStreaming: segStreaming,
-                    canTranslateCot: canTranslateCot,
                     tier: tier,
                   ),
                   if (segStreaming &&
@@ -4646,7 +4643,6 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
     required NormalizedStep? lastVisibleStep,
     required ToolStep? runningTool,
     required bool segStreaming,
-    required bool canTranslateCot,
     required GrassBagGlassTier tier,
   }) {
     final out = <Widget>[];
@@ -4682,7 +4678,6 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
             key: ValueKey('reason-${step.id}'),
             step: step,
             turnId: turn.turnId,
-            canTranslate: canTranslateCot && !segStreaming,
             isStreaming: segStreaming,
             isActivelyThinking: segStreaming &&
                 runningTool == null &&
@@ -4690,7 +4685,6 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                 identical(step, lastVisibleStep) &&
                 !step.isIntermediateProse,
             onToggleExpand: () => onToggleStep(step.id),
-            onToggleTranslate: () => onToggleTranslate(step.id, step.text),
           ),
         );
       } else if (step is ToolStep) {
@@ -5491,20 +5485,16 @@ class _ThinkingStepRow extends ConsumerStatefulWidget {
     super.key,
     required this.step,
     this.turnId,
-    required this.canTranslate,
     required this.isStreaming,
     this.isActivelyThinking = false,
     required this.onToggleExpand,
-    required this.onToggleTranslate,
   });
 
   final ReasoningStep step;
   final String? turnId;
-  final bool canTranslate;
   final bool isStreaming;
   final bool isActivelyThinking;
   final VoidCallback onToggleExpand;
-  final VoidCallback onToggleTranslate;
 
   @override
   ConsumerState<_ThinkingStepRow> createState() => _ThinkingStepRowState();
@@ -5517,9 +5507,6 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
   int _lastLiveTextLen = 0;
   bool _inlineFullExpanded = false;
   String _selectedPlainText = '';
-  String? _cachedZhStepId;
-  int _cachedZhTextLen = -1;
-  bool _cachedMostlyZh = false;
 
   void _handleBottomCollapse() {
     _collapseWithViewportAnchor(
@@ -5532,16 +5519,6 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
         widget.onToggleExpand();
       },
     );
-  }
-
-  bool _isStepMostlyChinese(ReasoningStep step) {
-    if (_cachedZhStepId == step.id && _cachedZhTextLen == step.text.length) {
-      return _cachedMostlyZh;
-    }
-    _cachedZhStepId = step.id;
-    _cachedZhTextLen = step.text.length;
-    _cachedMostlyZh = _isMostlyChinese(step.text);
-    return _cachedMostlyZh;
   }
 
   @override
@@ -5559,11 +5536,11 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
     super.dispose();
   }
 
-  void _openFullscreenThinking(BuildContext context, String text, bool isTranslated) {
+  void _openFullscreenThinking(BuildContext context, String text) {
     final charCount = text.trim().length;
     showGrassBagSheet<void>(
       context,
-      title: isTranslated ? '思考详情 · 中文译文' : '思考详情',
+      title: '思考详情',
       subtitle: '约 $charCount 字 · 可长按选取或一键复制',
       icon: CupertinoIcons.sparkles,
       expandable: true,
@@ -5730,30 +5707,14 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
   @override
   Widget build(BuildContext context) {
     final step = widget.step;
-    final stepSlice = ref.watch(
-      appProvider.select(
-        (s) => (
-          expanded: s.expandedStepIds.contains(step.id),
-          translated: s.translatedStepIds.contains(step.id),
-          translating: s.translatingStepIds.contains(step.id),
-          translatedTextOverride: s.stepTranslations[step.id],
-        ),
-      ),
+    final expanded = ref.watch(
+      appProvider.select((s) => s.expandedStepIds.contains(step.id)),
     );
-    final expanded = stepSlice.expanded;
     if (!expanded && _inlineFullExpanded) {
       _inlineFullExpanded = false;
     }
-    final translated = stepSlice.translated;
-    final translating = stepSlice.translating;
-    final translatedTextOverride = stepSlice.translatedTextOverride;
     final t = GrassBagTokens.of(context);
-    final effectiveTranslation = (translatedTextOverride?.isNotEmpty == true)
-        ? translatedTextOverride
-        : step.translatedText;
-    final showingTranslation =
-        translated && effectiveTranslation != null && effectiveTranslation.isNotEmpty;
-    final bodyText = showingTranslation ? effectiveTranslation : step.text;
+    final bodyText = step.text;
     final isLiveThinking = widget.isActivelyThinking && step.durationMs == null;
     final showLiveTicker = isLiveThinking && !expanded && bodyText.trim().isNotEmpty;
     final dur = step.durationMs != null
@@ -5987,9 +5948,6 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
             Widget buildExpandedThinkingCard() {
               // 2. Expanded Thinking Detail Card: crisp iOS 27 translucent glass well, editorial header,
               //    structured paragraph typography, and ZERO nested vertical SingleChildScrollView!
-              final showTranslateBtn = step.text.isNotEmpty &&
-                  (effectiveTranslation != null ||
-                      (widget.canTranslate && !_isStepMostlyChinese(step)));
               final cleanBody = bodyText.trim();
               final charCount = cleanBody.length;
               final clipped = _inlineFullExpanded
@@ -6042,34 +6000,26 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                                 Container(
                                   padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2.5),
                                   decoration: ShapeDecoration(
-                                    color: showingTranslation
-                                        ? t.primary.withValues(alpha: t.isDark ? 0.20 : 0.12)
-                                        : (t.isDark
-                                            ? Colors.white.withValues(alpha: 0.075)
-                                            : t.primary.withValues(alpha: 0.08)),
+                                    color: t.isDark
+                                        ? Colors.white.withValues(alpha: 0.075)
+                                        : t.primary.withValues(alpha: 0.08),
                                     shape: const StadiumBorder(),
                                   ),
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       Icon(
-                                        showingTranslation
-                                            ? CupertinoIcons.globe
-                                            : CupertinoIcons.sparkles,
+                                        CupertinoIcons.sparkles,
                                         size: 10.5,
-                                        color: showingTranslation
-                                            ? t.primary
-                                            : (t.isDark ? t.primaryHi : t.primary),
+                                        color: t.isDark ? t.primaryHi : t.primary,
                                       ),
                                       const SizedBox(width: 4),
                                       Text(
-                                        showingTranslation ? '中文译文' : '思考详情',
+                                        '思考详情',
                                         style: TextStyle(
                                           fontSize: 10.8,
                                           fontWeight: FontWeight.w600,
-                                          color: showingTranslation
-                                              ? t.primary
-                                              : (t.isDark ? t.primaryHi : t.primary),
+                                          color: t.isDark ? t.primaryHi : t.primary,
                                         ),
                                       ),
                                     ],
@@ -6093,18 +6043,6 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                               runSpacing: 4,
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
-                                if (showTranslateBtn)
-                                  _buildMiniGlassAction(
-                                    t: t,
-                                    icon: CupertinoIcons.globe,
-                                    label: translating
-                                        ? '翻译中'
-                                        : (translated ? '原文' : '翻译'),
-                                    color: t.primary,
-                                    loading: translating,
-                                    enabled: !translating,
-                                    onTap: widget.onToggleTranslate,
-                                  ),
                                 if (cleanBody.isNotEmpty)
                                   _buildMiniGlassAction(
                                     t: t,
@@ -6128,7 +6066,6 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                                     onTap: () => _openFullscreenThinking(
                                       context,
                                       cleanBody,
-                                      showingTranslation,
                                     ),
                                   ),
                               ],
@@ -6172,7 +6109,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                               },
                               getSelectedText: () => _selectedPlainText,
                             ),
-                            key: ValueKey('think-body-${step.id}-$translated'),
+                            key: ValueKey('think-body-${step.id}'),
                             child: _ThinkingRichProse(
                               text: displayBody,
                               turnId: widget.turnId,
@@ -12482,8 +12419,10 @@ class _AssistantBodyState extends State<_AssistantBody>
                                                 onTap: widget.onSwitchModelAndRetry!,
                                               ),
                                             if (widget.onScrollToTurnTop != null &&
-                                                (widget.text.length >= 600 ||
-                                                    '\n'.allMatches(widget.text).length >= 16))
+                                                (widget.text.length >= 240 ||
+                                                    '\n'.allMatches(widget.text).length >= 8 ||
+                                                    widget.completedToolCount >= 2 ||
+                                                    widget.deliverables.isNotEmpty))
                                               GrassBagContextMenuItem(
                                                 label: '回到本轮开头',
                                                 icon: CupertinoIcons.arrow_up_to_line,
@@ -12502,12 +12441,15 @@ class _AssistantBodyState extends State<_AssistantBody>
                         },
                       ),
                       if (widget.onScrollToTurnTop != null &&
-                          (widget.text.length >= 900 ||
-                              '\n'.allMatches(widget.text).length >= 22))
+                          (widget.text.length >= 360 ||
+                              '\n'.allMatches(widget.text).length >= 10 ||
+                              widget.completedToolCount >= 3 ||
+                              widget.deliverables.length >= 2))
                         _QuietReplyAction(
                           key: ValueKey('reply-scroll-turn-top-${widget.rawTurnId}'),
                           icon: CupertinoIcons.arrow_up_to_line,
-                          label: '回到本轮开头',
+                          label: '回到开头',
+                          showLabel: true,
                           onTap: widget.onScrollToTurnTop!,
                         ),
                       if (MediaQuery.sizeOf(context).width >= 430 || widget.feedback == 'up')
@@ -15589,26 +15531,36 @@ class _TurnUsageMicroBadge extends ConsumerWidget {
         enablePointerGlow: false,
         haptic: true,
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+          padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
           decoration: ShapeDecoration(
-            color: t.fill1.withValues(alpha: t.isDark ? 0.50 : 0.55),
-            shape: const StadiumBorder(),
+            color: t.fill1.withValues(alpha: t.fill1.a * (t.isDark ? 0.48 : 0.44)),
+            shape: StadiumBorder(
+              side: BorderSide(
+                color: t.sep.withValues(alpha: t.sep.a * (t.isDark ? 0.40 : 0.34)),
+                width: 0.5,
+              ),
+            ),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(
                 CupertinoIcons.chart_pie,
-                size: 10.5,
-                color: t.text3.withValues(alpha: 0.85),
+                size: 10.0,
+                color: t.text3.withValues(alpha: t.isDark ? 0.68 : 0.72),
               ),
               const SizedBox(width: 4),
-              Text(
-                parts.join(' · '),
-                style: TextStyle(
-                  fontSize: 11,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                  color: t.text3.withValues(alpha: 0.90),
+              Flexible(
+                child: Text(
+                  parts.join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    height: 1.15,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: t.text3.withValues(alpha: t.isDark ? 0.74 : 0.78),
+                  ),
                 ),
               ),
             ],
@@ -16852,7 +16804,11 @@ class _QuietReplyActionState extends State<_QuietReplyAction> {
         ? activeBg
         : (_pressed && widget.enabled
             ? t.fill2
-            : ((_hovered || widget.showLabel) && widget.enabled ? t.fill1 : Colors.transparent));
+            : (_hovered && widget.enabled
+                ? t.fill1
+                : (widget.showLabel && widget.enabled
+                    ? t.fill1.withValues(alpha: t.fill1.a * 0.55)
+                    : Colors.transparent)));
     return Tooltip(
       message: widget.label,
       excludeFromSemantics: true,
@@ -16900,8 +16856,10 @@ class _QuietReplyActionState extends State<_QuietReplyAction> {
                     side: BorderSide(
                       color: widget.active && widget.enabled
                           ? activeFg.withValues(alpha: 0.28)
-                          : (widget.showLabel && widget.enabled ? t.sep : Colors.transparent),
-                      width: 0.6,
+                          : (widget.showLabel && widget.enabled
+                              ? t.sep.withValues(alpha: t.sep.a * 0.45)
+                              : Colors.transparent),
+                      width: 0.55,
                     ),
                   ),
                 ),

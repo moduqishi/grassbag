@@ -3603,7 +3603,7 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
               margin: const EdgeInsets.only(bottom: 10),
               padding: const EdgeInsets.all(10),
               decoration: BoxDecoration(
-                color: t.fill2.withValues(alpha: t.isDark ? 0.55 : 0.75),
+                color: t.fill2.withValues(alpha: t.fill2.a * (t.isDark ? 0.55 : 0.75)),
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(color: t.sep, width: 0.6),
               ),

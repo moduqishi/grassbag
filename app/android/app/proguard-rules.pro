@@ -6,4 +6,8 @@
 -keep class dev.grassbag.grassbag.SafetyGate { *; }
 -keep class dev.grassbag.grassbag.RuntimeController { *; }
 -keep class dev.grassbag.grassbag.PhoneControlDaemon { *; }
+-keep class dev.grassbag.grassbag.DroidBridgeDaemon { *; }
+-keep class dev.grassbag.grassbag.AdbPrivilegeController { *; }
 -keep class dev.grassbag.grassbag.GrassBagNotificationActionReceiver { *; }
+-keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }

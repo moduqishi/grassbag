@@ -132,12 +132,19 @@ fi
 
 echo "[GrassBag Runtime] Mode: $MODE | Output: $OUT_DIR | Tag: $RUNTIME_TAG"
 
-# 1. Always package tiny APK-coupled shims & droid-* CLI wrappers (~156 KB)
+# 1. Always package tiny APK-coupled shims & droid-* CLI wrappers (~160 KB)
 SHIMS_TAR="$OUT_DIR/shims.gbag"
-tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$ROOT_DIR/runtime/shims" -czf "$SHIMS_TAR" .
+tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} --exclude='*.test.mjs' -C "$ROOT_DIR/runtime/shims" -czf "$SHIMS_TAR" .
 SHIMS_SHA="$(sha256_file "$SHIMS_TAR")"
 SHIMS_BYTES="$(file_bytes "$SHIMS_TAR")"
 echo "[GrassBag Runtime] shims.gbag: $SHIMS_BYTES bytes"
+
+# 1b. Always package pre-installed Ubuntu 24.04 ARM64 ADB toolkit overlay (~2.7 MB, distributed with APK & runtime updates)
+ADB_TAR="$OUT_DIR/adb-arm64.gbag"
+bash "$ROOT_DIR/runtime/scripts/build-adb-overlay.sh" "$ADB_TAR" "$STAGING_DIR/dl/adb-noble-arm64"
+ADB_SHA="$(sha256_file "$ADB_TAR")"
+ADB_BYTES="$(file_bytes "$ADB_TAR")"
+echo "[GrassBag Runtime] adb-arm64.gbag: $ADB_BYTES bytes"
 
 # 2. Always package tiny APK-coupled dsh-gbridge zero-patch bridge (~100 KB, production files only)
 BRIDGE_STAGE="$WORK_DIR/dsh-gbridge"
@@ -278,6 +285,9 @@ EOF
   cp -a "$NODE_SRC/lib/node_modules" "$BASE_STAGE/usr/local/lib/node_modules"
   ln -sf ../lib/node_modules/npm/bin/npm-cli.js "$BASE_STAGE/usr/local/bin/npm"
   ln -sf ../lib/node_modules/npm/bin/npx-cli.js "$BASE_STAGE/usr/local/bin/npx"
+
+  echo "[GrassBag Runtime] Pre-installing Android Platform Tools ADB (ARM64) into base rootfs..."
+  tar ${TAR_EXTRACT_FLAGS[@]+"${TAR_EXTRACT_FLAGS[@]}"} -xzf "$ADB_TAR" -C "$BASE_STAGE"
 
   mkdir -p "$BASE_STAGE/dev" "$BASE_STAGE/proc" "$BASE_STAGE/sys" "$BASE_STAGE/tmp" \
            "$BASE_STAGE/root" "$BASE_STAGE/opt/dsh-slots" "$BASE_STAGE/opt/shims" \
@@ -421,7 +431,7 @@ node -e "
   const [
     manifestOut, lockFile, arch, runtimeTag, githubRepo, containerVersion,
     nodeVersion, dshVersion, dshSpec, bridgeVersion, delivery,
-    shimsSha, shimsBytes, gbridgeSha, gbridgeBytes,
+    shimsSha, shimsBytes, adbSha, adbBytes, gbridgeSha, gbridgeBytes,
     baseSha, baseBytes, engineSha, engineBytes,
   ] = process.argv.slice(1);
 
@@ -461,6 +471,13 @@ node -e "
         sha256: shimsSha,
         bytes: Number(shimsBytes),
       },
+      adbToolkit: {
+        asset: 'runtime/adb-arm64.gbag',
+        filename: 'adb-arm64.gbag',
+        delivery: 'bundled',
+        sha256: adbSha,
+        bytes: Number(adbBytes),
+      },
       gbridge: {
         asset: 'runtime/gbridge.gbag',
         filename: 'gbridge.gbag',
@@ -490,7 +507,7 @@ node -e "
   fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
 " "$OUT_DIR/runtime-manifest.json" "$LOCK_FILE" "$ARCH" "$RUNTIME_TAG" "$GITHUB_REPO" \
   "$CONTAINER_VERSION" "$NODE_VERSION" "$DSH_VERSION" "$DSH_SPEC" "$BRIDGE_VERSION" \
-  "$DELIVERY_MODE" "$SHIMS_SHA" "$SHIMS_BYTES" "$GBRIDGE_SHA" "$GBRIDGE_BYTES" \
+  "$DELIVERY_MODE" "$SHIMS_SHA" "$SHIMS_BYTES" "$ADB_SHA" "$ADB_BYTES" "$GBRIDGE_SHA" "$GBRIDGE_BYTES" \
   "$BASE_SHA" "$BASE_BYTES" "$ENGINE_SHA" "$ENGINE_BYTES"
 
 echo "[GrassBag Runtime] Manifest written to $OUT_DIR/runtime-manifest.json"

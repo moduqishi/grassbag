@@ -201,6 +201,407 @@ void showRestrictedSettingsGuideSheet(BuildContext context, GrassBagGlassTier ti
   );
 }
 
+/// Shizuku-style Direct Wireless Debugging Pairing & Connection Sheet (Android 11+).
+void showWirelessAdbPairingSheet(BuildContext context, GrassBagGlassTier tier) {
+  showGrassBagSheet<void>(
+    context,
+    title: '无线调试直接配对（本机 ADB）',
+    subtitle: '像 Shizuku 一样免电脑配对：开启后不仅可一键开放全部系统权限，容器内也可直接使用预装的 adb 工具',
+    icon: CupertinoIcons.wifi,
+    bodyBuilder: (_) => _WirelessAdbPairingSheetBody(tier: tier),
+  );
+}
+
+class _WirelessAdbPairingSheetBody extends ConsumerStatefulWidget {
+  const _WirelessAdbPairingSheetBody({required this.tier});
+
+  final GrassBagGlassTier tier;
+
+  @override
+  ConsumerState<_WirelessAdbPairingSheetBody> createState() => _WirelessAdbPairingSheetBodyState();
+}
+
+class _WirelessAdbPairingSheetBodyState extends ConsumerState<_WirelessAdbPairingSheetBody> {
+  final TextEditingController _codeCtrl = TextEditingController();
+  final TextEditingController _pairPortCtrl = TextEditingController();
+  final TextEditingController _connectPortCtrl = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final s = ref.read(appProvider);
+      if (s.nativeRuntimeStatus.containerExtracted &&
+          s.adbPrivilege.wirelessPairingSupported &&
+          !s.adbPrivilege.adbConnected &&
+          !s.adbPrivilege.pairingModeActive) {
+        unawaited(ref.read(appProvider.notifier).startWirelessAdbPairingMode());
+      } else {
+        unawaited(ref.read(appProvider.notifier).refreshPermissionsOnly(forceProbeAdb: true));
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _codeCtrl.dispose();
+    _pairPortCtrl.dispose();
+    _connectPortCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final slice = ref.watch(
+      appProvider.select(
+        (s) => (
+          rt: s.nativeRuntimeStatus,
+          perms: s.nativePermissions,
+          adb: s.adbPrivilege,
+        ),
+      ),
+    );
+    final ctrl = ref.read(appProvider.notifier);
+    final native = GrassBagNativeBridge.instance;
+    final t = GrassBagTokens.of(context);
+    final tier = widget.tier;
+    final adb = slice.adb;
+    final rt = slice.rt;
+    final containerReady = rt.containerExtracted || adb.containerExtracted;
+
+    if (!adb.wirelessPairingSupported) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          GrassBagStatusBanner(
+            tone: GrassBagBannerTone.warn,
+            title: '当前系统版本低于 Android 11',
+            message: '系统自带的「无线调试配对码」功能需要 Android 11 (SDK 30) 及以上系统。低版本设备请使用通过电脑 ADB 激活的 Shizuku 授权。',
+          ),
+          const SizedBox(height: 12),
+          GrassBagPrimaryGlassButton(
+            label: adb.shizukuInstalled ? '使用 Shizuku 授权' : '了解 Shizuku',
+            icon: CupertinoIcons.bolt_fill,
+            tier: tier,
+            insideGlass: true,
+            onTap: () {
+              Navigator.of(context).pop();
+              if (adb.shizukuInstalled) {
+                unawaited(ctrl.authorizeViaShizuku());
+              } else {
+                native.openPermissionSettings('shizuku');
+              }
+            },
+          ),
+        ],
+      );
+    }
+
+    if (!containerReady) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          GrassBagStatusBanner(
+            tone: GrassBagBannerTone.info,
+            title: '需先初始化本机容器以启用预装 ADB',
+            message: 'Android Platform Tools (adb 34.0.4) 已预装在容器更新包中，初始化本机 Ubuntu 容器后即可免装第三方应用直接无线配对；若手机已运行 Shizuku，也可直接用 Shizuku 授权。',
+          ),
+          const SizedBox(height: 12),
+          GrassBagPrimaryGlassButton(
+            label: rt.bootstrapActive ? '本机容器部署中…' : '初始化本机容器（含预装 ADB）',
+            icon: CupertinoIcons.cube_box_fill,
+            tier: tier,
+            insideGlass: true,
+            enabled: !rt.bootstrapActive,
+            onTap: () {
+              Navigator.of(context).pop();
+              unawaited(ctrl.bootstrapLocalRuntime());
+            },
+          ),
+          if (adb.shizukuInstalled) ...[
+            const SizedBox(height: 8),
+            GrassBagSecondaryGlassButton(
+              label: '改用 Shizuku 直接授权（免初始化容器）',
+              icon: CupertinoIcons.bolt_fill,
+              tier: tier,
+              insideGlass: true,
+              accentForeground: true,
+              onTap: () {
+                Navigator.of(context).pop();
+                unawaited(ctrl.authorizeViaShizuku());
+              },
+            ),
+          ],
+        ],
+      );
+    }
+
+    final hasDiscoveredPairPort = adb.discoveredPairingPort > 0;
+    final hasDiscoveredConnPort = adb.discoveredConnectPort > 0;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Live Connection / mDNS Discovery Status Banner
+        if (adb.adbConnected)
+          GrassBagStatusBanner(
+            tone: GrassBagBannerTone.ok,
+            title: '本机无线 ADB 已连接 (${adb.connectedAdbSerial})',
+            message: '容器内 adb 命令与一键权限授权均已就绪，持久密钥已保存在 /root/.android，后续开启无线调试将自动重连。',
+            action: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                GrassBagPrimaryGlassButton(
+                  key: const ValueKey('sheet-adb-grant-all'),
+                  label: adb.grantAllBusy ? '正在一键开放权限…' : '一键开放全部系统权限',
+                  icon: CupertinoIcons.checkmark_shield_fill,
+                  height: 36,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  tier: tier,
+                  insideGlass: true,
+                  enabled: !adb.grantAllBusy,
+                  onTap: () async {
+                    final ok = await ctrl.grantAllSystemPermissionsOneTap();
+                    if (ok && context.mounted) {
+                      Navigator.of(context).pop();
+                    }
+                  },
+                ),
+                GrassBagSecondaryGlassButton(
+                  label: '断开连接',
+                  height: 36,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  tier: tier,
+                  insideGlass: true,
+                  onTap: ctrl.disconnectWirelessAdb,
+                ),
+              ],
+            ),
+          )
+        else
+          GrassBagStatusBanner(
+            tone: adb.lastError != null
+                ? GrassBagBannerTone.warn
+                : (hasDiscoveredPairPort ? GrassBagBannerTone.ok : GrassBagBannerTone.info),
+            title: hasDiscoveredPairPort
+                ? '已自动发现配对端口 :${adb.discoveredPairingPort}'
+                : (adb.pairingModeActive ? '正在监听本机无线调试配对服务…' : '准备启动无线调试配对'),
+            message: adb.lastError ??
+                (hasDiscoveredPairPort
+                    ? '请直接在下拉通知栏点击「输入 6 位配对码」发送，或在下方分屏输入 6 位数字。'
+                    : '点击下方按钮前往系统「无线调试 → 使用配对码配对设备」，弹窗出现后直接在下拉通知栏输入 6 位配对码即可（切勿关闭系统配对弹窗）。'),
+          ),
+
+        const SizedBox(height: 12),
+
+        // 3-Step Shizuku-style Guided Flow
+        GrassBagSheetSection(
+          dividerIndent: 14,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '1. 开启开发者选项与「无线调试」',
+                          style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text),
+                        ),
+                      ),
+                      if (adb.developerOptionsEnabled)
+                        _PermBadge(label: '开发者已开', bg: t.okSoft, fg: t.ok),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    adb.developerOptionsEnabled
+                        ? '连接 WLAN 后打开「无线调试」开关（Xiaomi / HyperOS 建议同时开启「USB 调试（安全设置）」）。'
+                        : '若尚未开启开发者选项，请先在「关于手机」中连续点击 7 次版本号开启，再连接 WLAN 打开「无线调试」。',
+                    style: TextStyle(fontSize: 12, height: 1.38, color: t.text3),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '2. 点「使用配对码配对设备」并在通知栏填入',
+                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '系统显示 6 位配对码弹窗时切回其他应用会使配对码立即失效——请保持弹窗打开，直接下拉顶部通知栏，在 GrassBag 通知中点击「输入 6 位配对码」发送！',
+                    style: TextStyle(fontSize: 12, height: 1.38, color: t.text3),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 12),
+
+        // Quick Jump Buttons to Wireless Debugging & Developer Options
+        Row(
+          children: [
+            Expanded(
+              flex: 3,
+              child: GrassBagPrimaryGlassButton(
+                key: const ValueKey('btn-open-wireless-debugging'),
+                label: '启动通知配对并去无线调试',
+                icon: CupertinoIcons.wifi,
+                height: 42,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                tier: tier,
+                insideGlass: true,
+                onTap: () => unawaited(
+                  ctrl.startWirelessAdbPairingMode(openSystemWirelessSettings: true),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              flex: 2,
+              child: GrassBagSecondaryGlassButton(
+                label: adb.developerOptionsEnabled ? '开发者选项' : '去开启开发者',
+                icon: CupertinoIcons.gear_alt,
+                height: 42,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                tier: tier,
+                insideGlass: true,
+                onTap: () => native.openPermissionSettings('developer_options'),
+              ),
+            ),
+          ],
+        ),
+
+        if (!adb.adbConnected) ...[
+          const SizedBox(height: 14),
+          Text(
+            '分屏 / 小窗手动输入配对（可选）',
+            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text2),
+          ),
+          const SizedBox(height: 7),
+          Row(
+            children: [
+              Expanded(
+                flex: 3,
+                child: GrassBagTextField(
+                  key: const ValueKey('input-adb-pair-code'),
+                  controller: _codeCtrl,
+                  placeholder: '6 位配对码（如 482915）',
+                  keyboardType: TextInputType.number,
+                  textInputAction: TextInputAction.done,
+                  monospace: true,
+                  fontSize: 13.5,
+                  onSubmitted: (_) => _submitManualPair(ctrl),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                flex: 2,
+                child: GrassBagTextField(
+                  key: const ValueKey('input-adb-pair-port'),
+                  controller: _pairPortCtrl,
+                  placeholder: hasDiscoveredPairPort
+                      ? '自动 :${adb.discoveredPairingPort}'
+                      : '配对端口',
+                  keyboardType: TextInputType.number,
+                  monospace: true,
+                  fontSize: 13.5,
+                  onSubmitted: (_) => _submitManualPair(ctrl),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          GrassBagSecondaryGlassButton(
+            key: const ValueKey('btn-submit-manual-adb-pair'),
+            label: adb.pairingBusy ? '正在配对并连接…' : '立即配对并连接本机 ADB',
+            icon: CupertinoIcons.link,
+            height: 40,
+            tier: tier,
+            insideGlass: true,
+            accentForeground: true,
+            enabled: !adb.pairingBusy,
+            onTap: () => _submitManualPair(ctrl),
+          ),
+        ],
+
+        if (adb.hasSavedKeypair && !adb.adbConnected) ...[
+          const SizedBox(height: 12),
+          GrassBagSheetSection(
+            dividerIndent: 14,
+            children: [
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      hasDiscoveredConnPort
+                          ? '检测到历史配对密钥与连接端口 :${adb.discoveredConnectPort}'
+                          : '检测到已保存本机配对密钥（无需重复配对）',
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text),
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: GrassBagTextField(
+                            controller: _connectPortCtrl,
+                            placeholder: hasDiscoveredConnPort
+                                ? '自动连接端口 :${adb.discoveredConnectPort}'
+                                : '无线调试主页面端口（可选）',
+                            keyboardType: TextInputType.number,
+                            monospace: true,
+                            fontSize: 13,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        GrassBagSecondaryGlassButton(
+                          label: '直接重连',
+                          icon: CupertinoIcons.arrow_2_circlepath,
+                          height: 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 13),
+                          tier: tier,
+                          insideGlass: true,
+                          accentForeground: true,
+                          onTap: () {
+                            final p = int.tryParse(_connectPortCtrl.text.trim());
+                            unawaited(ctrl.connectWirelessAdb(port: p));
+                          },
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
+  void _submitManualPair(GrassBagController ctrl) {
+    final code = _codeCtrl.text.trim();
+    final port = int.tryParse(_pairPortCtrl.text.trim());
+    unawaited(ctrl.submitWirelessAdbPairingCode(code: code, port: port));
+  }
+}
+
 /// Unified Android Permissions Center View embedded in Settings (`SettingsSection.permissions`)
 /// and wrapped by [PermissionsCenterPage].
 class PermissionsCenterView extends ConsumerStatefulWidget {
@@ -409,6 +810,8 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
         (s) => (
           glassTier: s.glassTier,
           perms: s.nativePermissions,
+          adb: s.adbPrivilege,
+          containerExtracted: s.nativeRuntimeStatus.containerExtracted,
           permissionTiers: s.permissionTiers,
           activePermissionId: s.activePermissionId,
           allowedPrefixes: s.sessionAllowedCommandPrefixes,
@@ -418,6 +821,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final perms = watched.perms;
+    final adb = watched.adb;
     final tier = watched.glassTier;
     final permTiers = watched.permissionTiers.isNotEmpty
         ? watched.permissionTiers
@@ -477,11 +881,13 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
     final needsRetoggle = perms.accessibilityNeedsRetoggle;
     final batteryReady = perms.batteryOptIgnored && !perms.backgroundRestricted;
     final coreReady = perms.accessibilityEnabled && batteryReady && !needsRetoggle;
+    final adbReady = adb.privilegeReady || perms.adbPrivilegeReady;
+    final anyPermMissing = grantedCount < 6 || needsRetoggle || !batteryReady;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 1. Summary Hero Card with visual readiness progress bar
+        // 1. Summary Hero Card with visual readiness progress bar & 1-Tap ADB Auto-Grant CTA
         GrassBagCard(
           borderRadius: 24,
           padding: const EdgeInsets.all(16),
@@ -515,8 +921,12 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                         const SizedBox(height: 3),
                         Text(
                           needsRetoggle
-                              ? '检测到无障碍开关已开但系统未绑定服务，请点击下方修复'
-                              : '集中管理操控手机、后台保活、文件挂载与语音所需权限',
+                              ? (adbReady
+                                  ? '检测到无障碍服务未绑定，可点击下方通过 ${adb.activeChannelShortLabel} 一键自动修复'
+                                  : '检测到无障碍开关已开但系统未绑定服务，请点击下方修复')
+                              : (adbReady && anyPermMissing
+                                  ? '${adb.activeChannelDetailLabel} 已就绪 · 点击下方免进设置一键开放全部权限'
+                                  : '集中管理操控手机、后台保活、文件挂载与语音所需权限'),
                           style: TextStyle(
                             fontSize: 12,
                             height: 1.35,
@@ -540,50 +950,68 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 trackColor: t.fill1,
               ),
               GrassBagSmoothDisclosure(
-                expanded: needsRetoggle || !perms.accessibilityEnabled || !batteryReady,
+                expanded: (adbReady && anyPermMissing) ||
+                    needsRetoggle ||
+                    !perms.accessibilityEnabled ||
+                    !batteryReady,
                 duration: const Duration(milliseconds: 220),
                 child: Padding(
                   padding: const EdgeInsets.only(top: 12),
                   child: AnimatedSwitcher(
                     duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-                    child: needsRetoggle
+                    child: (adbReady && anyPermMissing)
                         ? GrassBagPrimaryGlassButton(
-                            key: const ValueKey('perm-cta-retoggle'),
-                            label: '前往修复无障碍服务',
-                            icon: CupertinoIcons.wrench_fill,
-                            height: 38,
+                            key: const ValueKey('perm-cta-adb-grant-all'),
+                            label: adb.grantAllBusy
+                                ? '正在通过 ${adb.activeChannelShortLabel} 一键开放…'
+                                : (needsRetoggle
+                                    ? '一键修复无障碍并开放全部权限（${adb.activeChannelShortLabel}）'
+                                    : '一键开放全部系统权限（通过 ${adb.activeChannelShortLabel}）'),
+                            icon: CupertinoIcons.bolt_fill,
+                            height: 40,
                             tier: tier,
                             insideGlass: true,
-                            onTap: () => native.openPermissionSettings('accessibility'),
+                            enabled: !adb.grantAllBusy,
+                            onTap: ctrl.grantAllSystemPermissionsOneTap,
                           )
-                        : !perms.accessibilityEnabled
+                        : needsRetoggle
                             ? GrassBagPrimaryGlassButton(
-                                key: const ValueKey('perm-cta-a11y'),
-                                label: perms.sdkInt >= 33 ? '开启无障碍（含解锁指南）' : '开启无障碍服务',
-                                icon: CupertinoIcons.hand_draw_fill,
+                                key: const ValueKey('perm-cta-retoggle'),
+                                label: '前往修复无障碍服务',
+                                icon: CupertinoIcons.wrench_fill,
                                 height: 38,
                                 tier: tier,
                                 insideGlass: true,
-                                onTap: () {
-                                  if (perms.sdkInt >= 33) {
-                                    _showRestrictedSettingsGuide(context, tier);
-                                  } else {
-                                    native.openPermissionSettings('accessibility');
-                                  }
-                                },
+                                onTap: () => native.openPermissionSettings('accessibility'),
                               )
-                            : GrassBagSecondaryGlassButton(
-                                key: const ValueKey('perm-cta-battery'),
-                                label: '开启后台保活（忽略电池优化）',
-                                icon: CupertinoIcons.battery_100,
-                                height: 38,
-                                tier: tier,
-                                insideGlass: true,
-                                accentForeground: true,
-                                onTap: () => native.openPermissionSettings(
-                                  !perms.batteryOptIgnored ? 'battery' : 'oem_keepalive',
-                                ),
-                              ),
+                            : !perms.accessibilityEnabled
+                                ? GrassBagPrimaryGlassButton(
+                                    key: const ValueKey('perm-cta-a11y'),
+                                    label: perms.sdkInt >= 33 ? '开启无障碍（含解锁指南）' : '开启无障碍服务',
+                                    icon: CupertinoIcons.hand_draw_fill,
+                                    height: 38,
+                                    tier: tier,
+                                    insideGlass: true,
+                                    onTap: () {
+                                      if (perms.sdkInt >= 33) {
+                                        _showRestrictedSettingsGuide(context, tier);
+                                      } else {
+                                        native.openPermissionSettings('accessibility');
+                                      }
+                                    },
+                                  )
+                                : GrassBagSecondaryGlassButton(
+                                    key: const ValueKey('perm-cta-battery'),
+                                    label: '开启后台保活（忽略电池优化）',
+                                    icon: CupertinoIcons.battery_100,
+                                    height: 38,
+                                    tier: tier,
+                                    insideGlass: true,
+                                    accentForeground: true,
+                                    onTap: () => native.openPermissionSettings(
+                                      !perms.batteryOptIgnored ? 'battery' : 'oem_keepalive',
+                                    ),
+                                  ),
                   ),
                 ),
               ),
@@ -600,13 +1028,24 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
             child: GrassBagStatusBanner(
               tone: GrassBagBannerTone.error,
               title: '无障碍服务未绑定 / 系统提示「服务出现故障」',
-              message: '覆盖安装更新、应用被后台强杀或 Android 13+ 受限设置会导致系统开关虽开但底层服务连接已断开（设置中常显示「服务出现故障」）。请进入系统无障碍设置先关闭再重新开启「GrassBag 手机操控助手」，并将电池策略设为无限制。',
+              message: '覆盖安装更新、应用被后台强杀或 Android 13+ 受限设置会导致系统开关虽开但底层服务连接已断开（设置中常显示「服务出现故障」）。可直接使用下方 ADB / Shizuku 一键自动重绑修复，或进入无障碍设置关闭后重新开启。',
               padding: const EdgeInsets.all(14),
               borderRadius: 20,
               action: Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 children: [
+                  if (adbReady)
+                    GrassBagPrimaryGlassButton(
+                      label: adb.grantAllBusy ? '正在自动修复…' : '通过 ${adb.activeChannelShortLabel} 一键修复',
+                      icon: CupertinoIcons.bolt_fill,
+                      height: 34,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      tier: tier,
+                      insideGlass: true,
+                      enabled: !adb.grantAllBusy,
+                      onTap: ctrl.grantAllSystemPermissionsOneTap,
+                    ),
                   GrassBagPrimaryGlassButton(
                     label: '重新开关无障碍',
                     icon: CupertinoIcons.hand_draw_fill,
@@ -639,6 +1078,135 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
               ),
             ),
           ),
+        ),
+
+        const SizedBox(height: 16),
+
+        // 2b. Shizuku + Direct Wireless ADB Pairing + 1-Tap Grant All Permissions Section
+        GrassBagGroupedSection(
+          header: 'ADB 免设置授权与一键开放权限',
+          footer: 'ADB 工具链已预装在容器内并随更新自动发放。通过 Shizuku 授权或本机无线调试直接配对后，既可在容器与智能体中使用 adb 功能，也能免去逐个进系统设置的繁琐，一键自动开放全部权限。',
+          dividerIndent: 58,
+          children: [
+            GrassBagListTile(
+              key: const ValueKey('tile-shizuku-auth'),
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.bolt_fill,
+                color: adb.shizukuAuthorized
+                    ? t.ok
+                    : (adb.shizukuRunning ? t.primary : t.text2),
+                size: 34,
+                iconSize: 16,
+                filled: adb.shizukuAuthorized,
+              ),
+              title: const Text('Shizuku 快捷授权'),
+              subtitle: Text(
+                adb.shizukuAuthorized
+                    ? '已通过 Shizuku 授权 (${adb.shizukuUid == 0 ? 'Root UID 0' : 'ADB Shell UID 2000'}) · 容器 adb 已打通'
+                    : (adb.shizukuRunning
+                        ? '检测到 Shizuku 正在运行 · 点击弹窗一键授予 ADB 权限'
+                        : (adb.shizukuInstalled || perms.shizukuInstalled
+                            ? '已安装 Shizuku 但服务未启动 · 点击打开 Shizuku 启动服务'
+                            : '未安装 Shizuku · 已安装用户可直接授权，免配对使用 ADB')),
+              ),
+              trailing: _PermBadge(
+                label: adb.shizukuAuthorized
+                    ? '已授权'
+                    : (adb.shizukuRunning
+                        ? '一键授权'
+                        : ((adb.shizukuInstalled || perms.shizukuInstalled) ? '去启动' : '了解')),
+                bg: adb.shizukuAuthorized
+                    ? t.okSoft
+                    : (adb.shizukuRunning ? t.primarySoft : t.fill1),
+                fg: adb.shizukuAuthorized
+                    ? t.ok
+                    : (adb.shizukuRunning ? t.primary : t.text2),
+                actionable: !adb.shizukuAuthorized,
+              ),
+              onTap: () {
+                if (adb.shizukuRunning || adb.shizukuAuthorized) {
+                  unawaited(ctrl.authorizeViaShizuku());
+                } else {
+                  native.openPermissionSettings('shizuku');
+                }
+              },
+            ),
+            GrassBagListTile(
+              key: const ValueKey('tile-wireless-adb-pair'),
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.wifi,
+                color: adb.adbConnected
+                    ? t.ok
+                    : (adb.pairingModeActive ? t.primary : t.primary),
+                size: 34,
+                iconSize: 16,
+                filled: adb.adbConnected || adb.pairingModeActive,
+              ),
+              title: const Text('无线调试直接配对（免装 Shizuku）'),
+              subtitle: Text(
+                adb.adbConnected
+                    ? '已连接本机 ADB (${adb.connectedAdbSerial}) · 容器预装 adb 就绪'
+                    : (adb.pairingModeActive
+                        ? (adb.discoveredPairingPort > 0
+                            ? '已发现配对端口 :${adb.discoveredPairingPort} · 请在通知栏或点此输入配对码'
+                            : '正在监听无线调试配对服务 · 点此查看配对引导')
+                        : (adb.hasSavedKeypair
+                            ? '已保存配对密钥 · 开启系统无线调试即可自动连接本机预装 ADB'
+                            : 'Android 11+ 免电脑直接配对 · 支持在下拉通知栏直输 6 位配对码')),
+              ),
+              trailing: _PermBadge(
+                label: adb.adbConnected
+                    ? '已连接'
+                    : (adb.pairingModeActive
+                        ? '配对中'
+                        : (adb.hasSavedKeypair ? '连接/配对' : '去配对')),
+                bg: adb.adbConnected
+                    ? t.okSoft
+                    : (adb.pairingModeActive ? t.primarySoft : t.primarySoft),
+                fg: adb.adbConnected ? t.ok : t.primary,
+                actionable: true,
+              ),
+              onTap: () => showWirelessAdbPairingSheet(context, tier),
+            ),
+            GrassBagListTile(
+              key: const ValueKey('tile-one-tap-grant-all'),
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.wand_stars,
+                color: adbReady ? (anyPermMissing ? t.primary : t.ok) : t.text3,
+                size: 34,
+                iconSize: 16,
+                filled: adbReady,
+              ),
+              title: Text(
+                adb.grantAllBusy
+                    ? '正在通过 ${adb.activeChannelShortLabel} 自动配置权限…'
+                    : '一键开放全部系统权限',
+              ),
+              subtitle: Text(
+                adbReady
+                    ? '通过 ${adb.activeChannelDetailLabel} 自动开启无障碍（含解锁受限设置）、悬浮窗、电池白名单、存储与通知'
+                    : '请先完成上方 Shizuku 授权或无线调试直接配对，即可解锁一键自动配置',
+              ),
+              trailing: _PermBadge(
+                label: adb.grantAllBusy
+                    ? '执行中…'
+                    : (adbReady ? (anyPermMissing ? '立即执行' : '重新同步') : '需先授权'),
+                bg: adbReady ? (anyPermMissing ? t.primarySoft : t.okSoft) : t.fill1,
+                fg: adbReady ? (anyPermMissing ? t.primary : t.ok) : t.text3,
+                actionable: adbReady && !adb.grantAllBusy,
+              ),
+              onTap: () {
+                if (adb.grantAllBusy) return;
+                if (adbReady) {
+                  unawaited(ctrl.grantAllSystemPermissionsOneTap());
+                } else if (adb.shizukuRunning) {
+                  unawaited(ctrl.authorizeViaShizuku());
+                } else {
+                  showWirelessAdbPairingSheet(context, tier);
+                }
+              },
+            ),
+          ],
         ),
 
         const SizedBox(height: 16),

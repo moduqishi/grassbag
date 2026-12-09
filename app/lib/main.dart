@@ -61,6 +61,7 @@ Future<void> main() async {
   final results = await Future.wait<Object?>([
     GrassBagStorage.instance.loadPrefs(),
     GrassBagStorage.instance.loadSavedHosts(),
+    GrassBagStorage.instance.loadHostContexts(),
   ]);
   final platformDark =
       ui.PlatformDispatcher.instance.platformBrightness == Brightness.dark;
@@ -117,6 +118,10 @@ Future<void> main() async {
   final preloadedHosts = results[1];
   if (preloadedHosts is List<Map<String, dynamic>>) {
     GrassBagController.preloadedInitialHosts = preloadedHosts;
+  }
+  final preloadedContexts = results[2];
+  if (preloadedContexts is Map<String, Map<String, dynamic>>) {
+    GrassBagController.preloadedInitialHostContexts = preloadedContexts;
   }
 
   // Start async FragmentProgram asset loading immediately (pure non-blocking disk I/O, zero

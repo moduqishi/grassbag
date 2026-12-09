@@ -702,7 +702,8 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   late final CurvedAnimation _exitCurve;
   _GateStage? _pendingExitStage;
   bool _shellMounted = false;
-  bool _shellWarmedUp = false;
+  bool _shellPrewarmedFrame = false;
+  bool _pendingDeferredExit = false;
   bool _exitingSplash = false;
   bool _logoAssembled = false;
   bool _allowManualSkip = false;
@@ -720,12 +721,15 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
   void _mountShellForWarmup() {
     if (_shellMounted) return;
     setState(() => _shellMounted = true);
-    // Allow 1 warm frame to populate layout & GPU shaders underneath the opaque splash,
-    // then move `GrassBagShell` offstage until `_exitingSplash` so long cold boots spend
-    // 0ms rasterizing an invisible widget tree!
+    // Keep `GrassBagShell` live on-stage behind the 100% opaque `_GrassBagSplashLayer` so
+    // `_ComposerHeightReporter`, `_ReportedHeightBox`, `_EmptyStagePositioner`, and initial
+    // scroll-to-bottom convergence settle completely BEFORE the splash starts dissolving!
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _stage == _GateStage.splash && !_exitingSplash && !_shellWarmedUp) {
-        setState(() => _shellWarmedUp = true);
+      if (!mounted) return;
+      _shellPrewarmedFrame = true;
+      if (_pendingDeferredExit && _stage == _GateStage.splash && !_exitingSplash) {
+        _pendingDeferredExit = false;
+        _startExitAnimation(_pendingExitStage ?? _GateStage.ready);
       }
     });
   }
@@ -745,6 +749,9 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
         if (status == AnimationStatus.completed && mounted && _exitingSplash) {
           final target = _pendingExitStage ?? _GateStage.ready;
           _pendingExitStage = null;
+          if (target == _GateStage.ready) {
+            ref.read(appProvider.notifier).markLaunchSplashCompleted();
+          }
           setState(() {
             _stage = target;
             _exitingSplash = false;
@@ -758,7 +765,11 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
 
     if (widget.skipLaunchAnimation) {
       _shellMounted = true;
+      _shellPrewarmedFrame = true;
       _stage = isReturning ? _GateStage.ready : _GateStage.onboarding;
+      if (isReturning) {
+        ref.read(appProvider.notifier).markLaunchSplashCompleted();
+      }
       if (isReturning && !initial.onboardingCompleted) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && !ref.read(appProvider).onboardingCompleted) {
@@ -787,16 +798,24 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
           setState(() => _allowManualSkip = true);
         }
       });
-      // Safety fallback: ensure shell mounts invisibly under splash for returning users once
-      // the kinetic logo animation finishes so Home layout & shaders are pre-warmed before exit!
-      _shellMountTimer = Timer(Duration(milliseconds: _initialHasWarmSnapshot ? 300 : 500), () {
-        if (mounted &&
-            !_shellMounted &&
-            !_isOnboardingDecisionPending() &&
-            !_shouldShowOnboarding()) {
-          _mountShellForWarmup();
-        }
-      });
+      // When a warm Startup Snapshot is already available, mount GrassBagShell immediately on
+      // Frame 1 behind the opaque splash so its layout & height reporters settle across the full
+      // 260ms kinetic logo assembly before fade-out begins!
+      if (_initialHasWarmSnapshot &&
+          !_shellMounted &&
+          !_isOnboardingDecisionPending() &&
+          !_shouldShowOnboarding()) {
+        _mountShellForWarmup();
+      } else {
+        _shellMountTimer = Timer(const Duration(milliseconds: 500), () {
+          if (mounted &&
+              !_shellMounted &&
+              !_isOnboardingDecisionPending() &&
+              !_shouldShowOnboarding()) {
+            _mountShellForWarmup();
+          }
+        });
+      }
       _armMaxHoldTimer(ref.read(appProvider));
     });
   }
@@ -901,8 +920,22 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     }
   }
 
-  void _beginSplashExit() {
+  void _startExitAnimation(_GateStage targetStage) {
     if (!mounted || _stage != _GateStage.splash || _exitingSplash) return;
+    _pendingExitStage = targetStage;
+    setState(() {
+      if (targetStage == _GateStage.onboarding) {
+        _stage = _GateStage.onboarding;
+      } else {
+        _shellMounted = true;
+      }
+      _exitingSplash = true;
+    });
+    _exitCtrl.forward(from: 0.0);
+  }
+
+  void _beginSplashExit() {
+    if (!mounted || _stage != _GateStage.splash || _exitingSplash || _pendingDeferredExit) return;
     _splashWatch.stop();
     _shellMountTimer?.cancel();
     _skipUnlockTimer?.cancel();
@@ -916,16 +949,25 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
         ctrl.completeOnboarding();
       }
     }
-    _pendingExitStage = goOnboarding ? _GateStage.onboarding : _GateStage.ready;
-    setState(() {
-      if (goOnboarding) {
-        _stage = _GateStage.onboarding;
+    final targetStage = goOnboarding ? _GateStage.onboarding : _GateStage.ready;
+    // If GrassBagShell wasn't pre-mounted yet, mount it behind the still-100%-opaque splash
+    // for 1 full layout frame first so composer/banner/scroll heights settle before fading out!
+    if (!goOnboarding && (!_shellMounted || !_shellPrewarmedFrame)) {
+      _pendingExitStage = targetStage;
+      _pendingDeferredExit = true;
+      if (!_shellMounted) {
+        _mountShellForWarmup();
       } else {
-        _shellMounted = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_pendingDeferredExit || _exitingSplash) return;
+          _shellPrewarmedFrame = true;
+          _pendingDeferredExit = false;
+          _startExitAnimation(targetStage);
+        });
       }
-      _exitingSplash = true;
-    });
-    _exitCtrl.forward(from: 0.0);
+      return;
+    }
+    _startExitAnimation(targetStage);
   }
 
   @override
@@ -951,9 +993,17 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
           ),
         ),
         (prev, next) {
-          if (_exitingSplash) return;
+          if (_exitingSplash || _pendingDeferredExit) return;
           final currentState = ref.read(appProvider);
           _armMaxHoldTimer(currentState);
+          // As soon as warm snapshot or live readiness arrives during logo assembly, pre-mount
+          // GrassBagShell behind the opaque splash so layout settles long before exit!
+          if (!_shellMounted &&
+              !_isOnboardingDecisionPending() &&
+              !_shouldShowOnboarding() &&
+              (_hasWarmSnapshot(currentState) || _isStartupHydrationSettled(currentState))) {
+            _mountShellForWarmup();
+          }
           if (!_logoAssembled) return;
           if (_isOnboardingDecisionPending()) return;
           if (_shouldShowOnboarding()) {
@@ -981,13 +1031,13 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
     return Stack(
       children: [
         // Main shell mounts ONLY for returning users (or after onboarding completes);
-        // mute all tickers while covered, and move Offstage after 1 warm-up frame so long
-        // cold boots spend 0ms rasterizing an invisible widget tree behind the opaque splash!
+        // keep on-stage behind the opaque splash so layout heights & scroll anchor settle cleanly,
+        // and unmute tickers as soon as `_exitingSplash` begins dissolving!
         if (_shellMounted)
-          Offstage(
-            offstage: showSplash && !_exitingSplash && _shellWarmedUp,
+          IgnorePointer(
+            ignoring: showSplash,
             child: TickerMode(
-              enabled: !showSplash,
+              enabled: !showSplash || _exitingSplash,
               child: GrassBagShell(isSplashCovered: showSplash),
             ),
           ),
@@ -1006,9 +1056,11 @@ class _GrassBagAppGateState extends ConsumerState<GrassBagAppGate>
                   if (!mounted) return;
                   setState(() {
                     _shellMounted = true;
+                    _shellPrewarmedFrame = true;
                     _stage = _GateStage.ready;
                     _exitingSplash = false;
                   });
+                  ref.read(appProvider.notifier).markLaunchSplashCompleted();
                 },
               ),
             ),

@@ -123,7 +123,7 @@ class DroidBridgeDaemon(
     private fun handleClient(client: LocalSocket) {
         client.use { sock ->
             try {
-                sock.soTimeout = 15_000
+                sock.soTimeout = 65_000
                 val peerUid = runCatching { sock.peerCredentials.uid }.getOrDefault(-1)
                 if (peerUid != Process.myUid()) {
                     PhoneControlDaemon.writeJson(sock.outputStream, 403, JSONObject().put("error", JSONObject().put("message", "forbidden_peer_uid")))
@@ -310,6 +310,36 @@ class DroidBridgeDaemon(
                     .put("abi", Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown")
                     .put("batteryPct", battery)
                 JSONObject().put("ok", true).put("output", info.toString(2))
+            }
+            "adb_status" -> {
+                AdbPrivilegeController.init(context.applicationContext)
+                val st = AdbPrivilegeController.getStatusSync()
+                val json = JSONObject()
+                for ((k, v) in st) {
+                    json.put(k, v ?: JSONObject.NULL)
+                }
+                json.put("ok", true)
+                json.put("output", json.toString(2))
+                json
+            }
+            "adb_exec" -> {
+                AdbPrivilegeController.init(context.applicationContext)
+                val cmd = args.joinToString(" ").trim().ifEmpty { stdin.trim() }
+                if (cmd.isEmpty()) {
+                    JSONObject().put("ok", false).put("exitCode", 2).put("error", "empty adb shell command")
+                } else {
+                    val res = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 55_000L)
+                    JSONObject()
+                        .put("ok", res.ok)
+                        .put("exitCode", res.exitCode)
+                        .put("stdout", res.stdout)
+                        .put("stderr", res.stderr)
+                        .put("output", res.stdout)
+                        .put("channel", res.channel)
+                        .apply {
+                            if (res.error != null) put("error", res.error)
+                        }
+                }
             }
             else -> JSONObject().put("ok", false).put("error", JSONObject().put("message", "unknown droid action: $action"))
         }

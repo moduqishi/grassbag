@@ -1201,7 +1201,6 @@ class GrassBagAppState {
     this.sduiViews = const {},
     this.toolOutputCache = const {},
     this.turnFeedback = const {},
-    this.stepTranslations = const {},
     this.hasMoreTurns = false,
     this.turnsNextCursor,
     this.loadingOlderTurns = false,
@@ -1226,8 +1225,6 @@ class GrassBagAppState {
     this.expandedTurnProcessIds = const {},
     this.collapsedTurnProcessIds = const {},
     this.expandedStepIds = const {},
-    this.translatedStepIds = const {},
-    this.translatingStepIds = const {},
     this.tipIndex = 0,
     this.plugins = const [],
     this.phoneAccessibility = false,
@@ -1258,6 +1255,7 @@ class GrassBagAppState {
     this.onboardingCompleted = true,
     this.nativeRuntimeStatus = const NativeRuntimeStatus(),
     this.nativePermissions = const NativePermissionsStatus(),
+    this.adbPrivilege = const NativeAdbPrivilegeStatus(),
     this.runtimeProgressPct = 0,
     this.runtimeProgressMsg = '',
     this.runtimeProgressStage = '',
@@ -1398,7 +1396,6 @@ class GrassBagAppState {
   final Map<String, SduiView> sduiViews;
   final Map<String, String> toolOutputCache;
   final Map<String, String> turnFeedback; // "$sessionId:$turnId" -> 'up' | 'down'
-  final Map<String, String> stepTranslations; // stepId -> translated Chinese CoT
   final bool hasMoreTurns;
   final String? turnsNextCursor;
   final bool loadingOlderTurns;
@@ -1423,8 +1420,6 @@ class GrassBagAppState {
   final Set<String> expandedTurnProcessIds;
   final Set<String> collapsedTurnProcessIds;
   final Set<String> expandedStepIds;
-  final Set<String> translatedStepIds;
-  final Set<String> translatingStepIds;
   final int tipIndex;
   final List<PluginItem> plugins;
   final bool phoneAccessibility;
@@ -1482,6 +1477,7 @@ class GrassBagAppState {
   final bool onboardingCompleted;
   final NativeRuntimeStatus nativeRuntimeStatus;
   final NativePermissionsStatus nativePermissions;
+  final NativeAdbPrivilegeStatus adbPrivilege;
   final int runtimeProgressPct;
   final String runtimeProgressMsg;
   final String runtimeProgressStage;
@@ -2166,7 +2162,6 @@ class GrassBagAppState {
     Map<String, SduiView>? sduiViews,
     Map<String, String>? toolOutputCache,
     Map<String, String>? turnFeedback,
-    Map<String, String>? stepTranslations,
     bool? hasMoreTurns,
     String? turnsNextCursor,
     bool clearTurnsNextCursor = false,
@@ -2198,8 +2193,6 @@ class GrassBagAppState {
     Set<String>? expandedTurnProcessIds,
     Set<String>? collapsedTurnProcessIds,
     Set<String>? expandedStepIds,
-    Set<String>? translatedStepIds,
-    Set<String>? translatingStepIds,
     int? tipIndex,
     List<PluginItem>? plugins,
     bool? phoneAccessibility,
@@ -2232,6 +2225,7 @@ class GrassBagAppState {
     bool? onboardingCompleted,
     NativeRuntimeStatus? nativeRuntimeStatus,
     NativePermissionsStatus? nativePermissions,
+    NativeAdbPrivilegeStatus? adbPrivilege,
     int? runtimeProgressPct,
     String? runtimeProgressMsg,
     String? runtimeProgressStage,
@@ -2404,7 +2398,6 @@ class GrassBagAppState {
       sduiViews: sduiViews ?? this.sduiViews,
       toolOutputCache: toolOutputCache ?? this.toolOutputCache,
       turnFeedback: turnFeedback ?? this.turnFeedback,
-      stepTranslations: stepTranslations ?? this.stepTranslations,
       hasMoreTurns: hasMoreTurns ?? this.hasMoreTurns,
       turnsNextCursor: clearTurnsNextCursor ? null : (turnsNextCursor ?? this.turnsNextCursor),
       loadingOlderTurns: loadingOlderTurns ?? this.loadingOlderTurns,
@@ -2435,8 +2428,6 @@ class GrassBagAppState {
       expandedTurnProcessIds: expandedTurnProcessIds ?? this.expandedTurnProcessIds,
       collapsedTurnProcessIds: collapsedTurnProcessIds ?? this.collapsedTurnProcessIds,
       expandedStepIds: expandedStepIds ?? this.expandedStepIds,
-      translatedStepIds: translatedStepIds ?? this.translatedStepIds,
-      translatingStepIds: translatingStepIds ?? this.translatingStepIds,
       tipIndex: tipIndex ?? this.tipIndex,
       plugins: plugins ?? this.plugins,
       phoneAccessibility: phoneAccessibility ?? this.phoneAccessibility,
@@ -2469,6 +2460,7 @@ class GrassBagAppState {
       onboardingCompleted: onboardingCompleted ?? this.onboardingCompleted,
       nativeRuntimeStatus: nativeRuntimeStatus ?? this.nativeRuntimeStatus,
       nativePermissions: nativePermissions ?? this.nativePermissions,
+      adbPrivilege: adbPrivilege ?? this.adbPrivilege,
       runtimeProgressPct: runtimeProgressPct ?? this.runtimeProgressPct,
       runtimeProgressMsg: runtimeProgressMsg ?? this.runtimeProgressMsg,
       runtimeProgressStage: runtimeProgressStage ?? this.runtimeProgressStage,
@@ -2512,6 +2504,12 @@ class GrassBagAppState {
 
 class GrassBagController extends StateNotifier<GrassBagAppState> {
   GrassBagController() : super(_initialState()) {
+    final preCtx = preloadedInitialHostContexts;
+    if (preCtx != null && preCtx.isNotEmpty) {
+      for (final entry in preCtx.entries) {
+        _hostContexts[entry.key] = Map<String, dynamic>.from(entry.value);
+      }
+    }
     unawaited(_hydrateFromStorageAndNative());
   }
 
@@ -2519,6 +2517,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// immediately in the user's persisted theme/accent/glassTier with zero flicker.
   static Map<String, dynamic>? preloadedInitialPrefs;
   static List<Map<String, dynamic>>? preloadedInitialHosts;
+  static Map<String, Map<String, dynamic>>? preloadedInitialHostContexts;
+  bool _launchSplashCompleted = false;
+
+  /// Marks that the launch splash overlay has finished revealing the shell to the user,
+  /// preventing delayed background session auto-restores from yanking an already-visible Empty Home stage.
+  void markLaunchSplashCompleted() {
+    _launchSplashCompleted = true;
+  }
 
   Timer? _toastTimer;
   Timer? _streamCoalesceTimer;
@@ -2623,8 +2629,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       ({
         Map<String, String> turnFeedback,
         Map<String, String> toolOutputCache,
-        Map<String, String> stepTranslations,
-        Set<String> translatedStepIds,
         Set<String> expandedTurnProcessIds,
         Set<String> collapsedTurnProcessIds,
         Set<String> expandedStepIds,
@@ -2989,8 +2993,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final key = '$hostId::$sessionId';
     final hasData = state.turnFeedback.isNotEmpty ||
         state.toolOutputCache.isNotEmpty ||
-        state.stepTranslations.isNotEmpty ||
-        state.translatedStepIds.isNotEmpty ||
         state.expandedTurnProcessIds.isNotEmpty ||
         state.collapsedTurnProcessIds.isNotEmpty ||
         state.expandedStepIds.isNotEmpty ||
@@ -3000,8 +3002,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _sessionUiStateMemory[key] = (
       turnFeedback: Map<String, String>.unmodifiable(state.turnFeedback),
       toolOutputCache: Map<String, String>.unmodifiable(state.toolOutputCache),
-      stepTranslations: Map<String, String>.unmodifiable(state.stepTranslations),
-      translatedStepIds: Set<String>.unmodifiable(state.translatedStepIds),
       expandedTurnProcessIds: Set<String>.unmodifiable(state.expandedTurnProcessIds),
       collapsedTurnProcessIds: Set<String>.unmodifiable(state.collapsedTurnProcessIds),
       expandedStepIds: Set<String>.unmodifiable(state.expandedStepIds),
@@ -4621,6 +4621,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final originMatches = savedOrigin.isEmpty || curOrigin.isEmpty || savedOrigin == curOrigin;
     final savedSid = originMatches ? (savedCtx?['lastSessionId']?.toString().trim() ?? '') : '';
     if (savedSid.isEmpty || !effectiveSessions.any((s) => s.id == savedSid)) return;
+    if (_launchSplashCompleted) return;
     if (getComposerDraftForActiveHost().trim().isNotEmpty) return;
     if (state.pendingAttachments.isNotEmpty) return;
     _ensureOfflineTurnsLoadedForSession(state.activeHostId, savedSid);
@@ -5666,6 +5667,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (connected is! bool || connected != state.nativePermissions.accessibilityEnabled) {
             unawaited(refreshPermissionsOnly());
           }
+        } else if (evt.type == 'adb_privilege_state') {
+          final nextAdb = NativeAdbPrivilegeStatus.fromMap(evt.data);
+          final prevReady = state.adbPrivilege.privilegeReady;
+          final prevGrantBusy = state.adbPrivilege.grantAllBusy;
+          if (nextAdb != state.adbPrivilege) {
+            state = state.copyWith(
+              adbPrivilege: nextAdb,
+              phoneShizuku: nextAdb.shizukuInstalled || nextAdb.shizukuAuthorized,
+            );
+          }
+          if (nextAdb.privilegeReady != prevReady || (prevGrantBusy && !nextAdb.grantAllBusy)) {
+            unawaited(refreshPermissionsOnly());
+          }
         } else if (evt.type == 'network_changed' || evt.type == 'network.changed') {
           clearDiscoveredLanHosts();
           unawaited(_refreshDeviceLocalIps());
@@ -5880,37 +5894,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  Future<void> _hydrateBackgroundCachesAsync() async {
-    final storage = GrassBagStorage.instance;
-    final bgLoaded = await Future.wait<Object?>([
-      storage.loadOfflineHistory(),
-      storage.loadPendingOutbox(),
-    ]);
+  Future<void> _hydratePendingOutboxAsync() async {
+    final savedOutbox = await GrassBagStorage.instance.loadPendingOutbox();
     if (!mounted) return;
-    final savedOfflineHistory = bgLoaded[0] as Map<String, dynamic>?;
-    final savedOutbox = bgLoaded[1] as List<Map<String, dynamic>>?;
-    if (savedOfflineHistory != null && savedOfflineHistory.isNotEmpty) {
-      for (final entry in savedOfflineHistory.entries) {
-        if (entry.value is Map) {
-          _offlineHistoryByHost.putIfAbsent(
-            entry.key,
-            () => Map<String, dynamic>.from(entry.value as Map),
-          );
-        }
-      }
-      final savedSidHint = _hostContexts[state.activeHostId]?['lastSessionId']?.toString().trim();
-      final cached = _hydrateOfflineCacheForHost(
-        state.activeHostId,
-        eagerSessionId: savedSidHint,
-      );
-      if (mounted && _liveClient == null) {
-        if (cached.isNotEmpty && state.sessions.isEmpty) {
-          state = state.copyWith(sessions: cached);
-        }
-        _tryPreviewCachedLastSession(fallbackSessions: cached);
-      }
-    }
-    if (savedOutbox != null && savedOutbox.isNotEmpty) {
+    if (savedOutbox.isNotEmpty) {
       final existingIds = _pendingOutbox.map((e) => e['id']?.toString()).toSet();
       var downgradedAny = false;
       for (final item in savedOutbox) {
@@ -5998,8 +5985,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
 
-    // 2. Load heavy offline history, pending outbox, and launch intents off the critical connect path!
-    unawaited(_hydrateBackgroundCachesAsync());
+    // 2. Load pending outbox & launch intents off the critical connect path while keeping
+    //    offline history synchronized with startup snapshot so active session stage never flips post-splash!
+    unawaited(_hydratePendingOutboxAsync());
     if (isAndroid) {
       unawaited(() async {
         final launchPayload = await native.takePendingNotification();
@@ -6049,14 +6037,28 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       preloadedInitialHosts != null
           ? Future.value(preloadedInitialHosts)
           : storage.loadSavedHosts(),
-      storage.loadHostContexts(),
+      preloadedInitialHostContexts != null
+          ? Future.value(preloadedInitialHostContexts)
+          : storage.loadHostContexts(),
       storage.loadStartupSnapshot(),
+      storage.loadOfflineHistory(),
     ]);
     final prefs = loaded[0] as Map<String, dynamic>?;
     final savedHosts = loaded[1] as List<Map<String, dynamic>>?;
     final savedContexts = loaded[2] as Map<String, Map<String, dynamic>>?;
     final savedSnapshot = loaded[3] as Map<String, dynamic>?;
+    final savedOfflineHistory = loaded[4] as Map<String, dynamic>?;
     if (!mounted) return;
+    if (savedOfflineHistory != null && savedOfflineHistory.isNotEmpty) {
+      for (final entry in savedOfflineHistory.entries) {
+        if (entry.value is Map) {
+          _offlineHistoryByHost.putIfAbsent(
+            entry.key,
+            () => Map<String, dynamic>.from(entry.value as Map),
+          );
+        }
+      }
+    }
     if (savedSnapshot != null && savedSnapshot.isNotEmpty) {
       for (final entry in savedSnapshot.entries) {
         if (entry.value is Map) {
@@ -6317,49 +6319,59 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
 
     // Hydrate warm UI preview (cached recent sessions, workspaces, models & signed-in status)
-    // immediately on Frame 1 while live DSH boots/connects in the background!
-    // NOTE: Do NOT guard on `state.sessions.isEmpty` — `_hydrateBackgroundCachesAsync()` can
-    // populate `sessions` first, and we STILL need `modelGroups`, `workspaces`, and `accountSignedIn`
-    // from `startup_snapshot_v1` so the splash fast-path and composer model pill are immediately warm!
+    // AND offline session turns atomically in one sequence before the splash can dissolve!
     if (!userSwitchedDuringHydrate && _liveClient == null) {
+      final savedSidHint = _hostContexts[state.activeHostId]?['lastSessionId']?.toString().trim();
+      final offlineSessions = _offlineHistoryByHost.isNotEmpty
+          ? _hydrateOfflineCacheForHost(
+              state.activeHostId,
+              eagerSessionId: savedSidHint,
+            )
+          : const <ChatSessionItem>[];
       final snap = _readStartupSnapshotForHost(state.activeHostId);
-      if (snap != null) {
+      if (snap != null || offlineSessions.isNotEmpty) {
+        final nextSessions = state.sessions.isNotEmpty
+            ? state.sessions
+            : ((snap != null && snap.sessions.isNotEmpty) ? snap.sessions : offlineSessions);
         state = state.copyWith(
-          sessions: (state.sessions.isEmpty && snap.sessions.isNotEmpty)
-              ? snap.sessions
-              : state.sessions,
-          workspaces: (state.workspaces.isEmpty && snap.workspaces.isNotEmpty)
+          sessions: nextSessions,
+          workspaces: (state.workspaces.isEmpty && snap != null && snap.workspaces.isNotEmpty)
               ? snap.workspaces
               : state.workspaces,
-          activeWorkspace: (state.activeWorkspace.isEmpty && snap.activeWorkspace.isNotEmpty)
-              ? snap.activeWorkspace
-              : state.activeWorkspace,
-          modelGroups: (state.modelGroups.isEmpty && snap.modelGroups.isNotEmpty)
+          activeWorkspace:
+              (state.activeWorkspace.isEmpty && snap != null && snap.activeWorkspace.isNotEmpty)
+                  ? snap.activeWorkspace
+                  : state.activeWorkspace,
+          modelGroups: (state.modelGroups.isEmpty && snap != null && snap.modelGroups.isNotEmpty)
               ? snap.modelGroups
               : state.modelGroups,
-          routableProviders: (state.routableProviders.isEmpty && snap.routableProviders.isNotEmpty)
-              ? snap.routableProviders
-              : state.routableProviders,
-          activeModelProvider:
-              (state.activeModelProvider.isEmpty && snap.activeModelProvider.isNotEmpty)
-                  ? snap.activeModelProvider
-                  : state.activeModelProvider,
-          activeModelId: (state.activeModelId.isEmpty && snap.activeModelId.isNotEmpty)
-              ? snap.activeModelId
-              : state.activeModelId,
-          modelName: (state.modelGroups.isEmpty && snap.modelName.isNotEmpty)
+          routableProviders:
+              (state.routableProviders.isEmpty && snap != null && snap.routableProviders.isNotEmpty)
+                  ? snap.routableProviders
+                  : state.routableProviders,
+          activeModelProvider: (state.activeModelProvider.isEmpty &&
+                  snap != null &&
+                  snap.activeModelProvider.isNotEmpty)
+              ? snap.activeModelProvider
+              : state.activeModelProvider,
+          activeModelId:
+              (state.activeModelId.isEmpty && snap != null && snap.activeModelId.isNotEmpty)
+                  ? snap.activeModelId
+                  : state.activeModelId,
+          modelName: (state.modelGroups.isEmpty && snap != null && snap.modelName.isNotEmpty)
               ? snap.modelName
               : state.modelName,
-          modelShort: (state.modelGroups.isEmpty && snap.modelShort.isNotEmpty)
+          modelShort: (state.modelGroups.isEmpty && snap != null && snap.modelShort.isNotEmpty)
               ? snap.modelShort
               : state.modelShort,
-          modelEffortId: (state.modelEffortId.isEmpty && snap.modelEffortId.isNotEmpty)
-              ? snap.modelEffortId
-              : state.modelEffortId,
-          modelEffort: (state.modelEffort.isEmpty && snap.modelEffort.isNotEmpty)
+          modelEffortId:
+              (state.modelEffortId.isEmpty && snap != null && snap.modelEffortId.isNotEmpty)
+                  ? snap.modelEffortId
+                  : state.modelEffortId,
+          modelEffort: (state.modelEffort.isEmpty && snap != null && snap.modelEffort.isNotEmpty)
               ? snap.modelEffort
               : state.modelEffort,
-          accountSnapshot: (snap.accountSignedIn && state.accountSnapshot == null)
+          accountSnapshot: (snap != null && snap.accountSignedIn && state.accountSnapshot == null)
               ? const <String, dynamic>{
                   'fast': true,
                   'cached': true,
@@ -6368,8 +6380,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               : state.accountSnapshot,
         );
       }
-      // If offline history already loaded before `_hostContexts` was ready, restore active session preview now!
-      _tryPreviewCachedLastSession();
+      _tryPreviewCachedLastSession(fallbackSessions: offlineSessions);
     }
 
     // Hydrate inactive remote hosts' Keystore secrets in ONE background batch IPC!
@@ -6444,13 +6455,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   void _applyPermissionsAndSafetySnapshot(
     NativePermissionsStatus? perms,
-    Map<String, dynamic>? safety,
-  ) {
-    if (!mounted || (perms == null && safety == null)) return;
+    Map<String, dynamic>? safety, [
+    NativeAdbPrivilegeStatus? adbPriv,
+  ]) {
+    if (!mounted || (perms == null && safety == null && adbPriv == null)) return;
     final nextPerms = perms ?? state.nativePermissions;
+    final nextAdbPriv = adbPriv ?? state.adbPrivilege;
     final nextAccess = perms?.accessibilityEnabled ?? state.phoneAccessibility;
     final nextOverlay = perms?.overlayGranted ?? state.phoneOverlay;
-    final nextShizuku = perms?.shizukuInstalled ?? state.phoneShizuku;
+    final nextShizuku =
+        perms?.shizukuInstalled ?? adbPriv?.shizukuInstalled ?? state.phoneShizuku;
     final nextConfirmRisk = safety?['confirmHighRisk'] is bool
         ? safety!['confirmHighRisk'] as bool
         : state.phoneConfirmHighRisk;
@@ -6481,6 +6495,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final shouldClearStalePhoneLive =
         safety != null && !nativePhoneBusy && state.phoneLiveActive && !state.isStreaming;
     if (nextPerms != state.nativePermissions ||
+        nextAdbPriv != state.adbPrivilege ||
         nextAccess != state.phoneAccessibility ||
         nextOverlay != state.phoneOverlay ||
         nextShizuku != state.phoneShizuku ||
@@ -6495,6 +6510,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         auditChanged) {
       state = state.copyWith(
         nativePermissions: nextPerms,
+        adbPrivilege: nextAdbPriv,
         phoneAccessibility: nextAccess,
         phoneOverlay: nextOverlay,
         phoneShizuku: nextShizuku,
@@ -6517,32 +6533,35 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   @visibleForTesting
   void applyPermissionsAndSafetySnapshotForTest(
     NativePermissionsStatus? perms,
-    Map<String, dynamic>? safety,
-  ) =>
-      _applyPermissionsAndSafetySnapshot(perms, safety);
+    Map<String, dynamic>? safety, [
+    NativeAdbPrivilegeStatus? adbPriv,
+  ]) =>
+      _applyPermissionsAndSafetySnapshot(perms, safety, adbPriv);
 
   /// Fast, non-blocking refresh of Android permission & SafetyGate status ONLY.
   /// Never waits for container/runtime I/O and is never cancelled by host-switch generations,
   /// guaranteeing Accessibility / Overlay / Storage toggles reflect instantaneously on return!
-  Future<bool> refreshPermissionsOnly() {
+  Future<bool> refreshPermissionsOnly({bool forceProbeAdb = false}) {
     final native = GrassBagNativeBridge.instance;
     if (!native.isAndroidNative) {
       _lastPermissionsRefreshSucceeded = true;
       return Future<bool>.value(true);
     }
     final existing = _inFlightPermissionsRefresh;
-    if (existing != null) return existing;
+    if (existing != null && !forceProbeAdb) return existing;
     final fut = () async {
       final res = await Future.wait<Object?>([
         native.getPermissionsStatus(),
         native.getSafetyStatus(),
+        native.getAdbPrivilegeStatus(forceProbe: forceProbeAdb),
       ]);
       final perms = res[0] as NativePermissionsStatus?;
       final safety = res[1] as Map<String, dynamic>?;
+      final adbPriv = res[2] as NativeAdbPrivilegeStatus?;
       final ok = perms != null && safety != null;
       _lastPermissionsRefreshSucceeded = ok;
       if (!mounted) return ok;
-      _applyPermissionsAndSafetySnapshot(perms, safety);
+      _applyPermissionsAndSafetySnapshot(perms, safety, adbPriv);
       return ok;
     }();
     _inFlightPermissionsRefresh = fut;
@@ -6882,7 +6901,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       nextToolkits = [
         for (final tk in state.containerToolkits)
           tk.copyWith(
-            installed: installedSet.contains(tk.id) || (tk.id == 'core-node' && rt.containerExtracted),
+            installed: installedSet.contains(tk.id) ||
+                ((tk.id == 'core-node' || tk.id == 'android-adb') && rt.containerExtracted),
           ),
       ];
       nextHosts = [
@@ -8127,9 +8147,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       turns: const [],
       turnFeedback: const {},
       toolOutputCache: const {},
-      stepTranslations: const {},
-      translatedStepIds: const {},
-      translatingStepIds: const {},
       expandedTurnProcessIds: const {},
       collapsedTurnProcessIds: const {},
       expandedStepIds: const {},
@@ -8284,9 +8301,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       turns: const [],
       turnFeedback: const {},
       toolOutputCache: const {},
-      stepTranslations: const {},
-      translatedStepIds: const {},
-      translatingStepIds: const {},
       expandedTurnProcessIds: const {},
       collapsedTurnProcessIds: const {},
       expandedStepIds: const {},
@@ -8385,6 +8399,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (_liveClient != null && state.turns.isEmpty && !state.loadingSession) {
         _liveClient!.stream.subscribe('session:$sessionId');
         unawaited(_syncLiveSessionBundle(sessionId, jumpToBottomOnLoad: true));
+      } else if (state.turns.isNotEmpty) {
+        state = state.copyWith(scrollSignal: state.scrollSignal + 1);
       }
       return;
     }
@@ -8513,13 +8529,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       toolOutputCache: isChangingSession
           ? (restoredUi?.toolOutputCache ?? const {})
           : state.toolOutputCache,
-      stepTranslations: isChangingSession
-          ? (restoredUi?.stepTranslations ?? const {})
-          : state.stepTranslations,
-      translatedStepIds: isChangingSession
-          ? (restoredUi?.translatedStepIds ?? const {})
-          : state.translatedStepIds,
-      translatingStepIds: isChangingSession ? const {} : state.translatingStepIds,
       expandedTurnProcessIds: isChangingSession
           ? (restoredUi?.expandedTurnProcessIds ?? const {})
           : state.expandedTurnProcessIds,
@@ -8580,7 +8589,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       unawaited(
         _syncLiveSessionBundle(
           sessionId,
-          jumpToBottomOnLoad: cachedTurns.isEmpty,
+          jumpToBottomOnLoad: branchAnchorTurnIndex == null,
           includeWorkbench: includeWorkbench,
         ),
       );
@@ -9751,50 +9760,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return out;
   }
 
-  Future<void> translateReasoningStep(String stepId, String text) async {
-    if (state.translatingStepIds.contains(stepId)) return;
-    if (state.translatedStepIds.contains(stepId)) {
-      final nextSet = Set<String>.of(state.translatedStepIds)..remove(stepId);
-      state = state.copyWith(translatedStepIds: nextSet);
-      return;
-    }
-    if (state.stepTranslations.containsKey(stepId)) {
-      final nextSet = Set<String>.of(state.translatedStepIds)..add(stepId);
-      state = state.copyWith(translatedStepIds: nextSet);
-      return;
-    }
-    final client = _liveClient;
-    if (client == null) {
-      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
-      return;
-    }
-    state = state.copyWith(translatingStepIds: {...state.translatingStepIds, stepId});
-    try {
-      final resp = await client.translateCot(text);
-      if (!_isStillLive(client)) return;
-      final res = resp['result'];
-      final translated = res is Map
-          ? (res['text'] ?? res['translatedText'] ?? res['translation'] ?? '').toString()
-          : (res?.toString() ?? '');
-      final nextInFlight = Set<String>.of(state.translatingStepIds)..remove(stepId);
-      if (translated.trim().isEmpty) {
-        state = state.copyWith(translatingStepIds: nextInFlight);
-        showToast('当前主机暂未启用思考翻译服务', tone: ToastTone.info);
-        return;
-      }
-      state = state.copyWith(
-        translatingStepIds: nextInFlight,
-        stepTranslations: {...state.stepTranslations, stepId: translated.trim()},
-        translatedStepIds: {...state.translatedStepIds, stepId},
-      );
-    } catch (e) {
-      if (!_isStillLive(client)) return;
-      final nextInFlight = Set<String>.of(state.translatingStepIds)..remove(stepId);
-      state = state.copyWith(translatingStepIds: nextInFlight);
-      showToast('翻译不可用：${formatReadableError(e)}', tone: ToastTone.warn);
-    }
-  }
-
   static String _normalizeRelWorkspacePath(String raw) {
     var s = raw.trim().replaceAll('\\', '/');
     while (s.startsWith('./')) {
@@ -10599,9 +10564,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       turns: clearCur ? const [] : state.turns,
       turnFeedback: clearCur ? const {} : state.turnFeedback,
       toolOutputCache: clearCur ? const {} : state.toolOutputCache,
-      stepTranslations: clearCur ? const {} : state.stepTranslations,
-      translatedStepIds: clearCur ? const {} : state.translatedStepIds,
-      translatingStepIds: clearCur ? const {} : state.translatingStepIds,
       expandedTurnProcessIds: clearCur ? const {} : state.expandedTurnProcessIds,
       collapsedTurnProcessIds: clearCur ? const {} : state.collapsedTurnProcessIds,
       expandedStepIds: clearCur ? const {} : state.expandedStepIds,
@@ -10792,9 +10754,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       turns: copiedTurns,
       turnFeedback: const {},
       toolOutputCache: const {},
-      stepTranslations: const {},
-      translatedStepIds: const {},
-      translatingStepIds: const {},
       expandedTurnProcessIds: const {},
       collapsedTurnProcessIds: const {},
       expandedStepIds: const {},
@@ -11274,12 +11233,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       collapsedTurnProcessIds: nextCollapsed,
       expandedStepIds: const {},
     );
-  }
-
-  void toggleStepTranslated(String stepId) {
-    final next = Set<String>.of(state.translatedStepIds);
-    if (!next.add(stepId)) next.remove(stepId);
-    state = state.copyWith(translatedStepIds: next);
   }
 
   void toggleSecretRevealed() => state = state.copyWith(secretRevealed: !state.secretRevealed);
@@ -19573,9 +19526,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       workspaces: snap?.workspaces ?? const [],
       turns: const [],
       turnFeedback: const {},
-      stepTranslations: const {},
-      translatedStepIds: const {},
-      translatingStepIds: const {},
       expandedTurnProcessIds: const {},
       collapsedTurnProcessIds: const {},
       expandedStepIds: const {},
@@ -20685,9 +20635,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       workspaces: const [],
       turns: const [],
       turnFeedback: const {},
-      stepTranslations: const {},
-      translatedStepIds: const {},
-      translatingStepIds: const {},
       expandedTurnProcessIds: const {},
       collapsedTurnProcessIds: const {},
       expandedStepIds: const {},
@@ -21869,12 +21816,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (!state.activeSessionId!.startsWith('pending-session-')) {
           unawaited(_syncLiveSessionBundle(
             state.activeSessionId!,
+            jumpToBottomOnLoad: true,
             includeWorkbench: attempt > 0,
             authoritativeSync: true,
           ));
           if (attempt == 0) deferredActiveWorkbenchSid = state.activeSessionId;
         }
       } else if (restoreLastSession &&
+          !_launchSplashCompleted &&
           !_userNavigatedSinceHostBind &&
           attempt == 0 &&
           getComposerDraftForActiveHost().trim().isEmpty &&
@@ -25224,6 +25173,179 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _ => '每次询问',
     };
     showToast('SafetyGate 策略：$label');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shizuku Authorization, Wireless ADB Direct Pairing & 1-Tap Grant All Perms
+  // ---------------------------------------------------------------------------
+
+  void _applyAdbStatusMapIfPresent(Object? rawStatus) {
+    if (!mounted || rawStatus is! Map) return;
+    final parsed = NativeAdbPrivilegeStatus.fromMap(rawStatus);
+    if (parsed != state.adbPrivilege) {
+      state = state.copyWith(
+        adbPrivilege: parsed,
+        phoneShizuku: parsed.shizukuInstalled || parsed.shizukuAuthorized,
+      );
+    }
+  }
+
+  Future<bool> authorizeViaShizuku() async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isAndroidNative) {
+      showToast('仅 Android 原生客户端支持 Shizuku 授权', tone: ToastTone.warn);
+      return false;
+    }
+    final res = await native.requestShizukuPermission();
+    _applyAdbStatusMapIfPresent(res['status']);
+    await refreshPermissionsOnly();
+    if (!mounted) return false;
+    final ok = res['ok'] == true && res['authorized'] == true;
+    if (ok) {
+      final modeLabel = state.adbPrivilege.shizukuUid == 0 ? 'Root' : 'ADB Shell';
+      showToast('已获得 Shizuku ($modeLabel) 授权，现可一键开放全部系统权限');
+      return true;
+    }
+    final code = res['code']?.toString() ?? '';
+    final errMsg = res['error']?.toString().trim() ?? 'Shizuku 授权未完成';
+    if (code == 'shizuku_not_running' || code == 'shizuku_denied_permanently') {
+      showToast(errMsg, tone: ToastTone.warn);
+      await native.openPermissionSettings('shizuku');
+    } else if (code == 'shizuku_not_installed') {
+      showToast(errMsg, tone: ToastTone.info);
+    } else {
+      showToast(errMsg, tone: ToastTone.warn);
+    }
+    return false;
+  }
+
+  Future<bool> startWirelessAdbPairingMode({bool openSystemWirelessSettings = false}) async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isAndroidNative) {
+      showToast('仅 Android 11+ 原生客户端支持本机无线调试配对', tone: ToastTone.warn);
+      return false;
+    }
+    // Ensure POST_NOTIFICATIONS is requested on Android 13+ so the inline RemoteInput pairing
+    // notification is visible in the shade while System Settings is in foreground!
+    if (!state.nativePermissions.notificationsGranted && state.nativePermissions.sdkInt >= 33) {
+      await requestRuntimePermission('notifications');
+      if (!mounted) return false;
+    }
+    final res = await native.startWirelessAdbPairing();
+    _applyAdbStatusMapIfPresent(res['status']);
+    if (!mounted) return false;
+    if (res['ok'] == true) {
+      if (openSystemWirelessSettings) {
+        await native.openPermissionSettings('wireless_debugging');
+      } else {
+        showToast('已在通知栏开启无线调试配对助手，请前往系统「无线调试 → 使用配对码配对设备」', tone: ToastTone.info);
+      }
+      return true;
+    }
+    final err = res['error']?.toString().trim() ?? '启动无线调试配对失败';
+    showToast(err, tone: ToastTone.warn);
+    return false;
+  }
+
+  Future<void> stopWirelessAdbPairingMode() async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isAndroidNative) return;
+    final res = await native.stopWirelessAdbPairing();
+    _applyAdbStatusMapIfPresent(res['status']);
+  }
+
+  Future<bool> submitWirelessAdbPairingCode({
+    required String code,
+    String? host,
+    int? port,
+  }) async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isAndroidNative) return false;
+    final cleanCode = code.trim();
+    if (cleanCode.isEmpty) {
+      showToast('请输入 6 位无线调试配对码', tone: ToastTone.warn);
+      return false;
+    }
+    state = state.copyWith(
+      adbPrivilege: state.adbPrivilege.copyWith(pairingBusy: true, clearLastError: true),
+    );
+    final res = await native.pairWirelessAdb(code: cleanCode, host: host, port: port);
+    _applyAdbStatusMapIfPresent(res['status']);
+    await refreshPermissionsOnly(forceProbeAdb: true);
+    if (!mounted) return false;
+    if (res['ok'] == true) {
+      final connected = res['connected'] == true || state.adbPrivilege.adbConnected;
+      showToast(
+        connected
+            ? '无线 ADB 配对并连接成功！现可一键开放全部权限或在容器内使用 adb'
+            : '已完成无线调试配对，请确认无线调试保持开启以建立连接',
+      );
+      return true;
+    }
+    final err = res['error']?.toString().trim() ?? '无线 ADB 配对未成功';
+    showToast(err, tone: ToastTone.warn);
+    return false;
+  }
+
+  Future<bool> connectWirelessAdb({String? host, int? port}) async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isAndroidNative) return false;
+    final res = await native.connectWirelessAdb(host: host, port: port);
+    _applyAdbStatusMapIfPresent(res['status']);
+    await refreshPermissionsOnly(forceProbeAdb: true);
+    if (!mounted) return false;
+    if (res['ok'] == true) {
+      final serial = res['serial']?.toString() ?? state.adbPrivilege.connectedAdbSerial;
+      showToast('已连接本机无线 ADB${serial.isNotEmpty ? ' ($serial)' : ''}');
+      return true;
+    }
+    final err = res['error']?.toString().trim() ?? '连接无线 ADB 失败';
+    showToast(err, tone: ToastTone.warn);
+    return false;
+  }
+
+  Future<void> disconnectWirelessAdb() async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isAndroidNative) return;
+    final res = await native.disconnectWirelessAdb();
+    _applyAdbStatusMapIfPresent(res['status']);
+    await refreshPermissionsOnly();
+    if (!mounted) return;
+    showToast('已断开本机无线 ADB 连接', tone: ToastTone.info);
+  }
+
+  Future<bool> grantAllSystemPermissionsOneTap() async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isAndroidNative) {
+      showToast('仅 Android 原生客户端支持一键开放系统权限', tone: ToastTone.warn);
+      return false;
+    }
+    if (state.adbPrivilege.grantAllBusy) return false;
+    state = state.copyWith(
+      adbPrivilege: state.adbPrivilege.copyWith(grantAllBusy: true, clearLastError: true),
+    );
+    final res = await native.grantAllPermissionsViaAdb();
+    if (!mounted) return false;
+    _applyAdbStatusMapIfPresent(res['status']);
+    final rawPerms = res['permissions'];
+    if (rawPerms is Map) {
+      _applyPermissionsAndSafetySnapshot(
+        NativePermissionsStatus.fromMap(rawPerms),
+        null,
+        res['status'] is Map ? NativeAdbPrivilegeStatus.fromMap(res['status'] as Map) : null,
+      );
+    }
+    await refreshPermissionsOnly();
+    if (!mounted) return false;
+    if (res['ok'] == true) {
+      final ch = res['channelLabel']?.toString() ?? state.adbPrivilege.activeChannelShortLabel;
+      final count = state.nativePermissions.grantedCoreCount;
+      showToast('已通过 $ch 一键开放系统权限（已就绪 $count / 6 项）');
+      return true;
+    }
+    final err = res['error']?.toString().trim() ?? '一键开放权限失败，请确认 Shizuku 或无线 ADB 已连接';
+    showToast(err, tone: ToastTone.warn);
+    return false;
   }
 
   @visibleForTesting

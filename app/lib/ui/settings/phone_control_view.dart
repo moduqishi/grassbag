@@ -143,6 +143,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
           localInitialized: s.nativeRuntimeStatus.initialized,
           hasModels: s.routableProviders.isNotEmpty && s.effectiveActiveModelEntry != null,
           perms: s.nativePermissions,
+          adb: s.adbPrivilege,
           phoneConfirmHighRisk: s.phoneConfirmHighRisk,
           phoneAutoReturn: s.phoneAutoReturn,
           phoneShowEdgeAurora: s.phoneShowEdgeAurora,
@@ -344,34 +345,65 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                   onTap: ctrl.resetEmergencyStop,
                 )
               else if (!perms.accessibilityEnabled)
-                Row(
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(
-                      child: GrassBagPrimaryGlassButton(
-                        label: needsRetoggle ? '重开无障碍开关' : '去开启无障碍',
-                        icon: CupertinoIcons.hand_draw_fill,
-                        height: 38,
+                    if (slice.adb.privilegeReady || perms.adbPrivilegeReady) ...[
+                      GrassBagPrimaryGlassButton(
+                        label: slice.adb.grantAllBusy
+                            ? '正在通过 ${slice.adb.activeChannelShortLabel} 一键开启…'
+                            : '一键开启无障碍与全部权限（通过 ${slice.adb.activeChannelShortLabel}）',
+                        icon: CupertinoIcons.bolt_fill,
+                        height: 40,
                         tier: slice.glassTier,
                         insideGlass: true,
-                        onTap: () => native.openPermissionSettings('accessibility'),
+                        enabled: !slice.adb.grantAllBusy,
+                        onTap: ctrl.grantAllSystemPermissionsOneTap,
                       ),
-                    ),
-                    const SizedBox(width: 9),
-                    GrassBagSecondaryGlassButton(
-                      label: perms.sdkInt >= 33 ? '解锁指南' : '权限管理',
-                      height: 38,
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                      tier: slice.glassTier,
-                      insideGlass: true,
-                      onTap: () {
-                        if (perms.sdkInt >= 33) {
-                          showRestrictedSettingsGuideSheet(context, slice.glassTier);
-                        } else {
-                          Navigator.of(context).push(
-                            GrassBagPageRoute<void>(builder: (_) => const PermissionsCenterPage()),
-                          );
-                        }
-                      },
+                      const SizedBox(height: 8),
+                    ],
+                    Row(
+                      children: [
+                        Expanded(
+                          child: (slice.adb.privilegeReady || perms.adbPrivilegeReady)
+                              ? GrassBagSecondaryGlassButton(
+                                  label: needsRetoggle ? '手动重开无障碍' : '手动去系统设置',
+                                  icon: CupertinoIcons.hand_draw_fill,
+                                  height: 36,
+                                  tier: slice.glassTier,
+                                  insideGlass: true,
+                                  onTap: () => native.openPermissionSettings('accessibility'),
+                                )
+                              : GrassBagPrimaryGlassButton(
+                                  label: needsRetoggle ? '重开无障碍开关' : '去开启无障碍',
+                                  icon: CupertinoIcons.hand_draw_fill,
+                                  height: 38,
+                                  tier: slice.glassTier,
+                                  insideGlass: true,
+                                  onTap: () => native.openPermissionSettings('accessibility'),
+                                ),
+                        ),
+                        const SizedBox(width: 9),
+                        GrassBagSecondaryGlassButton(
+                          label: slice.adb.shizukuRunning
+                              ? 'Shizuku 一键开'
+                              : (slice.adb.wirelessPairingSupported ? 'ADB 免设置开启' : '权限管理'),
+                          height: (slice.adb.privilegeReady || perms.adbPrivilegeReady) ? 36 : 38,
+                          padding: const EdgeInsets.symmetric(horizontal: 13),
+                          tier: slice.glassTier,
+                          insideGlass: true,
+                          accentForeground: !(slice.adb.privilegeReady || perms.adbPrivilegeReady),
+                          onTap: () {
+                            if (slice.adb.shizukuRunning && !slice.adb.shizukuAuthorized) {
+                              unawaited(ctrl.authorizeViaShizuku());
+                            } else {
+                              Navigator.of(context).push(
+                                GrassBagPageRoute<void>(builder: (_) => const PermissionsCenterPage()),
+                              );
+                            }
+                          },
+                        ),
+                      ],
                     ),
                   ],
                 )

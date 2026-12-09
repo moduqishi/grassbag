@@ -347,11 +347,18 @@ class NativePermissionsStatus {
     this.notificationsGranted = true,
     this.microphoneGranted = false,
     this.shizukuInstalled = false,
+    this.shizukuRunning = false,
+    this.shizukuAuthorized = false,
+    this.shizukuUid = -1,
+    this.adbPrivilegeReady = false,
+    this.activePrivilegeChannel = 'none',
     this.sdkInt = 34,
   });
 
   factory NativePermissionsStatus.fromMap(Map<Object?, Object?> m) {
     final running = m['accessibilityEnabled'] == true;
+    final shizukuAuth = m['shizukuAuthorized'] == true;
+    final privChannel = m['activePrivilegeChannel']?.toString() ?? (shizukuAuth ? 'shizuku' : 'none');
     return NativePermissionsStatus(
       accessibilityEnabled: running,
       accessibilitySettingEnabled: m['accessibilitySettingEnabled'] == true || running,
@@ -364,6 +371,11 @@ class NativePermissionsStatus {
       notificationsGranted: m['notificationsGranted'] != false,
       microphoneGranted: m['microphoneGranted'] == true,
       shizukuInstalled: m['shizukuInstalled'] == true,
+      shizukuRunning: m['shizukuRunning'] == true || shizukuAuth,
+      shizukuAuthorized: shizukuAuth,
+      shizukuUid: (m['shizukuUid'] as num?)?.toInt() ?? -1,
+      adbPrivilegeReady: m['adbPrivilegeReady'] == true || shizukuAuth || privChannel != 'none',
+      activePrivilegeChannel: privChannel,
       sdkInt: (m['sdkInt'] as num?)?.toInt() ?? 34,
     );
   }
@@ -379,6 +391,11 @@ class NativePermissionsStatus {
   final bool notificationsGranted;
   final bool microphoneGranted;
   final bool shizukuInstalled;
+  final bool shizukuRunning;
+  final bool shizukuAuthorized;
+  final int shizukuUid;
+  final bool adbPrivilegeReady;
+  final String activePrivilegeChannel;
   final int sdkInt;
 
   /// True when Android Settings toggle is ON, but OEM battery/restricted settings or
@@ -408,6 +425,11 @@ class NativePermissionsStatus {
         other.notificationsGranted == notificationsGranted &&
         other.microphoneGranted == microphoneGranted &&
         other.shizukuInstalled == shizukuInstalled &&
+        other.shizukuRunning == shizukuRunning &&
+        other.shizukuAuthorized == shizukuAuthorized &&
+        other.shizukuUid == shizukuUid &&
+        other.adbPrivilegeReady == adbPrivilegeReady &&
+        other.activePrivilegeChannel == activePrivilegeChannel &&
         other.sdkInt == sdkInt;
   }
 
@@ -424,8 +446,214 @@ class NativePermissionsStatus {
         notificationsGranted,
         microphoneGranted,
         shizukuInstalled,
+        shizukuRunning,
+        shizukuAuthorized,
+        shizukuUid,
+        adbPrivilegeReady,
+        activePrivilegeChannel,
         sdkInt,
       );
+}
+
+@immutable
+class NativeAdbPrivilegeStatus {
+  const NativeAdbPrivilegeStatus({
+    this.sdkInt = 35,
+    this.wirelessPairingSupported = true,
+    this.developerOptionsEnabled = false,
+    this.containerExtracted = false,
+    this.containerAdbReady = false,
+    this.hasSavedKeypair = false,
+    this.shizukuInstalled = false,
+    this.shizukuRunning = false,
+    this.shizukuAuthorized = false,
+    this.shizukuUid = -1,
+    this.shizukuPrivilegeMode = '',
+    this.pairingModeActive = false,
+    this.pairingBusy = false,
+    this.grantAllBusy = false,
+    this.discoveredPairingHost = '',
+    this.discoveredPairingPort = 0,
+    this.discoveredConnectHost = '',
+    this.discoveredConnectPort = 0,
+    this.adbConnected = false,
+    this.connectedAdbSerial = '',
+    this.privilegeReady = false,
+    this.activeChannel = 'none',
+    this.lastMessage = '',
+    this.lastError,
+  });
+
+  factory NativeAdbPrivilegeStatus.fromMap(Map<Object?, Object?> m) {
+    final shizukuAuth = m['shizukuAuthorized'] == true;
+    final adbConn = m['adbConnected'] == true;
+    final channel = m['activeChannel']?.toString() ??
+        (shizukuAuth ? 'shizuku' : (adbConn ? 'wireless_adb' : 'none'));
+    final rawErr = m['lastError']?.toString().trim();
+    return NativeAdbPrivilegeStatus(
+      sdkInt: (m['sdkInt'] as num?)?.toInt() ?? 35,
+      wirelessPairingSupported: m['wirelessPairingSupported'] != false,
+      developerOptionsEnabled: m['developerOptionsEnabled'] == true,
+      containerExtracted: m['containerExtracted'] == true,
+      containerAdbReady: m['containerAdbReady'] == true,
+      hasSavedKeypair: m['hasSavedKeypair'] == true,
+      shizukuInstalled: m['shizukuInstalled'] == true,
+      shizukuRunning: m['shizukuRunning'] == true || shizukuAuth,
+      shizukuAuthorized: shizukuAuth,
+      shizukuUid: (m['shizukuUid'] as num?)?.toInt() ?? -1,
+      shizukuPrivilegeMode: m['shizukuPrivilegeMode']?.toString() ?? '',
+      pairingModeActive: m['pairingModeActive'] == true,
+      pairingBusy: m['pairingBusy'] == true,
+      grantAllBusy: m['grantAllBusy'] == true,
+      discoveredPairingHost: m['discoveredPairingHost']?.toString() ?? '',
+      discoveredPairingPort: (m['discoveredPairingPort'] as num?)?.toInt() ?? 0,
+      discoveredConnectHost: m['discoveredConnectHost']?.toString() ?? '',
+      discoveredConnectPort: (m['discoveredConnectPort'] as num?)?.toInt() ?? 0,
+      adbConnected: adbConn,
+      connectedAdbSerial: m['connectedAdbSerial']?.toString() ?? '',
+      privilegeReady: m['privilegeReady'] == true || shizukuAuth || adbConn,
+      activeChannel: channel,
+      lastMessage: m['lastMessage']?.toString() ?? '',
+      lastError: (rawErr != null && rawErr.isNotEmpty) ? rawErr : null,
+    );
+  }
+
+  final int sdkInt;
+  final bool wirelessPairingSupported;
+  final bool developerOptionsEnabled;
+  final bool containerExtracted;
+  final bool containerAdbReady;
+  final bool hasSavedKeypair;
+  final bool shizukuInstalled;
+  final bool shizukuRunning;
+  final bool shizukuAuthorized;
+  final int shizukuUid;
+  final String shizukuPrivilegeMode;
+  final bool pairingModeActive;
+  final bool pairingBusy;
+  final bool grantAllBusy;
+  final String discoveredPairingHost;
+  final int discoveredPairingPort;
+  final String discoveredConnectHost;
+  final int discoveredConnectPort;
+  final bool adbConnected;
+  final String connectedAdbSerial;
+  final bool privilegeReady;
+  final String activeChannel;
+  final String lastMessage;
+  final String? lastError;
+
+  String get activeChannelShortLabel => switch (activeChannel) {
+        'shizuku' => 'Shizuku',
+        'wireless_adb' => '本机无线 ADB',
+        _ => 'ADB',
+      };
+
+  String get activeChannelDetailLabel {
+    if (shizukuAuthorized) {
+      return shizukuUid == 0 ? 'Shizuku (Root 权限)' : 'Shizuku (ADB Shell)';
+    }
+    if (adbConnected) {
+      return connectedAdbSerial.isNotEmpty
+          ? '无线 ADB ($connectedAdbSerial)'
+          : '本机无线 ADB';
+    }
+    return '未授权';
+  }
+
+  NativeAdbPrivilegeStatus copyWith({
+    bool? pairingModeActive,
+    bool? pairingBusy,
+    bool? grantAllBusy,
+    String? lastMessage,
+    String? lastError,
+    bool clearLastError = false,
+  }) {
+    return NativeAdbPrivilegeStatus(
+      sdkInt: sdkInt,
+      wirelessPairingSupported: wirelessPairingSupported,
+      developerOptionsEnabled: developerOptionsEnabled,
+      containerExtracted: containerExtracted,
+      containerAdbReady: containerAdbReady,
+      hasSavedKeypair: hasSavedKeypair,
+      shizukuInstalled: shizukuInstalled,
+      shizukuRunning: shizukuRunning,
+      shizukuAuthorized: shizukuAuthorized,
+      shizukuUid: shizukuUid,
+      shizukuPrivilegeMode: shizukuPrivilegeMode,
+      pairingModeActive: pairingModeActive ?? this.pairingModeActive,
+      pairingBusy: pairingBusy ?? this.pairingBusy,
+      grantAllBusy: grantAllBusy ?? this.grantAllBusy,
+      discoveredPairingHost: discoveredPairingHost,
+      discoveredPairingPort: discoveredPairingPort,
+      discoveredConnectHost: discoveredConnectHost,
+      discoveredConnectPort: discoveredConnectPort,
+      adbConnected: adbConnected,
+      connectedAdbSerial: connectedAdbSerial,
+      privilegeReady: privilegeReady,
+      activeChannel: activeChannel,
+      lastMessage: lastMessage ?? this.lastMessage,
+      lastError: clearLastError ? null : (lastError ?? this.lastError),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is NativeAdbPrivilegeStatus &&
+        other.sdkInt == sdkInt &&
+        other.wirelessPairingSupported == wirelessPairingSupported &&
+        other.developerOptionsEnabled == developerOptionsEnabled &&
+        other.containerExtracted == containerExtracted &&
+        other.containerAdbReady == containerAdbReady &&
+        other.hasSavedKeypair == hasSavedKeypair &&
+        other.shizukuInstalled == shizukuInstalled &&
+        other.shizukuRunning == shizukuRunning &&
+        other.shizukuAuthorized == shizukuAuthorized &&
+        other.shizukuUid == shizukuUid &&
+        other.shizukuPrivilegeMode == shizukuPrivilegeMode &&
+        other.pairingModeActive == pairingModeActive &&
+        other.pairingBusy == pairingBusy &&
+        other.grantAllBusy == grantAllBusy &&
+        other.discoveredPairingHost == discoveredPairingHost &&
+        other.discoveredPairingPort == discoveredPairingPort &&
+        other.discoveredConnectHost == discoveredConnectHost &&
+        other.discoveredConnectPort == discoveredConnectPort &&
+        other.adbConnected == adbConnected &&
+        other.connectedAdbSerial == connectedAdbSerial &&
+        other.privilegeReady == privilegeReady &&
+        other.activeChannel == activeChannel &&
+        other.lastMessage == lastMessage &&
+        other.lastError == lastError;
+  }
+
+  @override
+  int get hashCode => Object.hashAll([
+        sdkInt,
+        wirelessPairingSupported,
+        developerOptionsEnabled,
+        containerExtracted,
+        containerAdbReady,
+        hasSavedKeypair,
+        shizukuInstalled,
+        shizukuRunning,
+        shizukuAuthorized,
+        shizukuUid,
+        shizukuPrivilegeMode,
+        pairingModeActive,
+        pairingBusy,
+        grantAllBusy,
+        discoveredPairingHost,
+        discoveredPairingPort,
+        discoveredConnectHost,
+        discoveredConnectPort,
+        adbConnected,
+        connectedAdbSerial,
+        privilegeReady,
+        activeChannel,
+        lastMessage,
+        lastError,
+      ]);
 }
 
 @immutable
@@ -1004,6 +1232,78 @@ class GrassBagNativeBridge {
     if (res == null) return const {'granted': false, 'unsupported': true};
     return res.map((k, v) => MapEntry(k.toString(), v));
   }
+
+  // Shizuku & Direct Wireless ADB Pairing / One-Tap Grant All Permissions
+  Future<NativeAdbPrivilegeStatus?> getAdbPrivilegeStatus({bool forceProbe = false}) async {
+    final res = await _safeInvoke<Map<Object?, Object?>>('adb.status', {
+      'forceProbe': forceProbe,
+    });
+    return res == null ? null : NativeAdbPrivilegeStatus.fromMap(res);
+  }
+
+  Future<Map<String, dynamic>> requestShizukuPermission() => _safeInvokeMap(
+        'adb.requestShizuku',
+        null,
+        '仅 Android 原生客户端支持 Shizuku 授权',
+      );
+
+  Future<Map<String, dynamic>> startWirelessAdbPairing() => _safeInvokeMap(
+        'adb.startWirelessPairing',
+        null,
+        '仅 Android 11+ 原生客户端支持本机无线调试配对',
+      );
+
+  Future<Map<String, dynamic>> stopWirelessAdbPairing() => _safeInvokeMap(
+        'adb.stopWirelessPairing',
+      );
+
+  Future<Map<String, dynamic>> pairWirelessAdb({
+    required String code,
+    String? host,
+    int? port,
+  }) =>
+      _safeInvokeMap(
+        'adb.pairWireless',
+        {
+          'code': code,
+          if (host != null && host.trim().isNotEmpty) 'host': host.trim(),
+          if (port != null && port > 0) 'port': port,
+        },
+        '仅 Android 11+ 原生客户端支持本机无线调试配对',
+      );
+
+  Future<Map<String, dynamic>> connectWirelessAdb({
+    String? host,
+    int? port,
+  }) =>
+      _safeInvokeMap(
+        'adb.connectWireless',
+        {
+          if (host != null && host.trim().isNotEmpty) 'host': host.trim(),
+          if (port != null && port > 0) 'port': port,
+        },
+        '仅 Android 原生客户端支持无线 ADB 连接',
+      );
+
+  Future<Map<String, dynamic>> disconnectWirelessAdb() => _safeInvokeMap(
+        'adb.disconnectWireless',
+      );
+
+  Future<Map<String, dynamic>> execAdbPrivilegedShell(
+    String command, {
+    int timeoutMs = 22000,
+  }) =>
+      _safeInvokeMap(
+        'adb.execShell',
+        {'command': command, 'timeoutMs': timeoutMs},
+        '仅 Android 原生客户端支持本机 ADB / Shizuku 命令执行',
+      );
+
+  Future<Map<String, dynamic>> grantAllPermissionsViaAdb() => _safeInvokeMap(
+        'permissions.grantAllViaAdb',
+        null,
+        '仅 Android 原生客户端支持通过 ADB / Shizuku 一键开放系统权限',
+      );
 
   // Native File / Gallery / Camera Pickers & Share
   static Uint8List _decodeBase64Isolate(String b64) {

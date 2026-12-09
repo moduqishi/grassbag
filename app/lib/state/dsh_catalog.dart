@@ -489,6 +489,14 @@ const List<ContainerToolkitItem> kDefaultContainerToolkits = [
     installed: true,
   ),
   ContainerToolkitItem(
+    id: 'android-adb',
+    name: 'Android ADB 调试与授权工具链',
+    desc: '预装 Platform Tools 34.0.4 与 Shizuku 桥接，随更新自动发放',
+    packages: ['adb', 'android-sdk-platform-tools-common'],
+    sizeLabel: '已预装',
+    installed: true,
+  ),
+  ContainerToolkitItem(
     id: 'python-uv',
     name: 'Python 3.12 与 pip 工具链',
     desc: '支持数据分析、自动化脚本、MCP Python 服务与 PTC 沙箱',

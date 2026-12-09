@@ -108,9 +108,18 @@ class ChatEmptyState extends ConsumerWidget {
     final isHostTransientConnecting = state.connectionPhase == ConnectionPhase.connecting ||
         state.connectionPhase == ConnectionPhase.reconnecting ||
         state.connectionPhase == ConnectionPhase.bootstrapping;
+    // When an initialized Android local container is simply waking up / connecting in the
+    // background (no error, no active bundle extraction), keep the 4 starter cards steady in
+    // their final layout instead of popping a large runtime banner in and out right after launch!
+    final isLocalTransientBooting = rt.initialized &&
+        rt.engineState != 'error' &&
+        state.connectionPhase != ConnectionPhase.error &&
+        !(state.runtimeProgressPct > 0 && state.runtimeProgressPct < 100) &&
+        (rt.engineState == 'starting' || isHostTransientConnecting);
     final showLocalContainerBanner = isAndroidNative &&
         state.hostIsLocal &&
         state.nativeStatusHydrated &&
+        !isLocalTransientBooting &&
         (!rt.engineRunning ||
             (state.runtimeProgressPct > 0 && state.runtimeProgressPct < 100) ||
             state.connectionPhase == ConnectionPhase.error);
@@ -130,7 +139,6 @@ class ChatEmptyState extends ConsumerWidget {
         !state.hasAvailableModels;
 
     final isDesktopHost = state.isActiveHostDesktop;
-    final isConnectingOrHydrating = isHostTransientConnecting || state.hydratingDomains;
     final suggestions = state.isTemporaryChat
         ? [
             (
@@ -423,7 +431,8 @@ class ChatEmptyState extends ConsumerWidget {
               if (state.isTemporaryChat) ...[
                 Icon(CupertinoIcons.eye_slash_fill, size: 14.5, color: t.dusk),
                 const SizedBox(width: 7),
-              ] else if (isHostTransientConnecting && state.activeWorkspace.isNotEmpty) ...[
+              ] else if (isLocalTransientBooting ||
+                  (isHostTransientConnecting && state.activeWorkspace.isNotEmpty)) ...[
                 GrassBagStatusDot(color: t.primary, pulsing: true, size: 7),
                 const SizedBox(width: 7),
               ] else ...[
@@ -435,7 +444,9 @@ class ChatEmptyState extends ConsumerWidget {
                   state.isTemporaryChat
                       ? '独立临时沙箱目录 · 点击退出无痕'
                       : (state.activeWorkspace.isEmpty
-                          ? ((isHostTransientConnecting || state.hydratingDomains)
+                          ? ((isLocalTransientBooting ||
+                                  isHostTransientConnecting ||
+                                  state.hydratingDomains)
                               ? (state.hostIsLocal ? '正在连接本机 DSH…' : '正在连接「${state.hostName}」…')
                               : '选择工作区')
                           : '在「${state.activeWorkspace}」中${state.hostIsLocal ? '' : ' · ${state.hostName}'}'),
@@ -893,13 +904,7 @@ class ChatEmptyState extends ConsumerWidget {
                       builder: (_, p, __) {
                         return IgnorePointer(
                           ignoring: p > 0.08,
-                          child: AnimatedOpacity(
-                            opacity: isConnectingOrHydrating ? 0.64 : 1.0,
-                            duration: GrassBagMotion.duration(
-                              context,
-                              const Duration(milliseconds: 180),
-                            ),
-                            child: Column(
+                          child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 const SizedBox(height: 18),
@@ -948,7 +953,6 @@ class ChatEmptyState extends ConsumerWidget {
                                   child: tipRowContent,
                                 ),
                               ],
-                            ),
                           ),
                         );
                       },

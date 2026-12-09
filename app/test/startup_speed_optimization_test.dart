@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -519,4 +520,123 @@ void main() {
     container.dispose();
     await tester.pump(const Duration(milliseconds: 50));
   });
+
+  testWidgets(
+    'Post-splash Home screen is 100% settled on the very first visible frame with zero vertical bounce as async snapshot & local engine finish connecting',
+    (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      try {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final ctrl = container.read(appProvider.notifier);
+        ctrl.setGlassTier(GrassBagGlassTier.solid);
+        ctrl.completeOnboarding();
+        // Simulate real cold launch: Frame 0 starts BEFORE warm snapshot finishes reading from disk!
+        ctrl.state = ctrl.state.copyWith(
+          nativeStatusHydrated: true,
+          nativeRuntimeStatus: const NativeRuntimeStatus(
+            initialized: true,
+            engineRunning: false,
+            engineState: 'starting',
+          ),
+          connectionPhase: ConnectionPhase.connecting,
+          loadingSessions: true,
+        );
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme(),
+              home: const GrassBagAppGate(),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        // At t = 32ms (mid-logo-assembly), warm startup snapshot finishes loading from disk!
+        await tester.pump(const Duration(milliseconds: 32));
+        ctrl.state = ctrl.state.copyWith(
+          loadingSessions: false,
+          sessions: const [
+            ChatSessionItem(id: 'warm-s1', title: '缓存历史', group: '今天'),
+          ],
+          modelGroups: const [
+            ModelCatalogGroup(
+              id: 'deepseek',
+              name: 'DeepSeek',
+              routable: true,
+              models: [
+                ModelCatalogEntry(
+                  id: 'deepseek-chat',
+                  providerId: 'deepseek',
+                  providerName: 'DeepSeek',
+                  name: 'DeepSeek Chat',
+                ),
+              ],
+            ),
+          ],
+          routableProviders: const ['deepseek'],
+          activeModelProvider: 'deepseek',
+          activeModelId: 'deepseek-chat',
+        );
+        await tester.pump();
+
+        // Advance frame-by-frame until the splash overlay finishes exiting completely.
+        for (int i = 0; i < 45; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          if (find.byKey(const ValueKey('splash_overlay')).evaluate().isEmpty) {
+            break;
+          }
+        }
+        expect(find.byKey(const ValueKey('splash_overlay')), findsNothing);
+        expect(find.text('今天想做点什么？'), findsOneWidget);
+        expect(find.text('看看工作区'), findsOneWidget);
+
+        // Record exact Y positions on the VERY FIRST FRAME after the splash animation finishes!
+        final initialHeroDy = tester.getTopLeft(find.text('今天想做点什么？')).dy;
+        final initialCardDy = tester.getTopLeft(find.text('看看工作区')).dy;
+        final initialComposerDy = tester.getTopLeft(find.byType(TextField)).dy;
+
+        // Pump 10 post-splash frames -> ZERO delayed measurement bounce!
+        for (int i = 0; i < 10; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expect((tester.getTopLeft(find.text('今天想做点什么？')).dy - initialHeroDy).abs(), lessThanOrEqualTo(0.5));
+          expect((tester.getTopLeft(find.text('看看工作区')).dy - initialCardDy).abs(), lessThanOrEqualTo(0.5));
+          expect((tester.getTopLeft(find.byType(TextField)).dy - initialComposerDy).abs(), lessThanOrEqualTo(0.5));
+        }
+
+        // Now local Android engine finishes starting & WebSocket connects + hydrates workspace in background:
+        // Home page MUST stay rock-steady with 0.0px vertical bounce!
+        ctrl.state = ctrl.state.copyWith(
+          nativeRuntimeStatus: const NativeRuntimeStatus(
+            initialized: true,
+            engineRunning: true,
+            engineState: 'running',
+          ),
+          connectionPhase: ConnectionPhase.connected,
+          hydratingDomains: false,
+          initialDomainsHydrated: true,
+          activeWorkspace: 'grassbag-project',
+        );
+        for (int i = 0; i < 15; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expect((tester.getTopLeft(find.text('今天想做点什么？')).dy - initialHeroDy).abs(), lessThanOrEqualTo(0.5));
+          expect((tester.getTopLeft(find.text('看看工作区')).dy - initialCardDy).abs(), lessThanOrEqualTo(0.5));
+          expect((tester.getTopLeft(find.byType(TextField)).dy - initialComposerDy).abs(), lessThanOrEqualTo(0.5));
+        }
+
+        await tester.pump(const Duration(milliseconds: 700));
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(tester.takeException(), isNull);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    },
+  );
 }

@@ -15,9 +15,13 @@ if (!socketPath || !token) {
   process.exit(2);
 }
 
-const STDIN_ACTIONS = new Set(['clip', 'notify', 'share', 'tts']);
+const STDIN_ACTIONS = new Set(['clip', 'notify', 'share', 'tts', 'adb_exec']);
 const MAX_STDIN_BYTES = 512 * 1024;
 const STDIN_IDLE_TIMEOUT_MS = 250;
+const RPC_TIMEOUT_MS = Math.max(
+  2_000,
+  Number.parseInt(process.env.DROID_RPC_TIMEOUT_MS || '', 10) || (action === 'adb_exec' ? 60_000 : 10_000),
+);
 
 function readStdinIfPiped(shouldRead) {
   if (!shouldRead || process.stdin.isTTY) return Promise.resolve('');
@@ -62,7 +66,9 @@ function readStdinIfPiped(shouldRead) {
 }
 
 const args = process.argv.slice(3);
-const needsStdin = STDIN_ACTIONS.has(action) && (args.length === 0 || (action === 'notify' && args.length < 2));
+const needsStdin =
+  STDIN_ACTIONS.has(action) &&
+  (action === 'adb_exec' || args.length === 0 || (action === 'notify' && args.length < 2));
 const stdinText = await readStdinIfPiped(needsStdin);
 const body = JSON.stringify({ action, args, stdin: stdinText });
 
@@ -71,7 +77,7 @@ const req = request(
     socketPath,
     path: '/v1/droid',
     method: 'POST',
-    timeout: 10_000,
+    timeout: RPC_TIMEOUT_MS,
     headers: {
       'content-type': 'application/json',
       'content-length': Buffer.byteLength(body),
@@ -89,7 +95,11 @@ const req = request(
           if (typeof json.output === 'string' && json.output.length > 0) {
             process.stdout.write(json.output.endsWith('\n') ? json.output : `${json.output}\n`);
           }
-          process.exit(0);
+          if (typeof json.stderr === 'string' && json.stderr.length > 0) {
+            process.stderr.write(json.stderr.endsWith('\n') ? json.stderr : `${json.stderr}\n`);
+          }
+          const exitCode = Number.isInteger(json.exitCode) ? json.exitCode : 0;
+          process.exit(exitCode);
         } else {
           const errText =
             typeof json?.error === 'string'
@@ -107,7 +117,7 @@ const req = request(
 );
 
 req.on('timeout', () => {
-  req.destroy(new Error('request timed out after 10s'));
+  req.destroy(new Error(`request timed out after ${Math.round(RPC_TIMEOUT_MS / 1000)}s`));
 });
 
 req.on('error', (err) => {

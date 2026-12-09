@@ -92,7 +92,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   String? _highlightedTurnId;
   Timer? _highlightClearTimer;
   Timer? _inChatSearchDebounceTimer;
-  String? _centerAnchorTurnId;
   DateTime? _lastBackPressedAt;
 
   late final AnimationController _drawerCtrl;
@@ -122,11 +121,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   double _lastMaxScrollExtent = 0.0;
   double _lastListTopPad = 0.0;
   double _upwardScrollAccum = 0.0;
-  final Map<
-      String,
-      ({double pixels, bool scrolledAway, int prependedCount, String? anchorTurnId})>
-      _savedScrollOffsetBySession = <String,
-          ({double pixels, bool scrolledAway, int prependedCount, String? anchorTurnId})>{};
+  String? _lastAnchoredSessionKey;
   final Set<String> _animatedTurnIds = <String>{};
 
   void _syncDrawerBackState() {
@@ -163,6 +158,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      final initialSnap = ref.read(appProvider);
+      if (initialSnap.activeSessionId != null && initialSnap.turns.isNotEmpty) {
+        _lastAnchoredSessionKey =
+            '${initialSnap.activeHostId}::${initialSnap.activeSessionId}';
+        _performScrollToBottom(animated: false);
+      }
       if (!widget.isSplashCovered) {
         _schedulePhoneDrawerPrewarm();
       }
@@ -507,20 +508,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   void _performScrollToBottom({required bool animated, int durationMs = 220}) {
-    if (!mounted || !_scrollCtrl.hasClients || _scrollCtrl.positions.length != 1) return;
-    final pos = _scrollCtrl.position;
-    final target = pos.maxScrollExtent;
-    final gap = (target - pos.pixels).abs();
-    if (gap < 1.5) {
-      if (mounted && !_userScrolledAway) {
-        _syncStickToBottomLock();
-        if (ref.read(appProvider).isStreaming) {
-          _armStreamBottomPin(settleWindowMs: 260);
-        }
-      }
-      return;
-    }
-
+    if (!mounted) return;
     final gen = ++_programmaticScrollGen;
     void finishPinIfAtBottom() {
       if (!mounted || _userScrolledAway) return;
@@ -530,33 +518,69 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     }
 
-    void reanchorInitial(int remaining) {
+    bool isLastTurnMounted() {
+      final turns = ref.read(appProvider).turns;
+      if (turns.isEmpty) return true;
+      final last = turns.last;
+      final ctx = (_turnItemKeys[last.stableKey] ?? _turnItemKeys[last.turnId])?.currentContext;
+      return ctx != null && ctx.mounted;
+    }
+
+    void reanchorInitial(int remaining, {int settledPasses = 0}) {
       if (remaining <= 0) {
         finishPinIfAtBottom();
         return;
       }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted ||
-            !_scrollCtrl.hasClients ||
-            _scrollCtrl.positions.length != 1 ||
             _userScrolledAway ||
+            _userDraggingList ||
             _programmaticScrollGen != gen) {
           if (_programmaticScrollGen == gen) _isProgrammaticScroll = false;
           return;
         }
+        if (!_scrollCtrl.hasClients || _scrollCtrl.positions.length != 1) {
+          reanchorInitial(remaining - 1, settledPasses: 0);
+          return;
+        }
         final nextTarget = _scrollCtrl.position.maxScrollExtent;
-        if ((nextTarget - _scrollCtrl.position.pixels).abs() > 2.0) {
+        final gapNow = (nextTarget - _scrollCtrl.position.pixels).abs();
+        if (gapNow > 1.0) {
           _isProgrammaticScroll = true;
           try {
             _scrollCtrl.jumpTo(nextTarget);
           } finally {
             if (_programmaticScrollGen == gen) _isProgrammaticScroll = false;
           }
-          reanchorInitial(remaining - 1);
-        } else {
-          finishPinIfAtBottom();
+          reanchorInitial(remaining - 1, settledPasses: 0);
+          return;
         }
+        if (!isLastTurnMounted() && nextTarget > 0.0) {
+          reanchorInitial(remaining - 1, settledPasses: 0);
+          return;
+        }
+        if (settledPasses < 1) {
+          reanchorInitial(remaining - 1, settledPasses: settledPasses + 1);
+          return;
+        }
+        finishPinIfAtBottom();
       });
+    }
+
+    if (!_scrollCtrl.hasClients || _scrollCtrl.positions.length != 1) {
+      if (!animated) {
+        reanchorInitial(18);
+      }
+      return;
+    }
+    final pos = _scrollCtrl.position;
+    final target = pos.maxScrollExtent;
+    final gap = (target - pos.pixels).abs();
+    if (animated && gap < 1.5) {
+      if (mounted && !_userScrolledAway) {
+        finishPinIfAtBottom();
+      }
+      return;
     }
 
     if (animated && gap > 12.0 && !GrassBagMotion.reduceMotion(context)) {
@@ -574,18 +598,21 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             }
           });
     } else {
-      _isProgrammaticScroll = true;
-      try {
-        _scrollCtrl.jumpTo(target);
-      } finally {
-        if (_programmaticScrollGen == gen) {
-          _isProgrammaticScroll = false;
+      if (gap >= 0.5) {
+        _isProgrammaticScroll = true;
+        try {
+          _scrollCtrl.jumpTo(target);
+        } finally {
+          if (_programmaticScrollGen == gen) {
+            _isProgrammaticScroll = false;
+          }
         }
       }
       if (!animated) {
-        // Initial history open only: absorb 2 post-frame lazy sliver layouts cleanly, then arm pin!
+        // Multi-pass convergence across lazy SliverList layouts so 30-50 turn conversations
+        // always land cleanly at the true bottom instead of stopping at an early height estimate!
         finishPinIfAtBottom();
-        reanchorInitial(2);
+        reanchorInitial(18);
       } else {
         finishPinIfAtBottom();
       }
@@ -616,9 +643,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       // reading anchor stays invariant to the sub-pixel (zero ~130px jump!).
       final topPadShift = prevPrepended == 0 ? _lastListTopPad : 0.0;
       final nextPrepended = prevPrepended + added;
-      _centerAnchorTurnId = (nextPrepended >= 0 && nextPrepended < afterState.turns.length)
-          ? afterState.turns[nextPrepended].turnId
-          : null;
       _prependedOlderCountNotifier.value = nextPrepended;
       if (topPadShift > 0.0 && prevPixels != null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -785,8 +809,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     for (final step in turn.steps) {
       if (step is ReasoningStep &&
           step.role != 'prose' &&
-          (step.text.toLowerCase().contains(q) ||
-              (step.translatedText?.toLowerCase().contains(q) ?? false))) {
+          step.text.toLowerCase().contains(q)) {
         if (!snap.expandedStepIds.contains(step.id)) {
           ctrl.toggleStepExpanded(step.id);
         }
@@ -802,35 +825,58 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
   }
 
+  double _computeReadableTurnTopGlobalY() {
+    double stageTopGlobal = 0.0;
+    final stageRo = _chatStageKey.currentContext?.findRenderObject();
+    if (stageRo is RenderBox && stageRo.hasSize && stageRo.attached) {
+      stageTopGlobal = stageRo.localToGlobal(Offset.zero).dy;
+    }
+    final topPad = MediaQuery.viewPaddingOf(context).top;
+    final bannerH = _topBannerStackHeight.value;
+    final clearance = topPad + 88.0 + (bannerH > 0.5 ? bannerH + 14.0 : 0.0);
+    return stageTopGlobal + clearance;
+  }
+
   void _scrollMountedTurnContext(BuildContext turnCtx, {double? relativeTurnOffset}) {
     final screenH = MediaQuery.sizeOf(context).height;
-    final safeTopClearance = MediaQuery.viewPaddingOf(context).top +
-        76.0 +
-        _topBannerStackHeight.value +
-        (_inChatSearchOpen ? 18.0 : 0.0);
-    if (relativeTurnOffset != null && _scrollCtrl.hasClients && _scrollCtrl.positions.length == 1) {
+    final readableTopY = _computeReadableTurnTopGlobalY();
+    if (_scrollCtrl.hasClients && _scrollCtrl.positions.length == 1) {
       final ro = turnCtx.findRenderObject();
-      if (ro is RenderBox && ro.hasSize && ro.attached && ro.size.height > screenH * 0.45) {
+      if (ro is RenderBox && ro.hasSize && ro.attached) {
         final pos = _scrollCtrl.position;
         final boxTopGlobal = ro.localToGlobal(Offset.zero).dy;
-        final desiredGlobalY = math.max(screenH * 0.28, safeTopClearance + 24.0);
-        final hitGlobalY = boxTopGlobal + ro.size.height * relativeTurnOffset.clamp(0.0, 1.0);
-        final targetPixels =
-            (pos.pixels + (hitGlobalY - desiredGlobalY)).clamp(pos.minScrollExtent, pos.maxScrollExtent);
-        if ((targetPixels - pos.pixels).abs() > 4.0) {
-          unawaited(
-            _scrollCtrl.animateTo(
-              targetPixels,
-              duration: GrassBagMotion.duration(context, const Duration(milliseconds: 240)),
-              curve: Curves.easeOutCubic,
-            ),
-          );
+        final double targetPixels;
+        if (relativeTurnOffset != null && ro.size.height > screenH * 0.45) {
+          final desiredGlobalY = math.max(screenH * 0.28, readableTopY + 16.0);
+          final hitGlobalY = boxTopGlobal + ro.size.height * relativeTurnOffset.clamp(0.0, 1.0);
+          targetPixels =
+              (pos.pixels + (hitGlobalY - desiredGlobalY)).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+        } else {
+          // Align the turn's TOP edge directly below floating Liquid Glass header + active banners
+          // + scroll-edge mist (never use `Scrollable.ensureVisible(alignment: ...)` which offsets
+          // by `(viewportH - turnH) * alignment` and pushes tall messages above the top bar!).
+          targetPixels =
+              (pos.pixels + (boxTopGlobal - readableTopY)).clamp(pos.minScrollExtent, pos.maxScrollExtent);
         }
+        if ((targetPixels - pos.pixels).abs() > 2.0) {
+          if (GrassBagMotion.reduceMotion(context)) {
+            _scrollCtrl.jumpTo(targetPixels);
+          } else {
+            unawaited(
+              _scrollCtrl.animateTo(
+                targetPixels,
+                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 240)),
+                curve: Curves.easeOutCubic,
+              ),
+            );
+          }
+        }
+        _refreshScrollToBottomVisibility();
         return;
       }
     }
     final targetAlign = screenH > 0
-        ? math.max(0.16, (safeTopClearance / screenH).clamp(0.16, 0.36))
+        ? math.max(0.16, ((readableTopY) / screenH).clamp(0.16, 0.36))
         : 0.16;
     unawaited(
       Scrollable.ensureVisible(
@@ -1001,7 +1047,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final turns = ref.read(appProvider).turns;
     if (turns.isEmpty) return;
     final screenH = MediaQuery.sizeOf(context).height;
-    final probeY = _lastListTopPad + 88.0;
+    final readableTopY = _computeReadableTurnTopGlobalY();
+    final probeY = readableTopY + 42.0;
 
     int? currentIdx;
     double? currentTopY;
@@ -1040,7 +1087,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final resolvedIdx = currentIdx ?? fallbackIdx;
 
     if (delta < 0) {
-      if (currentTopY != null && currentTopY < _lastListTopPad - 72.0) {
+      if (currentTopY != null && currentTopY < readableTopY - 12.0) {
         GrassBagHaptics.selection();
         _jumpToTurnById(turns[resolvedIdx].turnId);
         return;
@@ -1570,10 +1617,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _scrollCtrl.cancelMomentumAndHold();
     _userScrolledAway = false;
     _upwardScrollAccum = 0.0;
-    final s = ref.read(appProvider);
-    if (s.activeSessionId != null) {
-      _savedScrollOffsetBySession.remove('${s.activeHostId}::${s.activeSessionId}');
-    }
     if (_showScrollToBottomNotifier.value) {
       _showScrollToBottomNotifier.value = false;
     }
@@ -1598,44 +1641,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (shouldShowBtn != _showScrollToBottomNotifier.value) {
       _showScrollToBottomNotifier.value = shouldShowBtn;
     }
-  }
-
-  void _scheduleRestoreScrollOffset(double targetPixels) {
-    final gen = ++_programmaticScrollGen;
-    void applyPass(int remaining) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted ||
-            !_scrollCtrl.hasClients ||
-            _scrollCtrl.positions.length != 1 ||
-            _programmaticScrollGen != gen) {
-          return;
-        }
-        final pos = _scrollCtrl.position;
-        final clamped = targetPixels.clamp(pos.minScrollExtent, pos.maxScrollExtent);
-        if ((clamped - pos.pixels).abs() > 1.5) {
-          _isProgrammaticScroll = true;
-          try {
-            _scrollCtrl.jumpTo(clamped);
-          } finally {
-            if (_programmaticScrollGen == gen) _isProgrammaticScroll = false;
-          }
-        }
-        final dist = (pos.maxScrollExtent - pos.pixels).clamp(0.0, double.infinity);
-        _userScrolledAway = dist > 24.0;
-        _scrollCtrl.allowImeAnchor = !_userScrolledAway;
-        if (_userScrolledAway && ref.read(appProvider).isStreaming && !_hasNewBelowNotifier.value) {
-          _hasNewBelowNotifier.value = true;
-        }
-        _refreshScrollToBottomVisibility();
-        if (remaining > 1 &&
-            (targetPixels > pos.maxScrollExtent + 4.0 ||
-                targetPixels < pos.minScrollExtent - 4.0)) {
-          applyPass(remaining - 1);
-        }
-      });
-    }
-
-    applyPass(3);
   }
 
   void _onEmptySuggestionTap(String prompt) {
@@ -2271,7 +2276,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       _upwardScrollAccum = 0.0;
       _animatedTurnIds.clear();
       _turnItemKeys.clear();
-      _centerAnchorTurnId = null;
       _userScrolledAway = false;
       _userDraggingList = false;
       _scrollCtrl.allowImeAnchor = true;
@@ -2293,50 +2297,27 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     }
 
-    // Remember per-session reading scroll offset before switching away AND immediately
-    // clear stale floating scroll-to-bottom pills so they never float over loading/error stages!
-    // Uses explicit `_centerAnchorTurnId` (updated synchronously in `_handleLoadOlderTurns`)
-    // so saved reading positions ALWAYS survive `loadOlderTurns()` without anchor drift!
-    ref.listen<(String, String?, String?)>(
-      appProvider.select((s) {
-        final fallbackAnchorId = s.turns.isNotEmpty ? s.turns.first.turnId : null;
-        return (s.activeHostId, s.activeSessionId, fallbackAnchorId);
-      }),
+    // Clear stale floating scroll-to-bottom pills & reset session scroll state on session switch
+    // so returning to any conversation always lands cleanly at the latest message at the bottom!
+    ref.listen<(String, String?)>(
+      appProvider.select((s) => (s.activeHostId, s.activeSessionId)),
       (prev, next) {
         if (prev != null && (prev.$1 != next.$1 || prev.$2 != next.$2)) {
-          if (prev.$2 != null && _scrollCtrl.hasClients && _scrollCtrl.positions.length == 1) {
-            final pos = _scrollCtrl.position;
-            final dist = (pos.maxScrollExtent - pos.pixels).clamp(0.0, double.infinity);
-            final key = '${prev.$1}::${prev.$2}';
-            if (_userScrolledAway && dist > 36.0) {
-              if (_savedScrollOffsetBySession.length >= 30 &&
-                  !_savedScrollOffsetBySession.containsKey(key)) {
-                _savedScrollOffsetBySession.remove(_savedScrollOffsetBySession.keys.first);
-              }
-              final prepended = _prependedOlderCountNotifier.value;
-              _savedScrollOffsetBySession[key] = (
-                pixels: pos.pixels,
-                scrolledAway: true,
-                prependedCount: prepended,
-                anchorTurnId: _centerAnchorTurnId ?? prev.$3,
-              );
-            } else {
-              _savedScrollOffsetBySession.remove(key);
-            }
-          }
           final isPendingPromotion = prev.$1 == next.$1 &&
               ((prev.$2 == null && next.$2 != null && next.$2!.startsWith('pending-session-')) ||
                   (prev.$2 != null &&
                       prev.$2!.startsWith('pending-session-') &&
                       next.$2 != null &&
                       !next.$2!.startsWith('pending-session-')));
+          if (!isPendingPromotion) {
+            _lastAnchoredSessionKey = null;
+          }
           if (!isPendingPromotion && _editingContextNotifier.value != null) {
             _editingContextNotifier.value = null;
           }
           if (!isPendingPromotion && _inChatSearchOpen) {
             _closeInChatSearch();
           }
-          _centerAnchorTurnId = null;
           if (_showScrollToBottomNotifier.value) {
             _showScrollToBottomNotifier.value = false;
           }
@@ -2354,6 +2335,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     // ChatComposerDock is the single owner of `_composerCtrl` draft sync (never clear saved drafts here!).
     ref.listen<int>(appProvider.select((s) => s.newChatSignal), (prev, next) {
       if (prev != null && next != prev) {
+        _lastAnchoredSessionKey = null;
         resetScrollAnchoring();
         if (_plusOpenNotifier.value) _plusOpenNotifier.value = false;
         if (_editingContextNotifier.value != null) _editingContextNotifier.value = null;
@@ -2372,7 +2354,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     // React to active host switch -> purge cross-host turn/image caches & reset scroll state!
     ref.listen<String>(appProvider.select((s) => s.activeHostId), (prev, next) {
       if (prev != null && prev != next) {
-        _savedScrollOffsetBySession.clear();
+        _lastAnchoredSessionKey = null;
         resetScrollAnchoring();
         clearTurnProcessCaches();
         if (_plusOpenNotifier.value) _plusOpenNotifier.value = false;
@@ -2380,18 +2362,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     });
 
-    // Clear stale saved scroll anchors when reconnecting so freshly fetched pages never corrupt prependedCount.
-    ref.listen<ConnectionPhase>(appProvider.select((s) => s.connectionPhase), (prev, next) {
-      if (prev != null &&
-          prev != ConnectionPhase.connected &&
-          next == ConnectionPhase.connected) {
-        _savedScrollOffsetBySession.clear();
-      }
-    });
-
-    // Switching to another historical session -> restore saved reading spot if previously
-    // scrolled up AND the anchor turn matches (guards against cache eviction / reconnect shifts),
-    // otherwise silently anchor at the latest message via instant jumpTo.
     ref.listen<int>(appProvider.select((s) => s.openJobsSignal), (prev, next) {
       if (prev != null && next != prev && mounted) {
         if (_drawerCtrl.value > 0.01) {
@@ -2403,18 +2373,25 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     });
 
+    // Entering or returning to any conversation always lands at the very bottom (latest messages)
+    // unless `branchAnchorIdx` explicitly pins a newly switched branch variant turn.
     ref.listen<int>(appProvider.select((s) => s.sessionJumpSignal), (prev, next) {
       if (prev != null && next != prev) {
-        resetScrollAnchoring();
         final s = ref.read(appProvider);
         final key = s.activeSessionId == null ? null : '${s.activeHostId}::${s.activeSessionId}';
+        final isNewSessionOpen = key != _lastAnchoredSessionKey;
+        if (!isNewSessionOpen && (_userScrolledAway || _userDraggingList)) {
+          // User already began manually scrolling while authoritative turns hydrated in background.
+          return;
+        }
+        if (isNewSessionOpen) {
+          resetScrollAnchoring();
+          _lastAnchoredSessionKey = key;
+        }
         final branchAnchorIdx = s.turns.isNotEmpty
             ? ref.read(appProvider.notifier).consumePendingBranchAnchorTurnIndex()
             : null;
         if (branchAnchorIdx != null && s.turns.isNotEmpty) {
-          if (key != null) {
-            _savedScrollOffsetBySession.remove(key);
-          }
           final clampedIdx = branchAnchorIdx.clamp(0, s.turns.length - 1);
           final targetTurnId = s.turns[clampedIdx].turnId;
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2423,27 +2400,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           });
           return;
         }
-        final saved = key == null ? null : _savedScrollOffsetBySession[key];
-        final anchorMatches = saved != null &&
-            saved.scrolledAway &&
-            (saved.anchorTurnId == null ||
-                (saved.prependedCount >= 0 &&
-                    saved.prependedCount < s.turns.length &&
-                    s.turns[saved.prependedCount].turnId == saved.anchorTurnId));
-        if (anchorMatches) {
-          _userScrolledAway = true;
-          _scrollCtrl.allowImeAnchor = false;
-          if (saved.prependedCount > 0) {
-            _centerAnchorTurnId = saved.anchorTurnId;
-            _prependedOlderCountNotifier.value = saved.prependedCount;
-          }
-          _scheduleRestoreScrollOffset(saved.pixels);
-        } else {
-          if (key != null && saved != null) {
-            _savedScrollOffsetBySession.remove(key);
-          }
-          _scheduleScrollToBottom(animated: false, settle: false);
-        }
+        _scheduleScrollToBottom(animated: false, settle: false);
       }
     });
 
@@ -2454,10 +2411,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         _scrollCtrl.cancelMomentumAndHold();
         _userScrolledAway = false;
         _upwardScrollAccum = 0.0;
-        final s = ref.read(appProvider);
-        if (s.activeSessionId != null) {
-          _savedScrollOffsetBySession.remove('${s.activeHostId}::${s.activeSessionId}');
-        }
         if (_showScrollToBottomNotifier.value) {
           _showScrollToBottomNotifier.value = false;
         }
@@ -2677,7 +2630,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         !showRemoteBasicBanner &&
         !showLocalAndroidBanner &&
         !showLocalDesktopErrorBanner;
-    final baseListTopPad = topPad + 76.0;
+    final baseListTopPad = topPad + 84.0;
     final currentBannerH = _topBannerStackHeight.value;
     _lastListTopPad = baseListTopPad + (currentBannerH > 0.5 ? currentBannerH + 12.0 : 0.0);
 
@@ -2754,10 +2707,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               onQuoteExcerpt: _quoteIntoComposer,
               onQuoteRichExcerpt: _quoteRichIntoComposer,
               onEditTurn: _startEditingTurn,
+              onScrollTurnToTop: (turnId) => _jumpToTurnById(turnId, highlight: false),
               onTypingActiveChanged: _handleTypingActiveChanged,
               editingContextListenable: _editingContextNotifier,
               turnItemKeys: _turnItemKeys,
               highlightedTurnId: _highlightedTurnId,
+              isSplashCovered: widget.isSplashCovered,
             ),
               ),
             ),
@@ -2957,18 +2912,22 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                               MediaQuery.textScalerOf(pillCtx)
                                                   .clamp(maxScaleFactor: 1.15);
                                           final pillContent = AnimatedSize(
-                                            duration: GrassBagMotion.duration(
-                                              context,
-                                              const Duration(milliseconds: 220),
-                                              reduced: const Duration(milliseconds: 1),
-                                            ),
+                                            duration: widget.isSplashCovered
+                                                ? Duration.zero
+                                                : GrassBagMotion.duration(
+                                                    context,
+                                                    const Duration(milliseconds: 220),
+                                                    reduced: const Duration(milliseconds: 1),
+                                                  ),
                                             curve: Curves.easeOutCubic,
                                             alignment: Alignment.center,
                                             child: AnimatedSwitcher(
-                                              duration: GrassBagMotion.duration(
-                                                context,
-                                                const Duration(milliseconds: 200),
-                                              ),
+                                              duration: widget.isSplashCovered
+                                                  ? Duration.zero
+                                                  : GrassBagMotion.duration(
+                                                      context,
+                                                      const Duration(milliseconds: 200),
+                                                    ),
                                               switchInCurve:
                                                   GrassBagMotion.nonOverlappingInCurve,
                                               switchOutCurve:
@@ -5413,10 +5372,12 @@ class _ChatCanvasArea extends ConsumerWidget {
     required this.onQuoteExcerpt,
     this.onQuoteRichExcerpt,
     required this.onEditTurn,
+    this.onScrollTurnToTop,
     this.onTypingActiveChanged,
     this.editingContextListenable,
     required this.turnItemKeys,
     this.highlightedTurnId,
+    this.isSplashCovered = false,
   });
 
   static const ValueKey<String> _centerSliverKey = ValueKey<String>('chat-center-sliver');
@@ -5451,10 +5412,12 @@ class _ChatCanvasArea extends ConsumerWidget {
   final ValueChanged<String> onQuoteExcerpt;
   final void Function(String text, {String? sourceLabel, String? turnId})? onQuoteRichExcerpt;
   final ValueChanged<NormalizedTurn> onEditTurn;
+  final ValueChanged<String>? onScrollTurnToTop;
   final ValueChanged<bool>? onTypingActiveChanged;
   final ValueListenable<EditingMessageContext?>? editingContextListenable;
   final Map<String, GlobalKey> turnItemKeys;
   final String? highlightedTurnId;
+  final bool isSplashCovered;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -5561,6 +5524,9 @@ class _ChatCanvasArea extends ConsumerWidget {
           onQuoteExcerpt: onQuoteExcerpt,
           onQuoteRichExcerpt: onQuoteRichExcerpt,
           onEditTurn: onEditTurn,
+          onScrollToTurnTop: turn != null && onScrollTurnToTop != null
+              ? () => onScrollTurnToTop!(turn.turnId)
+              : null,
           onTypingActiveChanged: onTypingActiveChanged,
           onOpenModelSettings: onOpenModelSettings,
           onOpenHostSettings: onOpenHostSettings,
@@ -5582,6 +5548,7 @@ class _ChatCanvasArea extends ConsumerWidget {
         if (showActiveList)
           _ActiveChatStageReveal(
             sessionGen: slice.sessionRenderGen,
+            skipInitialAnimation: true,
             child: Listener(
             onPointerSignal: (event) {
               // Ignore horizontal / diagonal trackpad scrolls over wide code blocks & tables!
@@ -5782,8 +5749,12 @@ class _ChatCanvasArea extends ConsumerWidget {
           ),
           ),
         AnimatedSwitcher(
-          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 210)),
-          reverseDuration: GrassBagMotion.duration(context, const Duration(milliseconds: 110)),
+          duration: isSplashCovered
+              ? Duration.zero
+              : GrassBagMotion.duration(context, const Duration(milliseconds: 210)),
+          reverseDuration: isSplashCovered
+              ? Duration.zero
+              : GrassBagMotion.duration(context, const Duration(milliseconds: 110)),
           switchInCurve: GrassBagMotion.nonOverlappingInCurve,
           switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
           layoutBuilder: (currentChild, previousChildren) => Stack(
@@ -6003,6 +5974,7 @@ class _TurnListItem extends ConsumerWidget {
     required this.onQuoteExcerpt,
     this.onQuoteRichExcerpt,
     required this.onEditTurn,
+    this.onScrollToTurnTop,
     this.onTypingActiveChanged,
     required this.onOpenModelSettings,
     required this.onOpenHostSettings,
@@ -6020,6 +5992,7 @@ class _TurnListItem extends ConsumerWidget {
   final ValueChanged<String> onQuoteExcerpt;
   final void Function(String text, {String? sourceLabel, String? turnId})? onQuoteRichExcerpt;
   final ValueChanged<NormalizedTurn> onEditTurn;
+  final VoidCallback? onScrollToTurnTop;
   final ValueChanged<bool>? onTypingActiveChanged;
   final VoidCallback onOpenModelSettings;
   final VoidCallback onOpenHostSettings;
@@ -6056,6 +6029,7 @@ class _TurnListItem extends ConsumerWidget {
       onQuoteExcerpt: onQuoteExcerpt,
       onQuoteRichExcerpt: onQuoteRichExcerpt,
       onEditTurn: onEditTurn,
+      onScrollToTurnTop: onScrollToTurnTop,
       onTypingActiveChanged: onTypingActiveChanged,
       onOpenModelSettings: onOpenModelSettings,
       onOpenHostSettings: onOpenHostSettings,
@@ -6150,8 +6124,7 @@ class _KeyboardAwareEmptyStage extends StatefulWidget {
 
 class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
   final ScrollController _emptyScrollCtrl = ScrollController();
-  double _heroHeight = 224.0;
-  double _deckHeight = 258.0;
+  double _heroHeight = 228.0;
   ValueListenable<double>? _openListen;
   bool _wasKeyboardOpening = false;
 
@@ -6197,13 +6170,14 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
   }
 
   void _onHeroHeightChanged(double h) {
-    if (!mounted || (h - _heroHeight).abs() <= 1.0) return;
-    setState(() => _heroHeight = h);
-  }
-
-  void _onDeckHeightChanged(double h) {
-    if (!mounted || (h - _deckHeight).abs() <= 1.0) return;
-    setState(() => _deckHeight = h);
+    if (!mounted || (h - _heroHeight).abs() <= 0.5) return;
+    _heroHeight = h;
+    // At rest (`openProgress == 0.0`), `_RenderEmptyStagePositioner` computes `closedTop`
+    // synchronously from the laid-out child height on Frame 0 (zero post-frame bounce!);
+    // only trigger a rebuild if the keyboard is actively open/animating!
+    if ((_openListen?.value ?? 0.0) > 0.001) {
+      setState(() {});
+    }
   }
 
   @override
@@ -6216,7 +6190,6 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
             ? ((MediaQuery.viewInsetsOf(context).bottom - 12.0) / 140.0).clamp(0.0, 1.0)
             : 0.0,
         onHeroHeightChanged: _onHeroHeightChanged,
-        onDeckHeightChanged: _onDeckHeightChanged,
         onSuggestionTap: widget.onSuggestionTap,
         onPrefillSuggestion: widget.onPrefillSuggestion,
         onOpenModelSettings: widget.onOpenModelSettings,
@@ -6226,7 +6199,7 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
     );
 
     // Listen ONLY to composerHeight, openProgress, and settled knownKeyboardHeight
-    // (NOT raw 120Hz insetNotifier!) so empty-state IME flight runs purely on GPU Transform.translate
+    // (NOT raw 120Hz insetNotifier!) so empty-state IME flight runs smoothly
     // with ZERO SingleChildScrollView padding/height relayouts per frame!
     final listenable = ime == null
         ? widget.composerHeightNotifier
@@ -6247,9 +6220,6 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
         final knownKbHeight = ime?.knownKeyboardHeightNotifier.value ?? 300.0;
 
         final closedBottomReserve = widget.baseComposerBottom + compH + 18.0;
-
-        // Always anchor `openTop` to the settled/peak keyboard height so `openTop` stays
-        // rock-steady across every frame of the spring (ZERO mid-flight dip or wobble!).
         final openBottomReserve =
             math.max(widget.baseComposerBottom, knownKbHeight + 8.0) + compH + 18.0;
 
@@ -6258,29 +6228,14 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
             : widget.topPad;
         final screenH = widget.screenH;
         final closedVisibleH = (screenH - effectiveTopPad - closedBottomReserve)
-            .clamp(120.0, math.max(120.0, screenH));
+            .clamp(120.0, math.max(120.0, screenH))
+            .toDouble();
         final openVisibleH = (screenH - effectiveTopPad - openBottomReserve)
-            .clamp(100.0, math.max(100.0, screenH));
+            .clamp(100.0, math.max(100.0, screenH))
+            .toDouble();
 
-        final totalRestingH = _heroHeight + _deckHeight;
-        final heroOpenVisualH = _heroHeight;
-        // Slight optical upward balance (0.44 / 0.42) feels crisper than raw 0.50 on mobile.
-        final closedTop = math.max(4.0, (closedVisibleH - totalRestingH) * 0.44);
-        final openTop = math.max(4.0, (openVisibleH - heroOpenVisualH) * 0.42);
-
-        // Single monotonic curve — hero ALWAYS glides smoothly in one direction, NEVER down-then-up!
-        final heroY = closedTop + (openTop - closedTop) * openProgress;
-
-        // Keep SingleChildScrollView padding & stageH CONSTANT during flight (0.01..0.99),
-        // switching cleanly only when settled open vs closed -> 0 layout thrash at 120Hz!
         final isSettledOpen = openProgress >= 0.99;
         final scrollBottomPad = isSettledOpen ? openBottomReserve : closedBottomReserve;
-        final settledContentH =
-            isSettledOpen ? (openTop + heroOpenVisualH) : (closedTop + totalRestingH);
-        final settledVisibleH = isSettledOpen ? openVisibleH : closedVisibleH;
-        final stageH = screenH > 0
-            ? math.max(settledContentH, (settledVisibleH - 8.0).clamp(0.0, screenH))
-            : settledContentH;
 
         return NotificationListener<ScrollNotification>(
           onNotification: (n) {
@@ -6310,24 +6265,148 @@ class _KeyboardAwareEmptyStageState extends State<_KeyboardAwareEmptyStage> {
                 20,
                 scrollBottomPad,
               ),
-              child: SizedBox(
-                height: stageH,
-                width: double.infinity,
-                child: OverflowBox(
-                  alignment: Alignment.topCenter,
-                  minHeight: 0.0,
-                  maxHeight: double.infinity,
-                  child: Transform.translate(
-                    offset: Offset(0, heroY),
-                    child: cachedEmptyChild,
-                  ),
-                ),
+              child: _EmptyStagePositioner(
+                screenH: screenH,
+                closedVisibleH: closedVisibleH,
+                openVisibleH: openVisibleH,
+                openProgress: openProgress,
+                heroHeight: _heroHeight,
+                child: cachedEmptyChild,
               ),
             ),
           ),
         );
       },
     );
+  }
+}
+
+/// Single-pass synchronous empty-stage positioner: computes exact `closedTop` from the laid-out
+/// child height on Frame 0 (eliminating post-frame `setState` vertical jumps on startup!), while
+/// preserving strictly monotonic `lerp(closedTop, openTop, openProgress)` during IME motion.
+class _EmptyStagePositioner extends SingleChildRenderObjectWidget {
+  const _EmptyStagePositioner({
+    required this.screenH,
+    required this.closedVisibleH,
+    required this.openVisibleH,
+    required this.openProgress,
+    required this.heroHeight,
+    super.child,
+  });
+
+  final double screenH;
+  final double closedVisibleH;
+  final double openVisibleH;
+  final double openProgress;
+  final double heroHeight;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderEmptyStagePositioner(
+        screenH: screenH,
+        closedVisibleH: closedVisibleH,
+        openVisibleH: openVisibleH,
+        openProgress: openProgress,
+        heroHeight: heroHeight,
+      );
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderEmptyStagePositioner renderObject,
+  ) {
+    renderObject
+      ..screenH = screenH
+      ..closedVisibleH = closedVisibleH
+      ..openVisibleH = openVisibleH
+      ..openProgress = openProgress
+      ..heroHeight = heroHeight;
+  }
+}
+
+class _RenderEmptyStagePositioner extends RenderShiftedBox {
+  _RenderEmptyStagePositioner({
+    required double screenH,
+    required double closedVisibleH,
+    required double openVisibleH,
+    required double openProgress,
+    required double heroHeight,
+  })  : _screenH = screenH,
+        _closedVisibleH = closedVisibleH,
+        _openVisibleH = openVisibleH,
+        _openProgress = openProgress,
+        _heroHeight = heroHeight,
+        super(null);
+
+  double _screenH;
+  set screenH(double v) {
+    if ((_screenH - v).abs() <= 0.01) return;
+    _screenH = v;
+    markNeedsLayout();
+  }
+
+  double _closedVisibleH;
+  set closedVisibleH(double v) {
+    if ((_closedVisibleH - v).abs() <= 0.01) return;
+    _closedVisibleH = v;
+    markNeedsLayout();
+  }
+
+  double _openVisibleH;
+  set openVisibleH(double v) {
+    if ((_openVisibleH - v).abs() <= 0.01) return;
+    _openVisibleH = v;
+    markNeedsLayout();
+  }
+
+  double _openProgress;
+  set openProgress(double v) {
+    if ((_openProgress - v).abs() <= 0.0001) return;
+    _openProgress = v;
+    markNeedsLayout();
+  }
+
+  double _heroHeight;
+  set heroHeight(double v) {
+    if ((_heroHeight - v).abs() <= 0.01) return;
+    _heroHeight = v;
+    if (_openProgress > 0.0001) {
+      markNeedsLayout();
+    }
+  }
+
+  @override
+  void performLayout() {
+    final c = child;
+    if (c == null) {
+      size = constraints.smallest;
+      return;
+    }
+    c.layout(
+      BoxConstraints(
+        minWidth: constraints.maxWidth,
+        maxWidth: constraints.maxWidth,
+        minHeight: 0.0,
+        maxHeight: double.infinity,
+      ),
+      parentUsesSize: true,
+    );
+    final totalRestingH = c.size.height;
+    final heroOpenVisualH = _heroHeight > 1.0 ? _heroHeight : math.min(totalRestingH, 228.0);
+    final closedTop = math.max(4.0, (_closedVisibleH - totalRestingH) * 0.44);
+    final openTop = math.max(4.0, (_openVisibleH - heroOpenVisualH) * 0.42);
+    final heroY = closedTop + (openTop - closedTop) * _openProgress;
+
+    final isSettledOpen = _openProgress >= 0.99;
+    final settledContentH =
+        isSettledOpen ? (openTop + heroOpenVisualH) : (closedTop + totalRestingH);
+    final settledVisibleH = isSettledOpen ? _openVisibleH : _closedVisibleH;
+    final stageH = _screenH > 0
+        ? math.max(settledContentH, (settledVisibleH - 8.0).clamp(0.0, _screenH))
+        : settledContentH;
+
+    final childParentData = c.parentData! as BoxParentData;
+    childParentData.offset = Offset(0.0, heroY);
+    size = constraints.constrain(Size(constraints.maxWidth, stageH));
   }
 }
 
@@ -6385,10 +6464,12 @@ class _ActiveChatStageReveal extends StatefulWidget {
   const _ActiveChatStageReveal({
     required this.sessionGen,
     required this.child,
+    this.skipInitialAnimation = false,
   });
 
   final int sessionGen;
   final Widget child;
+  final bool skipInitialAnimation;
 
   @override
   State<_ActiveChatStageReveal> createState() => _ActiveChatStageRevealState();
@@ -6406,6 +6487,7 @@ class _ActiveChatStageRevealState extends State<_ActiveChatStageReveal>
     _ctrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 220),
+      value: widget.skipInitialAnimation ? 1.0 : 0.0,
     );
     // Non-overlapping entry interval prevents outgoing empty-state hero from ghosting over
     // the incoming first user bubble during the Empty -> Active transition.
@@ -6421,7 +6503,7 @@ class _ActiveChatStageRevealState extends State<_ActiveChatStageReveal>
     final reduceMotion = GrassBagMotion.reduceMotion(context);
     if (!_didInitialReveal) {
       _didInitialReveal = true;
-      if (reduceMotion) {
+      if (reduceMotion || widget.skipInitialAnimation) {
         _ctrl.value = 1.0;
       } else {
         _ctrl.forward(from: 0.0);

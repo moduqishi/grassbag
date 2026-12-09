@@ -365,13 +365,6 @@ const kDefaultDynamicCordis = <DynamicCordisEntry>[
     description: '挂载 /gbridge/v1 12 大功能域路由与多路复用 WebSocket',
     capabilities: ['chat', 'files', 'terminal', 'sdui', 'web-ticket'],
   ),
-  DynamicCordisEntry(
-    id: 'cordis-cot-zh',
-    name: 'cot-translation',
-    status: 'running',
-    description: '实时将英文思考轨迹翻译为自然中文',
-    capabilities: ['cotTranslation/translate'],
-  ),
 ];
 
 /// Default Schemastery-compatible engine settings schema (replaced live by `GET /gbridge/v1/settings/schema`).

@@ -71,7 +71,8 @@ const Map<SettingsSection, String> kSettingsSearchAliases = {
   SettingsSection.local: '本机 容器 更新 备份 代理 镜像 下载源 mirror 缓存 槽位 分区 ubuntu dsh proot tawcroot backup proxy',
   SettingsSection.appearance:
       '外观 主题 深色 浅色 夜间 液态 玻璃 液态玻璃 折射 色散 磨砂 纯色 光学 配色 dark light glass theme accent liquid frosted solid refraction dispersion',
-  SettingsSection.permissions: '权限 无障碍 受限设置 电池 保活 悬浮窗 存储 sdcard 麦克风 通知 shizuku accessibility battery overlay storage',
+  SettingsSection.permissions:
+      '权限 无障碍 受限设置 电池 保活 悬浮窗 存储 sdcard 麦克风 通知 shizuku adb 无线调试 配对 一键开放权限 accessibility battery overlay storage wireless debugging',
   SettingsSection.phone: '操控 手机 自动化 安全护栏 急停 无障碍 safetygate phone control accessibility',
   SettingsSection.diagnostics: '诊断 日志 报错 告警 接口 模块 源码 log error diagnostics schema sdui',
   SettingsSection.about: '关于 更新 新版本 检查更新 版本号 apk release github changelog update version about',

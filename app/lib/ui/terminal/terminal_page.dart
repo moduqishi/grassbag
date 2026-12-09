@@ -19,6 +19,78 @@ enum _ModLatch { off, once, locked }
 
 enum _TermBackend { remoteWs, androidLocal, simulated }
 
+class _CachedHostTerminalState {
+  _CachedHostTerminalState({
+    required this.tabs,
+    required this.activeIndex,
+    required this.tabLabelSeq,
+  });
+
+  final List<_LocalTermTab> tabs;
+  final int activeIndex;
+  final int tabLabelSeq;
+}
+
+class _TerminalSessionStore {
+  final Map<String, _CachedHostTerminalState> _byHost = <String, _CachedHostTerminalState>{};
+
+  _CachedHostTerminalState? take(String hostId) => _byHost.remove(hostId);
+
+  void save(
+    String hostId, {
+    required List<_LocalTermTab> tabs,
+    required int activeIndex,
+    required int tabLabelSeq,
+  }) {
+    if (hostId.isEmpty || tabs.isEmpty) {
+      _byHost.remove(hostId);
+      return;
+    }
+    _byHost[hostId] = _CachedHostTerminalState(
+      tabs: tabs,
+      activeIndex: activeIndex.clamp(0, tabs.length - 1),
+      tabLabelSeq: tabLabelSeq,
+    );
+  }
+
+  void clearHost(String hostId) {
+    final prev = _byHost.remove(hostId);
+    if (prev == null) return;
+    for (final tab in prev.tabs) {
+      tab.closed = true;
+      tab.disposeResources();
+      if (tab.backend == _TermBackend.androidLocal) {
+        unawaited(GrassBagNativeBridge.instance.closeLocalShell(tab.id));
+      } else if (tab.backend == _TermBackend.remoteWs) {
+        final owner = tab.ownerClient;
+        if (owner != null) {
+          if (tab.wsChannel != null) owner.stream.unsubscribe(tab.wsChannel!);
+          if (tab.remoteTermId != null && tab.remoteTermId!.isNotEmpty) {
+            unawaited(
+              owner
+                  .closeTerminal(tab.remoteTermId!, sessionId: tab.remoteSessionId)
+                  .catchError((_) => const <String, dynamic>{}),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  void disposeAll() {
+    final keys = _byHost.keys.toList(growable: false);
+    for (final k in keys) {
+      clearHost(k);
+    }
+  }
+}
+
+final _terminalSessionStoreProvider = Provider<_TerminalSessionStore>((ref) {
+  final store = _TerminalSessionStore();
+  ref.onDispose(store.disposeAll);
+  return store;
+});
+
 /// Multi-tab interactive Terminal powered by `xterm` with three-tier live execution:
 /// 1. Live `/gbridge/v1` WebSocket PTY (`terminal:<id>`) when bridged to a remote/local DSH host.
 /// 2. Real Android Kotlin `/system/bin/sh` process (`GrassBagNativeBridge.startLocalShell`) on Android.
@@ -55,7 +127,11 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       (defaultTargetPlatform != TargetPlatform.android &&
           defaultTargetPlatform != TargetPlatform.iOS);
   double _fontSize = 12.5;
+  bool? _twoRowExtraKeysOverride;
   final ScrollController _extraKeysScrollCtrl = ScrollController();
+  final ScrollController _extraKeysRow2ScrollCtrl = ScrollController();
+  late final _TerminalSessionStore _sessionStore;
+  bool _forceClosedAllOnExit = false;
   GbridgeClient? _attachedClient;
   String _boundHostId = '';
   StreamSubscription<NativeEvent>? _nativeSub;
@@ -95,6 +171,40 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     ref.read(appProvider.notifier).showToast('已复制终端选区', tone: ToastTone.ok);
   }
 
+  void _insertTerminalSnippetToComposer(
+    _LocalTermTab tab,
+    String snippet, {
+    required bool returnToChat,
+  }) {
+    final formatted = '```text\n$snippet\n```';
+    ref.read(appProvider.notifier).insertComposerQuote(
+          formatted,
+          sourceLabel: '终端 · ${_formatTerminalCwd(tab.cwd)}',
+          showFeedbackToast: !returnToChat,
+        );
+    GrassBagHaptics.selection();
+    if (returnToChat && mounted && Navigator.of(context).canPop()) {
+      Navigator.of(context).popUntil((r) => r.isFirst);
+    }
+  }
+
+  String _extractRecentTerminalOutput(_LocalTermTab tab, List<String> outLines) {
+    final buf = tab.terminal.buffer;
+    final totalLines = buf.lines.length;
+    final start = math.max(0, totalLines - 45);
+    for (var i = start; i < totalLines; i++) {
+      final l = buf.lines[i].getText().trimRight();
+      if (l.isNotEmpty || outLines.isNotEmpty) outLines.add(l);
+    }
+    while (outLines.isNotEmpty && outLines.last.trim().isEmpty) {
+      outLines.removeLast();
+    }
+    if (outLines.length > 36) {
+      outLines.removeRange(0, outLines.length - 36);
+    }
+    return outLines.join('\n').trim();
+  }
+
   void _quoteTerminalToChat() {
     if (_tabs.isEmpty) return;
     final tab = _tabs[_activeIndex];
@@ -106,35 +216,65 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       tab.terminalController.clearSelection();
     }
     if (snippet.isEmpty) {
-      final buf = tab.terminal.buffer;
-      final totalLines = buf.lines.length;
-      final start = math.max(0, totalLines - 45);
-      final lines = <String>[];
-      for (var i = start; i < totalLines; i++) {
-        final l = buf.lines[i].getText().trimRight();
-        if (l.isNotEmpty || lines.isNotEmpty) lines.add(l);
-      }
-      while (lines.isNotEmpty && lines.last.trim().isEmpty) {
-        lines.removeLast();
-      }
-      if (lines.length > 36) {
-        lines.removeRange(0, lines.length - 36);
-      }
-      snippet = lines.join('\n').trim();
+      snippet = _extractRecentTerminalOutput(tab, <String>[]);
     }
     if (snippet.isEmpty) {
       ref.read(appProvider.notifier).showToast('当前终端暂无可引用的输出内容', tone: ToastTone.info);
       return;
     }
-    final formatted = '```text\n$snippet\n```';
-    ref.read(appProvider.notifier).insertComposerQuote(
-          formatted,
-          sourceLabel: '终端 · ${_formatTerminalCwd(tab.cwd)}',
-        );
-    GrassBagHaptics.selection();
-    if (mounted && Navigator.of(context).canPop()) {
-      Navigator.of(context).popUntil((r) => r.isFirst);
+    _insertTerminalSnippetToComposer(tab, snippet, returnToChat: true);
+  }
+
+  void _handleHeaderQuoteTap(Rect? anchorRect) {
+    if (_tabs.isEmpty) return;
+    final tab = _tabs[_activeIndex];
+    if (tab.closed) return;
+    final sel = tab.terminalController.selection;
+    if (sel != null) {
+      final selectedText = tab.terminal.buffer.getText(sel).trim();
+      tab.terminalController.clearSelection();
+      if (selectedText.isNotEmpty) {
+        _insertTerminalSnippetToComposer(tab, selectedText, returnToChat: true);
+        return;
+      }
     }
+    final lines = <String>[];
+    final snippet = _extractRecentTerminalOutput(tab, lines);
+    if (snippet.isEmpty) {
+      ref.read(appProvider.notifier).showToast('当前终端暂无可引用的输出内容', tone: ToastTone.info);
+      return;
+    }
+    if (anchorRect == null) {
+      _insertTerminalSnippetToComposer(tab, snippet, returnToChat: true);
+      return;
+    }
+    final previewLine = lines.lastWhere((l) => l.trim().isNotEmpty, orElse: () => '').trim();
+    final tier = ref.read(appProvider).glassTier;
+    final t = GrassBagTokens.of(context);
+    unawaited(
+      showGrassBagGlassContextMenu(
+        context,
+        tier: tier,
+        targetRect: anchorRect,
+        preferAbove: false,
+        menuWidth: 248.0,
+        headerTitle: '引用最近 ${lines.length} 行终端输出',
+        headerSubtitle: previewLine.isNotEmpty ? previewLine : null,
+        items: [
+          GrassBagContextMenuItem(
+            label: '引用并返回对话',
+            icon: CupertinoIcons.arrow_uturn_left,
+            accentColor: t.primary,
+            onTap: () => _insertTerminalSnippetToComposer(tab, snippet, returnToChat: true),
+          ),
+          GrassBagContextMenuItem(
+            label: '仅插入输入框（留在终端）',
+            icon: CupertinoIcons.quote_bubble,
+            onTap: () => _insertTerminalSnippetToComposer(tab, snippet, returnToChat: false),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _pasteClipboard() async {
@@ -326,6 +466,72 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     final initialTid = widget.initialTerminalId?.trim() ?? '';
     final attachExistingRemote = live != null && initialTid.isNotEmpty;
 
+    final cached = _sessionStore.take(host.id);
+    if (cached != null) {
+      final restorable = <_LocalTermTab>[];
+      final stale = <_LocalTermTab>[];
+      for (final t in cached.tabs) {
+        if (t.closed) continue;
+        // Drop simulated placeholder tabs if host is now live or Android local is ready.
+        if (t.backend == _TermBackend.simulated && (live != null || canUseAndroidLocal)) {
+          stale.add(t);
+        } else {
+          restorable.add(t);
+        }
+      }
+      if (stale.isNotEmpty) {
+        _teardownTabs(stale, closeRemotePty: false);
+      }
+      if (restorable.isNotEmpty) {
+        _tabLabelSeq = math.max(_tabLabelSeq, cached.tabLabelSeq);
+        for (final t in restorable) {
+          t.attachToPage(this);
+          _tabs.add(t);
+          if (t.backend == _TermBackend.androidLocal) {
+            _nativeSub ??= native.events.listen(_onNativeEvent);
+          } else if (t.backend == _TermBackend.remoteWs && live != null) {
+            _ensureWsSubscription(live);
+            if (!t.exited && t.wsChannel != null && t.wsChannel!.isNotEmpty) {
+              t.ownerClient = live;
+              t.disconnected = false;
+              live.stream.subscribe(t.wsChannel!, force: true);
+              if (t.remoteTermId != null && t.remoteTermId!.isNotEmpty) {
+                live.stream.sendTerminalResize(t.remoteTermId!, t.lastCols, t.lastRows);
+              }
+            }
+          }
+        }
+        _activeIndex = cached.activeIndex.clamp(0, _tabs.length - 1);
+        if (attachExistingRemote) {
+          final existingIdx = _tabs.indexWhere((t) => t.remoteTermId == initialTid);
+          if (existingIdx >= 0) {
+            _activeIndex = existingIdx;
+          } else {
+            _ensureWsSubscription(live);
+            final extraTab = _createTab(
+              id: _nextTabId(host.id),
+              hostId: host.id,
+              title: (widget.initialTitle?.trim().isNotEmpty == true)
+                  ? widget.initialTitle!.trim()
+                  : 'shell #${++_tabLabelSeq}',
+              cwd: remoteCwd,
+              backend: _TermBackend.remoteWs,
+              ownerClient: live,
+            );
+            _tabs.add(extraTab);
+            _activeIndex = _tabs.length - 1;
+            _attachExistingRemotePty(
+              extraTab,
+              live,
+              terminalId: initialTid,
+              sessionId: widget.initialSessionId,
+            );
+          }
+        }
+        return;
+      }
+    }
+
     if (attachExistingRemote || (live != null && !canUseAndroidLocal)) {
       _ensureWsSubscription(live);
       final tab = _createTab(
@@ -387,13 +593,57 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     }
   }
 
+  void _stashTabsIntoStore(String hostId, List<_LocalTermTab> tabsToStash) {
+    final keep = <_LocalTermTab>[];
+    final discard = <_LocalTermTab>[];
+    for (final tab in tabsToStash) {
+      final buf = _ptyBuffers.remove(tab.id);
+      if (buf != null && buf.isNotEmpty && !tab.closed) {
+        tab.terminal.write(buf.toString());
+      }
+      if (!tab.closed) {
+        if (tab.backend == _TermBackend.remoteWs && tab.wsChannel != null) {
+          (tab.ownerClient ?? _attachedClient)?.stream.unsubscribe(tab.wsChannel!);
+        }
+        tab.detachFromPage();
+        keep.add(tab);
+      } else {
+        discard.add(tab);
+      }
+    }
+    if (discard.isNotEmpty) {
+      _teardownTabs(discard, closeRemotePty: false);
+    }
+    _sessionStore.save(
+      hostId,
+      tabs: keep,
+      activeIndex: _activeIndex,
+      tabLabelSeq: _tabLabelSeq,
+    );
+  }
+
   void _resetForHostSwitch() {
+    final prevHostId = _boundHostId;
     final oldTabs = List<_LocalTermTab>.of(_tabs);
+    final prevActiveIdx = _activeIndex;
+    final prevLabelSeq = _tabLabelSeq;
     _tabs.clear();
     _activeIndex = 0;
     _tabLabelSeq = 1;
     _ctrl = _ModLatch.off;
     _alt = _ModLatch.off;
+    for (final tab in oldTabs) {
+      if (tab.backend == _TermBackend.remoteWs && tab.wsChannel != null) {
+        (tab.ownerClient ?? _attachedClient)?.stream.unsubscribe(tab.wsChannel!);
+      }
+      tab.detachFromPage();
+    }
+    _sessionStore.save(
+      prevHostId,
+      tabs: oldTabs.where((t) => !t.closed).toList(growable: false),
+      activeIndex: prevActiveIdx,
+      tabLabelSeq: prevLabelSeq,
+    );
     unawaited(_wsSub?.cancel());
     unawaited(_welcomeSub?.cancel());
     _wsSub = null;
@@ -402,11 +652,24 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     _initTabsForActiveHost();
     if (mounted) {
       setState(() {});
-      _teardownTabs(oldTabs, deferResourceDispose: true, closeRemotePty: false);
       _focusTab(_activeIndex);
-    } else {
-      _teardownTabs(oldTabs, closeRemotePty: false);
     }
+  }
+
+  Future<void> _confirmAndRestartActiveTab() async {
+    if (_tabs.isEmpty) return;
+    final old = _tabs[_activeIndex];
+    if (!old.exited && old.backend != _TermBackend.simulated) {
+      final ok = await showGrassBagConfirmDialog(
+        context,
+        title: '重启当前终端？',
+        message: '当前终端正在运行，重启将终止其中的前台进程并重新开启新会话。',
+        confirmLabel: '重启终端',
+        isDestructive: true,
+      );
+      if (ok != true || !mounted) return;
+    }
+    _restartActiveTab();
   }
 
   void _restartActiveTab() {
@@ -456,6 +719,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   @override
   void initState() {
     super.initState();
+    _sessionStore = ref.read(_terminalSessionStoreProvider);
     _tabPulseCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 120),
@@ -471,17 +735,42 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   void dispose() {
     _tabScrollCtrl.dispose();
     _extraKeysScrollCtrl.dispose();
+    _extraKeysRow2ScrollCtrl.dispose();
     _tabPulseCtrl.dispose();
     _ptyFlushTimer?.cancel();
     _ptyFlushTimer = null;
-    _ptyBuffers.clear();
     unawaited(_nativeSub?.cancel());
     unawaited(_wsSub?.cancel());
     unawaited(_welcomeSub?.cancel());
-    // Detach WS subscriptions cleanly on exit WITHOUT killing still-running remote PTYs!
-    _teardownTabs(List<_LocalTermTab>.of(_tabs), closeRemotePty: false);
+    if (_forceClosedAllOnExit) {
+      _ptyBuffers.clear();
+      _teardownTabs(List<_LocalTermTab>.of(_tabs), closeRemotePty: true);
+    } else {
+      // Preserve open local shells & remote PTY tabs in `_sessionStore` across Chat <-> Terminal navigation!
+      _stashTabsIntoStore(_boundHostId, List<_LocalTermTab>.of(_tabs));
+      _ptyBuffers.clear();
+    }
     _tabs.clear();
     super.dispose();
+  }
+
+  Future<void> _closeAllTabsAndExit() async {
+    final hasLive = _tabs.any((t) => !t.exited && t.backend != _TermBackend.simulated);
+    if (hasLive) {
+      final ok = await showGrassBagConfirmDialog(
+        context,
+        title: '终止全部终端进程并退出？',
+        message: '将关闭当前全部 ${_tabs.length} 个终端标签并结束其中正在运行的进程。若仅想返回对话，直接点击左上角返回即可保持后台运行。',
+        confirmLabel: '全部终止并退出',
+        isDestructive: true,
+      );
+      if (!ok || !mounted) return;
+    }
+    _forceClosedAllOnExit = true;
+    _sessionStore.clearHost(_boundHostId);
+    if (mounted && Navigator.of(context).canPop()) {
+      Navigator.of(context).pop();
+    }
   }
 
   void _attachExistingRemotePty(
@@ -941,6 +1230,126 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     return out;
   }
 
+  void _handleTabResize(_LocalTermTab tab, int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    tab.lastCols = w;
+    tab.lastRows = h;
+    // Debounce SIGWINCH by 120ms & dedupe identical sizes so keyboard open/close
+    // animations never flood the PTY with 60–120Hz redraw storms!
+    tab.resizeDebounce?.cancel();
+    tab.resizeDebounce = Timer(const Duration(milliseconds: 120), () {
+      if (!mounted || tab.closed) return;
+      if (tab.sentCols == tab.lastCols && tab.sentRows == tab.lastRows) return;
+      final live = ref.read(appProvider.notifier).liveClient;
+      if (tab.backend == _TermBackend.remoteWs &&
+          tab.remoteTermId != null &&
+          live != null &&
+          identical(live, tab.ownerClient)) {
+        tab.sentCols = tab.lastCols;
+        tab.sentRows = tab.lastRows;
+        live.stream.sendTerminalResize(tab.remoteTermId!, tab.lastCols, tab.lastRows);
+      } else if (tab.backend == _TermBackend.androidLocal && tab.isLocalPty) {
+        tab.sentCols = tab.lastCols;
+        tab.sentRows = tab.lastRows;
+        unawaited(
+          GrassBagNativeBridge.instance.resizeLocalShell(tab.id, tab.lastCols, tab.lastRows),
+        );
+      }
+    });
+  }
+
+  void _handleTabOutput(_LocalTermTab tab, String rawData) {
+    if (!mounted || tab.closed || tab.hostId != ref.read(appProvider).activeHostId) return;
+    if (tab.exited) {
+      if ((rawData == '\r' || rawData == '\n') &&
+          _tabs.isNotEmpty &&
+          identical(_tabs[_activeIndex], tab)) {
+        _restartActiveTab();
+      }
+      return;
+    }
+    final data = _applyLatchesToInput(rawData);
+    final live = ref.read(appProvider.notifier).liveClient;
+    if (tab.backend == _TermBackend.remoteWs) {
+      if (tab.attaching) {
+        return;
+      }
+      if (tab.remoteTermId != null &&
+          live != null &&
+          identical(live, tab.ownerClient)) {
+        live.stream.sendTerminalInput(tab.remoteTermId!, data);
+      } else if (!tab.exited) {
+        tab.terminal.write('\r\n\x1b[33m[远程 PTY 连接已断开，点击右上角「重连」恢复]\x1b[0m\r\n');
+        if (mounted) setState(() => tab.exited = true);
+      }
+      return;
+    }
+    if (tab.backend == _TermBackend.androidLocal && tab.isLocalPty) {
+      unawaited(GrassBagNativeBridge.instance.writeLocalShell(tab.id, data));
+      return;
+    }
+    // Line-buffered mode (Android non-PTY pipe or simulated fallback):
+    // handles multi-line pastes, strips ANSI CSI sequences, supports ^C/^D, and
+    // erases wide CJK / emoji grapheme clusters accurately!
+    final buf = tab.lineBuffer;
+    final cwd = tab.cwd;
+    final isAndroidPipe = tab.backend == _TermBackend.androidLocal;
+    final cleaned = data
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n')
+        .replaceAll(_ansiEscapeRe, '');
+    if (cleaned.isEmpty) return;
+
+    for (final cluster in cleaned.characters) {
+      if (cluster == '\n') {
+        final line = buf.toString();
+        buf.clear();
+        tab.terminal.write('\r\n');
+        if (isAndroidPipe) {
+          unawaited(GrassBagNativeBridge.instance.writeLocalShell(tab.id, '$line\n'));
+        } else {
+          final cmd = line.trim();
+          if (cmd.isNotEmpty) {
+            _runSimulatedCommand(tab.terminal, cwd, cmd);
+          }
+          tab.terminal.write('\x1b[32m$cwd ❯\x1b[0m ');
+        }
+      } else if (cluster == '\x7f' || cluster == '\b') {
+        if (buf.isNotEmpty) {
+          final chars = buf.toString().characters;
+          final removed = chars.last;
+          buf
+            ..clear()
+            ..write(chars.skipLast(1).toString());
+          final w = _displayWidthOfGrapheme(removed);
+          tab.terminal.write(w >= 2 ? '\b\b  \b\b' : '\b \b');
+        }
+      } else if (cluster == '\x03') {
+        buf.clear();
+        if (isAndroidPipe) {
+          tab.terminal.write('^C\r\n');
+          unawaited(GrassBagNativeBridge.instance.signalLocalShell(tab.id, 'SIGINT'));
+        } else {
+          tab.terminal.write('^C\r\n\x1b[32m$cwd ❯\x1b[0m ');
+        }
+      } else if (cluster == '\x04') {
+        if (buf.isEmpty) {
+          if (isAndroidPipe) {
+            tab.terminal.write('^D\r\n');
+            unawaited(GrassBagNativeBridge.instance.writeLocalShell(tab.id, 'exit\n'));
+          } else {
+            tab.terminal.write('^D\r\n\x1b[32m$cwd ❯\x1b[0m ');
+          }
+        }
+      } else if (cluster == '\x1b') {
+        // Ignore bare Esc in line-buffered mode so cursor never jumps over prompt.
+      } else {
+        buf.write(cluster);
+        tab.terminal.write(cluster);
+      }
+    }
+  }
+
   _LocalTermTab _createTab({
     required String id,
     required String hostId,
@@ -950,126 +1359,11 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     GbridgeClient? ownerClient,
     List<String> bootLines = const [],
   }) {
-    final buf = StringBuffer();
     late final _LocalTermTab tab;
     final term = Terminal(
       maxLines: 2000,
-      onResize: (w, h, pw, ph) {
-        if (w <= 0 || h <= 0) return;
-        tab.lastCols = w;
-        tab.lastRows = h;
-        // Debounce SIGWINCH by 120ms & dedupe identical sizes so keyboard open/close
-        // animations never flood the PTY with 60–120Hz redraw storms!
-        tab.resizeDebounce?.cancel();
-        tab.resizeDebounce = Timer(const Duration(milliseconds: 120), () {
-          if (!mounted || tab.closed) return;
-          if (tab.sentCols == tab.lastCols && tab.sentRows == tab.lastRows) return;
-          final live = ref.read(appProvider.notifier).liveClient;
-          if (tab.backend == _TermBackend.remoteWs &&
-              tab.remoteTermId != null &&
-              live != null &&
-              identical(live, tab.ownerClient)) {
-            tab.sentCols = tab.lastCols;
-            tab.sentRows = tab.lastRows;
-            live.stream.sendTerminalResize(tab.remoteTermId!, tab.lastCols, tab.lastRows);
-          } else if (tab.backend == _TermBackend.androidLocal && tab.isLocalPty) {
-            tab.sentCols = tab.lastCols;
-            tab.sentRows = tab.lastRows;
-            unawaited(
-              GrassBagNativeBridge.instance.resizeLocalShell(tab.id, tab.lastCols, tab.lastRows),
-            );
-          }
-        });
-      },
-      onOutput: (rawData) {
-        if (!mounted || tab.closed || tab.hostId != ref.read(appProvider).activeHostId) return;
-        if (tab.exited) {
-          if ((rawData == '\r' || rawData == '\n') &&
-              _tabs.isNotEmpty &&
-              identical(_tabs[_activeIndex], tab)) {
-            _restartActiveTab();
-          }
-          return;
-        }
-        final data = _applyLatchesToInput(rawData);
-        final live = ref.read(appProvider.notifier).liveClient;
-        if (tab.backend == _TermBackend.remoteWs) {
-          if (tab.attaching) {
-            return;
-          }
-          if (tab.remoteTermId != null &&
-              live != null &&
-              identical(live, tab.ownerClient)) {
-            live.stream.sendTerminalInput(tab.remoteTermId!, data);
-          } else if (!tab.exited) {
-            tab.terminal.write('\r\n\x1b[33m[远程 PTY 连接已断开，点击右上角「重连」恢复]\x1b[0m\r\n');
-            if (mounted) setState(() => tab.exited = true);
-          }
-          return;
-        }
-        if (tab.backend == _TermBackend.androidLocal && tab.isLocalPty) {
-          unawaited(GrassBagNativeBridge.instance.writeLocalShell(tab.id, data));
-          return;
-        }
-        // Line-buffered mode (Android non-PTY pipe or simulated fallback):
-        // handles multi-line pastes, strips ANSI CSI sequences, supports ^C/^D, and
-        // erases wide CJK / emoji grapheme clusters accurately!
-        final isAndroidPipe = tab.backend == _TermBackend.androidLocal;
-        final cleaned = data
-            .replaceAll('\r\n', '\n')
-            .replaceAll('\r', '\n')
-            .replaceAll(_ansiEscapeRe, '');
-        if (cleaned.isEmpty) return;
-
-        for (final cluster in cleaned.characters) {
-          if (cluster == '\n') {
-            final line = buf.toString();
-            buf.clear();
-            tab.terminal.write('\r\n');
-            if (isAndroidPipe) {
-              unawaited(GrassBagNativeBridge.instance.writeLocalShell(tab.id, '$line\n'));
-            } else {
-              final cmd = line.trim();
-              if (cmd.isNotEmpty) {
-                _runSimulatedCommand(tab.terminal, cwd, cmd);
-              }
-              tab.terminal.write('\x1b[32m$cwd ❯\x1b[0m ');
-            }
-          } else if (cluster == '\x7f' || cluster == '\b') {
-            if (buf.isNotEmpty) {
-              final chars = buf.toString().characters;
-              final removed = chars.last;
-              buf
-                ..clear()
-                ..write(chars.skipLast(1).toString());
-              final w = _displayWidthOfGrapheme(removed);
-              tab.terminal.write(w >= 2 ? '\b\b  \b\b' : '\b \b');
-            }
-          } else if (cluster == '\x03') {
-            buf.clear();
-            if (isAndroidPipe) {
-              tab.terminal.write('^C\r\n');
-              unawaited(GrassBagNativeBridge.instance.signalLocalShell(tab.id, 'SIGINT'));
-            } else {
-              tab.terminal.write('^C\r\n\x1b[32m$cwd ❯\x1b[0m ');
-            }
-          } else if (cluster == '\x04') {
-            if (buf.isEmpty) {
-              if (isAndroidPipe) {
-                tab.terminal.write('^D\r\n');
-                unawaited(GrassBagNativeBridge.instance.writeLocalShell(tab.id, 'exit\n'));
-              } else {
-                tab.terminal.write('^D\r\n\x1b[32m$cwd ❯\x1b[0m ');
-              }
-            }
-          } else if (cluster == '\x1b') {
-            // Ignore bare Esc in line-buffered mode so cursor never jumps over prompt.
-          } else {
-            buf.write(cluster);
-            tab.terminal.write(cluster);
-          }
-        }
-      },
+      onResize: (w, h, pw, ph) => tab.attachedState?._handleTabResize(tab, w, h),
+      onOutput: (rawData) => tab.attachedState?._handleTabOutput(tab, rawData),
     );
     tab = _LocalTermTab(
       id: id,
@@ -1079,7 +1373,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       terminal: term,
       backend: backend,
       ownerClient: ownerClient,
-    );
+    )..attachToPage(this);
     for (final line in bootLines) {
       term.write('$line\r\n');
     }
@@ -1097,7 +1391,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     term.write('\x1b[33m当前未连接运行中的 DSH 主机 PTY，无法执行: $cmd\x1b[0m\r\n');
   }
 
-  void _addTab() {
+  void _addTab() => _addTabWithCwd(null);
+
+  void _addTabWithCwd(String? customCwd) {
     final n = ++_tabLabelSeq;
     final live = ref.read(appProvider.notifier).liveClient;
     final native = GrassBagNativeBridge.instance;
@@ -1113,9 +1409,11 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       id: _nextTabId(host.id),
       hostId: host.id,
       title: backend == _TermBackend.androidLocal ? 'bash #$n' : 'shell #$n',
-      cwd: backend == _TermBackend.androidLocal
-          ? _resolveLocalCwd(appState)
-          : _resolveRemoteCwd(appState),
+      cwd: (customCwd != null && customCwd.trim().isNotEmpty)
+          ? customCwd.trim()
+          : (backend == _TermBackend.androidLocal
+              ? _resolveLocalCwd(appState)
+              : _resolveRemoteCwd(appState)),
       backend: backend,
       ownerClient: backend == _TermBackend.remoteWs ? live : null,
       bootLines: backend == _TermBackend.simulated
@@ -1166,14 +1464,59 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     }
   }
 
+  void _toggleModifierLock(String key) {
+    final tab = _tabs[_activeIndex];
+    if (key == 'ctrl') {
+      final next = _ctrl == _ModLatch.locked ? _ModLatch.off : _ModLatch.locked;
+      GrassBagHaptics.confirm();
+      setState(() => _ctrl = next);
+      ref.read(appProvider.notifier).showToast(
+            next == _ModLatch.locked ? '已锁定 CTRL（再次点击解除）' : '已解除 CTRL 锁定',
+            tone: ToastTone.info,
+          );
+    } else if (key == 'alt') {
+      final next = _alt == _ModLatch.locked ? _ModLatch.off : _ModLatch.locked;
+      GrassBagHaptics.confirm();
+      setState(() => _alt = next);
+      ref.read(appProvider.notifier).showToast(
+            next == _ModLatch.locked ? '已锁定 ALT（再次点击解除）' : '已解除 ALT 锁定',
+            tone: ToastTone.info,
+          );
+    }
+    if (!tab.focusNode.hasFocus) {
+      tab.focusNode.requestFocus();
+    }
+  }
+
+  void _promptRenameTab(int idx) {
+    if (idx < 0 || idx >= _tabs.length) return;
+    final target = _tabs[idx];
+    final tier = ref.read(appProvider).glassTier;
+    showGrassBagSheet<void>(
+      context,
+      title: '重命名终端标签',
+      icon: CupertinoIcons.pencil,
+      preferredHeight: 196,
+      bodyBuilder: (sheetCtx) => _RenameTerminalTabSheetBody(
+        initialTitle: target.title,
+        tier: tier,
+        onSave: (next) {
+          if (next.isNotEmpty && mounted) {
+            setState(() => target.title = next);
+          }
+          Navigator.of(sheetCtx).pop();
+        },
+        onCancel: () => Navigator.of(sheetCtx).pop(),
+      ),
+    );
+  }
+
   void _sendExtraKey(String key) {
     final tab = _tabs[_activeIndex];
     if (key == 'ctrl') {
-      final next = switch (_ctrl) {
-        _ModLatch.off => _ModLatch.once,
-        _ModLatch.once => _ModLatch.locked,
-        _ModLatch.locked => _ModLatch.off,
-      };
+      // Single tap toggles `off <-> once` (and clears `locked -> off`) with 0ms latency so an
+      // accidental tap can be cancelled immediately on a 2nd tap; long-press locks `CTRL`!
+      final next = _ctrl == _ModLatch.off ? _ModLatch.once : _ModLatch.off;
       setState(() => _ctrl = next);
       if (!tab.focusNode.hasFocus) {
         tab.focusNode.requestFocus();
@@ -1181,11 +1524,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       return;
     }
     if (key == 'alt') {
-      final next = switch (_alt) {
-        _ModLatch.off => _ModLatch.once,
-        _ModLatch.once => _ModLatch.locked,
-        _ModLatch.locked => _ModLatch.off,
-      };
+      final next = _alt == _ModLatch.off ? _ModLatch.once : _ModLatch.off;
       setState(() => _alt = next);
       if (!tab.focusNode.hasFocus) {
         tab.focusNode.requestFocus();
@@ -1386,7 +1725,8 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
           GrassBagContextMenuItem(
             label: '重启当前终端',
             icon: CupertinoIcons.refresh,
-            onTap: _restartActiveTab,
+            destructive: !activeTab.exited && activeTab.backend != _TermBackend.simulated,
+            onTap: () => unawaited(_confirmAndRestartActiveTab()),
           ),
           if (_tabs.length > 1)
             GrassBagContextMenuItem(
@@ -1396,6 +1736,14 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
               dividerBefore: true,
               onTap: () => _closeTabAt(_activeIndex),
             ),
+          GrassBagContextMenuItem(
+            label: '终止全部终端并退出',
+            subtitle: '直接点左上角返回可在后台保持终端运行',
+            icon: CupertinoIcons.power,
+            destructive: true,
+            dividerBefore: _tabs.length <= 1,
+            onTap: () => unawaited(_closeAllTabsAndExit()),
+          ),
         ],
       ),
     );
@@ -1563,8 +1911,8 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
             },
             'ctrl',
           ),
-          ('^C', 'ctrl_c'),
           ('粘贴', 'paste'),
+          ('^C', 'ctrl_c'),
           ('↑', 'up'),
           ('↓', 'down'),
           ('←', 'left'),
@@ -1587,30 +1935,55 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
           ('-', '-'),
         ];
 
-    final hasLiveLocalShell = _tabs.any(
-      (item) => item.backend == _TermBackend.androidLocal && !item.exited,
-    );
-    Future<void> handleExitTerminal() async {
-      final nav = Navigator.of(context);
-      if (!hasLiveLocalShell) {
-        if (mounted) nav.pop();
-        return;
+    List<(String, String)> buildExtraKeysRow1() => <(String, String)>[
+          ('Esc', 'esc'),
+          ('Tab', 'tab'),
+          (
+            switch (_ctrl) {
+              _ModLatch.off => 'Ctrl',
+              _ModLatch.once => 'Ctrl•',
+              _ModLatch.locked => 'CTRL',
+            },
+            'ctrl',
+          ),
+          (
+            switch (_alt) {
+              _ModLatch.off => 'Alt',
+              _ModLatch.once => 'Alt•',
+              _ModLatch.locked => 'ALT',
+            },
+            'alt',
+          ),
+          ('^C', 'ctrl_c'),
+          ('/', '/'),
+          ('-', '-'),
+          ('|', '|'),
+        ];
+
+    List<(String, String)> buildExtraKeysRow2() => <(String, String)>[
+          ('粘贴', 'paste'),
+          ('←', 'left'),
+          ('↓', 'down'),
+          ('↑', 'up'),
+          ('→', 'right'),
+          ('~', '~'),
+          ('.', '.'),
+          ('*', '*'),
+          ('Home', 'home'),
+          ('End', 'end'),
+          ('^D', 'ctrl_d'),
+          ('^Z', 'ctrl_z'),
+        ];
+
+    void handleBackToChat() {
+      FocusManager.instance.primaryFocus?.unfocus();
+      if (mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
       }
-      final ok = await showGrassBagConfirmDialog(
-        context,
-        title: '离开终端页面？',
-        message: '离开后本机终端标签内正在运行的 Shell 进程将被关闭；远程主机 PTY 将继续在后台保持运行。',
-        confirmLabel: '确认离开',
-        isDestructive: true,
-      );
-      if (ok && mounted) nav.pop();
     }
 
     return PopScope(
-      canPop: !hasLiveLocalShell,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) unawaited(handleExitTerminal());
-      },
+      canPop: true,
       child: GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
@@ -1624,7 +1997,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                   subtitle: '${slice.activeHostName} · ${_formatTerminalCwd(tab.cwd)}',
                   tier: glassTier,
                   floating: false,
-                  onBack: () => unawaited(handleExitTerminal()),
+                  onBack: handleBackToChat,
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -1640,17 +2013,38 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                               : (tab.backend == _TermBackend.remoteWs ? '重连' : '重启'),
                           tier: glassTier,
                           useOwnLayer: false,
-                          onTap: _restartActiveTab,
+                          onTap: () {
+                            if (tab.disconnected &&
+                                !tab.exited &&
+                                tab.backend == _TermBackend.remoteWs) {
+                              // Re-probe host connection without tearing down the live remote PTY!
+                              unawaited(
+                                ref
+                                    .read(appProvider.notifier)
+                                    .probeAndRefreshHost(ref.read(appProvider).activeHost.id),
+                              );
+                            } else {
+                              unawaited(_confirmAndRestartActiveTab());
+                            }
+                          },
                         ),
                         const SizedBox(width: 8),
                       ],
-                      GrassBagGlassCircleButton(
-                        icon: CupertinoIcons.quote_bubble,
-                        iconSize: 16,
-                        tooltip: '引用终端输出到对话',
-                        tier: glassTier,
-                        useOwnLayer: false,
-                        onTap: _quoteTerminalToChat,
+                      Builder(
+                        builder: (quoteBtnCtx) => GrassBagGlassCircleButton(
+                          icon: CupertinoIcons.quote_bubble,
+                          iconSize: 16,
+                          tooltip: '引用终端输出到对话',
+                          tier: glassTier,
+                          useOwnLayer: false,
+                          onTap: () {
+                            final box = quoteBtnCtx.findRenderObject();
+                            final rect = (box is RenderBox && box.hasSize && box.attached)
+                                ? (box.localToGlobal(Offset.zero) & box.size)
+                                : null;
+                            _handleHeaderQuoteTap(rect);
+                          },
+                        ),
                       ),
                       const SizedBox(width: 8),
                       Builder(
@@ -1676,8 +2070,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                   child: ListView.separated(
                     controller: _tabScrollCtrl,
                     scrollDirection: Axis.horizontal,
+                    clipBehavior: Clip.none,
                     physics: const BouncingScrollPhysics(),
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
                     itemCount: _tabs.length + 1,
                     separatorBuilder: (_, __) => const SizedBox(width: 8),
                     itemBuilder: (_, idx) {
@@ -1707,25 +2102,64 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                       final canCloseInline = _tabs.length > 1;
                       final isSolid = glassTier == GrassBagGlassTier.solid;
                       return Center(
-                        child: GrassBagSpringTap(
-                          onTap: () {
-                            if (_activeIndex == idx) return;
-                            final hadFocus = _tabs.any((tabItem) => tabItem.focusNode.hasFocus);
-                            setState(() {
-                              _activeIndex = idx;
-                              _ctrl = _ModLatch.off;
-                              _alt = _ModLatch.off;
-                            });
-                            if (!GrassBagMotion.reduceMotion(context)) {
-                              _tabPulseCtrl.forward(from: 0.0);
-                            }
-                            if (hadFocus) {
-                              _focusTab(idx);
-                            }
-                          },
-                          pressedScale: 0.94,
-                          borderRadius: 999,
-                          haptic: true,
+                        child: GrassBagGlassLongPressTrigger(
+                          tier: glassTier,
+                          anticipationBorderRadius: 999,
+                          menuBuilder: (_) => GrassBagLongPressMenuSpec(
+                            headerTitle: item.title,
+                            headerSubtitle: _formatTerminalCwd(item.cwd),
+                            menuWidth: 224.0,
+                            preferAbove: false,
+                            items: [
+                              GrassBagContextMenuItem(
+                                label: '重命名标签',
+                                icon: CupertinoIcons.pencil,
+                                onTap: () => _promptRenameTab(idx),
+                              ),
+                              GrassBagContextMenuItem(
+                                label: '同目录新建标签',
+                                icon: CupertinoIcons.plus_square_on_square,
+                                onTap: () => _addTabWithCwd(item.cwd),
+                              ),
+                              GrassBagContextMenuItem(
+                                label: '重启此终端',
+                                icon: CupertinoIcons.refresh,
+                                onTap: () {
+                                  if (_activeIndex != idx) {
+                                    setState(() => _activeIndex = idx);
+                                  }
+                                  unawaited(_confirmAndRestartActiveTab());
+                                },
+                              ),
+                              if (_tabs.length > 1)
+                                GrassBagContextMenuItem(
+                                  label: '关闭此标签',
+                                  icon: CupertinoIcons.trash,
+                                  destructive: true,
+                                  dividerBefore: true,
+                                  onTap: () => unawaited(_closeTabAt(idx)),
+                                ),
+                            ],
+                          ),
+                          child: GrassBagSpringTap(
+                            onTap: () {
+                              if (_activeIndex == idx) return;
+                              final hadFocus = _tabs.any((tabItem) => tabItem.focusNode.hasFocus);
+                              setState(() {
+                                _activeIndex = idx;
+                                _ctrl = _ModLatch.off;
+                                _alt = _ModLatch.off;
+                              });
+                              if (!GrassBagMotion.reduceMotion(context)) {
+                                _tabPulseCtrl.forward(from: 0.0);
+                              }
+                              if (hadFocus) {
+                                _focusTab(idx);
+                              }
+                            },
+                            pressedScale: 0.94,
+                            borderRadius: 999,
+                            haptic: true,
                           child: CustomPaint(
                             foregroundPainter: isSolid
                                 ? null
@@ -1836,7 +2270,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                         ? Row(
                                             mainAxisSize: MainAxisSize.min,
                                             children: [
-                                              const SizedBox(width: 4),
+                                              const SizedBox(width: 8),
                                               Tooltip(
                                                 message: '关闭此终端',
                                                 child: GestureDetector(
@@ -1846,7 +2280,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                     _closeTabAt(idx);
                                                   },
                                                   child: SizedBox(
-                                                    width: 30,
+                                                    width: 34,
                                                     height: 36,
                                                     child: Center(
                                                       child: Icon(
@@ -1865,6 +2299,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                 ],
                               ),
                             ),
+                          ),
                           ),
                         ),
                       );
@@ -2041,6 +2476,95 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                               ),
                                             ),
                                           ),
+                                        if (tab.exited && tab.backend != _TermBackend.simulated)
+                                          Positioned(
+                                            left: 12,
+                                            bottom: 12,
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                GrassBagSpringTap(
+                                                  pressedScale: 0.93,
+                                                  borderRadius: 999,
+                                                  enablePointerGlow: false,
+                                                  haptic: true,
+                                                  onTap: _restartActiveTab,
+                                                  child: Container(
+                                                    height: 34,
+                                                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                                                    decoration: ShapeDecoration(
+                                                      color: darkTerm.codeBar.withValues(alpha: 0.94),
+                                                      shape: StadiumBorder(
+                                                        side: BorderSide(
+                                                          color: darkTerm.primaryHi.withValues(alpha: 0.45),
+                                                          width: 0.8,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        Icon(
+                                                          CupertinoIcons.refresh,
+                                                          size: 12.5,
+                                                          color: darkTerm.primaryHi,
+                                                        ),
+                                                        const SizedBox(width: 5),
+                                                        Text(
+                                                          '重启终端',
+                                                          style: TextStyle(
+                                                            fontSize: 11.5,
+                                                            fontWeight: FontWeight.w600,
+                                                            color: darkTerm.codeFg,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                GrassBagSpringTap(
+                                                  pressedScale: 0.93,
+                                                  borderRadius: 999,
+                                                  enablePointerGlow: false,
+                                                  haptic: true,
+                                                  onTap: _quoteTerminalToChat,
+                                                  child: Container(
+                                                    height: 34,
+                                                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                                                    decoration: ShapeDecoration(
+                                                      color: darkTerm.primaryHi.withValues(alpha: 0.22),
+                                                      shape: StadiumBorder(
+                                                        side: BorderSide(
+                                                          color: darkTerm.primaryHi.withValues(alpha: 0.55),
+                                                          width: 0.8,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    child: Row(
+                                                      mainAxisSize: MainAxisSize.min,
+                                                      children: [
+                                                        Icon(
+                                                          CupertinoIcons.quote_bubble,
+                                                          size: 12.5,
+                                                          color: darkTerm.primaryHi,
+                                                        ),
+                                                        const SizedBox(width: 5),
+                                                        Text(
+                                                          '发给助手分析',
+                                                          style: TextStyle(
+                                                            fontSize: 11.5,
+                                                            fontWeight: FontWeight.w600,
+                                                            color: darkTerm.primaryHi,
+                                                          ),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
                                         Positioned(
                                           right: 12,
                                           bottom: 12,
@@ -2090,7 +2614,10 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                         borderRadius: 999,
                                                         enablePointerGlow: false,
                                                         haptic: true,
-                                                        onTap: () => _scrollTabToBottomAndFocus(tab),
+                                                        onTap: () => _scrollTabToBottomAndFocus(
+                                                          tab,
+                                                          focus: false,
+                                                        ),
                                                         child: CustomPaint(
                                                           foregroundPainter:
                                                               glassTier == GrassBagGlassTier.solid
@@ -2113,11 +2640,13 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                               color: darkTerm.codeBar
                                                                   .withValues(alpha: 0.92),
                                                               shape: StadiumBorder(
-                                                                side: BorderSide(
-                                                                  color: Colors.white
-                                                                      .withValues(alpha: 0.14),
-                                                                  width: 0.65,
-                                                                ),
+                                                                side: glassTier == GrassBagGlassTier.solid
+                                                                    ? BorderSide(
+                                                                        color: Colors.white
+                                                                            .withValues(alpha: 0.14),
+                                                                        width: 0.65,
+                                                                      )
+                                                                    : BorderSide.none,
                                                               ),
                                                               shadows: [
                                                                 BoxShadow(
@@ -2168,11 +2697,127 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                   MediaQuery.sizeOf(context).width < 840)
                                 ListenableBuilder(
                                   listenable: tab.terminalController,
-                                  builder: (_, __) {
-                                    final extraKeys =
-                                        buildExtraKeys(tab.terminalController.selection != null);
+                                  builder: (dockCtx, __) {
+                                    final hasSel = tab.terminalController.selection != null;
+                                    final kbOpenNow = _TerminalKeyboardScope.isOpenOf(dockCtx);
+                                    final narrowDock = MediaQuery.sizeOf(dockCtx).width < 520;
+                                    final useTwoRows = _twoRowExtraKeysOverride ?? (kbOpenNow && narrowDock);
+                                    final extraKeys = buildExtraKeys(hasSel);
+                                    final row1Keys = buildExtraKeysRow1();
+                                    final row2Keys = buildExtraKeysRow2();
+
+                                    Widget buildSingleKeyPill((String, String) k) {
+                                      final latch = k.$2 == 'ctrl'
+                                          ? _ctrl
+                                          : (k.$2 == 'alt' ? _alt : _ModLatch.off);
+                                      final isActive = latch != _ModLatch.off || k.$2 == 'copy';
+                                      final darkAccent = darkTerm.primaryHi;
+                                      final repeatable = k.$2 == 'left' ||
+                                          k.$2 == 'up' ||
+                                          k.$2 == 'down' ||
+                                          k.$2 == 'right' ||
+                                          k.$2 == 'tab';
+                                      final isCompactKey = k.$1.length == 1;
+                                      final keyCore = Container(
+                                        constraints: BoxConstraints(
+                                          minWidth: isCompactKey ? 34 : 38,
+                                        ),
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: isCompactKey ? 8 : 10,
+                                        ),
+                                        alignment: Alignment.center,
+                                        decoration: ShapeDecoration(
+                                          color: consoleSolid
+                                              ? (latch == _ModLatch.locked
+                                                  ? darkAccent.withValues(alpha: 0.36)
+                                                  : (isActive
+                                                      ? darkAccent.withValues(alpha: 0.22)
+                                                      : Colors.white.withValues(alpha: 0.085)))
+                                              : null,
+                                          gradient: consoleSolid
+                                              ? null
+                                              : LinearGradient(
+                                                  begin: Alignment.topLeft,
+                                                  end: Alignment.bottomRight,
+                                                  colors: latch == _ModLatch.locked
+                                                      ? [
+                                                          darkAccent.withValues(alpha: 0.44),
+                                                          darkAccent.withValues(alpha: 0.24),
+                                                        ]
+                                                      : (isActive
+                                                          ? [
+                                                              darkAccent.withValues(alpha: 0.30),
+                                                              darkAccent.withValues(alpha: 0.15),
+                                                            ]
+                                                          : [
+                                                              Colors.white.withValues(alpha: 0.135),
+                                                              Colors.white.withValues(alpha: 0.055),
+                                                            ]),
+                                                ),
+                                          shape: RoundedSuperellipseBorder(
+                                            borderRadius: BorderRadius.circular(10),
+                                            side: latch == _ModLatch.locked
+                                                ? BorderSide(color: darkAccent, width: 1.2)
+                                                : (latch == _ModLatch.once
+                                                    ? BorderSide(
+                                                        color: darkAccent.withValues(alpha: 0.55),
+                                                        width: 0.8,
+                                                      )
+                                                    : (consoleSolid
+                                                        ? BorderSide(
+                                                            color: Colors.white.withValues(alpha: 0.07),
+                                                            width: 0.5,
+                                                          )
+                                                        : BorderSide.none)),
+                                          ),
+                                        ),
+                                        child: Text(
+                                          k.$1,
+                                          style: TextStyle(
+                                            fontFamily: 'monospace',
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600,
+                                            color: isActive ? darkAccent : darkTerm.codeFg,
+                                          ),
+                                        ),
+                                      );
+                                      final pill = (consoleSolid || latch == _ModLatch.locked)
+                                          ? keyCore
+                                          : CustomPaint(
+                                              foregroundPainter: GrassBagFresnelRimPainter(
+                                                isDark: true,
+                                                borderRadius: 10,
+                                                accent: isActive ? darkAccent : null,
+                                                innerWell: !isActive,
+                                                frosted: consoleTier == GrassBagGlassTier.frosted,
+                                                paintTopSheen: false,
+                                                strokeWidth: 0.72,
+                                              ),
+                                              child: keyCore,
+                                            );
+                                      if (repeatable) {
+                                        return _RepeatableTerminalKey(
+                                          onFire: () => _sendExtraKey(k.$2),
+                                          child: pill,
+                                        );
+                                      }
+                                      return GrassBagSpringTap(
+                                        key: (k.$2 == 'ctrl' || k.$2 == 'alt')
+                                            ? ValueKey('term-extra-key-${k.$2}')
+                                            : null,
+                                        onTap: () => _sendExtraKey(k.$2),
+                                        onLongPress: (k.$2 == 'ctrl' || k.$2 == 'alt')
+                                            ? () => _toggleModifierLock(k.$2)
+                                            : null,
+                                        pressedScale: 0.90,
+                                        borderRadius: 10,
+                                        haptic: true,
+                                        child: pill,
+                                      );
+                                    }
+
                                     return Container(
-                                      height: 52,
+                                      height: useTwoRows ? 88 : 52,
                                       decoration: BoxDecoration(
                                         color: darkTerm.codeBar,
                                         border: Border(
@@ -2185,197 +2830,132 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                       child: Row(
                                         children: [
                                           Expanded(
-                                            child: Stack(
-                                              children: [
-                                                ListView.separated(
-                                                  controller: _extraKeysScrollCtrl,
-                                                  scrollDirection: Axis.horizontal,
-                                                  physics: const BouncingScrollPhysics(),
-                                                  padding: const EdgeInsets.fromLTRB(10, 7, 28, 7),
-                                                  itemCount: extraKeys.length,
-                                                  separatorBuilder: (_, __) => const SizedBox(width: 5),
-                                                  itemBuilder: (_, i) {
-                                                    final k = extraKeys[i];
-                                                    final latch = k.$2 == 'ctrl'
-                                                        ? _ctrl
-                                                        : (k.$2 == 'alt' ? _alt : _ModLatch.off);
-                                                    final isActive = latch != _ModLatch.off ||
-                                                        k.$2 == 'copy';
-                                                    final darkAccent = darkTerm.primaryHi;
-                                                    final repeatable = k.$2 == 'left' ||
-                                                        k.$2 == 'up' ||
-                                                        k.$2 == 'down' ||
-                                                        k.$2 == 'right' ||
-                                                        k.$2 == 'tab';
-                                                    final isCompactKey = k.$1.length == 1;
-                                                    final keyCore = Container(
-                                                      constraints: BoxConstraints(
-                                                        minWidth: isCompactKey ? 36 : 40,
-                                                      ),
-                                                      padding: EdgeInsets.symmetric(
-                                                        horizontal: isCompactKey ? 8 : 10,
-                                                      ),
-                                                      alignment: Alignment.center,
-                                                      decoration: ShapeDecoration(
-                                                        color: consoleSolid
-                                                            ? (latch == _ModLatch.locked
-                                                                ? darkAccent.withValues(alpha: 0.36)
-                                                                : (isActive
-                                                                    ? darkAccent.withValues(alpha: 0.22)
-                                                                    : Colors.white.withValues(alpha: 0.085)))
-                                                            : null,
-                                                        gradient: consoleSolid
-                                                            ? null
-                                                            : LinearGradient(
-                                                                begin: Alignment.topLeft,
-                                                                end: Alignment.bottomRight,
-                                                                colors: latch == _ModLatch.locked
-                                                                    ? [
-                                                                        darkAccent.withValues(alpha: 0.44),
-                                                                        darkAccent.withValues(alpha: 0.24),
-                                                                      ]
-                                                                    : (isActive
-                                                                        ? [
-                                                                            darkAccent.withValues(alpha: 0.30),
-                                                                            darkAccent.withValues(alpha: 0.15),
-                                                                          ]
-                                                                        : [
-                                                                            Colors.white.withValues(alpha: 0.135),
-                                                                            Colors.white.withValues(alpha: 0.055),
-                                                                          ]),
-                                                              ),
-                                                        shape: RoundedSuperellipseBorder(
-                                                          borderRadius: BorderRadius.circular(10),
-                                                          side: latch == _ModLatch.locked
-                                                              ? BorderSide(color: darkAccent, width: 1.2)
-                                                              : (latch == _ModLatch.once
-                                                                  ? BorderSide(
-                                                                      color: darkAccent.withValues(alpha: 0.55),
-                                                                      width: 0.8,
-                                                                    )
-                                                                  : (consoleSolid
-                                                                      ? BorderSide(
-                                                                          color: Colors.white.withValues(alpha: 0.07),
-                                                                          width: 0.5,
-                                                                        )
-                                                                      : BorderSide.none)),
+                                            child: useTwoRows
+                                                ? Column(
+                                                    children: [
+                                                      Expanded(
+                                                        child: ListView.separated(
+                                                          controller: _extraKeysScrollCtrl,
+                                                          scrollDirection: Axis.horizontal,
+                                                          physics: const BouncingScrollPhysics(),
+                                                          padding: const EdgeInsets.fromLTRB(10, 6, 10, 3),
+                                                          itemCount: row1Keys.length,
+                                                          separatorBuilder: (_, __) => const SizedBox(width: 6),
+                                                          itemBuilder: (_, i) => buildSingleKeyPill(row1Keys[i]),
                                                         ),
                                                       ),
-                                                      child: Text(
-                                                        k.$1,
-                                                        style: TextStyle(
-                                                          fontFamily: 'monospace',
-                                                          fontSize: 12,
-                                                          fontWeight: FontWeight.w600,
-                                                          color: isActive ? darkAccent : darkTerm.codeFg,
+                                                      Expanded(
+                                                        child: ListView.separated(
+                                                          controller: _extraKeysRow2ScrollCtrl,
+                                                          scrollDirection: Axis.horizontal,
+                                                          physics: const BouncingScrollPhysics(),
+                                                          padding: const EdgeInsets.fromLTRB(10, 3, 10, 6),
+                                                          itemCount: row2Keys.length,
+                                                          separatorBuilder: (_, __) => const SizedBox(width: 6),
+                                                          itemBuilder: (_, i) => buildSingleKeyPill(row2Keys[i]),
                                                         ),
                                                       ),
-                                                    );
-                                                    final pill = (consoleSolid || latch == _ModLatch.locked)
-                                                        ? keyCore
-                                                        : CustomPaint(
-                                                            foregroundPainter: GrassBagFresnelRimPainter(
-                                                              isDark: true,
-                                                              borderRadius: 10,
-                                                              accent: isActive ? darkAccent : null,
-                                                              innerWell: !isActive,
-                                                              frosted: consoleTier == GrassBagGlassTier.frosted,
-                                                              paintTopSheen: false,
-                                                              strokeWidth: 0.72,
-                                                            ),
-                                                            child: keyCore,
-                                                          );
-                                                    if (repeatable) {
-                                                      return _RepeatableTerminalKey(
-                                                        onFire: () => _sendExtraKey(k.$2),
-                                                        child: pill,
-                                                      );
-                                                    }
-                                                    return GrassBagSpringTap(
-                                                      onTap: () => _sendExtraKey(k.$2),
-                                                      pressedScale: 0.90,
-                                                      borderRadius: 10,
-                                                      haptic: true,
-                                                      child: pill,
-                                                    );
-                                                  },
-                                                ),
-                                                Positioned(
-                                                  left: 0,
-                                                  top: 0,
-                                                  bottom: 0,
-                                                  width: 20,
-                                                  child: IgnorePointer(
-                                                    child: ListenableBuilder(
-                                                      listenable: _extraKeysScrollCtrl,
-                                                      builder: (_, __) {
-                                                        final scrolled = _extraKeysScrollCtrl.hasClients &&
-                                                            _extraKeysScrollCtrl.positions.length == 1 &&
-                                                            _extraKeysScrollCtrl.position.hasPixels &&
-                                                            _extraKeysScrollCtrl.offset > 2.0;
-                                                        if (!scrolled) return const SizedBox.shrink();
-                                                        return DecoratedBox(
-                                                          decoration: BoxDecoration(
-                                                            gradient: LinearGradient(
-                                                              begin: Alignment.centerLeft,
-                                                              end: Alignment.centerRight,
-                                                              colors: [
-                                                                darkTerm.codeBar,
-                                                                darkTerm.codeBar.withValues(alpha: 0.0),
-                                                              ],
-                                                            ),
+                                                    ],
+                                                  )
+                                                : Stack(
+                                                    children: [
+                                                      ListView.separated(
+                                                        controller: _extraKeysScrollCtrl,
+                                                        scrollDirection: Axis.horizontal,
+                                                        physics: const BouncingScrollPhysics(),
+                                                        padding: const EdgeInsets.fromLTRB(10, 7, 28, 7),
+                                                        itemCount: extraKeys.length,
+                                                        separatorBuilder: (_, idx) {
+                                                          final curAction = extraKeys[idx].$2;
+                                                          final nextAction = (idx + 1 < extraKeys.length)
+                                                              ? extraKeys[idx + 1].$2
+                                                              : '';
+                                                          final isSignalBoundary =
+                                                              curAction == 'ctrl_c' ||
+                                                              nextAction == 'ctrl_c' ||
+                                                              curAction == 'ctrl_z' ||
+                                                              nextAction == 'ctrl_d';
+                                                          return SizedBox(width: isSignalBoundary ? 10 : 7);
+                                                        },
+                                                        itemBuilder: (_, i) => buildSingleKeyPill(extraKeys[i]),
+                                                      ),
+                                                      Positioned(
+                                                        left: 0,
+                                                        top: 0,
+                                                        bottom: 0,
+                                                        width: 20,
+                                                        child: IgnorePointer(
+                                                          child: ListenableBuilder(
+                                                            listenable: _extraKeysScrollCtrl,
+                                                            builder: (_, __) {
+                                                              final scrolled = _extraKeysScrollCtrl.hasClients &&
+                                                                  _extraKeysScrollCtrl.positions.length == 1 &&
+                                                                  _extraKeysScrollCtrl.position.hasPixels &&
+                                                                  _extraKeysScrollCtrl.offset > 2.0;
+                                                              if (!scrolled) return const SizedBox.shrink();
+                                                              return DecoratedBox(
+                                                                decoration: BoxDecoration(
+                                                                  gradient: LinearGradient(
+                                                                    begin: Alignment.centerLeft,
+                                                                    end: Alignment.centerRight,
+                                                                    colors: [
+                                                                      darkTerm.codeBar,
+                                                                      darkTerm.codeBar.withValues(alpha: 0.0),
+                                                                    ],
+                                                                  ),
+                                                                ),
+                                                              );
+                                                            },
                                                           ),
-                                                        );
-                                                      },
-                                                    ),
-                                                  ),
-                                                ),
-                                                Positioned(
-                                                  right: 0,
-                                                  top: 0,
-                                                  bottom: 0,
-                                                  width: 32,
-                                                  child: IgnorePointer(
-                                                    child: ListenableBuilder(
-                                                      listenable: _extraKeysScrollCtrl,
-                                                      builder: (_, __) {
-                                                        final hasMoreRight = !_extraKeysScrollCtrl.hasClients ||
-                                                            _extraKeysScrollCtrl.positions.length != 1 ||
-                                                            !_extraKeysScrollCtrl.position.hasContentDimensions ||
-                                                            (_extraKeysScrollCtrl.position.maxScrollExtent > 2.0 &&
-                                                                _extraKeysScrollCtrl.position.pixels <
-                                                                    _extraKeysScrollCtrl.position.maxScrollExtent - 2.0);
-                                                        if (!hasMoreRight) return const SizedBox.shrink();
-                                                        return DecoratedBox(
-                                                          decoration: BoxDecoration(
-                                                            gradient: LinearGradient(
-                                                              begin: Alignment.centerLeft,
-                                                              end: Alignment.centerRight,
-                                                              colors: [
-                                                                darkTerm.codeBar.withValues(alpha: 0.0),
-                                                                darkTerm.codeBar.withValues(alpha: 0.82),
-                                                                darkTerm.codeBar,
-                                                              ],
-                                                              stops: const [0.0, 0.62, 0.88],
-                                                            ),
+                                                        ),
+                                                      ),
+                                                      Positioned(
+                                                        right: 0,
+                                                        top: 0,
+                                                        bottom: 0,
+                                                        width: 32,
+                                                        child: IgnorePointer(
+                                                          child: ListenableBuilder(
+                                                            listenable: _extraKeysScrollCtrl,
+                                                            builder: (_, __) {
+                                                              final hasMoreRight = !_extraKeysScrollCtrl.hasClients ||
+                                                                  _extraKeysScrollCtrl.positions.length != 1 ||
+                                                                  !_extraKeysScrollCtrl.position.hasContentDimensions ||
+                                                                  (_extraKeysScrollCtrl.position.maxScrollExtent > 2.0 &&
+                                                                      _extraKeysScrollCtrl.position.pixels <
+                                                                          _extraKeysScrollCtrl.position.maxScrollExtent - 2.0);
+                                                              if (!hasMoreRight) return const SizedBox.shrink();
+                                                              return DecoratedBox(
+                                                                decoration: BoxDecoration(
+                                                                  gradient: LinearGradient(
+                                                                    begin: Alignment.centerLeft,
+                                                                    end: Alignment.centerRight,
+                                                                    colors: [
+                                                                      darkTerm.codeBar.withValues(alpha: 0.0),
+                                                                      darkTerm.codeBar.withValues(alpha: 0.82),
+                                                                      darkTerm.codeBar,
+                                                                    ],
+                                                                    stops: const [0.0, 0.62, 0.88],
+                                                                  ),
+                                                                ),
+                                                              );
+                                                            },
                                                           ),
-                                                        );
-                                                      },
-                                                    ),
+                                                        ),
+                                                      ),
+                                                    ],
                                                   ),
-                                                ),
-                                              ],
-                                            ),
                                           ),
-                                          if (tab.terminalController.selection != null)
+                                          if (hasSel) ...[
                                             Padding(
-                                              padding: const EdgeInsets.fromLTRB(4, 7, 4, 7),
+                                              padding: const EdgeInsets.fromLTRB(4, 7, 2, 7),
                                               child: GrassBagSpringTap(
                                                 onTap: () => _sendExtraKey('copy'),
                                                 pressedScale: 0.90,
                                                 borderRadius: 10,
                                                 haptic: true,
                                                 child: Container(
+                                                  height: 36,
                                                   padding: const EdgeInsets.symmetric(horizontal: 10),
                                                   alignment: Alignment.center,
                                                   decoration: ShapeDecoration(
@@ -2394,6 +2974,79 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                       fontSize: 12,
                                                       fontWeight: FontWeight.w600,
                                                       color: darkTerm.primaryHi,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                            Padding(
+                                              padding: const EdgeInsets.fromLTRB(2, 7, 4, 7),
+                                              child: GrassBagSpringTap(
+                                                onTap: _quoteTerminalToChat,
+                                                pressedScale: 0.90,
+                                                borderRadius: 10,
+                                                haptic: true,
+                                                child: Container(
+                                                  height: 36,
+                                                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                                                  alignment: Alignment.center,
+                                                  decoration: ShapeDecoration(
+                                                    color: darkTerm.primaryHi.withValues(alpha: 0.16),
+                                                    shape: RoundedSuperellipseBorder(
+                                                      borderRadius: BorderRadius.circular(10),
+                                                      side: BorderSide(
+                                                        color: darkTerm.primaryHi.withValues(alpha: 0.42),
+                                                        width: 0.7,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  child: Text(
+                                                    '发给助手',
+                                                    style: TextStyle(
+                                                      fontSize: 12,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: darkTerm.primaryHi,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                          if (narrowDock)
+                                            Padding(
+                                              padding: const EdgeInsets.fromLTRB(2, 7, 4, 7),
+                                              child: Tooltip(
+                                                message: useTwoRows ? '切换单排按键栏' : '展开双排完整按键栏',
+                                                child: GrassBagSpringTap(
+                                                  key: const ValueKey('term-toggle-two-row-keys'),
+                                                  onTap: () => setState(() => _twoRowExtraKeysOverride = !useTwoRows),
+                                                  pressedScale: 0.90,
+                                                  borderRadius: 10,
+                                                  haptic: true,
+                                                  child: Container(
+                                                    width: 28,
+                                                    height: 36,
+                                                    alignment: Alignment.center,
+                                                    decoration: ShapeDecoration(
+                                                      color: useTwoRows
+                                                          ? darkTerm.primaryHi.withValues(alpha: 0.22)
+                                                          : Colors.white.withValues(alpha: 0.085),
+                                                      shape: RoundedSuperellipseBorder(
+                                                        borderRadius: BorderRadius.circular(10),
+                                                        side: BorderSide(
+                                                          color: useTwoRows
+                                                              ? darkTerm.primaryHi.withValues(alpha: 0.48)
+                                                              : Colors.white.withValues(alpha: 0.08),
+                                                          width: 0.6,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    child: Icon(
+                                                      useTwoRows
+                                                          ? CupertinoIcons.rectangle_compress_vertical
+                                                          : CupertinoIcons.rectangle_expand_vertical,
+                                                      size: 14.5,
+                                                      color: useTwoRows ? darkTerm.primaryHi : darkTerm.codeFg,
                                                     ),
                                                   ),
                                                 ),
@@ -2616,13 +3269,15 @@ class _LocalTermTab {
 
   final String id;
   final String hostId;
-  final String title;
+  String title;
   final String cwd;
   final Terminal terminal;
-  final GlobalKey<TerminalViewState> viewKey = GlobalKey<TerminalViewState>();
-  final TerminalController terminalController = TerminalController();
-  final ScrollController scrollController = ScrollController();
-  final FocusNode focusNode = FocusNode();
+  final StringBuffer lineBuffer = StringBuffer();
+  _TerminalPageState? attachedState;
+  GlobalKey<TerminalViewState> viewKey = GlobalKey<TerminalViewState>();
+  TerminalController terminalController = TerminalController();
+  ScrollController scrollController = ScrollController();
+  FocusNode focusNode = FocusNode();
   _TermBackend backend;
   GbridgeClient? ownerClient;
   bool isLocalPty = false;
@@ -2644,17 +3299,51 @@ class _LocalTermTab {
   String? wsChannel;
 
   bool _disposed = false;
+  bool _viewDetached = false;
 
-  void disposeResources() {
-    if (_disposed) return;
-    _disposed = true;
+  void attachToPage(_TerminalPageState state) {
+    attachedState = state;
+    if (_viewDetached && !_disposed) {
+      viewKey = GlobalKey<TerminalViewState>();
+      terminalController = TerminalController();
+      scrollController = ScrollController();
+      focusNode = FocusNode();
+      _viewDetached = false;
+    }
+  }
+
+  void detachFromPage() {
+    attachedState = null;
     resizeDebounce?.cancel();
     resizeDebounce = null;
     streamRetryTimer?.cancel();
     streamRetryTimer = null;
-    terminalController.dispose();
-    scrollController.dispose();
-    focusNode.dispose();
+    streamReconnecting = false;
+    if (_disposed || _viewDetached) return;
+    _viewDetached = true;
+    final oldTermCtrl = terminalController;
+    final oldScrollCtrl = scrollController;
+    final oldFocus = focusNode;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      oldTermCtrl.dispose();
+      oldScrollCtrl.dispose();
+      oldFocus.dispose();
+    });
+  }
+
+  void disposeResources() {
+    if (_disposed) return;
+    _disposed = true;
+    attachedState = null;
+    resizeDebounce?.cancel();
+    resizeDebounce = null;
+    streamRetryTimer?.cancel();
+    streamRetryTimer = null;
+    if (!_viewDetached) {
+      terminalController.dispose();
+      scrollController.dispose();
+      focusNode.dispose();
+    }
   }
 }
 
@@ -2785,6 +3474,79 @@ class _TerminalKeyboardMargin extends StatelessWidget {
           child: child,
         ),
       ),
+    );
+  }
+}
+
+class _RenameTerminalTabSheetBody extends StatefulWidget {
+  const _RenameTerminalTabSheetBody({
+    required this.initialTitle,
+    required this.tier,
+    required this.onSave,
+    required this.onCancel,
+  });
+
+  final String initialTitle;
+  final GrassBagGlassTier tier;
+  final ValueChanged<String> onSave;
+  final VoidCallback onCancel;
+
+  @override
+  State<_RenameTerminalTabSheetBody> createState() => _RenameTerminalTabSheetBodyState();
+}
+
+class _RenameTerminalTabSheetBodyState extends State<_RenameTerminalTabSheetBody> {
+  late final TextEditingController _nameCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(text: widget.initialTitle);
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        GrassBagTextField(
+          controller: _nameCtrl,
+          autofocus: true,
+          placeholder: '输入标签名称…',
+          insideGlass: true,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (v) => widget.onSave(v.trim()),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: GrassBagSecondaryGlassButton(
+                label: '取消',
+                tier: widget.tier,
+                insideGlass: true,
+                onTap: widget.onCancel,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: GrassBagPrimaryGlassButton(
+                label: '保存',
+                tier: widget.tier,
+                insideGlass: true,
+                onTap: () => widget.onSave(_nameCtrl.text.trim()),
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 }

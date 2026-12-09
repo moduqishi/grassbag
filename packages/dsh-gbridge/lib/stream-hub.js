@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isPlainObject } from './http-util.js';
+import { inspectEndpointParamMeta } from './gateway.js';
 import { extractFailureInfo } from './normalizer.js';
 import { InboxSpliceTracker, extractQueueFromInboxProjection, readLiveAgentInbox } from './inbox-queue.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
@@ -95,12 +96,8 @@ function createAsyncQueue(signal) {
 }
 
 function sessionFollowUsesAddress(gateway) {
-  try {
-    const desc = gateway?.typert?.local?.get?.('session/follow');
-    return Boolean(desc?.parameters?.[0]?.codec?.jsonSchema?.properties?.address);
-  } catch {
-    return false;
-  }
+  const meta = inspectEndpointParamMeta(gateway, 'session/follow', 0);
+  return Boolean(meta?.codecMeta?.fields?.address);
 }
 
 export class StreamHub {
@@ -373,11 +370,35 @@ export class StreamHub {
           this.pendingTurnEndTimers.set(statusSid, fallbackTimer);
         }
       }
+      if (ev === 'api-session/error' && Array.isArray(args) && args.length >= 1) {
+        const errSid = args[0] != null ? String(args[0]) : null;
+        const errMsg = args[1] != null ? String(args[1]) : 'DSH 会话运行出错';
+        if (errSid) {
+          this._clearPendingTurnEndTimer(errSid);
+          this.ephemeralSessions?.noteSubscriberChange?.(errSid, { isTurnActive: false });
+          this.publish(`session:${errSid}`, 'turn.error', {
+            sessionId: errSid,
+            message: errMsg,
+            error: errMsg,
+          });
+        }
+      }
       if (ev.startsWith('api-session/') && this.ephemeralSessions) {
         const firstArg = args[0];
         const eventSid = firstArg?.sessionId ?? firstArg?.id ?? (typeof firstArg === 'string' ? firstArg : null);
         const eventCwd = firstArg?.cwd ?? firstArg?.projections?.values?.workingDirectory ?? '';
+        if (eventSid && this.ephemeralSessions.isDeletedSession(String(eventSid))) {
+          return;
+        }
         if (eventSid && this.ephemeralSessions.isEphemeralSession(String(eventSid), eventCwd)) {
+          // Never broadcast ephemeral session IDs on the shared `host` list channel,
+          // but DO deliver `session.status` to the active ephemeral `session:<id>` channel!
+          if (ev === 'api-session/status' && args.length >= 2) {
+            this.publish(`session:${String(eventSid)}`, 'session.status', {
+              sessionId: String(eventSid),
+              running: Boolean(args[1]),
+            });
+          }
           return;
         }
       }
@@ -430,7 +451,7 @@ export class StreamHub {
         item._waitAbort = waitAbort;
         Promise.resolve().then(async () => {
           try {
-            const stream = await this.gateway.stream(
+            const stream = await this.gateway.openStream(
               'userQuestions/attachWait',
               { agentId: String(item.sessionId), callId: String(waitInfo.callId) },
               { signal: waitAbort.signal, peer: item.gatewayPeer },
@@ -1166,7 +1187,7 @@ export class StreamHub {
     if (prefix === 'session') {
       endpoint = 'session/follow';
       args = sessionFollowUsesAddress(this.gateway)
-        ? { address: { kind: 'session', sessionId: targetId }, assistantStream: true, activate: true }
+        ? { address: { kind: 'session', sessionId: targetId }, assistantStream: true }
         : { sessionId: targetId };
     } else if (prefix === 'terminal') {
       if (this.gateway?.has('terminal/attach')) {

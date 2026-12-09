@@ -454,10 +454,17 @@ class GbridgeClient {
     String? turnId,
     int? atSeq,
     String? title,
+    bool replaceEphemeral = false,
   }) {
     final v = _vanilla;
     if (v != null) {
-      return v.forkSession(sessionId, turnId: turnId, atSeq: atSeq, title: title);
+      return v.forkSession(
+        sessionId,
+        turnId: turnId,
+        atSeq: atSeq,
+        title: title,
+        replaceEphemeral: replaceEphemeral,
+      );
     }
     return _transport.requestJson(
       'POST',
@@ -466,6 +473,7 @@ class GbridgeClient {
         if (turnId != null) 'turnId': turnId,
         if (atSeq != null) 'atSeq': atSeq,
         if (title != null) 'title': title,
+        if (replaceEphemeral) 'replaceEphemeral': true,
       },
     );
   }

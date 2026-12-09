@@ -24,10 +24,18 @@ int _estimateNestedComplexity(Map<String, dynamic> map) {
   return score;
 }
 
+bool _canOffloadJsonToIsolate() {
+  if (kIsWeb) return false;
+  final binding = WidgetsBinding.instance;
+  if (binding is! WidgetsFlutterBinding) return false;
+  // Never spawn out-of-band isolates under `TestWidgetsFlutterBinding` / `AutomatedTestWidgetsFlutterBinding`.
+  return !binding.runtimeType.toString().contains('Test');
+}
+
 Future<Object?> _decodeJsonOffUiIfLarge(String raw) async {
   // Offload multi-tens-of-KB JSON cache parsing (e.g. multi-MB offline_history_v1.json)
   // onto a background isolate on real native runtimes so Flutter Frame 0/1 stays locked at 120fps!
-  if (raw.length > 32 * 1024 && !kIsWeb && WidgetsBinding.instance is WidgetsFlutterBinding) {
+  if (raw.length > 32 * 1024 && _canOffloadJsonToIsolate()) {
     return compute(_decodeJsonTopLevel, raw);
   }
   return jsonDecode(raw);
@@ -36,9 +44,7 @@ Future<Object?> _decodeJsonOffUiIfLarge(String raw) async {
 Future<String> _encodeJsonOffUiIfLarge(Map<String, dynamic> value) async {
   // Offload large offline history & startup snapshot serialization off the UI isolate
   // so post-turn persistence never drops 120Hz scroll/animation frames.
-  if (_estimateNestedComplexity(value) >= 24 &&
-      !kIsWeb &&
-      WidgetsBinding.instance is WidgetsFlutterBinding) {
+  if (_estimateNestedComplexity(value) >= 24 && _canOffloadJsonToIsolate()) {
     return compute(_encodeJsonTopLevel, value);
   }
   return jsonEncode(value);
@@ -65,6 +71,7 @@ class GrassBagStorage {
   static const _kStartupSnapshotFile = 'startup_snapshot_v1.json';
 
   SharedPreferences? _cachedPrefs;
+  int _resetEpoch = 0;
 
   Future<SharedPreferences?> _prefs() async {
     if (_cachedPrefs != null) return _cachedPrefs;
@@ -190,8 +197,13 @@ class GrassBagStorage {
   }
 
   static Future<void> _webSecretLock = Future<void>.value();
+  static Zone? _webSecretLockZone;
 
   static Future<T> _serializeWebSecretOp<T>(Future<T> Function() op) {
+    if (!identical(_webSecretLockZone, Zone.current)) {
+      _webSecretLockZone = Zone.current;
+      _webSecretLock = Future<void>.value();
+    }
     final completer = Completer<T>();
     _webSecretLock = _webSecretLock.then((_) async {
       try {
@@ -204,14 +216,18 @@ class GrassBagStorage {
   }
 
   Future<String?> loadWebSecret(String key) async {
-    await _webSecretLock;
+    if (identical(_webSecretLockZone, Zone.current)) {
+      await _webSecretLock;
+    }
     final map = await _loadWebSecretsMap();
     return map[key];
   }
 
   Future<Map<String, String?>> loadWebSecretsBatch(List<String> keys) async {
     if (keys.isEmpty) return const {};
-    await _webSecretLock;
+    if (identical(_webSecretLockZone, Zone.current)) {
+      await _webSecretLock;
+    }
     final map = await _loadWebSecretsMap();
     return <String, String?>{for (final k in keys) k: map[k]};
   }
@@ -245,7 +261,57 @@ class GrassBagStorage {
     });
   }
 
+  static Future<void> _offlineHistoryLock = Future<void>.value();
+  static Zone? _offlineLockZone;
+  static int _activeOfflineOps = 0;
+  static Future<void> _startupSnapshotLock = Future<void>.value();
+  static Zone? _startupLockZone;
+  static int _activeStartupOps = 0;
+
+  static Future<T> _serializeOfflineHistoryWrite<T>(Future<T> Function() op) {
+    if (!identical(_offlineLockZone, Zone.current)) {
+      _offlineLockZone = Zone.current;
+      _offlineHistoryLock = Future<void>.value();
+      _activeOfflineOps = 0;
+    }
+    _activeOfflineOps++;
+    final completer = Completer<T>();
+    _offlineHistoryLock = _offlineHistoryLock.then((_) async {
+      try {
+        completer.complete(await op());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      } finally {
+        if (_activeOfflineOps > 0) _activeOfflineOps--;
+      }
+    });
+    return completer.future;
+  }
+
+  static Future<T> _serializeStartupSnapshotWrite<T>(Future<T> Function() op) {
+    if (!identical(_startupLockZone, Zone.current)) {
+      _startupLockZone = Zone.current;
+      _startupSnapshotLock = Future<void>.value();
+      _activeStartupOps = 0;
+    }
+    _activeStartupOps++;
+    final completer = Completer<T>();
+    _startupSnapshotLock = _startupSnapshotLock.then((_) async {
+      try {
+        completer.complete(await op());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      } finally {
+        if (_activeStartupOps > 0) _activeStartupOps--;
+      }
+    });
+    return completer.future;
+  }
+
   Future<Map<String, dynamic>> loadOfflineHistory() async {
+    if (_activeOfflineOps > 0 && identical(_offlineLockZone, Zone.current)) {
+      await _offlineHistoryLock;
+    }
     final native = GrassBagNativeBridge.instance;
     if (native.isAndroidNative) {
       final fileRaw = await native.readCacheJson(_kOfflineHistoryFile);
@@ -266,12 +332,21 @@ class GrassBagStorage {
       try {
         final decoded = await _decodeJsonOffUiIfLarge(legacyRaw);
         if (decoded is Map<String, dynamic>) {
-          unawaited(() async {
-            final moved = await native.writeCacheJson(_kOfflineHistoryFile, legacyRaw);
-            if (moved) {
-              await p?.remove(_kOfflineHistoryKey);
-            }
-          }());
+          final myEpoch = _resetEpoch;
+          unawaited(
+            _serializeOfflineHistoryWrite(() async {
+              if (myEpoch != _resetEpoch) return;
+              final existing = await native.readCacheJson(_kOfflineHistoryFile);
+              if (existing != null && existing.isNotEmpty) {
+                await p?.remove(_kOfflineHistoryKey);
+                return;
+              }
+              final moved = await native.writeCacheJson(_kOfflineHistoryFile, legacyRaw);
+              if (moved && myEpoch == _resetEpoch) {
+                await p?.remove(_kOfflineHistoryKey);
+              }
+            }),
+          );
           return decoded;
         }
       } catch (_) {}
@@ -288,27 +363,36 @@ class GrassBagStorage {
     }
   }
 
-  Future<void> saveOfflineHistory(Map<String, dynamic> history) async {
-    final encoded = await _encodeJsonOffUiIfLarge(history);
-    final native = GrassBagNativeBridge.instance;
-    if (native.isAndroidNative) {
-      final ok = await native.writeCacheJson(_kOfflineHistoryFile, encoded);
-      if (ok) {
-        final p = await _prefs();
-        if (p != null && p.containsKey(_kOfflineHistoryKey)) {
-          await p.remove(_kOfflineHistoryKey);
+  Future<void> saveOfflineHistory(Map<String, dynamic> history) {
+    final myEpoch = _resetEpoch;
+    final snapshotCopy = Map<String, dynamic>.from(history);
+    return _serializeOfflineHistoryWrite(() async {
+      if (myEpoch != _resetEpoch) return;
+      final encoded = await _encodeJsonOffUiIfLarge(snapshotCopy);
+      if (myEpoch != _resetEpoch) return;
+      final native = GrassBagNativeBridge.instance;
+      if (native.isAndroidNative) {
+        final ok = await native.writeCacheJson(_kOfflineHistoryFile, encoded);
+        if (ok) {
+          final p = await _prefs();
+          if (myEpoch == _resetEpoch && p != null && p.containsKey(_kOfflineHistoryKey)) {
+            await p.remove(_kOfflineHistoryKey);
+          }
+          return;
         }
-        return;
       }
-    }
-    final p = await _prefs();
-    if (p == null) return;
-    try {
-      await p.setString(_kOfflineHistoryKey, encoded);
-    } catch (_) {}
+      final p = await _prefs();
+      if (p == null || myEpoch != _resetEpoch) return;
+      try {
+        await p.setString(_kOfflineHistoryKey, encoded);
+      } catch (_) {}
+    });
   }
 
   Future<Map<String, dynamic>> loadStartupSnapshot() async {
+    if (_activeStartupOps > 0 && identical(_startupLockZone, Zone.current)) {
+      await _startupSnapshotLock;
+    }
     final native = GrassBagNativeBridge.instance;
     if (native.isAndroidNative) {
       final raw = await native.readCacheJson(_kStartupSnapshotFile);
@@ -335,12 +419,21 @@ class GrassBagStorage {
       final decoded = await _decodeJsonOffUiIfLarge(raw);
       if (decoded is Map<String, dynamic>) {
         if (native.isAndroidNative) {
-          unawaited(() async {
-            final moved = await native.writeCacheJson(_kStartupSnapshotFile, raw);
-            if (moved) {
-              await p?.remove(_kStartupSnapshotKey);
-            }
-          }());
+          final myEpoch = _resetEpoch;
+          unawaited(
+            _serializeStartupSnapshotWrite(() async {
+              if (myEpoch != _resetEpoch) return;
+              final existing = await native.readCacheJson(_kStartupSnapshotFile);
+              if (existing != null && existing.isNotEmpty) {
+                await p?.remove(_kStartupSnapshotKey);
+                return;
+              }
+              final moved = await native.writeCacheJson(_kStartupSnapshotFile, raw);
+              if (moved && myEpoch == _resetEpoch) {
+                await p?.remove(_kStartupSnapshotKey);
+              }
+            }),
+          );
         }
         return decoded;
       }
@@ -350,24 +443,30 @@ class GrassBagStorage {
     }
   }
 
-  Future<void> saveStartupSnapshot(Map<String, dynamic> snapshot) async {
-    final encoded = await _encodeJsonOffUiIfLarge(snapshot);
-    final native = GrassBagNativeBridge.instance;
-    if (native.isAndroidNative) {
-      final ok = await native.writeCacheJson(_kStartupSnapshotFile, encoded);
-      if (ok) {
-        final p = await _prefs();
-        if (p != null && p.containsKey(_kStartupSnapshotKey)) {
-          await p.remove(_kStartupSnapshotKey);
+  Future<void> saveStartupSnapshot(Map<String, dynamic> snapshot) {
+    final myEpoch = _resetEpoch;
+    final snapshotCopy = Map<String, dynamic>.from(snapshot);
+    return _serializeStartupSnapshotWrite(() async {
+      if (myEpoch != _resetEpoch) return;
+      final encoded = await _encodeJsonOffUiIfLarge(snapshotCopy);
+      if (myEpoch != _resetEpoch) return;
+      final native = GrassBagNativeBridge.instance;
+      if (native.isAndroidNative) {
+        final ok = await native.writeCacheJson(_kStartupSnapshotFile, encoded);
+        if (ok) {
+          final p = await _prefs();
+          if (myEpoch == _resetEpoch && p != null && p.containsKey(_kStartupSnapshotKey)) {
+            await p.remove(_kStartupSnapshotKey);
+          }
+          return;
         }
-        return;
       }
-    }
-    final p = await _prefs();
-    if (p == null) return;
-    try {
-      await p.setString(_kStartupSnapshotKey, encoded);
-    } catch (_) {}
+      final p = await _prefs();
+      if (p == null || myEpoch != _resetEpoch) return;
+      try {
+        await p.setString(_kStartupSnapshotKey, encoded);
+      } catch (_) {}
+    });
   }
 
   Future<List<Map<String, dynamic>>> loadPendingOutbox() async {
@@ -398,6 +497,15 @@ class GrassBagStorage {
   }
 
   void resetCacheForTest() {
+    _resetEpoch++;
     _cachedPrefs = null;
+    _webSecretLock = Future<void>.value();
+    _webSecretLockZone = null;
+    _offlineHistoryLock = Future<void>.value();
+    _offlineLockZone = null;
+    _activeOfflineOps = 0;
+    _startupSnapshotLock = Future<void>.value();
+    _startupLockZone = null;
+    _activeStartupOps = 0;
   }
 }

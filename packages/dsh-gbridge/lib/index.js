@@ -956,8 +956,8 @@ export function createGbridgeCore(ctx, options = {}) {
     }
   };
 
-  const dispose = () => {
-    ephemeralSessions.dispose();
+  const dispose = ({ preserveActiveEphemeral = false } = {}) => {
+    ephemeralSessions.dispose({ preserveActive: Boolean(preserveActiveEphemeral) });
     hub.dispose();
     phoneState.dispose();
     gateway.dispose?.();
@@ -1226,6 +1226,7 @@ export function createPairingController(ctx, core, config = {}) {
   };
   let lanHandle = null;
   let lanWanted = false;
+  let lanPausedByUser = false;
   let lanOpChain = Promise.resolve();
   let disposed = false;
   let mdnsHandle = null;
@@ -1384,7 +1385,7 @@ export function createPairingController(ctx, core, config = {}) {
   };
 
   const computeShouldAutoEnableLan = () => {
-    if (udsPath) return false;
+    if (udsPath || lanPausedByUser) return false;
     if (config.lanEnabled === false || process.env.GBRIDGE_LAN_ENABLED === '0') return false;
     const wsInfo = inspectWebServerBinding(ctx);
     // ZERO-CONFLICT RULE: If `dsh web` is ALREADY bound to a non-loopback LAN/proxy host,
@@ -1626,9 +1627,11 @@ export function createPairingController(ctx, core, config = {}) {
     if (action === 'setLanEnabled') {
       const enabled = Boolean(body?.enabled);
       if (enabled) {
+        lanPausedByUser = false;
         await startLan();
         return getSnapshot();
       }
+      lanPausedByUser = true;
       if (deferLanStop) {
         lanWanted = false;
         const snap = getSnapshot();
@@ -1659,6 +1662,7 @@ export function createPairingController(ctx, core, config = {}) {
       if (!Number.isInteger(nextPort) || nextPort < 0 || nextPort > 65535) {
         throw new GbridgeError(400, 'gbridge/invalid_port', 'port must be an integer between 0 and 65535');
       }
+      lanPausedByUser = false;
       await startLan(nextPort, {
         deferPrevDispose: Boolean(deferPrevDispose),
         onDeferredDispose,
@@ -1714,7 +1718,7 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => () => {
     pairing.dispose();
-    core.dispose();
+    core.dispose({ preserveActiveEphemeral: true });
   }, 'gbridge: core lifecycle');
 
   if (typeof ctx.inject === 'function') {
@@ -2039,7 +2043,7 @@ export function apply(ctx, config = {}) {
   // Zero-conflict Desktop / loopback LAN Bridge startup:
   // Wait for `typertGateway` so Desktop's internal webServer binding is already known and avoided!
   const maybeStartLan = () => {
-    if (pairing.computeShouldAutoEnableLan() && !pairing.getSnapshot()?.lanListening) {
+    if (pairing.computeShouldAutoEnableLan() && !pairing.getSnapshot()?.lan?.listening) {
       pairing.startLan().catch((err) => {
         logger?.warn?.('[gbridge] auto-start LAN bridge failed:', err?.message || err);
       });

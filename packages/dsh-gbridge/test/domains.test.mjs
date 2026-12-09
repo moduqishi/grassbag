@@ -355,7 +355,15 @@ test('DSH 0.2.2-rc.5 strict Zod adapters: schedules, goals, diffs, archive-delet
         };
       }
       if (ep === 'goals/get') return { ok: true, value: { id: 'g-1', revision: 3, objective: 'Ship clean build', phase: 'active' } };
-      if (ep === 'session/list') return { ok: true, value: [{ sessionId: 's-1', title: 'GrassBag Audit', cwd: '/tmp/gb' }] };
+      if (ep === 'session/list') {
+        return {
+          ok: true,
+          value: [
+            { sessionId: 's-1', title: 'GrassBag Audit', cwd: '/tmp/gb' },
+            { sessionId: 's-del', title: 'GrassBag ToDelete', cwd: '/tmp/gb' },
+          ],
+        };
+      }
       if (ep === 'session/page') {
         return {
           ok: true,
@@ -438,9 +446,10 @@ test('DSH 0.2.2-rc.5 strict Zod adapters: schedules, goals, diffs, archive-delet
   const gpCall = calls.find((c) => c.ep === 'goals/pause');
   assert.deepEqual(gpCall.args.ref, { id: 'g-1', revision: 3 });
 
-  // 4. DELETE /sessions/:id falls back to workspace/archiveSession
-  const sDel = await jsonReq(port, '/sessions/s-1', { method: 'DELETE' });
+  // 4. DELETE /sessions/:id stops activity via workspace/archiveSession and hides purged session from listings/search
+  const sDel = await jsonReq(port, '/sessions/s-del', { method: 'DELETE' });
   assert.equal(sDel.status, 200);
+  assert.equal(sDel.json.deleted, true);
   assert.equal(sDel.json.archived, true);
 
   // 5. PUT /sessions/:id/permission dispatches /permission <preset>
@@ -1133,9 +1142,11 @@ test('v60 regression: discover SSRF/credential guard, attachment sandbox headers
   writeFileSync(join(wsRoot, '..foo.txt'), 'legit double-dot filename\n', 'utf8');
   t.after(() => rmSync(wsRoot, { recursive: true, force: true }));
 
+  let seenDiscoverReq = null;
   const supported = new Set([
     'settings/read',
     'credentials/read',
+    'llm/discoverModels',
     'session/attachment',
     'workspace/list',
   ]);
@@ -1144,7 +1155,22 @@ test('v60 regression: discover SSRF/credential guard, attachment sandbox headers
     collectSrcClaims: () => [...supported],
     operatorPeer: () => ({ id: 'op' }),
     async dispatchRpc(ep, payload) {
+      if (ep === 'llm/discoverModels') {
+        seenDiscoverReq = payload?.args ?? payload;
+        return { ok: true, value: [{ id: 'deepseek-chat', name: 'DeepSeek V3' }] };
+      }
       if (ep === 'settings/read') {
+        if ((payload?.args?.ns ?? payload?.ns) === 'llm-deepseek') {
+          return {
+            ok: true,
+            value: {
+              value: {
+                baseURL: 'https://custom-ds.internal.example/v1',
+                apiKeyEnv: 'DEEPSEEK_API_KEY',
+              },
+            },
+          };
+        }
         return {
           ok: true,
           value: {
@@ -1203,6 +1229,20 @@ test('v60 regression: discover SSRF/credential guard, attachment sandbox headers
     },
   });
   assert.equal(exfilRes.status, 403);
+
+  // Authorizes root-level `llm-deepseek` stored apiKeyEnv against its configured baseURL
+  const dsOkRes = await jsonReq(port, '/providers/discover', {
+    method: 'POST',
+    body: {
+      settingsNs: 'llm-deepseek',
+      provider: 'deepseek-official',
+      baseURL: 'https://custom-ds.internal.example/v1',
+      apiKeyEnv: 'DEEPSEEK_API_KEY',
+    },
+  });
+  assert.equal(dsOkRes.status, 200);
+  assert.equal(seenDiscoverReq?.request?.apiKey, 'sk-super-secret');
+  assert.equal(Array.isArray(dsOkRes.json?.models), true);
 
   // Rejects non-http(s) scheme
   const badScheme = await jsonReq(port, '/providers/discover', {

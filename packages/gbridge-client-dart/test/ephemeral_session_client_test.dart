@@ -157,5 +157,215 @@ void main() {
       expect(rpcCalls, contains('workspace/archiveSession'));
       expect(rpcCalls, contains('workspace/unarchiveSession'));
     });
+
+    test('VanillaDshAdapter getSessionTurns self-heals required throughSeq when strict DSH host rejects omitted throughSeq', () async {
+      final pageRequests = <Map<String, dynamic>>[];
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((req) async {
+        final path = req.uri.path;
+        req.response.headers.contentType = ContentType.json;
+        if (path.startsWith('/api/')) {
+          final ep = path.substring('/api/'.length);
+          final raw = await utf8.decoder.bind(req).join();
+          final body = raw.isNotEmpty ? (jsonDecode(raw) as Map<String, dynamic>) : <String, dynamic>{};
+          final args = ((body['payload'] as Map<String, dynamic>?)?['args'] as Map<String, dynamic>?) ?? body;
+          final innerReq = (args['request'] as Map<String, dynamic>?) ?? args;
+
+          if (ep == 'session/projections') {
+            req.response.write(jsonEncode({
+              'result': {
+                'ok': true,
+                'value': {'asOfSeq': 7, 'values': <String, dynamic>{}},
+              },
+            }));
+          } else if (ep == 'session/page') {
+            pageRequests.add(Map<String, dynamic>.from(innerReq));
+            if (!innerReq.containsKey('throughSeq')) {
+              req.response.write(jsonEncode({
+                'result': {
+                  'ok': false,
+                  'error': {
+                    'code': 'gateway/input-invalid',
+                    'message': 'wire field "request" failed boundary validation',
+                  },
+                },
+              }));
+            } else {
+              req.response.write(jsonEncode({
+                'result': {
+                  'ok': true,
+                  'value': {'records': <dynamic>[], 'hasMore': false},
+                },
+              }));
+            }
+          } else {
+            req.response.write(jsonEncode({
+              'result': {'ok': true, 'value': <String, dynamic>{}},
+            }));
+          }
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final client = GbridgeClient(
+        HostEndpoint.http(
+          baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+          token: 'tok',
+        ),
+        autoReconnect: false,
+      )..enableVanillaDirectMode(dshVersion: '0.2.2-rc.5');
+      addTearDown(client.dispose);
+
+      final page = await client.getSessionTurns('ephem-sid-strict');
+      expect(page.turns, isEmpty);
+      expect(pageRequests.length, 2);
+      expect(pageRequests.first.containsKey('throughSeq'), isFalse);
+      expect(pageRequests.last['throughSeq'], 7);
+    });
+
+    test('TurnStreamReducer handles turn.error and assistant-stream/error cleanly without stranding running tools', () {
+      final reducer = TurnStreamReducer();
+      expect(
+        reducer.apply(
+          StreamFrame.fromJson({
+            'op': 'event',
+            'channel': 'session:s1',
+            'type': 'turn.start',
+            'data': {'turnId': 't-err-1', 'eventSeq': 1},
+          }),
+        ),
+        isTrue,
+      );
+      reducer.apply(
+        StreamFrame.fromJson({
+          'op': 'event',
+          'channel': 'session:s1',
+          'type': 'tool.call',
+          'data': {'turnId': 't-err-1', 'callId': 'c-1', 'name': 'bash', 'eventSeq': 2},
+        }),
+      );
+      expect(
+        reducer.apply(
+          StreamFrame.fromJson({
+            'op': 'event',
+            'channel': 'session:s1',
+            'type': 'turn.delta',
+            'data': {
+              'turnId': 't-err-1',
+              'eventSeq': 3,
+              'chunks': [
+                {
+                  'type': 'assistant-stream/error',
+                  'error': {'code': 'rate_limit', 'message': 'Too many requests'},
+                },
+              ],
+            },
+          }),
+        ),
+        isTrue,
+      );
+      expect(reducer.turns.single.errorCode, 'rate_limit');
+      expect(reducer.turns.single.errorMessage, 'Too many requests');
+
+      expect(
+        reducer.apply(
+          StreamFrame.fromJson({
+            'op': 'event',
+            'channel': 'session:s1',
+            'type': 'turn.error',
+            'data': {
+              'turnId': 't-err-1',
+              'eventSeq': 4,
+              'code': 'rate_limit',
+              'message': 'Too many requests',
+            },
+          }),
+        ),
+        isTrue,
+      );
+      final settled = reducer.turns.single;
+      expect(settled.status, 'error');
+      final tool = settled.steps.whereType<ToolStep>().single;
+      expect(tool.status, 'error');
+      final notices = settled.steps.whereType<NoticeStep>().toList();
+      expect(notices.length, 1);
+      expect(notices.single.text, '[rate_limit] Too many requests');
+    });
+
+    test('VanillaDshAdapter persistent deleteSession keeps session archived on stock dsh web and hides via tombstone', () async {
+      final rpcCalls = <String>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+
+      server.listen((req) async {
+        final path = req.uri.path;
+        req.response.headers.contentType = ContentType.json;
+        if (path.startsWith('/api/')) {
+          final ep = path.substring('/api/'.length);
+          rpcCalls.add(ep);
+          if (ep == 'session/delete') {
+            req.response.statusCode = 404;
+            req.response.write(jsonEncode({'error': 'not mounted'}));
+          } else if (ep == 'session/list') {
+            req.response.write(jsonEncode({
+              'result': {
+                'ok': true,
+                'value': {
+                  'items': [
+                    {'sessionId': 'pers-del-1', 'title': 'Deleted Chat', 'archived': true},
+                    {'sessionId': 'pers-keep-2', 'title': 'Kept Chat'},
+                  ],
+                },
+              },
+            }));
+          } else if (ep == 'session/search') {
+            req.response.write(jsonEncode({
+              'result': {
+                'ok': true,
+                'value': {
+                  'items': [
+                    {'sessionId': 'pers-del-1', 'title': 'Deleted Chat'},
+                    {'sessionId': 'pers-keep-2', 'title': 'Kept Chat'},
+                  ],
+                },
+              },
+            }));
+          } else {
+            req.response.write(jsonEncode({
+              'result': {'ok': true, 'value': <String, dynamic>{}},
+            }));
+          }
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final client = GbridgeClient(
+        HostEndpoint.http(
+          baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+          token: 'tok',
+        ),
+        autoReconnect: false,
+      )..enableVanillaDirectMode(dshVersion: '0.2.2-rc.5');
+      addTearDown(client.dispose);
+
+      await client.deleteSession('pers-del-1', ephemeral: false);
+      expect(rpcCalls, contains('workspace/archiveSession'));
+      expect(rpcCalls, isNot(contains('workspace/unarchiveSession')));
+
+      final allIncludingArchived = await client.listSessions(includeArchived: true);
+      expect(allIncludingArchived.map((s) => s.id), ['pers-keep-2']);
+
+      final searchHits = await client.searchSessions('Chat');
+      expect(searchHits.map((h) => h['sessionId']), ['pers-keep-2']);
+    });
   });
 }

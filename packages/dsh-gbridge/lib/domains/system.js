@@ -637,15 +637,41 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     }
     // Resolve stored DSH credential ref server-side ONLY when the target baseURL strictly matches
     // an already-configured provider using that exact apiKeyEnv (prevents secret exfiltration to arbitrary URLs).
+    const BUILTIN_CRED_DEFAULT_URLS = {
+      DEEPSEEK_API_KEY: ['https://api.deepseek.com', 'https://api.deepseek.com/v1'],
+      OPENAI_API_KEY: ['https://api.openai.com', 'https://api.openai.com/v1'],
+      ANTHROPIC_API_KEY: ['https://api.anthropic.com', 'https://api.anthropic.com/v1'],
+      GEMINI_API_KEY: [
+        'https://generativelanguage.googleapis.com',
+        'https://generativelanguage.googleapis.com/v1beta',
+        'https://generativelanguage.googleapis.com/v1beta/openai',
+      ],
+      OPENROUTER_API_KEY: ['https://openrouter.ai/api/v1'],
+    };
     const envRef = typeof body.apiKeyEnv === 'string' ? body.apiKeyEnv.trim() : '';
     if (!requestObj.apiKey && envRef && VALID_CRED_REF_RE.test(envRef)) {
       let authorized = false;
-      if (gateway.has('settings/describe')) {
+      const defaultAllowed = (BUILTIN_CRED_DEFAULT_URLS[envRef] ?? [])
+        .map((u) => normalizeDiscoverUrl(u))
+        .filter(Boolean);
+      if (!requestedNormUrl || defaultAllowed.includes(requestedNormUrl)) {
+        authorized = true;
+      }
+      if (!authorized && gateway.has('settings/describe')) {
         try {
           const desc = await gateway.call('settings/describe', {}, { peer });
           for (const ns of desc?.namespaces ?? []) {
             const val = ns?.value;
             if (!val || typeof val !== 'object') continue;
+            // Support root-level apiKeyEnv namespaces (`llm-deepseek`, `llm-commandcode`)
+            const rootEnv = typeof val.apiKeyEnv === 'string' ? val.apiKeyEnv.trim() : '';
+            if (rootEnv && rootEnv === envRef) {
+              const rootSavedNorm = normalizeDiscoverUrl(val.baseURL ?? val.apiBase);
+              if (!requestedNormUrl || (rootSavedNorm && rootSavedNorm === requestedNormUrl)) {
+                authorized = true;
+                break;
+              }
+            }
             const customProviders = Array.isArray(val.customProviders)
               ? val.customProviders
               : (val.customProviders && typeof val.customProviders === 'object' ? Object.values(val.customProviders) : []);
@@ -665,6 +691,40 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
         } catch (err) {
           logSuppressed(ctx?.logger, 'system', err, { detail: `settings/describe failed while verifying apiKeyEnv=${envRef}` });
         }
+      } else if (!authorized && gateway.has('settings/read')) {
+        const candidateNamespaces = [...new Set([settingsNs, 'llm-pi-ai'].filter(Boolean))];
+        for (const nsName of candidateNamespaces) {
+          try {
+            const readRes = await gateway.call('settings/read', { ns: nsName }, { peer });
+            const val = readRes?.value ?? readRes;
+            if (!val || typeof val !== 'object') continue;
+            const rootEnv = typeof val.apiKeyEnv === 'string' ? val.apiKeyEnv.trim() : '';
+            if (rootEnv && rootEnv === envRef) {
+              const rootSavedNorm = normalizeDiscoverUrl(val.baseURL ?? val.apiBase);
+              if (!requestedNormUrl || (rootSavedNorm && rootSavedNorm === requestedNormUrl)) {
+                authorized = true;
+                break;
+              }
+            }
+            const customProviders = Array.isArray(val.customProviders)
+              ? val.customProviders
+              : (val.customProviders && typeof val.customProviders === 'object' ? Object.values(val.customProviders) : []);
+            const providersMap = val.providers && typeof val.providers === 'object' ? Object.values(val.providers) : [];
+            for (const entry of [...customProviders, ...providersMap]) {
+              if (!entry || typeof entry !== 'object') continue;
+              const entryEnv = typeof entry.apiKeyEnv === 'string' ? entry.apiKeyEnv.trim() : '';
+              if (entryEnv !== envRef) continue;
+              const savedNorm = normalizeDiscoverUrl(entry.baseURL ?? entry.baseUrl);
+              if (!requestedNormUrl || (savedNorm && savedNorm === requestedNormUrl)) {
+                authorized = true;
+                break;
+              }
+            }
+            if (authorized) break;
+          } catch (err) {
+            logSuppressed(ctx?.logger, 'system', err, { detail: `settings/read(${nsName}) failed while verifying apiKeyEnv=${envRef}` });
+          }
+        }
       }
       if (!authorized && requestedNormUrl) {
         throw new GbridgeError(
@@ -676,10 +736,13 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       if (authorized) {
         try {
           const credsSvc = ctx.get?.('credentials');
-          const resolved =
+          let resolved =
             (typeof credsSvc?.resolve === 'function' ? await credsSvc.resolve(envRef) : null) ??
             (typeof credsSvc?.get === 'function' ? await credsSvc.get(envRef) : null) ??
             (typeof credsSvc?.getValue === 'function' ? await credsSvc.getValue(envRef) : null);
+          if (resolved == null && gateway.has('credentials/read')) {
+            resolved = await gateway.call('credentials/read', { key: envRef, name: envRef }, { peer });
+          }
           const secret = typeof resolved === 'string' ? resolved : (resolved?.value ?? resolved?.secret);
           if (typeof secret === 'string' && secret.trim()) {
             requestObj = { ...requestObj, apiKey: secret.trim() };
@@ -915,6 +978,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       const detail = await gateway.call('pluginManager/readBundleDetail', {
         name: pkgName,
         language,
+        ...(refresh ? { options: { refresh: true } } : {}),
       }, { peer });
       sendJson(res, 200, { v: 1, name: pkgName, detail });
       return;
@@ -1126,6 +1190,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
         name,
         version: resolvedVersion,
         language,
+        ...(refresh ? { options: { refresh: true } } : {}),
       }, { peer }).catch((err) => {
         logSuppressed(ctx?.logger, 'system', err, { level: 'debug', detail: `pluginMarket/readEntryDetail(${name}) failed` });
         return null;

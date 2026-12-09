@@ -2,16 +2,19 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
 import '../settings/dsh_settings_sheets.dart';
 import '../web/official_web_page.dart';
+import '../web/web_embed.dart';
 import 'sdui_extensions_page.dart';
 
 final Map<String, Uint8List?> _decodedPluginIconCache = <String, Uint8List?>{};
@@ -60,19 +63,28 @@ class PluginIconAvatar extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     final bytes = _decodeRasterDataUrl(iconDataUrl);
     if (bytes != null) {
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(size * 0.28),
-        child: Container(
-          width: size,
-          height: size,
-          color: t.fill2,
-          child: Image.memory(
-            bytes,
+      return DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: ShapeDecoration(
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(size * 0.28),
+            side: BorderSide(color: t.sep, width: 0.5),
+          ),
+        ),
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(size * 0.28),
+          child: Container(
             width: size,
             height: size,
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-            errorBuilder: (_, __, ___) => _fallback(t),
+            color: t.fill2,
+            child: Image.memory(
+              bytes,
+              width: size,
+              height: size,
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              errorBuilder: (_, __, ___) => _fallback(t),
+            ),
           ),
         ),
       );
@@ -1066,15 +1078,60 @@ class _BadgeChip extends StatelessWidget {
 }
 
 /// Crisp, dependency-free Markdown viewer tailored for Plugin README & Market Detail docs.
-class PluginReadmeMarkdownView extends StatelessWidget {
+class PluginReadmeMarkdownView extends StatefulWidget {
   const PluginReadmeMarkdownView({super.key, required this.markdown});
 
   final String markdown;
 
   @override
+  State<PluginReadmeMarkdownView> createState() => _PluginReadmeMarkdownViewState();
+}
+
+class _PluginReadmeMarkdownViewState extends State<PluginReadmeMarkdownView> {
+  final List<TapGestureRecognizer> _recognizers = <TapGestureRecognizer>[];
+
+  void _clearRecognizers() {
+    for (final r in _recognizers) {
+      r.dispose();
+    }
+    _recognizers.clear();
+  }
+
+  @override
+  void dispose() {
+    _clearRecognizers();
+    super.dispose();
+  }
+
+  Future<void> _openReadmeUrl(String rawUrl) async {
+    final trimmed = rawUrl.trim();
+    final parsed = Uri.tryParse(trimmed);
+    if (parsed == null || (parsed.scheme != 'http' && parsed.scheme != 'https')) {
+      await Clipboard.setData(ClipboardData(text: trimmed));
+      if (!mounted) return;
+      ProviderScope.containerOf(context, listen: false)
+          .read(appProvider.notifier)
+          .showToast('已复制链接：$trimmed', tone: ToastTone.info);
+      return;
+    }
+    var opened = await GrassBagNativeBridge.instance.openExternalUrl(parsed.toString());
+    if (!opened) {
+      opened = openUrlInNewTab(parsed.toString());
+    }
+    if (!opened && mounted) {
+      await Clipboard.setData(ClipboardData(text: parsed.toString()));
+      if (!mounted) return;
+      ProviderScope.containerOf(context, listen: false)
+          .read(appProvider.notifier)
+          .showToast('已复制文档链接：${parsed.toString()}', tone: ToastTone.ok);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    _clearRecognizers();
     final t = GrassBagTokens.of(context);
-    final lines = markdown.replaceAll('\r\n', '\n').split('\n');
+    final lines = widget.markdown.replaceAll('\r\n', '\n').split('\n');
     final blocks = <Widget>[];
 
     int i = 0;
@@ -1262,10 +1319,21 @@ class PluginReadmeMarkdownView extends StatelessWidget {
           ),
         );
       } else if (m.group(3) != null) {
+        final linkUrl = m.group(4) ?? '';
+        TapGestureRecognizer? rec;
+        if (linkUrl.trim().isNotEmpty) {
+          rec = TapGestureRecognizer()..onTap = () => unawaited(_openReadmeUrl(linkUrl));
+          _recognizers.add(rec);
+        }
         spans.add(
           TextSpan(
             text: m.group(3)!,
-            style: TextStyle(color: t.primary, decoration: TextDecoration.underline),
+            recognizer: rec,
+            style: TextStyle(
+              color: t.primary,
+              fontWeight: FontWeight.w500,
+              decoration: TextDecoration.underline,
+            ),
           ),
         );
       }

@@ -1265,6 +1265,15 @@ function extractReferencesAndCleanText(rawText, explicitRefs = []) {
       startIdx++;
       continue;
     }
+    const folderMatch = /^\[引用目录:\s*(.+?)\]$/.exec(trimmed);
+    if (folderMatch) {
+      const p = folderMatch[1].trim();
+      const cleanSegs = p.replace(/\/+$/, '').split('/').filter(Boolean);
+      const lbl = cleanSegs.length > 0 ? `${cleanSegs[cleanSegs.length - 1]}/` : p;
+      addRef({ kind: 'folder', path: p, label: lbl });
+      startIdx++;
+      continue;
+    }
     const sessMatch = /^\[引用会话:\s*(.+?)\s*\(([^)]+)\)\]$/.exec(trimmed);
     if (sessMatch) {
       addRef({ kind: 'session', path: sessMatch[2].trim(), label: sessMatch[1].trim() });

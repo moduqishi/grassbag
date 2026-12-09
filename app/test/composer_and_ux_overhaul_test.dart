@@ -407,11 +407,23 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 1. Direct 1-tap reasoning effort cycling on composer-effort-chip (medium -> high)
-        //    WITHOUT bubbling up to open the model picker sheet!
+        // 1. Anti-mis-tap Thinking Effort picker on composer-effort-chip:
+        //    - Horizontal brush across the chip NEVER silently mutates effort!
+        //    - 1st tap opens explicit '选择思考深度' menu WITHOUT mutating effort yet!
+        //    - 2nd tap on '高' inside the menu updates effort to 'high'!
         final effortChip = find.byKey(const ValueKey('composer-effort-chip'));
         expect(effortChip, findsOneWidget);
+        await tester.drag(effortChip, const Offset(36, 0));
+        await tester.pumpAndSettle();
+        expect(container.read(appProvider).modelEffortId, 'medium');
+
         await tester.tap(effortChip);
+        await tester.pumpAndSettle();
+        expect(container.read(appProvider).modelEffortId, 'medium');
+        expect(find.text('选择思考深度'), findsOneWidget);
+        expect(find.text('选择模型'), findsNothing);
+
+        await tester.tap(find.text('高').last);
         for (var i = 0; i < 20 && container.read(appProvider).modelEffortId != 'high'; i++) {
           await tester.pump(const Duration(milliseconds: 20));
           await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
@@ -419,7 +431,6 @@ void main() {
         await tester.pumpAndSettle();
         expect(container.read(appProvider).modelEffortId, 'high');
         expect(container.read(appProvider).modelEffort, '高');
-        expect(find.text('选择模型'), findsNothing);
 
         // 2. Multi-line draft surfaces composer-expand-editor-btn and syncs edits in fullscreen sheet!
         expect(find.byKey(const ValueKey('composer-expand-editor-btn')), findsNothing);

@@ -13,6 +13,7 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/remote_host_connect_card.dart';
+import '../settings/dsh_settings_sheets.dart';
 import '../settings/settings_page.dart';
 import '../web/deepseek_signin_page.dart';
 import '../web/official_web_page.dart';
@@ -198,6 +199,11 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
   }
 
   Future<void> _openModelSettings() async {
+    final st = ref.read(appProvider);
+    if (st.connectionPhase == ConnectionPhase.connected || st.providerCredentials.isNotEmpty) {
+      showProviderCredentialsSheet(context, ref);
+      return;
+    }
     await Navigator.of(context).push(
       GrassBagPageRoute<void>(
         builder: (_) => SettingsPage(

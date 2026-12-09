@@ -668,7 +668,6 @@ class VanillaDshMuxEngine {
               'request': {
                 'address': {'kind': 'session', 'sessionId': rawTarget},
                 'assistantStream': true,
-                'activate': true,
               },
             };
     } else if (prefix == 'terminal') {
@@ -893,6 +892,19 @@ class VanillaDshMuxEngine {
           } else {
             _sessionAlwaysAllowed.remove(sid);
           }
+        }
+      }
+      if (ev == 'api-session/error' && args.isNotEmpty) {
+        final errSid = args[0]?.toString() ?? '';
+        final errMsg = args.length >= 2 && args[1] != null
+            ? args[1].toString()
+            : 'DSH 会话运行出错';
+        if (errSid.isNotEmpty) {
+          _publish('session:$errSid', 'turn.error', {
+            'sessionId': errSid,
+            'message': errMsg,
+            'error': errMsg,
+          });
         }
       }
       final mapped = _mapHostEmitEvent(ev, args);

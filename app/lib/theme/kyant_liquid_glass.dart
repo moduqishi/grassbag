@@ -648,17 +648,23 @@ class _KyantFallbackGlass extends StatelessWidget {
             : (isDark
                 ? Colors.white.withValues(alpha: 0.12 * visibility)
                 : Colors.white.withValues(alpha: 0.56 * visibility)));
-    final shape = isCircle
+    final ShapeBorder shape = isCircle
         ? const CircleBorder()
         : (isCapsule
             ? const StadiumBorder()
-            : RoundedRectangleBorder(borderRadius: effectiveRadius));
+            : RoundedSuperellipseBorder(borderRadius: effectiveRadius));
 
     Widget content = child;
     if (clipBehavior != Clip.none) {
       content = isCircle
           ? ClipOval(clipBehavior: clipBehavior, child: content)
-          : ClipRRect(borderRadius: effectiveRadius, clipBehavior: clipBehavior, child: content);
+          : (isCapsule
+              ? ClipRRect(borderRadius: effectiveRadius, clipBehavior: clipBehavior, child: content)
+              : ClipRSuperellipse(
+                  borderRadius: effectiveRadius,
+                  clipBehavior: clipBehavior,
+                  child: content,
+                ));
     }
 
     final painted = CustomPaint(
@@ -697,17 +703,21 @@ class _KyantFallbackGlass extends StatelessWidget {
     }
 
     final sigma = (style.blurRadius * visibility).clamp(0.0, 60.0);
-    return ClipPath(
-      clipper: ShapeBorderClipper(shape: shape),
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(
-          sigmaX: sigma,
-          sigmaY: sigma,
-          tileMode: TileMode.mirror,
-        ),
-        child: painted,
+    final blurred = BackdropFilter(
+      filter: ui.ImageFilter.blur(
+        sigmaX: sigma,
+        sigmaY: sigma,
+        tileMode: TileMode.mirror,
       ),
+      child: painted,
     );
+    if (isCircle) {
+      return ClipOval(child: blurred);
+    }
+    if (isCapsule) {
+      return ClipRRect(borderRadius: effectiveRadius, child: blurred);
+    }
+    return ClipRSuperellipse(borderRadius: effectiveRadius, child: blurred);
   }
 }
 
@@ -736,12 +746,18 @@ class _KyantFallbackRimPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (size.isEmpty || visibility <= 0.01) return;
     final rect = Offset.zero & size;
+    final useCircular = isCircle || isCapsule;
     final rrect = _resolveRRect(size, borderRadius, isCapsule: isCapsule, isCircle: isCircle);
+    final superellipse = useCircular ? null : _resolveRSuperellipse(size, borderRadius);
 
     if (pressIntensity > 0.01) {
       final radius = math.max(size.shortestSide * 1.3, 40.0);
       canvas.save();
-      canvas.clipRRect(rrect);
+      if (useCircular) {
+        canvas.clipRRect(rrect);
+      } else {
+        canvas.clipRSuperellipse(superellipse!);
+      }
       canvas.drawRect(
         rect,
         Paint()
@@ -776,7 +792,11 @@ class _KyantFallbackRimPainter extends CustomPainter {
           stops: const [0.0, 0.50, 1.0],
         ).createShader(rect);
       }
-      canvas.drawRRect(rrect.deflate(sw * 0.5), paint);
+      if (useCircular) {
+        canvas.drawRRect(rrect.deflate(sw * 0.5), paint);
+      } else {
+        canvas.drawRSuperellipse(superellipse!.deflate(sw * 0.5), paint);
+      }
     }
   }
 
@@ -804,6 +824,18 @@ RRect _resolveRRect(
     return RRect.fromRectAndRadius(rect, Radius.circular(maxR));
   }
   return RRect.fromRectAndCorners(
+    rect,
+    topLeft: Radius.circular(borderRadius.topLeft.x.clamp(0.0, maxR)),
+    topRight: Radius.circular(borderRadius.topRight.x.clamp(0.0, maxR)),
+    bottomRight: Radius.circular(borderRadius.bottomRight.x.clamp(0.0, maxR)),
+    bottomLeft: Radius.circular(borderRadius.bottomLeft.x.clamp(0.0, maxR)),
+  );
+}
+
+RSuperellipse _resolveRSuperellipse(Size size, BorderRadius borderRadius) {
+  final rect = Offset.zero & size;
+  final maxR = size.shortestSide * 0.5;
+  return RSuperellipse.fromRectAndCorners(
     rect,
     topLeft: Radius.circular(borderRadius.topLeft.x.clamp(0.0, maxR)),
     topRight: Radius.circular(borderRadius.topRight.x.clamp(0.0, maxR)),
@@ -941,12 +973,16 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
   ui.FragmentShader? _shader;
   final LayerHandle<ClipRRectLayer> _backdropClipHandle =
       LayerHandle<ClipRRectLayer>();
+  final LayerHandle<ClipRSuperellipseLayer> _backdropSuperClipHandle =
+      LayerHandle<ClipRSuperellipseLayer>();
   final LayerHandle<BackdropFilterLayer> _blurLayerHandle =
       LayerHandle<BackdropFilterLayer>();
   final LayerHandle<_KyantBackdropFilterLayer> _shaderLayerHandle =
       LayerHandle<_KyantBackdropFilterLayer>();
   final LayerHandle<ClipRRectLayer> _childClipHandle =
       LayerHandle<ClipRRectLayer>();
+  final LayerHandle<ClipRSuperellipseLayer> _childSuperClipHandle =
+      LayerHandle<ClipRSuperellipseLayer>();
 
   ui.ImageFilter? _cachedBlurFilter;
   double _cachedBlurSigma = -1.0;
@@ -1052,34 +1088,80 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
   void dispose() {
     _shaderLayerHandle.layer?.renderObject = null;
     _backdropClipHandle.layer = null;
+    _backdropSuperClipHandle.layer = null;
     _blurLayerHandle.layer = null;
     _shaderLayerHandle.layer = null;
     _childClipHandle.layer = null;
+    _childSuperClipHandle.layer = null;
     _cachedShaderFilter = null;
     _shader?.dispose();
     _shader = null;
     super.dispose();
   }
 
+  static bool _opensOffscreenSubpass(RenderObject node) {
+    if (node is RenderBackdropFilter || node is RenderShaderMask) {
+      return true;
+    }
+    if (node is RenderOpacity) {
+      final a = (node.opacity * 255).round();
+      return a > 0 && a < 255;
+    }
+    if (node is RenderAnimatedOpacity) {
+      final a = (node.opacity.value * 255).round();
+      return a > 0 && a < 255;
+    }
+    if (node is RenderClipRect) {
+      return node.clipBehavior == Clip.antiAliasWithSaveLayer;
+    }
+    if (node is RenderClipRRect) {
+      return node.clipBehavior == Clip.antiAliasWithSaveLayer;
+    }
+    if (node is RenderClipRSuperellipse) {
+      return node.clipBehavior == Clip.antiAliasWithSaveLayer;
+    }
+    if (node is RenderClipOval) {
+      return node.clipBehavior == Clip.antiAliasWithSaveLayer;
+    }
+    if (node is RenderClipPath) {
+      return node.clipBehavior == Clip.antiAliasWithSaveLayer;
+    }
+    if (node is RenderPhysicalModel) {
+      return node.clipBehavior == Clip.antiAliasWithSaveLayer;
+    }
+    if (node is RenderPhysicalShape) {
+      return node.clipBehavior == Clip.antiAliasWithSaveLayer;
+    }
+    // Any ImageFilter / ColorFilter saveLayer render box in Flutter's rendering library:
+    final rt = node.runtimeType.toString();
+    if (rt.contains('ImageFilter') || rt.contains('ColorFilter')) {
+      return true;
+    }
+    return false;
+  }
+
   Rect _resolvePassPhysical() {
-    // Check if an external Flutter `BackdropFilter` or `ShaderMask` saveLayer wraps this subtree;
-    // our own `KyantLiquidGlass` closes its BackdropFilterLayer before painting children,
-    // so nested Kyant glass runs in root screen coordinates unless isolated by an ancestor saveLayer!
+    // Check if an ancestor Impeller offscreen EntityPass (`BackdropFilter`, `ShaderMask`,
+    // fractional `OpacityLayer`, `ImageFiltered`, or `antiAliasWithSaveLayer`) wraps this
+    // subtree so `uPassSize` and `uBoxBounds` stay 0.00px locked to `FlutterFragCoord()`!
     RenderObject? node = parent;
     while (node != null) {
-      if ((node is RenderBackdropFilter || node is RenderShaderMask) &&
+      if (node is RenderBox &&
           node.attached &&
-          (node as RenderBox).hasSize) {
+          node.hasSize &&
+          _opensOffscreenSubpass(node)) {
         final local = Offset.zero & node.size;
         final global = MatrixUtils.transformRect(node.getTransformTo(null), local);
         final rootLogical = Offset.zero & (_rootPhysicalSize / _dpr);
         final clipped = global.intersect(rootLogical);
-        return Rect.fromLTRB(
-          (clipped.left * _dpr).floorToDouble(),
-          (clipped.top * _dpr).floorToDouble(),
-          (clipped.right * _dpr).ceilToDouble(),
-          (clipped.bottom * _dpr).ceilToDouble(),
-        );
+        if (!clipped.isEmpty) {
+          return Rect.fromLTRB(
+            (clipped.left * _dpr).floorToDouble(),
+            (clipped.top * _dpr).floorToDouble(),
+            (clipped.right * _dpr).ceilToDouble(),
+            (clipped.bottom * _dpr).ceilToDouble(),
+          );
+        }
       }
       node = node.parent;
     }
@@ -1222,10 +1304,16 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
   }
 
   Path? _cachedShadowClipPath;
-  RRect? _cachedShadowRRect;
+  Object? _cachedShadowGeomKey;
   double _cachedShadowMaxExtent = -1.0;
 
-  void _paintOuterShadows(Canvas canvas, Offset offset, RRect rrect) {
+  void _paintOuterShadows(
+    Canvas canvas,
+    Offset offset, {
+    required bool useCircular,
+    required RRect rrect,
+    required RSuperellipse? superellipse,
+  }) {
     if (_style.shadows.isEmpty || _visibility <= 0.01) return;
     var maxExtent = 16.0;
     for (final s in _style.shadows) {
@@ -1235,15 +1323,21 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
           12.0;
       if (ext > maxExtent) maxExtent = ext;
     }
+    final Object geomKey = useCircular ? rrect : superellipse!;
     if (_cachedShadowClipPath == null ||
-        _cachedShadowRRect != rrect ||
+        _cachedShadowGeomKey != geomKey ||
         (_cachedShadowMaxExtent - maxExtent).abs() > 0.1) {
-      _cachedShadowRRect = rrect;
+      _cachedShadowGeomKey = geomKey;
       _cachedShadowMaxExtent = maxExtent;
-      _cachedShadowClipPath = Path()
+      final p = Path()
         ..fillType = PathFillType.evenOdd
-        ..addRect(rrect.outerRect.inflate(maxExtent))
-        ..addRRect(rrect);
+        ..addRect(rrect.outerRect.inflate(maxExtent));
+      if (useCircular) {
+        p.addRRect(rrect);
+      } else {
+        p.addRSuperellipse(superellipse!);
+      }
+      _cachedShadowClipPath = p;
     }
 
     canvas.save();
@@ -1255,10 +1349,17 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
       final paint = Paint()
         ..color = s.color.withValues(alpha: s.color.a * _visibility)
         ..maskFilter = MaskFilter.blur(BlurStyle.normal, s.blurSigma);
-      final shadowRRect = s.spreadRadius == 0.0
-          ? rrect.shift(s.offset)
-          : rrect.inflate(s.spreadRadius).shift(s.offset);
-      canvas.drawRRect(shadowRRect, paint);
+      if (useCircular) {
+        final shadowRRect = s.spreadRadius == 0.0
+            ? rrect.shift(s.offset)
+            : rrect.inflate(s.spreadRadius).shift(s.offset);
+        canvas.drawRRect(shadowRRect, paint);
+      } else {
+        final shadowSuper = s.spreadRadius == 0.0
+            ? superellipse!.shift(s.offset)
+            : superellipse!.inflate(s.spreadRadius).shift(s.offset);
+        canvas.drawRSuperellipse(shadowSuper, paint);
+      }
     }
     canvas.restore();
   }
@@ -1270,15 +1371,23 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
       return;
     }
 
+    final useCircular = _isCircle || _isCapsule;
     final rrect = _resolveRRect(
       size,
       _borderRadius,
       isCapsule: _isCapsule,
       isCircle: _isCircle,
     );
+    final superellipse = useCircular ? null : _resolveRSuperellipse(size, _borderRadius);
 
-    // 1. Paint inverse-clipped outer elevation shadow (matches Kyant0 ShadowModifier.kt)
-    _paintOuterShadows(context.canvas, offset, rrect);
+    // 1. Paint inverse-clipped outer elevation shadow (exact 0.00px match to glass contour!)
+    _paintOuterShadows(
+      context.canvas,
+      offset,
+      useCircular: useCircular,
+      rrect: rrect,
+      superellipse: superellipse,
+    );
 
     // 2. Write exact physical-pixel uniforms for this frame (and re-sync automatically
     //    at composite time inside `_KyantBackdropFilterLayer.addToScene` if scrolled/moved!)
@@ -1314,34 +1423,65 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
 
     // 3. Push shape-clipped single-pass (or external-bokeh + lens) pass with EMPTY child painters
     //    so child widgets paint cleanly in root coordinates after!
-    _backdropClipHandle.layer = context.pushClipRRect(
-      needsCompositing,
-      offset,
-      Offset.zero & size,
-      rrect,
-      (ctx, off) {
-        if (_blurLayerHandle.layer case final blurLayer?) {
-          ctx.pushLayer(blurLayer, (c, o) {}, off);
-        }
-        ctx.pushLayer(shaderLayer, (c, o) {}, off);
-      },
-      clipBehavior: Clip.antiAlias,
-      oldLayer: _backdropClipHandle.layer,
-    );
+    void pushBackdropPasses(PaintingContext ctx, Offset off) {
+      if (_blurLayerHandle.layer case final blurLayer?) {
+        ctx.pushLayer(blurLayer, (c, o) {}, off);
+      }
+      ctx.pushLayer(shaderLayer, (c, o) {}, off);
+    }
 
-    // 4. Paint child content cleanly ON TOP of the finished Liquid Glass surface!
-    if (_clipBehavior != Clip.none) {
-      _childClipHandle.layer = context.pushClipRRect(
+    if (useCircular) {
+      _backdropSuperClipHandle.layer = null;
+      _backdropClipHandle.layer = context.pushClipRRect(
         needsCompositing,
         offset,
         Offset.zero & size,
         rrect,
-        super.paint,
-        clipBehavior: _clipBehavior,
-        oldLayer: _childClipHandle.layer,
+        pushBackdropPasses,
+        clipBehavior: Clip.antiAlias,
+        oldLayer: _backdropClipHandle.layer,
       );
     } else {
+      _backdropClipHandle.layer = null;
+      _backdropSuperClipHandle.layer = context.pushClipRSuperellipse(
+        needsCompositing,
+        offset,
+        Offset.zero & size,
+        superellipse!,
+        pushBackdropPasses,
+        clipBehavior: Clip.antiAlias,
+        oldLayer: _backdropSuperClipHandle.layer,
+      );
+    }
+
+    // 4. Paint child content cleanly ON TOP of the finished Liquid Glass surface!
+    if (_clipBehavior != Clip.none) {
+      if (useCircular) {
+        _childSuperClipHandle.layer = null;
+        _childClipHandle.layer = context.pushClipRRect(
+          needsCompositing,
+          offset,
+          Offset.zero & size,
+          rrect,
+          super.paint,
+          clipBehavior: _clipBehavior,
+          oldLayer: _childClipHandle.layer,
+        );
+      } else {
+        _childClipHandle.layer = null;
+        _childSuperClipHandle.layer = context.pushClipRSuperellipse(
+          needsCompositing,
+          offset,
+          Offset.zero & size,
+          superellipse!,
+          super.paint,
+          clipBehavior: _clipBehavior,
+          oldLayer: _childSuperClipHandle.layer,
+        );
+      }
+    } else {
       _childClipHandle.layer = null;
+      _childSuperClipHandle.layer = null;
       super.paint(context, offset);
     }
   }

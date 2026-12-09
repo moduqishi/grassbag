@@ -407,5 +407,26 @@ void main() {
       expect(fromHttp!.address, 'http://192.168.1.42:3085');
       expect(fromHttp.pairCode, 'cafe9988');
     });
+
+    test('parseRemoteHostInput normalizes ws:// and wss:// URLs and accepts single-label LAN/Tailscale hostnames', () {
+      final fromWs = parseRemoteHostInput('ws://192.168.1.50:3085/gbridge/v1/stream?token=wstok');
+      expect(fromWs, isNotNull);
+      expect(fromWs!.address, 'http://192.168.1.50:3085');
+      expect(fromWs.token, 'wstok');
+
+      final fromWss = parseRemoteHostInput('wss://dsh.mybox.ts.net/ws?token=tlstok');
+      expect(fromWss, isNotNull);
+      expect(fromWss!.address, 'https://dsh.mybox.ts.net');
+      expect(fromWss.token, 'tlstok');
+
+      final singleLabelPort = parseRemoteHostInput('macbook:3085');
+      expect(singleLabelPort, isNotNull);
+      expect(singleLabelPort!.address, 'http://macbook:3085');
+
+      final singleLabelScheme = parseRemoteHostInput('http://devbox');
+      expect(singleLabelScheme, isNotNull);
+      expect(singleLabelScheme!.address, 'http://devbox:3080');
+      expect(singleLabelScheme.wasAutoPorted, isTrue);
+    });
   });
 }

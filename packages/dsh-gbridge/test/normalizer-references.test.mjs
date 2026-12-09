@@ -18,7 +18,7 @@ test('SessionNormalizer separates adjacent text blocks with newline and hydrates
           content: [
             {
               type: 'text',
-              text: '[引用文件: app/lib/ui/chat/composer_bar.dart:L10-L25]\n[引用会话: 性能优化讨论 (sess-42)]',
+              text: '[引用文件: app/lib/ui/chat/composer_bar.dart:L10-L25]\n[引用目录: app/lib/ui/chat/]\n[引用会话: 性能优化讨论 (sess-42)]',
             },
             {
               type: 'text',
@@ -45,13 +45,18 @@ test('SessionNormalizer separates adjacent text blocks with newline and hydrates
   const userMsg = turns[0].userMessage;
   assert.ok(userMsg, 'expected userMessage');
   assert.equal(userMsg.text, '请帮我检查这段引用逻辑');
-  assert.equal(userMsg.references.length, 2);
+  assert.equal(userMsg.references.length, 3);
   assert.deepEqual(userMsg.references[0], {
     kind: 'file',
     path: 'app/lib/ui/chat/composer_bar.dart:L10-L25',
     label: 'composer_bar.dart:L10-L25',
   });
   assert.deepEqual(userMsg.references[1], {
+    kind: 'folder',
+    path: 'app/lib/ui/chat/',
+    label: 'chat/',
+  });
+  assert.deepEqual(userMsg.references[2], {
     kind: 'session',
     path: 'sess-42',
     label: '性能优化讨论',

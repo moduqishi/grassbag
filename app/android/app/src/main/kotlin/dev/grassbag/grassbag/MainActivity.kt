@@ -100,8 +100,14 @@ class MainActivity : FlutterActivity() {
         contentView?.postInvalidateOnAnimation()
     }
 
+    override fun onStart() {
+        super.onStart()
+        startedActivityRef = WeakReference(this)
+    }
+
     override fun onResume() {
         super.onResume()
+        startedActivityRef = WeakReference(this)
         resumedActivityRef = WeakReference(this)
         RuntimeController.ensureForegroundServiceIfRunning(applicationContext)
         bridgePlugin?.notifyForegroundResumed()
@@ -115,6 +121,13 @@ class MainActivity : FlutterActivity() {
             resumedActivityRef = WeakReference(null)
         }
         super.onPause()
+    }
+
+    override fun onStop() {
+        if (startedActivityRef.get() === this) {
+            startedActivityRef = WeakReference(null)
+        }
+        super.onStop()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -167,6 +180,9 @@ class MainActivity : FlutterActivity() {
         if (resumedActivityRef.get() === this) {
             resumedActivityRef = WeakReference(null)
         }
+        if (startedActivityRef.get() === this) {
+            startedActivityRef = WeakReference(null)
+        }
         preDrawListener?.let { l ->
             val vto = (findViewById<View>(android.R.id.content) ?: window?.decorView)?.viewTreeObserver
             if (vto != null && vto.isAlive) {
@@ -182,8 +198,13 @@ class MainActivity : FlutterActivity() {
     companion object {
         @Volatile
         private var resumedActivityRef: WeakReference<MainActivity?> = WeakReference(null)
+        @Volatile
+        private var startedActivityRef: WeakReference<MainActivity?> = WeakReference(null)
 
         val isMainActivityResumed: Boolean
             get() = resumedActivityRef.get() != null
+
+        val isMainActivityStarted: Boolean
+            get() = startedActivityRef.get() != null
     }
 }

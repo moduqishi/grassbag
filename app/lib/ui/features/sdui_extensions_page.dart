@@ -104,12 +104,12 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: isWide ? 740 : double.infinity),
                   child: RefreshIndicator.adaptive(
-                    edgeOffset: topPad + 64,
+                    edgeOffset: topPad + 74,
                     onRefresh: () => _loadCurrent(refreshSurfaces: true),
                     child: ListView(
                       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                       physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-                      padding: EdgeInsets.fromLTRB(16, topPad + 72, 16, 40 + botPad),
+                      padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 40 + botPad),
                       children: [
                         if (state.connectionPhase != ConnectionPhase.connected) ...[
                           GrassBagStatusBanner(
@@ -131,68 +131,50 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                           ),
                           const SizedBox(height: 12),
                         ],
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 8),
-                          child: SizedBox(
-                            height: 2.5,
-                            child: AnimatedOpacity(
-                              opacity: (_loading && activeView != null) ? 1.0 : 0.0,
-                              duration: GrassBagMotion.duration(
-                                context,
-                                const Duration(milliseconds: 160),
-                              ),
-                              child: GrassBagProgressBar(
-                                height: 2.5,
-                                color: t.primary,
-                                trackColor: t.fill1,
-                              ),
-                            ),
-                          ),
+                        GrassBagSmoothDisclosure(
+                          expanded: _loading && activeView != null,
+                          child: (_loading && activeView != null)
+                              ? Padding(
+                                  padding: const EdgeInsets.only(bottom: 10),
+                                  child: GrassBagProgressBar(
+                                    height: 2.5,
+                                    color: t.primary,
+                                    trackColor: t.fill1,
+                                  ),
+                                )
+                              : const SizedBox.shrink(),
                         ),
                       if (surfaces.isNotEmpty) ...[
                         SizedBox(
                           height: 46,
-                          child: () {
-                            final strip = ListView.separated(
-                              scrollDirection: Axis.horizontal,
-                              physics: const BouncingScrollPhysics(),
-                              padding: EdgeInsets.only(right: surfaces.length > 1 ? 18 : 0),
-                              itemCount: surfaces.length,
-                              separatorBuilder: (_, __) => const SizedBox(width: 8),
-                              itemBuilder: (_, i) {
-                                final meta = surfaces[i];
-                                final selected = meta.id == _activeViewId;
-                                return Center(
-                                  child: GrassBagFilterChip(
-                                    label: meta.title,
-                                    selected: selected,
-                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7.5),
-                                    fontSize: 13,
-                                    onTap: () {
-                                      if (_activeViewId == meta.id) return;
-                                      final prevIdx = surfaces.indexWhere((s) => s.id == _activeViewId);
-                                      setState(() {
-                                        _tabDirection = prevIdx < 0 ? 0 : i.compareTo(prevIdx);
-                                        _activeViewId = meta.id;
-                                      });
-                                      _loadCurrent();
-                                    },
-                                  ),
-                                );
-                              },
-                            );
-                            if (surfaces.length <= 1) return strip;
-                            return ShaderMask(
-                              blendMode: BlendMode.dstIn,
-                              shaderCallback: (bounds) => const LinearGradient(
-                                begin: Alignment.centerLeft,
-                                end: Alignment.centerRight,
-                                colors: [Colors.white, Colors.white, Colors.transparent],
-                                stops: [0.0, 0.92, 1.0],
-                              ).createShader(bounds),
-                              child: strip,
-                            );
-                          }(),
+                          child: ListView.separated(
+                            scrollDirection: Axis.horizontal,
+                            clipBehavior: Clip.none,
+                            physics: const BouncingScrollPhysics(),
+                            itemCount: surfaces.length,
+                            separatorBuilder: (_, __) => const SizedBox(width: 8),
+                            itemBuilder: (_, i) {
+                              final meta = surfaces[i];
+                              final selected = meta.id == _activeViewId;
+                              return Center(
+                                child: GrassBagFilterChip(
+                                  label: meta.title,
+                                  selected: selected,
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7.5),
+                                  fontSize: 13,
+                                  onTap: () {
+                                    if (_activeViewId == meta.id) return;
+                                    final prevIdx = surfaces.indexWhere((s) => s.id == _activeViewId);
+                                    setState(() {
+                                      _tabDirection = prevIdx < 0 ? 0 : i.compareTo(prevIdx);
+                                      _activeViewId = meta.id;
+                                    });
+                                    _loadCurrent();
+                                  },
+                                ),
+                              );
+                            },
+                          ),
                         ),
                         const SizedBox(height: 14),
                       ],
@@ -230,35 +212,16 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                                       },
                                       onCopied: (val) => ctrl.showToast('已复制：$val', tone: ToastTone.info),
                                     )
-                                  : GrassBagCard(
-                                      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
-                                      child: Column(
-                                        children: [
-                                          Icon(CupertinoIcons.square_grid_2x2, size: 30, color: t.text3),
-                                          const SizedBox(height: 10),
-                                          Text(
-                                            surfaces.isNotEmpty ? '加载该面板失败' : '暂无可用扩展面板',
-                                            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text2),
-                                          ),
-                                          const SizedBox(height: 4),
-                                          Text(
-                                            surfaces.isNotEmpty
-                                                ? '未能拉取当前扩展面板视图，请点击下方重新加载'
-                                                : '当已连接的 DSH 主机注册扩展面板时会在此自动渲染',
-                                            textAlign: TextAlign.center,
-                                            style: TextStyle(fontSize: 12, color: t.text3),
-                                          ),
-                                          const SizedBox(height: 14),
-                                          GrassBagSecondaryGlassButton(
-                                            label: '重新加载',
-                                            icon: CupertinoIcons.refresh,
-                                            tier: state.glassTier,
-                                            insideGlass: true,
-                                            accentForeground: true,
-                                            onTap: () => _loadCurrent(refreshSurfaces: true, silent: false),
-                                          ),
-                                        ],
-                                      ),
+                                  : GrassBagEmptyStateCard(
+                                      icon: CupertinoIcons.square_grid_2x2,
+                                      title: surfaces.isNotEmpty ? '加载该面板失败' : '暂无可用扩展面板',
+                                      subtitle: surfaces.isNotEmpty
+                                          ? '未能拉取当前扩展面板视图，请点击下方重新加载'
+                                          : '当已连接的 DSH 主机注册扩展面板时会在此自动渲染',
+                                      actionLabel: '重新加载',
+                                      actionIcon: CupertinoIcons.refresh,
+                                      tier: state.glassTier,
+                                      onAction: () => _loadCurrent(refreshSurfaces: true, silent: false),
                                     )),
                           ),
                         ),

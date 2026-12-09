@@ -120,27 +120,41 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
     }
   }
 
-  List<({String questionId, String label})> _extractSingleSelectQuickOptions(PendingInteraction item) {
+  ({
+    List<({String questionId, String label, String desc})> options,
+    int hiddenCount,
+  }) _extractSingleSelectQuickOptions(PendingInteraction item) {
     final qs = item.payload['questions'];
-    if (qs is! List || qs.length != 1 || qs.first is! Map) return const [];
+    if (qs is! List || qs.length != 1 || qs.first is! Map) {
+      return (options: const [], hiddenCount: 0);
+    }
     final qMap = qs.first as Map;
     final multi = qMap['multiSelect'] == true ||
         qMap['is_multi_select'] == true ||
         qMap['multiple'] == true;
-    if (multi) return const [];
+    if (multi) return (options: const [], hiddenCount: 0);
     final qId = (qMap['id'] ?? qMap['questionId'] ?? 'q-0').toString();
     final rawOpts = qMap['options'] ?? qMap['choices'];
-    if (rawOpts is! List || rawOpts.isEmpty) return const [];
-    final out = <({String questionId, String label})>[];
-    for (final opt in rawOpts.take(4)) {
+    if (rawOpts is! List || rawOpts.isEmpty) {
+      return (options: const [], hiddenCount: 0);
+    }
+    final all = <({String questionId, String label, String desc})>[];
+    for (final opt in rawOpts) {
       final label = opt is Map
           ? (opt['label'] ?? opt['title'] ?? opt['value'] ?? '').toString().trim()
           : opt.toString().trim();
+      final desc = opt is Map
+          ? (opt['description'] ?? opt['subtitle'] ?? '').toString().trim()
+          : '';
       if (label.isNotEmpty) {
-        out.add((questionId: qId, label: label));
+        all.add((questionId: qId, label: label, desc: desc));
       }
     }
-    return out;
+    final shown = all.take(4).toList(growable: false);
+    return (
+      options: shown,
+      hiddenCount: all.length > shown.length ? all.length - shown.length : 0,
+    );
   }
 
   Future<void> _resolveQuickQuestionOption(
@@ -171,7 +185,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
 
   @override
   Widget build(BuildContext context) {
-    final slice = ref.watch(
+        final slice = ref.watch(
       appProvider.select(
         (s) => (
           glassTier: s.glassTier,
@@ -179,6 +193,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
           pendingInteractions: s.pendingInteractions,
           failedJobs: s.failedJobs,
           unsentItems: s.unsentOutboxForActiveHost,
+          queuedMessages: s.queuedMessages,
           sessions: s.sessions,
         ),
       ),
@@ -196,7 +211,10 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
         .toList(growable: false);
     final failedJobs = slice.failedJobs;
     final unsentItems = slice.unsentItems;
-    final total = approvals.length + questions.length + failedJobs.length + unsentItems.length;
+    final queuedSessions = ctrl.queuedSessionsForActiveHost();
+    final queuedCount = queuedSessions.fold<int>(0, (sum, entry) => sum + entry.items.length);
+    final total =
+        approvals.length + questions.length + failedJobs.length + unsentItems.length + queuedCount;
 
     if (total == 0) {
       return Padding(
@@ -500,8 +518,10 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 12.5, height: 1.4, color: t.text),
                     ),
-                    () {
-                      final quickOpts = _extractSingleSelectQuickOptions(item);
+                      () {
+                      final extracted = _extractSingleSelectQuickOptions(item);
+                      final quickOpts = extracted.options;
+                      final hiddenCount = extracted.hiddenCount;
                       final qBusy = _busyInteractionIds.contains(item.id);
                       if (quickOpts.isEmpty) return const SizedBox.shrink();
                       return Padding(
@@ -514,8 +534,20 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                               GrassBagSpringTap(
                                 haptic: true,
                                 enabled: connected && !qBusy,
-                                onTap: () {
+                                onTap: () async {
                                   if (!connected || qBusy) return;
+                                  if (opt.label.length > 18 || opt.desc.isNotEmpty) {
+                                    final detail = opt.desc.isNotEmpty
+                                        ? '${opt.label}\n\n${opt.desc}'
+                                        : opt.label;
+                                    final ok = await showGrassBagConfirmDialog(
+                                      context,
+                                      title: '确认提交此回答？',
+                                      message: detail,
+                                      confirmLabel: '确认提交',
+                                    );
+                                    if (!ok || !mounted) return;
+                                  }
                                   unawaited(
                                     _resolveQuickQuestionOption(
                                       item.id,
@@ -540,6 +572,33 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                                       fontSize: 11.5,
                                       fontWeight: FontWeight.w600,
                                       color: connected ? t.primary : t.text3,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            if (hiddenCount > 0)
+                              GrassBagSpringTap(
+                                haptic: true,
+                                onTap: () {
+                                  Navigator.of(context).pop();
+                                  ctrl.openInboxInteraction(item);
+                                  widget.onNavigateToChat?.call();
+                                },
+                                child: GrassBagFresnelGlassSurface(
+                                  isPill: true,
+                                  innerWell: true,
+                                  interactive: true,
+                                  tintColor: t.fill1,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  child: Text(
+                                    '+$hiddenCount 更多选项…',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: t.text2,
                                     ),
                                   ),
                                 ),
@@ -631,6 +690,103 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
           const SizedBox(height: 6),
         ],
 
+        // 3.5. Active & Background Queued Messages
+        if (queuedSessions.isNotEmpty) ...[
+          sectionHeader('待发排队消息', queuedCount, t.primary),
+          for (final entry in queuedSessions)
+            for (final q in entry.items)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: GrassBagFresnelGlassSurface(
+                  borderRadius: 16,
+                  innerWell: true,
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(
+                            q.mode == 'steer'
+                                ? CupertinoIcons.arrow_turn_down_right
+                                : CupertinoIcons.clock,
+                            size: 13,
+                            color: t.primary,
+                          ),
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Text(
+                              '${entry.sessionTitle} · ${q.mode == 'steer' ? '插话引导' : '本轮后排队'}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.text2,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 5),
+                      Text(
+                        q.cleanDisplayText,
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.5, height: 1.4, color: t.text),
+                      ),
+                      const SizedBox(height: 9),
+                      Row(
+                        children: [
+                          if (entry.isActive) ...[
+                            Expanded(
+                              child: GrassBagPrimaryGlassButton(
+                                label: '撤回至输入框',
+                                icon: CupertinoIcons.arrow_uturn_left,
+                                height: 36,
+                                tier: tier,
+                                insideGlass: true,
+                                onTap: () {
+                                  Navigator.of(context).pop();
+                                  unawaited(ctrl.recallQueuedMessage(q.id));
+                                  widget.onNavigateToChat?.call();
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            GrassBagSecondaryGlassButton(
+                              label: '移出',
+                              height: 36,
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              tier: tier,
+                              insideGlass: true,
+                              destructive: true,
+                              onTap: () => unawaited(ctrl.removeQueuedMessage(q.id)),
+                            ),
+                          ] else
+                            Expanded(
+                              child: GrassBagPrimaryGlassButton(
+                                label: '切换到该对话处理',
+                                icon: CupertinoIcons.arrow_right_circle,
+                                height: 36,
+                                tier: tier,
+                                insideGlass: true,
+                                onTap: () {
+                                  Navigator.of(context).pop();
+                                  ctrl.selectSession(entry.sessionId);
+                                  widget.onNavigateToChat?.call();
+                                },
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          const SizedBox(height: 6),
+        ],
+
         // 4. Unsent Offline / Failed Outbox Messages
         if (unsentItems.isNotEmpty) ...[
           sectionHeader('未发送消息', unsentItems.length, t.warn),
@@ -669,7 +825,8 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      (item.errorMessage?.trim().isNotEmpty == true)
+                      (item.errorMessage?.trim().isNotEmpty == true &&
+                              item.errorMessage!.trim() != 'host_offline')
                           ? item.errorMessage!.trim()
                           : (connected
                               ? '已重连主机，可将此消息恢复到输入框确认后发送'

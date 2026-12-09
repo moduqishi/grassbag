@@ -186,6 +186,13 @@ if (term) {
     detached: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
+  child.on('error', (err) => {
+    try {
+      process.stderr.write(`pty-bridge spawn error: ${err?.message || err}\r\n`);
+    } catch {}
+    process.exit(1);
+  });
+  child.stdin.on('error', () => {});
   const cleanupChild = () => {
     const pid = typeof child.pid === 'number' && child.pid > 1 ? child.pid : null;
     try { child.stdin.end(); } catch {}

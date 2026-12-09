@@ -54,7 +54,11 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
   String? _lastCheckedCookie;
 
   bool get _supportsNativeWebView =>
-      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+      !kIsWeb &&
+      WebViewPlatform.instance != null &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS ||
+          defaultTargetPlatform == TargetPlatform.macOS);
 
   static String _localizeWebError(String description, int errorCode) {
     final upper = description.toUpperCase();
@@ -252,7 +256,21 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
           ? await GrassBagNativeBridge.instance.getWebViewCookies(_currentUrl)
           : null;
       if (!mounted || _completed) return;
-      final merged = _mergeCookieHeaders(baseCookie, curCookie);
+      var merged = _mergeCookieHeaders(baseCookie, curCookie);
+      if (merged.isEmpty && _controller != null) {
+        try {
+          final jsRaw = await _controller!.runJavaScriptReturningResult('document.cookie');
+          var docCookie = jsRaw.toString().trim();
+          if (docCookie.length >= 2 &&
+              docCookie.startsWith('"') &&
+              docCookie.endsWith('"')) {
+            docCookie = docCookie.substring(1, docCookie.length - 1);
+          }
+          if (docCookie != 'null' && docCookie.contains('=')) {
+            merged = _mergeCookieHeaders(merged, docCookie);
+          }
+        } catch (_) {}
+      }
       if (merged.isEmpty) {
         if (!silent && mounted) {
           setState(() => _statusText = '尚未检测到登录凭证，请先在网页中完成认证');
@@ -326,6 +344,67 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
     if (_controller != null) {
       setState(() => _statusText = '正在加载粘贴的认证链接…');
       await _controller!.loadRequest(target);
+      return;
+    }
+    setState(() {
+      _manualVerifying = true;
+      _statusText = '正在验证粘贴的启动链接与远程主机连通性…';
+    });
+    try {
+      final diag = await ref.read(appProvider.notifier).diagnoseRemoteHost(
+            parsed.address,
+            token: parsed.token,
+            allowBadCertificates: widget.allowBadCertificates,
+          );
+      if (!mounted) return;
+      if (diag.canConnectNow && parsed.token != null && parsed.token!.isNotEmpty) {
+        ref.read(appProvider.notifier).showToast('链接 Token 验证通过，请在主机配置中直接使用该启动链接', tone: ToastTone.ok);
+        Navigator.of(context).pop<String>(null);
+      } else {
+        setState(() => _statusText = diag.message);
+      }
+    } finally {
+      if (mounted) setState(() => _manualVerifying = false);
+    }
+  }
+
+  Future<void> _pasteRawCookieAndVerify() async {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) return;
+    final raw = clip?.text?.trim() ?? '';
+    if (raw.isEmpty) {
+      ref.read(appProvider.notifier).showToast('剪贴板为空', tone: ToastTone.info);
+      return;
+    }
+    if (raw.startsWith('http://') || raw.startsWith('https://')) {
+      await _pasteAndNavigate();
+      return;
+    }
+    final cleanCookie = raw.replaceFirst(RegExp(r'^Cookie:\s*', caseSensitive: false), '').trim();
+    if (!cleanCookie.contains('=')) {
+      ref.read(appProvider.notifier).showToast('未识别到有效的 Cookie 键值对或启动链接', tone: ToastTone.warn);
+      return;
+    }
+    setState(() {
+      _manualVerifying = true;
+      _statusText = '正在验证粘贴的 Cookie 凭证…';
+    });
+    try {
+      final diag = await ref.read(appProvider.notifier).diagnoseRemoteHost(
+            widget.baseAddress,
+            cookie: cleanCookie,
+            allowBadCertificates: widget.allowBadCertificates,
+          );
+      if (!mounted) return;
+      if (diag.canConnectNow) {
+        _completed = true;
+        _pollTimer?.cancel();
+        Navigator.of(context).pop<String>(cleanCookie);
+        return;
+      }
+      setState(() => _statusText = diag.message);
+    } finally {
+      if (mounted && !_completed) setState(() => _manualVerifying = false);
     }
   }
 
@@ -515,26 +594,67 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
                                   Center(
                                     child: Padding(
                                       padding: const EdgeInsets.all(24),
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(CupertinoIcons.globe, size: 36, color: t.text3),
-                                          const SizedBox(height: 12),
-                                          Text(
-                                            '当前平台不支持内置 WebView 凭证同步',
-                                            style: TextStyle(
-                                              fontSize: 14,
-                                              fontWeight: FontWeight.w600,
-                                              color: t.text,
+                                      child: ConstrainedBox(
+                                        constraints: const BoxConstraints(maxWidth: 380),
+                                        child: Column(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(CupertinoIcons.globe, size: 36, color: t.primary),
+                                            const SizedBox(height: 12),
+                                            Text(
+                                              '使用浏览器或剪贴板完成远程认证',
+                                              style: TextStyle(
+                                                fontSize: 14.5,
+                                                fontWeight: FontWeight.w600,
+                                                color: t.text,
+                                              ),
                                             ),
-                                          ),
-                                          const SizedBox(height: 6),
-                                          Text(
-                                            '请在浏览器打开 ${widget.baseAddress}，或直接粘贴终端打印的 dsh web 启动链接。',
-                                            textAlign: TextAlign.center,
-                                            style: TextStyle(fontSize: 12.5, height: 1.45, color: t.text2),
-                                          ),
-                                        ],
+                                            const SizedBox(height: 6),
+                                            Text(
+                                              '可在系统浏览器打开 ${widget.baseAddress} 登录后复制 Cookie，或直接粘贴终端输出的 dsh web 带 token 启动链接。',
+                                              textAlign: TextAlign.center,
+                                              style: TextStyle(fontSize: 12.5, height: 1.45, color: t.text2),
+                                            ),
+                                            const SizedBox(height: 16),
+                                            Row(
+                                              children: [
+                                                Expanded(
+                                                  child: GrassBagSecondaryGlassButton(
+                                                    label: '浏览器打开',
+                                                    icon: CupertinoIcons.compass,
+                                                    tier: tier,
+                                                    insideGlass: true,
+                                                    onTap: () async {
+                                                      final ok = await GrassBagNativeBridge.instance
+                                                          .openExternalUrl(widget.baseAddress);
+                                                      if (!ok && mounted) {
+                                                        await Clipboard.setData(
+                                                          ClipboardData(text: widget.baseAddress),
+                                                        );
+                                                        if (!mounted) return;
+                                                        ref.read(appProvider.notifier).showToast(
+                                                              '已复制地址：${widget.baseAddress}',
+                                                              tone: ToastTone.info,
+                                                            );
+                                                      }
+                                                    },
+                                                  ),
+                                                ),
+                                                const SizedBox(width: 10),
+                                                Expanded(
+                                                  child: GrassBagPrimaryGlassButton(
+                                                    label: _manualVerifying ? '验证中…' : '粘贴凭证验证',
+                                                    icon: CupertinoIcons.doc_on_clipboard,
+                                                    tier: tier,
+                                                    insideGlass: true,
+                                                    enabled: !_manualVerifying,
+                                                    onTap: _manualVerifying ? null : _pasteRawCookieAndVerify,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -639,7 +759,7 @@ class _RemoteWebLoginPageState extends ConsumerState<RemoteWebLoginPage> {
                   ),
                 ],
               ),
-              GrassBagToastOverlay(bottomOffset: 24 + MediaQuery.viewPaddingOf(context).bottom),
+              const GrassBagToastOverlay(bottomOffset: 28),
             ],
           ),
         ),

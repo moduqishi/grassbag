@@ -3,7 +3,6 @@ import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -235,145 +234,199 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             children: [
               Row(
                 children: [
-                  // Left Settings Navigation Column — grounded Graphite-Slate / Porcelain veil
+                  // Left Settings Navigation Column — floating scroll-under Liquid Glass header
                   Container(
                     width: 324,
                     decoration: BoxDecoration(
-                      color: t.sidebarDocked,
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Color.lerp(t.sidebarDocked, t.bgTop, t.isDark ? 0.14 : 0.18)!,
+                          t.sidebarDocked,
+                        ],
+                      ),
                       border: Border(right: BorderSide(color: t.sep, width: 0.5)),
                     ),
-                    child: Column(
-                      children: [
-                        GrassBagUnifiedHeader(
-                          title: '设置',
-                          tier: state.glassTier,
-                          floating: false,
-                          onBack: () => Navigator.of(context).pop(),
-                        ),
-                        Expanded(
-                          child: ValueListenableBuilder<String>(
-                            valueListenable: _queryNotifier,
-                            builder: (_, query, __) => _SettingsNavList(
-                              isSplit: true,
-                              selected: _selected,
-                              query: query,
-                              searchCtrl: _searchCtrl,
-                              onQueryChanged: (q) => _queryNotifier.value = q,
-                              onSelect: _selectSection,
+                    child: GrassBagScrollProgressHost(
+                      builder: (context, leftScroll) {
+                        final leftTopPad = MediaQuery.viewPaddingOf(context).top;
+                        return Stack(
+                          children: [
+                            Positioned.fill(
+                              child: ValueListenableBuilder<String>(
+                                valueListenable: _queryNotifier,
+                                builder: (_, query, __) => _SettingsNavList(
+                                  isSplit: true,
+                                  selected: _selected,
+                                  query: query,
+                                  searchCtrl: _searchCtrl,
+                                  topInsetPadding: leftTopPad + 74,
+                                  scrollProgressListenable: leftScroll,
+                                  onQueryChanged: (q) => _queryNotifier.value = q,
+                                  onSelect: _selectSection,
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                      ],
+                            Positioned(
+                              top: 0,
+                              left: 0,
+                              right: 0,
+                              child: GrassBagUnifiedHeader(
+                                title: '设置',
+                                tier: state.glassTier,
+                                scrollProgressListenable: leftScroll,
+                                onBack: () => Navigator.of(context).pop(),
+                              ),
+                            ),
+                          ],
+                        );
+                      },
                     ),
                   ),
 
-                  // Right Live Secondary Detail View
+                  // Right Live Secondary Detail View — floating scroll-under Liquid Glass header
                   Expanded(
-                    child: Column(
-                      children: [
-                        Padding(
-                          padding: EdgeInsets.fromLTRB(
-                            24,
-                            MediaQuery.viewPaddingOf(context).top + 12,
-                            24,
-                            10,
-                          ),
-                          child: SizedBox(
-                            height: 44,
-                            child: Row(
-                              children: [
-                                if (detailHost != null && _selected == SettingsSection.hosts) ...[
-                                  GrassBagGlassCircleButton(
-                                    icon: CupertinoIcons.chevron_back,
-                                    size: 44,
-                                    iconSize: 18,
-                                    tier: state.glassTier,
-                                    onTap: () {
-                                      setState(() {
-                                        _paneDirection = -1;
-                                        _hostDetailId = null;
-                                      });
-                                    },
+                    child: GrassBagScrollProgressHost(
+                      builder: (context, rightScroll) {
+                        final rightTopPad = MediaQuery.viewPaddingOf(context).top;
+                        final rightBotPad = MediaQuery.viewPaddingOf(context).bottom;
+                        return Stack(
+                          children: [
+                            Positioned.fill(
+                              // Per-pane SingleChildScrollView inside the switcher prevents outgoing
+                              // content from jumping to scroll offset 0 mid-fade!
+                              child: GrassBagDirectionalTabSwitcher(
+                                direction: _paneDirection,
+                                duration: const Duration(milliseconds: 180),
+                                child: SingleChildScrollView(
+                                  key: PageStorageKey('settings-pane-${_selected.name}-${_hostDetailId ?? ''}'),
+                                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                                  padding: EdgeInsets.fromLTRB(
+                                    24,
+                                    rightTopPad + 76,
+                                    24,
+                                    40 + rightBotPad,
                                   ),
-                                  const SizedBox(width: 8),
-                                ],
-                                Expanded(
-                                  child: GrassBagDirectionalTabSwitcher(
-                                    direction: _paneDirection,
-                                    duration: const Duration(milliseconds: 160),
-                                    alignment: Alignment.centerLeft,
-                                    child: Text(
-                                      rightTitle,
-                                      key: ValueKey('settings-title-$rightTitle'),
-                                      style: TextStyle(
-                                        fontSize: 20,
-                                        fontWeight: FontWeight.w600,
-                                        letterSpacing: -0.3,
-                                        color: t.text,
+                                  child: Center(
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(maxWidth: 620),
+                                      child: _SettingsDetailBody(
+                                        section: _selected,
+                                        hostDetailId: _hostDetailId,
+                                        onSelectHostDetail: (id) {
+                                          setState(() {
+                                            _paneDirection = 1;
+                                            _hostDetailId = id;
+                                          });
+                                        },
+                                        onHostRemoved: () {
+                                          setState(() {
+                                            _paneDirection = -1;
+                                            _hostDetailId = null;
+                                          });
+                                        },
+                                        onOpenSection: _selectSection,
+                                        onOpenWebUi: widget.onOpenWebUi,
                                       ),
                                     ),
                                   ),
                                 ),
-                                if (_selected == SettingsSection.permissions)
-                                  GrassBagGlassCircleButton(
-                                    icon: CupertinoIcons.refresh,
-                                    tooltip: '重新检测所有权限',
-                                    tier: state.glassTier,
-                                    onTap: () => unawaited(
-                                      ref.read(appProvider.notifier).refreshPermissionsOnly(),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        Expanded(
-                          // Per-pane SingleChildScrollView inside the switcher prevents outgoing
-                          // content from jumping to scroll offset 0 mid-fade!
-                          child: GrassBagDirectionalTabSwitcher(
-                            direction: _paneDirection,
-                            duration: const Duration(milliseconds: 180),
-                            child: SingleChildScrollView(
-                              key: PageStorageKey('settings-pane-${_selected.name}-${_hostDetailId ?? ''}'),
-                              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                              padding: EdgeInsets.fromLTRB(
-                                24,
-                                8,
-                                24,
-                                40 + MediaQuery.viewPaddingOf(context).bottom,
                               ),
-                              child: Center(
-                                child: ConstrainedBox(
-                                  constraints: const BoxConstraints(maxWidth: 620),
-                                  child: _SettingsDetailBody(
-                                    section: _selected,
-                                    hostDetailId: _hostDetailId,
-                                    onSelectHostDetail: (id) {
-                                      setState(() {
-                                        _paneDirection = 1;
-                                        _hostDetailId = id;
-                                      });
-                                    },
-                                    onHostRemoved: () {
-                                      setState(() {
-                                        _paneDirection = -1;
-                                        _hostDetailId = null;
-                                      });
-                                    },
-                                    onOpenSection: _selectSection,
-                                    onOpenWebUi: widget.onOpenWebUi,
+                            ),
+                            Positioned(
+                              top: 0,
+                              left: 0,
+                              right: 0,
+                              child: GrassBagScrollEdgeMist(
+                                tier: state.glassTier,
+                                topPad: rightTopPad,
+                                scrollProgressListenable: rightScroll,
+                              ),
+                            ),
+                            Positioned(
+                              top: rightTopPad + 12,
+                              left: 24,
+                              right: 24,
+                              child: SizedBox(
+                                height: 44,
+                                child: GrassBagGlassBarLayer(
+                                  tier: state.glassTier,
+                                  child: Row(
+                                    children: [
+                                      if (detailHost != null && _selected == SettingsSection.hosts) ...[
+                                        GrassBagGlassCircleButton(
+                                          icon: CupertinoIcons.chevron_back,
+                                          size: 40,
+                                          iconSize: 18,
+                                          tier: state.glassTier,
+                                          useOwnLayer: false,
+                                          onTap: () {
+                                            setState(() {
+                                              _paneDirection = -1;
+                                              _hostDetailId = null;
+                                            });
+                                          },
+                                        ),
+                                        const SizedBox(width: 8),
+                                      ],
+                                      Flexible(
+                                        child: GrassBagGlass(
+                                          tier: state.glassTier,
+                                          useOwnLayer: false,
+                                          borderRadius: 999,
+                                          height: 40,
+                                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Flexible(
+                                                child: GrassBagDirectionalTabSwitcher(
+                                                  direction: _paneDirection,
+                                                  duration: const Duration(milliseconds: 160),
+                                                  alignment: Alignment.centerLeft,
+                                                  child: Text(
+                                                    rightTitle,
+                                                    key: ValueKey('settings-title-$rightTitle'),
+                                                    maxLines: 1,
+                                                    overflow: TextOverflow.ellipsis,
+                                                    style: TextStyle(
+                                                      fontSize: 16,
+                                                      fontWeight: FontWeight.w600,
+                                                      letterSpacing: -0.3,
+                                                      color: t.text,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                      const Spacer(),
+                                      if (_selected == SettingsSection.permissions)
+                                        GrassBagGlassCircleButton(
+                                          icon: CupertinoIcons.refresh,
+                                          tooltip: '重新检测所有权限',
+                                          tier: state.glassTier,
+                                          useOwnLayer: false,
+                                          onTap: () => unawaited(
+                                            ref.read(appProvider.notifier).refreshPermissionsOnly(),
+                                          ),
+                                        ),
+                                    ],
                                   ),
                                 ),
                               ),
                             ),
-                          ),
-                        ),
-                      ],
+                          ],
+                        );
+                      },
                     ),
                   ),
                 ],
               ),
-              GrassBagToastOverlay(bottomOffset: 28 + MediaQuery.viewPaddingOf(context).bottom),
+              const GrassBagToastOverlay(bottomOffset: 28),
             ],
           ),
         ),
@@ -387,7 +440,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     // Liquid Glass header pills for live refraction, while GrassBagUnifiedHeader reveals its
     // compact title smoothly as the large Apple Settings title scrolls up.
     final topPad = MediaQuery.viewPaddingOf(context).top;
-    final botPad = MediaQuery.viewPaddingOf(context).bottom;
     return ValueListenableBuilder<String>(
       valueListenable: _queryNotifier,
       builder: (_, activeQuery, __) => PopScope(
@@ -429,7 +481,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       onBack: () => Navigator.of(context).pop(),
                     ),
                   ),
-                  GrassBagToastOverlay(bottomOffset: 28 + botPad),
+                  GrassBagToastOverlay(bottomOffset: 28),
                 ],
               ),
             ),
@@ -517,7 +569,7 @@ class _PhoneSettingsSubpageState extends ConsumerState<_PhoneSettingsSubpage> {
                       physics: const BouncingScrollPhysics(
                         parent: AlwaysScrollableScrollPhysics(),
                       ),
-                      padding: EdgeInsets.fromLTRB(16, topPad + 78, 16, 44 + botPad),
+                      padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 44 + botPad),
                       child: _SettingsDetailBody(
                         section: widget.section,
                         hostDetailId: _hostDetailId,
@@ -571,7 +623,7 @@ class _PhoneSettingsSubpageState extends ConsumerState<_PhoneSettingsSubpage> {
                     },
                   ),
                 ),
-                GrassBagToastOverlay(bottomOffset: 28 + botPad),
+                GrassBagToastOverlay(bottomOffset: 28),
               ],
             ),
           ),
@@ -793,19 +845,30 @@ class _SettingsNavList extends ConsumerWidget {
         '${state.accent.label} · ${state.glassTier.label}',
         false,
       ),
-      if (GrassBagNativeBridge.instance.isAndroidNative) ...[
-        (
-          SettingsSection.permissions,
-          CupertinoIcons.checkmark_shield_fill,
-          perms.accessibilityNeedsRetoggle
-              ? t.err
-              : (t.isDark ? const Color(0xFF4AC885) : const Color(0xFF1F9D63)),
-          '权限管理',
-          perms.accessibilityNeedsRetoggle
-              ? '无障碍未绑定'
-              : '${perms.grantedCoreCount}/6 已授权',
-          perms.accessibilityNeedsRetoggle || !perms.accessibilityEnabled,
-        ),
+      (
+        SettingsSection.permissions,
+        CupertinoIcons.checkmark_shield_fill,
+        GrassBagNativeBridge.instance.isAndroidNative && perms.accessibilityNeedsRetoggle
+            ? t.err
+            : (t.isDark ? const Color(0xFF4AC885) : const Color(0xFF1F9D63)),
+        '权限管理',
+        GrassBagNativeBridge.instance.isAndroidNative
+            ? (perms.accessibilityNeedsRetoggle
+                ? '无障碍未绑定'
+                : '${perms.grantedCoreCount}/6 已授权')
+            : () {
+                final tierName = state.effectivePermissionTiers
+                        .where((p) => p.id == state.activePermissionId)
+                        .firstOrNull
+                        ?.name ??
+                    '标准审批';
+                final prefixCount = state.sessionAllowedCommandPrefixes.length;
+                return prefixCount > 0 ? '$tierName · $prefixCount 项放行' : tierName;
+              }(),
+        GrassBagNativeBridge.instance.isAndroidNative &&
+            (perms.accessibilityNeedsRetoggle || !perms.accessibilityEnabled),
+      ),
+      if (GrassBagNativeBridge.instance.isAndroidNative)
         (
           SettingsSection.phone,
           CupertinoIcons.device_phone_portrait,
@@ -816,7 +879,6 @@ class _SettingsNavList extends ConsumerWidget {
               : (perms.accessibilityNeedsRetoggle ? '需重开无障碍' : '未授权'),
           perms.accessibilityNeedsRetoggle,
         ),
-      ],
       (
         SettingsSection.diagnostics,
         CupertinoIcons.waveform_path_ecg,
@@ -1252,6 +1314,8 @@ class _SettingsDetailBody extends ConsumerWidget {
                 s.glassOpticalStrength,
                 s.hapticsEnabled,
                 s.thermalGlassThrottled,
+                s.chatFontSize,
+                s.codeFontSize,
               ),
             SettingsSection.diagnostics => (
                 s.liveCapabilities,
@@ -1546,7 +1610,13 @@ class _SettingsDetailBody extends ConsumerWidget {
                     style: TextStyle(fontSize: 12.5, color: t.text3),
                   ),
                   showChevron: true,
-                  onTap: () => showProviderCredentialsSheet(context, ref),
+                  onTap: () {
+                    if (onOpenSection != null) {
+                      onOpenSection!(SettingsSection.model);
+                    } else {
+                      showProviderCredentialsSheet(context, ref);
+                    }
+                  },
                 ),
                 if (links['usageUrl'] is String)
                   GrassBagListTile(
@@ -1686,6 +1756,118 @@ class _SettingsDetailBody extends ConsumerWidget {
                     onChanged: ctrl.setHapticsEnabled,
                   ),
                 ),
+              ],
+            ),
+            const SizedBox(height: 18),
+            GrassBagGroupedSection(
+              header: '对话与代码字号',
+              footer: '实时缩放对话消息正文与代码块字体，修改后自动同步至 DSH 界面配置。',
+              children: [
+                GrassBagListTile(
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.textformat_size,
+                    color: t.primary,
+                    size: 32,
+                    iconSize: 16,
+                  ),
+                  title: const Text('对话正文字号'),
+                  subtitle: Text(
+                    state.chatFontSize == 14
+                        ? '14 pt（标准默认）'
+                        : '${state.chatFontSize} pt',
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      GrassBagSecondaryGlassButton(
+                        label: 'A-',
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        tier: state.glassTier,
+                        insideGlass: true,
+                        enabled: state.chatFontSize > 12,
+                        onTap: state.chatFontSize > 12
+                            ? () => unawaited(
+                                  ctrl.setUiThemeFontSizes(fontSize: state.chatFontSize - 1),
+                                )
+                            : null,
+                      ),
+                      const SizedBox(width: 6),
+                      GrassBagSecondaryGlassButton(
+                        label: 'A+',
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        tier: state.glassTier,
+                        insideGlass: true,
+                        enabled: state.chatFontSize < 20,
+                        onTap: state.chatFontSize < 20
+                            ? () => unawaited(
+                                  ctrl.setUiThemeFontSizes(fontSize: state.chatFontSize + 1),
+                                )
+                            : null,
+                      ),
+                    ],
+                  ),
+                ),
+                GrassBagListTile(
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                    color: t.dusk,
+                    size: 32,
+                    iconSize: 15.5,
+                  ),
+                  title: const Text('代码块与差异字号'),
+                  subtitle: Text(
+                    state.codeFontSize == 12
+                        ? '12 pt（标准默认）'
+                        : '${state.codeFontSize} pt',
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      GrassBagSecondaryGlassButton(
+                        label: 'A-',
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        tier: state.glassTier,
+                        insideGlass: true,
+                        enabled: state.codeFontSize > 10,
+                        onTap: state.codeFontSize > 10
+                            ? () => unawaited(
+                                  ctrl.setUiThemeFontSizes(codeFontSize: state.codeFontSize - 1),
+                                )
+                            : null,
+                      ),
+                      const SizedBox(width: 6),
+                      GrassBagSecondaryGlassButton(
+                        label: 'A+',
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        tier: state.glassTier,
+                        insideGlass: true,
+                        enabled: state.codeFontSize < 16,
+                        onTap: state.codeFontSize < 16
+                            ? () => unawaited(
+                                  ctrl.setUiThemeFontSizes(codeFontSize: state.codeFontSize + 1),
+                                )
+                            : null,
+                      ),
+                    ],
+                  ),
+                ),
+                if (state.chatFontSize != 14 || state.codeFontSize != 12)
+                  GrassBagListTile(
+                    leading: GrassBagSquircleIcon(
+                      icon: CupertinoIcons.arrow_counterclockwise,
+                      color: t.text2,
+                      size: 32,
+                      iconSize: 15,
+                    ),
+                    title: Text('恢复默认字号', style: TextStyle(color: t.primary, fontWeight: FontWeight.w600)),
+                    onTap: () => unawaited(
+                      ctrl.setUiThemeFontSizes(fontSize: 14, codeFontSize: 12),
+                    ),
+                  ),
               ],
             ),
             const SizedBox(height: 18),
@@ -1905,6 +2087,17 @@ class _SettingsDetailBody extends ConsumerWidget {
                         ? state.hostStatusLabel(local)
                         : 'DSH v${local.dshVersion} · ${local.containerVersion}',
                   ),
+                  trailing: state.activeHostId == local.id
+                      ? null
+                      : GrassBagSecondaryGlassButton(
+                          label: '切换',
+                          height: 29,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          tier: state.glassTier,
+                          insideGlass: true,
+                          accentForeground: true,
+                          onTap: () => unawaited(ctrl.switchHost(local.id, awaitConnect: true)),
+                        ),
                   showChevron: true,
                 ),
                 if (isAndroidLocal && (!rt.initialized || !rt.engineRunning))
@@ -2043,19 +2236,34 @@ class _SettingsDetailBody extends ConsumerWidget {
                                     ? t.warn
                                     : t.err),
                           ),
-                          if (remote.isInsecurePublicHttp) ...[
-                            const SizedBox(width: 5),
-                            _SmallPill(label: '明文HTTP', bg: t.errSoft, fg: t.err),
+                            if (remote.isInsecurePublicHttp) ...[
+                              const SizedBox(width: 5),
+                              _SmallPill(label: '明文HTTP', bg: t.errSoft, fg: t.err),
+                            ],
+                            if (state.activeHostId == remote.id) ...[
+                              const SizedBox(width: 5),
+                              _SmallPill(label: '当前', bg: t.fill1, fg: t.text2),
+                            ],
                           ],
-                        ],
-                      ),
-                      subtitle: Text(
-                        '${remote.address} · ${state.hostStatusLabel(remote)}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: t.text3),
-                      ),
-                      showChevron: true,
+                        ),
+                        subtitle: Text(
+                          '${remote.address} · ${state.hostStatusLabel(remote)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: t.text3),
+                        ),
+                        trailing: state.activeHostId == remote.id
+                            ? null
+                            : GrassBagSecondaryGlassButton(
+                                label: '切换',
+                                height: 29,
+                                padding: const EdgeInsets.symmetric(horizontal: 10),
+                                tier: state.glassTier,
+                                insideGlass: true,
+                                accentForeground: true,
+                                onTap: () => unawaited(ctrl.switchHost(remote.id, awaitConnect: true)),
+                              ),
+                        showChevron: true,
                     ),
                 ],
               ),
@@ -2375,42 +2583,59 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
     final isModified =
         (opticalStrength - GrassBagGlassConfig.defaultOpticalStrength).abs() >= 0.015;
 
-    // Draggable genuine liquid_glass_widgets 1.19.0 iOS 27 crystal prism lens capsule
-    // driven directly by the global persisted `opticalStrength` setting.
-    final prismSettings = GrassBagGlassConfig.prismLensSettings(
+    // Draggable Kyant0 continuous Lamé superellipse crystal prism lens capsule
+    // driven directly by the global persisted `opticalStrength` setting (7-band corner dispersion!).
+    final prismStyle = KyantLiquidGlassStyle.prismShowcase(
       t,
       widget.glassTier,
-      opticalStrength: opticalStrength,
+      blurRadius: 0.45,
+      refractionHeight: 14.0 + 10.0 * opticalStrength,
+      refractionAmount: 18.0 + 26.0 * opticalStrength,
+      chromaticAberration: 0.22 + 0.98 * opticalStrength,
     );
 
-    final draggableLensCard = RawGestureDetector(
+    final draggableLensCard = GestureDetector(
       behavior: HitTestBehavior.opaque,
-      gestures: isSolid
-          ? const <Type, GestureRecognizerFactory>{}
-          : <Type, GestureRecognizerFactory>{
-              _DioramaEagerPanRecognizer:
-                  GestureRecognizerFactoryWithHandlers<_DioramaEagerPanRecognizer>(
-                () => _DioramaEagerPanRecognizer(),
-                (_DioramaEagerPanRecognizer r) {
-                  r.onDown = (_) {
-                    HapticFeedback.selectionClick();
-                    _rawDragX = _dragX.value;
-                    _rawDragY = _dragY.value;
-                    if (!GrassBagMotion.reduceMotion(context)) {
-                      _pressLift.animateTo(1.0);
-                    }
-                  };
-                  r.onUpdate = (d) {
-                    _rawDragX += d.delta.dx;
-                    _rawDragY += d.delta.dy;
-                    _dragX.setValue(_rubberClamp(_rawDragX, -36.0, 36.0));
-                    _dragY.setValue(_rubberClamp(_rawDragY, -56.0, 26.0));
-                  };
-                  r.onEnd = (d) => _snapBack(d.velocity.pixelsPerSecond);
-                  r.onCancel = _snapBack;
-                },
-              ),
+      onHorizontalDragStart: isSolid
+          ? null
+          : (_) {
+              HapticFeedback.selectionClick();
+              _rawDragX = _dragX.value;
+              _rawDragY = _dragY.value;
+              if (!GrassBagMotion.reduceMotion(context)) {
+                _pressLift.animateTo(1.0);
+              }
             },
+      onHorizontalDragUpdate: isSolid
+          ? null
+          : (d) {
+              _rawDragX += d.delta.dx;
+              _rawDragY += d.delta.dy;
+              _dragX.setValue(_rubberClamp(_rawDragX, -36.0, 36.0));
+              _dragY.setValue(_rubberClamp(_rawDragY, -56.0, 26.0));
+            },
+      onHorizontalDragEnd: isSolid ? null : (d) => _snapBack(d.velocity.pixelsPerSecond),
+      onHorizontalDragCancel: isSolid ? null : _snapBack,
+      onLongPressStart: isSolid
+          ? null
+          : (_) {
+              HapticFeedback.selectionClick();
+              _rawDragX = _dragX.value;
+              _rawDragY = _dragY.value;
+              if (!GrassBagMotion.reduceMotion(context)) {
+                _pressLift.animateTo(1.0);
+              }
+            },
+      onLongPressMoveUpdate: isSolid
+          ? null
+          : (d) {
+              _rawDragX = d.offsetFromOrigin.dx;
+              _rawDragY = d.offsetFromOrigin.dy;
+              _dragX.setValue(_rubberClamp(_rawDragX, -36.0, 36.0));
+              _dragY.setValue(_rubberClamp(_rawDragY, -56.0, 26.0));
+            },
+      onLongPressEnd: isSolid ? null : (d) => _snapBack(d.velocity.pixelsPerSecond),
+      onLongPressCancel: isSolid ? null : _snapBack,
       child: ListenableBuilder(
         listenable: _dragMerged,
         child: isSolid
@@ -2433,12 +2658,9 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                   ],
                 ),
               )
-            : AdaptiveGlass(
-                useOwnLayer: true,
-                clipExpansion: const EdgeInsets.all(14),
-                quality: GrassBagGlassConfig.chromeQualityFor(widget.glassTier),
-                settings: prismSettings,
-                shape: const LiquidRoundedSuperellipse(borderRadius: 22),
+            : KyantLiquidGlass(
+                borderRadius: BorderRadius.circular(22),
+                style: prismStyle,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
                   child: Row(
@@ -2702,6 +2924,8 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
         ),
         GrassBagSmoothDisclosure(
           expanded: isLiquid,
+          // Never wrap live `GrassBagGlassSlider` in a fractional `OpacityLayer` during expand/collapse!
+          fade: false,
           child: Padding(
             padding: const EdgeInsets.only(top: 12),
             child: GrassBagCard(
@@ -2730,6 +2954,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                           const SizedBox(width: 8),
                           GrassBagSpringTap(
                             key: const ValueKey('glass-optical-strength-reset'),
+                            borderRadius: 999,
                             onTap: () {
                               widget.onOpticalStrengthChangeEnd(
                                 GrassBagGlassConfig.defaultOpticalStrength,
@@ -2806,17 +3031,6 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
         ),
       ],
     );
-  }
-}
-
-/// Eager 2D pan recognizer scoped strictly to the 42dp draggable lens bar inside
-/// `_InteractiveGlassDiorama` so vertical drags glide upward into the top pills for
-/// live Impeller SDF metaball smooth-union merging instead of scrolling the parent list.
-class _DioramaEagerPanRecognizer extends PanGestureRecognizer {
-  @override
-  void addAllowedPointer(PointerDownEvent event) {
-    super.addAllowedPointer(event);
-    resolve(GestureDisposition.accepted);
   }
 }
 
@@ -4425,12 +4639,10 @@ class _BackupPassphraseSheetBodyState extends ConsumerState<_BackupPassphraseShe
                   ),
                   if (_exportResult != null) ...[
                     const SizedBox(height: 10),
-                    Container(
+                    GrassBagFresnelGlassSurface(
+                      borderRadius: 14,
+                      innerWell: true,
                       padding: const EdgeInsets.all(11),
-                      decoration: BoxDecoration(
-                        color: st.fill1,
-                        borderRadius: BorderRadius.circular(14),
-                      ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -4503,40 +4715,42 @@ class _BackupPassphraseSheetBodyState extends ConsumerState<_BackupPassphraseShe
                             _previewResult = null;
                             _err = null;
                           }),
-                          child: Container(
+                          child: ConstrainedBox(
                             constraints: const BoxConstraints(minHeight: 44),
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                            decoration: BoxDecoration(
-                              color: _selectedBackupPath == b['path']?.toString()
+                            child: GrassBagFresnelGlassSurface(
+                              borderRadius: 12,
+                              innerWell: true,
+                              interactive: true,
+                              tintColor: _selectedBackupPath == b['path']?.toString()
                                   ? st.primarySoft
-                                  : st.fill1,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  _selectedBackupPath == b['path']?.toString()
-                                      ? CupertinoIcons.checkmark_circle_fill
-                                      : CupertinoIcons.doc_fill,
-                                  size: 16,
-                                  color: _selectedBackupPath == b['path']?.toString()
-                                      ? st.primary
-                                      : st.text3,
-                                ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Text(
-                                    b['filename']?.toString() ?? '',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: st.text),
+                                  : null,
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    _selectedBackupPath == b['path']?.toString()
+                                        ? CupertinoIcons.checkmark_circle_fill
+                                        : CupertinoIcons.doc_fill,
+                                    size: 16,
+                                    color: _selectedBackupPath == b['path']?.toString()
+                                        ? st.primary
+                                        : st.text3,
                                   ),
-                                ),
-                                Text(
-                                  '${(((b['bytes'] as num?)?.toInt() ?? 0) / 1024).toStringAsFixed(1)} KB',
-                                  style: TextStyle(fontSize: 11, color: st.text3),
-                                ),
-                              ],
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      b['filename']?.toString() ?? '',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: st.text),
+                                    ),
+                                  ),
+                                  Text(
+                                    '${(((b['bytes'] as num?)?.toInt() ?? 0) / 1024).toStringAsFixed(1)} KB',
+                                    style: TextStyle(fontSize: 11, color: st.text3),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -4582,12 +4796,11 @@ class _BackupPassphraseSheetBodyState extends ConsumerState<_BackupPassphraseShe
                     ),
                     if (_previewResult != null) ...[
                       const SizedBox(height: 8),
-                      Container(
+                      GrassBagFresnelGlassSurface(
+                        borderRadius: 14,
+                        innerWell: true,
+                        tintColor: _previewResult!['integrityOk'] == true ? st.okSoft : st.errSoft,
                         padding: const EdgeInsets.all(11),
-                        decoration: BoxDecoration(
-                          color: _previewResult!['integrityOk'] == true ? st.okSoft : st.errSoft,
-                          borderRadius: BorderRadius.circular(14),
-                        ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [

@@ -1358,6 +1358,12 @@ class QueuedMessageItem {
     this.attachmentCount = 0,
     this.hasText = true,
     this.rpcId,
+    this.rawSerializedText,
+    this.attachments = const [],
+    this.references = const [],
+    this.quoteText,
+    this.quoteSourceLabel,
+    this.quoteTurnId,
   });
 
   final String id;
@@ -1369,13 +1375,101 @@ class QueuedMessageItem {
   final bool hasText;
   final String? rpcId;
 
+  /// Client-preserved composer serialized text (preserving `@session:<id>`, `@file:L10-L25`,
+  /// `@folder/` tokens without server `[引用会话: ...]` or `> quote` prefixing) for 100%
+  /// lossless recall and clean preview rendering.
+  final String? rawSerializedText;
+
+  /// Client-preserved attachments (including in-memory image bytes / uploaded `receiptId`s)
+  /// so recalling, stopping, or resuming a queued item NEVER destroys user files/screenshots.
+  final List<ComposerAttachment> attachments;
+
+  /// Client-preserved structured `@` references (`file`, `folder`, `session`).
+  final List<Map<String, dynamic>> references;
+
+  /// Client-preserved quote reply context (`ComposerQuoteContext`).
+  final String? quoteText;
+  final String? quoteSourceLabel;
+  final String? quoteTurnId;
+
+  bool get hasQuote => (quoteText ?? '').trim().isNotEmpty;
+
   /// DSH `session/updateQueue` `edit` replaces `content` with text-only parts, so only
-  /// attachment-free items can safely be edited in place without dropping files/images.
+  /// attachment-free items without detached system prefixes can use direct server `edit` RPC;
+  /// items with attachments or references can still be recalled to composer in 1 tap!
   bool get canEditText =>
       !hasAttachments &&
       attachmentCount == 0 &&
+      attachments.isEmpty &&
       hasText &&
       !(text.startsWith('[附带 ') && text.endsWith(' 个附件]'));
+
+  /// Human-friendly preview text stripped of `[引用文件/目录/会话: ...]` system headers
+  /// and leading `> ...` quote block lines so the user's actual prompt is immediately legible.
+  String get cleanDisplayText {
+    final preferred = (rawSerializedText ?? '').trim();
+    var candidate = preferred.isNotEmpty ? preferred : text.trim();
+    if (candidate.isEmpty) {
+      final count = attachments.isNotEmpty ? attachments.length : attachmentCount;
+      return count > 0 ? '附带 $count 个附件' : '';
+    }
+    // Strip server-injected `[引用会话: ...]` / `[引用文件: ...]` / `[引用目录: ...]` prefix lines.
+    candidate = candidate.replaceAll(
+      RegExp(r'^\[引用(?:文件|目录|会话):\s*[^\]]+\]\s*', multiLine: true),
+      '',
+    );
+    // Strip leading `> ...` quote lines if quote badge is shown separately or server flattened it.
+    if (candidate.startsWith('>')) {
+      final lines = candidate.split('\n');
+      var idx = 0;
+      while (idx < lines.length && lines[idx].trimLeft().startsWith('>')) {
+        idx++;
+      }
+      while (idx < lines.length && lines[idx].trim().isEmpty) {
+        idx++;
+      }
+      if (idx < lines.length) {
+        candidate = lines.sublist(idx).join('\n');
+      } else {
+        candidate = lines
+            .map((l) => l.replaceFirst(RegExp(r'^\s*>\s?'), ''))
+            .join('\n');
+      }
+    }
+    final cleaned = candidate.trim();
+    if (cleaned.isEmpty) {
+      final count = attachments.isNotEmpty ? attachments.length : attachmentCount;
+      return count > 0 ? '附带 $count 个附件' : text.trim();
+    }
+    return cleaned;
+  }
+
+  /// Serialized composer draft text to restore on Recall (preserving `@session:<id>` tokens
+  /// and stripping any server-prepended `[引用...: ...]` lines).
+  String get recallDraftText {
+    final preferred = rawSerializedText;
+    if (preferred != null) return preferred;
+    var candidate = text;
+    candidate = candidate.replaceAll(
+      RegExp(r'^\[引用(?:文件|目录|会话):\s*[^\]]+\]\n?', multiLine: true),
+      '',
+    );
+    if (candidate.startsWith('[附带 ') && candidate.endsWith(' 个附件]')) {
+      return '';
+    }
+    if (hasQuote && candidate.startsWith('>')) {
+      final lines = candidate.split('\n');
+      var idx = 0;
+      while (idx < lines.length && lines[idx].trimLeft().startsWith('>')) {
+        idx++;
+      }
+      while (idx < lines.length && lines[idx].trim().isEmpty) {
+        idx++;
+      }
+      candidate = idx < lines.length ? lines.sublist(idx).join('\n') : '';
+    }
+    return candidate.trim();
+  }
 
   QueuedMessageItem copyWith({
     String? id,
@@ -1386,6 +1480,12 @@ class QueuedMessageItem {
     int? attachmentCount,
     bool? hasText,
     String? rpcId,
+    String? rawSerializedText,
+    List<ComposerAttachment>? attachments,
+    List<Map<String, dynamic>>? references,
+    String? quoteText,
+    String? quoteSourceLabel,
+    String? quoteTurnId,
   }) =>
       QueuedMessageItem(
         id: id ?? this.id,
@@ -1396,6 +1496,12 @@ class QueuedMessageItem {
         attachmentCount: attachmentCount ?? this.attachmentCount,
         hasText: hasText ?? this.hasText,
         rpcId: rpcId ?? this.rpcId,
+        rawSerializedText: rawSerializedText ?? this.rawSerializedText,
+        attachments: attachments ?? this.attachments,
+        references: references ?? this.references,
+        quoteText: quoteText ?? this.quoteText,
+        quoteSourceLabel: quoteSourceLabel ?? this.quoteSourceLabel,
+        quoteTurnId: quoteTurnId ?? this.quoteTurnId,
       );
 
   @override
@@ -1409,7 +1515,13 @@ class QueuedMessageItem {
         other.hasAttachments == hasAttachments &&
         other.attachmentCount == attachmentCount &&
         other.hasText == hasText &&
-        other.rpcId == rpcId;
+        other.rpcId == rpcId &&
+        other.rawSerializedText == rawSerializedText &&
+        other.attachments.length == attachments.length &&
+        other.references.length == references.length &&
+        other.quoteText == quoteText &&
+        other.quoteSourceLabel == quoteSourceLabel &&
+        other.quoteTurnId == quoteTurnId;
   }
 
   @override
@@ -1422,6 +1534,12 @@ class QueuedMessageItem {
         attachmentCount,
         hasText,
         rpcId,
+        rawSerializedText,
+        attachments.length,
+        references.length,
+        quoteText,
+        quoteSourceLabel,
+        quoteTurnId,
       );
 }
 

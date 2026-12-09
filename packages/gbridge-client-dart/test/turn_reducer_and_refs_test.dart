@@ -21,7 +21,8 @@ void main() {
               'content': [
                 {
                   'type': 'text',
-                  'text': '[引用文件: lib/main.dart:L5-L12]\n[引用会话: 架构设计 (sess-99)]',
+                  'text':
+                      '[引用文件: lib/main.dart:L5-L12]\n[引用目录: lib/ui/chat/]\n[引用会话: 架构设计 (sess-99)]',
                 },
                 {
                   'type': 'text',
@@ -37,12 +38,15 @@ void main() {
       final turn = NormalizedTurn.fromJson(rawTurns.first);
       final u = turn.userMessage!;
       expect(u.text, '请优化这里的初始化逻辑');
-      expect(u.references, hasLength(2));
+      expect(u.references, hasLength(3));
       expect(u.references[0]['kind'], 'file');
       expect(u.references[0]['path'], 'lib/main.dart:L5-L12');
-      expect(u.references[1]['kind'], 'session');
-      expect(u.references[1]['path'], 'sess-99');
-      expect(u.references[1]['label'], '架构设计');
+      expect(u.references[1]['kind'], 'folder');
+      expect(u.references[1]['path'], 'lib/ui/chat/');
+      expect(u.references[1]['label'], 'chat/');
+      expect(u.references[2]['kind'], 'session');
+      expect(u.references[2]['path'], 'sess-99');
+      expect(u.references[2]['label'], '架构设计');
     });
 
     test('TurnStreamReducer preserves step durations/translations and user previewBytes across sync', () {

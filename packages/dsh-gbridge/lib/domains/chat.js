@@ -19,6 +19,7 @@ import {
   sendJson,
 } from '../http-util.js';
 import { ensureExplicitWorkspaceForPath, readWorkspaceRegistrySnapshot } from './workspace.js';
+import { inspectEndpointParamMeta } from '../gateway.js';
 import {
   InboxSpliceTracker,
   extractQueueFromInboxProjection,
@@ -202,23 +203,61 @@ async function callFileUploadWithRepair(gateway, { agentId, request, rawBytes, p
 }
 
 function usesAddressEnvelope(gateway, endpoint) {
-  try {
-    const desc = gateway.typert?.local?.get?.(endpoint);
-    const schema = desc?.parameters?.[0]?.codec?.jsonSchema;
-    return Boolean(schema?.properties?.address);
-  } catch {
-    return false;
+  const meta = inspectEndpointParamMeta(gateway, endpoint, 0);
+  return Boolean(meta?.codecMeta?.fields?.address);
+}
+
+function sessionPageRequiresThroughSeq(gateway) {
+  const meta = inspectEndpointParamMeta(gateway, 'session/page', 0);
+  const tsField = meta?.codecMeta?.fields?.throughSeq;
+  return Boolean(tsField && tsField.optional === false);
+}
+
+async function resolveSessionPageArgs(ctx, gateway, sessionId, maxMessages, { beforeSeq = null, projections = null, peer } = {}) {
+  if (!usesAddressEnvelope(gateway, 'session/page')) {
+    return {
+      sessionId,
+      limit: maxMessages,
+      ...(beforeSeq !== null && Number.isFinite(beforeSeq) && beforeSeq > 0
+        ? { before: String(Math.trunc(beforeSeq)) }
+        : {}),
+    };
   }
+  const out = {
+    address: { kind: 'session', sessionId },
+    maxMessages,
+    ...(beforeSeq !== null && Number.isFinite(beforeSeq) && beforeSeq > 0
+      ? { beforeSeq: Math.trunc(beforeSeq) }
+      : {}),
+  };
+  if (sessionPageRequiresThroughSeq(gateway)) {
+    let throughSeq = null;
+    try {
+      const liveSession = ctx?.get?.('sessions')?.get?.(sessionId) ?? ctx?.sessions?.get?.(sessionId);
+      if (typeof liveSession?.seq === 'number' && Number.isFinite(liveSession.seq)) {
+        throughSeq = Math.max(-1, Math.trunc(liveSession.seq) - 1);
+      }
+    } catch {
+      // Ignore in-memory lookup failure and try projections below.
+    }
+    if (throughSeq === null && projections && typeof projections.asOfSeq === 'number' && Number.isFinite(projections.asOfSeq)) {
+      throughSeq = Math.max(-1, Math.trunc(projections.asOfSeq));
+    }
+    if (throughSeq === null && gateway.has('session/projections')) {
+      const fetchedProj = await gateway.call('session/projections', { sessionId }, { peer }).catch(() => null);
+      if (typeof fetchedProj?.asOfSeq === 'number' && Number.isFinite(fetchedProj.asOfSeq)) {
+        throughSeq = Math.max(-1, Math.trunc(fetchedProj.asOfSeq));
+      }
+    }
+    out.throughSeq = throughSeq ?? -1;
+  }
+  return out;
 }
 
 function usesContentPromptEnvelope(gateway) {
-  try {
-    const desc = gateway.typert?.local?.get?.('session/prompt');
-    const schema = desc?.parameters?.[0]?.codec?.jsonSchema;
-    return Boolean(schema?.properties?.requestId && schema?.properties?.content);
-  } catch {
-    return false;
-  }
+  const meta = inspectEndpointParamMeta(gateway, 'session/prompt', 0);
+  const fields = meta?.codecMeta?.fields;
+  return Boolean(fields?.requestId && fields?.content);
 }
 
 function basenameFromCwd(cwd) {
@@ -443,6 +482,14 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
           created = await gateway.call('session/create', attemptArgs, { peer });
           break;
         } catch (err) {
+          if (isEphemeral && ephemeralSessions && attempt < 2 && isWorkspaceCreateError(err)) {
+            if (ephemeralAlloc) {
+              ephemeralSessions.abortPendingAllocation(ephemeralAlloc);
+            }
+            ephemeralAlloc = ephemeralSessions.allocateScratchDir({ preferFallbackRoot: true });
+            attemptArgs = { ...attemptArgs, cwd: ephemeralAlloc.workDir };
+            continue;
+          }
           if (!isEphemeral && attempt < 2 && (attemptArgs.workspaceId || attemptArgs.cwd) && isWorkspaceCreateError(err)) {
             warnings.push({
               step: 'workspace',
@@ -629,7 +676,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
         const items = rawItems.filter((it) => {
           const sid = it?.sessionId ?? it?.id ?? '';
           const cwd = it?.cwd ?? it?.workingDirectory ?? '';
-          return !(ephemeralSessions?.isEphemeralSession(sid, cwd) || isEphemeralScratchPath(cwd));
+          return !(ephemeralSessions?.isHiddenOrDeletedSession(sid, cwd) || isEphemeralScratchPath(cwd));
         });
         sendJson(res, 200, { v: 1, results: items.slice(0, limit) });
         return;
@@ -701,23 +748,24 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     const rawLimit = Number(searchParams.get('limit') || 40);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.round(rawLimit))) : 40;
     const before = searchParams.get('before') || undefined;
-    const isModernPage = usesAddressEnvelope(gateway, 'session/page');
     const beforeNum = before !== undefined ? Number(before) : NaN;
-    const args = isModernPage
-      ? {
-          address: { kind: 'session', sessionId: params.id },
-          maxMessages: limit,
-          ...(Number.isFinite(beforeNum) && beforeNum > 0
-            ? { beforeSeq: Math.trunc(beforeNum) }
-            : {}),
-        }
-      : { sessionId: params.id, limit, ...(before ? { before } : {}) };
     const wantProj = searchParams.get('withProjections') !== 'false' && gateway.has('session/projections');
+    const needProjBeforePage = wantProj && sessionPageRequiresThroughSeq(gateway);
+    const preFetchedProj = needProjBeforePage
+      ? await gateway.call('session/projections', { sessionId: params.id }, { peer }).catch(() => null)
+      : null;
+    const args = await resolveSessionPageArgs(ctx, gateway, params.id, limit, {
+      beforeSeq: Number.isFinite(beforeNum) && beforeNum > 0 ? Math.trunc(beforeNum) : null,
+      projections: preFetchedProj,
+      peer,
+    });
     const [page, projections] = await Promise.all([
       gateway.call('session/page', args, { peer }),
-      wantProj
-        ? gateway.call('session/projections', { sessionId: params.id }, { peer }).catch(() => null)
-        : Promise.resolve(null),
+      needProjBeforePage
+        ? Promise.resolve(preFetchedProj)
+        : (wantProj
+            ? gateway.call('session/projections', { sessionId: params.id }, { peer }).catch(() => null)
+            : Promise.resolve(null)),
     ]);
     const rawEvents = Array.isArray(page)
       ? page
@@ -756,15 +804,12 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
   router.get('/sessions/:id/tools/:callId', async (_req, res, { params, searchParams, peer }) => {
     let cached = normalizer.getToolOutput(params.id, params.callId);
     if (!cached && gateway.has('session/page')) {
-      const isModernPage = usesAddressEnvelope(gateway, 'session/page');
       const rawBefore = searchParams.get('beforeSeq') || searchParams.get('cursor');
       const beforeNum = rawBefore ? Number(rawBefore) : NaN;
-      const cursorOpt = Number.isFinite(beforeNum) && beforeNum > 0
-        ? { beforeSeq: Math.trunc(beforeNum) + 5 }
-        : {};
-      const args = isModernPage
-        ? { address: { kind: 'session', sessionId: params.id }, maxMessages: 240, ...cursorOpt }
-        : { sessionId: params.id, limit: 240, ...cursorOpt };
+      const args = await resolveSessionPageArgs(ctx, gateway, params.id, 240, {
+        beforeSeq: Number.isFinite(beforeNum) && beforeNum > 0 ? Math.trunc(beforeNum) + 5 : null,
+        peer,
+      });
       const page = await gateway.call('session/page', args, { peer }).catch(() => null);
       const rawEvents = Array.isArray(page)
         ? page
@@ -849,7 +894,13 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
           const cleanRef = kind === 'session' ? refPath.replace(/^session:/, '') : refPath;
           const token = kind === 'session' ? `@session:${cleanRef}` : `@${cleanRef}`;
           if (!existingText.includes(token)) {
-            refLines.push(kind === 'session' ? `[引用会话: ${r.label || cleanRef} (${cleanRef})]` : `[引用文件: ${cleanRef}]`);
+            refLines.push(
+              kind === 'session'
+                ? `[引用会话: ${r.label || cleanRef} (${cleanRef})]`
+                : kind === 'folder'
+                  ? `[引用目录: ${cleanRef}]`
+                  : `[引用文件: ${cleanRef}]`,
+            );
           }
         }
         if (refLines.length > 0) {
@@ -1023,13 +1074,13 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
   }, { domain: 'chat' });
 
   router.post('/sessions/:id/fork', async (req, res, { params, peer }) => {
-    if (ephemeralSessions?.isEphemeralSession(params.id)) {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const isEphemeral = Boolean(ephemeralSessions?.isEphemeralSession(params.id));
+    if (isEphemeral && body.replaceEphemeral !== true) {
       throw new GbridgeError(400, 'gbridge/ephemeral_unsupported', 'temporary chat sessions cannot be forked');
     }
-    const body = await readJsonBody(req);
-    const forkDesc = gateway.typert?.local?.get?.('session/fork');
-    const forkProps = forkDesc?.parameters?.[0]?.codec?.jsonSchema?.properties;
-    const supportsAllowMigration = Boolean(forkProps && Object.hasOwn(forkProps, 'allowMigration'));
+    const forkFields = inspectEndpointParamMeta(gateway, 'session/fork', 0)?.codecMeta?.fields;
+    const supportsAllowMigration = Boolean(forkFields && Object.hasOwn(forkFields, 'allowMigration'));
     const forkArgs = {
       sessionId: params.id,
       ...(typeof body.atSeq === 'number' && Number.isFinite(body.atSeq) ? { atSeq: body.atSeq } : {}),
@@ -1037,7 +1088,16 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     };
     const result = await gateway.call('session/fork', forkArgs, { peer });
     const forkedId = result?.sessionId ?? result?.id;
-    if (forkedId && typeof body.title === 'string' && body.title.trim() && gateway.has('session/rename')) {
+    if (isEphemeral && forkedId && ephemeralSessions) {
+      await ephemeralSessions.replaceSessionOnFork(params.id, String(forkedId), {
+        ctx,
+        gateway,
+        hub,
+        normalizer,
+        peer,
+        drainPendingUserQueue,
+      });
+    } else if (forkedId && typeof body.title === 'string' && body.title.trim() && gateway.has('session/rename')) {
       await gateway.call('session/rename', { sessionId: String(forkedId), title: body.title.trim() }, { peer }).catch(() => {});
     }
     sendJson(res, 200, { v: 1, result });
@@ -1129,10 +1189,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       return;
     }
     // Clean Markdown transcript export built from session/page when host doesn't mount session.export
-    const isModernPage = usesAddressEnvelope(gateway, 'session/page');
-    const pageArgs = isModernPage
-      ? { address: { kind: 'session', sessionId: params.id }, maxMessages: 200 }
-      : { sessionId: params.id, limit: 200 };
+    const pageArgs = await resolveSessionPageArgs(ctx, gateway, params.id, 200, { peer });
     const page = await gateway.call('session/page', pageArgs, { peer });
     const rawEvents = Array.isArray(page)
       ? page
@@ -1275,10 +1332,18 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       gateway.has('fileReferences/list') ? gateway.call('fileReferences/list', { agentId: params.id, sessionId: params.id, query }, { peer }) : [],
       gateway.has('sessionReferenceResolver/candidates') ? gateway.call('sessionReferenceResolver/candidates', { agentId: params.id, sessionId: params.id, query }, { peer }) : [],
     ]);
+    const rawSessions = sessions.status === 'fulfilled' ? sessions.value : [];
+    const filteredSessions = Array.isArray(rawSessions)
+      ? rawSessions.filter((it) => {
+          const sid = it?.sessionId ?? it?.id ?? '';
+          const cwd = it?.cwd ?? it?.workingDirectory ?? '';
+          return !ephemeralSessions?.isHiddenOrDeletedSession?.(sid, cwd);
+        })
+      : rawSessions;
     sendJson(res, 200, {
       v: 1,
       files: files.status === 'fulfilled' ? files.value : [],
-      sessions: sessions.status === 'fulfilled' ? sessions.value : [],
+      sessions: filteredSessions,
     });
   }, { domain: 'chat' });
 
@@ -1298,6 +1363,32 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       sendJson(res, 200, { v: 1, deleted: true, ephemeral: true, purged });
       return;
     }
+    if (!gateway.has('session/delete') && !gateway.has('workspace/archiveSession')) {
+      throw new GbridgeError(501, 'gbridge/endpoint_unsupported', 'host DSH does not expose session/delete or workspace/archiveSession');
+    }
+    if (ephemeralSessions) {
+      const purged = await ephemeralSessions.purgePersistentSession(params.id, {
+        ctx,
+        gateway,
+        hub,
+        normalizer,
+        peer,
+        drainPendingUserQueue,
+      });
+      sendJson(res, 200, {
+        v: 1,
+        deleted: true,
+        ...(purged.archived ? { archived: true } : {}),
+        purged: {
+          sessionIds: purged.sessionIds,
+          deletedSessionDirs: purged.deletedSessionDirs,
+          deletedSessionFiles: purged.deletedSessionFiles,
+          deletedAttachments: purged.deletedAttachments,
+        },
+        result: purged.result,
+      });
+      return;
+    }
     if (gateway.has('session/delete')) {
       const result = await gateway.call('session/delete', { sessionId: params.id }, { peer });
       hub?.purgeSession?.(params.id);
@@ -1305,17 +1396,19 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       sendJson(res, 200, { v: 1, deleted: true, result });
       return;
     }
-    if (gateway.has('workspace/archiveSession')) {
-      const result = await gateway.call('workspace/archiveSession', {
-        sessionId: params.id,
-        stopActivity: true,
-      }, { peer });
-      hub?.purgeSession?.(params.id);
-      normalizer?.purgeSession?.(params.id);
-      sendJson(res, 200, { v: 1, deleted: true, archived: true, result });
-      return;
+    const result = await gateway.call('workspace/archiveSession', {
+      sessionId: params.id,
+      stopActivity: true,
+    }, { peer });
+    if (gateway.has('workspace/unarchiveSession')) {
+      await gateway.call('workspace/unarchiveSession', { sessionId: params.id }, { peer }).catch(() => {});
     }
-    throw new GbridgeError(501, 'gbridge/endpoint_unsupported', 'host DSH does not expose session/delete or workspace/archiveSession');
+    if (gateway.has('workspace/unpinSession')) {
+      await gateway.call('workspace/unpinSession', { sessionId: params.id }, { peer }).catch(() => {});
+    }
+    hub?.purgeSession?.(params.id);
+    normalizer?.purgeSession?.(params.id);
+    sendJson(res, 200, { v: 1, deleted: true, archived: true, result });
   }, { domain: 'chat' });
 
   router.get('/commands', async (_req, res, { searchParams, peer }) => {
@@ -1428,20 +1521,16 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     const bytes = Number(searchParams.get('bytes') || 0);
     const width = Number(searchParams.get('width') || 0);
     const height = Number(searchParams.get('height') || 0);
-    const usesReqEnvelope = (() => {
-      try {
-        const desc = gateway.typert?.local?.get?.('session/attachment');
-        const firstParam = desc?.parameters?.[0];
-        const props = firstParam?.codec?.jsonSchema?.properties;
-        return Boolean(
-          firstParam?.name === 'request' ||
-          props?.attachment ||
-          props?.request,
-        );
-      } catch {
-        return false;
-      }
-    })();
+    const attParamMeta = inspectEndpointParamMeta(gateway, 'session/attachment', 0);
+    const attFields = attParamMeta?.codecMeta?.fields ?? null;
+    const usesAttachmentIdReq = Boolean(attFields && Object.hasOwn(attFields, 'attachmentId') && !Object.hasOwn(attFields, 'attachment'));
+    const usesReqEnvelope = Boolean(
+      attParamMeta?.name === 'request' ||
+      attParamMeta?.wire === 'request' ||
+      attFields?.attachment ||
+      attFields?.request ||
+      usesAttachmentIdReq,
+    );
     const allowedImageMimes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
     let normMedia = mediaType === 'image/jpg' ? 'image/jpeg' : mediaType;
     const sanitizeImageAttachmentRef = (src) => {
@@ -1469,10 +1558,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     const lookupSessionRef = async () => {
       if (!sessionId || !gateway.has('session/page')) return null;
       try {
-        const isModernPage = usesAddressEnvelope(gateway, 'session/page');
-        const pageArgs = isModernPage
-          ? { address: { kind: 'session', sessionId }, maxMessages: 240 }
-          : { sessionId, limit: 240 };
+        const pageArgs = await resolveSessionPageArgs(ctx, gateway, sessionId, 240, { peer });
         const page = await gateway.call('session/page', pageArgs, { peer });
         const events = Array.isArray(page) ? page : (page?.records ?? page?.events ?? page?.items ?? []);
         for (const rawEv of events) {
@@ -1537,7 +1623,9 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
     }
     const effectiveSid = sessionId || 'session-00000000-0000-4000-8000-000000000000';
     const callArgs = usesReqEnvelope
-      ? { request: { sessionId: effectiveSid, attachment: sanitizeImageAttachmentRef(attachmentObj) } }
+      ? (usesAttachmentIdReq
+          ? { request: { sessionId: effectiveSid, attachmentId: params.id } }
+          : { request: { sessionId: effectiveSid, attachment: sanitizeImageAttachmentRef(attachmentObj) } })
       : { attachmentId: params.id, ...(sessionId ? { sessionId } : {}) };
     let result;
     try {

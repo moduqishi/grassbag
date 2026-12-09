@@ -1362,6 +1362,7 @@ class VanillaDshNormalizer {
     final lines = rawText.replaceAll('\r\n', '\n').split('\n');
     var startIdx = 0;
     final fileRe = RegExp(r'^\[引用文件:\s*(.+?)\]$');
+    final folderRe = RegExp(r'^\[引用目录:\s*(.+?)\]$');
     final sessRe = RegExp(r'^\[引用会话:\s*(.+?)\s*\(([^)]+)\)\]$');
     final vFileRe = RegExp(r'^@file:(.+)$');
     final vSessRe = RegExp(r'^@session:(\S+)$');
@@ -1379,6 +1380,18 @@ class VanillaDshNormalizer {
       if (fm != null) {
         final p = fm.group(1)!.trim();
         addRef({'kind': 'file', 'path': p});
+        startIdx++;
+        continue;
+      }
+      final dm = folderRe.firstMatch(trimmed);
+      if (dm != null) {
+        final p = dm.group(1)!.trim();
+        final segs = p.replaceAll(RegExp(r'/+$'), '').split('/').where((s) => s.isNotEmpty).toList();
+        addRef({
+          'kind': 'folder',
+          'path': p,
+          if (segs.isNotEmpty) 'label': '${segs.last}/',
+        });
         startIdx++;
         continue;
       }

@@ -478,3 +478,758 @@ test('boot crash-recovery sweep shreds orphaned dead-PID ephemeral artifacts and
   await new Promise((r) => setTimeout(r, 90));
   assert.equal(existsSync(ttlWorkDir), false, 'abandoned unsubscribed ephemeral session must auto-purge');
 });
+
+test('real DSH strict Zod codecs (zero jsonSchema): temporary chat prompt, follow, page, api-session/error & scratch file preview work end-to-end', async (t) => {
+  const sandboxRoot = mkdtempSync(join(tmpdir(), 'gb-ephem-strict-zod-'));
+  const dshHome = join(sandboxRoot, 'dsh-home');
+  const unwritableRoot = join(sandboxRoot, 'blocked-file-not-dir');
+  mkdirSync(dshHome, { recursive: true });
+  writeFileSync(unwritableRoot, 'not-a-directory');
+  t.after(() => {
+    rmSync(sandboxRoot, { recursive: true, force: true });
+  });
+
+  // Mimic real `@deepseek-ai/dsh-typert-generator` strict Zod codecs (`codec.create()`, NO `.jsonSchema`!).
+  const makeZodField = (optional = false) => ({
+    isOptional: () => optional,
+  });
+  const makeStrictZodCodec = (typeSymbol, shapeObj, validateFn) => ({
+    mode: 'strict',
+    typeSymbol,
+    create: () => ({
+      shape: shapeObj,
+      parse: (val) => {
+        validateFn(val);
+        return val;
+      },
+    }),
+  });
+
+  const strictDescriptors = new Map([
+    [
+      'session/create',
+      {
+        namespace: 'session',
+        method: 'create',
+        parameters: [
+          {
+            name: 'request',
+            wire: 'request',
+            source: 'json',
+            codec: makeStrictZodCodec(
+              '@deepseek-ai/dsh-api-session-controller/types#SessionCreateRequest',
+              {
+                workspaceId: makeZodField(true),
+                cwd: makeZodField(true),
+                sessionId: makeZodField(true),
+                agentPreset: makeZodField(true),
+              },
+              (v) => {
+                assert.equal(typeof v, 'object');
+              },
+            ),
+          },
+        ],
+      },
+    ],
+    [
+      'session/prompt',
+      {
+        namespace: 'session',
+        method: 'prompt',
+        parameters: [
+          {
+            name: 'request',
+            wire: 'request',
+            source: 'json',
+            codec: makeStrictZodCodec(
+              '@deepseek-ai/dsh-api-session-controller/types#SessionPromptRequest',
+              {
+                requestId: makeZodField(false),
+                sessionId: makeZodField(false),
+                mode: makeZodField(false),
+                content: makeZodField(false),
+                clientTimeZone: makeZodField(true),
+              },
+              (v) => {
+                assert.equal(typeof v?.requestId, 'string', 'session/prompt requires requestId');
+                assert.equal(typeof v?.sessionId, 'string', 'session/prompt requires sessionId');
+                assert.ok(v?.mode === 'queue' || v?.mode === 'steer', `invalid mode: ${v?.mode}`);
+                assert.ok(Array.isArray(v?.content) && v.content.length > 0, 'session/prompt requires content[]');
+                assert.equal(Object.hasOwn(v, 'text'), false, 'session/prompt must NOT send legacy text field');
+              },
+            ),
+          },
+        ],
+      },
+    ],
+    [
+      'session/follow',
+      {
+        namespace: 'session',
+        method: 'follow',
+        mode: 'stream',
+        parameters: [
+          {
+            name: 'request',
+            wire: 'request',
+            source: 'json',
+            codec: makeStrictZodCodec(
+              '@deepseek-ai/dsh-api-session-controller/types#SessionFollowRequest',
+              {
+                address: makeZodField(false),
+                assistantStream: makeZodField(true),
+                maxMessages: makeZodField(true),
+                turnWindow: makeZodField(true),
+              },
+              (v) => {
+                assert.equal(v?.address?.kind, 'session', 'session/follow requires address.kind=session');
+                assert.equal(typeof v?.address?.sessionId, 'string');
+                assert.equal(Object.hasOwn(v, 'activate'), false, 'session/follow must NOT send undeclared activate');
+              },
+            ),
+          },
+        ],
+      },
+    ],
+    [
+      'session/page',
+      {
+        namespace: 'session',
+        method: 'page',
+        parameters: [
+          {
+            name: 'request',
+            wire: 'request',
+            source: 'json',
+            codec: makeStrictZodCodec(
+              '@deepseek-ai/dsh-api-session-controller/types#SessionPageRequest',
+              {
+                address: makeZodField(false),
+                throughSeq: makeZodField(false),
+                beforeSeq: makeZodField(true),
+                maxMessages: makeZodField(true),
+                turnWindow: makeZodField(true),
+              },
+              (v) => {
+                assert.equal(v?.address?.kind, 'session', 'session/page requires address');
+                assert.equal(Number.isSafeInteger(v?.throughSeq), true, 'session/page requires integer throughSeq');
+              },
+            ),
+          },
+        ],
+      },
+    ],
+  ]);
+
+  let lastFollowReq = null;
+  let lastPromptReq = null;
+  let lastPageReq = null;
+
+  const typertGateway = {
+    claimsEndpoint: (ep) => strictDescriptors.has(ep) || ep === 'session/projections' || ep === 'session/list',
+    collectSrcClaims: () => [...strictDescriptors.keys(), 'session/projections', 'session/list'],
+    operatorPeer: () => ({ id: 'strict-peer' }),
+    async dispatchRpc(ep, payload) {
+      const desc = strictDescriptors.get(ep);
+      if (desc) {
+        const param = desc.parameters[0];
+        assert.ok(Object.hasOwn(payload.args, param.wire), `${ep} missing wire ${param.wire}`);
+        param.codec.create().parse(payload.args[param.wire]);
+      }
+      if (ep === 'session/create') {
+        const req = payload.args.request;
+        // Simulate first cwd failure if under unwritable root, succeeding on fallback root!
+        if (String(req.cwd || '').startsWith(unwritableRoot)) {
+          return {
+            ok: false,
+            error: { code: 'gateway/internal', message: 'ENOENT: failed to ensure project directory' },
+          };
+        }
+        return { ok: true, value: { sessionId: 'ephem-strict-1' } };
+      }
+      if (ep === 'session/prompt') {
+        lastPromptReq = payload.args.request;
+        return { ok: true, value: { accepted: true } };
+      }
+      if (ep === 'session/projections') {
+        return { ok: true, value: { asOfSeq: 3, values: {} } };
+      }
+      if (ep === 'session/page') {
+        lastPageReq = payload.args.request;
+        return { ok: true, value: { records: [], hasMore: false } };
+      }
+      if (ep === 'session/list') {
+        return { ok: true, value: [] };
+      }
+      return { ok: true, value: {} };
+    },
+    async stream({ namespace, method, args }) {
+      const ep = `${namespace}/${method}`;
+      const desc = strictDescriptors.get(ep);
+      if (desc) {
+        const param = desc.parameters[0];
+        assert.ok(Object.hasOwn(args, param.wire), `${ep} stream missing wire ${param.wire}`);
+        param.codec.create().parse(args[param.wire]);
+      }
+      if (ep === 'session/follow') {
+        lastFollowReq = args.request;
+        return (async function* () {
+          yield {
+            type: 'snapshot',
+            header: { id: args.request.address.sessionId, version: 4, createdAt: 1, isSeeded: false },
+            cursor: -1,
+            records: [],
+            hasMore: false,
+            projections: { asOfSeq: -1, values: {} },
+          };
+        })();
+      }
+      return (async function* () {})();
+    },
+  };
+
+  const prevEnvRoot = process.env.GBRIDGE_EPHEMERAL_ROOT;
+  process.env.GBRIDGE_EPHEMERAL_ROOT = unwritableRoot;
+  t.after(() => {
+    if (prevEnvRoot === undefined) delete process.env.GBRIDGE_EPHEMERAL_ROOT;
+    else process.env.GBRIDGE_EPHEMERAL_ROOT = prevEnvRoot;
+  });
+
+  const ctx = {
+    get: (k) => {
+      if (k === 'typertGateway') return typertGateway;
+      if (k === 'typert') {
+        return {
+          local: {
+            get: (ep) => strictDescriptors.get(ep),
+            list: () => [...strictDescriptors.values()],
+          },
+        };
+      }
+      if (k === 'connection') return { operator: { id: 'strict-peer' }, admit: () => ({ peer: { id: 'strict-peer' } }) };
+      if (k === 'workspaceRegistry') return { list: () => [], archivedSessionIds: [], pinnedSessionIds: [] };
+      return undefined;
+    },
+  };
+
+  const core = createGbridgeCore(ctx, {
+    dshHome,
+    ephemeralOrphanTtlMs: 60_000,
+  });
+  t.after(() => core.dispose());
+
+  // 1. Create temporary session -> automatically falls back to `<dshHome>/.grassbag-ephemeral/ephem-*`!
+  const createRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', '/gbridge/v1/sessions', { body: { ephemeral: true } }),
+    createRes,
+  );
+  assert.equal(createRes.statusCode, 201);
+  const ephemSid = createRes.json.session.sessionId;
+  const ephemCwd = createRes.json.session.cwd;
+  assert.equal(ephemSid, 'ephem-strict-1');
+  assert.ok(ephemCwd.includes('.grassbag-ephemeral'), `expected fallback root in ${ephemCwd}`);
+  writeFileSync(join(ephemCwd, 'sandbox-note.md'), '# Scratch File Preview OK\n');
+
+  // 2. Send prompt -> uses strict `{ requestId, sessionId, mode: 'queue', content: [...] }` envelope!
+  const promptRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', `/gbridge/v1/sessions/${ephemSid}/messages`, {
+      body: { text: '你好，临时聊天测试', clientRequestId: 'turn-ephem-1' },
+    }),
+    promptRes,
+  );
+  assert.equal(promptRes.statusCode, 200);
+  assert.equal(lastPromptReq?.sessionId, ephemSid);
+  assert.equal(lastPromptReq?.mode, 'queue');
+  assert.deepEqual(lastPromptReq?.content, [{ type: 'text', text: '你好，临时聊天测试' }]);
+
+  // 3. Subscribe `session:<ephemSid>` -> opens `session/follow` with `{ address, assistantStream: true }`!
+  const wsFrames = [];
+  const fakeWs = {
+    closed: false,
+    socket: { writableLength: 0 },
+    on() {},
+    ping() {},
+    close() { this.closed = true; },
+    terminate() { this.closed = true; },
+    sendJson(obj) { wsFrames.push(obj); },
+    sendText(raw) { wsFrames.push(JSON.parse(raw)); },
+  };
+  core.hub.attachClient(fakeWs);
+  core.hub._onClientMessage(
+    [...core.hub.clients.values()][0],
+    {
+      op: 'hello',
+      v: 1,
+      clientId: 'ephem-ws-1',
+      coalesceMs: 0,
+      channels: ['host', `session:${ephemSid}`],
+    },
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(lastFollowReq, {
+    address: { kind: 'session', sessionId: ephemSid },
+    assistantStream: true,
+  });
+
+  // 4. `api-session/error` & `api-session/status` deliver to `session:<ephemSid>` WITHOUT leaking on `host`!
+  core.hub._handleHostEventFrame({
+    type: 'emit',
+    event: 'api-session/status',
+    args: [ephemSid, true],
+  });
+  core.hub._handleHostEventFrame({
+    type: 'emit',
+    event: 'api-session/error',
+    args: [ephemSid, 'Model API key invalid'],
+  });
+  assert.equal(
+    wsFrames.some((f) => f.channel === 'host' && JSON.stringify(f).includes(ephemSid)),
+    false,
+    'host channel must never leak ephemeral session ID',
+  );
+  assert.equal(
+    wsFrames.some((f) => f.channel === `session:${ephemSid}` && f.type === 'session.status' && f.data?.running === true),
+    true,
+    'session:<id> must receive session.status for ephemeral session',
+  );
+  assert.equal(
+    wsFrames.some((f) => f.channel === `session:${ephemSid}` && f.type === 'turn.error' && f.data?.message === 'Model API key invalid'),
+    true,
+    'session:<id> must receive turn.error when api-session/error fires',
+  );
+
+  // 5. `GET /sessions/:id/turns` supplies `address` + required `throughSeq`!
+  const turnsRes = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', `/gbridge/v1/sessions/${ephemSid}/turns`), turnsRes);
+  assert.equal(turnsRes.statusCode, 200);
+  assert.equal(lastPageReq?.address?.sessionId, ephemSid);
+  assert.equal(lastPageReq?.throughSeq, 3);
+
+  // 6. File preview inside active ephemeral scratch dir succeeds while arbitrary `/tmp` remains 403!
+  const fileRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('GET', `/gbridge/v1/workspaces/${ephemSid}/files/read?path=sandbox-note.md`),
+    fileRes,
+  );
+  assert.equal(fileRes.statusCode, 200);
+  assert.ok(String(fileRes.json?.file?.text || '').includes('Scratch File Preview OK'));
+
+  const outsideTmpRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('GET', `/gbridge/v1/workspaces/${encodeURIComponent(sandboxRoot)}/files/tree`),
+    outsideTmpRes,
+  );
+  assert.equal(outsideTmpRes.statusCode, 403);
+});
+
+test('DELETE /sessions/:id physically deletes persistent session files, child subagent transcripts & exclusive attachments while preserving workspace cwd and shared attachments', async (t) => {
+  const sandboxRoot = mkdtempSync(join(tmpdir(), 'gb-perm-del-test-'));
+  const dshHome = join(sandboxRoot, 'dsh-home');
+  const projectDir = join(sandboxRoot, 'user-project');
+  mkdirSync(dshHome, { recursive: true });
+  mkdirSync(projectDir, { recursive: true });
+  const userProjectFile = join(projectDir, 'important.ts');
+  writeFileSync(userProjectFile, 'export const keep = true;\n', 'utf8');
+  t.after(() => {
+    rmSync(sandboxRoot, { recursive: true, force: true });
+  });
+
+  // 1. Exclusive attachment (only referenced by `sess-to-delete`) -> MUST be deleted!
+  const exclusiveAtt = writeFakeAttachment(dshHome, Buffer.from('exclusive-chat-screenshot-bytes'), 'shot.png');
+  // 2. Shared attachment (referenced by BOTH `sess-to-delete` and surviving `sess-keep`) -> MUST be preserved!
+  const sharedAtt = writeFakeAttachment(dshHome, Buffer.from('shared-fork-attachment-bytes'), 'shared.png');
+
+  const slug = `--${projectDir.replace(/[^a-zA-Z0-9_-]/g, '-')}--`;
+  const delDir = join(dshHome, 'sessions', slug, 'sess-to-delete');
+  const childSubDir = join(dshHome, 'sessions', slug, 'subagent-of-deleted');
+  const keepDir = join(dshHome, 'sessions', slug, 'sess-keep');
+  mkdirSync(delDir, { recursive: true });
+  mkdirSync(childSubDir, { recursive: true });
+  mkdirSync(keepDir, { recursive: true });
+
+  const delTranscript = [
+    JSON.stringify({
+      seq: 1,
+      type: 'user/message',
+      data: {
+        message: {
+          content: [
+            { type: 'image', attachment: { attachmentId: exclusiveAtt.hex } },
+            { type: 'image', attachment: { attachmentId: sharedAtt.hex } },
+          ],
+        },
+      },
+    }),
+    JSON.stringify({
+      seq: 2,
+      type: 'tool/result',
+      data: { subagentSessionId: 'subagent-of-deleted' },
+    }),
+  ].join('\n') + '\n';
+  writeFileSync(join(delDir, 'events.jsonl.zstd'), zstdCompressSync(Buffer.from(delTranscript, 'utf8')));
+  writeFileSync(join(childSubDir, 'events.jsonl'), `${JSON.stringify({ seq: 1, type: 'turn/end' })}\n`, 'utf8');
+  writeFileSync(
+    join(keepDir, 'events.jsonl.zstd'),
+    zstdCompressSync(
+      Buffer.from(
+        `${JSON.stringify({
+          seq: 1,
+          type: 'user/message',
+          data: { message: { content: [{ type: 'image', attachment: { attachmentId: sharedAtt.hex } }] } },
+        })}\n`,
+        'utf8',
+      ),
+    ),
+  );
+
+  const archivedIds = new Set();
+  const pinnedIds = new Set(['sess-to-delete', 'sess-keep']);
+  const wsSessionIds = ['sess-to-delete', 'subagent-of-deleted', 'sess-keep'];
+  const sessionsInMemory = [
+    { sessionId: 'sess-to-delete', title: 'Delete Me', cwd: projectDir, updatedAt: 100 },
+    { sessionId: 'subagent-of-deleted', title: 'Child Subagent', cwd: projectDir, parentSessionId: 'sess-to-delete', updatedAt: 101 },
+    { sessionId: 'sess-keep', title: 'Surviving Chat', cwd: projectDir, updatedAt: 200 },
+  ];
+
+  const endpoints = new Set([
+    'session/list',
+    'session/cancel',
+    'workspace/archiveSession',
+    'workspace/unarchiveSession',
+    'workspace/unpinSession',
+  ]);
+  const gateway = {
+    ready: true,
+    peerReady: true,
+    has: (ep) => endpoints.has(ep),
+    listEndpoints: () => [...endpoints],
+    countEndpoints: () => endpoints.size,
+    resolvePeer: () => ({ id: 'test-peer' }),
+    openRemoteEvents: () => null,
+    call: async (ep, args) => {
+      if (ep === 'session/list') return sessionsInMemory;
+      if (ep === 'workspace/archiveSession') {
+        archivedIds.add(args.sessionId);
+        return { ok: true };
+      }
+      if (ep === 'workspace/unarchiveSession') {
+        archivedIds.delete(args.sessionId);
+        return { ok: true };
+      }
+      if (ep === 'workspace/unpinSession') {
+        pinnedIds.delete(args.sessionId);
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  };
+  const fakeWorkspace = {
+    workspaceId: 'ws-1',
+    name: 'user-project',
+    rootDir: projectDir,
+    sessionIds: wsSessionIds,
+    detachSession(sid) {
+      const idx = this.sessionIds.indexOf(sid);
+      if (idx >= 0) this.sessionIds.splice(idx, 1);
+    },
+  };
+  const ctx = {
+    get(key) {
+      if (key === 'connection') {
+        return { admit: () => ({ peer: { id: 'test-peer' } }) };
+      }
+      if (key === 'workspaceRegistry') {
+        return {
+          list: () => [fakeWorkspace],
+          archivedSessionIds: [...archivedIds],
+          pinnedSessionIds: [...pinnedIds],
+        };
+      }
+      return undefined;
+    },
+  };
+
+  const core = createGbridgeCore(ctx, {
+    gateway,
+    dshHome,
+    ephemeralRootDir: join(sandboxRoot, 'ephem'),
+    ephemeralOrphanTtlMs: 60_000,
+  });
+  t.after(() => core.dispose());
+
+  const delRes = createHttpRes();
+  await core.handleHttp(createHttpReq('DELETE', '/gbridge/v1/sessions/sess-to-delete'), delRes);
+  assert.equal(delRes.statusCode, 200);
+  assert.equal(delRes.json?.deleted, true);
+  assert.equal(delRes.json?.purged?.deletedSessionDirs, 2);
+  assert.equal(delRes.json?.purged?.deletedAttachments, 1);
+
+  // Deleted session directory AND its child subagent directory are physically gone from disk:
+  assert.equal(existsSync(delDir), false, 'deleted session directory must be physically removed');
+  assert.equal(existsSync(childSubDir), false, 'child subagent session directory must be physically removed');
+  // Exclusive attachment blob + symlink dir are physically gone:
+  assert.equal(existsSync(exclusiveAtt.objFile), false, 'exclusive attachment blob must be removed');
+  assert.equal(existsSync(exclusiveAtt.filesDir), false, 'exclusive attachment symlink dir must be removed');
+
+  // Surviving session, shared attachment, and user project workspace files remain 100% intact!
+  assert.equal(existsSync(keepDir), true, 'surviving session directory must remain intact');
+  assert.equal(existsSync(sharedAtt.objFile), true, 'shared attachment referenced by surviving session must remain intact');
+  assert.equal(existsSync(userProjectFile), true, 'user workspace files must NEVER be touched');
+
+  // Deleted session is NOT left behind in archived list, pinned list, workspaceRegistry, or GET /sessions?includeArchived=true!
+  assert.equal(archivedIds.has('sess-to-delete'), false);
+  assert.equal(pinnedIds.has('sess-to-delete'), false);
+  assert.equal(wsSessionIds.includes('sess-to-delete'), false);
+
+  const listRes = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', '/gbridge/v1/sessions?includeArchived=true'), listRes);
+  assert.equal(listRes.statusCode, 200);
+  const remainingIds = (listRes.json?.sessions ?? []).map((s) => s.sessionId);
+  assert.deepEqual(remainingIds, ['sess-keep']);
+});
+
+test('completeness audit: ephemeral purge protects shared attachments, clears session_projcache, ignores symlink cycles, survives Cordis hot-reload, and StreamHub uses openStream for attachWait', async (t) => {
+  const sandboxRoot = mkdtempSync(join(tmpdir(), 'gb-audit-complete-'));
+  const dshHome = join(sandboxRoot, 'dsh-home');
+  const ephemRoot = join(sandboxRoot, 'ephem');
+  mkdirSync(dshHome, { recursive: true });
+  t.after(() => rmSync(sandboxRoot, { recursive: true, force: true }));
+
+  const sharedBytes = Buffer.from('shared-across-temp-and-normal-chat');
+  const exclusiveBytes = Buffer.from('exclusive-to-temp-chat-only');
+
+  let openStreamCalledWith = null;
+  let hostEventsResolve = null;
+  const gateway = {
+    ready: true,
+    resolvePeer: () => ({ id: 'peer-1' }),
+    has: (ep) => [
+      'session/create',
+      'session/list',
+      'session/cancel',
+      'workspace/archiveSession',
+      'workspace/unarchiveSession',
+      'workspace/unpinSession',
+      'userQuestions/attachWait',
+    ].includes(ep),
+    call: async (ep) => {
+      if (ep === 'session/create') return { sessionId: 'ephem-shared-att-1' };
+      if (ep === 'session/list') return { items: [] };
+      return { ok: true };
+    },
+    openRemoteEvents: () => (async function* () {
+      yield {
+        type: 'request',
+        event: 'user-questions/request',
+        eventId: 'uq-timed-1',
+        agentId: 'sess-normal-keep',
+        request: {
+          sessionId: 'sess-normal-keep',
+          questions: [{ question: 'Pick one?' }],
+          wait: { timed: true, callId: 'call-timed-99' },
+        },
+      };
+      await new Promise((r) => { hostEventsResolve = r; });
+    })(),
+    openStream: async (ep, args) => {
+      if (ep === 'userQuestions/attachWait') {
+        openStreamCalledWith = args;
+        return (async function* () {
+          yield { ok: true };
+        })();
+      }
+      return (async function* () {})();
+    },
+  };
+
+  const ctx = {
+    get: (k) => (k === 'connection' ? { operator: { id: 'peer-1' }, admit: () => ({ peer: { id: 'peer-1' } }) } : undefined),
+  };
+
+  const core1 = createGbridgeCore(ctx, {
+    gateway,
+    dshHome,
+    ephemeralRootDir: ephemRoot,
+    ephemeralOrphanTtlMs: 60_000,
+  });
+
+  // 1. Verify StreamHub timed userQuestions wait claim uses `gateway.openStream(...)`
+  core1.hub.startHostEventPump();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(openStreamCalledWith, {
+    agentId: 'sess-normal-keep',
+    callId: 'call-timed-99',
+  });
+
+  // 2. Create Temporary Chat and track both a shared attachment and an exclusive attachment BEFORE write
+  const createRes = createHttpRes();
+  await core1.handleHttp(createHttpReq('POST', '/gbridge/v1/sessions', { body: { ephemeral: true } }), createRes);
+  assert.equal(createRes.statusCode, 201);
+  const ephemSid = createRes.json.session.sessionId;
+  const ephemCwd = createRes.json.session.cwd;
+
+  core1.ephemeralSessions.trackAttachmentBuffer(ephemSid, sharedBytes);
+  core1.ephemeralSessions.trackAttachmentBuffer(ephemSid, exclusiveBytes);
+
+  const sharedAtt = writeFakeAttachment(dshHome, sharedBytes, 'shared.txt');
+  const exclusiveAtt = writeFakeAttachment(dshHome, exclusiveBytes, 'exclusive.txt');
+
+  // Surviving persistent session also references `sharedAtt.hex`, and ephemeral dir contains a symlink loop + projcache!
+  const normalDir = join(dshHome, 'sessions', 'proj-slug', 'sess-normal-keep');
+  const ephemSessionDir = join(dshHome, 'sessions', 'ephem-slug', ephemSid);
+  const projCacheDir = join(dshHome, 'storages', 'session_projcache', 'sessions');
+  mkdirSync(normalDir, { recursive: true });
+  mkdirSync(ephemSessionDir, { recursive: true });
+  mkdirSync(projCacheDir, { recursive: true });
+  writeFileSync(join(normalDir, '0.jsonl'), JSON.stringify({ attachmentId: sharedAtt.hex }) + '\n');
+  writeFileSync(join(ephemSessionDir, '0.jsonl'), JSON.stringify({ attachmentId: exclusiveAtt.hex }) + '\n');
+  symlinkSync(ephemSessionDir, join(ephemSessionDir, 'cycle-loop'));
+  const projCacheFile = join(projCacheDir, `${ephemSid}.json`);
+  writeFileSync(projCacheFile, JSON.stringify({ sessionId: ephemSid }));
+
+  // 3. Simulate Cordis hot-reload: `core1.dispose({ preserveActiveEphemeral: true })` -> `core2` adopts active Temporary Chat!
+  hostEventsResolve?.();
+  core1.dispose({ preserveActiveEphemeral: true });
+  assert.equal(existsSync(ephemCwd), true, 'Cordis hot-reload must NOT shred active Temporary Chat workspace');
+
+  const core2 = createGbridgeCore(ctx, {
+    gateway,
+    dshHome,
+    ephemeralRootDir: ephemRoot,
+    ephemeralOrphanTtlMs: 60_000,
+  });
+  t.after(() => core2.dispose());
+  assert.equal(core2.ephemeralSessions.isEphemeralSession(ephemSid), true);
+  assert.equal(existsSync(ephemCwd), true);
+
+  // 4. Purge Temporary Chat on `core2`: exclusive attachment + projcache + scratch dir are shredded, shared attachment survives!
+  const delRes = createHttpRes();
+  await core2.handleHttp(createHttpReq('DELETE', `/gbridge/v1/sessions/${ephemSid}?ephemeral=true`), delRes);
+  assert.equal(delRes.statusCode, 200);
+  assert.equal(existsSync(ephemCwd), false);
+  assert.equal(existsSync(ephemSessionDir), false);
+  assert.equal(existsSync(projCacheFile), false, 'DSH session_projcache entry must be deleted');
+  assert.equal(existsSync(exclusiveAtt.objFile), false, 'exclusive ephemeral attachment must be shredded');
+  assert.equal(existsSync(sharedAtt.objFile), true, 'shared attachment referenced by normal session must NOT be deleted');
+});
+
+test('POST /sessions/:id/fork with replaceEphemeral=true rolls back Temporary Chat in place without leaking old transcript or workspace', async (t) => {
+  const sandboxRoot = mkdtempSync(join(tmpdir(), 'gbridge-ephem-fork-replace-'));
+  const dshHome = join(sandboxRoot, 'dsh-home');
+  const ephemRoot = join(sandboxRoot, 'ephem');
+  mkdirSync(dshHome, { recursive: true });
+  t.after(() => rmSync(sandboxRoot, { recursive: true, force: true }));
+
+  const forkCalls = [];
+  const gateway = {
+    ready: true,
+    peerReady: true,
+    countEndpoints: () => 8,
+    listEndpoints: () => [
+      'session/create',
+      'session/list',
+      'session/fork',
+      'session/cancel',
+      'workspace/archiveSession',
+      'workspace/unarchiveSession',
+      'workspace/unpinSession',
+    ],
+    resolvePeer: () => ({ id: 'peer-1' }),
+    openRemoteEvents: () => null,
+    has: (ep) => [
+      'session/create',
+      'session/list',
+      'session/fork',
+      'session/cancel',
+      'workspace/archiveSession',
+      'workspace/unarchiveSession',
+      'workspace/unpinSession',
+    ].includes(ep),
+    call: async (ep, args) => {
+      if (ep === 'session/create') return { sessionId: 'ephem-orig-1' };
+      if (ep === 'session/fork') {
+        forkCalls.push(args);
+        return { sessionId: 'ephem-rolled-back-2' };
+      }
+      if (ep === 'session/list') {
+        return {
+          items: [
+            { sessionId: 'ephem-orig-1', title: 'Temp 1' },
+            { sessionId: 'ephem-rolled-back-2', title: 'Temp 2' },
+          ],
+        };
+      }
+      return { ok: true };
+    },
+  };
+  const ctx = {
+    get: (k) => (k === 'connection' ? { operator: { id: 'peer-1' }, admit: () => ({ peer: { id: 'peer-1' } }) } : undefined),
+  };
+  const core = createGbridgeCore(ctx, {
+    gateway,
+    dshHome,
+    ephemeralRootDir: ephemRoot,
+    ephemeralOrphanTtlMs: 60_000,
+  });
+  t.after(() => core.dispose());
+
+  // 1. Create ephemeral session + transcript dir + tracked attachment
+  const createRes = createHttpRes();
+  await core.handleHttp(createHttpReq('POST', '/gbridge/v1/sessions', { body: { ephemeral: true } }), createRes);
+  assert.equal(createRes.statusCode, 201);
+  const origSid = createRes.json.session.sessionId;
+  const scratchCwd = createRes.json.session.cwd;
+
+  const attBytes = Buffer.from('temp-chat-recalled-image-bytes');
+  core.ephemeralSessions.trackAttachmentBuffer(origSid, attBytes);
+  const trackedAtt = writeFakeAttachment(dshHome, attBytes, 'recalled.png');
+
+  const origDir = join(dshHome, 'sessions', 'ephem-slug', origSid);
+  const nextDir = join(dshHome, 'sessions', 'ephem-slug', 'ephem-rolled-back-2');
+  mkdirSync(origDir, { recursive: true });
+  mkdirSync(nextDir, { recursive: true });
+  writeFileSync(join(origDir, '0.jsonl'), '{"seq":1}\n');
+  writeFileSync(join(nextDir, '0.jsonl'), '{"seq":0}\n');
+
+  // 2. Normal fork without replaceEphemeral is STILL blocked (400)!
+  const blockedRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', `/gbridge/v1/sessions/${origSid}/fork`, { body: { atSeq: 4 } }),
+    blockedRes,
+  );
+  assert.equal(blockedRes.statusCode, 400);
+
+  // 3. In-place rollback fork with replaceEphemeral=true succeeds, deletes origDir, keeps scratchCwd & attachment alive for newSid!
+  const replaceRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', `/gbridge/v1/sessions/${origSid}/fork`, {
+      body: { atSeq: 4, replaceEphemeral: true },
+    }),
+    replaceRes,
+  );
+  assert.equal(replaceRes.statusCode, 200);
+  assert.equal(replaceRes.json.result.sessionId, 'ephem-rolled-back-2');
+  assert.deepEqual(forkCalls, [{ sessionId: 'ephem-orig-1', atSeq: 4 }]);
+  assert.equal(existsSync(origDir), false, 'superseded ephemeral transcript dir must be shredded immediately');
+  assert.equal(existsSync(nextDir), true, 'rolled-back ephemeral transcript dir must remain live');
+  assert.equal(existsSync(scratchCwd), true, 'shared ephemeral scratch workDir must remain live');
+  assert.equal(existsSync(trackedAtt.objFile), true, 'tracked attachment must survive for rolled-back session');
+  assert.equal(core.ephemeralSessions.isEphemeralSession('ephem-rolled-back-2'), true);
+
+  // Both old and new ephemeral IDs stay hidden from `/sessions`!
+  const listRes = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', '/gbridge/v1/sessions'), listRes);
+  assert.equal(listRes.statusCode, 200);
+  assert.deepEqual(listRes.json.sessions, []);
+
+  // 4. Exiting temporary chat (`DELETE /sessions/ephem-rolled-back-2`) shreds everything cleanly!
+  const delRes = createHttpRes();
+  await core.handleHttp(createHttpReq('DELETE', '/gbridge/v1/sessions/ephem-rolled-back-2?ephemeral=true'), delRes);
+  assert.equal(delRes.statusCode, 200);
+  assert.equal(existsSync(nextDir), false);
+  assert.equal(existsSync(scratchCwd), false);
+  assert.equal(existsSync(trackedAtt.objFile), false);
+});

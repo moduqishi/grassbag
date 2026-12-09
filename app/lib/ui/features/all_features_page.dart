@@ -369,10 +369,10 @@ class AllFeaturesPage extends ConsumerWidget {
                         parent: AlwaysScrollableScrollPhysics(),
                       ),
                       slivers: [
-                        SliverPadding(padding: EdgeInsets.only(top: topPad + 70)),
+                        SliverPadding(padding: EdgeInsets.only(top: topPad + 76)),
                         for (var si = 0; si < sections.length; si++) ...[
                           SliverPadding(
-                            padding: EdgeInsets.fromLTRB(20, si == 0 ? 4 : 18, 20, 8),
+                            padding: EdgeInsets.fromLTRB(28, si == 0 ? 2 : 18, 28, 7),
                             sliver: SliverToBoxAdapter(
                               child: Text(
                                 sections[si].title,
@@ -380,7 +380,7 @@ class AllFeaturesPage extends ConsumerWidget {
                                   fontSize: 12.5,
                                   fontWeight: FontWeight.w600,
                                   letterSpacing: 0.1,
-                                  color: t.text2,
+                                  color: t.text3,
                                 ),
                               ),
                             ),

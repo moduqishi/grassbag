@@ -149,11 +149,14 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 1. Insert external file line-range reference while in Edit mode -> works cleanly & mounts chip!
+      // 1. Insert external file line-range reference while in Edit mode -> mounts atomic 1-char inline pill!
+      final beforeLen = textCtrl.text.length;
       ctrl.insertComposerReference('app/lib/demo.dart:L10-L25', showFeedbackToast: false);
       await tester.pumpAndSettle();
-      expect(textCtrl.text, contains('@app/lib/demo.dart:L10-L25'));
-      expect(find.text('demo.dart:L10-L25'), findsOneWidget);
+      expect(textCtrl.text.length, beforeLen + 1);
+      expect(textCtrl.serializedText, contains('@app/lib/demo.dart:L10-L25'));
+      expect(find.text('demo.dart'), findsOneWidget);
+      expect(find.text('L10-25'), findsOneWidget);
 
       // 2. Insert external quote -> mounts removable Quote Reply Card without polluting TextField with `> `!
       ctrl.insertComposerQuote('请解释这个状态机的设计原因', showFeedbackToast: false);

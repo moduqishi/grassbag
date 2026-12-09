@@ -439,7 +439,7 @@ class RuntimeController private constructor(
     }
 
     private fun cancelLocalSessionSync(sessionId: String): Boolean {
-        val encoded = runCatching { java.net.URLEncoder.encode(sessionId, "UTF-8") }.getOrDefault(sessionId)
+        val encoded = runCatching { android.net.Uri.encode(sessionId) }.getOrDefault(sessionId)
         val path = "/gbridge/v1/sessions/$encoded/cancel"
         if (bridgeSocket.exists()) {
             val udsOk = runCatching {
@@ -544,14 +544,17 @@ class RuntimeController private constructor(
     fun ensureForegroundServiceIfRunning() {
         worker.execute {
             runCatching {
-                if (isEngineAlive() && engineState == "running" && !GrassBagEngineService.isServiceActive()) {
+                if (ownsForegroundService() && !GrassBagEngineService.isServiceActive()) {
                     val ver = lastCapabilitiesDshVersion ?: readMeta().optString("dshVersion", "0.2.2-rc.5")
                     val exec = activeExecutorUsed ?: effectiveExecutorMode()
-                    GrassBagEngineService.startOrUpdate(
-                        ctx,
-                        "GrassBag 本机引擎运行中",
-                        "DSH $ver ($exec) · 后台保活中"
-                    )
+                    val (heading, detail) = when {
+                        bootstrapRunning.get() -> "正在部署 GrassBag 本机环境" to "容器与 DSH 引擎部署进行中…"
+                        upgradeInProgress.get() -> "正在升级 GrassBag 本机引擎" to "双槽位安全更新进行中…"
+                        activeToolkitInstalls.get() > 0 -> "正在安装容器工具包" to "APT 工具链后台安装中…"
+                        engineState == "starting" || autoRecoverPending.get() -> "GrassBag 正在启动本机引擎…" to "后台持续启动中，完成后自动保活"
+                        else -> "GrassBag 本机引擎运行中" to "DSH $ver ($exec) · 后台保活中"
+                    }
+                    GrassBagEngineService.startOrUpdate(ctx, heading, detail)
                 }
             }
         }
@@ -2664,6 +2667,7 @@ class RuntimeController private constructor(
                             error("当前设备架构 (${Build.SUPPORTED_ABIS.joinToString(",")}) 不支持 ARM64 本机容器，请使用远程设备模式连接桌面端 DSH")
                         }
                         prepareLayout()
+                        sweepOrphanedStagingDirs()
 
                         val manifest = bundled.loadManifest()
                             ?: error("APK 内未找到 runtime/runtime-manifest.json")
@@ -3201,6 +3205,14 @@ class RuntimeController private constructor(
                     sendProgress("error", 0, "容器已部署，但 DSH 启动失败：$errStr")
                     done(mapOf("ok" to false, "engineStarted" to false, "error" to errStr, "status" to getStatus()))
                 }
+            } catch (outerErr: Throwable) {
+                Log.e(TAG, "bootstrapRuntime outer worker failed", outerErr)
+                if (startedFgForBootstrap && !isEngineAlive() && activeToolkitInstalls.get() <= 0 && !upgradeInProgress.get()) {
+                    GrassBagEngineService.stop(ctx)
+                }
+                val msg = outerErr.message ?: outerErr.javaClass.simpleName
+                sendProgress("error", 0, "本机环境部署失败：$msg")
+                done(mapOf("ok" to false, "error" to msg, "status" to getStatus()))
             } finally {
                 bootstrapRunning.set(false)
                 bootstrapCancelRequested.set(false)
@@ -3210,16 +3222,24 @@ class RuntimeController private constructor(
 
     fun startEngine(done: (Map<String, Any?>) -> Unit) {
         worker.execute {
-            val res = startEngineSync()
+            val res = try {
+                startEngineSync()
+            } catch (t: Throwable) {
+                mapOf("ok" to false, "error" to (t.message ?: t.javaClass.simpleName), "status" to getStatus())
+            }
             done(res)
         }
     }
 
     fun restartEngine(done: (Map<String, Any?>) -> Unit) {
         worker.execute {
-            // Keep FGS alive across stop -> start so Android 12+ never rejects re-foregrounding if backgrounded!
-            stopEngineSync(keepForegroundService = true, emitStoppedEvent = false)
-            val res = startEngineSync()
+            val res = try {
+                // Keep FGS alive across stop -> start so Android 12+ never rejects re-foregrounding if backgrounded!
+                stopEngineSync(keepForegroundService = true, emitStoppedEvent = false)
+                startEngineSync()
+            } catch (t: Throwable) {
+                mapOf("ok" to false, "error" to (t.message ?: t.javaClass.simpleName), "status" to getStatus())
+            }
             done(res)
         }
     }
@@ -3230,22 +3250,26 @@ class RuntimeController private constructor(
      */
     fun enableLocalWebUi(done: (Map<String, Any?>) -> Unit) {
         worker.execute {
-            val alreadyFull = localWebUiEnabled && isEngineAlive() && engineState == "running" && runCatching {
-                probeLocalCapabilities()
-                    ?.optJSONObject("domains")
-                    ?.optJSONObject("webTicket")
-                    ?.optBoolean("clientModulesMounted", false) == true
-            }.getOrDefault(false)
-            if (alreadyFull) {
-                done(mapOf("ok" to true, "alreadyEnabled" to true, "status" to getStatus()))
-                return@execute
+            try {
+                val alreadyFull = localWebUiEnabled && isEngineAlive() && engineState == "running" && runCatching {
+                    probeLocalCapabilities()
+                        ?.optJSONObject("domains")
+                        ?.optJSONObject("webTicket")
+                        ?.optBoolean("clientModulesMounted", false) == true
+                }.getOrDefault(false)
+                if (alreadyFull) {
+                    done(mapOf("ok" to true, "alreadyEnabled" to true, "status" to getStatus()))
+                    return@execute
+                }
+                localWebUiEnabled = true
+                val activeSlot = readMeta().optString("activeSlot", "slot-a")
+                runCatching { ensureAndroidCordisPatchForCurrentMode(activeSlot) }
+                stopEngineSync(keepForegroundService = true, emitStoppedEvent = false)
+                val res = startEngineSync()
+                done(res)
+            } catch (t: Throwable) {
+                done(mapOf("ok" to false, "error" to (t.message ?: t.javaClass.simpleName), "status" to getStatus()))
             }
-            localWebUiEnabled = true
-            val activeSlot = readMeta().optString("activeSlot", "slot-a")
-            runCatching { ensureAndroidCordisPatchForCurrentMode(activeSlot) }
-            stopEngineSync(keepForegroundService = true, emitStoppedEvent = false)
-            val res = startEngineSync()
-            done(res)
         }
     }
 
@@ -3686,9 +3710,10 @@ class RuntimeController private constructor(
                 put("https_proxy", proxyUrl)
                 put("NO_PROXY", noProxyList)
                 put("no_proxy", noProxyList)
-                // Required on Node 24 so built-in `fetch()`/`undici` actually honors HTTP_PROXY/HTTPS_PROXY!
-                put("NODE_USE_ENV_PROXY", "1")
             }
+            // Always set NODE_USE_ENV_PROXY=1 on Node 24 so built-in `fetch()`/`undici` initializes
+            // with `EnvHttpProxyAgent` from boot, enabling hot proxy toggle via `/run/grassbag/net-gen`!
+            put("NODE_USE_ENV_PROXY", "1")
             put("GBRIDGE_NET_GEN_FILE", "/run/grassbag/net-gen")
             if (includeBridgeSecrets) {
                 // Scope shim + V8 compile cache strictly to the DSH engine process (not shells/npm/droid scripts).
@@ -4626,8 +4651,31 @@ class RuntimeController private constructor(
         return freed
     }
 
+    private fun sweepOrphanedStagingDirs(): Long {
+        var freed = 0L
+        fun sweepMatching(parent: File, predicate: (String) -> Boolean) {
+            val items = parent.listFiles() ?: return
+            for (child in items) {
+                if (!predicate(child.name)) continue
+                val approx = runCatching { child.length() }.getOrDefault(0L)
+                runCatching { TarGzExtractor.deleteTreeNoFollow(child) }
+                freed += approx
+            }
+        }
+        sweepMatching(ctx.filesDir) { it.startsWith("shims.stage-") || it.startsWith("shims.old-") }
+        sweepMatching(slotsRoot) { it.contains(".stage-") || it.contains(".old-") }
+        sweepMatching(slotA) { it.startsWith("dsh-gbridge.stage-") || it.startsWith("dsh-gbridge.old-") }
+        sweepMatching(slotB) { it.startsWith("dsh-gbridge.stage-") || it.startsWith("dsh-gbridge.old-") }
+        sweepMatching(containersRoot) { it.contains(".stage-") || it.contains(".old-") }
+        sweepMatching(homeDir) { it.startsWith(".dsh.pre-restore-") }
+        return freed
+    }
+
     fun cleanCache(): Map<String, Any?> {
         var freedBytes = 0L
+        if (!bootstrapRunning.get() && !upgradeInProgress.get()) {
+            freedBytes += sweepOrphanedStagingDirs()
+        }
         val compileCacheDir = File(homeDir, ".cache/node-compile-cache").absolutePath
         val dirs = mutableListOf(
             File(homeDir, ".npm/_cacache"),
@@ -5542,13 +5590,36 @@ class RuntimeController private constructor(
                 val dshPreRestore = File(homeDir, ".dsh.pre-restore-$ts")
                 val hasHomeEntries = entries.keys.any { it.startsWith("home/.dsh/") }
                 var restoredCount = 0
+                var movedPreRestore = false
                 try {
                     if (hasHomeEntries && dshDir.exists()) {
                         TarGzExtractor.deleteTreeNoFollow(dshPreRestore)
-                        dshDir.copyRecursively(dshPreRestore, overwrite = true)
+                        movedPreRestore = dshDir.renameTo(dshPreRestore)
+                        if (!movedPreRestore) {
+                            // Fallback if cross-filesystem rename failed: remove via symlink-safe deleteTreeNoFollow.
+                            TarGzExtractor.deleteTreeNoFollow(dshDir)
+                        }
                     }
                     val canonicalHome = homeDir.canonicalFile
                     for ((rel, bytes) in entries) {
+                        if (rel == "runtime-state.json") {
+                            runCatching {
+                                val backedUpMeta = JSONObject(String(bytes, Charsets.UTF_8))
+                                updateMeta { cur ->
+                                    if (backedUpMeta.has("sdcardMounted")) cur.put("sdcardMounted", backedUpMeta.optBoolean("sdcardMounted"))
+                                    if (backedUpMeta.has("useSystemProxy")) cur.put("useSystemProxy", backedUpMeta.optBoolean("useSystemProxy"))
+                                    val mirror = backedUpMeta.optString("customRuntimeMirrorUrl", "")
+                                    if (mirror.isNotEmpty()) cur.put("customRuntimeMirrorUrl", mirror)
+                                    val execMode = backedUpMeta.optString("executorMode", "")
+                                    if (execMode == "tawcroot" || execMode == "proot") {
+                                        cur.put("executorMode", execMode)
+                                        cur.put("executorModePinned", backedUpMeta.optBoolean("executorModePinned", false))
+                                    }
+                                }
+                            }
+                            restoredCount++
+                            continue
+                        }
                         val dest: File = when {
                             rel == "apt-manifest.json" -> aptFile
                             rel.startsWith("home/.dsh/") -> {
@@ -5565,11 +5636,11 @@ class RuntimeController private constructor(
                         FileOutputStream(dest).use { it.write(bytes) }
                         restoredCount++
                     }
-                    if (dshPreRestore.exists()) {
+                    if (movedPreRestore && dshPreRestore.exists()) {
                         runCatching { TarGzExtractor.deleteTreeNoFollow(dshPreRestore) }
                     }
                 } catch (t: Throwable) {
-                    if (dshPreRestore.exists()) {
+                    if (movedPreRestore && dshPreRestore.exists()) {
                         runCatching {
                             TarGzExtractor.deleteTreeNoFollow(dshDir)
                             dshPreRestore.renameTo(dshDir)
@@ -5785,6 +5856,10 @@ class RuntimeController private constructor(
         }
     }
 
+    fun closeAllLocalShells() {
+        shells.keys.toList().forEach { closeLocalShell(it) }
+    }
+
     fun dispose() {
         networkCallback?.let { cb ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -5797,7 +5872,7 @@ class RuntimeController private constructor(
         networkCallback = null
         networkCallbackRegistered.set(false)
         stopEngineSync()
-        shells.keys.toList().forEach { closeLocalShell(it) }
+        closeAllLocalShells()
         phoneDaemon.stop()
         droidDaemon.stop()
     }
@@ -5948,6 +6023,8 @@ class RuntimeController private constructor(
         }
 
         fun peekOwnsForegroundService(): Boolean = instance?.ownsForegroundService() == true
+
+        fun peekBridgeToken(): String? = instance?.bridgeToken
 
         /**
          * Off-main-thread entrypoint for `GrassBagApplication.onCreate()` / `MainActivity.onCreate()`

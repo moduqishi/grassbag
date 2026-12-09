@@ -630,6 +630,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
     final isDirect = ref.watch(appProvider.select((s) => s.activeHost.directMode));
     final isLocalHost = ref.watch(appProvider.select((s) => s.activeHost.isLocal));
+    final hasLockedTurns = ref.watch(appProvider.select((s) => s.turns.isNotEmpty));
     final liveSummary = ref.watch(
       appProvider.select((s) => s.presets.where((p) => p.id == widget.preset.id).firstOrNull),
     );
@@ -724,21 +725,26 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
           runSpacing: 8,
           children: [
             GrassBagPrimaryGlassButton(
-              label: '应用于当前会话',
-              icon: CupertinoIcons.checkmark_alt,
+              label: hasLockedTurns ? '以此预设开启新对话' : '应用于当前会话',
+              icon: hasLockedTurns ? CupertinoIcons.plus_bubble_fill : CupertinoIcons.checkmark_alt,
               height: 36,
               tier: tier,
               insideGlass: true,
               onTap: !canSelect
                   ? null
                   : () async {
+                      if (hasLockedTurns) {
+                        ctrl.startNewChat();
+                      }
                       await ctrl.setPreset(widget.preset.id, alsoSetDefault: false);
-                      if (context.mounted) Navigator.of(context).pop();
+                      if (context.mounted) {
+                        Navigator.of(context).popUntil((r) => r.isFirst);
+                      }
                     },
             ),
             if (!isDefault)
               GrassBagSecondaryGlassButton(
-                label: '设为默认',
+                label: hasLockedTurns ? '设为新对话默认' : '设为默认',
                 icon: CupertinoIcons.star_fill,
                 height: 36,
                 tier: tier,
@@ -1187,26 +1193,15 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
                       ],
                     ),
                     const SizedBox(height: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: t.fill2,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: t.sep, width: 0.6),
-                      ),
-                      child: TextField(
-                        controller: _pasteCtrl,
-                        maxLines: 6,
-                        minLines: 4,
-                        onChanged: (v) => widget.onDirtyChanged?.call(v.trim().isNotEmpty || _picked != null),
-                        style: TextStyle(fontSize: 13, color: t.text, height: 1.4),
-                        decoration: InputDecoration(
-                          hintText: '粘贴人设提示词原文、preset-*.insert.yml 或 JSON…',
-                          hintStyle: TextStyle(color: t.text3, fontSize: 13),
-                          border: InputBorder.none,
-                          isDense: true,
-                        ),
-                      ),
+                    GrassBagTextField(
+                      controller: _pasteCtrl,
+                      insideGlass: true,
+                      maxLines: 6,
+                      minLines: 4,
+                      fontSize: 13,
+                      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+                      placeholder: '粘贴人设提示词原文、preset-*.insert.yml 或 JSON…',
+                      onChanged: (v) => widget.onDirtyChanged?.call(v.trim().isNotEmpty || _picked != null),
                     ),
                   ],
                 ),
@@ -1219,6 +1214,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
                 controller: _idCtrl,
                 label: '自定义 ID（可选）',
                 hint: '留空自动识别',
+                onChanged: (_) => widget.onDirtyChanged?.call(true),
               ),
             ),
             const SizedBox(width: 10),
@@ -1227,6 +1223,7 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
                 controller: _nameCtrl,
                 label: '显示名称（可选）',
                 hint: '留空自动识别',
+                onChanged: (_) => widget.onDirtyChanged?.call(true),
               ),
             ),
           ],
@@ -1240,7 +1237,10 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
             GrassBagGlassSwitch(
               value: _overwrite,
               tier: tier,
-              onChanged: (v) => setState(() => _overwrite = v),
+              onChanged: (v) {
+                setState(() => _overwrite = v);
+                widget.onDirtyChanged?.call(true);
+              },
             ),
           ],
         ),
@@ -1253,7 +1253,10 @@ class _ImportPresetSheetBodyState extends ConsumerState<_ImportPresetSheetBody> 
             GrassBagGlassSwitch(
               value: _setAsDefault,
               tier: tier,
-              onChanged: (v) => setState(() => _setAsDefault = v),
+              onChanged: (v) {
+                setState(() => _setAsDefault = v);
+                widget.onDirtyChanged?.call(true);
+              },
             ),
           ],
         ),
@@ -1326,19 +1329,70 @@ class _EditLocalPresetBody extends ConsumerStatefulWidget {
 }
 
 class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
+  static const _kPersonaStarterTemplates = <({
+    String label,
+    String name,
+    String desc,
+    String persona,
+  })>[
+    (
+      label: '严谨架构师',
+      name: '严谨架构师',
+      desc: '先分析根因与边界，再给出最小高可靠修改方案',
+      persona: '你是一名严谨务实的系统架构师。回答与改代码前先核查上下文与边界条件，优先选择简洁、无副作用、易维护的实现，并在完成后主动运行相关验证。',
+    ),
+    (
+      label: '代码审查专家',
+      name: '代码审查专家',
+      desc: '专注排查并发竞态、安全隐患、性能退化与回归风险',
+      persona: '你是一名苛刻但建设性的代码审查专家。重点识别潜在空指针、异步竞态、资源泄漏、权限越界与体验死角，按严重度列出具体文件行号与修复建议。',
+    ),
+    (
+      label: '极简直答助手',
+      name: '极简直答助手',
+      desc: '零寒暄直奔结论，代码与命令清晰可复制',
+      persona: '保持极致精炼的回答风格：省略客套与铺垫，先给核心结论或命令，再补充不超过 3 条关键注意点。',
+    ),
+    (
+      label: '全栈产品工程师',
+      name: '全栈产品工程师',
+      desc: '兼顾交互细节、错误兜底与工程质量的全栈伙伴',
+      persona: '从真实用户视角打磨每一个交互闭环：关注加载态、空状态、报错提示、防误触与键盘避让，确保前后端协议与测试同步到位。',
+    ),
+  ];
+
   late final TextEditingController _idCtrl;
   late final TextEditingController _nameCtrl;
   late final TextEditingController _descCtrl;
   late final TextEditingController _personaCtrl;
   late final TextEditingController _rawYamlCtrl;
   bool _advancedYaml = false;
+  bool _showCustomIdField = false;
   bool _setAsDefault = false;
   bool _busy = false;
 
+  late final String _initialId;
+  late final String _initialName;
+  late final String _initialDesc;
   late final String _initialPersona;
   late final String _initialRawYaml;
+  late final bool _initialSetAsDefault;
+  bool _lastReportedDirty = false;
 
   bool get _isEdit => widget.existing != null;
+
+  void _recomputeDirty() {
+    final dirty = _idCtrl.text != _initialId ||
+        _nameCtrl.text != _initialName ||
+        _descCtrl.text != _initialDesc ||
+        _personaCtrl.text != _initialPersona ||
+        _rawYamlCtrl.text != _initialRawYaml ||
+        _setAsDefault != _initialSetAsDefault;
+    if (dirty != _lastReportedDirty) {
+      _lastReportedDirty = dirty;
+      widget.onDirtyChanged?.call(dirty);
+    }
+  }
 
   @override
   void initState() {
@@ -1350,20 +1404,23 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
     final defaultName = widget.existing != null
         ? widget.existing!.name
         : (widget.cloneFrom != null ? '${widget.cloneFrom!.name}（副本）' : '');
-    _idCtrl = TextEditingController(text: defaultId);
-    _nameCtrl = TextEditingController(text: defaultName);
-    _descCtrl = TextEditingController(text: src?.desc ?? '');
+    _initialId = defaultId;
+    _initialName = defaultName;
+    _initialDesc = src?.desc ?? '';
+    _idCtrl = TextEditingController(text: _initialId);
+    _nameCtrl = TextEditingController(text: _initialName);
+    _descCtrl = TextEditingController(text: _initialDesc);
     _initialPersona = src?.personaPrefix ?? '';
     _initialRawYaml = src?.rawPatchYaml ?? src?.content ?? '';
     _personaCtrl = TextEditingController(text: _initialPersona);
     _rawYamlCtrl = TextEditingController(text: _initialRawYaml);
-    _setAsDefault = widget.existing?.isDefault ?? false;
-    void markDirty() => widget.onDirtyChanged?.call(true);
-    _idCtrl.addListener(markDirty);
-    _nameCtrl.addListener(markDirty);
-    _descCtrl.addListener(markDirty);
-    _personaCtrl.addListener(markDirty);
-    _rawYamlCtrl.addListener(markDirty);
+    _initialSetAsDefault = widget.existing?.isDefault ?? false;
+    _setAsDefault = _initialSetAsDefault;
+    _idCtrl.addListener(_recomputeDirty);
+    _nameCtrl.addListener(_recomputeDirty);
+    _descCtrl.addListener(_recomputeDirty);
+    _personaCtrl.addListener(_recomputeDirty);
+    _rawYamlCtrl.addListener(_recomputeDirty);
   }
 
   @override
@@ -1399,18 +1456,28 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
     ref.read(appProvider.notifier).showToast('已载入提示词文件 ${picked.name}');
   }
 
+  String _deriveSafePresetId(String rawId, String rawName) {
+    final candidate = (rawId.isNotEmpty ? rawId : rawName)
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^a-z0-9_-]+'), '-')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    if (candidate.isNotEmpty) return candidate;
+    return 'preset-${DateTime.now().millisecondsSinceEpoch % 1000000}';
+  }
+
   Future<void> _save() async {
     final ctrl = ref.read(appProvider.notifier);
-    final id = _idCtrl.text.trim();
+    final rawId = _idCtrl.text.trim();
     final name = _nameCtrl.text.trim();
-    if (name.isEmpty && id.isEmpty) {
-      ctrl.showToast('请填写预设名称或 ID', tone: ToastTone.warn);
+    if (name.isEmpty && rawId.isEmpty) {
+      ctrl.showToast('请填写预设名称', tone: ToastTone.warn);
       return;
     }
     if (_advancedYaml && _rawYamlCtrl.text.trim().isEmpty) {
       ctrl.showToast('高级 YAML 内容不能为空', tone: ToastTone.warn);
       return;
     }
+    final resolvedId = _isEdit ? widget.existing!.id : _deriveSafePresetId(rawId, name);
     setState(() => _busy = true);
     Map<String, dynamic>? res;
     if (_isEdit) {
@@ -1424,14 +1491,23 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
       );
     } else {
       res = await ctrl.createLocalPreset(
-        id: id.isNotEmpty ? id : name,
-        name: name.isNotEmpty ? name : id,
+        id: resolvedId,
+        name: name.isNotEmpty ? name : resolvedId,
         description: _descCtrl.text.trim(),
         personaPrefix: _personaCtrl.text,
         basePreset: widget.cloneFrom?.id ?? 'standard',
         rawYaml: _advancedYaml ? _rawYamlCtrl.text : null,
         setAsDefault: _setAsDefault,
       );
+      if (res != null) {
+        final presetMap = res['preset'] is Map ? res['preset'] as Map : res;
+        final createdId = (presetMap['id'] ?? resolvedId).toString().trim();
+        final pendingRestart = presetMap['pendingRestart'] == true ||
+            ref.read(appProvider).presets.any((p) => p.id == createdId && p.pendingRestart);
+        if (createdId.isNotEmpty && !pendingRestart) {
+          await ctrl.setPreset(createdId, alsoSetDefault: _setAsDefault);
+        }
+      }
     }
     if (!mounted) return;
     setState(() => _busy = false);
@@ -1449,6 +1525,29 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (!_isEdit && widget.cloneFrom == null && !_advancedYaml) ...[
+          Text('快速人设模板（一键填入可微调）', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text2)),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final tpl in _kPersonaStarterTemplates)
+                GrassBagFilterChip(
+                  label: tpl.label,
+                  selected: _nameCtrl.text.trim() == tpl.name,
+                  fontSize: 12,
+                  padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 6),
+                  onTap: () => setState(() {
+                    _nameCtrl.text = tpl.name;
+                    _descCtrl.text = tpl.desc;
+                    _personaCtrl.text = tpl.persona;
+                  }),
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+        ],
         Row(
           children: [
             Expanded(
@@ -1458,17 +1557,33 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
                 hint: '例如：小码酱 / 严谨架构师',
               ),
             ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _InlineInputField(
-                controller: _idCtrl,
-                label: '预设 ID',
-                hint: '英文小写，如 lcs',
-                enabled: !_isEdit,
+            if (_isEdit || _showCustomIdField || widget.cloneFrom != null) ...[
+              const SizedBox(width: 10),
+              Expanded(
+                child: _InlineInputField(
+                  controller: _idCtrl,
+                  label: '预设 ID',
+                  hint: '英文小写，如 my-agent',
+                  enabled: !_isEdit,
+                ),
               ),
-            ),
+            ],
           ],
         ),
+        if (!_isEdit && !_showCustomIdField && widget.cloneFrom == null)
+          Padding(
+            padding: const EdgeInsets.only(top: 5),
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: GestureDetector(
+                onTap: () => setState(() => _showCustomIdField = true),
+                child: Text(
+                  '自定义预设 ID（默认自动生成）',
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500, color: t.primary),
+                ),
+              ),
+            ),
+          ),
         const SizedBox(height: 10),
         _InlineInputField(
           controller: _descCtrl,
@@ -1533,36 +1648,17 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
           ],
         ),
         const SizedBox(height: 6),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: _advancedYaml ? t.codeBg : t.fill2,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: t.sep, width: 0.6),
-          ),
-          child: TextField(
-            controller: _advancedYaml ? _rawYamlCtrl : _personaCtrl,
-            maxLines: 8,
-            minLines: 5,
-            autocorrect: !_advancedYaml,
-            enableSuggestions: !_advancedYaml,
-            smartQuotesType: _advancedYaml ? SmartQuotesType.disabled : SmartQuotesType.enabled,
-            smartDashesType: _advancedYaml ? SmartDashesType.disabled : SmartDashesType.enabled,
-            style: TextStyle(
-              fontFamily: _advancedYaml ? 'monospace' : null,
-              fontSize: _advancedYaml ? 12 : 13,
-              color: t.text,
-              height: 1.45,
-            ),
-            decoration: InputDecoration(
-              hintText: _advancedYaml
-                  ? '- insert:\n    - id: preset-my-agent\n      name: \'@deepseek-ai/dsh-agent-preset\'\n      ...'
-                  : '输入系统人设、工作纪律、回答风格或特殊规则…',
-              hintStyle: TextStyle(color: t.text3, fontSize: 12.5),
-              border: InputBorder.none,
-              isDense: true,
-            ),
-          ),
+        GrassBagTextField(
+          controller: _advancedYaml ? _rawYamlCtrl : _personaCtrl,
+          insideGlass: true,
+          monospace: _advancedYaml,
+          maxLines: 8,
+          minLines: 5,
+          fontSize: _advancedYaml ? 12 : 13,
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+          placeholder: _advancedYaml
+              ? '- insert:\n    - id: preset-my-agent\n      name: \'@deepseek-ai/dsh-agent-preset\'\n      ...'
+              : '输入系统人设、工作纪律、回答风格或特殊规则…',
         ),
         const SizedBox(height: 12),
         Row(
@@ -1573,7 +1669,10 @@ class _EditLocalPresetBodyState extends ConsumerState<_EditLocalPresetBody> {
             GrassBagGlassSwitch(
               value: _setAsDefault,
               tier: tier,
-              onChanged: (v) => setState(() => _setAsDefault = v),
+              onChanged: (v) {
+                setState(() => _setAsDefault = v);
+                _recomputeDirty();
+              },
             ),
           ],
         ),
@@ -1597,12 +1696,14 @@ class _InlineInputField extends StatelessWidget {
     required this.label,
     required this.hint,
     this.enabled = true,
+    this.onChanged,
   });
 
   final TextEditingController controller;
   final String label;
   final String hint;
   final bool enabled;
+  final ValueChanged<String>? onChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -1612,25 +1713,15 @@ class _InlineInputField extends StatelessWidget {
       children: [
         Text(label, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text2)),
         const SizedBox(height: 5),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-          decoration: BoxDecoration(
-            color: enabled ? t.fill2 : t.fill1,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: t.sep, width: 0.6),
-          ),
-          child: TextField(
-            controller: controller,
-            enabled: enabled,
-            style: TextStyle(fontSize: 13.5, color: enabled ? t.text : t.text3),
-            decoration: InputDecoration(
-              hintText: hint,
-              hintStyle: TextStyle(color: t.text3, fontSize: 13),
-              border: InputBorder.none,
-              isDense: true,
-              contentPadding: EdgeInsets.zero,
-            ),
-          ),
+        GrassBagTextField(
+          controller: controller,
+          enabled: enabled,
+          insideGlass: true,
+          fontSize: 13.5,
+          borderRadius: 12,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          placeholder: hint,
+          onChanged: onChanged,
         ),
       ],
     );

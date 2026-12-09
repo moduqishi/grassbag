@@ -3,7 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart'
-    show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb;
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart' show SchedulerPhase;
@@ -376,6 +376,7 @@ class _GrassBagToastOverlayState extends ConsumerState<GrassBagToastOverlay> {
                 },
                 child: GrassBagSpringTap(
                   pressedScale: 0.96,
+                  borderRadius: isAlertTone ? 20 : 999,
                   enablePointerGlow: false,
                   haptic: true,
                   onTap: isInspectable
@@ -384,13 +385,14 @@ class _GrassBagToastOverlayState extends ConsumerState<GrassBagToastOverlay> {
                   child: GrassBagGlass(
                     tier: tier,
                     borderRadius: isAlertTone ? 20 : 999,
+                    height: isAlertTone ? null : 40,
                     elevated: true,
                     interactiveGlow: false,
                     useSheetSettings: true,
                     isDialog: true,
                     padding: EdgeInsets.symmetric(
                       horizontal: 13,
-                      vertical: isAlertTone ? 10 : 9,
+                      vertical: isAlertTone ? 10 : 8,
                     ),
                     // Keep ONE persistent GrassBagGlass pill and crossfade only the inner content
                     // with non-overlapping curves -> ZERO stacked refractive glass ghosting!
@@ -1049,7 +1051,7 @@ Future<T?> showGrassBagSheet<T>(
   try {
     return await showGeneralDialog<T>(
       context: context,
-      barrierDismissible: onWillDismiss == null,
+      barrierDismissible: false,
       barrierLabel: '关闭',
       barrierColor: Colors.transparent,
       transitionDuration:
@@ -1178,6 +1180,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
   ValueNotifier<double>? _routeDragProgress;
   ValueNotifier<bool>? _routeDismissedByDrag;
   bool _dragging = false;
+  bool _bodyScrollStartedAtTop = true;
   bool _dismissing = false;
   bool _crossedExpandTick = false;
   bool _crossedDismissTick = false;
@@ -1316,11 +1319,11 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
     // Rubber-band resistance on incremental upward delta only (never multiply accumulated
     // position by 0.18 on every frame, which caused rapid upward jitter).
     final next = (cur < 0 || (cur == 0 && delta < 0))
-        ? (cur + delta * 0.18).clamp(-26.0, 0.0)
+        ? (cur + delta * 0.42).clamp(-46.0, 0.0)
         : math.max(0.0, cur + delta);
     _dragSpring.setValue(next);
     if (widget.expandable && !_expanded) {
-      final pastExpand = next < -14.0;
+      final pastExpand = next < -22.0;
       if (pastExpand && !_crossedExpandTick) {
         _crossedExpandTick = true;
         GrassBagHaptics.selection();
@@ -1352,12 +1355,17 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
       }
     }
 
-    if (widget.expandable && !_expanded && (_dragSpring.value < -14.0 || vel < -420.0)) {
+    if (widget.expandable && !_expanded && (_dragSpring.value < -22.0 || vel < -520.0)) {
       settleToZero();
       _toggleExpanded();
       return;
     }
-    if (widget.expandable && _expanded && (_dragSpring.value > 56.0 || vel > 460.0)) {
+    if (widget.expandable &&
+        _expanded &&
+        !widget.initialExpanded &&
+        _dragSpring.value <= 156.0 &&
+        vel <= 1050.0 &&
+        (_dragSpring.value > 56.0 || vel > 460.0)) {
       settleToZero();
       _toggleExpanded();
       return;
@@ -1378,6 +1386,50 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
     } else {
       _dragSpring.animateTo(0.0);
     }
+  }
+
+  bool _handleBodyScrollNotification(ScrollNotification n, bool isDesktopDialog) {
+    if (isDesktopDialog ||
+        _dismissing ||
+        n.depth != 0 ||
+        n.metrics.axis != Axis.vertical) {
+      return false;
+    }
+    if (n is ScrollStartNotification) {
+      _bodyScrollStartedAtTop = n.metrics.pixels <= 1.0;
+    } else if (n is OverscrollNotification &&
+        n.overscroll < 0 &&
+        n.dragDetails != null &&
+        (_bodyScrollStartedAtTop || _dragging)) {
+      if (!_dragging) {
+        _dragging = true;
+        _draggingNotifier.value = true;
+      }
+      _dragSpring.setValue(math.max(0.0, _dragSpring.value - n.overscroll));
+    } else if (n is ScrollUpdateNotification &&
+        n.dragDetails != null &&
+        n.metrics.pixels <= 0.0 &&
+        (_bodyScrollStartedAtTop || _dragging) &&
+        (n.dragDetails!.delta.dy > 0 || _dragging)) {
+      if (!_dragging && n.dragDetails!.delta.dy > 0) {
+        _dragging = true;
+        _draggingNotifier.value = true;
+      }
+      if (_dragging) {
+        final next = math.max(0.0, _dragSpring.value + n.dragDetails!.delta.dy);
+        _dragSpring.setValue(next);
+      }
+    } else if (n is ScrollEndNotification) {
+      _bodyScrollStartedAtTop = n.metrics.pixels <= 1.0;
+      if (_dragging) {
+        final vel = n.dragDetails?.primaryVelocity ?? 0.0;
+        _onDragEnd(DragEndDetails(
+          velocity: Velocity(pixelsPerSecond: Offset(0, vel)),
+          primaryVelocity: vel,
+        ));
+      }
+    }
+    return false;
   }
 
   @override
@@ -1464,103 +1516,113 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                       ),
                     ),
                   ],
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(4, 4, 0, 14),
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        if (widget.icon != null) ...[
-                          GrassBagSquircleIcon(
-                            icon: widget.icon!,
-                            color: widget.iconColor ?? t.primary,
-                            size: 36,
-                            iconSize: 17.5,
-                          ),
-                          const SizedBox(width: 11),
-                        ],
-                        Expanded(
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onDoubleTap: widget.expandable ? _toggleExpanded : null,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Text(
-                                  widget.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 17.5,
-                                    fontWeight: FontWeight.w700,
-                                    letterSpacing: -0.35,
-                                    color: t.text,
-                                  ),
-                                ),
-                                if (widget.subtitle != null && widget.subtitle!.isNotEmpty)
-                                  Padding(
-                                    padding: const EdgeInsets.only(top: 2.5),
-                                    child: Text(
-                                      widget.subtitle!,
-                                      maxLines: 2,
+                  Builder(
+                    builder: (hdrCtx) {
+                      final compactForKb = !isDesktopDialog &&
+                          (GrassBagSheetMetrics.maybeOf(hdrCtx)?.keyboardVisible ?? false);
+                      return Padding(
+                        padding: EdgeInsets.fromLTRB(4, compactForKb ? 0 : 4, 0, compactForKb ? 8 : 14),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            if (widget.icon != null && !compactForKb) ...[
+                              GrassBagSquircleIcon(
+                                icon: widget.icon!,
+                                color: widget.iconColor ?? t.primary,
+                                size: 36,
+                                iconSize: 17.5,
+                              ),
+                              const SizedBox(width: 11),
+                            ],
+                            Expanded(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onDoubleTap: widget.expandable ? _toggleExpanded : null,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      widget.title,
+                                      maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontSize: 12.2,
-                                        height: 1.35,
-                                        color: t.text3,
+                                        fontSize: compactForKb ? 16.0 : 17.5,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: -0.35,
+                                        color: t.text,
                                       ),
                                     ),
-                                  ),
-                              ],
+                                    if (!compactForKb &&
+                                        widget.subtitle != null &&
+                                        widget.subtitle!.isNotEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 2.5),
+                                        child: Text(
+                                          widget.subtitle!,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12.2,
+                                            height: 1.35,
+                                            color: t.text3,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
                             ),
-                          ),
-                        ),
-                          const SizedBox(width: 4),
-                          if (widget.expandable)
-                            Tooltip(
-                              message: _expanded ? '还原大小' : '展开全屏',
-                              excludeFromSemantics: true,
-                              child: Semantics(
-                                button: true,
-                                label: _expanded ? '还原大小' : '展开全屏',
-                                child: GrassBagSpringTap(
-                                  onTap: _toggleExpanded,
-                                  pressedScale: 0.88,
-                                  enablePointerGlow: false,
-                                  haptic: false,
-                                  child: SizedBox(
-                                    width: 36,
-                                    height: 36,
-                                    child: Center(
-                                      child: GrassBagFresnelGlassSurface(
-                                        isCircle: true,
-                                        innerWell: true,
-                                        interactive: false,
-                                        width: 30,
-                                        height: 30,
-                                        alignment: Alignment.center,
-                                        child: AnimatedSwitcher(
-                                          duration: GrassBagMotion.duration(
-                                            context,
-                                            const Duration(milliseconds: 190),
-                                          ),
-                                          switchInCurve: GrassBagMotion.nonOverlappingInCurve,
-                                          switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
-                                          transitionBuilder: (c, a) => FadeTransition(
-                                            opacity: a,
-                                            child: ScaleTransition(
-                                              scale: Tween<double>(begin: 0.78, end: 1.0)
-                                                  .animate(a),
-                                              child: c,
+                            const SizedBox(width: 4),
+                            if (widget.expandable) ...[
+                              Tooltip(
+                                message: _expanded ? '还原大小' : '展开全屏',
+                                excludeFromSemantics: true,
+                                child: Semantics(
+                                  button: true,
+                                  label: _expanded ? '还原大小' : '展开全屏',
+                                  child: GrassBagSpringTap(
+                                    onTap: _toggleExpanded,
+                                    pressedScale: 0.88,
+                                    isCircle: true,
+                                    enablePointerGlow: false,
+                                    haptic: false,
+                                    minHitWidth: 44,
+                                    minHitHeight: 44,
+                                    child: SizedBox(
+                                      width: 42,
+                                      height: 40,
+                                      child: Center(
+                                        child: GrassBagFresnelGlassSurface(
+                                          isCircle: true,
+                                          innerWell: true,
+                                          interactive: true,
+                                          width: 32,
+                                          height: 32,
+                                          alignment: Alignment.center,
+                                          child: AnimatedSwitcher(
+                                            duration: GrassBagMotion.duration(
+                                              context,
+                                              const Duration(milliseconds: 190),
                                             ),
-                                          ),
-                                          child: Icon(
-                                            _expanded
-                                                ? CupertinoIcons.arrow_down_right_arrow_up_left
-                                                : CupertinoIcons.arrow_up_left_arrow_down_right,
-                                            key: ValueKey(_expanded),
-                                            size: 13,
-                                            color: t.text2,
+                                            switchInCurve: GrassBagMotion.nonOverlappingInCurve,
+                                            switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
+                                            transitionBuilder: (c, a) => FadeTransition(
+                                              opacity: a,
+                                              child: ScaleTransition(
+                                                scale: Tween<double>(begin: 0.78, end: 1.0)
+                                                    .animate(a),
+                                                child: c,
+                                              ),
+                                            ),
+                                            child: Icon(
+                                              _expanded
+                                                  ? CupertinoIcons.arrow_down_right_arrow_up_left
+                                                  : CupertinoIcons.arrow_up_left_arrow_down_right,
+                                              key: ValueKey(_expanded),
+                                              size: 13,
+                                              color: t.text2,
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -1568,43 +1630,49 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                                   ),
                                 ),
                               ),
-                            ),
-                          Tooltip(
-                            message: '关闭',
-                            excludeFromSemantics: true,
-                            child: Semantics(
-                              button: true,
-                              label: '关闭',
-                              child: GrassBagSpringTap(
-                                onTap: () => unawaited(_requestDismiss()),
-                                pressedScale: 0.88,
-                                enablePointerGlow: false,
-                                haptic: true,
-                                child: SizedBox(
-                                  width: 36,
-                                  height: 36,
-                                  child: Center(
-                                    child: GrassBagFresnelGlassSurface(
-                                      isCircle: true,
-                                      innerWell: true,
-                                      interactive: false,
-                                      width: 30,
-                                      height: 30,
-                                      alignment: Alignment.center,
-                                      child: Icon(
-                                        CupertinoIcons.xmark,
-                                        size: 13.5,
-                                        color: t.text2,
+                              const SizedBox(width: 10),
+                            ],
+                            Tooltip(
+                              message: '关闭',
+                              excludeFromSemantics: true,
+                              child: Semantics(
+                                button: true,
+                                label: '关闭',
+                                child: GrassBagSpringTap(
+                                  onTap: () => unawaited(_requestDismiss()),
+                                  pressedScale: 0.88,
+                                  isCircle: true,
+                                  enablePointerGlow: false,
+                                  haptic: true,
+                                  minHitWidth: 44,
+                                  minHitHeight: 44,
+                                  child: SizedBox(
+                                    width: 42,
+                                    height: 40,
+                                    child: Center(
+                                      child: GrassBagFresnelGlassSurface(
+                                        isCircle: true,
+                                        innerWell: true,
+                                        interactive: true,
+                                        width: 32,
+                                        height: 32,
+                                        alignment: Alignment.center,
+                                        child: Icon(
+                                          CupertinoIcons.xmark,
+                                          size: 13.5,
+                                          color: t.text2,
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
                               ),
                             ),
-                          ),
-                        ],
-                      ),
-                    ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
                   ],
                 ),
               ),
@@ -1621,53 +1689,14 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                 Flexible(
                   child: RepaintBoundary(
                     child: NotificationListener<ScrollNotification>(
-                      onNotification: (n) {
-                        if (isDesktopDialog ||
-                            _dismissing ||
-                            n.depth != 0 ||
-                            n.metrics.axis != Axis.vertical) {
-                          return false;
-                        }
-                        // Allow natural pull-down-from-top sheet drag when body is at scroll 0!
-                        if (n is OverscrollNotification && n.overscroll < 0) {
-                          if (!_dragging) {
-                            _dragging = true;
-                            _draggingNotifier.value = true;
-                          }
-                          _dragSpring.setValue(math.max(0.0, _dragSpring.value - n.overscroll));
-                        } else if (n is ScrollUpdateNotification &&
-                            n.dragDetails != null &&
-                            n.metrics.pixels <= 0.0 &&
-                            (n.dragDetails!.delta.dy > 0 || _dragging)) {
-                          if (!_dragging && n.dragDetails!.delta.dy > 0) {
-                            _dragging = true;
-                            _draggingNotifier.value = true;
-                          }
-                          if (_dragging) {
-                            final next = math.max(0.0, _dragSpring.value + n.dragDetails!.delta.dy);
-                            _dragSpring.setValue(next);
-                          }
-                        } else if (n is ScrollEndNotification && _dragging) {
-                          final vel = n.dragDetails?.primaryVelocity ?? 0.0;
-                          _onDragEnd(DragEndDetails(
-                            velocity: Velocity(pixelsPerSecond: Offset(0, vel)),
-                            primaryVelocity: vel,
-                          ));
-                        }
-                        return false;
-                      },
-                      child: _ConditionalTopFadeMask(
-                        fadeListenable: _topFadeNotifier,
-                        child: SingleChildScrollView(
-                          controller: _bodyScrollCtrl,
-                          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                          // ClampingScrollPhysics on phone sheets eliminates the ugly internal
-                          // bounce-gap under the header when pulling down to dismiss from scroll 0!
-                          physics: isDesktopDialog
-                              ? const BouncingScrollPhysics()
-                              : const ClampingScrollPhysics(),
-                          child: Builder(builder: widget.bodyBuilder),
-                        ),
+                      onNotification: (n) => _handleBodyScrollNotification(n, isDesktopDialog),
+                      child: SingleChildScrollView(
+                        controller: _bodyScrollCtrl,
+                        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+                        physics: isDesktopDialog
+                            ? const BouncingScrollPhysics()
+                            : const ClampingScrollPhysics(),
+                        child: Builder(builder: widget.bodyBuilder),
                       ),
                     ),
                   ),
@@ -1675,13 +1704,19 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
               else if (widget.shrinkWrapBody)
                 Flexible(
                   child: RepaintBoundary(
-                    child: Builder(builder: widget.bodyBuilder),
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: (n) => _handleBodyScrollNotification(n, isDesktopDialog),
+                      child: Builder(builder: widget.bodyBuilder),
+                    ),
                   ),
                 )
               else
                 Expanded(
                   child: RepaintBoundary(
-                    child: Builder(builder: widget.bodyBuilder),
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: (n) => _handleBodyScrollNotification(n, isDesktopDialog),
+                      child: Builder(builder: widget.bodyBuilder),
+                    ),
                   ),
                 ),
             ],
@@ -1706,9 +1741,8 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
         child: sheetCard,
       ),
     );
-    if (widget.onWillDismiss == null) return framed;
     return PopScope(
-      canPop: false,
+      canPop: widget.onWillDismiss == null,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) unawaited(_requestDismiss());
       },
@@ -1716,123 +1750,25 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
         fit: StackFit.expand,
         children: [
           Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onTap: () => unawaited(_requestDismiss()),
+            child: Builder(
+              builder: (scrimCtx) => GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTap: () {
+                  // Stage 1: If an on-screen software keyboard is open, tapping outside the sheet
+                  // unfocuses the keyboard first instead of destroying typed input!
+                  if (MediaQuery.viewInsetsOf(scrimCtx).bottom > 16.0) {
+                    FocusManager.instance.primaryFocus?.unfocus();
+                    return;
+                  }
+                  unawaited(_requestDismiss());
+                },
+              ),
             ),
           ),
           framed,
         ],
       ),
     );
-  }
-}
-
-/// Constant-depth top-edge feather mask for scrollable modal sheets:
-/// - NEVER changes widget tree depth across scroll offsets (zero form state loss / remounts!)
-/// - Pushes zero `ShaderMaskLayer` / `saveLayer` when resting at `offset == 0`
-/// - Listens directly to `fadeListenable` inside RenderObject (`markNeedsPaint` only, zero rebuilds)
-class _ConditionalTopFadeMask extends SingleChildRenderObjectWidget {
-  const _ConditionalTopFadeMask({
-    required this.fadeListenable,
-    required super.child,
-  });
-
-  final ValueListenable<double> fadeListenable;
-
-  @override
-  _RenderConditionalTopFadeMask createRenderObject(BuildContext context) =>
-      _RenderConditionalTopFadeMask(fadeListenable);
-
-  @override
-  void updateRenderObject(
-    BuildContext context,
-    covariant _RenderConditionalTopFadeMask renderObject,
-  ) {
-    renderObject.fadeListenable = fadeListenable;
-  }
-}
-
-class _RenderConditionalTopFadeMask extends RenderProxyBox {
-  _RenderConditionalTopFadeMask(this._fadeListenable)
-      : _needsMask = _fadeListenable.value > 0.01;
-
-  ValueListenable<double> _fadeListenable;
-  bool _needsMask;
-  Shader? _cachedShader;
-  Size? _cachedShaderSize;
-  int _cachedFadeBucket = -1;
-
-  set fadeListenable(ValueListenable<double> value) {
-    if (identical(_fadeListenable, value)) return;
-    if (attached) _fadeListenable.removeListener(_onFadeChanged);
-    _fadeListenable = value;
-    if (attached) _fadeListenable.addListener(_onFadeChanged);
-    _onFadeChanged();
-  }
-
-  void _onFadeChanged() {
-    final nextMask = _fadeListenable.value > 0.01;
-    if (nextMask != _needsMask) {
-      _needsMask = nextMask;
-      markNeedsCompositingBitsUpdate();
-    }
-    markNeedsPaint();
-  }
-
-  @override
-  void attach(PipelineOwner owner) {
-    super.attach(owner);
-    _fadeListenable.addListener(_onFadeChanged);
-  }
-
-  @override
-  void detach() {
-    _fadeListenable.removeListener(_onFadeChanged);
-    super.detach();
-  }
-
-  @override
-  bool get alwaysNeedsCompositing => _needsMask;
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    if (child == null) return;
-    final fade = _fadeListenable.value;
-    if (!_needsMask || fade <= 0.01 || size.isEmpty) {
-      layer = null;
-      super.paint(context, offset);
-      return;
-    }
-    final h = math.max(size.height, 18.0);
-    final fadeBucket = (fade * 32.0).round().clamp(0, 32);
-    Shader shader;
-    if (_cachedShader != null &&
-        _cachedShaderSize == size &&
-        _cachedFadeBucket == fadeBucket) {
-      shader = _cachedShader!;
-    } else {
-      final stop = (18.0 / h).clamp(0.02, 0.16);
-      final quantizedFade = fadeBucket / 32.0;
-      shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [
-          Colors.white.withValues(alpha: (1.0 - quantizedFade * 0.96).clamp(0.04, 1.0)),
-          Colors.white,
-        ],
-        stops: [0.0, stop],
-      ).createShader(Offset.zero & size);
-      _cachedShader = shader;
-      _cachedShaderSize = size;
-      _cachedFadeBucket = fadeBucket;
-    }
-    layer ??= ShaderMaskLayer();
-    (layer! as ShaderMaskLayer)
-      ..shader = shader
-      ..maskRect = offset & size
-      ..blendMode = BlendMode.dstIn;
-    context.pushLayer(layer!, super.paint, offset);
   }
 }
 
@@ -1998,11 +1934,13 @@ class GrassBagSheetMetrics extends InheritedWidget {
     super.key,
     required this.expanded,
     required this.maxBodyHeight,
+    this.keyboardVisible = false,
     required super.child,
   });
 
   final bool expanded;
   final double maxBodyHeight;
+  final bool keyboardVisible;
 
   static GrassBagSheetMetrics? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<GrassBagSheetMetrics>();
@@ -2010,6 +1948,7 @@ class GrassBagSheetMetrics extends InheritedWidget {
   @override
   bool updateShouldNotify(GrassBagSheetMetrics oldWidget) =>
       expanded != oldWidget.expanded ||
+      keyboardVisible != oldWidget.keyboardVisible ||
       (maxBodyHeight - oldWidget.maxBodyHeight).abs() > 1.0;
 }
 
@@ -2115,7 +2054,10 @@ class _SheetKeyboardFrameState extends State<_SheetKeyboardFrame>
         ? math.max(defaultCapH, widget.preferredHeight!)
         : defaultCapH;
     final expandedCapH = math.max(hintedCapH, widget.size.height - topMargin - baseMargin);
-    final capH = widget.expanded ? expandedCapH : hintedCapH;
+    final kbVisible = kbInset > 40.0;
+    final capH = (widget.expanded || (kbVisible && !widget.isDesktopDialog))
+        ? expandedCapH
+        : hintedCapH;
     final unclampedMaxH = math.min(capH, rawAvailableH).clamp(88.0, capH);
     final viewportResized =
         _lastViewportH > 0 && (widget.size.height - _lastViewportH).abs() > 1.0;
@@ -2179,7 +2121,8 @@ class _SheetKeyboardFrameState extends State<_SheetKeyboardFrame>
           final maxW = baseMaxW + (expandedMaxW - baseMaxW) * e;
           return GrassBagSheetMetrics(
             expanded: widget.expanded,
-            maxBodyHeight: math.max(180.0, springMaxH - 120.0),
+            maxBodyHeight: math.max(180.0, springMaxH - (kbVisible ? 72.0 : 120.0)),
+            keyboardVisible: kbVisible,
             child: CustomSingleChildLayout(
               delegate: _SafeSheetKeyboardLayoutDelegate(
                 isDesktopDialog: widget.isDesktopDialog,
@@ -2269,7 +2212,8 @@ class _SheetSectionCard extends StatelessWidget {
   Widget build(BuildContext context) {
     return GrassBagSheetSection(
       padding: const EdgeInsets.symmetric(vertical: 3),
-      showDividers: false,
+      showDividers: true,
+      dividerIndent: 62,
       children: children,
     );
   }
@@ -2624,7 +2568,7 @@ class _WorkspacePickerSheetBodyState extends ConsumerState<_WorkspacePickerSheet
                             );
                           }(),
                           if (i < filteredWs.length - 1)
-                            Divider(height: 0.5, indent: 60, endIndent: 14, color: t.sep),
+                            Divider(height: 0.5, indent: 62, endIndent: 14, color: t.sep),
                         ],
                       ],
                     ),
@@ -2809,6 +2753,9 @@ void showWorkspaceDirectoryBrowserSheet(BuildContext context, [WidgetRef? unused
     context,
     title: '浏览与挂载工作区',
     subtitle: '点击文件夹进入子目录，选好目标目录后点击「挂载当前目录」',
+    preferredHeight: 560,
+    expandable: true,
+    scrollableBody: false,
     bodyBuilder: (_) => const _WorkspaceDirectoryBrowserBody(),
   );
 }
@@ -2971,6 +2918,7 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
         .where((s) => s.isNotEmpty)
         .toList();
     final canStepBack = _showNewFolderInput || (_parentPath != null && _parentPath!.isNotEmpty);
+    final kbVisible = GrassBagSheetMetrics.maybeOf(context)?.keyboardVisible ?? false;
 
     return PopScope(
       canPop: !canStepBack,
@@ -2986,7 +2934,7 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
         }
       },
       child: Column(
-      mainAxisSize: MainAxisSize.min,
+      mainAxisSize: MainAxisSize.max,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         GrassBagTextField(
@@ -3025,41 +2973,43 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
           ),
           onSubmitted: (v) => _loadDir(v.trim()),
         ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: GrassBagSecondaryGlassButton(
-                label: '主目录 ~',
-                height: 36,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                tier: tier,
-                insideGlass: true,
-                accentForeground: true,
-                onTap: () => _loadDir('~'),
+        if (!kbVisible || !_showNewFolderInput) ...[
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  label: '主目录 ~',
+                  height: 36,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  tier: tier,
+                  insideGlass: true,
+                  accentForeground: true,
+                  onTap: () => _loadDir('~'),
+                ),
               ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: GrassBagSecondaryGlassButton(
-                label: '新建',
-                icon: CupertinoIcons.folder_badge_plus,
-                height: 36,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                tier: tier,
-                insideGlass: true,
-                accentForeground: true,
-                enabled: !_loading && _browseError == null,
-                onTap: (_loading || _browseError != null)
-                    ? null
-                    : () => setState(() {
-                          _showNewFolderInput = !_showNewFolderInput;
-                          _newFolderErr = null;
-                        }),
+              const SizedBox(width: 8),
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  label: '新建',
+                  icon: CupertinoIcons.folder_badge_plus,
+                  height: 36,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  tier: tier,
+                  insideGlass: true,
+                  accentForeground: true,
+                  enabled: !_loading && _browseError == null,
+                  onTap: (_loading || _browseError != null)
+                      ? null
+                      : () => setState(() {
+                            _showNewFolderInput = !_showNewFolderInput;
+                            _newFolderErr = null;
+                          }),
+                ),
               ),
-            ),
-          ],
-        ),
+            ],
+          ),
+        ],
         if (segments.isNotEmpty) ...[
           const SizedBox(height: 6),
           GrassBagFresnelGlassSurface(
@@ -3153,16 +3103,18 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
             Text(_newFolderErr!, style: TextStyle(fontSize: 11.5, color: t.err)),
           ],
         ],
-        const SizedBox(height: 8),
-        GrassBagTextField(
-          controller: _nameCtrl,
-          placeholder: '工作区显示名称（选填，默认取末级目录名）',
-          fontSize: 13,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          insideGlass: true,
-          textInputAction: TextInputAction.done,
-          onSubmitted: (_) => unawaited(_mountCurrentDir()),
-        ),
+        if (!kbVisible || !_showNewFolderInput) ...[
+          const SizedBox(height: 8),
+          GrassBagTextField(
+            controller: _nameCtrl,
+            placeholder: '工作区显示名称（选填，默认取末级目录名）',
+            fontSize: 13,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            insideGlass: true,
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => unawaited(_mountCurrentDir()),
+          ),
+        ],
         const SizedBox(height: 10),
         if (_browseError != null)
           Padding(
@@ -3175,12 +3127,12 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
               child: Text(_browseError!, style: TextStyle(fontSize: 12, color: t.err)),
             ),
           ),
-        GrassBagFresnelGlassSurface(
-          borderRadius: 15,
-          innerWell: true,
-          height: 240,
-          clipBehavior: Clip.antiAlias,
-          child: _loading
+        Expanded(
+          child: GrassBagFresnelGlassSurface(
+            borderRadius: 15,
+            innerWell: true,
+            clipBehavior: Clip.antiAlias,
+            child: _loading
               ? Center(child: GrassBagActivityIndicator(color: t.primary))
               : _browseError != null
                   ? Center(
@@ -3214,15 +3166,23 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
                         ),
                       ),
                     )
-                  : ListView.builder(
+                  : ListView.separated(
                       padding: const EdgeInsets.symmetric(vertical: 4),
                       itemCount: (_parentPath != null ? 1 : 0) +
                           (_entries.isEmpty ? 1 : _entries.length),
+                      separatorBuilder: (_, __) => Divider(
+                        height: 0.5,
+                        thickness: 0.5,
+                        indent: 44,
+                        endIndent: 14,
+                        color: t.sep,
+                      ),
                       itemBuilder: (_, idx) {
                         var cursor = idx;
                         if (_parentPath != null) {
                           if (cursor == 0) {
                             return GrassBagListTile(
+                              borderRadius: 10,
                               contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                               leading: Icon(CupertinoIcons.arrow_turn_up_left, size: 15, color: t.primary),
                               title: Text('.. (返回上级目录)', style: TextStyle(fontSize: 13, color: t.primary)),
@@ -3244,6 +3204,7 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
                         }
                         final e = _entries[cursor];
                         return GrassBagListTile(
+                          borderRadius: 10,
                           contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                           leading: Icon(CupertinoIcons.folder_fill, size: 16, color: t.primary),
                           title: Text(
@@ -3255,6 +3216,7 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
                         );
                       },
                     ),
+          ),
         ),
         const SizedBox(height: 12),
         Row(
@@ -3340,6 +3302,29 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                                     : (presets[i].isLocal ? '本地' : null)))),
                     subtitle: presets[i].isBroken ? '异常：${presets[i].broken}' : presets[i].desc,
                     selected: state.activePresetId == presets[i].id,
+                    trailingExtra: Tooltip(
+                      message: '查看预设详情与系统提示词',
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {
+                          final targetPreset = presets[i];
+                          GrassBagHaptics.selection();
+                          Navigator.of(ctx).pop();
+                          showPresetDetailSheet(context, ref, targetPreset);
+                        },
+                        child: SizedBox(
+                          width: 34,
+                          height: 34,
+                          child: Center(
+                            child: Icon(
+                              CupertinoIcons.info_circle,
+                              size: 16,
+                              color: t.text3,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                     onTap: () {
                       final targetPreset = presets[i];
                       Navigator.of(ctx).pop();
@@ -3351,7 +3336,7 @@ void showPresetSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mor
                     },
                   ),
                   if (i < presets.length - 1)
-                    Divider(height: 0.5, indent: 60, endIndent: 14, color: t.sep),
+                    Divider(height: 0.5, indent: 62, endIndent: 14, color: t.sep),
                 ],
               ],
             ),
@@ -3412,6 +3397,7 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
             (s) => (
               permissionTiers: s.permissionTiers,
               activePermissionId: s.activePermissionId,
+              allowedPrefixes: s.sessionAllowedCommandPrefixes,
             ),
           ),
         );
@@ -3450,29 +3436,150 @@ void showPermissionSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor?
         final permTiers = state.permissionTiers.isNotEmpty
             ? state.permissionTiers
             : ref.read(appProvider).effectivePermissionTiers;
-        return _SheetSectionCard(
+        final prefixes = state.allowedPrefixes.toList(growable: false)..sort();
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            for (int i = 0; i < permTiers.length; i++) ...[
-              () {
-                final visual = resolvePermissionVisual(permTiers[i]);
-                return _SheetOptionRow(
-                  icon: visual.$1,
-                  iconColor: visual.$2,
-                  title: permTiers[i].name,
-                  badge: permTiers[i].isDefault
-                      ? '默认'
-                      : (permTiers[i].risky ? '高权限' : null),
-                  subtitle: permTiers[i].desc,
-                  selected: state.activePermissionId == permTiers[i].id,
-                  warnTone: permTiers[i].risky,
-                  onTap: () {
-                    ctrl.setPermission(permTiers[i].id);
-                    Navigator.of(ctx).pop();
-                  },
-                );
-              }(),
-              if (i < permTiers.length - 1)
-                Divider(height: 0.5, indent: 60, endIndent: 14, color: t.sep),
+            _SheetSectionCard(
+              children: [
+                for (int i = 0; i < permTiers.length; i++) ...[
+                  () {
+                    final visual = resolvePermissionVisual(permTiers[i]);
+                    return _SheetOptionRow(
+                      icon: visual.$1,
+                      iconColor: visual.$2,
+                      title: permTiers[i].name,
+                      badge: permTiers[i].isDefault
+                          ? '默认'
+                          : (permTiers[i].risky ? '高权限' : null),
+                      subtitle: permTiers[i].desc,
+                      selected: state.activePermissionId == permTiers[i].id,
+                      warnTone: permTiers[i].risky,
+                      onTap: () async {
+                        final tierItem = permTiers[i];
+                        if (tierItem.risky && state.activePermissionId != tierItem.id) {
+                          final ok = await showGrassBagConfirmDialog(
+                            ctx,
+                            title: '开启高权限模式「${tierItem.name}」？',
+                            message:
+                                '${tierItem.desc}\n\n在此级别下助手可直接修改文件或执行终端命令而无需逐条询问，请确认当前工作区环境可信。',
+                            confirmLabel: '确认开启',
+                            isDestructive: true,
+                          );
+                          if (!ok || !ctx.mounted) return;
+                        }
+                        unawaited(ctrl.setPermission(tierItem.id));
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                      },
+                    );
+                  }(),
+                  if (i < permTiers.length - 1)
+                    Divider(height: 0.5, indent: 62, endIndent: 14, color: t.sep),
+                ],
+              ],
+            ),
+            if (prefixes.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              _SheetSectionCard(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(CupertinoIcons.checkmark_shield_fill, size: 14, color: t.ok),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                '本会话已自动放行 (${prefixes.length})',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: t.text,
+                                ),
+                              ),
+                            ),
+                            GrassBagSpringTap(
+                              pressedScale: 0.94,
+                              enablePointerGlow: false,
+                              haptic: true,
+                              minHitHeight: 34,
+                              onTap: () async {
+                                if (prefixes.length >= 2) {
+                                  final ok = await showGrassBagConfirmDialog(
+                                    ctx,
+                                    title: '撤销全部自动放行规则？',
+                                    message: '撤销后，本会话执行上述 ${prefixes.length} 类命令时将重新询问确认。',
+                                    confirmLabel: '全部撤销',
+                                    isDestructive: true,
+                                  );
+                                  if (!ok) return;
+                                }
+                                ctrl.clearAllowedCommandPrefixesForActiveSession();
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                                child: Text(
+                                  '全部撤销',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.err,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final p in prefixes)
+                              GrassBagSpringTap(
+                                pressedScale: 0.94,
+                                enablePointerGlow: false,
+                                haptic: true,
+                                minHitHeight: 34,
+                                onTap: () => ctrl.revokeAllowedCommandPrefix(p),
+                                child: GrassBagFresnelGlassSurface(
+                                  isPill: true,
+                                  innerWell: true,
+                                  interactive: true,
+                                  padding: const EdgeInsets.fromLTRB(10, 5.5, 7, 5.5),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        p,
+                                        style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 11.5,
+                                          color: t.text,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Icon(
+                                        CupertinoIcons.xmark_circle_fill,
+                                        size: 14.5,
+                                        color: t.text3,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ],
           ],
         );
@@ -3505,9 +3612,11 @@ void showModelSheet(
     title: sheetTitle ?? '模型与思考深度',
     subtitle: onAfterModelSelected != null
         ? '选择新的可用模型后将立即重新生成该轮回复'
-        : '支持关键词筛选与渠道折叠，选择后同步写入默认模型与当前会话',
+        : '同屏切换模型与思考深度，选择后实时生效',
     icon: CupertinoIcons.cube_box_fill,
-    preferredHeight: 540,
+    preferredHeight: 560,
+    expandable: true,
+    scrollableBody: false,
     morphFrom: morphFrom,
     bodyBuilder: (ctx) => _SearchableModelSheetBody(
       outerContext: context,
@@ -3539,6 +3648,15 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
   String _query = '';
   final Set<String> _expandedGroups = <String>{};
   bool _initialized = false;
+  bool _switchedReasoningInSheet = false;
+  bool _didPopSheet = false;
+
+  void _closeSheetOnce() {
+    if (_didPopSheet || !mounted) return;
+    _didPopSheet = true;
+    _switchedReasoningInSheet = false;
+    Navigator.of(context).pop();
+  }
 
   @override
   void dispose() {
@@ -3658,9 +3776,10 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
       return 0;
     });
 
-    void selectModel(ModelCatalogGroup g, ModelCatalogEntry m) {
+    void selectModel(ModelCatalogGroup g, ModelCatalogEntry m, {bool forceClose = false}) {
+      if (_didPopSheet) return;
       if (!g.routable) {
-        Navigator.of(context).pop();
+        _closeSheetOnce();
         if (g.id == 'deepseek-account') {
           launchDeepSeekSignInFlow(widget.outerContext, ref);
         } else if (widget.onOpenModelSettings != null) {
@@ -3672,6 +3791,8 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
       }
       HapticFeedback.selectionClick();
       final afterSelected = widget.onAfterModelSelected;
+      final alreadySelected = effectiveModelId == m.id &&
+          (effectiveProviderId.isEmpty || effectiveProviderId == g.id);
       final setFuture = ctrl.setModel(
         m.name,
         m.shortLabel,
@@ -3681,7 +3802,21 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
             ? state.modelEffortId
             : m.defaultEffort,
       );
-      Navigator.of(context).pop();
+      // One-trip Model + Effort flow:
+      // When switching to a reasoning model (`m.efforts.isNotEmpty`) in the standard picker,
+      // select it immediately AND keep the sheet open so the pinned Thinking Depth strip right
+      // at the top updates live in front of the user! Non-reasoning models, Enter-search submit,
+      // regenerate-with-model, or tapping the already-selected model a 2nd time close in 1 tap.
+      final keepOpenForEffort = !forceClose &&
+          afterSelected == null &&
+          !alreadySelected &&
+          m.efforts.length >= 2 &&
+          ctrl.liveClient != null;
+      if (keepOpenForEffort) {
+        setState(() => _switchedReasoningInSheet = true);
+        return;
+      }
+      _closeSheetOnce();
       if (afterSelected != null) {
         unawaited(setFuture.then((ok) {
           if (ok) afterSelected();
@@ -3691,21 +3826,38 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      mainAxisSize: MainAxisSize.min,
+      mainAxisSize: MainAxisSize.max,
       children: [
-        // 1. Top Thinking Depth Selector — ONLY shown when active model supports reasoning efforts!
+        // 1. Pinned Live Search Bar at the very top so searching never scrolls off-screen!
+        if (totalModels > 6) ...[
+          GrassBagGlassSearchBar(
+            controller: _searchCtrl,
+            placeholder: '搜索 $totalModels 个可用模型或渠道…',
+            tier: state.glassTier,
+            insideGlass: true,
+            onChanged: (v) => setState(() => _query = v),
+            onSubmitted: (_) {
+              if (_query.trim().isEmpty || filteredGroups.isEmpty) return;
+              final firstGroup = filteredGroups.first;
+              if (firstGroup.models.isEmpty) return;
+              selectModel(firstGroup.group, firstGroup.models.first, forceClose: true);
+            },
+          ),
+          const SizedBox(height: 10),
+        ],
+
+        // 2. Pinned Thinking Depth Selector — updates live when tapping any reasoning model!
         if (hasActiveModel && supportsReasoning) ...[
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 4),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(
-                  '思考深度',
+                  '思考深度 · $effectiveModelShort',
                   style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: t.text2),
                 ),
                 const SizedBox(width: 8),
-                Flexible(
+                Expanded(
                   child: Text(
                     hint,
                     maxLines: 1,
@@ -3714,6 +3866,32 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
                     style: TextStyle(fontSize: 11.5, color: t.text3),
                   ),
                 ),
+                if (_switchedReasoningInSheet) ...[
+                  const SizedBox(width: 8),
+                  GestureDetector(
+                    key: const ValueKey('model-sheet-done-btn'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      GrassBagHaptics.selection();
+                      _closeSheetOnce();
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
+                      decoration: BoxDecoration(
+                        color: t.primary,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '完成',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: t.onPrimary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -3735,158 +3913,155 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
                 effortId: picked.id,
                 silent: true,
               );
+              if (_switchedReasoningInSheet) {
+                _closeSheetOnce();
+              }
             },
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
         ] else if (hasActiveModel) ...[
           GrassBagFresnelGlassSurface(
             borderRadius: 13,
             innerWell: true,
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7.5),
             child: Row(
               children: [
                 Icon(CupertinoIcons.info_circle, size: 13.5, color: t.text3),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '当前模型「$effectiveModelName」为标准推理模式，不支持调节思考深度',
+                    '当前模型「$effectiveModelName」为标准推理模式，无需调节思考深度',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 11.5, color: t.text3),
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
         ],
 
-        // 1.5 Direct setup banner when connected with catalog entries but zero routable providers
-        if (groups.isNotEmpty &&
-            state.routableProvidersCount == 0 &&
-            state.connectionPhase == ConnectionPhase.connected) ...[
-          GrassBagStatusBanner(
-            tone: GrassBagBannerTone.warn,
-            icon: CupertinoIcons.sparkles,
-            title: '当前尚未配置可用模型密钥',
-            message: '一键登录 DeepSeek 账号，或前往模型渠道填好 API Key 后即可立即对话。',
-            padding: const EdgeInsets.all(11),
-            borderRadius: 14,
-            action: Row(
+        // 3. Scrollable Model Catalog below pinned header
+        Expanded(
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Expanded(
-                  child: GrassBagPrimaryGlassButton(
-                    label: '登录 DeepSeek',
-                    icon: CupertinoIcons.person_crop_circle_badge_checkmark,
-                    height: 34,
-                    tier: state.glassTier,
-                    insideGlass: true,
-                    onTap: () {
-                      final outer = widget.outerContext;
-                      Navigator.of(context).pop();
-                      Future<void>.delayed(const Duration(milliseconds: 160), () {
-                        if (outer.mounted) launchDeepSeekSignInFlow(outer, ref);
-                      });
-                    },
-                  ),
-                ),
-                if (widget.onOpenModelSettings != null) ...[
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: GrassBagSecondaryGlassButton(
-                      label: '配置 API Key',
-                      icon: CupertinoIcons.slider_horizontal_3,
-                      height: 34,
-                      tier: state.glassTier,
-                      insideGlass: true,
-                      accentForeground: true,
-                      onTap: () {
-                        Navigator.of(context).pop();
-                        widget.onOpenModelSettings!.call();
-                      },
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(height: 12),
-        ],
-
-        // 2. Live Search Bar when catalog has multiple models
-        if (totalModels > 6) ...[
-          GrassBagGlassSearchBar(
-            controller: _searchCtrl,
-            placeholder: '搜索 $totalModels 个可用模型或渠道…',
-            tier: state.glassTier,
-            insideGlass: true,
-            onChanged: (v) => setState(() => _query = v),
-            onSubmitted: (_) {
-              if (_query.trim().isEmpty || filteredGroups.isEmpty) return;
-              final firstGroup = filteredGroups.first;
-              if (firstGroup.models.isEmpty) return;
-              selectModel(firstGroup.group, firstGroup.models.first);
-            },
-          ),
-          const SizedBox(height: 12),
-        ],
-
-        // 2.5 Quick-switch strip for recently used models (visible at rest when catalog > 4)
-        if (_query.trim().isEmpty && totalModels > 4 && state.recentModelKeys.isNotEmpty)
-          () {
-            final byKey = <String, ({ModelCatalogGroup group, ModelCatalogEntry model})>{
-              for (final g in groups)
-                for (final m in g.models) '${m.providerId}::${m.id}': (group: g, model: m),
-            };
-            final recents = <({ModelCatalogGroup group, ModelCatalogEntry model})>[
-              for (final rk in state.recentModelKeys)
-                if (byKey[rk] != null) byKey[rk]!,
-            ].take(4).toList(growable: false);
-            if (recents.isEmpty) return const SizedBox.shrink();
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(left: 4, bottom: 6),
-                    child: Text(
-                      '最近使用',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: t.text3,
-                      ),
-                    ),
-                  ),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final item in recents)
-                        GrassBagFilterChip(
-                          label: item.model.shortLabel,
-                          selected: item.model.id == state.activeModelId &&
-                              (state.activeModelProvider.isEmpty ||
-                                  item.model.providerId == state.activeModelProvider),
-                          icon: item.model.supportsReasoning
-                              ? CupertinoIcons.sparkles
-                              : CupertinoIcons.cube_box,
-                          onTap: () => selectModel(item.group, item.model),
+                if (groups.isNotEmpty &&
+                    state.routableProvidersCount == 0 &&
+                    state.connectionPhase == ConnectionPhase.connected) ...[
+                  GrassBagStatusBanner(
+                    tone: GrassBagBannerTone.warn,
+                    icon: CupertinoIcons.sparkles,
+                    title: '当前尚未配置可用模型密钥',
+                    message: '一键登录 DeepSeek 账号，或前往模型渠道填好 API Key 后即可立即对话。',
+                    padding: const EdgeInsets.all(11),
+                    borderRadius: 14,
+                    action: Row(
+                      children: [
+                        Expanded(
+                          child: GrassBagPrimaryGlassButton(
+                            label: '登录 DeepSeek',
+                            icon: CupertinoIcons.person_crop_circle_badge_checkmark,
+                            height: 34,
+                            tier: state.glassTier,
+                            insideGlass: true,
+                            onTap: () {
+                              final outer = widget.outerContext;
+                              Navigator.of(context).pop();
+                              Future<void>.delayed(const Duration(milliseconds: 160), () {
+                                if (outer.mounted) launchDeepSeekSignInFlow(outer, ref);
+                              });
+                            },
+                          ),
                         ),
-                    ],
+                        if (widget.onOpenModelSettings != null) ...[
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: GrassBagSecondaryGlassButton(
+                              label: '配置 API Key',
+                              icon: CupertinoIcons.slider_horizontal_3,
+                              height: 34,
+                              tier: state.glassTier,
+                              insideGlass: true,
+                              accentForeground: true,
+                              onTap: () {
+                                Navigator.of(context).pop();
+                                widget.onOpenModelSettings!.call();
+                              },
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
+                  const SizedBox(height: 12),
                 ],
-              ),
-            );
-          }(),
 
-        // 3. Collapsible Provider Groups (fixed minHeight when searchable prevents sheet bounce while filtering!)
-        ConstrainedBox(
-          constraints: BoxConstraints(minHeight: totalModels > 6 ? 240 : 0),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
+                // Quick-switch strip for recently used models (disambiguated when duplicate names exist!)
+                if (_query.trim().isEmpty && totalModels > 4 && state.recentModelKeys.isNotEmpty)
+                  () {
+                    final byKey = <String, ({ModelCatalogGroup group, ModelCatalogEntry model})>{
+                      for (final g in groups)
+                        for (final m in g.models) '${m.providerId}::${m.id}': (group: g, model: m),
+                    };
+                    final recents = <({ModelCatalogGroup group, ModelCatalogEntry model})>[
+                      for (final rk in state.recentModelKeys)
+                        if (byKey[rk] != null) byKey[rk]!,
+                    ].take(4).toList(growable: false);
+                    if (recents.isEmpty) return const SizedBox.shrink();
+                    final labelCounts = <String, int>{};
+                    for (final r in recents) {
+                      labelCounts[r.model.shortLabel] = (labelCounts[r.model.shortLabel] ?? 0) + 1;
+                    }
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.only(left: 4, bottom: 6),
+                            child: Text(
+                              '最近使用',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.text3,
+                              ),
+                            ),
+                          ),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final item in recents)
+                                GrassBagFilterChip(
+                                  label: (labelCounts[item.model.shortLabel] ?? 0) > 1
+                                      ? '${item.model.shortLabel} · ${item.group.name}'
+                                      : item.model.shortLabel,
+                                  selected: item.model.id == state.activeModelId &&
+                                      (state.activeModelProvider.isEmpty ||
+                                          item.model.providerId == state.activeModelProvider),
+                                  icon: item.model.supportsReasoning
+                                      ? CupertinoIcons.sparkles
+                                      : CupertinoIcons.cube_box,
+                                  onTap: () => selectModel(item.group, item.model),
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    );
+                  }(),
+
+                Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
         if (groups.isEmpty)
           _SheetSectionCard(
             children: [
@@ -4086,7 +4261,9 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
                               title: m.name,
                               badge: !g.routable
                                   ? '需配置密钥'
-                                  : (m.efforts.isNotEmpty ? '可调思考' : null),
+                                  : (_switchedReasoningInSheet && selected
+                                      ? '已选 · 再点完成'
+                                      : (m.efforts.isNotEmpty ? '可调思考' : null)),
                               subtitle: m.description.isNotEmpty ? m.description : m.id,
                               monoSubtitle: m.description.isEmpty,
                               selected: selected,
@@ -4094,7 +4271,7 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
                             );
                           }(),
                           if (i < list.length - 1)
-                            Divider(height: 0.5, indent: 60, endIndent: 14, color: t.sep),
+                            Divider(height: 0.5, indent: 62, endIndent: 14, color: t.sep),
                         ],
                       ],
                     ),
@@ -4105,21 +4282,24 @@ class _SearchableModelSheetBodyState extends ConsumerState<_SearchableModelSheet
             ],
             ],
           ),
-        ),
-        if (groups.isNotEmpty && widget.onOpenModelSettings != null) ...[
-          const SizedBox(height: 12),
-          GrassBagSecondaryGlassButton(
-            label: '管理模型渠道与 API Key',
-            icon: CupertinoIcons.slider_horizontal_3,
-            tier: state.glassTier,
-            insideGlass: true,
-            accentForeground: true,
-            onTap: () {
-              Navigator.of(context).pop();
-              widget.onOpenModelSettings!.call();
-            },
+          if (groups.isNotEmpty && widget.onOpenModelSettings != null) ...[
+            const SizedBox(height: 12),
+            GrassBagSecondaryGlassButton(
+              label: '管理模型渠道与 API Key',
+              icon: CupertinoIcons.slider_horizontal_3,
+              tier: state.glassTier,
+              insideGlass: true,
+              accentForeground: true,
+              onTap: () {
+                Navigator.of(context).pop();
+                widget.onOpenModelSettings!.call();
+              },
+            ),
+          ],
+              ],
+            ),
           ),
-        ],
+        ),
       ],
     );
   }
@@ -4142,6 +4322,8 @@ void showContextSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mo
               contextUsedK: s.contextUsedK,
               contextMaxK: s.contextMaxK,
               isCompactingContext: s.isCompactingContext,
+              hasTurns: s.turns.isNotEmpty,
+              isStreaming: s.isStreaming,
               glassTier: s.glassTier,
             ),
           ),
@@ -4413,7 +4595,11 @@ void showContextSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mo
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4),
               child: Text(
-                '精简上下文会将早期历史压缩为摘要以释放额度，不会中断当前任务',
+                state.isStreaming
+                    ? '当前正在流式生成回复，生成结束后可执行上下文精简'
+                    : (!state.hasTurns
+                        ? '当前对话尚无历史轮次，无需精简上下文'
+                        : '精简上下文会将早期历史压缩为摘要以释放额度，不会中断后续对话'),
                 style: TextStyle(fontSize: 11.5, color: t.text3),
               ),
             ),
@@ -4426,8 +4612,10 @@ void showContextSheet(BuildContext context, WidgetRef ref, {GlassMorphAnchor? mo
                     icon: state.isCompactingContext ? null : CupertinoIcons.wand_stars,
                     tier: state.glassTier,
                     insideGlass: true,
-                    enabled: !state.isCompactingContext,
-                    onTap: () => unawaited(ctrl.compactContext()),
+                    enabled: state.hasTurns && !state.isStreaming && !state.isCompactingContext,
+                    onTap: (!state.hasTurns || state.isStreaming || state.isCompactingContext)
+                        ? null
+                        : () => unawaited(ctrl.compactContext()),
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -4561,7 +4749,7 @@ void showHostQuickSheet(
                     },
                   ),
                   if (i < state.hosts.length - 1)
-                    Divider(height: 0.5, indent: 60, endIndent: 14, color: t.sep),
+                    Divider(height: 0.5, indent: 62, endIndent: 14, color: t.sep),
                 ],
               ],
             ),
@@ -4768,7 +4956,9 @@ class _RemoteHostAuthSheetBodyState extends ConsumerState<_RemoteHostAuthSheetBo
   bool get _supportsWebLogin =>
       !kIsWeb &&
       !widget.host.isDesktopLanBridge &&
-      defaultTargetPlatform == TargetPlatform.android;
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS ||
+          defaultTargetPlatform == TargetPlatform.macOS);
 
   bool get _supportsQrScan =>
       !kIsWeb &&
@@ -6409,13 +6599,10 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
             physics: const BouncingScrollPhysics(),
             child: Row(
               children: [
-                Container(
+                GrassBagFresnelGlassSurface(
+                  isPill: true,
+                  innerWell: true,
                   padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 4.5),
-                  decoration: BoxDecoration(
-                    color: t.fill1,
-                    borderRadius: BorderRadius.circular(99),
-                    border: Border.all(color: t.sep, width: 0.6),
-                  ),
                   child: Text(
                     _onlyErrors
                         ? '${_errorIndices.length} / ${_rawLines.length} 错误行'
@@ -6975,16 +7162,17 @@ class _SheetOptionRow extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     final accent = warnTone ? t.warn : t.primary;
 
-    return GrassBagSpringTap(
-      onTap: onTap,
-      pressedScale: 0.985,
-      haptic: true,
-      borderRadius: 12,
-      child: AnimatedContainer(
-        duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
-        curve: Curves.easeOutCubic,
-        margin: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-        decoration: ShapeDecoration(
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+      child: GrassBagSpringTap(
+        onTap: onTap,
+        pressedScale: 0.985,
+        haptic: true,
+        borderRadius: 12,
+        child: AnimatedContainer(
+          duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
+          curve: Curves.easeOutCubic,
+          decoration: ShapeDecoration(
           // Always supply a 2-stop gradient (never toggle color <-> gradient) so
           // `ShapeDecoration.lerp` never violates `!(color != null && gradient != null)`!
           // Borderless Apple tonal highlight avoids harsh box-inside-box double borders
@@ -7099,6 +7287,7 @@ class _SheetOptionRow extends StatelessWidget {
           ],
         ),
       ),
+    ),
     );
   }
 }
@@ -7306,6 +7495,7 @@ void showVoiceInputSheet(
 }) {
   final state = ref.read(appProvider);
   final isAndroid = GrassBagNativeBridge.instance.isAndroidNative;
+  var hasUnsavedVoiceContent = false;
   showGrassBagSheet<void>(
     context,
     title: isAndroid ? '实时语音听写' : '语音听写输入',
@@ -7314,17 +7504,30 @@ void showVoiceInputSheet(
             ? '支持安卓连续流式听写与主机 Whisper 高精转写，可中英混说、边说边改'
             : '安卓原生连续流式听写，可边说边微调并一键发送')
         : '支持系统语音听写快捷键（Fn Fn / Win+H）或键盘麦克风实时输入',
+    onWillDismiss: () async {
+      if (!hasUnsavedVoiceContent || !context.mounted) return true;
+      return showGrassBagConfirmDialog(
+        context,
+        title: '放弃已输入的语音内容？',
+        message: '关闭后当前未填入对话的听写文本将被丢弃。',
+        confirmLabel: '放弃并关闭',
+        isDestructive: true,
+      );
+    },
     bodyBuilder: (ctx) => _VoiceInputSheetBody(
       tier: state.glassTier,
       speechConfigured: state.speechConfigured,
       existingDraftPreview: existingDraftPreview,
+      onDirtyOrActiveChanged: (dirty) => hasUnsavedVoiceContent = dirty,
       onConfirm: (text) {
+        hasUnsavedVoiceContent = false;
         Navigator.of(ctx).pop();
         onTranscriptConfirmed(text);
       },
       onSendDirectly: onSendDirectly == null
           ? null
           : (text) {
+              hasUnsavedVoiceContent = false;
               Navigator.of(ctx).pop();
               onSendDirectly(text);
             },
@@ -7343,6 +7546,7 @@ class _VoiceInputSheetBody extends ConsumerStatefulWidget {
     required this.onConfirm,
     this.onSendDirectly,
     this.existingDraftPreview,
+    this.onDirtyOrActiveChanged,
   });
 
   final GrassBagGlassTier tier;
@@ -7350,6 +7554,7 @@ class _VoiceInputSheetBody extends ConsumerStatefulWidget {
   final ValueChanged<String> onConfirm;
   final ValueChanged<String>? onSendDirectly;
   final String? existingDraftPreview;
+  final ValueChanged<bool>? onDirtyOrActiveChanged;
 
   @override
   ConsumerState<_VoiceInputSheetBody> createState() => _VoiceInputSheetBodyState();
@@ -7714,7 +7919,10 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
 
   void _onTextChanged() {
     final next = _ctrl.text.trim().isNotEmpty;
-    if (next != _hasText) setState(() => _hasText = next);
+    if (next != _hasText) {
+      setState(() => _hasText = next);
+      widget.onDirtyOrActiveChanged?.call(next || _isTranscribingHost);
+    }
   }
 
   @override
@@ -7753,34 +7961,21 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (showEngineToggle) ...[
-          Row(
-            children: [
-              Expanded(
-                child: GrassBagSecondaryGlassButton(
-                  label: '系统流式听写',
-                  icon: CupertinoIcons.waveform,
-                  height: 36,
-                  tier: widget.tier,
-                  insideGlass: true,
-                  accentForeground: _engine == _VoiceDictationEngine.nativeStream,
-                  enabled: !_isTranscribingHost,
-                  onTap: () => unawaited(_switchEngine(_VoiceDictationEngine.nativeStream)),
+          GrassBagSegmentedControl(
+            labels: const ['系统流式听写', '主机高精转写'],
+            selectedIndex: _engine == _VoiceDictationEngine.hostWhisper ? 1 : 0,
+            tier: widget.tier,
+            height: 36,
+            onSelected: (idx) {
+              if (_isTranscribingHost) return;
+              unawaited(
+                _switchEngine(
+                  idx == 1
+                      ? _VoiceDictationEngine.hostWhisper
+                      : _VoiceDictationEngine.nativeStream,
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: GrassBagSecondaryGlassButton(
-                  label: '主机高精转写',
-                  icon: CupertinoIcons.sparkles,
-                  height: 36,
-                  tier: widget.tier,
-                  insideGlass: true,
-                  accentForeground: _engine == _VoiceDictationEngine.hostWhisper,
-                  enabled: !_isTranscribingHost,
-                  onTap: () => unawaited(_switchEngine(_VoiceDictationEngine.hostWhisper)),
-                ),
-              ),
-            ],
+              );
+            },
           ),
           const SizedBox(height: 10),
         ],
@@ -7845,9 +8040,14 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
                   child: Container(
                     width: 38,
                     height: 38,
-                    decoration: BoxDecoration(
+                    decoration: ShapeDecoration(
                       color: _isRecording ? t.err : t.primary,
-                      shape: BoxShape.circle,
+                      shape: CircleBorder(
+                        side: BorderSide(
+                          color: Colors.white.withValues(alpha: t.isDark ? 0.18 : 0.28),
+                          width: 0.55,
+                        ),
+                      ),
                     ),
                     child: Center(
                       child: _isTranscribingHost || _checkingEngine
@@ -7855,7 +8055,7 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
                           : Icon(
                               _isRecording ? CupertinoIcons.stop_fill : CupertinoIcons.mic_fill,
                               size: 17,
-                              color: Colors.white,
+                              color: _isRecording ? Colors.white : t.onPrimary,
                             ),
                     ),
                   ),
@@ -8086,7 +8286,38 @@ class GrassBagImagePreviewItem {
       (bytes != null && bytes!.isNotEmpty) || (url != null && url!.trim().isNotEmpty);
 }
 
-enum _LightboxSurface { dark, checkerboard, light }
+/// Studio backdrop surface modes for image previews (shared by inline file preview & fullscreen lightbox).
+enum GrassBagImagePreviewSurface {
+  /// Deep cinema darkroom (`#080B11`) — ideal for photos, screenshots & light-ink transparent PNGs.
+  dark,
+
+  /// Soft paper studio (`#F4F6FA`) — ideal for black-ink diagrams, charts & dark-line transparent PNGs.
+  light,
+
+  /// Subtle dark alpha checkerboard (`#151A23` / `#1F2633`) — shows alpha boundaries without white glare.
+  darkGrid,
+
+  /// Crisp light alpha checkerboard (`#EDF0F6` / `#DCE2EC`) — classic Preview/Figma transparency grid.
+  lightGrid;
+
+  bool get isLight =>
+      this == GrassBagImagePreviewSurface.light ||
+      this == GrassBagImagePreviewSurface.lightGrid;
+
+  String get shortLabel => switch (this) {
+        GrassBagImagePreviewSurface.dark => '深色',
+        GrassBagImagePreviewSurface.light => '浅色',
+        GrassBagImagePreviewSurface.darkGrid => '暗格',
+        GrassBagImagePreviewSurface.lightGrid => '亮格',
+      };
+}
+
+GrassBagImagePreviewSurface? _rememberedImagePreviewSurface;
+
+@visibleForTesting
+void debugResetRememberedImagePreviewSurface() {
+  _rememberedImagePreviewSurface = null;
+}
 
 /// Fullscreen pinch-zoom & swipe-gallery image lightbox preview for composer attachments,
 /// sent photos, file previews, and Markdown images. Uses a translucent `PageRouteBuilder`
@@ -8100,6 +8331,7 @@ void showImagePreviewDialog(
   Object? heroTag,
   List<GrassBagImagePreviewItem>? items,
   int initialIndex = 0,
+  GrassBagImagePreviewSurface? initialSurface,
 }) {
   final effectiveItems = <GrassBagImagePreviewItem>[
     if (items != null && items.isNotEmpty)
@@ -8135,6 +8367,7 @@ void showImagePreviewDialog(
       pageBuilder: (ctx, _, __) => _GrassBagImageLightbox(
         items: effectiveItems,
         initialIndex: clampedIndex,
+        initialSurface: initialSurface,
       ),
       transitionsBuilder: (ctx, anim, _, child) => _ImageLightboxRouteTransition(
         animation: anim,
@@ -8220,41 +8453,45 @@ class _ImageLightboxRouteTransitionState
 }
 
 class _CheckerboardBackdropPainter extends CustomPainter {
-  const _CheckerboardBackdropPainter();
+  const _CheckerboardBackdropPainter({required this.isDark});
 
-  static const double _squareSize = 16.0;
-  static const Color _lightColor = Color(0xFFD6DAE2);
-  static const Color _darkColor = Color(0xFFB3BAC6);
+  final bool isDark;
+
+  static const double _squareSize = 14.0;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final lightPaint = Paint()..color = _lightColor;
-    final darkPaint = Paint()..color = _darkColor;
-    canvas.drawRect(Offset.zero & size, lightPaint);
+    final baseColor = isDark ? const Color(0xFF151A23) : const Color(0xFFEDF0F6);
+    final altColor = isDark ? const Color(0xFF1F2633) : const Color(0xFFDCE2EC);
+    final basePaint = Paint()..color = baseColor;
+    final altPaint = Paint()..color = altColor;
+    canvas.drawRect(Offset.zero & size, basePaint);
     final cols = (size.width / _squareSize).ceil();
     final rows = (size.height / _squareSize).ceil();
     for (var r = 0; r < rows; r++) {
       for (var c = (r.isEven ? 0 : 1); c < cols; c += 2) {
         canvas.drawRect(
           Rect.fromLTWH(c * _squareSize, r * _squareSize, _squareSize, _squareSize),
-          darkPaint,
+          altPaint,
         );
       }
     }
   }
 
   @override
-  bool shouldRepaint(covariant _CheckerboardBackdropPainter old) => false;
+  bool shouldRepaint(covariant _CheckerboardBackdropPainter old) => old.isDark != isDark;
 }
 
 class _GrassBagImageLightbox extends StatefulWidget {
   const _GrassBagImageLightbox({
     required this.items,
     required this.initialIndex,
+    this.initialSurface,
   });
 
   final List<GrassBagImagePreviewItem> items;
   final int initialIndex;
+  final GrassBagImagePreviewSurface? initialSurface;
 
   @override
   State<_GrassBagImageLightbox> createState() => _GrassBagImageLightboxState();
@@ -8267,6 +8504,8 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
   late final SingleSpringController _dragXSpring;
   late final AnimationController _hudCtrl;
   final ValueNotifier<double> _scaleNotifier = ValueNotifier<double>(1.0);
+  final ValueNotifier<int> _pointerCountNotifier = ValueNotifier<int>(0);
+  final Set<int> _activePointerIds = <int>{};
   final FocusNode _focusNode = FocusNode();
   final Map<int, GlobalKey<_LightboxPhotoPageState>> _pageKeys = {};
   final Map<int, Size> _dimsByIndex = {};
@@ -8274,7 +8513,7 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
   late int _currentIndex;
   bool _showHud = true;
   bool _crossedDragDismiss = false;
-  _LightboxSurface _surface = _LightboxSurface.dark;
+  late GrassBagImagePreviewSurface _surface;
   bool _busyAction = false;
   bool _savedFlash = false;
   bool _copiedUrl = false;
@@ -8287,6 +8526,9 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
   void initState() {
     super.initState();
     _currentIndex = widget.initialIndex;
+    _surface = widget.initialSurface ??
+        _rememberedImagePreviewSurface ??
+        GrassBagImagePreviewSurface.dark;
     _pageCtrl = PageController(initialPage: widget.initialIndex);
     _dragSpring = SingleSpringController(
       vsync: this,
@@ -8331,6 +8573,7 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
     _dragXSpring.dispose();
     _hudCtrl.dispose();
     _scaleNotifier.dispose();
+    _pointerCountNotifier.dispose();
     _pageCtrl.dispose();
     _focusNode.dispose();
     super.dispose();
@@ -8339,27 +8582,12 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
   GlobalKey<_LightboxPhotoPageState> _keyFor(int index) =>
       _pageKeys.putIfAbsent(index, () => GlobalKey<_LightboxPhotoPageState>());
 
-  void _cycleSurface() {
-    setState(() {
-      _surface = switch (_surface) {
-        _LightboxSurface.dark => _LightboxSurface.checkerboard,
-        _LightboxSurface.checkerboard => _LightboxSurface.light,
-        _LightboxSurface.light => _LightboxSurface.dark,
-      };
-    });
+  void _selectSurface(GrassBagImagePreviewSurface next) {
+    if (_surface == next) return;
+    GrassBagHaptics.selection();
+    _rememberedImagePreviewSurface = next;
+    setState(() => _surface = next);
   }
-
-  String _surfaceLabel(_LightboxSurface s) => switch (s) {
-        _LightboxSurface.dark => '深色底',
-        _LightboxSurface.checkerboard => '透明格',
-        _LightboxSurface.light => '浅色底',
-      };
-
-  IconData _surfaceIcon(_LightboxSurface s) => switch (s) {
-        _LightboxSurface.dark => CupertinoIcons.moon_fill,
-        _LightboxSurface.checkerboard => CupertinoIcons.square_grid_2x2_fill,
-        _LightboxSurface.light => CupertinoIcons.sun_max_fill,
-      };
 
   void _showToast(String msg, {ToastTone tone = ToastTone.ok}) {
     if (!mounted) return;
@@ -8590,19 +8818,18 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
     final isWide = MediaQuery.sizeOf(context).width >= 760;
     final reduceMotion = GrassBagMotion.reduceMotion(context);
     final hudDur = GrassBagMotion.duration(context, const Duration(milliseconds: 190));
-    final isLightSurface = _surface == _LightboxSurface.light;
+    final isLightSurface = _surface.isLight;
     final ambientGlassTier = resolveAmbientGlassTier(context);
-    final hudFg = isLightSurface ? const Color(0xFF141820) : Colors.white;
-    final hudMuted = isLightSurface
-        ? const Color(0xFF475569)
-        : Colors.white.withValues(alpha: 0.72);
-    final hudPillBg = isLightSurface
-        ? (ambientGlassTier == GrassBagGlassTier.solid
-            ? const Color(0xE0EEF2F8)
-            : const Color(0x66FFFFFF))
-        : (ambientGlassTier == GrassBagGlassTier.solid
-            ? const Color(0xCC12161E)
-            : const Color(0x6612161E));
+    final appTokens = GrassBagTokens.of(context);
+    final surfaceTokens = GrassBagTokens.resolve(
+      appTokens.accent,
+      isLightSurface ? Brightness.light : Brightness.dark,
+    );
+    final hudFg = surfaceTokens.text;
+    final hudMuted = surfaceTokens.text2;
+    final hudPillBg = ambientGlassTier == GrassBagGlassTier.solid
+        ? (isLightSurface ? const Color(0xF0FFFFFF) : const Color(0xE6151B26))
+        : null;
 
     final item = _activeItem;
     final dim = _dimsByIndex[_currentIndex];
@@ -8648,88 +8875,141 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
       },
     );
 
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: isLightSurface
-          ? SystemUiOverlayStyle.dark
-          : SystemUiOverlayStyle.light,
-      child: KeyboardListener(
-        focusNode: _focusNode,
-        autofocus: true,
-        onKeyEvent: (ev) {
-          if (ev is! KeyDownEvent) return;
-          if (ev.logicalKey == LogicalKeyboardKey.escape) {
-            Navigator.of(context).pop();
-          } else if (ev.logicalKey == LogicalKeyboardKey.arrowLeft && widget.items.length > 1) {
-            _goRelativePage(-1);
-          } else if (ev.logicalKey == LogicalKeyboardKey.arrowRight && widget.items.length > 1) {
-            _goRelativePage(1);
-          } else if (ev.logicalKey == LogicalKeyboardKey.space) {
-            _toggleHudVisibility();
-          } else if (ev.logicalKey == LogicalKeyboardKey.digit0) {
-            _keyFor(_currentIndex).currentState?.resetZoom();
-          }
-        },
-        child: Material(
-          type: MaterialType.transparency,
-          child: Stack(
-            children: [
-              // Dynamic surface backdrop (dark / checkerboard / light) with crossfade + isolated drag fade.
-              Positioned.fill(
-                child: RepaintBoundary(
-                  child: ListenableBuilder(
-                    listenable: _dragSpring,
-                    child: AnimatedSwitcher(
-                      duration: GrassBagMotion.duration(
-                        context,
-                        const Duration(milliseconds: 220),
+    return Theme(
+      data: surfaceTokens.toMaterialTheme(),
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: isLightSurface
+            ? SystemUiOverlayStyle.dark
+            : SystemUiOverlayStyle.light,
+        child: KeyboardListener(
+          focusNode: _focusNode,
+          autofocus: true,
+          onKeyEvent: (ev) {
+            if (ev is! KeyDownEvent) return;
+            if (ev.logicalKey == LogicalKeyboardKey.escape) {
+              Navigator.of(context).pop();
+            } else if (ev.logicalKey == LogicalKeyboardKey.arrowLeft && widget.items.length > 1) {
+              _goRelativePage(-1);
+            } else if (ev.logicalKey == LogicalKeyboardKey.arrowRight && widget.items.length > 1) {
+              _goRelativePage(1);
+            } else if (ev.logicalKey == LogicalKeyboardKey.space) {
+              _toggleHudVisibility();
+            } else if (ev.logicalKey == LogicalKeyboardKey.digit0) {
+              _keyFor(_currentIndex).currentState?.resetZoom();
+            }
+          },
+          child: Material(
+            type: MaterialType.transparency,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // Full-bleed studio backdrop (`SizedBox.expand` + `StackFit.expand` guarantees
+                // 100% viewport coverage so underlying chat messages NEVER bleed through!).
+                Positioned.fill(
+                  child: RepaintBoundary(
+                    child: ListenableBuilder(
+                      listenable: _dragSpring,
+                      child: AnimatedSwitcher(
+                        duration: GrassBagMotion.duration(
+                          context,
+                          const Duration(milliseconds: 200),
+                        ),
+                        layoutBuilder: (currentChild, previousChildren) => Stack(
+                          fit: StackFit.expand,
+                          children: <Widget>[
+                            ...previousChildren,
+                            if (currentChild != null) currentChild,
+                          ],
+                        ),
+                        child: switch (_surface) {
+                          GrassBagImagePreviewSurface.dark => const SizedBox.expand(
+                              key: ValueKey('lb-surf-dark'),
+                              child: ColoredBox(color: Color(0xFC080B11)),
+                            ),
+                          GrassBagImagePreviewSurface.light => const SizedBox.expand(
+                              key: ValueKey('lb-surf-light'),
+                              child: ColoredBox(color: Color(0xFCF4F6FA)),
+                            ),
+                          GrassBagImagePreviewSurface.darkGrid => const SizedBox.expand(
+                              key: ValueKey('lb-surf-dark-grid'),
+                              child: CustomPaint(
+                                painter: _CheckerboardBackdropPainter(isDark: true),
+                              ),
+                            ),
+                          GrassBagImagePreviewSurface.lightGrid => const SizedBox.expand(
+                              key: ValueKey('lb-surf-light-grid'),
+                              child: CustomPaint(
+                                painter: _CheckerboardBackdropPainter(isDark: false),
+                              ),
+                            ),
+                        },
                       ),
-                      child: switch (_surface) {
-                        _LightboxSurface.dark => const ColoredBox(
-                            key: ValueKey('lb-surf-dark'),
-                            color: Color(0xFA05080E),
-                          ),
-                        _LightboxSurface.light => const ColoredBox(
-                            key: ValueKey('lb-surf-light'),
-                            color: Color(0xF6F4F6FA),
-                          ),
-                        _LightboxSurface.checkerboard => const CustomPaint(
-                            key: ValueKey('lb-surf-check'),
-                            painter: _CheckerboardBackdropPainter(),
-                          ),
+                      builder: (_, child) {
+                        final p = (_dragSpring.value.abs() / 320.0).clamp(0.0, 1.0);
+                        final alpha = (1.0 - p * 0.78).clamp(0.16, 1.0);
+                        return GrassBagControlledOpacity(opacity: alpha, child: child);
                       },
                     ),
-                    builder: (_, child) {
-                      final p = (_dragSpring.value.abs() / 320.0).clamp(0.0, 1.0);
-                      final alpha = (1.0 - p * 0.78).clamp(0.16, 1.0);
-                      return GrassBagControlledOpacity(opacity: alpha, child: child);
-                    },
                   ),
                 ),
-              ),
-              // Swipeable multi-image photo stage: permanently attached drag callbacks (no recognizer
-              // churn mid-pinch!) and isolated 120Hz ListenableBuilder transform!
-              Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
-                  onVerticalDragUpdate: _onVerticalDragUpdate,
-                  onVerticalDragEnd: _onVerticalDragEnd,
-                  onVerticalDragCancel: _onVerticalDragCancel,
-                  child: ListenableBuilder(
-                    listenable: Listenable.merge([_dragSpring, _dragXSpring]),
-                    child: photoPager,
-                    builder: (_, child) {
-                      final y = _dragSpring.value;
-                      final x = _dragXSpring.value;
-                      final p = (y.abs() / 320.0).clamp(0.0, 1.0);
-                      final s = (1.0 - p * 0.14).clamp(0.84, 1.0);
-                      return Transform.translate(
-                        offset: Offset(x, y),
-                        child: Transform.scale(scale: s, child: child),
-                      );
+                // Swipeable multi-image photo stage: detaches outer vertical-drag dismiss whenever
+                // zoomed (`scale > 1.03`) OR multi-touch pinching (`>= 2` pointers) so 360° zoomed
+                // panning and 2-finger pinch-zoom NEVER lose the GestureArena!
+                Positioned.fill(
+                  child: Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: (e) {
+                      _activePointerIds.add(e.pointer);
+                      if (_pointerCountNotifier.value != _activePointerIds.length) {
+                        _pointerCountNotifier.value = _activePointerIds.length;
+                      }
+                      if (_activePointerIds.length >= 2 &&
+                          (_dragSpring.value.abs() > 0.1 || _dragXSpring.value.abs() > 0.1)) {
+                        _onVerticalDragCancel();
+                      }
                     },
+                    onPointerUp: (e) {
+                      _activePointerIds.remove(e.pointer);
+                      if (_pointerCountNotifier.value != _activePointerIds.length) {
+                        _pointerCountNotifier.value = _activePointerIds.length;
+                      }
+                    },
+                    onPointerCancel: (e) {
+                      _activePointerIds.remove(e.pointer);
+                      if (_pointerCountNotifier.value != _activePointerIds.length) {
+                        _pointerCountNotifier.value = _activePointerIds.length;
+                      }
+                    },
+                    child: ListenableBuilder(
+                      listenable: Listenable.merge([_scaleNotifier, _pointerCountNotifier]),
+                      child: ListenableBuilder(
+                        listenable: Listenable.merge([_dragSpring, _dragXSpring]),
+                        child: photoPager,
+                        builder: (_, child) {
+                          final y = _dragSpring.value;
+                          final x = _dragXSpring.value;
+                          final p = (y.abs() / 320.0).clamp(0.0, 1.0);
+                          final s = (1.0 - p * 0.14).clamp(0.84, 1.0);
+                          return Transform.translate(
+                            offset: Offset(x, y),
+                            child: Transform.scale(scale: s, child: child),
+                          );
+                        },
+                      ),
+                      builder: (_, stageChild) {
+                        final allowDismissDrag =
+                            _scaleNotifier.value <= 1.03 && _pointerCountNotifier.value <= 1;
+                        return GestureDetector(
+                          behavior: HitTestBehavior.translucent,
+                          onVerticalDragUpdate: allowDismissDrag ? _onVerticalDragUpdate : null,
+                          onVerticalDragEnd: allowDismissDrag ? _onVerticalDragEnd : null,
+                          onVerticalDragCancel: allowDismissDrag ? _onVerticalDragCancel : null,
+                          child: stageChild,
+                        );
+                      },
+                    ),
                   ),
                 ),
-              ),
               // Desktop / wide-screen gallery navigation arrows (genuine Liquid Glass via
               // GrassBagMaterializeTransition — zero OpacityLayer wrapping BackdropFilter!)
               if (isWide && widget.items.length > 1) ...[
@@ -8994,6 +9274,7 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                                   ],
                                   SingleChildScrollView(
                                     scrollDirection: Axis.horizontal,
+                                    clipBehavior: Clip.none,
                                     physics: const BouncingScrollPhysics(),
                                     child: Row(
                                       mainAxisSize: MainAxisSize.min,
@@ -9015,12 +9296,12 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                                                 )
                                               : const SizedBox.shrink(),
                                         ),
-                                        _LightboxHudPill(
-                                          icon: _surfaceIcon(_surface),
-                                          label: _surfaceLabel(_surface),
+                                        _LightboxSurfaceSelectorPill(
+                                          selected: _surface,
+                                          tier: ambientGlassTier,
                                           fg: hudFg,
                                           bg: hudPillBg,
-                                          onTap: _cycleSurface,
+                                          onSelect: _selectSurface,
                                         ),
                                         if (item.url != null && item.url!.isNotEmpty) ...[
                                           const SizedBox(width: 8),
@@ -9029,7 +9310,7 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                                                 ? CupertinoIcons.checkmark
                                                 : CupertinoIcons.link,
                                             label: _copiedUrl ? '已复制' : '复制链接',
-                                            fg: _copiedUrl ? const Color(0xFF34D399) : hudFg,
+                                            fg: _copiedUrl ? surfaceTokens.ok : hudFg,
                                             bg: hudPillBg,
                                             onTap: _copyUrl,
                                           ),
@@ -9049,7 +9330,7 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                                               ? CupertinoIcons.checkmark_alt
                                               : CupertinoIcons.arrow_down_to_line,
                                           label: _savedFlash ? '已保存' : '保存',
-                                          fg: _savedFlash ? const Color(0xFF34D399) : hudFg,
+                                          fg: _savedFlash ? surfaceTokens.ok : hudFg,
                                           bg: hudPillBg,
                                           busy: _busyAction,
                                           onTap: _saveImage,
@@ -9071,8 +9352,136 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
           ),
         ),
       ),
+      ),
     );
   }
+}
+
+class _LightboxSurfaceSelectorPill extends StatelessWidget {
+  const _LightboxSurfaceSelectorPill({
+    required this.selected,
+    required this.tier,
+    required this.fg,
+    required this.bg,
+    required this.onSelect,
+  });
+
+  final GrassBagImagePreviewSurface selected;
+  final GrassBagGlassTier tier;
+  final Color fg;
+  final Color? bg;
+  final ValueChanged<GrassBagImagePreviewSurface> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    return GrassBagGlass(
+      tier: tier,
+      borderRadius: 999,
+      height: 38,
+      tintColor: bg,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final opt in GrassBagImagePreviewSurface.values)
+            Semantics(
+              button: true,
+              selected: selected == opt,
+              label: '${opt.shortLabel}背景',
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => onSelect(opt),
+                child: AnimatedContainer(
+                  key: ValueKey('lightbox-surf-opt-${opt.name}'),
+                  duration: const Duration(milliseconds: 160),
+                  curve: Curves.easeOutCubic,
+                  height: 30,
+                  padding: const EdgeInsets.symmetric(horizontal: 8.5),
+                  decoration: ShapeDecoration(
+                    color: selected == opt
+                        ? (t.isDark
+                            ? Colors.white.withValues(alpha: 0.18)
+                            : Colors.black.withValues(alpha: 0.09))
+                        : Colors.transparent,
+                    shape: const StadiumBorder(),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _SurfaceMiniSwatch(surface: opt, isSelected: selected == opt),
+                      const SizedBox(width: 4.5),
+                      Text(
+                        opt.shortLabel,
+                        style: TextStyle(
+                          color: selected == opt ? fg : fg.withValues(alpha: 0.74),
+                          fontSize: 11.8,
+                          fontWeight: selected == opt ? FontWeight.w700 : FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SurfaceMiniSwatch extends StatelessWidget {
+  const _SurfaceMiniSwatch({required this.surface, required this.isSelected});
+
+  final GrassBagImagePreviewSurface surface;
+  final bool isSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final borderColor = surface.isLight
+        ? Colors.black.withValues(alpha: isSelected ? 0.30 : 0.18)
+        : Colors.white.withValues(alpha: isSelected ? 0.44 : 0.26);
+    return Container(
+      width: 12,
+      height: 12,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: switch (surface) {
+          GrassBagImagePreviewSurface.dark => const Color(0xFF0A0E15),
+          GrassBagImagePreviewSurface.light => const Color(0xFFF5F7FB),
+          GrassBagImagePreviewSurface.darkGrid => const Color(0xFF1A202C),
+          GrassBagImagePreviewSurface.lightGrid => const Color(0xFFE7ECF4),
+        },
+        border: Border.all(color: borderColor, width: 1.0),
+      ),
+      child: (surface == GrassBagImagePreviewSurface.darkGrid ||
+              surface == GrassBagImagePreviewSurface.lightGrid)
+          ? ClipOval(
+              child: CustomPaint(
+                painter: _MiniGridDotPainter(isDark: surface == GrassBagImagePreviewSurface.darkGrid),
+              ),
+            )
+          : null,
+    );
+  }
+}
+
+class _MiniGridDotPainter extends CustomPainter {
+  const _MiniGridDotPainter({required this.isDark});
+
+  final bool isDark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final halfW = size.width / 2;
+    final halfH = size.height / 2;
+    final alt = Paint()..color = isDark ? const Color(0xFF333E52) : const Color(0xFFC5CEDD);
+    canvas.drawRect(Rect.fromLTWH(0, 0, halfW, halfH), alt);
+    canvas.drawRect(Rect.fromLTWH(halfW, halfH, halfW, halfH), alt);
+  }
+
+  @override
+  bool shouldRepaint(covariant _MiniGridDotPainter old) => old.isDark != isDark;
 }
 
 class _LightboxHudPill extends StatelessWidget {
@@ -9080,7 +9489,7 @@ class _LightboxHudPill extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.fg,
-    required this.bg,
+    this.bg,
     required this.onTap,
     this.busy = false,
   });
@@ -9088,7 +9497,7 @@ class _LightboxHudPill extends StatelessWidget {
   final IconData icon;
   final String label;
   final Color fg;
-  final Color bg;
+  final Color? bg;
   final VoidCallback onTap;
   final bool busy;
 
@@ -9295,6 +9704,7 @@ class _LightboxPhotoPageState extends State<_LightboxPhotoPage>
           onDoubleTap: _toggleDoubleTapZoom,
           child: InteractiveViewer(
             transformationController: _transformCtrl,
+            clipBehavior: Clip.none,
             minScale: 0.75,
             maxScale: 5.0,
             onInteractionStart: (_) {

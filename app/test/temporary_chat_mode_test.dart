@@ -21,6 +21,8 @@ class _MockEphemeralHost {
   final List<String> deletedEphemeralIds = [];
   final List<String> deletedNormalIds = [];
   final List<Map<String, dynamic>> uploadedFiles = [];
+  final List<String> readFileScopes = [];
+  final List<Map<String, dynamic>> settingsWrites = [];
   int _ephemCounter = 0;
 
   Future<void> start() async {
@@ -233,6 +235,35 @@ class _MockEphemeralHost {
         await resJson({
           'v': 1,
           'result': {'accepted': true},
+        });
+        return;
+      }
+
+      if (req.method == 'PATCH' && path.startsWith('/gbridge/v1/settings')) {
+        final raw = await utf8.decoder.bind(req).join();
+        settingsWrites.add(jsonDecode(raw) as Map<String, dynamic>);
+        await resJson({'v': 1, 'ok': true});
+        return;
+      }
+
+      if (req.method == 'PUT' && path.endsWith('/permission')) {
+        await resJson({'v': 1, 'ok': true});
+        return;
+      }
+
+      if (req.method == 'GET' && path.contains('/workspaces/') && path.endsWith('/files/read')) {
+        final segs = req.uri.pathSegments;
+        final wsIdx = segs.indexOf('workspaces');
+        final scopeId = wsIdx >= 0 && wsIdx + 1 < segs.length ? segs[wsIdx + 1] : '';
+        readFileScopes.add(scopeId);
+        await resJson({
+          'v': 1,
+          'file': {
+            'path': req.uri.queryParameters['path'] ?? 'scratch.md',
+            'text': 'from-scope:$scopeId',
+            'lines': 1,
+            'eof': true,
+          },
         });
         return;
       }
@@ -525,5 +556,53 @@ void main() {
 
     // Let the auto-dismissing toast timer complete before testWidgets checks pending timers.
     await tester.pump(const Duration(seconds: 4));
+  });
+
+  test('Temporary Chat isolates file preview scope, @ references, and zero-persistence permission/model toggles', () async {
+    final mockHost = _MockEphemeralHost();
+    await mockHost.start();
+    addTearDown(mockHost.stop);
+
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final ctrl = container.read(appProvider.notifier);
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+
+    final addedHost = ctrl.addRemoteHost(
+      'http://127.0.0.1:${mockHost.port}/?token=test-tok',
+      name: 'MacStudio',
+      autoProbe: false,
+      silent: true,
+    )!;
+    await ctrl.switchHost(addedHost.id, awaitConnect: true);
+    await waitUntil(() => container.read(appProvider).sessions.any((s) => s.id == 'sess-saved-1'));
+
+    // Enter Temporary Chat BEFORE Turn 1:
+    // - File reads must NOT leak files from the regular persistent workspace (`/Users/test/grassbag`)
+    // - `@` references must NOT leak regular workspace files or persistent session history
+    // - Permission & model switches must NOT write to persistent `settings.yml`
+    ctrl.startTemporaryChat(announce: false);
+    expect(container.read(appProvider).isTemporaryChat, isTrue);
+
+    final preTurnFile = await ctrl.readWorkspaceFileContent('secret.txt');
+    expect(preTurnFile, '未选择工作区');
+    expect(mockHost.readFileScopes, isEmpty);
+
+    final preTurnRefs = await ctrl.fetchSessionReferences('');
+    expect(preTurnRefs, isEmpty);
+
+    await ctrl.setPermission('auto');
+    expect(container.read(appProvider).activePermissionId, 'auto');
+    await ctrl.setModel('DeepSeek V3', 'V3', provider: 'deepseek', modelId: 'deepseek-chat', silent: true);
+    expect(mockHost.settingsWrites, isEmpty);
+
+    // Send Turn 1 in Temporary Chat -> file preview resolves strictly against `ephem-live-1`!
+    final sent = await ctrl.sendPrompt('在沙箱生成一个文件');
+    expect(sent, isTrue);
+    expect(container.read(appProvider).activeSessionId, 'ephem-live-1');
+
+    final ephemFile = await ctrl.readWorkspaceFileContent('scratch.md');
+    expect(ephemFile, 'from-scope:ephem-live-1');
+    expect(mockHost.readFileScopes, ['ephem-live-1']);
   });
 }

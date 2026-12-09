@@ -103,12 +103,12 @@ class _JobsPageState extends ConsumerState<JobsPage> {
     }
   }
 
-  void _openLaunchSheet(BuildContext context) {
+  void _openLaunchSheet(BuildContext context, {String? initialCommand}) {
     if (!ref.read(appProvider).isDshConnected) {
       ref.read(appProvider.notifier).showToast('当前未连接主机，无法启动后台命令', tone: ToastTone.warn);
       return;
     }
-    var hasDraft = false;
+    var hasDraft = (initialCommand?.trim().isNotEmpty ?? false);
     showGrassBagSheet<void>(
       context,
       title: '启动后台命令',
@@ -124,6 +124,7 @@ class _JobsPageState extends ConsumerState<JobsPage> {
         );
       },
       bodyBuilder: (sheetCtx) => _LaunchJobSheetBody(
+        initialCommand: initialCommand,
         onDraftChanged: (dirty) => hasDraft = dirty,
       ),
     );
@@ -281,7 +282,30 @@ class _JobsPageState extends ConsumerState<JobsPage> {
                                 SliverToBoxAdapter(
                                   child: Padding(
                                     padding: const EdgeInsets.only(top: 4, bottom: 8),
-                                    child: _SectionLabel('已完成 / 已终止 (${finished.length})'),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: _SectionLabel('已完成 / 已终止 (${finished.length})'),
+                                        ),
+                                        GrassBagSpringTap(
+                                          pressedScale: 0.94,
+                                          enablePointerGlow: false,
+                                          haptic: true,
+                                          onTap: ctrl.clearFinishedJobs,
+                                          child: Padding(
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                            child: Text(
+                                              '清理已结束',
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w600,
+                                                color: t.primary,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                 ),
                                 SliverList.builder(
@@ -298,6 +322,16 @@ class _JobsPageState extends ConsumerState<JobsPage> {
                                           if (!_expandedIds.add(job.id)) _expandedIds.remove(job.id);
                                         }),
                                         onKill: null,
+                                        onRerun: (liveJob) async {
+                                          if (!state.isDshConnected) {
+                                            ctrl.showToast('当前未连接主机，无法重新运行命令', tone: ToastTone.warn);
+                                            return;
+                                          }
+                                          final err = await ctrl.launchQuickJob(liveJob.command);
+                                          if (err != null && context.mounted) {
+                                            _openLaunchSheet(context, initialCommand: liveJob.command);
+                                          }
+                                        },
                                       ),
                                     );
                                   },
@@ -314,45 +348,18 @@ class _JobsPageState extends ConsumerState<JobsPage> {
                                 )
                               else if (state.jobs.isEmpty)
                                 SliverToBoxAdapter(
-                                  child: GrassBagCard(
-                                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
-                                    child: Column(
-                                      children: [
-                                        Icon(CupertinoIcons.bolt_horizontal_circle, size: 32, color: t.text3),
-                                        const SizedBox(height: 10),
-                                        Text('暂无后台任务', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text2)),
-                                        const SizedBox(height: 4),
-                                        Text(
-                                          '适合持续监听日志、运行开发服务器或长耗时测试任务',
-                                          textAlign: TextAlign.center,
-                                          style: TextStyle(fontSize: 12, color: t.text3),
-                                        ),
-                                        const SizedBox(height: 14),
-                                        Wrap(
-                                          spacing: 10,
-                                          runSpacing: 8,
-                                          alignment: WrapAlignment.center,
-                                          children: [
-                                            GrassBagPrimaryGlassButton(
-                                              label: '启动一条后台命令',
-                                              icon: CupertinoIcons.play_fill,
-                                              tier: state.glassTier,
-                                              insideGlass: true,
-                                              height: 38,
-                                              onTap: () => _openLaunchSheet(context),
-                                            ),
-                                            GrassBagSecondaryGlassButton(
-                                              label: '刷新任务',
-                                              icon: CupertinoIcons.refresh,
-                                              tier: state.glassTier,
-                                              insideGlass: true,
-                                              height: 38,
-                                              onTap: () => unawaited(ctrl.refreshJobs()),
-                                            ),
-                                          ],
-                                        ),
-                                      ],
-                                    ),
+                                  child: GrassBagEmptyStateCard(
+                                    icon: CupertinoIcons.bolt_horizontal_circle,
+                                    title: '暂无后台任务',
+                                    subtitle: '适合持续监听日志、运行开发服务器或长耗时测试任务',
+                                    actionLabel: '启动一条后台命令',
+                                    actionIcon: CupertinoIcons.play_fill,
+                                    primaryAction: true,
+                                    onAction: () => _openLaunchSheet(context),
+                                    secondaryActionLabel: '刷新任务',
+                                    secondaryActionIcon: CupertinoIcons.refresh,
+                                    onSecondaryAction: () => unawaited(ctrl.refreshJobs()),
+                                    tier: state.glassTier,
                                   ),
                                 ),
                             ],
@@ -413,10 +420,15 @@ class _SectionLabel extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     return Padding(
-      padding: const EdgeInsets.only(left: 8),
+      padding: const EdgeInsets.only(left: 12),
       child: Text(
         text,
-        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text3),
+        style: TextStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w600,
+          letterSpacing: 0.1,
+          color: t.text3,
+        ),
       ),
     );
   }
@@ -429,12 +441,14 @@ class _IsolatedJobCard extends ConsumerWidget {
     required this.expanded,
     required this.onToggle,
     required this.onKill,
+    this.onRerun,
   });
 
   final String jobId;
   final bool expanded;
   final VoidCallback onToggle;
   final Future<void> Function(BackgroundJobRecord job)? onKill;
+  final Future<void> Function(BackgroundJobRecord job)? onRerun;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -450,6 +464,7 @@ class _IsolatedJobCard extends ConsumerWidget {
         expanded: expanded,
         onToggle: onToggle,
         onKill: onKill == null ? null : () => onKill!(job),
+        onRerun: onRerun == null ? null : () => onRerun!(job),
       ),
     );
   }
@@ -461,12 +476,14 @@ class _JobCard extends StatelessWidget {
     required this.expanded,
     required this.onToggle,
     required this.onKill,
+    this.onRerun,
   });
 
   final BackgroundJobRecord job;
   final bool expanded;
   final VoidCallback onToggle;
   final VoidCallback? onKill;
+  final VoidCallback? onRerun;
 
   @override
   Widget build(BuildContext context) {
@@ -648,6 +665,30 @@ class _JobCard extends StatelessWidget {
                         const SizedBox(width: 4),
                         Text(
                           '复制日志',
+                          style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: t.primary),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              if (onRerun != null)
+                GrassBagSpringTap(
+                  onTap: onRerun!,
+                  enablePointerGlow: false,
+                  haptic: true,
+                  child: GrassBagFresnelGlassSurface(
+                    isPill: true,
+                    innerWell: true,
+                    interactive: true,
+                    tintColor: t.primarySoft,
+                    padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 5),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(CupertinoIcons.arrow_clockwise, size: 11.5, color: t.primary),
+                        const SizedBox(width: 4),
+                        Text(
+                          '重新运行',
                           style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: t.primary),
                         ),
                       ],
@@ -893,7 +934,8 @@ class _JobLogConsoleState extends State<_JobLogConsole> {
 }
 
 class _LaunchJobSheetBody extends ConsumerStatefulWidget {
-  const _LaunchJobSheetBody({this.onDraftChanged});
+  const _LaunchJobSheetBody({this.initialCommand, this.onDraftChanged});
+  final String? initialCommand;
   final ValueChanged<bool>? onDraftChanged;
 
   @override
@@ -908,7 +950,8 @@ class _LaunchJobSheetBodyState extends ConsumerState<_LaunchJobSheetBody> {
     ('跟踪服务日志', 'tail -f logs/server.log'),
   ];
 
-  final _cmdCtrl = TextEditingController();
+  late final TextEditingController _cmdCtrl =
+      TextEditingController(text: widget.initialCommand ?? '');
   String? _err;
   bool _submitting = false;
 

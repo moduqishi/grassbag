@@ -127,8 +127,7 @@ class ChatEmptyState extends ConsumerWidget {
         state.isDshConnected &&
         state.connectionPhase == ConnectionPhase.connected &&
         !state.hydratingDomains &&
-        !state.hasAvailableModels &&
-        state.routableProvidersCount == 0;
+        !state.hasAvailableModels;
 
     final isDesktopHost = state.isActiveHostDesktop;
     final isConnectingOrHydrating = isHostTransientConnecting || state.hydratingDomains;
@@ -171,28 +170,46 @@ class ChatEmptyState extends ConsumerWidget {
             (
               CupertinoIcons.folder_fill,
               '看看工作区',
-              '查看目录结构与改动',
+              state.activeWorkspace.isNotEmpty ? '查看目录结构与改动' : '浏览当前目录与文件',
               t.ok,
               '帮我查看当前工作区的目录结构与最近文件改动概览',
               false,
             ),
-            (
-              CupertinoIcons.chevron_left_slash_chevron_right,
-              '跑一遍测试',
-              '定位并修复失败项',
-              t.dusk,
-              '运行当前项目的测试或静态检查，定位问题并给出修复方案',
-              false,
-            ),
+            state.activeWorkspace.isNotEmpty
+                ? (
+                    CupertinoIcons.chevron_left_slash_chevron_right,
+                    '跑一遍测试',
+                    '定位并修复失败项',
+                    t.dusk,
+                    '运行当前项目的测试或静态检查，定位问题并给出修复方案',
+                    false,
+                  )
+                : (
+                    CupertinoIcons.lightbulb_fill,
+                    '快速解答疑问',
+                    '代码、架构与日常提问',
+                    t.dusk,
+                    '帮我清晰解答以下技术或日常问题，并给出可直接使用的示例：\n',
+                    true,
+                  ),
             if (isDesktopHost || !isAndroidNative)
-              (
-                CupertinoIcons.arrow_branch,
-                '梳理 Git 改动',
-                '总结未提交变更风险',
-                t.warn,
-                '检查当前工作区的 git 状态与最近提交，总结核心变更与潜在风险',
-                false,
-              )
+              state.activeWorkspace.isNotEmpty
+                  ? (
+                      CupertinoIcons.arrow_branch,
+                      '梳理 Git 改动',
+                      '总结未提交变更风险',
+                      t.warn,
+                      '检查当前工作区的 git 状态与最近提交，总结核心变更与潜在风险',
+                      false,
+                    )
+                  : (
+                      CupertinoIcons.exclamationmark_triangle_fill,
+                      '排查报错日志',
+                      '粘贴异常快速定位根因',
+                      t.warn,
+                      '帮我分析下面这段报错信息或异常现象的根本原因，并给出修复步骤：\n',
+                      true,
+                    )
             else
               (
                 CupertinoIcons.tray_full_fill,
@@ -207,7 +224,7 @@ class ChatEmptyState extends ConsumerWidget {
                 CupertinoIcons.device_phone_portrait,
                 '操控手机',
                 '填入指令按需修改',
-                t.isDark ? const Color(0xFF56B0EE) : const Color(0xFF1F5F87),
+                t.primary,
                 '帮我打开系统设置，查看当前网络与电量状态后返回 GrassBag',
                 true,
               )
@@ -277,7 +294,7 @@ class ChatEmptyState extends ConsumerWidget {
                     decoration: BoxDecoration(
                       color: t.dusk,
                       shape: BoxShape.circle,
-                      border: Border.all(color: t.bgSolid, width: 1.8),
+                      border: Border.all(color: t.bgTop, width: 1.8),
                     ),
                     alignment: Alignment.center,
                     child: const Icon(
@@ -447,15 +464,10 @@ class ChatEmptyState extends ConsumerWidget {
         // Eliminates awkward 2-row orphan chip wrapping on 360–390dp phones while staying dead-centered!
         FittedBox(
           fit: BoxFit.scaleDown,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 3),
-            decoration: BoxDecoration(
-              color: t.isDark
-                  ? Colors.white.withValues(alpha: 0.045)
-                  : Colors.black.withValues(alpha: 0.028),
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: t.sep, width: 0.6),
-            ),
+          child: GrassBagFresnelGlassSurface(
+            isPill: true,
+            innerWell: true,
+            padding: const EdgeInsets.all(3),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -466,8 +478,8 @@ class ChatEmptyState extends ConsumerWidget {
                 ),
                 Container(
                   width: 0.6,
-                  height: 13,
-                  margin: const EdgeInsets.symmetric(horizontal: 2),
+                  height: 14,
+                  margin: const EdgeInsets.symmetric(horizontal: 5),
                   color: t.sep,
                 ),
                 _SetupItem(
@@ -480,8 +492,8 @@ class ChatEmptyState extends ConsumerWidget {
                 ),
                 Container(
                   width: 0.6,
-                  height: 13,
-                  margin: const EdgeInsets.symmetric(horizontal: 2),
+                  height: 14,
+                  margin: const EdgeInsets.symmetric(horizontal: 5),
                   color: t.sep,
                 ),
                 _SetupItem(
@@ -587,7 +599,7 @@ class ChatEmptyState extends ConsumerWidget {
             ] else if (showLocalDesktopErrorBanner) ...[
               const SizedBox(height: 14),
               GrassBagCard(
-                borderRadius: 20,
+                borderRadius: 22,
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                 child: Row(
                   children: [
@@ -662,7 +674,9 @@ class ChatEmptyState extends ConsumerWidget {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '一键登录 DeepSeek 账号，或添加常用 API Key / 中转站即可开始对话',
+                                state.routableProvidersCount > 0
+                                    ? '已配置模型渠道，但当前未启用可用模型，请前往模型设置检查或开启'
+                                    : '一键登录 DeepSeek 账号，或添加常用 API Key / 中转站即可开始对话',
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
@@ -710,12 +724,11 @@ class ChatEmptyState extends ConsumerWidget {
                 ],
               ),
             ),
-            // Hide dead-end starter cards & tips whenever a blocking setup/connection banner
-            // is displayed so onboarding stays calm, centered, and completely above the fold!
+            // Hide dead-end starter cards & tips whenever a blocking connection banner
+            // is displayed; when connected without models, keep starter cards visible below the setup card.
             if (showLocalContainerBanner ||
                 showRemoteStatusBanner ||
-                showLocalDesktopErrorBanner ||
-                showNoModelOnboarding)
+                showLocalDesktopErrorBanner)
               _MeasureBoxHeight(
                 onHeightChanged: onDeckHeightChanged,
                 child: const SizedBox.shrink(),
@@ -735,18 +748,11 @@ class ChatEmptyState extends ConsumerWidget {
                         pressedScale: 0.97,
                         enablePointerGlow: false,
                         haptic: true,
-                        child: Container(
+                        child: GrassBagFresnelGlassSurface(
+                          isPill: true,
+                          innerWell: true,
+                          interactive: true,
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6.5),
-                          decoration: BoxDecoration(
-                            color: t.isDark
-                                ? Colors.white.withValues(alpha: 0.036)
-                                : Colors.black.withValues(alpha: 0.022),
-                            borderRadius: BorderRadius.circular(999),
-                            border: Border.all(
-                              color: t.sep.withValues(alpha: 0.72),
-                              width: 0.5,
-                            ),
-                          ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
@@ -1179,7 +1185,7 @@ class _RemoteEmptyStatusBanner extends StatelessWidget {
         : (isTls ? '检测到自签名 HTTPS 证书，信任后可立即恢复连接' : '可点击重试连接，或查看桌面端免命令引导 / 切换主机');
     final primaryLabel = needsAuth ? '去授权' : (isTls ? '信任证书' : '重试连接');
     return GrassBagCard(
-      borderRadius: 20,
+      borderRadius: 22,
       padding: const EdgeInsets.all(14),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1319,7 +1325,7 @@ class _LocalRuntimeBanner extends StatelessWidget {
                     : '点击右侧按钮即可启动本机 DSH 引擎')));
 
     return GrassBagCard(
-      borderRadius: 20,
+      borderRadius: 22,
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1459,15 +1465,18 @@ class _SetupItem extends StatelessWidget {
         Icon(icon, size: 13.0, color: fgColor),
         const SizedBox(width: 4.5),
         Flexible(
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 12.0,
-              fontWeight: (warnTone || activeTone) ? FontWeight.w600 : FontWeight.w500,
-              letterSpacing: -0.1,
-              color: fgColor,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 116),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12.0,
+                fontWeight: (warnTone || activeTone) ? FontWeight.w600 : FontWeight.w500,
+                letterSpacing: -0.1,
+                color: fgColor,
+              ),
             ),
           ),
         ),
@@ -1486,23 +1495,18 @@ class _SetupItem extends StatelessWidget {
       pressedScale: 0.94,
       enablePointerGlow: false,
       haptic: true,
+      minHitHeight: 40,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: 28),
+        constraints: const BoxConstraints(minHeight: 34),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 5),
-          decoration: BoxDecoration(
+          padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 6.0),
+          decoration: ShapeDecoration(
             color: warnTone
                 ? t.warnSoft
                 : (activeTone
-                    ? t.dusk.withValues(alpha: t.isDark ? 0.20 : 0.13)
+                    ? t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.13)
                     : Colors.transparent),
-            borderRadius: BorderRadius.circular(999),
-            border: activeTone
-                ? Border.all(
-                    color: t.dusk.withValues(alpha: t.isDark ? 0.34 : 0.26),
-                    width: 0.6,
-                  )
-                : null,
+            shape: const StadiumBorder(),
           ),
           child: row,
         ),

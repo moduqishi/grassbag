@@ -3007,10 +3007,13 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('1 / 2'), findsOneWidget);
         expect(find.text('first.png'), findsOneWidget);
-        expect(find.text('深色底'), findsOneWidget);
-        await tester.tap(find.text('深色底'));
+        expect(find.byKey(const ValueKey('lb-surf-dark')), findsOneWidget);
+        expect(tester.getSize(find.byKey(const ValueKey('lb-surf-dark'))).width, greaterThan(200));
+        await tester.tap(find.byKey(const ValueKey('lightbox-surf-opt-lightGrid')));
         await tester.pumpAndSettle();
-        expect(find.text('透明格'), findsOneWidget);
+        expect(find.byKey(const ValueKey('lb-surf-light-grid')), findsOneWidget);
+        expect(tester.getSize(find.byKey(const ValueKey('lb-surf-light-grid'))).height, greaterThan(200));
+        debugResetRememberedImagePreviewSurface();
         await tester.tap(find.byIcon(CupertinoIcons.xmark));
         await tester.pumpAndSettle();
 

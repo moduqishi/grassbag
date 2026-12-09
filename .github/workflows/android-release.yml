@@ -255,8 +255,11 @@ jobs:
           echo "require_release_signing=true" >> "$GITHUB_OUTPUT"
           echo "已解码 Release 签名密钥：${ANDROID_KEYSTORE_PATH}"
 
-      - name: Install dependencies & run full Dart/Flutter CI verification
+      - name: Install dependencies & run full JS/Dart/Flutter CI verification
         run: |
+          npm run test:release
+          (cd packages/dsh-gbridge && npm test)
+          node --test runtime/shims/*.test.mjs
           (cd packages/gbridge-client-dart && dart pub get && dart analyze && dart test)
           (cd "${FLUTTER_WORKDIR}" && flutter pub get && flutter analyze && flutter test)
           grep -nE "app\.getVersion" "${FLUTTER_WORKDIR}/lib/services/native_bridge.dart"

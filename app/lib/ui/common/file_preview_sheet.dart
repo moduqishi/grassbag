@@ -119,6 +119,8 @@ void showWorkspaceFilePreviewSheet(
   int? initialLine,
   int? highlightEndLine,
   String? inlineContent,
+  ValueChanged<String>? onApplyReference,
+  bool popOnApplyReference = false,
 }) {
   final parsed = parseFilePathAnchor(path);
   final clean = parsed.path.trim();
@@ -143,6 +145,8 @@ void showWorkspaceFilePreviewSheet(
     subtitle: '$clean$lineSuffix',
     initialLine: startLine,
     highlightEndLine: endLine,
+    onApplyReference: onApplyReference,
+    popOnApplyReference: popOnApplyReference,
   );
 }
 
@@ -243,6 +247,8 @@ void showUnifiedFilePreviewSheet(
   String? subtitle,
   int? initialLine,
   int? highlightEndLine,
+  ValueChanged<String>? onApplyReference,
+  bool popOnApplyReference = false,
 }) {
   final displayTitle = (title != null && title.trim().isNotEmpty) ? title.trim() : source.name;
   final icon = previewFileIcon(
@@ -262,6 +268,8 @@ void showUnifiedFilePreviewSheet(
       source: source,
       initialLine: initialLine,
       highlightEndLine: highlightEndLine,
+      onApplyReference: onApplyReference,
+      popOnApplyReference: popOnApplyReference,
     ),
   );
 }
@@ -277,11 +285,15 @@ class _UnifiedFilePreviewBody extends ConsumerStatefulWidget {
     required this.source,
     this.initialLine,
     this.highlightEndLine,
+    this.onApplyReference,
+    this.popOnApplyReference = false,
   });
 
   final FilePreviewSource source;
   final int? initialLine;
   final int? highlightEndLine;
+  final ValueChanged<String>? onApplyReference;
+  final bool popOnApplyReference;
 
   @override
   ConsumerState<_UnifiedFilePreviewBody> createState() => _UnifiedFilePreviewBodyState();
@@ -309,6 +321,9 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   int _nextOffset = 1;
   int? _totalLines;
   int? _byteSize;
+  int? _pickedLineStart;
+  int? _pickedLineEnd;
+  bool _lineRangeInitialized = false;
 
   String _resolvedPath = '';
   String _rawText = '';
@@ -1042,6 +1057,38 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
   }
 
+  bool _loadingRemainingForSearch = false;
+
+  Future<void> _loadRemainingForSearch() async {
+    if (_loadingRemainingForSearch || _eof || _resolvedPath.isEmpty) return;
+    _loadingRemainingForSearch = true;
+    try {
+      var pages = 0;
+      while (mounted && !_eof && pages < 10 && _rawText.length <= 512 * 1024) {
+        pages++;
+        await _loadMore();
+        if (_loadMoreError != null) break;
+      }
+      if (mounted && _showSearch && _searchQuery.trim().isNotEmpty) {
+        setState(_recomputeSearchMatches);
+      }
+    } finally {
+      _loadingRemainingForSearch = false;
+    }
+  }
+
+  WorkspaceDiffRecord? _matchingWorkspaceDiff() {
+    final target = _resolvedPath.trim();
+    if (target.isEmpty) return null;
+    final diffs = ref.read(appProvider).workspaceDiffs;
+    for (final d in diffs) {
+      if (d.path == target || target.endsWith('/${d.path}') || d.path.endsWith('/$target')) {
+        return d;
+      }
+    }
+    return null;
+  }
+
   Future<void> _loadMore() async {
     if (_loadingMore || _eof || _resolvedPath.isEmpty) return;
     setState(() {
@@ -1148,6 +1195,12 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   }
 
   List<String> get _activeCodeLines {
+    if (_viewMode == _RichViewMode.diff) {
+      final diffRec = _matchingWorkspaceDiff();
+      if (diffRec != null && diffRec.unifiedDiff.trim().isNotEmpty) {
+        return diffRec.unifiedDiff.trim().split('\n');
+      }
+    }
     if (_fileKind == PreviewFileKind.json &&
         _viewMode == _RichViewMode.rich &&
         _prettyJsonLines != null) {
@@ -1291,14 +1344,64 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     });
   }
 
+  void _handleGutterLineTap(int lineNum) {
+    if (_resolvedPath.isEmpty || lineNum <= 0) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      if (_pickedLineStart == null) {
+        _pickedLineStart = lineNum;
+        _pickedLineEnd = lineNum;
+      } else if (_pickedLineStart == _pickedLineEnd) {
+        if (_pickedLineStart == lineNum) {
+          _pickedLineStart = null;
+          _pickedLineEnd = null;
+        } else {
+          final lo = math.min(_pickedLineStart!, lineNum);
+          final hi = math.max(_pickedLineStart!, lineNum);
+          _pickedLineStart = lo;
+          _pickedLineEnd = hi;
+        }
+      } else {
+        _pickedLineStart = lineNum;
+        _pickedLineEnd = lineNum;
+      }
+    });
+  }
+
+  void _clearPickedLineRange() {
+    HapticFeedback.selectionClick();
+    setState(() {
+      _pickedLineStart = null;
+      _pickedLineEnd = null;
+    });
+  }
+
   void _insertPathReference() {
     final refPath = _resolvedPath.isNotEmpty ? _resolvedPath : widget.source.name;
     if (refPath.isEmpty) return;
-    // Keep preview sheet clean and unobstructed: do not pop the soft keyboard underneath!
-    ref.read(appProvider.notifier).insertComposerReference(
-          refPath,
-          requestFocus: false,
-        );
+    final startL = _pickedLineStart;
+    final endL = _pickedLineEnd;
+    final targetRef = startL != null
+        ? ((endL != null && endL > startL) ? '$refPath:L$startL-L$endL' : '$refPath:L$startL')
+        : refPath;
+    if (widget.onApplyReference != null) {
+      HapticFeedback.selectionClick();
+      widget.onApplyReference!(targetRef);
+      if (widget.popOnApplyReference && mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+        return;
+      }
+    } else {
+      // Keep preview sheet clean and unobstructed: do not pop the soft keyboard underneath!
+      ref.read(appProvider.notifier).insertComposerReference(
+            targetRef,
+            requestFocus: false,
+          );
+      if (widget.popOnApplyReference && mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+        return;
+      }
+    }
     _citeTimer?.cancel();
     setState(() => _citedFlash = true);
     _citeTimer = Timer(const Duration(milliseconds: 1600), () {
@@ -1716,13 +1819,10 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
               physics: const BouncingScrollPhysics(),
               child: Row(
                 children: [
-                  Container(
+                  GrassBagFresnelGlassSurface(
+                    isPill: true,
+                    innerWell: true,
                     padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-                    decoration: BoxDecoration(
-                      color: t.fill1,
-                      borderRadius: BorderRadius.circular(99),
-                      border: Border.all(color: t.sep, width: 0.6),
-                    ),
                     child: Text(
                       metaSummary,
                       style: TextStyle(
@@ -1846,7 +1946,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                       },
                     ),
                   ],
-                  if (showingCodeLines) ...[
+                  if (showingCodeLines || showingDiff) ...[
                     const SizedBox(width: 6),
                     _PreviewToolbarPill(
                       icon: CupertinoIcons.search,
@@ -1861,9 +1961,14 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                             _searchQuery = '';
                             _searchCtrl.clear();
                             _recomputeSearchMatches();
+                          } else {
+                            _recomputeSearchMatches();
                           }
                         });
                         if (_showSearch) {
+                          if (!_eof && !showingDiff) {
+                            unawaited(_loadRemainingForSearch());
+                          }
                           WidgetsBinding.instance.addPostFrameCallback((_) {
                             if (mounted) _searchFocus.requestFocus();
                           });
@@ -1898,7 +2003,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
 
         // ── Collapsible in-file search bar ────────────────────────────────────
         GrassBagSmoothDisclosure(
-          expanded: _showSearch && showingCodeLines,
+          expanded: _showSearch && (showingCodeLines || showingDiff),
           child: Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Row(
@@ -2146,21 +2251,87 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
           ),
         ),
 
+        // ── Interactive Line-Range Selection Bar ──────────────────────────────
+        GrassBagSmoothDisclosure(
+          expanded: showingCodeLines && _resolvedPath.isNotEmpty && _pickedLineStart != null,
+          child: _pickedLineStart == null
+              ? const SizedBox.shrink()
+              : Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: GrassBagFresnelGlassSurface(
+                    borderRadius: 12,
+                    innerWell: true,
+                    tintColor: t.primarySoft,
+                    padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
+                    child: Row(
+                      children: [
+                        Icon(CupertinoIcons.text_badge_checkmark, size: 13.5, color: t.primary),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            _pickedLineEnd != null && _pickedLineEnd! > _pickedLineStart!
+                                ? '已选第 $_pickedLineStart–$_pickedLineEnd 行（点击左侧行号可重新选范围）'
+                                : '已选第 $_pickedLineStart 行（再点另一行号可选区间）',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: t.primary,
+                            ),
+                          ),
+                        ),
+                        GrassBagSpringTap(
+                          key: const ValueKey('preview-clear-line-range-btn'),
+                          pressedScale: 0.9,
+                          enablePointerGlow: false,
+                          onTap: _clearPickedLineRange,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            child: Text(
+                              '清除选行',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.text2,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+        ),
+
         // ── Pinned Footer Actions (never auto-pops on copy!) ──────────────────
         const SizedBox(height: 10),
         Row(
           children: [
             if (_resolvedPath.isNotEmpty) ...[
-              GrassBagSecondaryGlassButton(
-                label: _citedFlash ? '已引用' : '引用',
-                icon: _citedFlash ? CupertinoIcons.checkmark : CupertinoIcons.at,
-                padding: const EdgeInsets.symmetric(horizontal: 11),
-                height: 38,
-                tier: tier,
-                insideGlass: true,
-                accentForeground: true,
-                onTap: _insertPathReference,
-              ),
+              () {
+                final startL = _pickedLineStart;
+                final endL = _pickedLineEnd;
+                final rangeTag = startL != null
+                    ? ((endL != null && endL > startL) ? 'L$startL-$endL' : 'L$startL')
+                    : '';
+                final citeLabel = _citedFlash
+                    ? '已引用'
+                    : (rangeTag.isNotEmpty
+                        ? (widget.onApplyReference != null ? '更新 $rangeTag' : '引用 $rangeTag')
+                        : (widget.onApplyReference != null ? '引用整份文件' : '引用'));
+                return GrassBagSecondaryGlassButton(
+                  key: const ValueKey('preview-cite-file-btn'),
+                  label: citeLabel,
+                  icon: _citedFlash ? CupertinoIcons.checkmark : CupertinoIcons.at,
+                  padding: const EdgeInsets.symmetric(horizontal: 11),
+                  height: 38,
+                  tier: tier,
+                  insideGlass: true,
+                  accentForeground: true,
+                  onTap: _insertPathReference,
+                );
+              }(),
               const SizedBox(width: 8),
             ],
             if (isImage) ...[
@@ -2504,9 +2675,16 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     }
 
     if (showingDiff && matchingDiff != null) {
+      final activeMatchLine = _matchLineIndices.isNotEmpty
+          ? _matchLineIndices[_activeMatchCursor.clamp(0, _matchLineIndices.length - 1)]
+          : -1;
       return _InlineDiffPreviewPane(
         record: matchingDiff,
         fontSize: _fontSize,
+        softWrap: _softWrap,
+        searchQuery: _searchQuery,
+        activeMatchLine: activeMatchLine,
+        scrollController: _vScrollCtrl,
         onQuoteSelectedText: _quoteRichSnippetToChat,
       );
     }
@@ -2579,8 +2757,18 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
             (_fileKind == PreviewFileKind.json || _fileKind == PreviewFileKind.xml) &&
                 _viewMode == _RichViewMode.rich;
         final effectiveBlockStates = usePrettyLines ? const <bool>[] : _blockCommentStates;
-        final targetStart = widget.initialLine;
-        final targetEnd = widget.highlightEndLine ?? targetStart;
+        if (!_lineRangeInitialized) {
+          _lineRangeInitialized = true;
+          if (widget.onApplyReference != null && widget.initialLine != null) {
+            _pickedLineStart = widget.initialLine;
+            _pickedLineEnd = widget.highlightEndLine ?? widget.initialLine;
+          }
+        }
+        final targetStart = _pickedLineStart ??
+            (widget.onApplyReference != null ? null : widget.initialLine);
+        final targetEnd = _pickedLineStart != null
+            ? (_pickedLineEnd ?? _pickedLineStart)
+            : (widget.onApplyReference != null ? null : (widget.highlightEndLine ?? targetStart));
 
         Widget buildLineRow(int idx, {required bool wrap}) {
           final realLineNum = _firstLineNumber + idx;
@@ -2619,21 +2807,29 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
               crossAxisAlignment: wrap ? CrossAxisAlignment.start : CrossAxisAlignment.center,
               children: [
                 SelectionContainer.disabled(
-                  child: SizedBox(
-                    width: gutterW,
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: 10),
-                      child: Text(
-                        '$realLineNum',
-                        textAlign: TextAlign.right,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          fontSize: math.max(9.5, _fontSize - 1.5),
-                          height: 1.52,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                          color: isAnchorHighlighted
-                              ? (t.isDark ? t.primaryHi : t.primary)
-                              : t.text3.withValues(alpha: 0.56),
+                  child: GestureDetector(
+                    key: ValueKey('preview-gutter-line-$realLineNum'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _resolvedPath.isNotEmpty
+                        ? () => _handleGutterLineTap(realLineNum)
+                        : null,
+                    child: SizedBox(
+                      width: gutterW,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: Text(
+                          '$realLineNum',
+                          textAlign: TextAlign.right,
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: math.max(9.5, _fontSize - 1.5),
+                            height: 1.52,
+                            fontWeight: isAnchorHighlighted ? FontWeight.w700 : FontWeight.w400,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: isAnchorHighlighted
+                                ? (t.isDark ? t.primaryHi : t.primary)
+                                : t.text3.withValues(alpha: 0.56),
+                          ),
                         ),
                       ),
                     ),
@@ -2659,20 +2855,32 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         );
 
         if (_softWrap) {
-          return SelectionArea(
-            onSelectionChanged: (content) {
-              _selectedCodeText = content?.plainText ?? '';
+          return NotificationListener<ScrollNotification>(
+            onNotification: (n) {
+              if (!_eof &&
+                  !_loadingMore &&
+                  _loadMoreError == null &&
+                  n.metrics.axis == Axis.vertical &&
+                  n.metrics.pixels >= n.metrics.maxScrollExtent - 320) {
+                unawaited(_loadMore());
+              }
+              return false;
             },
-            contextMenuBuilder: codeMenuBuilder,
-            child: Scrollbar(
-              controller: _vScrollCtrl,
-              child: ListView.builder(
+            child: SelectionArea(
+              onSelectionChanged: (content) {
+                _selectedCodeText = content?.plainText ?? '';
+              },
+              contextMenuBuilder: codeMenuBuilder,
+              child: Scrollbar(
                 controller: _vScrollCtrl,
-                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                itemCount: lines.length,
-                physics: const BouncingScrollPhysics(),
-                itemBuilder: (_, idx) => buildLineRow(idx, wrap: true),
+                child: ListView.builder(
+                  controller: _vScrollCtrl,
+                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  itemCount: lines.length,
+                  physics: const BouncingScrollPhysics(),
+                  itemBuilder: (_, idx) => buildLineRow(idx, wrap: true),
+                ),
               ),
             ),
           );
@@ -2713,14 +2921,26 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                 child: SizedBox(
                   width: contentW,
                   height: box.maxHeight,
-                  child: ListView.builder(
-                    controller: _vScrollCtrl,
-                    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                    padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: NotificationListener<ScrollNotification>(
+                    onNotification: (n) {
+                      if (!_eof &&
+                          !_loadingMore &&
+                          _loadMoreError == null &&
+                          n.metrics.axis == Axis.vertical &&
+                          n.metrics.pixels >= n.metrics.maxScrollExtent - 320) {
+                        unawaited(_loadMore());
+                      }
+                      return false;
+                    },
+                    child: ListView.builder(
+                      controller: _vScrollCtrl,
+                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+                      padding: const EdgeInsets.symmetric(vertical: 8),
                     itemCount: lines.length,
                     itemExtent: lineExtent,
                     physics: const BouncingScrollPhysics(),
                     itemBuilder: (_, idx) => buildLineRow(idx, wrap: false),
+                  ),
                   ),
                 ),
               ),
@@ -2835,10 +3055,17 @@ class _PreviewInteractiveImageStageState extends State<_PreviewInteractiveImageS
   Animation<Matrix4>? _zoomAnim;
   Offset _doubleTapPos = Offset.zero;
   Size _viewportSize = Size.zero;
+  late GrassBagImagePreviewSurface _surface;
+  bool _hudVisible = true;
+  double _verticalDismissDy = 0.0;
+  int _activePointers = 0;
 
   @override
   void initState() {
     super.initState();
+    _surface = widget.isDark
+        ? GrassBagImagePreviewSurface.darkGrid
+        : GrassBagImagePreviewSurface.lightGrid;
     _zoomCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 220),
@@ -2889,6 +3116,11 @@ class _PreviewInteractiveImageStageState extends State<_PreviewInteractiveImageS
   @override
   Widget build(BuildContext context) {
     final tier = resolveAmbientGlassTier(context);
+    final appTokens = GrassBagTokens.of(context);
+    final surfaceTokens = GrassBagTokens.resolve(
+      appTokens.accent,
+      _surface.isLight ? Brightness.light : Brightness.dark,
+    );
     return LayoutBuilder(
       builder: (ctx, box) {
         _viewportSize = box.biggest;
@@ -2896,72 +3128,177 @@ class _PreviewInteractiveImageStageState extends State<_PreviewInteractiveImageS
           fit: StackFit.expand,
           children: [
             RepaintBoundary(
-              child: CustomPaint(
-                painter: _SubtleCheckerboardPainter(isDark: widget.isDark),
-              ),
+              child: switch (_surface) {
+                GrassBagImagePreviewSurface.dark => const SizedBox.expand(
+                    child: ColoredBox(color: Color(0xFF0A0E15)),
+                  ),
+                GrassBagImagePreviewSurface.light => const SizedBox.expand(
+                    child: ColoredBox(color: Color(0xFFF5F7FB)),
+                  ),
+                GrassBagImagePreviewSurface.darkGrid => const SizedBox.expand(
+                    child: CustomPaint(
+                      painter: _SubtleCheckerboardPainter(isDark: true),
+                    ),
+                  ),
+                GrassBagImagePreviewSurface.lightGrid => const SizedBox.expand(
+                    child: CustomPaint(
+                      painter: _SubtleCheckerboardPainter(isDark: false),
+                    ),
+                  ),
+              },
             ),
-            GestureDetector(
-              behavior: HitTestBehavior.translucent,
-              onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
-              onDoubleTap: _handleDoubleTap,
-              child: InteractiveViewer(
-                transformationController: _ctrl,
-                minScale: 0.75,
-                maxScale: 4.5,
-                onInteractionStart: (_) {
-                  if (_zoomCtrl.isAnimating) _zoomCtrl.stop();
+            Listener(
+              onPointerDown: (_) => _activePointers++,
+              onPointerUp: (_) => _activePointers = math.max(0, _activePointers - 1),
+              onPointerCancel: (_) => _activePointers = math.max(0, _activePointers - 1),
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onTap: () => setState(() => _hudVisible = !_hudVisible),
+                onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
+                onDoubleTap: _handleDoubleTap,
+                onVerticalDragUpdate: (d) {
+                  if (_activePointers > 1 || _ctrl.value.getMaxScaleOnAxis() > 1.03) return;
+                  setState(() {
+                    _verticalDismissDy = (_verticalDismissDy + d.delta.dy).clamp(-90.0, 260.0);
+                  });
                 },
-                onInteractionEnd: (_) {
-                  if (_ctrl.value.getMaxScaleOnAxis() < 0.99) {
-                    _animateTo(Matrix4.identity());
+                onVerticalDragEnd: (d) {
+                  final vel = d.primaryVelocity ?? 0.0;
+                  if (_activePointers <= 1 &&
+                      _ctrl.value.getMaxScaleOnAxis() <= 1.03 &&
+                      (_verticalDismissDy > 82.0 || vel > 650.0)) {
+                    Navigator.of(context).maybePop();
+                    return;
+                  }
+                  if (_verticalDismissDy != 0.0) {
+                    setState(() => _verticalDismissDy = 0.0);
                   }
                 },
-                child: Center(
-                  child: Hero(
-                    tag: widget.heroTag,
-                    child: Image.memory(
-                      widget.bytes,
-                      fit: BoxFit.contain,
-                      gaplessPlayback: true,
-                      errorBuilder: (_, __, ___) => Text(
-                        '图片解码失败',
-                        style: TextStyle(fontSize: 13, color: widget.errColor),
+                onVerticalDragCancel: () {
+                  if (_verticalDismissDy != 0.0) {
+                    setState(() => _verticalDismissDy = 0.0);
+                  }
+                },
+                child: Transform.translate(
+                  offset: Offset(0, _verticalDismissDy * 0.65),
+                  child: InteractiveViewer(
+                    transformationController: _ctrl,
+                    clipBehavior: Clip.none,
+                    minScale: 0.75,
+                    maxScale: 4.5,
+                    onInteractionStart: (_) {
+                      if (_zoomCtrl.isAnimating) _zoomCtrl.stop();
+                    },
+                    onInteractionEnd: (_) {
+                      if (_ctrl.value.getMaxScaleOnAxis() < 0.99) {
+                        _animateTo(Matrix4.identity());
+                      }
+                    },
+                    child: Center(
+                      child: Hero(
+                        tag: widget.heroTag,
+                        child: Image.memory(
+                          widget.bytes,
+                          fit: BoxFit.contain,
+                          gaplessPlayback: true,
+                          errorBuilder: (_, __, ___) => Text(
+                            '图片解码失败',
+                            style: TextStyle(fontSize: 13, color: widget.errColor),
+                          ),
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
             ),
-            Positioned(
+            if (_hudVisible)
+              Positioned(
+              left: 10,
               right: 10,
               bottom: 10,
-              child: GrassBagGlassPillButton(
-                tier: tier,
-                height: 30,
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                tintColor: Colors.black.withValues(alpha: 0.56),
-                onTap: () => showImagePreviewDialog(
-                  context,
-                  bytes: widget.bytes,
-                  title: widget.name,
-                  mimeType: widget.mimeType,
-                  heroTag: widget.heroTag,
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
+              child: Theme(
+                data: surfaceTokens.toMaterialTheme(),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Icon(
-                      CupertinoIcons.arrow_up_left_arrow_down_right,
-                      size: 12,
-                      color: Colors.white,
+                    Flexible(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: GrassBagGlass(
+                          tier: tier,
+                          borderRadius: 999,
+                          height: 30,
+                          padding: const EdgeInsets.symmetric(horizontal: 3),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (final opt in GrassBagImagePreviewSurface.values)
+                                GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () => setState(() => _surface = opt),
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 150),
+                                    curve: Curves.easeOutCubic,
+                                    height: 24,
+                                    padding: const EdgeInsets.symmetric(horizontal: 7.5),
+                                    decoration: ShapeDecoration(
+                                      color: _surface == opt
+                                          ? (surfaceTokens.isDark
+                                              ? Colors.white.withValues(alpha: 0.18)
+                                              : Colors.black.withValues(alpha: 0.09))
+                                          : Colors.transparent,
+                                      shape: const StadiumBorder(),
+                                    ),
+                                    alignment: Alignment.center,
+                                    child: Text(
+                                      opt.shortLabel,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: _surface == opt ? FontWeight.w700 : FontWeight.w500,
+                                        color: _surface == opt
+                                            ? surfaceTokens.text
+                                            : surfaceTokens.text.withValues(alpha: 0.72),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
-                    SizedBox(width: 5),
-                    Text(
-                      '全屏灯箱',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white,
+                    const SizedBox(width: 8),
+                    GrassBagGlassPillButton(
+                      tier: tier,
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      onTap: () => showImagePreviewDialog(
+                        context,
+                        bytes: widget.bytes,
+                        title: widget.name,
+                        mimeType: widget.mimeType,
+                        heroTag: widget.heroTag,
+                        initialSurface: _surface,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            CupertinoIcons.arrow_up_left_arrow_down_right,
+                            size: 12,
+                            color: surfaceTokens.text,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '全屏灯箱',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: surfaceTokens.text,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -3963,11 +4300,19 @@ class _InlineDiffPreviewPane extends StatefulWidget {
   const _InlineDiffPreviewPane({
     required this.record,
     required this.fontSize,
+    this.softWrap = false,
+    this.searchQuery = '',
+    this.activeMatchLine = -1,
+    this.scrollController,
     this.onQuoteSelectedText,
   });
 
   final WorkspaceDiffRecord record;
   final double fontSize;
+  final bool softWrap;
+  final String searchQuery;
+  final int activeMatchLine;
+  final ScrollController? scrollController;
   final ValueChanged<String>? onQuoteSelectedText;
 
   @override
@@ -3997,6 +4342,61 @@ class _InlineDiffPreviewPaneState extends State<_InlineDiffPreviewPane> {
           final px = estimateMonospaceLinePx(l, fontSize: widget.fontSize) + 40.0;
           if (px > maxPx) maxPx = px;
         }
+        Widget buildDiffList({required bool wrap}) {
+          final qLower = widget.searchQuery.trim().toLowerCase();
+          return ListView.builder(
+            controller: widget.scrollController,
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            itemCount: lines.length,
+            physics: const BouncingScrollPhysics(),
+            itemBuilder: (_, idx) {
+              final line = expandTabs(lines[idx]);
+              final isAdd = line.startsWith('+') && !line.startsWith('+++');
+              final isDel = line.startsWith('-') && !line.startsWith('---');
+              final isHunk = line.startsWith('@@');
+              final isMeta = line.startsWith('diff ') ||
+                  line.startsWith('index ') ||
+                  line.startsWith('---') ||
+                  line.startsWith('+++');
+              final isActiveMatch = idx == widget.activeMatchLine;
+              final isPassiveMatch =
+                  !isActiveMatch && qLower.isNotEmpty && line.toLowerCase().contains(qLower);
+              return Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1.5),
+                color: isActiveMatch
+                    ? t.warn.withValues(alpha: t.isDark ? 0.28 : 0.22)
+                    : (isPassiveMatch
+                        ? t.warn.withValues(alpha: t.isDark ? 0.14 : 0.11)
+                        : (isAdd
+                            ? t.ok.withValues(alpha: t.isDark ? 0.16 : 0.12)
+                            : (isDel
+                                ? t.err.withValues(alpha: t.isDark ? 0.16 : 0.12)
+                                : (isHunk
+                                    ? t.primary.withValues(alpha: t.isDark ? 0.14 : 0.09)
+                                    : null)))),
+                child: Text(
+                  line,
+                  softWrap: wrap,
+                  overflow: wrap ? TextOverflow.clip : TextOverflow.visible,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: widget.fontSize,
+                    height: 1.48,
+                    fontWeight: isHunk ? FontWeight.w600 : FontWeight.w400,
+                    color: isAdd
+                        ? (t.isDark ? const Color(0xFF6EE7B7) : const Color(0xFF0D7A4F))
+                        : (isDel
+                            ? (t.isDark ? const Color(0xFFFCA5A5) : const Color(0xFFC42B2B))
+                            : (isHunk
+                                ? (t.isDark ? const Color(0xFF93C5FD) : const Color(0xFF2563EB))
+                                : (isMeta ? t.text3 : t.codeFg))),
+                  ),
+                ),
+              );
+            },
+          );
+        }
+
         return SelectionArea(
           onSelectionChanged: (c) => _selectedText = c?.plainText ?? '',
           contextMenuBuilder: widget.onQuoteSelectedText == null
@@ -4007,57 +4407,17 @@ class _InlineDiffPreviewPaneState extends State<_InlineDiffPreviewPane> {
                   onQuoteSelectedText: (sel) =>
                       widget.onQuoteSelectedText!('```diff\n$sel\n```'),
                 ),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            physics: const BouncingScrollPhysics(),
-            child: SizedBox(
-              width: maxPx.clamp(240.0, 9600.0),
-              height: box.maxHeight,
-              child: ListView.builder(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                itemCount: lines.length,
-                physics: const BouncingScrollPhysics(),
-                itemBuilder: (_, idx) {
-                  final line = expandTabs(lines[idx]);
-                  final isAdd = line.startsWith('+') && !line.startsWith('+++');
-                  final isDel = line.startsWith('-') && !line.startsWith('---');
-                  final isHunk = line.startsWith('@@');
-                  final isMeta = line.startsWith('diff ') ||
-                      line.startsWith('index ') ||
-                      line.startsWith('---') ||
-                      line.startsWith('+++');
-                  return Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1.5),
-                    color: isAdd
-                        ? t.ok.withValues(alpha: t.isDark ? 0.16 : 0.12)
-                        : (isDel
-                            ? t.err.withValues(alpha: t.isDark ? 0.16 : 0.12)
-                            : (isHunk
-                                ? t.primary.withValues(alpha: t.isDark ? 0.14 : 0.09)
-                                : null)),
-                    child: Text(
-                      line,
-                      softWrap: false,
-                      overflow: TextOverflow.visible,
-                      style: TextStyle(
-                        fontFamily: 'monospace',
-                        fontSize: widget.fontSize,
-                        height: 1.48,
-                        fontWeight: isHunk ? FontWeight.w600 : FontWeight.w400,
-                        color: isAdd
-                            ? (t.isDark ? const Color(0xFF6EE7B7) : const Color(0xFF0D7A4F))
-                            : (isDel
-                                ? (t.isDark ? const Color(0xFFFCA5A5) : const Color(0xFFC42B2B))
-                                : (isHunk
-                                    ? (t.isDark ? const Color(0xFF93C5FD) : const Color(0xFF2563EB))
-                                    : (isMeta ? t.text3 : t.codeFg))),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ),
+          child: widget.softWrap
+              ? buildDiffList(wrap: true)
+              : SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  child: SizedBox(
+                    width: maxPx.clamp(240.0, 9600.0),
+                    height: box.maxHeight,
+                    child: buildDiffList(wrap: false),
+                  ),
+                ),
         );
       },
     );

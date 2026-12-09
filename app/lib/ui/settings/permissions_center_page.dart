@@ -54,7 +54,7 @@ class PermissionsCenterPage extends ConsumerWidget {
                 right: 0,
                 child: GrassBagUnifiedHeader(
                   title: '权限管理',
-                  subtitle: '统一管理无障碍、存储、保活与通知授权',
+                  subtitle: '统一管理对话工具权限、命令自动放行与系统授权',
                   tier: tier,
                   scrollProgressListenable: scrollProgress,
                   onBack: () => Navigator.of(context).pop(),
@@ -80,7 +80,7 @@ class PermissionsCenterPage extends ConsumerWidget {
                   ),
                 ),
               ),
-              GrassBagToastOverlay(bottomOffset: 24 + botPad),
+              const GrassBagToastOverlay(bottomOffset: 28),
             ],
           ),
         ),
@@ -224,31 +224,181 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
   void _showRestrictedSettingsGuide(BuildContext context, GrassBagGlassTier tier) =>
       showRestrictedSettingsGuideSheet(context, tier);
 
-  void _showShizukuInfoSheet(BuildContext context, GrassBagGlassTier tier) {
-    showGrassBagSheet<void>(
-      context,
-      title: '关于 Shizuku 增强通道',
-      subtitle: '后续版本预留能力，当前版本暂未集成',
-      bodyBuilder: (ctx) {
-        final t = GrassBagTokens.of(ctx);
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+  Widget _buildAiToolPermissionsSection({
+    required BuildContext context,
+    required GrassBagController ctrl,
+    required GrassBagTokens t,
+    required GrassBagGlassTier tier,
+    required List<PermissionTier> permTiers,
+    required String activePermissionId,
+    required Set<String> allowedPrefixes,
+  }) {
+    final sortedPrefixes = allowedPrefixes.toList(growable: false)..sort();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        GrassBagGroupedSection(
+          header: 'AI 工具与终端操作权限（全平台）',
+          footer: '控制助手读写工作区文件与执行终端命令的默认审批级别；敏感命令的会话级自动放行规则可在此随时撤销。',
+          dividerIndent: 58,
           children: [
-            Text(
-              'GrassBag 当前完全通过内置标准无障碍通道完成屏幕识别、点击、滑动与输入操作，暂未集成 Shizuku 调用能力，日常操控手机无需安装或启动 Shizuku。',
-              style: TextStyle(fontSize: 13, height: 1.5, color: t.text2),
-            ),
-            const SizedBox(height: 14),
-            GrassBagPrimaryGlassButton(
-              label: '知道了',
-              tier: tier,
-              insideGlass: true,
-              onTap: () => Navigator.of(ctx).pop(),
+            for (final tierOpt in permTiers)
+              GrassBagListTile(
+                leading: GrassBagSquircleIcon(
+                  icon: switch (tierOpt.id.toLowerCase()) {
+                    'readonly' || 'read-only' || 'plan' => CupertinoIcons.lock_shield_fill,
+                    'workspace' || 'workspace-write' || 'edit' => CupertinoIcons.shield_lefthalf_fill,
+                    _ => tierOpt.risky
+                        ? CupertinoIcons.exclamationmark_shield_fill
+                        : CupertinoIcons.checkmark_shield_fill,
+                  },
+                  color: tierOpt.risky ? t.warn : t.primary,
+                  size: 34,
+                  iconSize: 16,
+                  filled: activePermissionId == tierOpt.id,
+                ),
+                title: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        tierOpt.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
+                      ),
+                    ),
+                    if (tierOpt.risky) ...[
+                      const SizedBox(width: 6),
+                      _PermBadge(label: '高权限', bg: t.warnSoft, fg: t.warn),
+                    ],
+                  ],
+                ),
+                subtitle: Text(tierOpt.desc),
+                trailing: activePermissionId == tierOpt.id
+                    ? Icon(
+                        CupertinoIcons.checkmark_circle_fill,
+                        size: 19,
+                        color: tierOpt.risky ? t.warn : t.primary,
+                      )
+                    : null,
+                onTap: () async {
+                  if (tierOpt.risky && activePermissionId != tierOpt.id) {
+                    final ok = await showGrassBagConfirmDialog(
+                      context,
+                      title: '切换到「${tierOpt.name}」高权限模式？',
+                      message: '${tierOpt.desc}\n\n在此级别下助手可直接修改文件或执行终端命令而无需逐条询问，请确认当前工作区可信。',
+                      confirmLabel: '确认开启',
+                      isDestructive: true,
+                    );
+                    if (!ok || !context.mounted) return;
+                  }
+                  unawaited(ctrl.setPermission(tierOpt.id));
+                },
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        sortedPrefixes.isEmpty
+                            ? CupertinoIcons.shield_fill
+                            : CupertinoIcons.checkmark_shield_fill,
+                        size: 15,
+                        color: sortedPrefixes.isEmpty ? t.text3 : t.ok,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          sortedPrefixes.isEmpty
+                              ? '本会话已自动放行的命令规则 (0)'
+                              : '本会话已自动放行的命令规则 (${sortedPrefixes.length})',
+                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.text),
+                        ),
+                      ),
+                      if (sortedPrefixes.isNotEmpty)
+                        GrassBagSpringTap(
+                          pressedScale: 0.94,
+                          enablePointerGlow: false,
+                          haptic: true,
+                          minHitHeight: 34,
+                          onTap: () async {
+                            if (sortedPrefixes.length >= 2) {
+                              final ok = await showGrassBagConfirmDialog(
+                                context,
+                                title: '撤销全部自动放行规则？',
+                                message: '撤销后，本会话执行上述 ${sortedPrefixes.length} 类命令时将重新询问确认。',
+                                confirmLabel: '全部撤销',
+                                isDestructive: true,
+                              );
+                              if (!ok) return;
+                            }
+                            ctrl.clearAllowedCommandPrefixesForActiveSession();
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                            child: Text(
+                              '全部撤销',
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.err),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  if (sortedPrefixes.isEmpty)
+                    Text(
+                      '当前会话暂无记住的命令前缀；在审批卡片中点选「本会话允许此类命令」后可在此集中查看与一键撤销。',
+                      style: TextStyle(fontSize: 12, height: 1.4, color: t.text3),
+                    )
+                  else
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final p in sortedPrefixes)
+                          GrassBagSpringTap(
+                            pressedScale: 0.94,
+                            enablePointerGlow: false,
+                            haptic: true,
+                            minHitHeight: 34,
+                            onTap: () => ctrl.revokeAllowedCommandPrefix(p),
+                            child: GrassBagFresnelGlassSurface(
+                              isPill: true,
+                              innerWell: true,
+                              interactive: true,
+                              padding: const EdgeInsets.fromLTRB(10, 5.5, 7, 5.5),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    p,
+                                    style: TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: 11.5,
+                                      color: t.text,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Icon(
+                                    CupertinoIcons.xmark_circle_fill,
+                                    size: 14.5,
+                                    color: t.text3,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                ],
+              ),
             ),
           ],
-        );
-      },
+        ),
+      ],
     );
   }
 
@@ -259,6 +409,9 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
         (s) => (
           glassTier: s.glassTier,
           perms: s.nativePermissions,
+          permissionTiers: s.permissionTiers,
+          activePermissionId: s.activePermissionId,
+          allowedPrefixes: s.sessionAllowedCommandPrefixes,
         ),
       ),
     );
@@ -266,36 +419,57 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
     final t = GrassBagTokens.of(context);
     final perms = watched.perms;
     final tier = watched.glassTier;
+    final permTiers = watched.permissionTiers.isNotEmpty
+        ? watched.permissionTiers
+        : ref.read(appProvider).effectivePermissionTiers;
     final native = GrassBagNativeBridge.instance;
 
     if (!native.isAndroidNative) {
-      return GrassBagCard(
-        borderRadius: 24,
-        padding: const EdgeInsets.all(20),
-        child: Row(
-          children: [
-            GrassBagSquircleIcon(
-              icon: CupertinoIcons.checkmark_shield_fill,
-              color: t.primary,
-              size: 40,
-              iconSize: 18,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('当前非 Android 移动设备', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: t.text)),
-                  const SizedBox(height: 3),
-                  Text(
-                    '系统无障碍、悬浮窗、电池白名单与存储授权仅在 Android 客户端生效。',
-                    style: TextStyle(fontSize: 12.5, height: 1.4, color: t.text3),
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _buildAiToolPermissionsSection(
+            context: context,
+            ctrl: ctrl,
+            t: t,
+            tier: tier,
+            permTiers: permTiers,
+            activePermissionId: watched.activePermissionId,
+            allowedPrefixes: watched.allowedPrefixes,
+          ),
+          const SizedBox(height: 16),
+          GrassBagCard(
+            borderRadius: 24,
+            padding: const EdgeInsets.all(18),
+            child: Row(
+              children: [
+                GrassBagSquircleIcon(
+                  icon: CupertinoIcons.desktopcomputer,
+                  color: t.primary,
+                  size: 38,
+                  iconSize: 17,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '桌面 / 非 Android 客户端环境',
+                        style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: t.text),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        '上方 AI 工具操作权限与会话命令放行规则在所有平台实时生效；Android 专属无障碍屏幕操控、悬浮窗与后台电池保活仅在 Android 手机端显示。',
+                        style: TextStyle(fontSize: 12, height: 1.4, color: t.text3),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       );
     }
 
@@ -407,10 +581,8 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                                 insideGlass: true,
                                 accentForeground: true,
                                 onTap: () => native.openPermissionSettings(
-                (perms.backgroundRestricted || perms.batteryOptIgnored)
-                    ? 'oem_keepalive'
-                    : 'battery',
-              ),
+                                  !perms.batteryOptIgnored ? 'battery' : 'oem_keepalive',
+                                ),
                               ),
                   ),
                 ),
@@ -461,11 +633,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       tier: tier,
                       insideGlass: true,
-                      onTap: () => native.openPermissionSettings(
-                (perms.backgroundRestricted || perms.batteryOptIgnored)
-                    ? 'oem_keepalive'
-                    : 'battery',
-              ),
+                      onTap: () => native.openPermissionSettings('battery'),
                     ),
                 ],
               ),
@@ -586,9 +754,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 actionable: !perms.batteryOptIgnored || perms.backgroundRestricted,
               ),
               onTap: () => native.openPermissionSettings(
-                (perms.backgroundRestricted || perms.batteryOptIgnored)
-                    ? 'oem_keepalive'
-                    : 'battery',
+                !perms.batteryOptIgnored ? 'battery' : 'oem_keepalive',
               ),
             ),
             GrassBagListTile(
@@ -706,27 +872,20 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
               showChevron: true,
               onTap: () => native.openPermissionSettings('app_details'),
             ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.bolt_circle_fill,
-                color: perms.shizukuInstalled ? t.ok : t.text3,
-                size: 34,
-                iconSize: 16,
-              ),
-              title: const Text('Shizuku 增强通道（可选）'),
-              subtitle: Text(
-                perms.shizukuInstalled
-                    ? '已检测到 Shizuku（当前版本暂未集成，默认使用无障碍通道）'
-                    : '暂未集成 · 当前版本仅需开启无障碍服务即可操控手机',
-              ),
-              trailing: _PermBadge(
-                label: '暂未集成',
-                bg: t.fill1,
-                fg: t.text3,
-              ),
-              onTap: () => _showShizukuInfoSheet(context, tier),
-            ),
           ],
+        ),
+
+        const SizedBox(height: 16),
+
+        // 6. Cross-platform AI Tool Permissions & Session Command Rules
+        _buildAiToolPermissionsSection(
+          context: context,
+          ctrl: ctrl,
+          t: t,
+          tier: tier,
+          permTiers: permTiers,
+          activePermissionId: watched.activePermissionId,
+          allowedPrefixes: watched.allowedPrefixes,
         ),
       ],
     );

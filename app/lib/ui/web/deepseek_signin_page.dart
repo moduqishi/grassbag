@@ -77,7 +77,9 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
   bool _callbackHit = false;
   bool _pollingAfterCallback = false;
   bool _handedOffExternally = false;
+  bool _manualChecking = false;
   bool _canGoBack = false;
+  Timer? _bgAccountPollTimer;
 
   Future<void> _syncCanGoBack() async {
     try {
@@ -179,13 +181,43 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
         _progress.value = 1.0;
         _loadError = '授权地址格式无效：${widget.initialUrl}';
       }
+      _bgAccountPollTimer = Timer.periodic(const Duration(milliseconds: 2200), (_) {
+        if (!mounted || _completed || _pollingAfterCallback || _manualChecking) return;
+        final st = ref.read(appProvider);
+        if (!st.activeHost.isLocal || _handedOffExternally) {
+          unawaited(ref.read(appProvider.notifier).refreshAccount(silent: true));
+        }
+      });
     }
   }
 
   @override
   void dispose() {
+    _bgAccountPollTimer?.cancel();
     _progress.dispose();
     super.dispose();
+  }
+
+  Future<void> _manualVerifySignIn() async {
+    if (_manualChecking || _completed) return;
+    setState(() => _manualChecking = true);
+    try {
+      final ctrl = ref.read(appProvider.notifier);
+      await ctrl.refreshAccount(silent: true);
+      if (!mounted || _completed) return;
+      if (ref.read(appProvider).isAccountSignedIn) {
+        _completed = true;
+        if (!_popped) {
+          _popped = true;
+          HapticFeedback.mediumImpact();
+          Navigator.of(context).pop();
+        }
+        return;
+      }
+      ctrl.showToast('尚未检测到授权完成，请在浏览器完成登录后再试', tone: ToastTone.info);
+    } finally {
+      if (mounted) setState(() => _manualChecking = false);
+    }
   }
 
   static bool _isLoopbackHost(String host) {
@@ -241,14 +273,14 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
   }
 
   Future<void> _copySignInUrl() async {
-    _handedOffExternally = true;
+    setState(() => _handedOffExternally = true);
     await Clipboard.setData(ClipboardData(text: widget.initialUrl));
     if (!mounted) return;
-    ref.read(appProvider.notifier).showToast('已复制授权链接，可粘贴到浏览器完成登录', tone: ToastTone.ok);
+    ref.read(appProvider.notifier).showToast('已复制授权链接，登录完成后将自动检测并返回', tone: ToastTone.ok);
   }
 
   Future<void> _openExternallyOrCopy() async {
-    _handedOffExternally = true;
+    setState(() => _handedOffExternally = true);
     final ok = await GrassBagNativeBridge.instance.openExternalUrl(widget.initialUrl);
     if (!ok && mounted) {
       await _copySignInUrl();
@@ -353,24 +385,44 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
                       ],
                     ),
                   ),
-                  if (isRemoteHost)
+                  if (isRemoteHost || _handedOffExternally)
                     Padding(
                       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
                       child: GrassBagStatusBanner(
                         tone: GrassBagBannerTone.info,
                         icon: CupertinoIcons.info_circle_fill,
-                        title: '远程主机「$activeHostName」授权提示',
-                        message: 'DeepSeek 授权回调默认指向目标电脑本机端口；若手机内回调超时，请复制链接并在该电脑浏览器完成登录。',
+                        title: isRemoteHost
+                            ? '远程主机「$activeHostName」授权提示'
+                            : '外部浏览器授权进行中',
+                        message: isRemoteHost
+                            ? 'DeepSeek 授权回调默认指向目标电脑本机端口；在电脑浏览器完成登录后将自动同步，也可点击下方立即检测。'
+                            : '请在外部浏览器完成 DeepSeek 授权，完成后将自动同步账号状态并返回。',
                         borderRadius: 16,
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                        action: GrassBagSecondaryGlassButton(
-                          label: '复制授权链接',
-                          icon: CupertinoIcons.doc_on_doc,
-                          height: 32,
-                          tier: glassTier,
-                          insideGlass: true,
-                          accentForeground: true,
-                          onTap: _copySignInUrl,
+                        action: Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            if (isRemoteHost)
+                              GrassBagSecondaryGlassButton(
+                                label: '复制授权链接',
+                                icon: CupertinoIcons.doc_on_doc,
+                                height: 32,
+                                tier: glassTier,
+                                insideGlass: true,
+                                accentForeground: true,
+                                onTap: _copySignInUrl,
+                              ),
+                            GrassBagPrimaryGlassButton(
+                              label: _manualChecking ? '正在检测…' : '我已完成登录 · 检测并返回',
+                              icon: CupertinoIcons.checkmark_shield_fill,
+                              height: 32,
+                              tier: glassTier,
+                              insideGlass: true,
+                              enabled: !_manualChecking,
+                              onTap: _manualChecking ? null : _manualVerifySignIn,
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -530,7 +582,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
                   ),
                 ],
               ),
-              GrassBagToastOverlay(bottomOffset: 24 + MediaQuery.viewPaddingOf(context).bottom),
+              const GrassBagToastOverlay(bottomOffset: 28),
             ],
           ),
         ),

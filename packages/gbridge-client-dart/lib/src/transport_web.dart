@@ -263,9 +263,12 @@ class GbridgeHttpTransport {
         }
       }
     } catch (_) {}
-    // Cross-origin requests with an explicit Bearer token should use `omit` so standard
-    // loopback/proxy CORS without `Access-Control-Allow-Credentials: true` succeeds cleanly.
-    if (endpoint.token != null && endpoint.token!.isNotEmpty) {
+    // Cross-origin `/gbridge/*` requests with an explicit Bearer token use `omit` so standard
+    // loopback/proxy CORS without `Access-Control-Allow-Credentials: true` succeeds cleanly,
+    // while Vanilla Direct Mode `/api/*` RPCs keep `include` so DSH session cookies are sent.
+    if (endpoint.token != null &&
+        endpoint.token!.isNotEmpty &&
+        targetUri.path.contains('/gbridge/')) {
       return 'omit';
     }
     return 'include';
@@ -866,10 +869,17 @@ class GbridgeStreamClient {
       rethrow;
     } finally {
       _activeConnects = _activeConnects > 0 ? _activeConnects - 1 : 0;
+      if (_activeConnects == 0 && _pendingImmediateReconnect) {
+        _pendingImmediateReconnect = false;
+        if (!_disposed && !_manualDisconnect && !_reconnectPaused && _phase != ConnectionPhase.connected) {
+          scheduleMicrotask(reconnectNow);
+        }
+      }
     }
   }
 
   int _activeConnects = 0;
+  bool _pendingImmediateReconnect = false;
 
   void subscribe(String channel, {bool force = false}) {
     if (channel.isEmpty) return;
@@ -951,7 +961,11 @@ class GbridgeStreamClient {
     }
     if (_disposed || _manualDisconnect) return;
     _reconnectPaused = false;
-    if (_activeConnects > 0) return;
+    if (_activeConnects > 0) {
+      _pendingImmediateReconnect = true;
+      return;
+    }
+    _pendingImmediateReconnect = false;
     if (_phase == ConnectionPhase.connected && _ws != null) {
       unawaited(checkLiveness());
       return;

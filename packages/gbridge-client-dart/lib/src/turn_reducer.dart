@@ -873,20 +873,48 @@ class TurnStreamReducer {
         _invalidateCache();
         return true;
 
+      case 'turn.error':
       case 'session.stream_error':
         _flushBuffers();
-        final msg = (data['message'] ?? data['error'] ?? '流式连接异常').toString();
+        final rawObj = data['raw'] is Map<String, dynamic>
+            ? data['raw'] as Map<String, dynamic>
+            : data;
+        final rawErr = rawObj['error'] ?? data['error'];
+        String? errCode = (data['errorCode'] ?? data['code'])?.toString();
+        String msg = (data['errorMessage'] ?? data['message'] ?? '').toString();
+        if (msg.isEmpty) {
+          if (rawErr is Map<String, dynamic>) {
+            errCode ??= rawErr['code']?.toString();
+            msg = (rawErr['message'] ?? rawErr['detail'] ?? rawErr['error'] ?? '').toString();
+          } else if (rawErr != null && rawErr != false) {
+            msg = rawErr.toString();
+          }
+        }
+        if (msg.isEmpty) {
+          msg = type == 'turn.error' ? '本轮执行出错' : '流式连接异常';
+        }
+        _uncommittedReasoningId = null;
         final idx = _ensureActiveTurnIndex(data['turnId']?.toString(), eventSeq);
+        _finalizeOpenReasoningSteps(idx);
+        for (final step in _turns[idx].steps) {
+          if (step is ToolStep) {
+            _toolStartedAtMs.remove(step.callId);
+          }
+        }
         final cur = _turns[idx];
+        final label = (errCode != null && errCode.isNotEmpty) ? '[$errCode] $msg' : msg;
         final nextSteps = <NormalizedStep>[
           for (final s in cur.steps)
             (s is ToolStep && s.status == 'running') ? s.copyWith(status: 'error') : s,
-          NoticeStep(level: 'error', text: msg),
         ];
+        if (!nextSteps.any((s) => s is NoticeStep && s.level == 'error' && s.text == label)) {
+          nextSteps.add(NoticeStep(level: 'error', text: label));
+        }
         _turns[idx] = cur.copyWith(
           status: 'error',
           seqEnd: eventSeq > cur.seqEnd ? eventSeq : cur.seqEnd,
           steps: List.unmodifiable(nextSteps),
+          errorCode: (errCode != null && errCode.isNotEmpty) ? errCode : cur.errorCode,
           errorMessage: msg,
         );
         _invalidateCache();
@@ -954,6 +982,36 @@ class TurnStreamReducer {
           _invalidateCache();
           changed = true;
         }
+        continue;
+      }
+      if (cType == 'assistant-stream/error') {
+        _flushBuffers();
+        final errObj = rawChunk['error'];
+        String? errCode = rawChunk['code']?.toString();
+        String errMsg = text;
+        if (errObj is Map<String, dynamic>) {
+          errCode ??= errObj['code']?.toString();
+          final m = (errObj['message'] ?? errObj['detail'] ?? errObj['error'])?.toString() ?? '';
+          if (m.isNotEmpty) errMsg = m;
+        } else if (errMsg.isEmpty && errObj != null && errObj != false) {
+          errMsg = errObj.toString();
+        }
+        if (errMsg.isEmpty) errMsg = '模型响应流异常';
+        final idx = _ensureActiveTurnIndex(data['turnId']?.toString(), eventSeq);
+        final cur = _turns[idx];
+        final label = (errCode != null && errCode.isNotEmpty) ? '[$errCode] $errMsg' : errMsg;
+        final nextSteps = List<NormalizedStep>.of(cur.steps);
+        if (!nextSteps.any((s) => s is NoticeStep && s.level == 'error' && s.text == label)) {
+          nextSteps.add(NoticeStep(level: 'error', text: label));
+        }
+        _turns[idx] = cur.copyWith(
+          seqEnd: eventSeq > cur.seqEnd ? eventSeq : cur.seqEnd,
+          steps: List.unmodifiable(nextSteps),
+          errorCode: (errCode != null && errCode.isNotEmpty) ? errCode : cur.errorCode,
+          errorMessage: errMsg,
+        );
+        _invalidateCache();
+        changed = true;
         continue;
       }
       if (cType == 'turn/start') {

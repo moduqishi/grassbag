@@ -125,11 +125,16 @@ mkdir -p "$OUT_DIR"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
+TAR_CREATE_FLAGS=()
+if tar --version 2>/dev/null | grep -qi gnu; then
+  TAR_CREATE_FLAGS=(--owner=0 --group=0 --numeric-owner)
+fi
+
 echo "[GrassBag Runtime] Mode: $MODE | Output: $OUT_DIR | Tag: $RUNTIME_TAG"
 
 # 1. Always package tiny APK-coupled shims & droid-* CLI wrappers (~156 KB)
 SHIMS_TAR="$OUT_DIR/shims.gbag"
-tar -C "$ROOT_DIR/runtime/shims" -czf "$SHIMS_TAR" .
+tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$ROOT_DIR/runtime/shims" -czf "$SHIMS_TAR" .
 SHIMS_SHA="$(sha256_file "$SHIMS_TAR")"
 SHIMS_BYTES="$(file_bytes "$SHIMS_TAR")"
 echo "[GrassBag Runtime] shims.gbag: $SHIMS_BYTES bytes"
@@ -155,7 +160,7 @@ cat > "$BRIDGE_STAGE/cordis.patch.yml" <<'EOF'
   - name: /opt/dsh-slots/current/dsh-gbridge/lib/index.js
 EOF
 GBRIDGE_TAR="$OUT_DIR/gbridge.gbag"
-tar -C "$BRIDGE_STAGE" -czf "$GBRIDGE_TAR" .
+tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$BRIDGE_STAGE" -czf "$GBRIDGE_TAR" .
 GBRIDGE_SHA="$(sha256_file "$GBRIDGE_TAR")"
 GBRIDGE_BYTES="$(file_bytes "$GBRIDGE_TAR")"
 echo "[GrassBag Runtime] gbridge.gbag: $GBRIDGE_BYTES bytes"
@@ -209,8 +214,13 @@ else
       curl -fsSL --retry 3 --retry-delay 2 "$NODE_URL" -o "${NODE_TAR}.part"
       mv "${NODE_TAR}.part" "$NODE_TAR"
     fi
-    if [[ ! -d "$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh" ]]; then
-      echo "[GrassBag Runtime] Installing ${DSH_SPEC} for linux/arm64..."
+    STAGED_DSH_VER=""
+    if [[ -f "$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json" ]]; then
+      STAGED_DSH_VER="$(node -p "JSON.parse(require('node:fs').readFileSync('$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json','utf8')).version" 2>/dev/null || echo '')"
+    fi
+    if [[ ! -d "$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh" || "$STAGED_DSH_VER" != "$DSH_VERSION" ]]; then
+      echo "[GrassBag Runtime] Installing ${DSH_SPEC} for linux/arm64 (cached: ${STAGED_DSH_VER:-none})..."
+      rm -rf "$DSH_LINUX_DIR"
       mkdir -p "$DSH_LINUX_DIR"
       cat > "$DSH_LINUX_DIR/package.json" <<EOF
 {
@@ -226,7 +236,7 @@ else
 EOF
       (
         cd "$DSH_LINUX_DIR"
-        npm install --os=linux --cpu=arm64 --omit=dev --no-audit --no-fund --force
+        npm install --os=linux --cpu=arm64 --omit=dev --ignore-scripts --no-audit --no-fund --force
       )
     fi
   fi
@@ -241,6 +251,11 @@ EOF
   fi
   if [[ ! -d "$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh" ]]; then
     echo "ERROR: Missing $DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh (pass --fetch to install automatically)" >&2
+    exit 1
+  fi
+  ACTUAL_STAGED_DSH_VER="$(node -p "JSON.parse(require('node:fs').readFileSync('$DSH_LINUX_DIR/node_modules/@deepseek-ai/dsh/package.json','utf8')).version" 2>/dev/null || echo '')"
+  if [[ "$ACTUAL_STAGED_DSH_VER" != "$DSH_VERSION" ]]; then
+    echo "ERROR: Staged @deepseek-ai/dsh version ($ACTUAL_STAGED_DSH_VER) != expected $DSH_VERSION (pass --fetch to update)" >&2
     exit 1
   fi
 
@@ -291,7 +306,7 @@ EOF
 
   BASE_TAR="$OUT_DIR/base-arm64.gbag"
   echo "[GrassBag Runtime] Compressing base-arm64.gbag..."
-  tar -C "$BASE_STAGE" -czf "$BASE_TAR" .
+  tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$BASE_STAGE" -czf "$BASE_TAR" .
   BASE_SHA="$(sha256_file "$BASE_TAR")"
   BASE_BYTES="$(file_bytes "$BASE_TAR")"
   echo "[GrassBag Runtime] base-arm64.gbag: $((BASE_BYTES / 1024 / 1024)) MiB ($BASE_BYTES bytes)"
@@ -361,7 +376,7 @@ EOF
     echo "[GrassBag Runtime] Reusing existing engine-init.gbag (SKIP_ENGINE_INIT=1)"
   else
     echo "[GrassBag Runtime] Compressing engine-init.gbag..."
-    tar -C "$ENGINE_STAGE" -czf "$ENGINE_TAR" .
+    tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$ENGINE_STAGE" -czf "$ENGINE_TAR" .
   fi
   ENGINE_SHA="$(sha256_file "$ENGINE_TAR")"
   ENGINE_BYTES="$(file_bytes "$ENGINE_TAR")"

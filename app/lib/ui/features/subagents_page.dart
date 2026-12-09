@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/app_state.dart';
@@ -162,55 +161,25 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
                                 )
                               else if (state.subagents.isEmpty)
                                 SliverToBoxAdapter(
-                                  child: GrassBagCard(
-                                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 32),
-                                    child: Column(
-                                      children: [
-                                        Icon(CupertinoIcons.arrow_branch, size: 32, color: t.text3),
-                                        const SizedBox(height: 10),
-                                        Text(
-                                          '当前对话暂无并行子代理',
-                                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text2),
-                                        ),
-                                        const SizedBox(height: 4),
-                                        Text(
-                                          '使用多任务拆解或 /teamwork 时会在此显示子代理协作任务与独立分支',
-                                          textAlign: TextAlign.center,
-                                          style: TextStyle(fontSize: 12, color: t.text3),
-                                        ),
-                                        const SizedBox(height: 14),
-                                        Wrap(
-                                          spacing: 8,
-                                          runSpacing: 8,
-                                          alignment: WrapAlignment.center,
-                                          children: [
-                                            GrassBagPrimaryGlassButton(
-                                              label: '复制 /teamwork 示例',
-                                              icon: CupertinoIcons.doc_on_doc,
-                                              tier: state.glassTier,
-                                              insideGlass: true,
-                                              height: 38,
-                                              onTap: () {
-                                                Clipboard.setData(
-                                                  const ClipboardData(
-                                                    text: '/teamwork 并行分析项目结构、找出关键瓶颈并整理修复方案',
-                                                  ),
-                                                );
-                                                ctrl.showToast('已复制 /teamwork 示例，可粘贴到对话框发送', tone: ToastTone.ok);
-                                              },
-                                            ),
-                                            GrassBagSecondaryGlassButton(
-                                              label: '刷新状态',
-                                              icon: CupertinoIcons.refresh,
-                                              tier: state.glassTier,
-                                              insideGlass: true,
-                                              height: 38,
-                                              onTap: () => unawaited(ctrl.refreshSubagentsOnly()),
-                                            ),
-                                          ],
-                                        ),
-                                      ],
-                                    ),
+                                  child: GrassBagEmptyStateCard(
+                                    icon: CupertinoIcons.arrow_branch,
+                                    title: '当前对话暂无协作分身',
+                                    subtitle: '遇到复杂架构调研、批量重构或多角度代码审查时，助手可同时派出多个子代理并行处理，并在此实时汇总进度。',
+                                    actionLabel: '去对话试试多代理协作',
+                                    actionIcon: CupertinoIcons.paperplane_fill,
+                                    primaryAction: true,
+                                    onAction: () {
+                                      ctrl.prefillComposerPrompt(
+                                        '/teamwork 并行分析项目结构、找出关键问题并整理优化方案',
+                                      );
+                                      if (Navigator.of(context).canPop()) {
+                                        Navigator.of(context).popUntil((r) => r.isFirst);
+                                      }
+                                    },
+                                    secondaryActionLabel: '刷新状态',
+                                    secondaryActionIcon: CupertinoIcons.refresh,
+                                    onSecondaryAction: () => unawaited(ctrl.refreshSubagentsOnly()),
+                                    tier: state.glassTier,
                                   ),
                                 )
                               else

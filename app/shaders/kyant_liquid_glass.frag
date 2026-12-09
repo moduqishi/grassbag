@@ -83,7 +83,9 @@ uniform sampler2D uBackdrop;
 layout(location = 0) out vec4 fragColor;
 
 // ---------------------------------------------------------------------------
-// Exact Kyant0 RoundedRect SDF & analytical gradient (Shaders.kt)
+// Exact Kyant0 + Apple WWDC25 Continuous Superellipse SDF & analytical gradient
+// Automatically reduces to exact circular L2 norm (n = 2.0) when radius == minHalf
+// (capsules & circles) and smooth G2 Apple squircle (n ~= 3.26) when radius < minHalf!
 // ---------------------------------------------------------------------------
 float radiusAt(vec2 centeredCoord, vec4 radii) {
     if (centeredCoord.x >= 0.0) {
@@ -96,21 +98,50 @@ float radiusAt(vec2 centeredCoord, vec4 radii) {
 }
 
 float sdRoundedRect(vec2 coord, vec2 halfSize, float radius) {
-    vec2 cornerCoord = abs(coord) - (halfSize - vec2(radius));
-    float outside = length(max(cornerCoord, vec2(0.0))) - radius;
-    float inside = min(max(cornerCoord.x, cornerCoord.y), 0.0);
-    return outside + inside;
+    if (radius <= 0.001) {
+        vec2 d = abs(coord) - halfSize;
+        return length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0);
+    }
+    float minHalf = min(halfSize.x, halfSize.y);
+    float r = min(radius, minHalf);
+    float zone = min(r * 1.528665, minHalf);
+    // Exact calibration: when r == minHalf (capsule/circle), zone == r -> n == 2.0 (true circle!).
+    // When r < minHalf, n smoothly rises to ~3.26 matching Flutter RSuperellipse!
+    float ratio = clamp(0.29289322 * r / max(zone, 0.0001), 0.02, 0.29289322);
+    float n = clamp(-0.69314718 / log(1.0 - ratio), 2.0, 4.2);
+
+    vec2 q = abs(coord) - (halfSize - vec2(zone));
+    if (q.x <= 0.0 && q.y <= 0.0) {
+        return max(q.x, q.y);
+    }
+    vec2 m = max(q, vec2(0.0)) / max(zone, 0.0001);
+    float pNorm = pow(pow(m.x, n) + pow(m.y, n), 1.0 / n);
+    return (pNorm - 1.0) * zone;
 }
 
 vec2 gradSdRoundedRect(vec2 coord, vec2 halfSize, float radius) {
-    vec2 cornerCoord = abs(coord) - (halfSize - vec2(radius));
+    float minHalf = min(halfSize.x, halfSize.y);
+    float r = clamp(radius, 0.0, minHalf);
+    float zone = min(r * 1.528665, minHalf);
     vec2 sgn = vec2(coord.x < 0.0 ? -1.0 : 1.0, coord.y < 0.0 ? -1.0 : 1.0);
-    if (cornerCoord.x >= 0.0 || cornerCoord.y >= 0.0) {
-        vec2 m = max(cornerCoord, vec2(0.0));
-        float mLen = length(m);
-        return sgn * (mLen > 0.0001 ? m / mLen : vec2(0.70710678));
+    if (zone <= 0.001) {
+        vec2 q0 = abs(coord) - halfSize;
+        float gx0 = step(q0.y, q0.x);
+        return sgn * vec2(gx0, 1.0 - gx0);
+    }
+    vec2 q = abs(coord) - (halfSize - vec2(zone));
+    if (q.x >= 0.0 || q.y >= 0.0) {
+        float ratio = clamp(0.29289322 * r / max(zone, 0.0001), 0.02, 0.29289322);
+        float n = clamp(-0.69314718 / log(1.0 - ratio), 2.0, 4.2);
+        vec2 m = max(q, vec2(0.0)) / zone;
+        vec2 g = vec2(
+            m.x > 0.0001 ? pow(m.x, n - 1.0) : 0.0,
+            m.y > 0.0001 ? pow(m.y, n - 1.0) : 0.0
+        );
+        float gLen = length(g);
+        return sgn * (gLen > 0.0001 ? g / gLen : vec2(0.70710678));
     } else {
-        float gradX = step(cornerCoord.y, cornerCoord.x);
+        float gradX = step(q.y, q.x);
         return sgn * vec2(gradX, 1.0 - gradX);
     }
 }

@@ -12,7 +12,6 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
 import '../web/deepseek_signin_page.dart';
-import 'dsh_dynamic_sections.dart';
 import 'dsh_settings_sheets.dart';
 
 class _ProviderPresetSpec {
@@ -857,8 +856,8 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
         // C. Collapsible & Searchable All Other Built-in Providers (Zero visual clutter!)
         if (unconfigured.isNotEmpty) ...[
           GrassBagCard(
-            borderRadius: 22,
-            padding: EdgeInsets.zero,
+            borderRadius: 24,
+            padding: const EdgeInsets.symmetric(vertical: 3),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1048,8 +1047,8 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
         // D. Low-level Raw DSH Engine Schemas (Tucked cleanly at bottom for power users)
         if (llmNamespaces.isNotEmpty)
           GrassBagCard(
-            borderRadius: 20,
-            padding: EdgeInsets.zero,
+            borderRadius: 24,
+            padding: const EdgeInsets.symmetric(vertical: 3),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1202,85 +1201,60 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
         ),
         if (groups.length > 1) ...[
           const SizedBox(height: 10),
-          () {
-            final chipsRow = SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              padding: EdgeInsets.only(right: groups.length >= 3 ? 18 : 0),
-              child: Row(
-                children: [
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
+            physics: const BouncingScrollPhysics(),
+            child: Row(
+              children: [
+                _FilterPill(
+                  label: '全部 ($totalModels)',
+                  active: activeGroupFilter == null,
+                  onTap: () => setState(() {
+                    _modelGroupFilter = null;
+                    _allModelsLimit = 60;
+                  }),
+                ),
+                for (final g in groups) ...[
+                  const SizedBox(width: 6),
                   _FilterPill(
-                    label: '全部 ($totalModels)',
-                    active: activeGroupFilter == null,
+                    label: '${g.name} (${g.models.length})',
+                    active: activeGroupFilter == g.id,
                     onTap: () => setState(() {
-                      _modelGroupFilter = null;
+                      _modelGroupFilter = g.id;
                       _allModelsLimit = 60;
                     }),
                   ),
-                  for (final g in groups) ...[
-                    const SizedBox(width: 6),
-                    _FilterPill(
-                      label: '${g.name} (${g.models.length})',
-                      active: activeGroupFilter == g.id,
-                      onTap: () => setState(() {
-                        _modelGroupFilter = g.id;
-                        _allModelsLimit = 60;
-                      }),
-                    ),
-                  ],
                 ],
-              ),
-            );
-            if (groups.length < 3) return chipsRow;
-            return ShaderMask(
-              blendMode: BlendMode.dstIn,
-              shaderCallback: (bounds) => const LinearGradient(
-                begin: Alignment.centerLeft,
-                end: Alignment.centerRight,
-                colors: [Colors.white, Colors.white, Colors.transparent],
-                stops: [0.0, 0.91, 1.0],
-              ).createShader(bounds),
-              child: chipsRow,
-            );
-          }(),
+              ],
+            ),
+          ),
         ],
         const SizedBox(height: 12),
         if (visibleEntries.isEmpty)
-          GrassBagCard(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  '未找到匹配「$_modelSearch」的模型',
-                  style: TextStyle(fontSize: 13, color: t.text3),
-                ),
-                const SizedBox(height: 10),
-                GrassBagSecondaryGlassButton(
-                  label: '清除搜索与筛选',
-                  icon: CupertinoIcons.clear_circled,
-                  height: 34,
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  tier: state.glassTier,
-                  insideGlass: true,
-                  accentForeground: true,
-                  onTap: () {
-                    _modelSearchTimer?.cancel();
-                    _modelSearchCtrl.clear();
-                    setState(() {
-                      _modelSearch = '';
-                      _modelGroupFilter = null;
-                      _allModelsLimit = 60;
-                    });
-                  },
-                ),
-              ],
-            ),
+          GrassBagEmptyStateCard(
+            icon: CupertinoIcons.search,
+            title: _modelSearch.trim().isNotEmpty
+                ? '未找到匹配「$_modelSearch」的模型'
+                : '当前筛选下暂无可用模型',
+            subtitle: '请尝试其他关键词，或清除当前筛选条件查看全部模型。',
+            actionLabel: '清除搜索与筛选',
+            actionIcon: CupertinoIcons.clear_circled,
+            tier: state.glassTier,
+            onAction: () {
+              _modelSearchTimer?.cancel();
+              _modelSearchCtrl.clear();
+              setState(() {
+                _modelSearch = '';
+                _modelGroupFilter = null;
+                _allModelsLimit = 60;
+              });
+            },
           )
         else
           GrassBagCard(
-            borderRadius: 22,
-            padding: EdgeInsets.zero,
+            borderRadius: 24,
+            padding: const EdgeInsets.symmetric(vertical: 3),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1301,6 +1275,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                               g.id != 'commandcode');
                       final ctxTag = _formatCtxWindow(m.contextWindow);
                       return GrassBagListTile(
+                        selected: selected,
                         contentPadding: const EdgeInsets.symmetric(horizontal: 15, vertical: 10),
                         title: Text(
                           m.name,
@@ -1384,8 +1359,8 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                                     entry: m,
                                   ),
                                   child: SizedBox(
-                                    width: 38,
-                                    height: 38,
+                                    width: 42,
+                                    height: 42,
                                     child: Center(
                                       child: Icon(
                                         CupertinoIcons.slider_horizontal_3,
@@ -1694,6 +1669,27 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
       sampleModel: 'deepseek-ai/DeepSeek-V3',
     ),
     (
+      label: '阿里云百炼',
+      name: '阿里云百炼 DashScope',
+      protocol: 'openai-completions',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      sampleModel: 'qwen-max-latest',
+    ),
+    (
+      label: '火山方舟',
+      name: '火山方舟 Ark',
+      protocol: 'openai-completions',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+      sampleModel: 'doubao-1-5-pro-32k-250115',
+    ),
+    (
+      label: 'Moonshot Kimi',
+      name: 'Moonshot Kimi',
+      protocol: 'openai-completions',
+      baseUrl: 'https://api.moonshot.cn/v1',
+      sampleModel: 'kimi-k2-0711-preview',
+    ),
+    (
       label: 'Claude 中转',
       name: '我的 Claude 中转',
       protocol: 'anthropic-messages',
@@ -1831,10 +1827,17 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             providerId: pid,
             apiProtocol: _protocol,
             baseUrl: baseUrl,
+            settingsNs: widget.settingsNs,
             apiKeyValue: typedKey,
             envRef: canResolveStoredEnv ? _derivedEnvRef(pid) : null,
             testOnly: testOnly,
           );
+      if (res.resolvedBaseUrl != null &&
+          res.resolvedBaseUrl!.isNotEmpty &&
+          res.resolvedBaseUrl != _baseUrlCtrl.text.trim()) {
+        _baseUrlCtrl.text = res.resolvedBaseUrl!;
+        _markDirty();
+      }
       discovered = res.models;
       discoverError = res.error;
       discoverReachable = res.reachable;
@@ -2032,6 +2035,13 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         .map((m) => m['id']?.toString() ?? '')
         .where((id) => id.isNotEmpty)
         .toSet();
+
+    final initCred = state.providerCredentials
+        .where((p) => p.id == widget.providerId)
+        .firstOrNull;
+    _setAsDefaultAfterSave = widget.isCustomNew ||
+        !(initCred?.configured ?? false) ||
+        !state.hasAvailableModels;
 
     // When connected, keep the manual Add Model form collapsed so the 1-tap auto-discover CTA leads;
     // when offline (auto-discover unavailable), open it immediately so manual entry is ready.
@@ -2351,7 +2361,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         (isCustomProvider || _userTouchedDiscoveredSelection)) {
       _commitSelectedDiscoveredModels(all: false);
     }
-    if (_showAddModel && _newModelIdCtrl.text.trim().isNotEmpty) {
+    if ((_showAddModel || (isCustomProvider && _models.isEmpty)) &&
+        _newModelIdCtrl.text.trim().isNotEmpty) {
       if (!_addCustomModel()) return;
     }
     if (isCustomProvider && widget.settingsNs == 'llm-pi-ai' && _models.isEmpty) {
@@ -2471,7 +2482,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
       children: [
         Flexible(
           child: SingleChildScrollView(
-            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
             physics: const BouncingScrollPhysics(),
             padding: const EdgeInsets.only(bottom: 8),
             child: Column(
@@ -2528,30 +2539,21 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
         if (widget.isCustomNew && isPiAi) ...[
           Text('快捷填充常见中转模板', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: t.text2)),
           const SizedBox(height: 6),
-          ShaderMask(
-            blendMode: BlendMode.dstIn,
-            shaderCallback: (bounds) => const LinearGradient(
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
-              colors: [Colors.white, Colors.white, Colors.transparent],
-              stops: [0.0, 0.90, 1.0],
-            ).createShader(bounds),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              physics: const BouncingScrollPhysics(),
-              padding: const EdgeInsets.only(right: 18),
-              child: Row(
-                children: [
-                  for (int i = 0; i < _kCustomQuickTemplates.length; i++) ...[
-                    if (i > 0) const SizedBox(width: 6),
-                    _FilterPill(
-                      label: _kCustomQuickTemplates[i].label,
-                      active: _baseUrlCtrl.text.trim() == _kCustomQuickTemplates[i].baseUrl,
-                      onTap: () => _applyCustomTemplate(_kCustomQuickTemplates[i]),
-                    ),
-                  ],
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
+            physics: const BouncingScrollPhysics(),
+            child: Row(
+              children: [
+                for (int i = 0; i < _kCustomQuickTemplates.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 6),
+                  _FilterPill(
+                    label: _kCustomQuickTemplates[i].label,
+                    active: _baseUrlCtrl.text.trim() == _kCustomQuickTemplates[i].baseUrl,
+                    onTap: () => _applyCustomTemplate(_kCustomQuickTemplates[i]),
+                  ),
                 ],
-              ),
+              ],
             ),
           ),
           const SizedBox(height: 12),
@@ -2636,6 +2638,15 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                 _markDirty();
               },
             ),
+            const SizedBox(height: 5),
+            Text(
+              switch (_protocol) {
+                'openai-responses' => 'OpenAI 原生 Responses 接口（适用于 OpenAI 官方 GPT / o3 / Codex）',
+                'anthropic-messages' => 'Anthropic Claude 原生 Messages 接口（/v1/messages）',
+                _ => '兼容绝大多数中转站、DeepSeek、硅基流动、百炼、Ollama 与 OneAPI（/chat/completions）',
+              },
+              style: TextStyle(fontSize: 11, height: 1.35, color: t.text3),
+            ),
             const SizedBox(height: 10),
           ],
 
@@ -2648,14 +2659,78 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
             monospace: true,
             keyboardType: TextInputType.url,
             textInputAction: TextInputAction.next,
-            onChanged: _maybeInferProtocolFromUrl,
+            onChanged: (v) {
+              _maybeInferProtocolFromUrl(v);
+              setState(() {});
+            },
             placeholder: _protocol == 'anthropic-messages'
                 ? 'https://api.anthropic.com'
                 : 'https://api.example.com/v1',
             fontSize: 13,
             padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
           ),
-          const SizedBox(height: 11),
+          Builder(
+            builder: (_) {
+              final rawTrimmed = _baseUrlCtrl.text.trim();
+              if (rawTrimmed.isEmpty) return const SizedBox(height: 11);
+              final clean = rawTrimmed.replaceAll(RegExp(r'/+$'), '');
+              final parsed = Uri.tryParse(clean);
+              final needsV1Hint = isPiAi &&
+                  _protocol.startsWith('openai') &&
+                  parsed != null &&
+                  parsed.hasAuthority &&
+                  (parsed.path.isEmpty || parsed.path == '/');
+              final endpointSuffix = switch (_protocol) {
+                'anthropic-messages' => clean.endsWith('/v1') ? '/messages' : '/v1/messages',
+                'openai-responses' => '/responses',
+                _ => '/chat/completions',
+              };
+              return Padding(
+                padding: const EdgeInsets.only(top: 6, bottom: 11),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '请求预览: $clean$endpointSuffix',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: t.text3),
+                      ),
+                    ),
+                    if (needsV1Hint) ...[
+                      const SizedBox(width: 8),
+                      GrassBagSpringTap(
+                        pressedScale: 0.93,
+                        enablePointerGlow: false,
+                        haptic: true,
+                        onTap: () {
+                          setState(() {
+                            _baseUrlCtrl.text = '$clean/v1';
+                          });
+                          _markDirty();
+                        },
+                        child: GrassBagFresnelGlassSurface(
+                          isPill: true,
+                          innerWell: true,
+                          interactive: true,
+                          tintColor: t.primarySoft,
+                          padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 3.5),
+                          child: Text(
+                            '补全 /v1',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: t.primary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              );
+            },
+          ),
         ],
 
         // 4. API Key with Paste + Eye Toggle + Configured Status Pill
@@ -2718,13 +2793,13 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                   ctrl.showToast('已从剪贴板填入密钥', tone: ToastTone.ok);
                 },
                 child: Padding(
-                  padding: const EdgeInsets.only(right: 2),
+                  padding: const EdgeInsets.only(right: 6),
                   child: GrassBagFresnelGlassSurface(
                     borderRadius: 8,
                     innerWell: true,
                     interactive: true,
                     tintColor: t.primarySoft,
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5.5),
                     child: Text(
                       '粘贴',
                       style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.primary),
@@ -2738,10 +2813,12 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                   pressedScale: 0.88,
                   enablePointerGlow: false,
                   haptic: true,
+                  minHitWidth: 40,
+                  minHitHeight: 40,
                   onTap: () => setState(() => _obscureKey = !_obscureKey),
                   child: SizedBox(
-                    width: 36,
-                    height: 36,
+                    width: 40,
+                    height: 40,
                     child: Center(
                       child: Icon(
                         _obscureKey ? CupertinoIcons.eye : CupertinoIcons.eye_slash,
@@ -3093,16 +3170,18 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                                     ),
                                   ),
                                 ),
-                              const SizedBox(width: 6),
+                              const SizedBox(width: 8),
                               Tooltip(
                                 message: '编辑模型参数',
                                 child: GrassBagSpringTap(
                                   pressedScale: 0.88,
                                   haptic: true,
+                                  minHitWidth: 40,
+                                  minHitHeight: 40,
                                   onTap: () => _startEditingModel(i),
                                   child: SizedBox(
-                                    width: 34,
-                                    height: 34,
+                                    width: 38,
+                                    height: 38,
                                     child: Center(
                                       child: Icon(
                                         CupertinoIcons.pencil_circle,
@@ -3113,12 +3192,14 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 6),
+                              const SizedBox(width: 8),
                               Tooltip(
                                 message: '移除此模型',
                                 child: GrassBagSpringTap(
                                   pressedScale: 0.88,
                                   haptic: true,
+                                  minHitWidth: 40,
+                                  minHitHeight: 40,
                                   onTap: () async {
                                     final modelLabel =
                                         (_models[i]['name'] ?? _models[i]['id'] ?? '该模型').toString();
@@ -3145,8 +3226,8 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                                     _markDirty();
                                   },
                                   child: SizedBox(
-                                    width: 34,
-                                    height: 34,
+                                    width: 38,
+                                    height: 38,
                                     child: Center(
                                       child: Icon(CupertinoIcons.trash, size: 15.5, color: t.err),
                                     ),
@@ -3188,41 +3269,53 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                         children: [
                           if (_selectedDiscoveredIds.isNotEmpty) ...[
                             GestureDetector(
+                              behavior: HitTestBehavior.opaque,
                               onTap: () => setState(() => _selectedDiscoveredIds.clear()),
-                              child: Text(
-                                '清空勾选',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: t.text2,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                                child: Text(
+                                  '清空勾选',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w500,
+                                    color: t.text2,
+                                  ),
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 10),
+                            const SizedBox(width: 8),
                           ],
                           GestureDetector(
+                            behavior: HitTestBehavior.opaque,
                             onTap: () => _commitSelectedDiscoveredModels(all: true),
-                            child: Text(
-                              '全部添加',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: t.primary,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                              child: Text(
+                                '全部添加',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: t.primary,
+                                ),
                               ),
                             ),
                           ),
-                          const SizedBox(width: 10),
+                          const SizedBox(width: 8),
                           GestureDetector(
+                            behavior: HitTestBehavior.opaque,
                             onTap: () => setState(() {
                               _discoveredPool = const [];
                               _selectedDiscoveredIds.clear();
                             }),
-                            child: Text(
-                              '收起',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w500,
-                                color: t.text3,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                              child: Text(
+                                '收起',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                  color: t.text3,
+                                ),
                               ),
                             ),
                           ),
@@ -3549,7 +3642,7 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
           ),
           const SizedBox(height: 10),
         ],
-        if (widget.settingsNs == 'llm-pi-ai')
+        if (widget.settingsNs == 'llm-pi-ai' || widget.settingsNs == 'llm-deepseek')
           Padding(
             padding: const EdgeInsets.only(bottom: 10),
             child: GrassBagFresnelGlassSurface(
@@ -3573,7 +3666,10 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                   GrassBagGlassSwitch(
                     value: _setAsDefaultAfterSave,
                     tier: tier,
-                    onChanged: (v) => setState(() => _setAsDefaultAfterSave = v),
+                    onChanged: (v) {
+                      setState(() => _setAsDefaultAfterSave = v);
+                      _markDirty();
+                    },
                   ),
                 ],
               ),
@@ -3945,15 +4041,6 @@ class _ModelParamsEditorBodyState extends ConsumerState<_ModelParamsEditorBody> 
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (_err != null) ...[
-          GrassBagStatusBanner(
-            tone: GrassBagBannerTone.error,
-            message: _err!,
-            borderRadius: 14,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          ),
-          const SizedBox(height: 10),
-        ],
         Row(
           children: [
             Text('模型 ID', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: t.text2)),
@@ -4401,54 +4488,51 @@ class _ReasoningEffortsEditorState extends State<_ReasoningEffortsEditor> {
         ),
         if (_showWireCustom) ...[
           const SizedBox(height: 8),
-          GrassBagFresnelGlassSurface(
-            borderRadius: 12,
-            innerWell: true,
-            padding: const EdgeInsets.all(9),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  '为每个档位自定义发送给 API 的 reasoning_effort 值（留空则使用默认档位名；off 留空表示不发送参数）',
-                  style: TextStyle(fontSize: 10.8, height: 1.38, color: t.text3),
-                ),
-                const SizedBox(height: 7),
-                for (final entry in ordered.entries) ...[
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
-                    child: Row(
-                      children: [
-                        SizedBox(
-                          width: 68,
-                          child: Text(
-                            entry.key,
-                            style: TextStyle(
-                              fontFamily: 'monospace',
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: t.text2,
-                            ),
+          Divider(height: 0.5, color: t.sep),
+          const SizedBox(height: 8),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '为每个档位自定义发送给 API 的 reasoning_effort 值（留空则使用默认档位名；off 留空表示不发送参数）',
+                style: TextStyle(fontSize: 10.8, height: 1.38, color: t.text3),
+              ),
+              const SizedBox(height: 7),
+              for (final entry in ordered.entries) ...[
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 68,
+                        child: Text(
+                          entry.key,
+                          style: TextStyle(
+                            fontFamily: 'monospace',
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: t.text2,
                           ),
                         ),
-                        Expanded(
-                          child: _WireValueField(
-                            key: ValueKey('wire-${entry.key}'),
-                            levelKey: entry.key,
-                            initialValue: entry.value ?? '',
-                            onChanged: (val) {
-                              final next = Map<String, String?>.from(ordered);
-                              final trimmed = val.trim();
-                              next[entry.key] = trimmed.isEmpty ? null : trimmed;
-                              widget.onChanged(next);
-                            },
-                          ),
+                      ),
+                      Expanded(
+                        child: _WireValueField(
+                          key: ValueKey('wire-${entry.key}'),
+                          levelKey: entry.key,
+                          initialValue: entry.value ?? '',
+                          onChanged: (val) {
+                            final next = Map<String, String?>.from(ordered);
+                            final trimmed = val.trim();
+                            next[entry.key] = trimmed.isEmpty ? null : trimmed;
+                            widget.onChanged(next);
+                          },
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
-                ],
+                ),
               ],
-            ),
+            ],
           ),
         ],
       ],

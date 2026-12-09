@@ -207,30 +207,39 @@ class _AsyncAttachmentThumbState extends State<_AsyncAttachmentThumb> {
                 title: widget.title,
               )
           : null,
-      child: Container(
+      child: SizedBox(
         width: 76,
         height: 76,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          color: t.fill1,
-          border: Border.all(color: t.sepStrong, width: 0.7),
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: ShapeDecoration(
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: t.sepStrong, width: 0.7),
+            ),
+          ),
+          child: ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(12),
+            child: ColoredBox(
+              color: t.fill1,
+              child: bytes != null
+                  ? Image.memory(
+                      bytes,
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                      cacheWidth: widget.thumbCachePx,
+                      errorBuilder: (_, __, ___) => Center(
+                        child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
+                      ),
+                    )
+                  : Center(
+                      child: _failed
+                          ? Icon(CupertinoIcons.photo_fill, size: 20, color: t.text3)
+                          : GrassBagActivityIndicator(radius: 8, color: t.text3),
+                    ),
+            ),
+          ),
         ),
-        clipBehavior: Clip.antiAlias,
-        child: bytes != null
-            ? Image.memory(
-                bytes,
-                fit: BoxFit.cover,
-                gaplessPlayback: true,
-                cacheWidth: widget.thumbCachePx,
-                errorBuilder: (_, __, ___) => Center(
-                  child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
-                ),
-              )
-            : Center(
-                child: _failed
-                    ? Icon(CupertinoIcons.photo_fill, size: 20, color: t.text3)
-                    : GrassBagActivityIndicator(radius: 8, color: t.text3),
-              ),
       ),
     );
   }
@@ -783,6 +792,25 @@ void _collapseWithViewportAnchor({
 /// Renders one `NormalizedTurn`: Apple iOS 26 luminous user bubble (with secret redaction
 /// & long-press [GlassContextMenu]), `dsh-Go`-grade borderless `StreamRow` + `StreamThread`
 /// multi-step timeline, and rich inline-Markdown assistant reply + deliverable cards.
+/// Tracks the most recent pointer-down turn & section inside the root `SelectionArea` so
+/// cross-viewport text selection quotes (`引用回复`) preserve exact `turnId` & `sourceLabel`
+/// jump-to-source metadata without nesting `SelectionArea`s!
+class GrassBagSelectionOriginTracker {
+  GrassBagSelectionOriginTracker._();
+
+  static String? lastTurnId;
+  static String? lastSourceLabel;
+
+  static void record({String? turnId, String? sourceLabel}) {
+    if (turnId != null && turnId.isNotEmpty) {
+      lastTurnId = turnId;
+    }
+    if (sourceLabel != null && sourceLabel.isNotEmpty) {
+      lastSourceLabel = sourceLabel;
+    }
+  }
+}
+
 class TurnView extends ConsumerWidget {
   const TurnView({
     super.key,
@@ -938,6 +966,15 @@ class TurnView extends ConsumerWidget {
           uploadDoneCount: turn.isStreaming ? s.uploadDoneCount : 0,
           uploadTotalCount: turn.isStreaming ? s.uploadTotalCount : 0,
           streamStalled: turn.isStreaming ? s.streamStalled : false,
+          waitingInteractionKind: (turn.isStreaming || (isLastTurn && s.isStreaming))
+              ? (s.pendingApprovalCommand != null
+                  ? 'approval'
+                  : (s.activeQuestion != null
+                      ? 'question'
+                      : (s.activeCordisRequest != null ? 'cordis' : null)))
+              : null,
+          isTemporaryChat: s.isTemporaryChat,
+          totalTurnsCount: s.turns.length,
           resolvedTurnIdx: turnIndex ??
               s.turns.indexWhere(( candidate) => candidate.turnId == turn.turnId),
           branchInfo: () {
@@ -977,6 +1014,26 @@ class TurnView extends ConsumerWidget {
             }
           }
         : null;
+
+    Future<void> handleRecallTurn() async {
+      if (turn.userMessage == null) return;
+      final afterCount = (slice.resolvedTurnIdx >= 0 &&
+              slice.totalTurnsCount > slice.resolvedTurnIdx + 1)
+          ? (slice.totalTurnsCount - slice.resolvedTurnIdx - 1)
+          : 0;
+      if (!turn.isStreaming && afterCount > 0) {
+        final confirmed = await showGrassBagConfirmDialog(
+          context,
+          title: '撤回此条消息？',
+          message: '撤回后将回退本条及后续 $afterCount 轮对话，并将消息文字、附件与引用放回输入框重新编辑。',
+          confirmLabel: '撤回并编辑',
+          isDestructive: false,
+        );
+        if (!confirmed || !context.mounted) return;
+      }
+      GrassBagHaptics.selection();
+      await ctrl.recallTurn(turn);
+    }
 
     final completedToolCount = visibleProcessSteps.whereType<ToolStep>().length;
     final subagentSteps = visibleProcessSteps
@@ -1076,7 +1133,7 @@ class TurnView extends ConsumerWidget {
     final timelineWidgets = <Widget>[];
     for (var segIndex = 0; segIndex < segments.length; segIndex++) {
       final seg = segments[segIndex];
-      final topGap = segIndex == 0 ? (isCompactW ? 8.0 : 14.0) : 10.0;
+      final topGap = segIndex == 0 ? (isCompactW ? 10.0 : 14.0) : 10.0;
       if (seg is _TurnProcessSegment) {
         final pIdx = renderedProcessIdx++;
         final segExpanded = _segmentMaskBit(slice.expandedSegMask, pIdx);
@@ -1085,13 +1142,15 @@ class TurnView extends ConsumerWidget {
         final isLastProcessSeg = identical(seg, lastProcessSegment);
         // Fold cleanly as soon as assistant prose starts streaming (Codex rhythm): prevents a
         // 200-400px process block from collapsing ABOVE the paragraph the user is reading!
+        final segHasToolError =
+            seg.steps.any((st) => st is ToolStep && st.status == 'error');
         final isLiveSeg = turn.isStreaming &&
             trailingIsProcess &&
             isLastProcessSeg &&
             turn.assistantText.isEmpty;
         final segOpen = isLiveSeg
             ? !segCollapsed
-            : (isCancelledTurn && isLastProcessSeg
+            : ((isCancelledTurn && isLastProcessSeg) || segHasToolError
                 ? !segCollapsed
                 : (slice.autoFoldSteps
                     ? (segExpanded || segChildExpanded)
@@ -1109,6 +1168,7 @@ class TurnView extends ConsumerWidget {
               hasExpandedChild: segChildExpanded,
               isLiveSegment: isLiveSeg,
               isLastProcessSegment: isLastProcessSeg,
+              waitingInteractionKind: isLiveSeg ? slice.waitingInteractionKind : null,
               canTranslateCot: slice.canTranslateCot,
               onToggleOpen: () => ctrl.toggleTurnProcessFor(
                 seg.segmentKey,
@@ -1152,6 +1212,7 @@ class TurnView extends ConsumerWidget {
             child: _AssistantBody(
               key: ValueKey('prose-${seg.step.id}'),
               turnId: '${slice.activeHostId}:${turn.stableKey}:prose:${seg.step.id}',
+              rawTurnId: turn.turnId,
               text: proseText,
               isStreaming: false,
               showFooter: false,
@@ -1160,7 +1221,7 @@ class TurnView extends ConsumerWidget {
                 Clipboard.setData(ClipboardData(text: proseText));
               },
               onQuoteText: (excerpt) => handleQuoteExcerpt(excerpt, sourceLabel: 'AI 回复'),
-              onFork: () {},
+              onFork: null,
               onFeedback: (_) {},
               onDeliverableTap: (_) {},
             ),
@@ -1181,6 +1242,7 @@ class TurnView extends ConsumerWidget {
               msg: turn.userMessage!,
               turnId: turn.turnId,
               isSteer: turn.isSteer,
+              isTurnStreaming: turn.isStreaming,
               branchInfo: slice.branchInfo,
               onSwitchBranch: slice.resolvedTurnIdx >= 0
                   ? (delta) => ctrl.switchBranchVariant(slice.resolvedTurnIdx, delta)
@@ -1189,13 +1251,35 @@ class TurnView extends ConsumerWidget {
                 Clipboard.setData(ClipboardData(text: turn.userMessage!.text));
               },
               onPrefillPrompt: effectiveEditTurn != null ? (_) => effectiveEditTurn() : onPrefillPrompt,
-              onQuoteText: (excerpt) => handleQuoteExcerpt(excerpt, sourceLabel: '我的提问'),
+              onQuoteText: (excerpt) {
+                final cleanQuote = GrassBagController.splitLeadingMarkdownQuote(excerpt).body.trim();
+                handleQuoteExcerpt(
+                  cleanQuote.isNotEmpty ? cleanQuote : excerpt,
+                  sourceLabel: '我的提问',
+                );
+              },
+              onRecallTurn: () => unawaited(handleRecallTurn()),
+              onRegenerate: (!turn.isStreaming && effectiveRegenerate != null)
+                  ? effectiveRegenerate
+                  : null,
+              onForkBefore: (!slice.isTemporaryChat && slice.resolvedTurnIdx > 0)
+                  ? () {
+                      final allTurns = ref.read(appProvider).turns;
+                      if (slice.resolvedTurnIdx - 1 < allTurns.length) {
+                        unawaited(
+                          ctrl.forkActiveSession(
+                            turnId: allTurns[slice.resolvedTurnIdx - 1].turnId,
+                          ),
+                        );
+                      }
+                    }
+                  : null,
             ),
           ),
         if (timelineWidgets.isNotEmpty)
           ...timelineWidgets
         else if (turn.isStreaming && turn.assistantText.isEmpty) ...[
-          const SizedBox(height: 16),
+          SizedBox(height: isCompactW ? 10 : 14),
           RepaintBoundary(
             child: _LiveAwaitingResponseRow(
               isCreatingSession: slice.isCreatingSession,
@@ -1203,6 +1287,7 @@ class TurnView extends ConsumerWidget {
               uploadDone: slice.uploadDoneCount,
               uploadTotal: slice.uploadTotalCount,
               startedAtMs: turn.userMessage?.createdAt,
+              waitingInteractionKind: slice.waitingInteractionKind,
             ),
           ),
         ],
@@ -1259,6 +1344,37 @@ class TurnView extends ConsumerWidget {
                             const SizedBox(width: 4),
                             Text(
                               '重试',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: streaming ? t.text3.withValues(alpha: 0.45) : t.primary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  if (turn.userMessage != null)
+                    GrassBagSpringTap(
+                      key: const ValueKey('cancelled-turn-recall-btn'),
+                      enabled: !streaming,
+                      onTap: () => unawaited(handleRecallTurn()),
+                      pressedScale: 0.94,
+                      child: GrassBagFresnelGlassSurface(
+                        isPill: true,
+                        innerWell: true,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              CupertinoIcons.arrow_uturn_left,
+                              size: 11.5,
+                              color: streaming ? t.text3.withValues(alpha: 0.45) : t.primary,
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '撤回重改',
                               style: TextStyle(
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w600,
@@ -1337,7 +1453,7 @@ class TurnView extends ConsumerWidget {
         ],
         if (turn.assistantText.isNotEmpty ||
             turn.deliverables.isNotEmpty ||
-            (!turn.isStreaming && hasIntermediateProse && !turn.hasError) ||
+            (!turn.isStreaming && hasIntermediateProse) ||
             (!turn.isStreaming &&
                 hasNonProseSteps &&
                 !turn.hasError &&
@@ -1405,7 +1521,12 @@ class TurnView extends ConsumerWidget {
                   step.subagentSessionId!,
                   childTitle: step.title,
                 ),
-                onFork: () => ctrl.forkActiveSession(turnId: turn.turnId),
+                onFork: slice.isTemporaryChat
+                    ? null
+                    : () => ctrl.forkActiveSession(turnId: turn.turnId),
+                onRecallTurn: turn.userMessage != null
+                    ? () => unawaited(handleRecallTurn())
+                    : null,
                 onFeedback: (rating) => ctrl.putTurnFeedback(turn.turnId, rating),
                 onRegenerate: turn.hasError ? null : effectiveRegenerate,
                 onSwitchModelAndRetry: (!turn.hasError && effectiveRegenerate != null)
@@ -1448,6 +1569,7 @@ class TurnView extends ConsumerWidget {
                 ? () => unawaited(ctrl.continueTurn(turn))
                 : null,
             onEdit: effectiveEditTurn,
+            onRecall: turn.userMessage != null ? () => unawaited(handleRecallTurn()) : null,
             onOpenModel: () => showModelSheet(
               context,
               ref,
@@ -1473,13 +1595,20 @@ class TurnView extends ConsumerWidget {
             onDismiss: effectiveDismissLocal,
           ),
         ],
-        const SizedBox(height: 18),
+        SizedBox(height: isCompactW ? 26 : 30),
       ],
     );
 
     // ALWAYS mount `_TurnEntrance` unconditionally so flipping `animateEntrance`
     // from `true -> false` on the 2nd build NEVER unmounts/remounts the turn subtree!
-    return _TurnEntrance(animate: animateEntrance, child: body);
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => GrassBagSelectionOriginTracker.record(
+        turnId: turn.turnId,
+        sourceLabel: 'AI 回复',
+      ),
+      child: _TurnEntrance(animate: animateEntrance, child: body),
+    );
   }
 }
 
@@ -1567,6 +1696,7 @@ class _LiveAwaitingResponseRow extends ConsumerStatefulWidget {
     this.uploadDone = 0,
     this.uploadTotal = 0,
     this.startedAtMs,
+    this.waitingInteractionKind,
   });
 
   final bool isCreatingSession;
@@ -1574,6 +1704,7 @@ class _LiveAwaitingResponseRow extends ConsumerStatefulWidget {
   final int uploadDone;
   final int uploadTotal;
   final int? startedAtMs;
+  final String? waitingInteractionKind;
 
   @override
   ConsumerState<_LiveAwaitingResponseRow> createState() => _LiveAwaitingResponseRowState();
@@ -1586,11 +1717,12 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
 
   void _syncTimer() {
     final active = WidgetsBinding.instance is WidgetsFlutterBinding &&
+        widget.waitingInteractionKind == null &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.of(context)?.isCurrent ?? true);
     if (active) {
       _timer ??= Timer.periodic(const Duration(milliseconds: 100), (_) {
-        if (!mounted) return;
+        if (!mounted || widget.waitingInteractionKind != null) return;
         final tenths = (DateTime.now().millisecondsSinceEpoch - _originMs) ~/ 100;
         if (tenths != _elapsedTenthsNotifier.value) {
           _elapsedTenthsNotifier.value = tenths;
@@ -1617,6 +1749,14 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
   }
 
   @override
+  void didUpdateWidget(covariant _LiveAwaitingResponseRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.waitingInteractionKind != widget.waitingInteractionKind) {
+      _syncTimer();
+    }
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _syncTimer();
@@ -1630,6 +1770,15 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
   }
 
   String _phaseLabel(String? livePhase, int elapsedTenths) {
+    if (widget.waitingInteractionKind == 'approval') {
+      return '等待你授权执行操作…';
+    }
+    if (widget.waitingInteractionKind == 'question') {
+      return '助手正在等待你回答问题…';
+    }
+    if (widget.waitingInteractionKind == 'cordis') {
+      return '等待确认动态扩展运行…';
+    }
     if (widget.isCreatingSession || widget.sendStage == SendStage.creatingSession) {
       return '正在创建对话并接入工作区…';
     }
@@ -1655,6 +1804,8 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
   Widget build(BuildContext context) {
     final livePhase = ref.watch(appProvider.select((s) => s.sessionTelemetry.livePhase));
     final t = GrassBagTokens.of(context);
+    final isWaitingUser = widget.waitingInteractionKind != null;
+    final statusDotColor = isWaitingUser ? t.warn : t.primary;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 2),
       child: Row(
@@ -1663,21 +1814,32 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
             width: 24,
             height: 24,
             child: Center(
-              child: _BreathingStatusDot(color: t.primary),
+              child: _BreathingStatusDot(color: statusDotColor),
             ),
           ),
           const SizedBox(width: 8),
           Expanded(
             child: ValueListenableBuilder<int>(
               valueListenable: _elapsedTenthsNotifier,
-              builder: (_, tenths, __) => GrassBagShimmerText(
-                _phaseLabel(livePhase, tenths),
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w500,
-                  color: t.text2,
-                ),
-              ),
+              builder: (_, tenths, __) => isWaitingUser
+                  ? Text(
+                      _phaseLabel(livePhase, tenths),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: t.warn,
+                      ),
+                    )
+                  : GrassBagShimmerText(
+                      _phaseLabel(livePhase, tenths),
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w500,
+                        color: t.text2,
+                      ),
+                    ),
             ),
           ),
           RepaintBoundary(
@@ -1743,23 +1905,28 @@ class _TurnBranchVariantPill extends StatelessWidget {
                 pressedScale: 0.88,
                 enablePointerGlow: false,
                 haptic: true,
+                minHitWidth: 34,
+                minHitHeight: 32,
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
                   child: Icon(
                     CupertinoIcons.chevron_left,
-                    size: 10.5,
+                    size: 11.5,
                     color: t.primary,
                   ),
                 ),
               ),
             ),
-            Text(
-              '$currentIndex / $totalCount',
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-                fontFeatures: const [FontFeature.tabularFigures()],
-                color: t.text2,
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 2),
+              child: Text(
+                '$currentIndex / $totalCount',
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: t.text2,
+                ),
               ),
             ),
             Semantics(
@@ -1771,11 +1938,13 @@ class _TurnBranchVariantPill extends StatelessWidget {
                 pressedScale: 0.88,
                 enablePointerGlow: false,
                 haptic: true,
+                minHitWidth: 34,
+                minHitHeight: 32,
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
                   child: Icon(
                     CupertinoIcons.chevron_right,
-                    size: 10.5,
+                    size: 11.5,
                     color: t.primary,
                   ),
                 ),
@@ -1794,20 +1963,28 @@ class _UserMessageBlock extends StatefulWidget {
     required this.onCopy,
     this.turnId,
     this.isSteer = false,
+    this.isTurnStreaming = false,
     this.branchInfo,
     this.onSwitchBranch,
     this.onPrefillPrompt,
     this.onQuoteText,
+    this.onRecallTurn,
+    this.onRegenerate,
+    this.onForkBefore,
   });
 
   final NormalizedUserMessage msg;
   final String? turnId;
   final bool isSteer;
+  final bool isTurnStreaming;
   final ({int currentIndex, int totalCount, List<String> siblingIds})? branchInfo;
   final ValueChanged<int>? onSwitchBranch;
   final VoidCallback onCopy;
   final ValueChanged<String>? onPrefillPrompt;
   final ValueChanged<String>? onQuoteText;
+  final VoidCallback? onRecallTurn;
+  final VoidCallback? onRegenerate;
+  final VoidCallback? onForkBefore;
 
   @override
   State<_UserMessageBlock> createState() => _UserMessageBlockState();
@@ -1949,9 +2126,90 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
         },
       ),
     );
-    final bubble = Material(
-      type: MaterialType.transparency,
-      child: bubbleBox,
+    void openUserBubbleMenu(Offset globalPos, Rect? targetRect) {
+      unawaited(
+        showGrassBagGlassContextMenu(
+          context,
+          tier: ambientTier,
+          targetRect: targetRect,
+          globalAnchor: globalPos,
+          menuWidth: 232.0,
+          items: [
+            if (widget.onRecallTurn != null)
+              GrassBagContextMenuItem(
+                label: widget.isTurnStreaming ? '停止并撤回' : '撤回消息',
+                icon: CupertinoIcons.arrow_uturn_left,
+                accentColor: t.primary,
+                onTap: widget.onRecallTurn!,
+              ),
+            if (widget.onPrefillPrompt != null &&
+                (widget.msg.text.trim().isNotEmpty || widget.msg.attachments.isNotEmpty))
+              GrassBagContextMenuItem(
+                label: '编辑重发',
+                icon: CupertinoIcons.pencil,
+                onTap: () => widget.onPrefillPrompt!(widget.msg.text),
+              ),
+            if (widget.onRegenerate != null && !widget.isTurnStreaming)
+              GrassBagContextMenuItem(
+                label: '重新生成回复',
+                icon: CupertinoIcons.arrow_clockwise,
+                onTap: widget.onRegenerate!,
+              ),
+            if (widget.onQuoteText != null && widget.msg.text.trim().isNotEmpty)
+              GrassBagContextMenuItem(
+                label: '引用提问',
+                icon: CupertinoIcons.quote_bubble,
+                dividerBefore: true,
+                onTap: () => widget.onQuoteText!(widget.msg.text),
+              ),
+            if (widget.msg.text.isNotEmpty)
+              GrassBagContextMenuItem(
+                label: '复制全文',
+                icon: CupertinoIcons.doc_on_doc,
+                onTap: _handleCopy,
+              ),
+            if (widget.onForkBefore != null && !widget.isTurnStreaming)
+              GrassBagContextMenuItem(
+                label: '从此处分叉对话',
+                icon: CupertinoIcons.arrow_branch,
+                dividerBefore: true,
+                onTap: widget.onForkBefore!,
+              ),
+          ],
+        ),
+      );
+    }
+
+    final bubble = Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => GrassBagSelectionOriginTracker.record(
+        turnId: widget.turnId,
+        sourceLabel: '我的提问',
+      ),
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onLongPressStart: widget.msg.text.trim().isEmpty
+            ? (d) {
+                final box = _headerKey.currentContext?.findRenderObject();
+                final rect = (box is RenderBox && box.hasSize && box.attached)
+                    ? (box.localToGlobal(Offset.zero) & box.size)
+                    : null;
+                GrassBagHaptics.selection();
+                openUserBubbleMenu(d.globalPosition, rect);
+              }
+            : null,
+        onSecondaryTapUp: (d) {
+          final box = _headerKey.currentContext?.findRenderObject();
+          final rect = (box is RenderBox && box.hasSize && box.attached)
+              ? (box.localToGlobal(Offset.zero) & box.size)
+              : null;
+          openUserBubbleMenu(d.globalPosition, rect);
+        },
+        child: Material(
+          type: MaterialType.transparency,
+          child: bubbleBox,
+        ),
+      ),
     );
 
     return LayoutBuilder(
@@ -2014,27 +2272,88 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                   ),
                   SelectionContainer.disabled(
                     child: Padding(
-                    padding: const EdgeInsets.only(top: 4, right: 4),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+                    padding: const EdgeInsets.only(top: 3, right: 2),
+                    child: Wrap(
+                      alignment: WrapAlignment.end,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 4,
+                      runSpacing: 2,
                       children: [
                         if (widget.branchInfo != null &&
                             widget.branchInfo!.totalCount > 1 &&
-                            widget.onSwitchBranch != null) ...[
+                            widget.onSwitchBranch != null)
                           _TurnBranchVariantPill(
                             currentIndex: widget.branchInfo!.currentIndex,
                             totalCount: widget.branchInfo!.totalCount,
                             onSwitch: widget.onSwitchBranch!,
                           ),
-                          const SizedBox(width: 6),
-                        ],
                         if (timeStr != null)
-                          Text(
-                            timeStr,
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                              color: t.text3.withValues(alpha: 0.72),
+                          GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () {
+                              final box = _headerKey.currentContext?.findRenderObject();
+                              final rect = (box is RenderBox && box.hasSize && box.attached)
+                                  ? (box.localToGlobal(Offset.zero) & box.size)
+                                  : null;
+                              GrassBagHaptics.selection();
+                              openUserBubbleMenu(rect?.bottomRight ?? Offset.zero, rect);
+                            },
+                            onLongPressStart: (d) {
+                              final box = _headerKey.currentContext?.findRenderObject();
+                              final rect = (box is RenderBox && box.hasSize && box.attached)
+                                  ? (box.localToGlobal(Offset.zero) & box.size)
+                                  : null;
+                              GrassBagHaptics.selection();
+                              openUserBubbleMenu(d.globalPosition, rect);
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+                              child: Text(
+                                timeStr,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                  color: t.text3.withValues(alpha: 0.74),
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (widget.isTurnStreaming && widget.onRecallTurn != null)
+                          Tooltip(
+                            message: '停止当前生成并将本条消息撤回输入框重新编辑',
+                            child: GrassBagSpringTap(
+                              key: const ValueKey('user-msg-live-recall-btn'),
+                              onTap: widget.onRecallTurn!,
+                              pressedScale: 0.92,
+                              enablePointerGlow: false,
+                              haptic: true,
+                              minHitHeight: 36,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                                decoration: ShapeDecoration(
+                                  color: t.primary.withValues(alpha: t.isDark ? 0.20 : 0.11),
+                                  shape: const StadiumBorder(),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      CupertinoIcons.arrow_uturn_left,
+                                      size: 11,
+                                      color: t.primary,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      '停止并撤回',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w600,
+                                        color: t.primary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
                             ),
                           ),
                         Focus(
@@ -2046,11 +2365,12 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                           },
                           child: () {
                             final iconColor =
-                                isDesktop ? t.text3 : t.text3.withValues(alpha: 0.56);
+                                isDesktop ? t.text3 : t.text3.withValues(alpha: 0.62);
                             final row = Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                if (timeStr != null) const SizedBox(width: 4),
+                                if (timeStr != null || widget.isTurnStreaming)
+                                  const SizedBox(width: 3),
                                 if (widget.msg.text.isNotEmpty)
                                   Tooltip(
                                     message: _copied
@@ -2076,9 +2396,11 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                                         pressedScale: 0.9,
                                         enablePointerGlow: false,
                                         haptic: true,
+                                        minHitWidth: 36,
+                                        minHitHeight: 34,
                                         child: SizedBox(
-                                          width: 36,
-                                          height: 34,
+                                          width: 32,
+                                          height: 28,
                                           child: Center(
                                             child: GrassBagCopyMorphIcon(
                                               copied: _copied,
@@ -2091,7 +2413,48 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                                       ),
                                     ),
                                   ),
-                                if (widget.onQuoteText != null && widget.msg.text.trim().isNotEmpty)
+                                if (!widget.isTurnStreaming && widget.onRecallTurn != null) ...[
+                                  const SizedBox(width: 2),
+                                  Tooltip(
+                                    message: '撤回消息到输入框',
+                                    child: FocusableActionDetector(
+                                      shortcuts: const {
+                                        SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+                                        SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+                                      },
+                                      actions: {
+                                        ActivateIntent: CallbackAction<ActivateIntent>(
+                                          onInvoke: (_) {
+                                            widget.onRecallTurn!();
+                                            return null;
+                                          },
+                                        ),
+                                      },
+                                      child: GrassBagSpringTap(
+                                        key: const ValueKey('user-msg-recall-btn'),
+                                        onTap: widget.onRecallTurn!,
+                                        pressedScale: 0.9,
+                                        enablePointerGlow: false,
+                                        haptic: true,
+                                        minHitWidth: 36,
+                                        minHitHeight: 34,
+                                        child: SizedBox(
+                                          width: 32,
+                                          height: 28,
+                                          child: Center(
+                                            child: Icon(
+                                              CupertinoIcons.arrow_uturn_left,
+                                              size: 13.5,
+                                              color: iconColor,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                                if (widget.onQuoteText != null && widget.msg.text.trim().isNotEmpty) ...[
+                                  const SizedBox(width: 2),
                                   Tooltip(
                                     message: '引用消息',
                                     child: FocusableActionDetector(
@@ -2115,9 +2478,11 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                                         pressedScale: 0.9,
                                         enablePointerGlow: false,
                                         haptic: true,
+                                        minHitWidth: 36,
+                                        minHitHeight: 34,
                                         child: SizedBox(
-                                          width: 36,
-                                          height: 34,
+                                          width: 32,
+                                          height: 28,
                                           child: Center(
                                             child: Icon(
                                               CupertinoIcons.quote_bubble,
@@ -2129,58 +2494,101 @@ class _UserMessageBlockState extends State<_UserMessageBlock> {
                                       ),
                                     ),
                                   ),
+                                ],
                                 if (widget.onPrefillPrompt != null &&
                                     (widget.msg.text.trim().isNotEmpty ||
-                                        widget.msg.attachments.isNotEmpty))
-                                  Consumer(
-                                    builder: (_, ref, __) {
-                                      final streaming =
-                                          ref.watch(appProvider.select((s) => s.isStreaming));
-                                      return Tooltip(
-                                        message: streaming ? '编辑并插话/排队重发' : '编辑重发',
-                                        child: FocusableActionDetector(
-                                          shortcuts: const {
-                                            SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-                                            SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+                                        widget.msg.attachments.isNotEmpty)) ...[
+                                  const SizedBox(width: 2),
+                                  Tooltip(
+                                    message: '编辑重发',
+                                    child: FocusableActionDetector(
+                                      shortcuts: const {
+                                        SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+                                        SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+                                      },
+                                      actions: {
+                                        ActivateIntent: CallbackAction<ActivateIntent>(
+                                          onInvoke: (_) {
+                                            widget.onPrefillPrompt!(widget.msg.text);
+                                            return null;
                                           },
-                                          actions: {
-                                            ActivateIntent: CallbackAction<ActivateIntent>(
-                                              onInvoke: (_) {
-                                                widget.onPrefillPrompt!(widget.msg.text);
-                                                return null;
-                                              },
-                                            ),
-                                          },
-                                          child: GrassBagSpringTap(
-                                            onTap: () => widget.onPrefillPrompt!(widget.msg.text),
-                                            pressedScale: 0.9,
-                                            haptic: true,
-                                            child: SizedBox(
-                                              width: 36,
-                                              height: 34,
-                                              child: Center(
-                                                child: Icon(
-                                                  CupertinoIcons.pencil,
-                                                  size: 13.5,
-                                                  color: iconColor,
-                                                ),
-                                              ),
+                                        ),
+                                      },
+                                      child: GrassBagSpringTap(
+                                        onTap: () => widget.onPrefillPrompt!(widget.msg.text),
+                                        pressedScale: 0.9,
+                                        enablePointerGlow: false,
+                                        haptic: true,
+                                        minHitWidth: 36,
+                                        minHitHeight: 34,
+                                        child: SizedBox(
+                                          width: 32,
+                                          height: 28,
+                                          child: Center(
+                                            child: Icon(
+                                              CupertinoIcons.pencil,
+                                              size: 13.5,
+                                              color: iconColor,
                                             ),
                                           ),
                                         ),
-                                      );
-                                    },
+                                      ),
+                                    ),
                                   ),
+                                ],
+                                const SizedBox(width: 2),
+                                Builder(
+                                  builder: (moreCtx) => Tooltip(
+                                    message: '更多消息操作',
+                                    child: GrassBagSpringTap(
+                                      key: const ValueKey('user-msg-more-btn'),
+                                      onTap: () {
+                                        final box = _headerKey.currentContext?.findRenderObject() ??
+                                            moreCtx.findRenderObject();
+                                        final rect = (box is RenderBox && box.hasSize && box.attached)
+                                            ? (box.localToGlobal(Offset.zero) & box.size)
+                                            : null;
+                                        openUserBubbleMenu(rect?.bottomRight ?? Offset.zero, rect);
+                                      },
+                                      pressedScale: 0.9,
+                                      enablePointerGlow: false,
+                                      haptic: true,
+                                      minHitWidth: 36,
+                                      minHitHeight: 34,
+                                      child: SizedBox(
+                                        width: 30,
+                                        height: 28,
+                                        child: Center(
+                                          child: Icon(
+                                            CupertinoIcons.ellipsis,
+                                            size: 13.5,
+                                            color: iconColor,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               ],
                             );
                             if (!isDesktop) return row;
                             final showActions = _hovered || _copied || _actionsFocused;
+                            // Collapse horizontal width to 0 when unhovered on desktop so the
+                            // timestamp & `< 1 / N >` branch pill sit flush-right under the bubble tail!
                             return IgnorePointer(
                               ignoring: !showActions,
-                              child: AnimatedOpacity(
-                                opacity: showActions ? 1.0 : 0.0,
-                                duration: const Duration(milliseconds: 140),
-                                child: row,
+                              child: ClipRect(
+                                child: AnimatedAlign(
+                                  alignment: Alignment.centerLeft,
+                                  widthFactor: showActions ? 1.0 : 0.0,
+                                  duration: const Duration(milliseconds: 160),
+                                  curve: Curves.easeOutCubic,
+                                  child: AnimatedOpacity(
+                                    opacity: showActions ? 1.0 : 0.0,
+                                    duration: const Duration(milliseconds: 140),
+                                    child: row,
+                                  ),
+                                ),
                               ),
                             );
                           }(),
@@ -2236,7 +2644,21 @@ class _UserMessageContent extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final hasAttachments = msg.attachments.isNotEmpty;
-    final hasReferences = msg.references.isNotEmpty;
+    final detachedReferences = <Map<String, dynamic>?>[
+      for (final refItem in msg.references)
+        () {
+          final kind = (refItem['kind'] ?? refItem['type'] ?? 'file').toString();
+          final path =
+              (refItem['path'] ?? refItem['value'] ?? refItem['id'] ?? '').toString().trim();
+          if (kind != 'session' &&
+              path.isNotEmpty &&
+              (msg.text.contains('@$path') || msg.text.contains('＠$path'))) {
+            return null;
+          }
+          return refItem;
+        }(),
+    ].whereType<Map<String, dynamic>>().toList(growable: false);
+    final hasReferences = detachedReferences.isNotEmpty;
     final lineCount = _countLines(msg.text);
     final isLongMessage = lineCount > 10 || msg.text.length > 620;
     final expandLabel = longExpanded
@@ -2287,54 +2709,56 @@ class _UserMessageContent extends StatelessWidget {
       );
       return Padding(
         padding: const EdgeInsets.only(bottom: 8),
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(9, 6, 10, 6),
-          decoration: BoxDecoration(
-            color: t.isDark
-                ? Colors.white.withValues(alpha: 0.06)
-                : Colors.black.withValues(alpha: 0.045),
-            borderRadius: BorderRadius.circular(11),
-            border: Border(
-              left: BorderSide(color: t.primary.withValues(alpha: 0.85), width: 2.5),
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(9, 6, 10, 6),
+            decoration: BoxDecoration(
+              color: t.isDark
+                  ? Colors.white.withValues(alpha: 0.065)
+                  : Colors.black.withValues(alpha: 0.045),
+              border: Border(
+                left: BorderSide(color: t.primary.withValues(alpha: 0.85), width: 2.5),
+              ),
             ),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(top: 2),
-                child: Icon(
-                  CupertinoIcons.quote_bubble_fill,
-                  size: 11,
-                  color: t.primary.withValues(alpha: 0.85),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Icon(
+                    CupertinoIcons.quote_bubble_fill,
+                    size: 11,
+                    color: t.primary.withValues(alpha: 0.85),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 6),
-              Flexible(
-                child: searchQ.isEmpty
-                    ? Text(
-                        quoteText,
-                        maxLines: longExpanded ? null : 3,
-                        overflow: longExpanded ? TextOverflow.visible : TextOverflow.ellipsis,
-                        style: quoteStyle,
-                      )
-                    : Text.rich(
-                        TextSpan(
+                const SizedBox(width: 6),
+                Flexible(
+                  child: searchQ.isEmpty
+                      ? Text(
+                          quoteText,
+                          maxLines: longExpanded ? null : 3,
+                          overflow: longExpanded ? TextOverflow.visible : TextOverflow.ellipsis,
                           style: quoteStyle,
-                          children: _buildHighlightedTextSpans(
-                            quoteText,
-                            searchQ,
-                            t,
-                            isActiveTurn: isActiveSearchTurn,
-                            baseStyle: quoteStyle,
+                        )
+                      : Text.rich(
+                          TextSpan(
+                            style: quoteStyle,
+                            children: _buildHighlightedTextSpans(
+                              quoteText,
+                              searchQ,
+                              t,
+                              isActiveTurn: isActiveSearchTurn,
+                              baseStyle: quoteStyle,
+                            ),
                           ),
+                          maxLines: longExpanded ? null : 3,
+                          overflow: longExpanded ? TextOverflow.visible : TextOverflow.ellipsis,
                         ),
-                        maxLines: longExpanded ? null : 3,
-                        overflow: longExpanded ? TextOverflow.visible : TextOverflow.ellipsis,
-                      ),
-              ),
-            ],
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -2402,7 +2826,7 @@ class _UserMessageContent extends StatelessWidget {
           inner = Text(text, maxLines: maxLines, overflow: overflow, style: style);
         } else {
           final tokenRe = RegExp(
-            r'(`[^`\n]+`)|((?:^|(?<=[\s\u3000，。！？；：、（）【】《》“”"()\[\]]))[@＠][^\s\u3000，。！？；：、（）【】《》“”"()\[\],;!?]+)',
+            r'(`[^`\n]+`)|((?:^|(?<=[^a-zA-Z0-9._+-]))[@＠][^\s\u3000，。！？；：、（）【】《》“”"' "'" r'()\[\]{}<>,;!?]+)',
           );
           final spans = <InlineSpan>[];
           var last = 0;
@@ -2430,41 +2854,124 @@ class _UserMessageContent extends StatelessWidget {
             } else {
               final isSess = tok.startsWith('@session:') || tok.startsWith('＠session:');
               final rawPath = tok.substring(1);
-              final canPreview = !isSess && _looksLikeWorkspaceFilePath(rawPath);
+              final isFolder = !isSess && rawPath.endsWith('/') && rawPath.length > 1;
+              final canPreview = !isSess && !isFolder && _looksLikeWorkspaceFilePath(rawPath);
               final anchor = canPreview ? parseFilePathAnchor(rawPath) : null;
-              spans.add(
-                WidgetSpan(
-                  alignment: PlaceholderAlignment.baseline,
-                  baseline: TextBaseline.alphabetic,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: anchor != null
-                        ? () => showWorkspaceFilePreviewSheet(
-                              context,
-                              path: anchor.path,
-                              initialLine: anchor.startLine,
-                              highlightEndLine: anchor.endLine,
-                            )
-                        : null,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                      decoration: BoxDecoration(
-                        color: (isSess ? t.dusk : t.primary)
-                            .withValues(alpha: t.isDark ? 0.22 : 0.12),
-                        borderRadius: BorderRadius.circular(5),
-                      ),
-                      child: Text(
-                        tok,
-                        style: style.copyWith(
-                          fontSize: (style.fontSize ?? 14.5) - 1.0,
-                          fontWeight: FontWeight.w600,
-                          color: isSess ? t.dusk : (t.isDark ? t.primaryHi : t.primary),
+              if (!isSess && !isFolder && !canPreview) {
+                spans.add(
+                  TextSpan(
+                    text: tok,
+                    style: style.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: t.isDark ? t.primaryHi : t.primary,
+                    ),
+                  ),
+                );
+              } else {
+                final cleanPath = anchor?.path ?? rawPath;
+                final String baseLabel;
+                if (isSess) {
+                  baseLabel = rawPath.replaceFirst(RegExp(r'^session:'), '');
+                } else if (isFolder) {
+                  final noTrail = rawPath.substring(0, rawPath.length - 1);
+                  final segs = noTrail.split('/').where((s) => s.isNotEmpty).toList(growable: false);
+                  baseLabel = segs.isNotEmpty ? '${segs.last}/' : rawPath;
+                } else {
+                  final segs =
+                      cleanPath.split('/').where((s) => s.isNotEmpty).toList(growable: false);
+                  baseLabel = segs.isNotEmpty ? segs.last : cleanPath;
+                }
+                final startL = anchor?.startLine;
+                final endL = anchor?.endLine;
+                final lineBadge = startL != null
+                    ? ((endL != null && endL > startL) ? 'L$startL-$endL' : 'L$startL')
+                    : '';
+                final accent = isSess ? t.dusk : (isFolder ? t.ok : t.primary);
+                final fg = isSess
+                    ? t.dusk
+                    : (isFolder ? t.ok : (t.isDark ? t.primaryHi : t.primary));
+                final icon = isSess
+                    ? CupertinoIcons.chat_bubble_text_fill
+                    : (isFolder ? CupertinoIcons.folder_fill : previewFileIcon(cleanPath));
+                spans.add(
+                  WidgetSpan(
+                    alignment: PlaceholderAlignment.middle,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 1.5, vertical: 0.5),
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: anchor != null
+                            ? () => showWorkspaceFilePreviewSheet(
+                                  context,
+                                  path: anchor.path,
+                                  title: baseLabel,
+                                  initialLine: anchor.startLine,
+                                  highlightEndLine: anchor.endLine,
+                                )
+                            : null,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.0),
+                          decoration: ShapeDecoration(
+                            color: accent.withValues(alpha: t.isDark ? 0.22 : 0.12),
+                            shape: RoundedSuperellipseBorder(
+                              borderRadius: BorderRadius.circular(7),
+                              side: BorderSide(
+                                color: accent.withValues(alpha: t.isDark ? 0.36 : 0.24),
+                                width: 0.65,
+                              ),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(icon, size: 11.5, color: fg),
+                              const SizedBox(width: 4),
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 164),
+                                child: Text(
+                                  baseLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: style.copyWith(
+                                    fontFamily: isSess ? null : 'monospace',
+                                    fontSize: (style.fontSize ?? 14.5) - 2.0,
+                                    height: 1.2,
+                                    fontWeight: FontWeight.w600,
+                                    color: fg,
+                                  ),
+                                ),
+                              ),
+                              if (lineBadge.isNotEmpty) ...[
+                                const SizedBox(width: 4),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 0.5),
+                                  decoration: ShapeDecoration(
+                                    color: accent.withValues(alpha: t.isDark ? 0.26 : 0.14),
+                                    shape: RoundedSuperellipseBorder(
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    lineBadge,
+                                    style: TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: 10,
+                                      height: 1.15,
+                                      fontWeight: FontWeight.w700,
+                                      fontFeatures: const [FontFeature.tabularFigures()],
+                                      color: fg,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-              );
+                );
+              }
             }
             last = m.end;
           }
@@ -2529,6 +3036,108 @@ class _UserMessageContent extends StatelessWidget {
               ],
             ),
           );
+        }
+        if (msg.text.contains('```') && (!isLongMessage || longExpanded)) {
+          final fenceRe = RegExp(r'```([^\n`]*)\n([\s\S]*?)```');
+          final matches = fenceRe.allMatches(msg.text).toList(growable: false);
+          if (matches.isNotEmpty) {
+            final baseStyle =
+                TextStyle(fontSize: 14.5, height: 1.55, letterSpacing: -0.1, color: t.text);
+            final blocks = <Widget>[];
+            var cursor = 0;
+            for (final m in matches) {
+              if (m.start > cursor) {
+                final prose = msg.text.substring(cursor, m.start).trim();
+                if (prose.isNotEmpty) {
+                  blocks.add(buildHighlightedUserText(prose, style: baseStyle));
+                  blocks.add(const SizedBox(height: 8));
+                }
+              }
+              final lang = (m.group(1) ?? '').trim();
+              final code = (m.group(2) ?? '').trimRight();
+              blocks.add(
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.fromLTRB(10, 7, 10, 8),
+                  decoration: ShapeDecoration(
+                    color: t.isDark
+                        ? Colors.black.withValues(alpha: 0.28)
+                        : Colors.black.withValues(alpha: 0.055),
+                    shape: RoundedSuperellipseBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      side: BorderSide(
+                        color: t.isDark ? Colors.white.withValues(alpha: 0.09) : t.sep,
+                        width: 0.55,
+                      ),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            lang.isEmpty ? 'code' : lang,
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: t.text3,
+                            ),
+                          ),
+                          const Spacer(),
+                          SelectionContainer.disabled(
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                Clipboard.setData(ClipboardData(text: code));
+                                GrassBagHaptics.selection();
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                                child: Icon(CupertinoIcons.doc_on_doc, size: 12, color: t.text3),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        code,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontSize: 12.5,
+                          height: 1.45,
+                          color: t.text,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+              blocks.add(const SizedBox(height: 8));
+              cursor = m.end;
+            }
+            if (cursor < msg.text.length) {
+              final tail = msg.text.substring(cursor).trim();
+              if (tail.isNotEmpty) {
+                blocks.add(buildHighlightedUserText(tail, style: baseStyle));
+              }
+            }
+            if (blocks.isNotEmpty && blocks.last is SizedBox) {
+              blocks.removeLast();
+            }
+            if (isLongMessage) {
+              blocks.add(const SizedBox(height: 6));
+              blocks.add(buildExpandToggle());
+            }
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: blocks,
+            );
+          }
         }
         if (!isLongMessage) {
           return buildHighlightedUserText(
@@ -2848,33 +3457,40 @@ class _UserMessageContent extends StatelessWidget {
                                     ),
                               child: Hero(
                                 tag: heroTag,
-                                child: Container(
+                                child: SizedBox(
                                   width: 76,
                                   height: 76,
-                                  decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(color: t.sepStrong, width: 0.7),
+                                  child: DecoratedBox(
+                                    position: DecorationPosition.foreground,
+                                    decoration: ShapeDecoration(
+                                      shape: RoundedSuperellipseBorder(
+                                        borderRadius: BorderRadius.circular(12),
+                                        side: BorderSide(color: t.sepStrong, width: 0.7),
+                                      ),
+                                    ),
+                                    child: ClipRSuperellipse(
+                                      borderRadius: BorderRadius.circular(12),
+                                      child: imgBytes != null
+                                          ? Image.memory(
+                                              imgBytes,
+                                              fit: BoxFit.cover,
+                                              gaplessPlayback: true,
+                                              cacheWidth: thumbCachePx,
+                                              errorBuilder: (_, __, ___) => Center(
+                                                child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
+                                              ),
+                                            )
+                                          : Image.network(
+                                              imgUrl!,
+                                              fit: BoxFit.cover,
+                                              gaplessPlayback: true,
+                                              cacheWidth: thumbCachePx,
+                                              errorBuilder: (_, __, ___) => Center(
+                                                child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
+                                              ),
+                                            ),
+                                    ),
                                   ),
-                                  clipBehavior: Clip.antiAlias,
-                                  child: imgBytes != null
-                                      ? Image.memory(
-                                          imgBytes,
-                                          fit: BoxFit.cover,
-                                          gaplessPlayback: true,
-                                          cacheWidth: thumbCachePx,
-                                          errorBuilder: (_, __, ___) => Center(
-                                            child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
-                                          ),
-                                        )
-                                      : Image.network(
-                                          imgUrl!,
-                                          fit: BoxFit.cover,
-                                          gaplessPlayback: true,
-                                          cacheWidth: thumbCachePx,
-                                          errorBuilder: (_, __, ___) => Center(
-                                            child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
-                                          ),
-                                        ),
                                 ),
                               ),
                             );
@@ -2908,12 +3524,14 @@ class _UserMessageContent extends StatelessWidget {
                                   : null);
                           final chip = Container(
                             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4.5),
-                            decoration: BoxDecoration(
+                            decoration: ShapeDecoration(
                               color: t.isDark
                                   ? Colors.white.withValues(alpha: 0.08)
-                                  : Colors.white.withValues(alpha: 0.72),
-                              borderRadius: BorderRadius.circular(9),
-                              border: Border.all(color: t.sep, width: 0.5),
+                                  : Colors.white.withValues(alpha: 0.74),
+                              shape: RoundedSuperellipseBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                side: BorderSide(color: t.sep, width: 0.5),
+                              ),
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
@@ -2983,68 +3601,106 @@ class _UserMessageContent extends StatelessWidget {
               spacing: 5,
               runSpacing: 5,
               children: [
-                for (final refItem in msg.references)
+                for (final refItem in detachedReferences)
                   () {
                     final kind = (refItem['kind'] ?? refItem['type'] ?? 'file').toString();
                     final path = (refItem['path'] ?? refItem['value'] ?? refItem['id'] ?? '').toString().trim();
                     final label = (refItem['label'] ?? refItem['name'] ?? path).toString().trim();
                     if (label.isEmpty) return const SizedBox.shrink();
                     final isSession = kind == 'session';
-                    final baseLabel = !isSession && label.contains('/')
-                        ? (label.split('/').where((s) => s.isNotEmpty).lastOrNull ?? label)
-                        : label;
+                    final isFolder = !isSession && (kind == 'folder' || path.endsWith('/'));
+                    final anchor = (!isSession && !isFolder && path.isNotEmpty)
+                        ? parseFilePathAnchor(path)
+                        : null;
+                    final String baseLabel;
+                    if (isSession) {
+                      baseLabel = label;
+                    } else if (isFolder) {
+                      final noTrail = path.endsWith('/') && path.length > 1
+                          ? path.substring(0, path.length - 1)
+                          : path;
+                      final segs = noTrail.split('/').where((s) => s.isNotEmpty).toList();
+                      baseLabel = segs.isNotEmpty ? '${segs.last}/' : label;
+                    } else {
+                      final clean = anchor?.path ?? label;
+                      baseLabel = clean.contains('/')
+                          ? (clean.split('/').where((s) => s.isNotEmpty).lastOrNull ?? clean)
+                          : clean;
+                    }
+                    final lineBadge = anchor?.startLine != null
+                        ? (anchor!.endLine != null && anchor.endLine! > anchor.startLine!
+                            ? ' L${anchor.startLine}-${anchor.endLine}'
+                            : ' L${anchor.startLine}')
+                        : '';
+                    final accent = isSession ? t.dusk : (isFolder ? t.ok : t.primary);
+                    final fg = isSession
+                        ? t.dusk
+                        : (isFolder ? t.ok : (t.isDark ? t.primaryHi : t.primary));
                     final pill = Container(
                       padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 3.5),
-                      decoration: BoxDecoration(
+                      decoration: ShapeDecoration(
                         color: t.isDark
-                            ? t.primary.withValues(alpha: 0.16)
-                            : Colors.white.withValues(alpha: 0.72),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: t.primary.withValues(alpha: 0.28),
-                          width: 0.6,
+                            ? accent.withValues(alpha: 0.18)
+                            : Colors.white.withValues(alpha: 0.78),
+                        shape: RoundedSuperellipseBorder(
+                          borderRadius: BorderRadius.circular(9),
+                          side: BorderSide(
+                            color: accent.withValues(alpha: 0.30),
+                            width: 0.6,
+                          ),
                         ),
                       ),
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
-                            isSession ? CupertinoIcons.chat_bubble_text : CupertinoIcons.at,
-                            size: 11,
-                            color: t.primary,
+                            isSession
+                                ? CupertinoIcons.chat_bubble_text_fill
+                                : (isFolder
+                                    ? CupertinoIcons.folder_fill
+                                    : previewFileIcon(anchor?.path ?? path)),
+                            size: 11.5,
+                            color: fg,
                           ),
                           const SizedBox(width: 4),
                           ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 180),
                             child: Text(
-                              baseLabel,
+                              '$baseLabel$lineBadge',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontFamily: isSession ? null : 'monospace',
                                 fontSize: 11,
-                                fontWeight: FontWeight.w500,
-                                color: t.isDark ? t.primaryHi : t.primary,
+                                fontWeight: FontWeight.w600,
+                                color: fg,
                               ),
                             ),
                           ),
                         ],
                       ),
                     );
-                    if (!isSession && path.isNotEmpty) {
+                    if (!isSession && !isFolder && anchor != null && anchor.path.isNotEmpty) {
                       return GrassBagSpringTap(
-                        onTap: () => showWorkspaceFilePreviewSheet(context, path: path, title: baseLabel),
+                        onTap: () => showWorkspaceFilePreviewSheet(
+                          context,
+                          path: anchor.path,
+                          title: baseLabel,
+                          initialLine: anchor.startLine,
+                          highlightEndLine: anchor.endLine,
+                        ),
                         pressedScale: 0.95,
                         child: pill,
                       );
                     }
                     if (isSession && path.isNotEmpty) {
+                      final cleanSid = path.replaceFirst(RegExp(r'^session:'), '');
                       return GrassBagSpringTap(
                         onTap: () {
                           try {
                             ProviderScope.containerOf(context, listen: false)
                                 .read(appProvider.notifier)
-                                .selectSession(path);
+                                .selectSession(cleanSid);
                           } catch (_) {}
                         },
                         pressedScale: 0.95,
@@ -3163,30 +3819,36 @@ class _RemoteAttachmentThumbState extends ConsumerState<_RemoteAttachmentThumb> 
                   unawaited(_load());
                 }
               : null),
-      child: Container(
+      child: SizedBox(
         width: 76,
         height: 76,
-        decoration: BoxDecoration(
-          color: t.fill2,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: t.sepStrong, width: 0.7),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: bytes != null
-            ? Image.memory(
-                bytes,
-                fit: BoxFit.cover,
-                gaplessPlayback: true,
-                cacheWidth: widget.thumbCachePx,
-                errorBuilder: (_, __, ___) => Center(
-                  child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
-                ),
-              )
-            : Center(
-                child: _loading
-                    ? GrassBagActivityIndicator(radius: 7, color: t.text3)
-                    : Column(
-                        mainAxisSize: MainAxisSize.min,
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: ShapeDecoration(
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: t.sepStrong, width: 0.7),
+            ),
+          ),
+          child: ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(12),
+            child: ColoredBox(
+              color: t.fill2,
+              child: bytes != null
+                  ? Image.memory(
+                      bytes,
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                      cacheWidth: widget.thumbCachePx,
+                      errorBuilder: (_, __, ___) => Center(
+                        child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
+                      ),
+                    )
+                  : Center(
+                      child: _loading
+                          ? GrassBagActivityIndicator(radius: 7, color: t.text3)
+                          : Column(
+                              mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(CupertinoIcons.refresh, size: 16, color: t.text3),
                           const SizedBox(height: 3),
@@ -3196,7 +3858,10 @@ class _RemoteAttachmentThumbState extends ConsumerState<_RemoteAttachmentThumb> 
                           ),
                         ],
                       ),
-              ),
+                    ),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -3210,11 +3875,13 @@ class _LiveElapsedClock extends StatefulWidget {
     this.startedAtMs,
     this.style,
     this.minTenths = 3,
+    this.paused = false,
   });
 
   final int? startedAtMs;
   final TextStyle? style;
   final int minTenths;
+  final bool paused;
 
   @override
   State<_LiveElapsedClock> createState() => _LiveElapsedClockState();
@@ -3239,11 +3906,12 @@ class _LiveElapsedClockState extends State<_LiveElapsedClock> {
 
   void _syncTimer() {
     final active = WidgetsBinding.instance is WidgetsFlutterBinding &&
+        !widget.paused &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.of(context)?.isCurrent ?? true);
     if (active) {
       _timer ??= Timer.periodic(const Duration(milliseconds: 100), (_) {
-        if (!mounted) return;
+        if (!mounted || widget.paused) return;
         final tenths = (DateTime.now().millisecondsSinceEpoch - _originMs) ~/ 100;
         // After 10s we only display integer seconds, so avoid redundant repaints on sub-second ticks.
         final prev = _tenthsNotifier.value;
@@ -3269,6 +3937,9 @@ class _LiveElapsedClockState extends State<_LiveElapsedClock> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.startedAtMs != widget.startedAtMs && widget.startedAtMs != null) {
       _initOrigin();
+    }
+    if (oldWidget.paused != widget.paused) {
+      _syncTimer();
     }
   }
 
@@ -3520,6 +4191,7 @@ class _TurnProcessBlock extends StatefulWidget {
     this.hasExpandedChild = false,
     this.isLiveSegment = true,
     this.isLastProcessSegment = true,
+    this.waitingInteractionKind,
     required this.canTranslateCot,
     required this.onToggleOpen,
     required this.onToggleStep,
@@ -3537,6 +4209,7 @@ class _TurnProcessBlock extends StatefulWidget {
   final bool hasExpandedChild;
   final bool isLiveSegment;
   final bool isLastProcessSegment;
+  final String? waitingInteractionKind;
   final bool canTranslateCot;
   final VoidCallback onToggleOpen;
   final ValueChanged<String> onToggleStep;
@@ -3725,7 +4398,9 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                   height: 24,
                   child: Center(
                     child: segStreaming
-                        ? _BreathingStatusDot(color: t.primary)
+                        ? _BreathingStatusDot(
+                            color: widget.waitingInteractionKind != null ? t.warn : t.primary,
+                          )
                         : Icon(
                             hasSegmentError
                                 ? CupertinoIcons.exclamationmark_circle_fill
@@ -3743,12 +4418,27 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                 Expanded(
                   child: SelectionContainer.disabled(
                     child: segStreaming
-                        ? _LiveProcessSummaryText(
-                            runningTool: runningTool,
-                            runningToolCount: runningToolCount,
-                            hasAssistantText: turn.assistantText.isNotEmpty,
-                            hasReasoning: reasonCount > 0,
-                          )
+                        ? (widget.waitingInteractionKind != null
+                            ? Text(
+                                widget.waitingInteractionKind == 'approval'
+                                    ? '等待你授权执行操作…'
+                                    : (widget.waitingInteractionKind == 'question'
+                                        ? '助手正在等待你回答问题…'
+                                        : '等待确认动态扩展运行…'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: t.warn,
+                                ),
+                              )
+                            : _LiveProcessSummaryText(
+                                runningTool: runningTool,
+                                runningToolCount: runningToolCount,
+                                hasAssistantText: turn.assistantText.isNotEmpty,
+                                hasReasoning: reasonCount > 0,
+                              ))
                         : Text(
                             settledSummaryText,
                             maxLines: 1,
@@ -3764,7 +4454,10 @@ class _TurnProcessBlockState extends State<_TurnProcessBlock> {
                 ),
                 if (segStreaming) ...[
                   const SizedBox(width: 6),
-                  _LiveElapsedClock(startedAtMs: turn.userMessage?.createdAt),
+                  _LiveElapsedClock(
+                    startedAtMs: turn.userMessage?.createdAt,
+                    paused: widget.waitingInteractionKind != null,
+                  ),
                   const SizedBox(width: 6),
                 ] else if (errTools > 0) ...[
                   const SizedBox(width: 6),
@@ -4213,15 +4906,20 @@ class _ToolBurstGroupRowState extends ConsumerState<_ToolBurstGroupRow> {
                     ),
                   ),
                   const SizedBox(width: 6),
-                  Text(
-                    summaryLabel,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w500,
-                      color: effectiveOpen ? t.text : t.text2,
-                    ),
-                  ),
                   if (!effectiveOpen && sampleSuffix.isNotEmpty) ...[
+                    Flexible(
+                      flex: 0,
+                      child: Text(
+                        summaryLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: t.text2,
+                        ),
+                      ),
+                    ),
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 6),
                       child: Container(
@@ -4243,7 +4941,18 @@ class _ToolBurstGroupRowState extends ConsumerState<_ToolBurstGroupRow> {
                       ),
                     ),
                   ] else
-                    const Spacer(),
+                    Expanded(
+                      child: Text(
+                        summaryLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                          color: effectiveOpen ? t.text : t.text2,
+                        ),
+                      ),
+                    ),
                   if (totalMs >= 100) ...[
                     const SizedBox(width: 6),
                     Text(
@@ -4858,59 +5567,60 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
       subtitle: '约 $charCount 字 · 可长按选取或一键复制',
       icon: CupertinoIcons.sparkles,
       expandable: true,
+      initialExpanded: true,
+      scrollableBody: false,
       bodyBuilder: (ctx) {
         final st = GrassBagTokens.of(ctx);
         final tier = ProviderScope.containerOf(ctx, listen: false).read(appProvider).glassTier;
-        final metrics = GrassBagSheetMetrics.maybeOf(ctx);
-        final maxH = (metrics != null && metrics.expanded)
-            ? math.max(380.0, metrics.maxBodyHeight - 96.0)
-            : 420.0;
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            GrassBagFresnelGlassSurface(
-              borderRadius: 18,
-              innerWell: true,
-              tintColor: st.isDark
-                  ? const Color(0xFF101926).withValues(alpha: 0.42)
-                  : Colors.white.withValues(alpha: 0.62),
-              padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: maxH),
-                child: _AutoScrollSelectableTextSheetBody(
-                  child: _ThinkingRichProse(
-                    text: text,
-                    fontSize: 13.5,
-                    lineHeight: 1.7,
-                    bodyColor: st.text2,
-                    headingColor: st.text,
-                    mutedColor: st.text3,
-                    codeBg: st.isDark
-                        ? Colors.white.withValues(alpha: 0.08)
-                        : st.primary.withValues(alpha: 0.08),
-                    codeFg: st.isDark ? st.primaryHi : st.primary,
-                    accentColor: st.primary,
+        var copiedAll = false;
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) => Column(
+            mainAxisSize: MainAxisSize.max,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(
+                child: GrassBagFresnelGlassSurface(
+                  borderRadius: 18,
+                  innerWell: true,
+                  tintColor: st.isDark
+                      ? const Color(0xFF101926).withValues(alpha: 0.42)
+                      : Colors.white.withValues(alpha: 0.62),
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+                  child: _AutoScrollSelectableTextSheetBody(
+                    child: _ThinkingRichProse(
+                      text: text,
+                      fontSize: 13.5,
+                      lineHeight: 1.7,
+                      bodyColor: st.text2,
+                      headingColor: st.text,
+                      mutedColor: st.text3,
+                      codeBg: st.isDark
+                          ? Colors.white.withValues(alpha: 0.08)
+                          : st.primary.withValues(alpha: 0.08),
+                      codeFg: st.isDark ? st.primaryHi : st.primary,
+                      accentColor: st.primary,
+                    ),
                   ),
                 ),
               ),
-            ),
-            const SizedBox(height: 12),
-            GrassBagSecondaryGlassButton(
-              label: '复制全部思考内容',
-              icon: CupertinoIcons.doc_on_doc,
-              height: 40,
-              tier: tier,
-              insideGlass: true,
-              onTap: () {
-                Clipboard.setData(ClipboardData(text: text));
-                ProviderScope.containerOf(ctx, listen: false)
-                    .read(appProvider.notifier)
-                    .showToast('已复制全部内容', tone: ToastTone.ok);
-                Navigator.of(ctx).pop();
-              },
-            ),
-          ],
+              const SizedBox(height: 12),
+              GrassBagSecondaryGlassButton(
+                label: copiedAll ? '已复制全部思考内容' : '复制全部思考内容',
+                icon: copiedAll ? CupertinoIcons.checkmark : CupertinoIcons.doc_on_doc,
+                height: 40,
+                tier: tier,
+                insideGlass: true,
+                accentForeground: copiedAll,
+                onTap: () {
+                  Clipboard.setData(ClipboardData(text: text));
+                  setSheetState(() => copiedAll = true);
+                  ProviderScope.containerOf(ctx, listen: false)
+                      .read(appProvider.notifier)
+                      .showToast('已复制全部思考内容', tone: ToastTone.ok);
+                },
+              ),
+            ],
+          ),
         );
       },
     );
@@ -5178,7 +5888,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: widget.onToggleExpand,
-                  child: ClipRRect(
+                  child: ClipRSuperellipse(
                     borderRadius: BorderRadius.circular(12),
                     child: Container(
                       padding: const EdgeInsets.fromLTRB(11, 7, 11, 7),
@@ -5320,98 +6030,109 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                     SelectionContainer.disabled(
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(13, 10, 10, 8),
-                        child: Row(
+                        child: Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 8,
+                          runSpacing: 6,
                           children: [
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2.5),
-                              decoration: BoxDecoration(
-                                color: showingTranslation
-                                    ? t.primary.withValues(alpha: t.isDark ? 0.20 : 0.12)
-                                    : (t.isDark
-                                        ? Colors.white.withValues(alpha: 0.075)
-                                        : t.primary.withValues(alpha: 0.08)),
-                                borderRadius: BorderRadius.circular(99),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    showingTranslation
-                                        ? CupertinoIcons.globe
-                                        : CupertinoIcons.sparkles,
-                                    size: 10.5,
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2.5),
+                                  decoration: ShapeDecoration(
                                     color: showingTranslation
-                                        ? t.primary
-                                        : (t.isDark ? t.primaryHi : t.primary),
+                                        ? t.primary.withValues(alpha: t.isDark ? 0.20 : 0.12)
+                                        : (t.isDark
+                                            ? Colors.white.withValues(alpha: 0.075)
+                                            : t.primary.withValues(alpha: 0.08)),
+                                    shape: const StadiumBorder(),
                                   ),
-                                  const SizedBox(width: 4),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        showingTranslation
+                                            ? CupertinoIcons.globe
+                                            : CupertinoIcons.sparkles,
+                                        size: 10.5,
+                                        color: showingTranslation
+                                            ? t.primary
+                                            : (t.isDark ? t.primaryHi : t.primary),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        showingTranslation ? '中文译文' : '思考详情',
+                                        style: TextStyle(
+                                          fontSize: 10.8,
+                                          fontWeight: FontWeight.w600,
+                                          color: showingTranslation
+                                              ? t.primary
+                                              : (t.isDark ? t.primaryHi : t.primary),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                if (charCount > 0) ...[
+                                  const SizedBox(width: 7),
                                   Text(
-                                    showingTranslation ? '中文译文' : '思考详情',
+                                    '约 $charCount 字',
                                     style: TextStyle(
-                                      fontSize: 10.8,
-                                      fontWeight: FontWeight.w600,
-                                      color: showingTranslation
-                                          ? t.primary
-                                          : (t.isDark ? t.primaryHi : t.primary),
+                                      fontSize: 11,
+                                      fontFeatures: const [FontFeature.tabularFigures()],
+                                      color: t.text3,
                                     ),
                                   ),
                                 ],
-                              ),
+                              ],
                             ),
-                            if (charCount > 0) ...[
-                              const SizedBox(width: 7),
-                              Text(
-                                '约 $charCount 字',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontFeatures: const [FontFeature.tabularFigures()],
-                                  color: t.text3,
-                                ),
-                              ),
-                            ],
-                            const Spacer(),
-                            if (showTranslateBtn) ...[
-                              _buildMiniGlassAction(
-                                t: t,
-                                icon: CupertinoIcons.globe,
-                                label: translating
-                                    ? '翻译中'
-                                    : (translated ? '原文' : '翻译'),
-                                color: t.primary,
-                                loading: translating,
-                                enabled: !translating,
-                                onTap: widget.onToggleTranslate,
-                              ),
-                              const SizedBox(width: 5),
-                            ],
-                            if (cleanBody.isNotEmpty)
-                              _buildMiniGlassAction(
-                                t: t,
-                                icon: _copied ? CupertinoIcons.checkmark : CupertinoIcons.doc_on_doc,
-                                iconWidget: GrassBagCopyMorphIcon(
-                                  copied: _copied,
-                                  color: t.text2,
-                                  copiedColor: t.ok,
-                                  size: 11.5,
-                                ),
-                                label: _copied ? '已复制' : '复制',
-                                color: _copied ? t.ok : t.text2,
-                                onTap: () => _handleCopyThinking(cleanBody),
-                              ),
-                            if (charCount > 220 || '\n'.allMatches(cleanBody).length >= 7) ...[
-                              const SizedBox(width: 5),
-                              _buildMiniGlassAction(
-                                t: t,
-                                icon: CupertinoIcons.arrow_up_left_arrow_down_right,
-                                label: '全屏',
-                                color: t.primary,
-                                onTap: () => _openFullscreenThinking(
-                                  context,
-                                  cleanBody,
-                                  showingTranslation,
-                                ),
-                              ),
-                            ],
+                            Wrap(
+                              spacing: 5,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                if (showTranslateBtn)
+                                  _buildMiniGlassAction(
+                                    t: t,
+                                    icon: CupertinoIcons.globe,
+                                    label: translating
+                                        ? '翻译中'
+                                        : (translated ? '原文' : '翻译'),
+                                    color: t.primary,
+                                    loading: translating,
+                                    enabled: !translating,
+                                    onTap: widget.onToggleTranslate,
+                                  ),
+                                if (cleanBody.isNotEmpty)
+                                  _buildMiniGlassAction(
+                                    t: t,
+                                    icon: _copied ? CupertinoIcons.checkmark : CupertinoIcons.doc_on_doc,
+                                    iconWidget: GrassBagCopyMorphIcon(
+                                      copied: _copied,
+                                      color: t.text2,
+                                      copiedColor: t.ok,
+                                      size: 11.5,
+                                    ),
+                                    label: _copied ? '已复制' : '复制',
+                                    color: _copied ? t.ok : t.text2,
+                                    onTap: () => _handleCopyThinking(cleanBody),
+                                  ),
+                                if (charCount > 220 || '\n'.allMatches(cleanBody).length >= 7)
+                                  _buildMiniGlassAction(
+                                    t: t,
+                                    icon: CupertinoIcons.arrow_up_left_arrow_down_right,
+                                    label: '全屏',
+                                    color: t.primary,
+                                    onTap: () => _openFullscreenThinking(
+                                      context,
+                                      cleanBody,
+                                      showingTranslation,
+                                    ),
+                                  ),
+                              ],
+                            ),
                           ],
                         ),
                       ),
@@ -5485,12 +6206,14 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                                   child: Container(
                                     constraints: const BoxConstraints(minHeight: 34),
                                     padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 11),
-                                    decoration: BoxDecoration(
+                                    decoration: ShapeDecoration(
                                       color: t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08),
-                                      borderRadius: BorderRadius.circular(11),
-                                      border: Border.all(
-                                        color: t.primary.withValues(alpha: t.isDark ? 0.26 : 0.18),
-                                        width: 0.6,
+                                      shape: RoundedSuperellipseBorder(
+                                        borderRadius: BorderRadius.circular(11),
+                                        side: BorderSide(
+                                          color: t.primary.withValues(alpha: t.isDark ? 0.26 : 0.18),
+                                          width: 0.6,
+                                        ),
                                       ),
                                     ),
                                     child: Row(
@@ -5528,16 +6251,18 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                                   child: Container(
                                     constraints: const BoxConstraints(minHeight: 34),
                                     padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 11),
-                                    decoration: BoxDecoration(
+                                    decoration: ShapeDecoration(
                                       color: t.isDark
                                           ? Colors.white.withValues(alpha: 0.065)
                                           : t.fill1,
-                                      borderRadius: BorderRadius.circular(11),
-                                      border: Border.all(
-                                        color: t.isDark
-                                            ? Colors.white.withValues(alpha: 0.10)
-                                            : t.sep.withValues(alpha: 0.45),
-                                        width: 0.6,
+                                      shape: RoundedSuperellipseBorder(
+                                        borderRadius: BorderRadius.circular(11),
+                                        side: BorderSide(
+                                          color: t.isDark
+                                              ? Colors.white.withValues(alpha: 0.10)
+                                              : t.sep.withValues(alpha: 0.45),
+                                          width: 0.6,
+                                        ),
                                       ),
                                     ),
                                     child: Row(
@@ -6226,21 +6951,88 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
             : '${(step.durationMs! / 1000).toStringAsFixed(1)}s')
         : null;
 
+    final quickFilePath = (isFileTool &&
+            rawDisplayTitle.trim().isNotEmpty &&
+            _looksLikeWorkspaceFilePath(rawDisplayTitle.trim()))
+        ? parseFilePathAnchor(rawDisplayTitle.trim())
+        : null;
+    final ambientTier = resolveAmbientGlassTier(context);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SelectionContainer.disabled(
-          child: GrassBagSpringTap(
-            key: _headerKey,
-            pressedScale: 0.985,
-            enablePointerGlow: false,
-            haptic: true,
-            onTap: () {
-              widget.onToggleExpand();
-              if (!expanded) {
-                _ensureLoaded();
-              }
-            },
+          child: GrassBagGlassLongPressTrigger(
+            tier: ambientTier,
+            anticipationBorderRadius: 12.0,
+            menuBuilder: (_) => GrassBagLongPressMenuSpec(
+              headerTitle: '$verb · ${displayTitle.isNotEmpty ? displayTitle : step.name}',
+              menuWidth: 236.0,
+              items: [
+                GrassBagContextMenuItem(
+                  label: expanded ? '收起步骤详情' : '展开步骤详情',
+                  icon: expanded ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down,
+                  onTap: () {
+                    widget.onToggleExpand();
+                    if (!expanded) _ensureLoaded();
+                  },
+                ),
+                if (quickFilePath != null)
+                  GrassBagContextMenuItem(
+                    label: isEdit ? '查看文件 Diff' : '预览文件',
+                    icon: CupertinoIcons.doc_text_search,
+                    accentColor: t.primary,
+                    onTap: () {
+                      final hasWsDiff = isEdit &&
+                          ref.read(appProvider).workspaceDiffs.any(
+                                (d) =>
+                                    d.path == quickFilePath.path ||
+                                    quickFilePath.path.endsWith('/${d.path}') ||
+                                    d.path.endsWith('/${quickFilePath.path}'),
+                              );
+                      if (hasWsDiff) {
+                        showDiffSheet(context, quickFilePath.path);
+                      } else {
+                        showWorkspaceFilePreviewSheet(
+                          context,
+                          path: quickFilePath.path,
+                          initialLine: quickFilePath.startLine,
+                          highlightEndLine: quickFilePath.endLine,
+                        );
+                      }
+                    },
+                  ),
+                if (isCmd)
+                  GrassBagContextMenuItem(
+                    label: '打开终端',
+                    icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                    onTap: widget.onOpenTerminal,
+                  ),
+                if (rawDisplayTitle.trim().isNotEmpty)
+                  GrassBagContextMenuItem(
+                    label: isCmd
+                        ? '复制命令'
+                        : (isFileTool ? '复制文件路径' : '复制步骤标题'),
+                    icon: CupertinoIcons.doc_on_doc,
+                    dividerBefore: true,
+                    onTap: () {
+                      Clipboard.setData(ClipboardData(text: rawDisplayTitle.trim()));
+                      ref.read(appProvider.notifier).showToast('已复制', tone: ToastTone.ok);
+                    },
+                  ),
+              ],
+            ),
+            child: GrassBagSpringTap(
+              key: _headerKey,
+              pressedScale: 0.985,
+              enablePointerGlow: false,
+              haptic: true,
+              onTap: () {
+                widget.onToggleExpand();
+                if (!expanded) {
+                  _ensureLoaded();
+                }
+              },
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 4),
               child: Column(
@@ -6351,6 +7143,48 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                         ),
                       ),
                     ],
+                    if (quickFilePath != null && !expanded && !isErr) ...[
+                      const SizedBox(width: 6),
+                      GestureDetector(
+                        key: isEdit ? ValueKey('tool-quick-diff-${quickFilePath.path}') : null,
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {
+                          GrassBagHaptics.selection();
+                          final hasWsDiff = isEdit &&
+                              ref.read(appProvider).workspaceDiffs.any(
+                                    (d) =>
+                                        d.path == quickFilePath.path ||
+                                        quickFilePath.path.endsWith('/${d.path}') ||
+                                        d.path.endsWith('/${quickFilePath.path}'),
+                                  );
+                          if (hasWsDiff) {
+                            showDiffSheet(context, quickFilePath.path);
+                          } else {
+                            showWorkspaceFilePreviewSheet(
+                              context,
+                              path: quickFilePath.path,
+                              initialLine: quickFilePath.startLine,
+                              highlightEndLine: quickFilePath.endLine,
+                            );
+                          }
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: t.primarySoft,
+                            borderRadius: BorderRadius.circular(99),
+                          ),
+                          child: Text(
+                            isEdit ? 'Diff' : '预览',
+                            style: TextStyle(
+                              fontSize: 10.2,
+                              fontWeight: FontWeight.w600,
+                              color: t.primary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                     if (summaryPill.isNotEmpty && !isErr && !isCancelled && !expanded) ...[
                       const SizedBox(width: 8),
                       ConstrainedBox(
@@ -6457,6 +7291,7 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
               ],
             ),
           ),
+          ),
         ),
         ),
         // Inline expandable tool parameters + real execution output panel (formatted lazily ONLY when expanded!)
@@ -6523,7 +7358,14 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
                               : (t.isDark ? Colors.white.withValues(alpha: 0.10) : t.sep),
                           width: 0.65,
                         )
-                      : BorderSide.none,
+                      : BorderSide(
+                          color: isErr
+                              ? t.err.withValues(alpha: 0.28)
+                              : (t.isDark
+                                  ? Colors.white.withValues(alpha: 0.06)
+                                  : const Color(0x140E1E32)),
+                          width: 0.55,
+                        ),
                 ),
               ),
               child: Column(
@@ -6952,7 +7794,20 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
             );
             return Padding(
               padding: const EdgeInsets.only(left: 10, top: 2, bottom: 8),
-              child: toolBox,
+              child: toolSolid
+                  ? toolBox
+                  : CustomPaint(
+                      foregroundPainter: GrassBagFresnelRimPainter(
+                        isDark: t.isDark,
+                        borderRadius: 14,
+                        innerWell: true,
+                        frosted: toolTier == GrassBagGlassTier.frosted,
+                        paintTopSheen: false,
+                        strokeWidth: 0.72,
+                        accent: isErr ? t.err : t.primaryHi,
+                      ),
+                      child: toolBox,
+                    ),
             );
           },
         ),
@@ -7092,30 +7947,39 @@ class _ToolResultSingleThumbState extends ConsumerState<_ToolResultSingleThumb> 
                 mimeType: (widget.imageMeta['mediaType'] ?? widget.imageMeta['mimeType'])?.toString(),
               )
           : null,
-      child: Container(
+      child: SizedBox(
         width: 88,
         height: 88,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(12),
-          color: t.fill1,
-          border: Border.all(color: t.sepStrong, width: 0.7),
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: ShapeDecoration(
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: t.sepStrong, width: 0.7),
+            ),
+          ),
+          child: ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(12),
+            child: ColoredBox(
+              color: t.fill1,
+              child: bytes != null
+                  ? Image.memory(
+                      bytes,
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                      cacheWidth: widget.thumbCachePx,
+                      errorBuilder: (_, __, ___) => Center(
+                        child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
+                      ),
+                    )
+                  : Center(
+                      child: _failed
+                          ? Icon(CupertinoIcons.photo_fill, size: 20, color: t.text3)
+                          : GrassBagActivityIndicator(radius: 8, color: t.text3),
+                    ),
+            ),
+          ),
         ),
-        clipBehavior: Clip.antiAlias,
-        child: bytes != null
-            ? Image.memory(
-                bytes,
-                fit: BoxFit.cover,
-                gaplessPlayback: true,
-                cacheWidth: widget.thumbCachePx,
-                errorBuilder: (_, __, ___) => Center(
-                  child: Icon(CupertinoIcons.photo_fill, size: 20, color: t.primary),
-                ),
-              )
-            : Center(
-                child: _failed
-                    ? Icon(CupertinoIcons.photo_fill, size: 20, color: t.text3)
-                    : GrassBagActivityIndicator(radius: 8, color: t.text3),
-              ),
       ),
     );
   }
@@ -7177,12 +8041,14 @@ class _InlineSubagentLivePeekRow extends ConsumerWidget {
         },
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5.5),
-          decoration: BoxDecoration(
+          decoration: ShapeDecoration(
             color: t.dusk.withValues(alpha: t.isDark ? 0.16 : 0.08),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: t.dusk.withValues(alpha: t.isDark ? 0.28 : 0.18),
-              width: 0.6,
+            shape: RoundedSuperellipseBorder(
+              borderRadius: BorderRadius.circular(11),
+              side: BorderSide(
+                color: t.dusk.withValues(alpha: t.isDark ? 0.28 : 0.18),
+                width: 0.6,
+              ),
             ),
           ),
           child: Row(
@@ -7193,15 +8059,20 @@ class _InlineSubagentLivePeekRow extends ConsumerWidget {
                 size: 6,
               ),
               const SizedBox(width: 6),
-              Text(
-                roleLabel,
-                style: TextStyle(
-                  fontSize: 11.2,
-                  fontWeight: FontWeight.w600,
-                  color: t.isDark ? t.text : t.dusk,
-                ),
-              ),
               if (preview.isNotEmpty) ...[
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 132),
+                  child: Text(
+                    roleLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.2,
+                      fontWeight: FontWeight.w600,
+                      color: t.isDark ? t.text : t.dusk,
+                    ),
+                  ),
+                ),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
@@ -7212,7 +8083,18 @@ class _InlineSubagentLivePeekRow extends ConsumerWidget {
                   ),
                 ),
               ] else
-                const Spacer(),
+                Expanded(
+                  child: Text(
+                    roleLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.2,
+                      fontWeight: FontWeight.w600,
+                      color: t.isDark ? t.text : t.dusk,
+                    ),
+                  ),
+                ),
               if (targetSid.isNotEmpty) ...[
                 const SizedBox(width: 6),
                 Text(
@@ -7244,6 +8126,7 @@ class _TurnErrorCard extends StatefulWidget {
     this.onRetry,
     this.onContinue,
     this.onEdit,
+    this.onRecall,
     this.onOpenModel,
     this.onSwitchModelAndRetry,
     this.onOpenHost,
@@ -7258,6 +8141,7 @@ class _TurnErrorCard extends StatefulWidget {
   final VoidCallback? onRetry;
   final VoidCallback? onContinue;
   final VoidCallback? onEdit;
+  final VoidCallback? onRecall;
   final VoidCallback? onOpenModel;
   final VoidCallback? onSwitchModelAndRetry;
   final VoidCallback? onOpenHost;
@@ -7501,14 +8385,16 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
               child: Container(
                 constraints: const BoxConstraints(maxHeight: 240),
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                decoration: BoxDecoration(
+                decoration: ShapeDecoration(
                   color: t.isDark
                       ? Colors.black.withValues(alpha: 0.22)
                       : Colors.white.withValues(alpha: 0.65),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: t.err.withValues(alpha: 0.20),
-                    width: 0.6,
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    side: BorderSide(
+                      color: t.err.withValues(alpha: 0.20),
+                      width: 0.6,
+                    ),
                   ),
                 ),
                 child: GrassBagSelectableScope(
@@ -7609,6 +8495,18 @@ class _TurnErrorCardState extends State<_TurnErrorCard> {
                       insideGlass: true,
                       enabled: !streaming,
                       onTap: widget.onSwitchModelAndRetry!,
+                    ),
+                  if (widget.onRecall != null)
+                    GrassBagSecondaryGlassButton(
+                      key: const ValueKey('error-turn-recall-btn'),
+                      label: '撤回重改',
+                      icon: CupertinoIcons.arrow_uturn_left,
+                      height: 34,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      tier: widget.tier,
+                      insideGlass: true,
+                      enabled: !streaming,
+                      onTap: widget.onRecall!,
                     ),
                   if (widget.onEdit != null)
                     GrassBagSecondaryGlassButton(
@@ -7738,7 +8636,8 @@ class _AssistantBody extends StatefulWidget {
     this.onQuoteText,
     this.onScrollToTurnTop,
     this.onOpenSubagent,
-    required this.onFork,
+    this.onFork,
+    this.onRecallTurn,
     required this.onFeedback,
     this.onRegenerate,
     this.onSwitchModelAndRetry,
@@ -7772,7 +8671,8 @@ class _AssistantBody extends StatefulWidget {
   final ValueChanged<String>? onQuoteText;
   final VoidCallback? onScrollToTurnTop;
   final ValueChanged<ToolStep>? onOpenSubagent;
-  final VoidCallback onFork;
+  final VoidCallback? onFork;
+  final VoidCallback? onRecallTurn;
   final ValueChanged<String> onFeedback;
   final VoidCallback? onRegenerate;
   final VoidCallback? onSwitchModelAndRetry;
@@ -9166,10 +10066,16 @@ class _AssistantBodyState extends State<_AssistantBody>
     String searchQuery = '',
     bool isActiveSearchTurn = false,
   }) {
-    final String? spanCacheKey =
-        (!showCursor && depth == 0 && linkRecognizer == null && searchQuery.isEmpty && input.length <= 4096)
-            ? '${t.isDark ? 1 : 0}|${t.accent.index}|$input'
-            : null;
+    final String? spanCacheKey = (!showCursor &&
+            depth == 0 &&
+            linkRecognizer == null &&
+            searchQuery.isEmpty &&
+            input.length <= 4096 &&
+            !input.contains(r'$') &&
+            !input.contains(r'\(') &&
+            !input.contains(r'\['))
+        ? '${t.isDark ? 1 : 0}|${t.accent.index}|$input'
+        : null;
     if (spanCacheKey != null) {
       final cached = _lruGet(_mdInlineSpansLru, spanCacheKey);
       if (cached != null) return cached;
@@ -10333,8 +11239,10 @@ class _AssistantBodyState extends State<_AssistantBody>
     final key = ValueKey('md-blk-$idx');
     switch (blk.kind) {
       case _MdBlockKind.code:
-        if (isStreamingBlock || widget.isStreaming) {
+        if (isStreamingBlock) {
           _streamedBlockIndices.add(idx);
+        } else if (!widget.isStreaming) {
+          _streamedBlockIndices.remove(idx);
         }
         return _FencedCodeBlock(
           key: key,
@@ -10343,7 +11251,7 @@ class _AssistantBodyState extends State<_AssistantBody>
           turnId: widget.rawTurnId,
           isStreaming: isStreamingBlock,
           isTurnStreaming: widget.isStreaming,
-          initiallyExpanded: isStreamingBlock || _streamedBlockIndices.contains(idx),
+          initiallyExpanded: isStreamingBlock,
         );
       case _MdBlockKind.math:
         return _DisplayMathCard(
@@ -11349,8 +12257,8 @@ class _AssistantBodyState extends State<_AssistantBody>
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Wrap(
-                    spacing: 2,
-                    runSpacing: 4,
+                    spacing: 6,
+                    runSpacing: 6,
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       if (widget.branchInfo != null &&
@@ -11394,17 +12302,21 @@ class _AssistantBodyState extends State<_AssistantBody>
                           icon: CupertinoIcons.quote_bubble,
                           label: '引用',
                           onTap: () {
-                            final payload = (widget.quoteText ?? widget.text).trim();
+                            final selected = _selectedPlainText.trim();
+                            final payload = selected.isNotEmpty
+                                ? selected
+                                : (widget.quoteText ?? widget.text).trim();
                             if (payload.isNotEmpty) widget.onQuoteText!(payload);
                           },
                         ),
                       Consumer(
-                        builder: (_, ref, __) {
+                        builder: (footerCtx, ref, __) {
                           final streaming = ref.watch(appProvider.select((s) => s.isStreaming));
+                          final compactFooter = MediaQuery.sizeOf(footerCtx).width < 430;
                           return Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              if (widget.cancelledPartial && widget.onContinue != null)
+                              if (widget.cancelledPartial && widget.onContinue != null) ...[
                                 _QuietReplyAction(
                                   icon: CupertinoIcons.play_arrow_solid,
                                   label: '继续',
@@ -11412,22 +12324,90 @@ class _AssistantBodyState extends State<_AssistantBody>
                                   enabled: !streaming,
                                   onTap: widget.onContinue!,
                                 ),
-                              _QuietReplyAction(
-                                icon: CupertinoIcons.arrow_branch,
-                                label: '分叉对话',
-                                enabled: !streaming,
-                                onTap: widget.onFork,
-                              ),
-                              if (widget.onRegenerate != null)
+                                const SizedBox(width: 6),
+                              ],
+                              if (widget.onFork != null)
                                 _QuietReplyAction(
-                                  icon: CupertinoIcons.arrow_clockwise,
-                                  label: '重新生成',
+                                  icon: CupertinoIcons.arrow_branch,
+                                  label: '分叉对话',
                                   enabled: !streaming,
-                                  onTap: widget.onRegenerate!,
+                                  onTap: widget.onFork!,
                                 ),
+                              if (widget.onRegenerate != null) ...[
+                                if (widget.onFork != null) const SizedBox(width: 6),
+                                Builder(
+                                  builder: (regenCtx) => _QuietReplyAction(
+                                    icon: CupertinoIcons.arrow_clockwise,
+                                    label: '重新生成',
+                                    enabled: !streaming,
+                                    onTap: () {
+                                      final snap = ref.read(appProvider);
+                                      final ctrl = ref.read(appProvider.notifier);
+                                      final activeEntry = snap.effectiveActiveModelEntry;
+                                      final deepOpt = activeEntry?.efforts
+                                          .where((e) =>
+                                              e.id == 'high' ||
+                                              e.id == 'xhigh' ||
+                                              e.zhLabel == '高' ||
+                                              e.zhLabel == '超高')
+                                          .lastOrNull;
+                                      final canUpgradeDepth = deepOpt != null &&
+                                          deepOpt.id.toLowerCase() !=
+                                              snap.modelEffortId.trim().toLowerCase();
+                                      if (widget.onSwitchModelAndRetry == null && !canUpgradeDepth) {
+                                        widget.onRegenerate!();
+                                        return;
+                                      }
+                                      final box = regenCtx.findRenderObject();
+                                      final Rect? targetRect =
+                                          (box is RenderBox && box.hasSize && box.attached)
+                                              ? (box.localToGlobal(Offset.zero) & box.size)
+                                              : null;
+                                      unawaited(
+                                        showGrassBagGlassContextMenu(
+                                          regenCtx,
+                                          tier: snap.glassTier,
+                                          targetRect: targetRect,
+                                          preferAbove: true,
+                                          menuWidth: 236.0,
+                                          headerTitle: '重新生成回复',
+                                          items: [
+                                            GrassBagContextMenuItem(
+                                              label: '直接重新生成',
+                                              icon: CupertinoIcons.arrow_clockwise,
+                                              accentColor: t.primary,
+                                              onTap: widget.onRegenerate!,
+                                            ),
+                                            if (canUpgradeDepth)
+                                              GrassBagContextMenuItem(
+                                                label: '以「${deepOpt.zhLabel}」思考重答',
+                                                icon: CupertinoIcons.sparkles,
+                                                onTap: () {
+                                                  unawaited(() async {
+                                                    await ctrl.setReasoningEffort(deepOpt.id);
+                                                    widget.onRegenerate!();
+                                                  }());
+                                                },
+                                              ),
+                                            if (widget.onSwitchModelAndRetry != null)
+                                              GrassBagContextMenuItem(
+                                                label: '换模型重新生成…',
+                                                icon: CupertinoIcons.cube_box,
+                                                dividerBefore: true,
+                                                onTap: widget.onSwitchModelAndRetry!,
+                                              ),
+                                          ],
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                              ],
                               if (widget.onSwitchModelAndRetry != null ||
                                   widget.onExportTurnMarkdown != null ||
-                                  widget.onCopyPlainText != null)
+                                  widget.onCopyPlainText != null ||
+                                  compactFooter) ...[
+                                const SizedBox(width: 6),
                                 Builder(
                                   builder: (moreCtx) => _QuietReplyAction(
                                     icon: CupertinoIcons.ellipsis,
@@ -11450,34 +12430,62 @@ class _AssistantBodyState extends State<_AssistantBody>
                                           tier: ref.read(appProvider).glassTier,
                                           targetRect: moreRect,
                                           globalAnchor: anchor,
+                                          preferAbove: true,
+                                          menuWidth: 232.0,
+                                          quickActions: compactFooter
+                                              ? [
+                                                  GrassBagContextMenuQuickAction(
+                                                    label: '有帮助',
+                                                    icon: widget.feedback == 'up'
+                                                        ? CupertinoIcons.hand_thumbsup_fill
+                                                        : CupertinoIcons.hand_thumbsup,
+                                                    selected: widget.feedback == 'up',
+                                                    onTap: () => widget.onFeedback('up'),
+                                                  ),
+                                                  GrassBagContextMenuQuickAction(
+                                                    label: '需改进',
+                                                    icon: widget.feedback == 'down'
+                                                        ? CupertinoIcons.hand_thumbsdown_fill
+                                                        : CupertinoIcons.hand_thumbsdown,
+                                                    selected: widget.feedback == 'down',
+                                                    accentColor:
+                                                        widget.feedback == 'down' ? t.warn : null,
+                                                    onTap: () => widget.onFeedback('down'),
+                                                  ),
+                                                ]
+                                              : const [],
                                           items: [
-                                            if (widget.onSwitchModelAndRetry != null && !streaming)
-                                              GrassBagContextMenuItem(
-                                                label: '换模型重新生成',
-                                                subtitle: '选择另一模型重答本轮',
-                                                icon: CupertinoIcons.cube_box,
-                                                onTap: widget.onSwitchModelAndRetry!,
-                                              ),
                                             if (widget.onCopyPlainText != null)
                                               GrassBagContextMenuItem(
                                                 label: '复制纯文本',
-                                                subtitle: '去除 Markdown 符号，适合微信与文档粘贴',
                                                 icon: CupertinoIcons.doc_plaintext,
                                                 onTap: widget.onCopyPlainText!,
                                               ),
                                             if (widget.onExportTurnMarkdown != null)
                                               GrassBagContextMenuItem(
                                                 label: '复制本轮 Markdown',
-                                                subtitle: '含本轮提问与完整回复',
                                                 icon: CupertinoIcons.share,
                                                 onTap: widget.onExportTurnMarkdown!,
+                                              ),
+                                            if (widget.onRecallTurn != null && !streaming)
+                                              GrassBagContextMenuItem(
+                                                label: '撤回本轮消息',
+                                                icon: CupertinoIcons.arrow_uturn_left,
+                                                dividerBefore: true,
+                                                onTap: widget.onRecallTurn!,
+                                              ),
+                                            if (widget.onSwitchModelAndRetry != null && !streaming)
+                                              GrassBagContextMenuItem(
+                                                label: '换模型重新生成',
+                                                icon: CupertinoIcons.cube_box,
+                                                dividerBefore: true,
+                                                onTap: widget.onSwitchModelAndRetry!,
                                               ),
                                             if (widget.onScrollToTurnTop != null &&
                                                 (widget.text.length >= 600 ||
                                                     '\n'.allMatches(widget.text).length >= 16))
                                               GrassBagContextMenuItem(
                                                 label: '回到本轮开头',
-                                                subtitle: '平滑定位至本轮提问与思考摘要',
                                                 icon: CupertinoIcons.arrow_up_to_line,
                                                 dividerBefore: true,
                                                 onTap: widget.onScrollToTurnTop!,
@@ -11488,6 +12496,7 @@ class _AssistantBodyState extends State<_AssistantBody>
                                     },
                                   ),
                                 ),
+                              ],
                             ],
                           );
                         },
@@ -11501,23 +12510,25 @@ class _AssistantBodyState extends State<_AssistantBody>
                           label: '回到本轮开头',
                           onTap: widget.onScrollToTurnTop!,
                         ),
-                      _QuietReplyAction(
-                        icon: widget.feedback == 'up'
-                            ? CupertinoIcons.hand_thumbsup_fill
-                            : CupertinoIcons.hand_thumbsup,
-                        label: '赞',
-                        active: widget.feedback == 'up',
-                        onTap: () => widget.onFeedback('up'),
-                      ),
-                      _QuietReplyAction(
-                        icon: widget.feedback == 'down'
-                            ? CupertinoIcons.hand_thumbsdown_fill
-                            : CupertinoIcons.hand_thumbsdown,
-                        label: '踩',
-                        active: widget.feedback == 'down',
-                        warnActive: true,
-                        onTap: () => widget.onFeedback('down'),
-                      ),
+                      if (MediaQuery.sizeOf(context).width >= 430 || widget.feedback == 'up')
+                        _QuietReplyAction(
+                          icon: widget.feedback == 'up'
+                              ? CupertinoIcons.hand_thumbsup_fill
+                              : CupertinoIcons.hand_thumbsup,
+                          label: '赞',
+                          active: widget.feedback == 'up',
+                          onTap: () => widget.onFeedback('up'),
+                        ),
+                      if (MediaQuery.sizeOf(context).width >= 430 || widget.feedback == 'down')
+                        _QuietReplyAction(
+                          icon: widget.feedback == 'down'
+                              ? CupertinoIcons.hand_thumbsdown_fill
+                              : CupertinoIcons.hand_thumbsdown,
+                          label: '踩',
+                          active: widget.feedback == 'down',
+                          warnActive: true,
+                          onTap: () => widget.onFeedback('down'),
+                        ),
                       if (widget.cancelledPartial)
                         Padding(
                           padding: const EdgeInsets.only(left: 4),
@@ -12269,7 +13280,10 @@ class _MarkdownTableCardState extends State<_MarkdownTableCard> {
                         width: canScroll
                             ? maxCardW
                             : math.min(
-                                m.viewport > 1.0 ? m.viewport : tableTotalW,
+                                math.max(
+                                  248.0,
+                                  m.viewport > 1.0 ? m.viewport : tableTotalW,
+                                ),
                                 maxCardW,
                               ),
                         height: 34,
@@ -13594,8 +14608,15 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
   @override
   void didUpdateWidget(covariant _FencedCodeBlock oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!_userToggled && (widget.isStreaming || widget.initiallyExpanded) && !_expanded) {
-      _expanded = true;
+    if (!_userToggled) {
+      if (widget.isStreaming && !_expanded) {
+        _expanded = true;
+      } else if (oldWidget.isStreaming &&
+          !widget.isStreaming &&
+          _expanded &&
+          _lineCountFor(widget.code) > 120) {
+        _expanded = false;
+      }
     }
   }
 
@@ -13748,38 +14769,58 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
             t,
             isActiveTurn: isActiveTurn,
           );
-    final codeWidget = Text.rich(
-      effectiveSpan,
-      softWrap: _softWrap,
-    );
-    if (!_showLineNumbers || _softWrap) {
-      return codeWidget;
-    }
-    final visibleLineCount = _lineCountFor(displayText);
-    final digits = math.max(2, visibleLineCount.toString().length);
-    final gutterText = List<String>.generate(visibleLineCount, (i) => '${i + 1}'.padLeft(digits)).join('\n');
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SelectionContainer.disabled(
-          child: Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: Text(
-              gutterText,
-              textAlign: TextAlign.right,
-              style: TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 11.2,
-                height: 1.56,
-                fontFeatures: const [FontFeature.tabularFigures()],
-                color: t.text3.withValues(alpha: 0.52),
+    return Consumer(
+      builder: (ctx, ref, _) {
+        final fontPrefs = ref.watch(
+          appProvider.select(
+            (s) => (code: s.codeFontSize, chat: s.chatFontSize),
+          ),
+        );
+        final needsCustomCodeScale = fontPrefs.code != 12 || fontPrefs.chat != 14;
+        final TextScaler? codeScaler = needsCustomCodeScale
+            ? TextScaler.linear(
+                MediaQuery.textScalerOf(ctx).scale(1.0) *
+                    (fontPrefs.code / 12.0) *
+                    (14.0 / fontPrefs.chat),
+              )
+            : null;
+        final codeWidget = Text.rich(
+          effectiveSpan,
+          softWrap: _softWrap,
+          textScaler: codeScaler,
+        );
+        if (!_showLineNumbers || _softWrap) {
+          return codeWidget;
+        }
+        final visibleLineCount = _lineCountFor(displayText);
+        final digits = math.max(2, visibleLineCount.toString().length);
+        final gutterText =
+            List<String>.generate(visibleLineCount, (i) => '${i + 1}'.padLeft(digits)).join('\n');
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SelectionContainer.disabled(
+              child: Padding(
+                padding: const EdgeInsets.only(right: 12),
+                child: Text(
+                  gutterText,
+                  textAlign: TextAlign.right,
+                  textScaler: codeScaler,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11.2,
+                    height: 1.56,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                    color: t.text3.withValues(alpha: 0.52),
+                  ),
+                ),
               ),
             ),
-          ),
-        ),
-        codeWidget,
-      ],
+            codeWidget,
+          ],
+        );
+      },
     );
   }
 
@@ -13896,8 +14937,9 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                 ),
                 child: LayoutBuilder(
                   builder: (headerCtx, headerBox) {
-                    final compactBar = headerBox.maxWidth < 310 ||
-                        MediaQuery.textScalerOf(headerCtx).scale(1.0) > 1.15;
+                    final compactBar =
+                        headerBox.maxWidth < (extractedFilePath != null ? 385 : 310) ||
+                            MediaQuery.textScalerOf(headerCtx).scale(1.0) > 1.15;
                     final actionPad = compactBar
                         ? const EdgeInsets.symmetric(horizontal: 8, vertical: 9)
                         : const EdgeInsets.symmetric(horizontal: 8, vertical: 8);
@@ -13947,9 +14989,11 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                                     },
                                     child: Container(
                                       padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
-                                      decoration: BoxDecoration(
+                                      decoration: ShapeDecoration(
                                         color: t.primarySoft,
-                                        borderRadius: BorderRadius.circular(6),
+                                        shape: RoundedSuperellipseBorder(
+                                          borderRadius: BorderRadius.circular(6.5),
+                                        ),
                                       ),
                                       child: Text(
                                         extractedFilePath,
@@ -13983,30 +15027,33 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                           ),
                         ),
                         if (previewKind != null && !widget.isStreaming) ...[
-                          Semantics(
-                            button: true,
-                            toggled: showingPreview,
-                            label: showingPreview ? '切换查看源码' : '切换实时预览',
-                            child: GrassBagSpringTap(
-                              haptic: true,
-                              onTap: () => setState(() => _previewOverride = !showingPreview),
-                              child: Container(
-                                margin: const EdgeInsets.only(right: 4),
-                                padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 4),
-                                decoration: BoxDecoration(
-                                  color: showingPreview
-                                      ? t.primary.withValues(alpha: t.isDark ? 0.22 : 0.14)
-                                      : (t.isDark
-                                          ? Colors.white.withValues(alpha: 0.06)
-                                          : Colors.black.withValues(alpha: 0.05)),
-                                  borderRadius: BorderRadius.circular(99),
-                                  border: Border.all(
+                          Padding(
+                            padding: const EdgeInsets.only(right: 4),
+                            child: Semantics(
+                              button: true,
+                              toggled: showingPreview,
+                              label: showingPreview ? '切换查看源码' : '切换实时预览',
+                              child: GrassBagSpringTap(
+                                borderRadius: 999,
+                                haptic: true,
+                                onTap: () => setState(() => _previewOverride = !showingPreview),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 4),
+                                  decoration: ShapeDecoration(
                                     color: showingPreview
-                                        ? t.primary.withValues(alpha: 0.42)
-                                        : Colors.transparent,
-                                    width: 0.6,
+                                        ? t.primary.withValues(alpha: t.isDark ? 0.22 : 0.14)
+                                        : (t.isDark
+                                            ? Colors.white.withValues(alpha: 0.06)
+                                            : Colors.black.withValues(alpha: 0.05)),
+                                    shape: StadiumBorder(
+                                      side: BorderSide(
+                                        color: showingPreview
+                                            ? t.primary.withValues(alpha: 0.42)
+                                            : Colors.transparent,
+                                        width: 0.6,
+                                      ),
+                                    ),
                                   ),
-                                ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
@@ -14034,6 +15081,7 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                                 ),
                               ),
                             ),
+                          ),
                           ),
                         ],
                         if (isLong && !showingPreview)
@@ -14337,8 +15385,9 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                     ),
                     child: Row(
                       children: [
-                        if (isLong && _expanded)
-                          Expanded(
+                        if (isLong && _expanded) ...[
+                          Flexible(
+                            fit: FlexFit.loose,
                             child: Semantics(
                               button: true,
                               label: '收起代码',
@@ -14347,6 +15396,7 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                                 haptic: true,
                                 pressedScale: 0.98,
                                 enablePointerGlow: false,
+                                minHitHeight: 36,
                                 onTap: () => _collapseWithViewportAnchor(
                                   context: context,
                                   headerKey: _headerKey,
@@ -14356,7 +15406,7 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                                   }),
                                 ),
                                 child: Padding(
-                                  padding: const EdgeInsets.symmetric(vertical: 6),
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
                                   child: Row(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
@@ -14379,8 +15429,9 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                                 ),
                               ),
                             ),
-                          )
-                        else
+                          ),
+                          const Spacer(),
+                        ] else
                           Expanded(
                             child: Text(
                               '${cleanLang.isEmpty ? 'code' : cleanLang} · 共 $lineCount 行',
@@ -14476,7 +15527,20 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
-      child: codeBox,
+      child: codeSolid
+          ? codeBox
+          : CustomPaint(
+              foregroundPainter: GrassBagFresnelRimPainter(
+                isDark: t.isDark,
+                borderRadius: 16,
+                innerWell: true,
+                frosted: codeTier == GrassBagGlassTier.frosted,
+                paintTopSheen: false,
+                strokeWidth: 0.70,
+                accent: t.primaryHi,
+              ),
+              child: codeBox,
+            ),
     );
   }
 }
@@ -14970,22 +16034,27 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
       enablePointerGlow: false,
       haptic: true,
       onTap: _hasError ? _retry : () => _openLightbox(context),
-      child: Container(
-        // Stable minHeight prevents 144 -> 0 -> 280 layout bounces while images decode
-        // during downward scroll, and removing AnimatedSize avoids 210ms list relayouts!
-        constraints: const BoxConstraints(
-          minWidth: 160,
-          minHeight: 144,
-          maxWidth: 360,
-          maxHeight: 280,
+      child: DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: ShapeDecoration(
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: t.sep, width: 0.7),
+          ),
         ),
-        decoration: BoxDecoration(
-          color: t.fill1,
+        child: ClipRSuperellipse(
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: t.sep, width: 0.7),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Column(
+          child: Container(
+            // Stable minHeight prevents 144 -> 0 -> 280 layout bounces while images decode
+            // during downward scroll, and removing AnimatedSize avoids 210ms list relayouts!
+            constraints: const BoxConstraints(
+              minWidth: 160,
+              minHeight: 144,
+              maxWidth: 360,
+              maxHeight: 280,
+            ),
+            color: t.fill1,
+            child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -15192,7 +16261,9 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
                   style: TextStyle(fontSize: 11.5, color: t.text3),
                 ),
               ),
-          ],
+            ],
+          ),
+        ),
         ),
       ),
     );
@@ -15818,10 +16889,10 @@ class _QuietReplyActionState extends State<_QuietReplyAction> {
               duration: GrassBagMotion.duration(context, const Duration(milliseconds: 110)),
               curve: Curves.easeOutCubic,
               child: Container(
-                constraints: const BoxConstraints(minWidth: 38, minHeight: 38),
+                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
                 padding: EdgeInsets.symmetric(
-                  horizontal: widget.showLabel ? 10 : 8.5,
-                  vertical: 7,
+                  horizontal: widget.showLabel ? 10.5 : 9.0,
+                  vertical: 7.5,
                 ),
                 decoration: ShapeDecoration(
                   color: bgColor,
@@ -16453,19 +17524,26 @@ class _WorkspaceImageMiniThumbState extends ConsumerState<_WorkspaceImageMiniThu
         iconSize: 18,
       );
     }
-    return Container(
+    return SizedBox(
       width: 38,
       height: 38,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(11),
-        border: Border.all(color: t.sepStrong, width: 0.6),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Image.memory(
-        _bytes!,
-        fit: BoxFit.cover,
-        cacheWidth: 114,
-        gaplessPlayback: true,
+      child: DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: ShapeDecoration(
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(11),
+            side: BorderSide(color: t.sepStrong, width: 0.6),
+          ),
+        ),
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(11),
+          child: Image.memory(
+            _bytes!,
+            fit: BoxFit.cover,
+            cacheWidth: 114,
+            gaplessPlayback: true,
+          ),
+        ),
       ),
     );
   }

@@ -53,6 +53,7 @@ import android.view.DragEvent
 import android.view.View
 import android.webkit.CookieManager
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.engine.FlutterEngine
@@ -155,6 +156,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     private val storageLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
     @Volatile
     private var activeWavRecording = false
+    private var wavRequestedActive = false
+    private var wavSessionGen: Long = 0L
     private var wavRecordThread: Thread? = null
     private var wavBufferStream: ByteArrayOutputStream? = null
     private var ttsEngine: TextToSpeech? = null
@@ -191,9 +194,26 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
+    private class OneShotResult(private val delegate: MethodChannel.Result) : MethodChannel.Result {
+        private val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+        override fun success(result: Any?) {
+            if (answered.compareAndSet(false, true)) delegate.success(result)
+        }
+        override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+            if (answered.compareAndSet(false, true)) delegate.error(errorCode, errorMessage, errorDetails)
+        }
+        override fun notImplemented() {
+            if (answered.compareAndSet(false, true)) delegate.notImplemented()
+        }
+    }
+
+    private fun wrapOnce(result: MethodChannel.Result): MethodChannel.Result =
+        if (result is OneShotResult) result else OneShotResult(result)
+
     private fun runBg(result: MethodChannel.Result? = null, block: () -> Unit) {
+        val guarded = result?.let { wrapOnce(it) }
         if (detached || bgPool.isShutdown) {
-            replySafe(result) { it.error("detached", "Bridge plugin detached", null) }
+            replySafe(guarded) { it.error("detached", "Bridge plugin detached", null) }
             return
         }
         try {
@@ -202,32 +222,33 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     block()
                 } catch (t: Throwable) {
                     Log.e("GrassBagBridgePlugin", "Unhandled error in bgPool task: ${t.message}", t)
-                    replySafe(result) {
+                    replySafe(guarded) {
                         it.error("native_worker_error", t.message ?: t.javaClass.simpleName, null)
                     }
                 }
             }
         } catch (t: Throwable) {
-            replySafe(result) {
+            replySafe(guarded) {
                 it.error("executor_rejected", t.message ?: "Executor rejected task", null)
             }
         }
     }
 
     private fun runTermIo(result: MethodChannel.Result, block: () -> Unit) {
+        val guarded = wrapOnce(result)
         if (detached || termIoExecutor.isShutdown) {
-            replySafe(result) { it.success(false) }
+            replySafe(guarded) { it.success(false) }
             return
         }
         try {
             termIoExecutor.execute {
                 runCatching { block() }.onFailure { t ->
                     Log.e("GrassBagBridgePlugin", "Unhandled error in termIoExecutor: ${t.message}", t)
-                    replySafe(result) { it.success(false) }
+                    replySafe(guarded) { it.success(false) }
                 }
             }
         } catch (_: Throwable) {
-            replySafe(result) { it.success(false) }
+            replySafe(guarded) { it.success(false) }
         }
     }
 
@@ -235,12 +256,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         result: MethodChannel.Result,
         crossinline block: (RuntimeController) -> Unit
     ) {
-        runBg(result) {
+        val guarded = wrapOnce(result)
+        runBg(guarded) {
             runCatching { runtimeReadyLatch.await() }
             val rt = runtime
             if (rt == null) {
                 val err = runtimeInitError ?: "本机运行时控制器初始化失败"
-                replySafe(result) { it.error("runtime_init_failed", err, null) }
+                replySafe(guarded) { it.error("runtime_init_failed", err, null) }
                 return@runBg
             }
             block(rt)
@@ -370,7 +392,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         pendingCameraPermResult?.let { runCatching { it.success(null) } }
         pendingCameraPermResult = null
         pendingCameraFile = null
-        // Only detach this Activity's event listener; keep the singleton Ubuntu + DSH container alive!
+        // Close interactive local shell tabs attached to this Activity's Flutter UI, while keeping
+        // the singleton Ubuntu + DSH container engine alive in background!
+        rtToRemove?.closeAllLocalShells()
         rtToRemove?.removeListener(runtimeListener)
         mainHandler.removeCallbacksAndMessages(null)
         // Graceful shutdown so in-flight Keystore writes / status reads / PTY I/O complete cleanly.
@@ -1342,10 +1366,15 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                                 ?: return@runCatching mapOf("ok" to false, "error" to "无法创建系统相册条目")
                             try {
-                                resolver.openOutputStream(uri)?.use { out ->
+                                val outStream = resolver.openOutputStream(uri)
+                                if (outStream == null) {
+                                    runCatching { resolver.delete(uri, null, null) }
+                                    return@runCatching mapOf("ok" to false, "error" to "无法写入系统相册")
+                                }
+                                outStream.use { out ->
                                     out.write(rawBytes)
                                     out.flush()
-                                } ?: return@runCatching mapOf("ok" to false, "error" to "无法写入系统相册")
+                                }
                                 values.clear()
                                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                                 resolver.update(uri, values, null, null)
@@ -1389,13 +1418,20 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     replySafe(result) { it.success(null) }
                     return
                 }
-                runBg(result) {
-                    val cookies = runCatching {
-                        val cm = CookieManager.getInstance()
-                        cm.flush()
-                        cm.getCookie(url)
-                    }.getOrNull()
-                    replySafe(result) { it.success(cookies) }
+                val guarded = wrapOnce(result)
+                mainHandler.post {
+                    val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+                    if (cm == null) {
+                        replySafe(guarded) { it.success(null) }
+                        return@post
+                    }
+                    runBg(guarded) {
+                        val cookies = runCatching {
+                            cm.flush()
+                            cm.getCookie(url)
+                        }.getOrNull()
+                        replySafe(guarded) { it.success(cookies) }
+                    }
                 }
             }
             "webview.setCookies" -> {
@@ -1405,44 +1441,67 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     replySafe(result) { it.success(false) }
                     return
                 }
-                runBg(result) {
-                    val ok = runCatching {
+                val guarded = wrapOnce(result)
+                val secureSuffix = if (url.startsWith("https://", ignoreCase = true)) "; Secure" else ""
+                val ignoredAttrs = setOf("path", "domain", "expires", "max-age", "samesite", "priority")
+                val pairs = header.split(";").mapNotNull { part ->
+                    val trimmed = part.trim()
+                    val eq = trimmed.indexOf('=')
+                    if (eq <= 0) return@mapNotNull null
+                    val key = trimmed.substring(0, eq).trim().lowercase()
+                    if (key in ignoredAttrs) return@mapNotNull null
+                    trimmed
+                }
+                mainHandler.post {
+                    runCatching {
                         val cm = CookieManager.getInstance()
                         cm.setAcceptCookie(true)
-                        val secureSuffix = if (url.startsWith("https://", ignoreCase = true)) "; Secure" else ""
-                        val ignoredAttrs = setOf("path", "domain", "expires", "max-age", "samesite", "priority")
-                        val pairs = header.split(";").mapNotNull { part ->
-                            val trimmed = part.trim()
-                            val eq = trimmed.indexOf('=')
-                            if (eq <= 0) return@mapNotNull null
-                            val key = trimmed.substring(0, eq).trim().lowercase()
-                            if (key in ignoredAttrs) return@mapNotNull null
-                            trimmed
-                        }
-                        if (pairs.isNotEmpty()) {
-                            val latch = java.util.concurrent.CountDownLatch(pairs.size)
-                            for (pair in pairs) {
-                                cm.setCookie(url, "$pair; Path=/$secureSuffix") { latch.countDown() }
+                        if (pairs.isEmpty()) {
+                            runBg(guarded) {
+                                runCatching { cm.flush() }
+                                replySafe(guarded) { it.success(true) }
                             }
-                            runCatching { latch.await(2500L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                            return@post
                         }
-                        cm.flush()
-                        true
-                    }.getOrDefault(false)
-                    replySafe(result) { it.success(ok) }
+                        val remaining = java.util.concurrent.atomic.AtomicInteger(pairs.size)
+                        val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val finishSet = {
+                            if (settled.compareAndSet(false, true)) {
+                                runBg(guarded) {
+                                    runCatching { cm.flush() }
+                                    replySafe(guarded) { it.success(true) }
+                                }
+                            }
+                        }
+                        for (pair in pairs) {
+                            cm.setCookie(url, "$pair; Path=/$secureSuffix") {
+                                if (remaining.decrementAndGet() <= 0) finishSet()
+                            }
+                        }
+                        mainHandler.postDelayed({ finishSet() }, 2500L)
+                    }.onFailure {
+                        replySafe(guarded) { it.success(false) }
+                    }
                 }
             }
             "webview.clearCookies" -> {
-                runBg(result) {
+                val guarded = wrapOnce(result)
+                mainHandler.post {
                     runCatching {
                         val cm = CookieManager.getInstance()
-                        cm.removeAllCookies {
-                            // Flush SQLite cookie store OFF the UI thread!
-                            runBg { runCatching { cm.flush() } }
-                            replySafe(result) { it.success(true) }
+                        val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+                        val finishClear = {
+                            if (settled.compareAndSet(false, true)) {
+                                runBg(guarded) {
+                                    runCatching { cm.flush() }
+                                    replySafe(guarded) { it.success(true) }
+                                }
+                            }
                         }
+                        cm.removeAllCookies { finishClear() }
+                        mainHandler.postDelayed({ finishClear() }, 2500L)
                     }.onFailure {
-                        replySafe(result) { it.success(false) }
+                        replySafe(guarded) { it.success(false) }
                     }
                 }
             }
@@ -1734,7 +1793,10 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED &&
                 ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
-        val notificationsOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val notificationsEnabledAtSystem = runCatching {
+            NotificationManagerCompat.from(ctx).areNotificationsEnabled()
+        }.getOrDefault(true)
+        val notificationsOk = notificationsEnabledAtSystem && if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         } else true
         val microphoneOk = ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -1775,7 +1837,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
         if (perms.isEmpty()) {
             val alreadyGranted = when (target) {
-                "notifications" -> true
+                "notifications" -> runCatching {
+                    NotificationManagerCompat.from(activity).areNotificationsEnabled()
+                }.getOrDefault(true)
                 "storage" -> Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
                 else -> false
             }
@@ -1897,7 +1961,14 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         add(comp("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity"))
                     }
                 }
-                add(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri))
+                val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val alreadyIgnoringBatteryOpt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    runCatching { pm?.isIgnoringBatteryOptimizations(activity.packageName) == true }.getOrDefault(false)
+                } else true
+                if (!alreadyIgnoringBatteryOpt) {
+                    add(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkgUri))
+                }
+                add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                 add(appDetails)
             }
             "notifications" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2109,6 +2180,31 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     }
                 }
             }
+            val preserveAlpha = (lowerMime.contains("png") || lowerMime.contains("webp")) && bmp.hasAlpha()
+            if (preserveAlpha) {
+                if (lowerMime.contains("png")) {
+                    val pngOut = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, pngOut)
+                    val pngBytes = pngOut.toByteArray()
+                    if (pngBytes.size <= maxBytes) {
+                        return pngBytes to "image/png"
+                    }
+                }
+                var quality = 86
+                var compressed: ByteArray
+                do {
+                    val baos = ByteArrayOutputStream()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        bmp.compress(Bitmap.CompressFormat.WEBP_LOSSY, quality, baos)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        bmp.compress(Bitmap.CompressFormat.WEBP, quality, baos)
+                    }
+                    compressed = baos.toByteArray()
+                    quality -= 12
+                } while (compressed.size > maxBytes && quality >= 35)
+                return compressed to "image/webp"
+            }
             var quality = 86
             var compressed: ByteArray
             do {
@@ -2256,8 +2352,10 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             val (compBytes, compMime) = compressAndRotateImageBytes(bytes, mime)
             bytes = compBytes
             finalMime = compMime
-            if (finalMime == "image/jpeg" && (displayName.endsWith(".heic", true) || displayName.endsWith(".heif", true))) {
-                finalName = displayName.replace(Regex("""\.(heic|heif)$""", RegexOption.IGNORE_CASE), ".jpg")
+            if (finalMime == "image/jpeg" && displayName.matches(Regex(""".*\.(heic|heif|png|webp)$""", RegexOption.IGNORE_CASE))) {
+                finalName = displayName.replace(Regex("""\.(heic|heif|png|webp)$""", RegexOption.IGNORE_CASE), ".jpg")
+            } else if (finalMime == "image/webp" && displayName.matches(Regex(""".*\.(heic|heif|png)$""", RegexOption.IGNORE_CASE))) {
+                finalName = displayName.replace(Regex("""\.(heic|heif|png)$""", RegexOption.IGNORE_CASE), ".webp")
             }
         }
         if (bytes.size > 4 * 1024 * 1024) {
@@ -2824,7 +2922,12 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 }
             }
             powerSaveReceiver = receiver
-            ctx.registerReceiver(receiver, IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED))
+            ContextCompat.registerReceiver(
+                ctx,
+                receiver,
+                IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching {
@@ -3188,8 +3291,20 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             replySafe(result) { it.success(mapOf("ok" to false, "error" to "permission_denied")) }
             return
         }
+        val myGen = synchronized(wavRecordLock) {
+            if (activeWavRecording) {
+                replySafe(result) { it.success(mapOf("ok" to true, "alreadyRecording" to true)) }
+                return
+            }
+            wavRequestedActive = true
+            ++wavSessionGen
+        }
         runBg(result) {
             synchronized(wavRecordLock) {
+                if (!wavRequestedActive || wavSessionGen != myGen || detached) {
+                    replySafe(result) { it.success(mapOf("ok" to false, "cancelled" to true)) }
+                    return@runBg
+                }
                 if (activeWavRecording) {
                     replySafe(result) { it.success(mapOf("ok" to true, "alreadyRecording" to true)) }
                     return@runBg
@@ -3205,6 +3320,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     AudioFormat.ENCODING_PCM_16BIT
                 )
                 if (minBuf <= 0) {
+                    wavRequestedActive = false
                     replySafe(result) { it.success(mapOf("ok" to false, "error" to "audio_init_failed")) }
                     return@runBg
                 }
@@ -3218,8 +3334,14 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     )
                 }.getOrNull()
                 if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    wavRequestedActive = false
                     runCatching { recorder?.release() }
                     replySafe(result) { it.success(mapOf("ok" to false, "error" to "recorder_uninitialized")) }
+                    return@runBg
+                }
+                if (!wavRequestedActive || wavSessionGen != myGen || detached) {
+                    runCatching { recorder.release() }
+                    replySafe(result) { it.success(mapOf("ok" to false, "cancelled" to true)) }
                     return@runBg
                 }
                 val pcmOut = ByteArrayOutputStream(sampleRate * 2 * 15)
@@ -3234,10 +3356,19 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         // Cap single recording at 90s (~2.8 MB PCM) to bound memory safely.
                         val maxBytes = sampleRate * 2 * 90
                         while (activeWavRecording && !detached && pcmOut.size() < maxBytes) {
+                            val stillMine = synchronized(wavRecordLock) { wavSessionGen == myGen && activeWavRecording }
+                            if (!stillMine) break
                             val read = recorder.read(buf, 0, buf.size)
                             if (read < 0) {
                                 activeWavRecording = false
-                                sendEvent("speech.error", mapOf("error" to "audio_read_error_$read"))
+                                sendEvent(
+                                    "speech.error",
+                                    mapOf(
+                                        "code" to read,
+                                        "error" to "audio_read_error_$read",
+                                        "message" to "麦克风采集异常 ($read)"
+                                    )
+                                )
                                 break
                             }
                             if (read > 0) {
@@ -3282,11 +3413,16 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     }
 
     private fun stopNativeWavRecording(result: MethodChannel.Result) {
-        activeWavRecording = false
-        val worker = wavRecordThread
-        wavRecordThread = null
-        val pcmStream = wavBufferStream
-        wavBufferStream = null
+        val (worker, pcmStream) = synchronized(wavRecordLock) {
+            wavRequestedActive = false
+            activeWavRecording = false
+            ++wavSessionGen
+            val w = wavRecordThread
+            wavRecordThread = null
+            val s = wavBufferStream
+            wavBufferStream = null
+            w to s
+        }
         runBg(result) {
             runCatching { worker?.join(800L) }
             val pcm = if (pcmStream != null) {
@@ -3472,9 +3608,13 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     }
 
     private fun teardownSpeechAndTts() {
-        activeWavRecording = false
-        wavBufferStream = null
-        wavRecordThread = null
+        synchronized(wavRecordLock) {
+            wavRequestedActive = false
+            activeWavRecording = false
+            ++wavSessionGen
+            wavBufferStream = null
+            wavRecordThread = null
+        }
         pendingTtsSpeech = null
         mainHandler.post {
             runCatching { speechRecognizer?.cancel() }
@@ -3538,12 +3678,29 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             decision: String
         ): Boolean {
             return runCatching {
-                val sockFile = File(ctx.filesDir, "containers/ubuntu-rootfs/run/grassbag/bridge.sock")
+                val appCtx = ctx.applicationContext
+                val sockFile = File(appCtx.filesDir, "run/bridge.sock")
                 if (!sockFile.exists()) return false
-                val tokenFile = File(ctx.filesDir, "containers/ubuntu-rootfs/run/grassbag/bridge.token")
-                val token = if (tokenFile.isFile) tokenFile.readText(Charsets.UTF_8).trim() else ""
+                var token = RuntimeController.peekBridgeToken().orEmpty()
+                if (token.isEmpty()) {
+                    val localTokensFile = File(appCtx.filesDir, "run/.local-tokens")
+                    if (localTokensFile.isFile) {
+                        val raw = runCatching { localTokensFile.readText(Charsets.UTF_8) }.getOrNull()
+                        if (!raw.isNullOrBlank()) {
+                            token = runCatching { JSONObject(raw).optString("bridge", "") }.getOrDefault("").trim()
+                        }
+                    }
+                }
+                if (token.isEmpty()) {
+                    val packed = runCatching {
+                        KeystoreVault.getInstance(appCtx).getSecret("local_runtime_tokens_v1")
+                    }.getOrNull()
+                    if (!packed.isNullOrBlank()) {
+                        token = runCatching { JSONObject(packed).optString("bridge", "") }.getOrDefault("").trim()
+                    }
+                }
                 val bodyBytes = JSONObject().put("decision", decision).toString().toByteArray(Charsets.UTF_8)
-                val encodedId = java.net.URLEncoder.encode(interactionId, "UTF-8")
+                val encodedId = Uri.encode(interactionId)
                 val reqHeader = buildString {
                     append("POST /gbridge/v1/interactions/$encodedId/respond HTTP/1.1\r\n")
                     append("Host: localhost\r\n")
@@ -3564,7 +3721,8 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     sock.outputStream.write(bodyBytes)
                     sock.outputStream.flush()
                     val statusLine = sock.inputStream.bufferedReader(Charsets.UTF_8).readLine().orEmpty()
-                    statusLine.contains(" 200 ") || statusLine.contains(" 204 ")
+                    val code = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: -1
+                    code in 200..299
                 }
             }.getOrDefault(false)
         }

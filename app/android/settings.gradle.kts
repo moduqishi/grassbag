@@ -11,9 +11,12 @@ pluginManagement {
     includeBuild("$flutterSdkPath/packages/flutter_tools/gradle")
 
     repositories {
-        maven { url = uri("https://maven.aliyun.com/repository/google") }
-        maven { url = uri("https://maven.aliyun.com/repository/public") }
-        maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        val useCn = System.getenv("CI") != "true" && System.getenv("GITHUB_ACTIONS") != "true"
+        if (useCn) {
+            maven { url = uri("https://maven.aliyun.com/repository/google") }
+            maven { url = uri("https://maven.aliyun.com/repository/public") }
+            maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        }
         google()
         mavenCentral()
         gradlePluginPortal()
@@ -28,15 +31,18 @@ plugins {
 
 include(":app")
 
-gradle.beforeProject {
-    buildscript {
+val useCnMirrorsInSettings = System.getenv("CI") != "true" && System.getenv("GITHUB_ACTIONS") != "true"
+if (useCnMirrorsInSettings) {
+    gradle.beforeProject {
+        buildscript {
+            repositories {
+                maven { url = uri("https://maven.aliyun.com/repository/google") }
+                maven { url = uri("https://maven.aliyun.com/repository/public") }
+            }
+        }
         repositories {
             maven { url = uri("https://maven.aliyun.com/repository/google") }
             maven { url = uri("https://maven.aliyun.com/repository/public") }
         }
-    }
-    repositories {
-        maven { url = uri("https://maven.aliyun.com/repository/google") }
-        maven { url = uri("https://maven.aliyun.com/repository/public") }
     }
 }

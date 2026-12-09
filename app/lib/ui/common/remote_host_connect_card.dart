@@ -773,7 +773,8 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
               if (embeddedTok != null && embeddedTok.isNotEmpty) {
                 _tokenCtrl.text = embeddedTok;
                 _tokenManuallyEdited = false;
-              } else if (hostChanged || (embeddedPair != null && embeddedPair.isNotEmpty)) {
+              } else if (!_tokenManuallyEdited &&
+                  (hostChanged || (embeddedPair != null && embeddedPair.isNotEmpty))) {
                 _tokenCtrl.clear();
                 _tokenManuallyEdited = false;
               }
@@ -924,8 +925,24 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                       ),
                       const SizedBox(width: 4),
                       Text(
-                        _tokenCtrl.text.trim().isNotEmpty ? '高级选项（已填令牌）' : '高级选项',
-                        style: TextStyle(fontSize: 12, color: t.text3),
+                        _tokenCtrl.text.trim().isNotEmpty
+                            ? '高级选项（已填令牌）'
+                            : (_addrCtrl.text.trim().isNotEmpty && !_addrCtrl.text.contains('token=')
+                                ? '填写 Token / 高级选项'
+                                : '高级选项'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: (_addrCtrl.text.trim().isNotEmpty &&
+                                  !_addrCtrl.text.contains('token=') &&
+                                  _tokenCtrl.text.trim().isEmpty)
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                          color: (_addrCtrl.text.trim().isNotEmpty &&
+                                  !_addrCtrl.text.contains('token=') &&
+                                  _tokenCtrl.text.trim().isEmpty)
+                              ? t.primary
+                              : t.text3,
+                        ),
                       ),
                     ],
                   ),
@@ -1080,26 +1097,12 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
               ),
             ),
             const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: _GuideSegmentPill(
-                    key: const ValueKey('pair-guide-desktop-tab'),
-                    label: '我用 DSH Desktop',
-                    selected: _guideTab == 0,
-                    onTap: () => setState(() => _guideTab = 0),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: _GuideSegmentPill(
-                    key: const ValueKey('pair-guide-dshweb-tab'),
-                    label: '我已运行 dsh web',
-                    selected: _guideTab == 1,
-                    onTap: () => setState(() => _guideTab = 1),
-                  ),
-                ),
-              ],
+            GrassBagSegmentedControl(
+              labels: const ['我用 DSH Desktop', '我已运行 dsh web'],
+              selectedIndex: _guideTab,
+              tier: tier,
+              height: 34,
+              onSelected: (idx) => setState(() => _guideTab = idx),
             ),
             const SizedBox(height: 11),
             GrassBagDirectionalTabSwitcher(
@@ -2150,46 +2153,6 @@ class _LanHostTile extends StatelessWidget {
               ),
             ),
           ],
-        ),
-      ),
-    );
-  }
-}
-
-class _GuideSegmentPill extends StatelessWidget {
-  const _GuideSegmentPill({
-    super.key,
-    required this.label,
-    required this.selected,
-    required this.onTap,
-  });
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    return GrassBagSpringTap(
-      enablePointerGlow: false,
-      haptic: true,
-      onTap: onTap,
-      child: GrassBagFresnelGlassSurface(
-        borderRadius: 11,
-        innerWell: !selected,
-        elevated: selected,
-        interactive: true,
-        tintColor: selected ? t.primarySoft : null,
-        padding: const EdgeInsets.symmetric(vertical: 8.5),
-        alignment: Alignment.center,
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            color: selected ? t.primary : t.text2,
-          ),
         ),
       ),
     );

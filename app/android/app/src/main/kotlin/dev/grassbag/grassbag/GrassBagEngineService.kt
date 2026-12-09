@@ -429,7 +429,7 @@ class GrassBagEngineService : Service() {
                 val myPid = android.os.Process.myPid()
                 val proc = am.runningAppProcesses?.firstOrNull { it.pid == myPid } ?: return false
                 proc.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND &&
-                    MainActivity.isMainActivityResumed
+                    (MainActivity.isMainActivityResumed || MainActivity.isMainActivityStarted)
             }.getOrDefault(false)
         }
 

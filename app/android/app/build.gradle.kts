@@ -25,11 +25,13 @@ val releaseStorePath = signingProp("ANDROID_KEYSTORE_PATH", "storeFile")
 val releaseStorePassword = signingProp("ANDROID_STORE_PASSWORD", "storePassword")
 val releaseKeyAlias = signingProp("ANDROID_KEY_ALIAS", "keyAlias")
 val releaseKeyPassword = signingProp("ANDROID_KEY_PASSWORD", "keyPassword")
-val hasReleaseSigning = !releaseStorePath.isNullOrEmpty() &&
+val resolvedReleaseStoreFile: File? = releaseStorePath?.let { p ->
+    file(p).takeIf { it.exists() } ?: rootProject.file(p).takeIf { it.exists() }
+}
+val hasReleaseSigning = resolvedReleaseStoreFile != null &&
     !releaseStorePassword.isNullOrEmpty() &&
     !releaseKeyAlias.isNullOrEmpty() &&
-    !releaseKeyPassword.isNullOrEmpty() &&
-    file(releaseStorePath).exists()
+    !releaseKeyPassword.isNullOrEmpty()
 val requireReleaseSigning = (project.findProperty("requireReleaseSigning")?.toString() == "true") ||
     (System.getenv("REQUIRE_RELEASE_SIGNING") == "true")
 
@@ -62,7 +64,7 @@ android {
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseStorePath!!)
+                storeFile = resolvedReleaseStoreFile
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword

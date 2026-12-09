@@ -453,6 +453,8 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         const SizedBox(height: 10),
         SingleChildScrollView(
           scrollDirection: Axis.horizontal,
+          clipBehavior: Clip.none,
+          physics: const BouncingScrollPhysics(),
           child: Row(
             children: [
               for (final chip in [
@@ -475,27 +477,33 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         const SizedBox(height: 14),
 
         if (filtered.isEmpty) ...[
-          GrassBagCard(
-            borderRadius: 20,
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
-            child: Column(
-              children: [
-                Icon(CupertinoIcons.square_stack_3d_up, size: 34, color: t.text3),
-                const SizedBox(height: 10),
-                Text(
-                  visiblePlugins.isEmpty ? '暂未发现可用插件' : '没有匹配的插件',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: t.text),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  visiblePlugins.isEmpty
-                      ? '前往「插件市场」浏览并安装社区或官方扩展。'
-                      : '尝试清除筛选条件或切换搜索关键词。',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 13, color: t.text2),
-                ),
-              ],
-            ),
+          GrassBagEmptyStateCard(
+            icon: CupertinoIcons.square_stack_3d_up,
+            title: visiblePlugins.isEmpty ? '暂未发现可用插件' : '没有匹配的插件',
+            subtitle: visiblePlugins.isEmpty
+                ? '前往「插件市场」浏览并安装社区或官方扩展。'
+                : '尝试清除筛选条件或切换搜索关键词。',
+            actionLabel: visiblePlugins.isEmpty ? '浏览插件市场' : '清除筛选',
+            actionIcon: visiblePlugins.isEmpty ? CupertinoIcons.bag : CupertinoIcons.clear_circled,
+            tier: state.glassTier,
+            onAction: () {
+              if (visiblePlugins.isEmpty) {
+                setState(() => _tab = 1);
+                if (!_initialMarketLoaded &&
+                    state.connectionPhase == ConnectionPhase.connected &&
+                    state.marketPlugins.isEmpty &&
+                    !state.searchingMarket) {
+                  _initialMarketLoaded = true;
+                  unawaited(_loadMarketWithIndexes(query: _marketQuery));
+                }
+              } else {
+                _installedSearchCtrl.clear();
+                setState(() {
+                  _installedQuery = '';
+                  _installedFilter = 'all';
+                });
+              }
+            },
           ),
         ] else ...[
           // Section A: Third-party installed plugins (matching Desktop DSH top section)
@@ -526,8 +534,8 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
           // Section C: More / experimental / unlisted bundles (collapsed by default)
           if (moreList.isNotEmpty) ...[
             GrassBagCard(
-              borderRadius: 18,
-              padding: EdgeInsets.zero,
+              borderRadius: 24,
+              padding: const EdgeInsets.symmetric(vertical: 3),
               child: Column(
                 children: [
                   GrassBagListTile(
@@ -620,6 +628,8 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
           height: 82,
           child: ListView(
             scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
+            physics: const BouncingScrollPhysics(),
             children: [
               for (final p in uiPlugins)
                 Padding(
@@ -821,26 +831,15 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
           if (p.hasInteractiveUi && p.installed && p.enabled)
             Padding(
               padding: const EdgeInsets.only(right: 6),
-              child: GestureDetector(
+              child: GrassBagSecondaryGlassButton(
+                label: '打开',
+                icon: CupertinoIcons.macwindow,
+                height: 30,
+                padding: const EdgeInsets.symmetric(horizontal: 9),
+                tier: state.glassTier,
+                insideGlass: true,
+                accentForeground: true,
                 onTap: () => launchPluginInteractiveUi(context, ref, p),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: t.primarySoft,
-                    borderRadius: BorderRadius.circular(9),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(CupertinoIcons.macwindow, size: 12.5, color: t.primary),
-                      const SizedBox(width: 3),
-                      Text(
-                        '打开',
-                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: t.primary),
-                      ),
-                    ],
-                  ),
-                ),
               ),
             ),
           if (p.isOnDemandAvailable)
@@ -993,6 +992,8 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
             if (state.marketCategories.isNotEmpty) ...[
               SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
+                clipBehavior: Clip.none,
+                physics: const BouncingScrollPhysics(),
                 child: Row(
                   children: [
                     _FilterPill(
@@ -1053,22 +1054,11 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
         )
       else if (state.marketPlugins.isEmpty)
         SliverToBoxAdapter(
-          child: GrassBagCard(
-            borderRadius: 20,
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
-            child: Column(
-              children: [
-                Icon(CupertinoIcons.bag, size: 34, color: t.text3),
-                const SizedBox(height: 10),
-                Text('暂无匹配插件', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: t.text)),
-                const SizedBox(height: 4),
-                Text(
-                  '可尝试更换搜索词、切换市场索引源，或点击右上角「+」通过包名 / Git 地址直接安装。',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 13, color: t.text2),
-                ),
-              ],
-            ),
+          child: GrassBagEmptyStateCard(
+            icon: CupertinoIcons.bag,
+            title: '暂无匹配插件',
+            subtitle: '可尝试更换搜索词、切换市场索引源，或点击右上角「+」通过包名 / Git 地址直接安装。',
+            tier: state.glassTier,
           ),
         )
       else ...[
@@ -1226,61 +1216,40 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
       preferredHeight: 360,
       bodyBuilder: (sheetCtx) {
         final t = GrassBagTokens.of(sheetCtx);
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+        return GrassBagSheetSection(
           children: [
-            for (var i = 0; i < state.marketIndexes.length; i++) ...[
-              if (i > 0) Divider(height: 0.5, indent: 14, endIndent: 14, color: t.sep),
-              GrassBagSpringTap(
+            for (var i = 0; i < state.marketIndexes.length; i++)
+              GrassBagListTile(
+                selected: state.marketIndexes[i].url == state.activeMarketIndexUrl,
+                title: Text(
+                  state.marketIndexes[i].displayTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: state.marketIndexes[i].url == state.activeMarketIndexUrl
+                        ? FontWeight.w700
+                        : FontWeight.w500,
+                    color: state.marketIndexes[i].url == state.activeMarketIndexUrl
+                        ? t.primary
+                        : t.text,
+                  ),
+                ),
+                subtitle: Text(
+                  state.marketIndexes[i].url,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11.5, color: t.text3),
+                ),
+                trailing: state.marketIndexes[i].url == state.activeMarketIndexUrl
+                    ? Icon(CupertinoIcons.checkmark_alt, size: 16, color: t.primary)
+                    : null,
                 onTap: () {
                   final idx = state.marketIndexes[i];
                   Navigator.of(sheetCtx).pop();
                   unawaited(_runMarketSearch(_marketQuery, indexUrl: idx.url, clearCategory: true));
                 },
-                pressedScale: 0.98,
-                borderRadius: 14,
-                haptic: true,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              state.marketIndexes[i].displayTitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 14.5,
-                                fontWeight:
-                                    state.marketIndexes[i].url == state.activeMarketIndexUrl
-                                        ? FontWeight.w700
-                                        : FontWeight.w500,
-                                color: state.marketIndexes[i].url == state.activeMarketIndexUrl
-                                    ? t.primary
-                                    : t.text,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              state.marketIndexes[i].url,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 11.5, color: t.text3),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (state.marketIndexes[i].url == state.activeMarketIndexUrl)
-                        Icon(CupertinoIcons.checkmark_alt, size: 16, color: t.primary),
-                    ],
-                  ),
-                ),
               ),
-            ],
           ],
         );
       },
@@ -1358,20 +1327,21 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
           ),
           if (state.activeInstallLogs.isNotEmpty) ...[
             const SizedBox(height: 8),
-            Container(
-              width: double.infinity,
+            ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 130),
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: t.codeBg,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: SingleChildScrollView(
-                reverse: true,
-                child: SelectableText(
-                  state.activeInstallLogs.join('\n'),
-                  contextMenuBuilder: buildGrassBagEditableContextMenu,
-                  style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: t.text2, height: 1.4),
+              child: GrassBagFresnelGlassSurface(
+                width: double.infinity,
+                borderRadius: 12,
+                innerWell: true,
+                tintColor: t.codeBg,
+                padding: const EdgeInsets.all(10),
+                child: SingleChildScrollView(
+                  reverse: true,
+                  child: SelectableText(
+                    state.activeInstallLogs.join('\n'),
+                    contextMenuBuilder: buildGrassBagEditableContextMenu,
+                    style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: t.text2, height: 1.4),
+                  ),
                 ),
               ),
             ),
@@ -1407,22 +1377,11 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
     if (state.dynamicCordis.isEmpty) {
       return [
         SliverToBoxAdapter(
-          child: GrassBagCard(
-            borderRadius: 20,
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
-            child: Column(
-              children: [
-                Icon(CupertinoIcons.bolt_circle, size: 34, color: t.text3),
-                const SizedBox(height: 10),
-                Text('暂无动态 Cordis 模块', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: t.text)),
-                const SizedBox(height: 4),
-                Text(
-                  '由智能体按需动态定义并加载的运行时扩展会实时展示在此，支持启停与移除。',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 13, color: t.text2),
-                ),
-              ],
-            ),
+          child: GrassBagEmptyStateCard(
+            icon: CupertinoIcons.bolt_circle,
+            title: '暂无动态 Cordis 模块',
+            subtitle: '由智能体按需动态定义并加载的运行时扩展会实时展示在此，支持启停与移除。',
+            tier: state.glassTier,
           ),
         ),
       ];
@@ -1535,24 +1494,12 @@ class _FilterPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    return GestureDetector(
+    return GrassBagFilterChip(
+      label: label,
+      selected: selected,
       onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-        decoration: BoxDecoration(
-          color: selected ? t.primary : t.fill2,
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Text(
-          label,
-          style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: FontWeight.w600,
-            color: selected ? t.onPrimary : t.text2,
-          ),
-        ),
-      ),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+      fontSize: 12.5,
     );
   }
 }
@@ -1570,12 +1517,11 @@ class _MiniTag extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(6),
-      ),
+    return GrassBagFresnelGlassSurface(
+      isPill: true,
+      innerWell: true,
+      tintColor: bg,
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       child: Text(
         label,
         style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: color),
@@ -1638,15 +1584,20 @@ class _CustomInstallPluginBodyState extends ConsumerState<_CustomInstallPluginBo
       ref.read(appProvider.notifier).showToast('请输入插件包名、Git 地址或本地路径', tone: ToastTone.warn);
       return;
     }
+    final ctrl = ref.read(appProvider.notifier);
+    if (!ref.read(appProvider).isDshConnected) {
+      ctrl.showToast('当前未连接主机，无法安装插件', tone: ToastTone.warn);
+      return;
+    }
     setState(() => _installing = true);
-    final ok = await ref.read(appProvider.notifier).installPluginWithLogs(
-          spec,
-          registry: _selectedRegistry,
-        );
-    if (!mounted) return;
-    setState(() => _installing = false);
-    final needsApproval = ref.read(appProvider).pendingBuildPackages.isNotEmpty;
-    if (ok || needsApproval) Navigator.of(context).pop();
+    final selectedReg = _selectedRegistry;
+    Navigator.of(context).pop();
+    unawaited(
+      ctrl.installPluginWithLogs(
+        spec,
+        registry: selectedReg,
+      ),
+    );
   }
 
   @override
@@ -1657,24 +1608,17 @@ class _CustomInstallPluginBodyState extends ConsumerState<_CustomInstallPluginBo
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: t.fill2,
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: t.sep, width: 0.6),
-          ),
-          child: TextField(
-            controller: _specCtrl,
-            autofocus: true,
-            style: TextStyle(fontFamily: 'monospace', fontSize: 13.5, color: t.text),
-            decoration: InputDecoration(
-              hintText: '例如：dshmarket 或 https://github.com/... 或 /path/to/plugin',
-              hintStyle: TextStyle(color: t.text3, fontSize: 12.5),
-              border: InputBorder.none,
-              isDense: true,
-            ),
-          ),
+        GrassBagTextField(
+          controller: _specCtrl,
+          autofocus: true,
+          insideGlass: true,
+          monospace: true,
+          fontSize: 13.5,
+          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 11),
+          placeholder: '例如：dshmarket 或 https://github.com/... 或 /path/to/plugin',
+          onSubmitted: (_) {
+            if (!_installing) unawaited(_install());
+          },
         ),
         if (_registries.isNotEmpty) ...[
           const SizedBox(height: 12),
@@ -1682,6 +1626,8 @@ class _CustomInstallPluginBodyState extends ConsumerState<_CustomInstallPluginBo
           const SizedBox(height: 6),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
+            physics: const BouncingScrollPhysics(),
             child: Row(
               children: [
                 _FilterPill(
@@ -1731,13 +1677,10 @@ class _CustomInstallPluginBodyState extends ConsumerState<_CustomInstallPluginBo
         ),
         if (_inspection != null) ...[
           const SizedBox(height: 14),
-          Container(
+          GrassBagFresnelGlassSurface(
+            borderRadius: 14,
+            innerWell: true,
             padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: t.fill2,
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: t.sep, width: 0.6),
-            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -1846,6 +1789,8 @@ class _MarketPluginDetailSheetBodyState extends ConsumerState<_MarketPluginDetai
           const SizedBox(height: 6),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
+            physics: const BouncingScrollPhysics(),
             child: Row(
               children: [
                 for (final v in e.versions.take(10)) ...[
@@ -1879,16 +1824,14 @@ class _MarketPluginDetailSheetBodyState extends ConsumerState<_MarketPluginDetai
                 insideGlass: true,
                 onTap: _installing
                     ? null
-                    : () async {
-                        final nav = Navigator.of(context);
+                    : () {
+                        if (!ref.read(appProvider).isDshConnected) {
+                          ctrl.showToast('当前未连接主机，无法安装插件', tone: ToastTone.warn);
+                          return;
+                        }
                         setState(() => _installing = true);
-                        final ok = await ctrl.installPluginWithLogs(specToInstall);
-                        if (!mounted) return;
-                        setState(() => _installing = false);
-                        final postState = ref.read(appProvider);
-                        final needsBuild = postState.pendingBuildPackages.isNotEmpty ||
-                            postState.activeInstallState == 'needs-build-approval';
-                        if (ok || needsBuild) nav.pop();
+                        Navigator.of(context).pop();
+                        unawaited(ctrl.installPluginWithLogs(specToInstall));
                       },
               ),
             ),
@@ -1988,31 +1931,19 @@ class _MarketIndexesSheetBodyState extends ConsumerState<_MarketIndexesSheetBody
         Row(
           children: [
             Expanded(
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                decoration: BoxDecoration(
-                  color: t.fill2,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: t.sep, width: 0.6),
-                ),
-                child: TextField(
-                  controller: _urlCtrl,
-                  style: TextStyle(fontSize: 13, color: t.text),
-                  decoration: InputDecoration(
-                    hintText: 'https://.../index.json',
-                    hintStyle: TextStyle(color: t.text3, fontSize: 13),
-                    border: InputBorder.none,
-                    isDense: true,
-                    contentPadding: EdgeInsets.zero,
-                  ),
-                  onSubmitted: (_) => _addUrl(),
-                ),
+              child: GrassBagTextField(
+                controller: _urlCtrl,
+                insideGlass: true,
+                fontSize: 13,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                placeholder: 'https://.../index.json',
+                onSubmitted: (_) => _addUrl(),
               ),
             ),
             const SizedBox(width: 8),
             GrassBagSecondaryGlassButton(
               label: '添加',
-              height: 36,
+              height: 38,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               tier: tier,
               insideGlass: true,
@@ -2029,37 +1960,37 @@ class _MarketIndexesSheetBodyState extends ConsumerState<_MarketIndexesSheetBody
           )
         else
           for (int i = 0; i < _urls.length; i++)
-            Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: t.fill2,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      _urls[i],
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text),
-                    ),
-                  ),
-                  Semantics(
-                    button: true,
-                    label: '移除索引源',
-                    child: GrassBagSpringTap(
-                      haptic: true,
-                      enablePointerGlow: false,
-                      onTap: () => setState(() => _urls.removeAt(i)),
-                      child: Padding(
-                        padding: const EdgeInsets.all(6),
-                        child: Icon(CupertinoIcons.minus_circle_fill, size: 19, color: t.err),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: GrassBagFresnelGlassSurface(
+                borderRadius: 12,
+                innerWell: true,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _urls[i],
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text),
                       ),
                     ),
-                  ),
-                ],
+                    Semantics(
+                      button: true,
+                      label: '移除索引源',
+                      child: GrassBagSpringTap(
+                        haptic: true,
+                        enablePointerGlow: false,
+                        onTap: () => setState(() => _urls.removeAt(i)),
+                        child: Padding(
+                          padding: const EdgeInsets.all(6),
+                          child: Icon(CupertinoIcons.minus_circle_fill, size: 19, color: t.err),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
         const SizedBox(height: 14),
@@ -2127,40 +2058,40 @@ class _PluginInventorySheetBodyState extends ConsumerState<_PluginInventorySheet
         ),
         const SizedBox(height: 8),
         for (final item in _items)
-          Container(
-            margin: const EdgeInsets.only(bottom: 6),
-            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-            decoration: BoxDecoration(
-              color: t.fill2,
-              borderRadius: BorderRadius.circular(11),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        (item['name'] ?? item['moduleName'] ?? item['id'] ?? '').toString(),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontFamily: 'monospace', fontSize: 12, fontWeight: FontWeight.w600, color: t.text),
-                      ),
-                      if ((item['version'] ?? item['source'] ?? '').toString().isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: GrassBagFresnelGlassSurface(
+              borderRadius: 12,
+              innerWell: true,
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8.5),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Text(
-                          '${item['version'] != null ? 'v${item['version']}' : ''}${item['source'] != null ? ' · ${item['source']}' : ''}',
-                          style: TextStyle(fontSize: 11, color: t.text3),
+                          (item['name'] ?? item['moduleName'] ?? item['id'] ?? '').toString(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontFamily: 'monospace', fontSize: 12, fontWeight: FontWeight.w600, color: t.text),
                         ),
-                    ],
+                        if ((item['version'] ?? item['source'] ?? '').toString().isNotEmpty)
+                          Text(
+                            '${item['version'] != null ? 'v${item['version']}' : ''}${item['source'] != null ? ' · ${item['source']}' : ''}',
+                            style: TextStyle(fontSize: 11, color: t.text3),
+                          ),
+                      ],
+                    ),
                   ),
-                ),
-                if (item['enabled'] != null)
-                  _MiniTag(
-                    label: item['enabled'] == true ? '启用' : '停用',
-                    color: item['enabled'] == true ? t.ok : t.text3,
-                    bg: item['enabled'] == true ? t.okSoft : t.fill1,
-                  ),
-              ],
+                  if (item['enabled'] != null)
+                    _MiniTag(
+                      label: item['enabled'] == true ? '启用' : '停用',
+                      color: item['enabled'] == true ? t.ok : t.text3,
+                      bg: item['enabled'] == true ? t.okSoft : t.fill1,
+                    ),
+                ],
+              ),
             ),
           ),
       ],

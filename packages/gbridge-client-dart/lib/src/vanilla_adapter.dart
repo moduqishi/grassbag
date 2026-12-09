@@ -34,6 +34,22 @@ class VanillaDshAdapter {
   final Map<String, Future<dynamic>> _inFlightReads = {};
   final Map<String, int> _cacheGen = {};
   final Set<String> _ephemeralSessionIds = <String>{};
+  final Set<String> _deletedSessionIds = <String>{};
+
+  void _rememberDeletedSessionId(String sessionId) {
+    final clean = sessionId.trim();
+    if (clean.isEmpty) return;
+    _deletedSessionIds.remove(clean);
+    _deletedSessionIds.add(clean);
+    while (_deletedSessionIds.length > 1024) {
+      _deletedSessionIds.remove(_deletedSessionIds.first);
+    }
+  }
+
+  bool _isHiddenSessionId(String sessionId) =>
+      sessionId.isEmpty ||
+      _ephemeralSessionIds.contains(sessionId) ||
+      _deletedSessionIds.contains(sessionId);
 
   void _invalidateCacheKey(String key) {
     _cacheGen[key] = (_cacheGen[key] ?? 0) + 1;
@@ -116,6 +132,13 @@ class VanillaDshAdapter {
     }
     if (method == 'session/selectModel' || method == 'session/create') {
       _invalidateCacheKey('settings/describe');
+    }
+    if (method == 'commands/execute') {
+      _invalidateCacheKey('settings/describe');
+      _invalidateCacheKey('permissionPresets/catalog');
+      _invalidateCacheKey('session/modelCatalog');
+      _invalidateCacheKey('session/list');
+      _invalidateCacheKey('workspace/follow');
     }
     if ((method.startsWith('llm/') &&
             method != 'llm/listProviders' &&
@@ -376,7 +399,7 @@ class VanillaDshAdapter {
       if (item is! Map) continue;
       final m = Map<String, dynamic>.from(_asMap(item));
       final sid = (m['sessionId'] ?? m['id'] ?? '').toString();
-      if (sid.isEmpty || _ephemeralSessionIds.contains(sid)) continue;
+      if (_isHiddenSessionId(sid)) continue;
       final isArchived = m['archived'] == true || archivedSet.contains(sid);
       if (!includeArchived && isArchived) continue;
       final mappedWs = sessionToWs[sid];
@@ -626,7 +649,7 @@ class VanillaDshAdapter {
     final list = items
         .whereType<Map>()
         .map(_asMap)
-        .where((it) => !_ephemeralSessionIds.contains((it['sessionId'] ?? it['id'] ?? '').toString()))
+        .where((it) => !_isHiddenSessionId((it['sessionId'] ?? it['id'] ?? '').toString()))
         .toList(growable: false);
     if (limit != null && limit > 0 && list.length > limit) {
       return list.sublist(0, limit);
@@ -666,60 +689,69 @@ class VanillaDshAdapter {
     bool ephemeral = false,
   }) async {
     final wasEphemeral = _ephemeralSessionIds.remove(sessionId) || ephemeral;
-    if (wasEphemeral) {
-      await cancelSession(sessionId, clearQueue: true).catchError((_) => const <String, dynamic>{});
-      try {
-        final delRes = await rpc('session/delete', {
-          'request': {'sessionId': sessionId},
-        });
-        mux.purgeSession(sessionId);
-        normalizer.purgeSession(sessionId);
-        _terminalSessionMap.removeWhere((_, sid) => sid == sessionId);
-        _jobSessionMap.removeWhere((_, sid) => sid == sessionId);
-        _invalidateCacheKey('session/list');
-        return {
-          'v': 1,
-          'ok': true,
-          'deleted': true,
-          'ephemeral': true,
-          if (delRes != null) 'result': delRes,
-        };
-      } catch (_) {
-        // Stock DSH 0.2.x stops session activity via `workspace/archiveSession`, then we scrub
-        // `sessionId` out of `archivedSessionIds` via `workspace/unarchiveSession`.
-      }
-      final res = await rpc('workspace/archiveSession', {
-        'request': {'sessionId': sessionId, 'stopActivity': true},
-      });
-      await rpc('workspace/unarchiveSession', {
-        'request': {'sessionId': sessionId},
-      }).catchError((_) => null);
-      await rpc('workspace/unpinSession', {
-        'request': {'sessionId': sessionId},
-      }).catchError((_) => null);
+    void finalizeLocalDelete() {
+      _rememberDeletedSessionId(sessionId);
       mux.purgeSession(sessionId);
       normalizer.purgeSession(sessionId);
       _terminalSessionMap.removeWhere((_, sid) => sid == sessionId);
       _jobSessionMap.removeWhere((_, sid) => sid == sessionId);
+      _invalidateCacheKey('workspace/follow');
       _invalidateCacheKey('session/list');
+    }
+
+    if (wasEphemeral) {
+      await cancelSession(sessionId, clearQueue: true).catchError((_) => const <String, dynamic>{});
+    }
+    try {
+      final delRes = await rpc('session/delete', {
+        'request': {'sessionId': sessionId},
+      });
+      await rpc('workspace/unpinSession', {
+        'request': {'sessionId': sessionId},
+      }).catchError((_) => null);
+      finalizeLocalDelete();
       return {
         'v': 1,
         'ok': true,
-        'archived': true,
-        'ephemeral': true,
-        if (res != null) 'result': res,
+        'deleted': true,
+        if (wasEphemeral) 'ephemeral': true,
+        if (delRes != null) 'result': delRes,
       };
+    } on GbridgeException catch (e) {
+      final unsupported = e.status == 404 ||
+          e.status == 501 ||
+          e.code == 'gbridge/endpoint_unsupported' ||
+          e.code.toLowerCase().contains('not-found') ||
+          e.code.toLowerCase().contains('unknown');
+      if (!unsupported) rethrow;
     }
-    // Stock DSH uses archive for session removal in workspace controller; never swallow errors!
+
+    // Stock `dsh web` (without `dsh-gbridge`) lacks `session/delete` and disk-shredding access:
+    // stop activity & archive via `workspace/archiveSession` + `workspace/unpinSession` (do NOT
+    // call `workspace/unarchiveSession`, which would immediately resurrect the session on stock
+    // `dsh web`!), and record a local tombstone so `listSessions(includeArchived: true)` and
+    // `searchSessions` also hide it permanently.
     final res = await rpc('workspace/archiveSession', {
-      'request': {'sessionId': sessionId},
+      'request': {'sessionId': sessionId, 'stopActivity': true},
     });
-    mux.purgeSession(sessionId);
-    normalizer.purgeSession(sessionId);
-    _terminalSessionMap.removeWhere((_, sid) => sid == sessionId);
-    _jobSessionMap.removeWhere((_, sid) => sid == sessionId);
-    _invalidateCacheKey('session/list');
-    return {'v': 1, 'ok': true, 'archived': true, if (res != null) 'result': res};
+    if (wasEphemeral) {
+      // Ephemeral sessions are created outside any workspace; scrub the bare UUID from
+      // `archivedSessionIds` in `workspaces.json` while `_deletedSessionIds` hides it locally.
+      await rpc('workspace/unarchiveSession', {
+        'request': {'sessionId': sessionId},
+      }).catchError((_) => null);
+    }
+    await rpc('workspace/unpinSession', {
+      'request': {'sessionId': sessionId},
+    }).catchError((_) => null);
+    finalizeLocalDelete();
+    return {
+      'v': 1,
+      'ok': true,
+      'archived': true,
+      if (wasEphemeral) 'ephemeral': true,
+      if (res != null) 'result': res,
+    };
   }
 
   Future<TurnsPage> getSessionTurns(
@@ -734,17 +766,6 @@ class VanillaDshAdapter {
       'maxMessages': limit,
       if (beforeSeq != null && beforeSeq > 0) 'beforeSeq': beforeSeq,
     };
-    Future<dynamic> loadPage() async {
-      try {
-        return await rpc('session/page', {'request': req});
-      } on GbridgeException catch (e) {
-        if (e.status == 404 || e.code.contains('arguments-invalid')) {
-          return rpc('session/events', {'request': req});
-        }
-        rethrow;
-      }
-    }
-
     Future<Map<String, dynamic>> loadProjections() async {
       if (!withProjections) return const {};
       try {
@@ -757,8 +778,38 @@ class VanillaDshAdapter {
       }
     }
 
+    final projectionsFuture = loadProjections();
+
+    Future<dynamic> loadPage() async {
+      try {
+        return await rpc('session/page', {'request': req});
+      } on GbridgeException catch (e) {
+        if (e.code.contains('input-invalid') || e.code.contains('bad-request')) {
+          final proj = await projectionsFuture;
+          final asOfSeq = (proj['asOfSeq'] as num?)?.toInt() ?? -1;
+          try {
+            return await rpc('session/page', {
+              'request': {
+                ...req,
+                'throughSeq': asOfSeq < -1 ? -1 : asOfSeq,
+              },
+            });
+          } on GbridgeException catch (retryErr) {
+            if (retryErr.status == 404 || retryErr.code.contains('arguments-invalid')) {
+              return rpc('session/events', {'request': req});
+            }
+            rethrow;
+          }
+        }
+        if (e.status == 404 || e.code.contains('arguments-invalid')) {
+          return rpc('session/events', {'request': req});
+        }
+        rethrow;
+      }
+    }
+
     // Fetch turns page and projections concurrently (saves 1 full WAN RTT per session load!).
-    final pageAndProj = await Future.wait<dynamic>([loadPage(), loadProjections()]);
+    final pageAndProj = await Future.wait<dynamic>([loadPage(), projectionsFuture]);
     final pageRaw = pageAndProj[0];
     final projections = pageAndProj[1] as Map<String, dynamic>;
     final pageMap = _asMap(pageRaw);
@@ -1086,7 +1137,16 @@ class VanillaDshAdapter {
     String? turnId,
     int? atSeq,
     String? title,
+    bool replaceEphemeral = false,
   }) async {
+    final isEphem = _ephemeralSessionIds.contains(sessionId);
+    if (isEphem && !replaceEphemeral) {
+      throw const GbridgeException(
+        status: 400,
+        code: 'gbridge/ephemeral_unsupported',
+        message: 'temporary chat sessions cannot be forked',
+      );
+    }
     final res = await rpc('session/fork', {
       'request': {
         'sessionId': sessionId,
@@ -1095,7 +1155,10 @@ class VanillaDshAdapter {
     });
     final mapped = _asMap(res);
     final forkedId = (mapped['sessionId'] ?? mapped['id'])?.toString() ?? '';
-    if (title != null && title.trim().isNotEmpty && forkedId.isNotEmpty) {
+    if (isEphem && replaceEphemeral && forkedId.isNotEmpty) {
+      _ephemeralSessionIds.add(forkedId);
+      await deleteSession(sessionId, ephemeral: true).catchError((_) => const <String, dynamic>{});
+    } else if (title != null && title.trim().isNotEmpty && forkedId.isNotEmpty) {
       await rpc('session/rename', {
         'request': {'sessionId': forkedId, 'title': title.trim()},
       }).catchError((_) => null);
@@ -2249,7 +2312,10 @@ class VanillaDshAdapter {
       });
       return {'v': 1, 'scope': 'session', 'result': res};
     } on GbridgeException catch (e) {
-      if (e.code.contains('locked') || e.message.toLowerCase().contains('locked')) {
+      final lowerMsg = e.message.toLowerCase();
+      if (e.code.contains('locked') ||
+          lowerMsg.contains('locked') ||
+          lowerMsg.contains('already started')) {
         final res = await patchSettings({
           'ns': 'agent-preset-registry',
           'patch': {'selectedDefault': presetId},
@@ -3406,12 +3472,26 @@ class VanillaDshAdapter {
         ? resolvedSid
         : 'session-00000000-0000-4000-8000-000000000000';
 
-    final res = await rpc('session/attachment', {
-      'request': {
-        'sessionId': effectiveSid,
-        'attachment': cleanAttachment,
-      },
-    });
+    dynamic res;
+    try {
+      res = await rpc('session/attachment', {
+        'request': {
+          'sessionId': effectiveSid,
+          'attachment': cleanAttachment,
+        },
+      });
+    } on GbridgeException catch (e) {
+      if (e.code.contains('input-invalid') || e.code.contains('arguments-invalid')) {
+        res = await rpc('session/attachment', {
+          'request': {
+            'sessionId': effectiveSid,
+            'attachmentId': cleanAttachment['attachmentId'],
+          },
+        });
+      } else {
+        rethrow;
+      }
+    }
     final m = _asMap(res);
     final data = m['data'];
     if (data is String && data.isNotEmpty) {

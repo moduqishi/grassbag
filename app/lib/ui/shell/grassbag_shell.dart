@@ -4,7 +4,11 @@ import 'dart:math' as math;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show ValueListenable, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/gestures.dart'
-    show GestureDisposition, HorizontalDragGestureRecognizer, PointerScrollEvent;
+    show
+        GestureDisposition,
+        HorizontalDragGestureRecognizer,
+        LongPressGestureRecognizer,
+        PointerScrollEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
@@ -155,7 +159,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     _composerFocus.addListener(_onComposerFocusChanged);
     final initialDraft = ref.read(appProvider.notifier).getComposerDraftForActiveHost();
     if (initialDraft.isNotEmpty) {
-      _composerCtrl.text = initialDraft;
+      _composerCtrl.setTextHydratingTokens(initialDraft);
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -203,7 +207,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       // Flush composer text immediately before persisting host contexts so rapid backgrounding
       // within the 400ms typing debounce window NEVER loses an unsent draft (and when editing an
       // earlier turn, preserve the user's stashed draft instead of overwriting it with turn text!).
-      final draftToFlush = _editingContextNotifier.value?.stashedDraft ?? _composerCtrl.text;
+      final draftToFlush =
+          _editingContextNotifier.value?.stashedDraft ?? _composerCtrl.serializedText;
       ref.read(appProvider.notifier).setComposerDraftForActiveHost(draftToFlush);
       if (state == AppLifecycleState.inactive) {
         // Reinforce Android FGS + CPU/Wi-Fi keepalive while Activity is STILL foreground-eligible!
@@ -639,7 +644,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (haptic) {
       GrassBagHaptics.selection();
     }
-    final existing = _composerCtrl.text.trim();
+    final existing = _composerCtrl.serializedText.trim();
     final incoming = text.trim();
     if (existing.isNotEmpty && existing != incoming) {
       showGrassBagSheet(
@@ -657,11 +662,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 insideGlass: true,
                 onTap: () {
                   Navigator.of(sheetCtx).pop();
-                  final merged = '${_composerCtrl.text}\n$text';
-                  _composerCtrl.value = TextEditingValue(
-                    text: merged,
-                    selection: TextSelection.collapsed(offset: merged.length),
-                  );
+                  final merged = '${_composerCtrl.serializedText}\n$text';
+                  _composerCtrl.setTextHydratingTokens(merged);
                   _composerFocus.requestFocus();
                 },
               ),
@@ -676,10 +678,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 onTap: () {
                   Navigator.of(sheetCtx).pop();
                   _editingContextNotifier.value = null;
-                  _composerCtrl.value = TextEditingValue(
-                    text: text,
-                    selection: TextSelection.collapsed(offset: text.length),
-                  );
+                  _composerCtrl.setTextHydratingTokens(text);
                   _composerFocus.requestFocus();
                 },
               ),
@@ -690,10 +689,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       return;
     }
     _editingContextNotifier.value = null;
-    _composerCtrl.value = TextEditingValue(
-      text: text,
-      selection: TextSelection.collapsed(offset: text.length),
-    );
+    _composerCtrl.setTextHydratingTokens(text);
     _composerFocus.requestFocus();
   }
 
@@ -794,7 +790,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         if (!snap.expandedStepIds.contains(step.id)) {
           ctrl.toggleStepExpanded(step.id);
         }
-        return;
       }
       if (step is ToolStep &&
           (step.name.toLowerCase().contains(q) ||
@@ -803,19 +798,22 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         if (!snap.expandedStepIds.contains(step.callId)) {
           ctrl.toggleStepExpanded(step.callId);
         }
-        return;
       }
     }
   }
 
   void _scrollMountedTurnContext(BuildContext turnCtx, {double? relativeTurnOffset}) {
     final screenH = MediaQuery.sizeOf(context).height;
+    final safeTopClearance = MediaQuery.viewPaddingOf(context).top +
+        76.0 +
+        _topBannerStackHeight.value +
+        (_inChatSearchOpen ? 18.0 : 0.0);
     if (relativeTurnOffset != null && _scrollCtrl.hasClients && _scrollCtrl.positions.length == 1) {
       final ro = turnCtx.findRenderObject();
       if (ro is RenderBox && ro.hasSize && ro.attached && ro.size.height > screenH * 0.45) {
         final pos = _scrollCtrl.position;
         final boxTopGlobal = ro.localToGlobal(Offset.zero).dy;
-        final desiredGlobalY = screenH * 0.28;
+        final desiredGlobalY = math.max(screenH * 0.28, safeTopClearance + 24.0);
         final hitGlobalY = boxTopGlobal + ro.size.height * relativeTurnOffset.clamp(0.0, 1.0);
         final targetPixels =
             (pos.pixels + (hitGlobalY - desiredGlobalY)).clamp(pos.minScrollExtent, pos.maxScrollExtent);
@@ -831,12 +829,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         return;
       }
     }
+    final targetAlign = screenH > 0
+        ? math.max(0.16, (safeTopClearance / screenH).clamp(0.16, 0.36))
+        : 0.16;
     unawaited(
       Scrollable.ensureVisible(
         turnCtx,
         duration: GrassBagMotion.duration(context, const Duration(milliseconds: 240)),
         curve: Curves.easeOutCubic,
-        alignment: 0.16,
+        alignment: targetAlign,
       ),
     );
   }
@@ -927,7 +928,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           if (nearestIdx == null) return;
           final curPos = _scrollCtrl.position;
           final stepDir = idx > nearestIdx ? 1.0 : -1.0;
-          final stride = (curPos.viewportDimension * 0.85 * math.min(bestDist, 3)).clamp(180.0, 1800.0);
+          final stride =
+              (curPos.viewportDimension * 0.90 * math.min(bestDist, 6)).clamp(220.0, 3600.0);
           final nextOffset = (curPos.pixels + stepDir * stride)
               .clamp(curPos.minScrollExtent, curPos.maxScrollExtent);
           if ((nextOffset - curPos.pixels).abs() < 4.0) return;
@@ -955,7 +957,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     }
 
-    converge(4, initialEst, animateFirst: true);
+    converge(16, initialEst, animateFirst: true);
   }
 
   void _stepInChatSearchMatch(int delta) {
@@ -1142,11 +1144,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                               width: 24,
                               height: 24,
                               alignment: Alignment.center,
-                              decoration: BoxDecoration(
+                              decoration: ShapeDecoration(
                                 color: hasErr
                                     ? t.errSoft
                                     : (isCurrent ? t.primary : t.primarySoft),
-                                borderRadius: BorderRadius.circular(8),
+                                shape: RoundedSuperellipseBorder(
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
                               ),
                               child: Text(
                                 '${i + 1}',
@@ -1216,9 +1220,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                 horizontal: 5.5,
                                                 vertical: 1,
                                               ),
-                                              decoration: BoxDecoration(
+                                              decoration: ShapeDecoration(
                                                 color: t.okSoft,
-                                                borderRadius: BorderRadius.circular(5),
+                                                shape: RoundedSuperellipseBorder(
+                                                  borderRadius: BorderRadius.circular(5.5),
+                                                ),
                                               ),
                                               child: Text(
                                                 '改动 $modCount',
@@ -1301,7 +1307,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     );
     final forkBeforeTurnId = idx > 0 ? turns[idx - 1].turnId : null;
     final existingEdit = _editingContextNotifier.value;
-    final stashedDraft = existingEdit != null ? existingEdit.stashedDraft : _composerCtrl.text;
+    final stashedDraft =
+        existingEdit != null ? existingEdit.stashedDraft : _composerCtrl.serializedText;
     final stashedAtts = existingEdit != null
         ? existingEdit.stashedAttachments
         : List<ComposerAttachment>.of(snap.pendingAttachments);
@@ -1309,6 +1316,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (attCount > 0) {
       hydrationFuture = ref.read(appProvider.notifier).reconstructTurnAttachments(turn);
     }
+    _composerCtrl.setTextHydratingTokens(
+      txt,
+      knownReferences: turn.userMessage?.references ?? const [],
+    );
     _editingContextNotifier.value = EditingMessageContext(
       turnId: turn.turnId,
       originalText: txt,
@@ -1320,10 +1331,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       stashedAttachments: stashedAtts,
       references: turn.userMessage?.references ?? const [],
       pendingAttachmentsHydration: hydrationFuture,
-    );
-    _composerCtrl.value = TextEditingValue(
-      text: txt,
-      selection: TextSelection.collapsed(offset: txt.length),
     );
     if (hydrationFuture != null) {
       unawaited(
@@ -1350,9 +1357,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       ref.read(appProvider.notifier).setPendingAttachments(editCtx.stashedAttachments);
     }
     final restore = editCtx.stashedDraft;
-    _composerCtrl.value = TextEditingValue(
-      text: restore,
-      selection: TextSelection.collapsed(offset: restore.length),
+    _composerCtrl.setTextHydratingTokens(
+      restore,
+      knownReferences: editCtx.references,
     );
     ref.read(appProvider.notifier).setComposerDraftForActiveHost(restore);
   }
@@ -1752,6 +1759,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           initialTab: effectiveTab,
           onOpenTerminal: _openTerminal,
           onOpenWebUi: _openWebUi,
+          onJumpToTurn: _jumpToTurnById,
           onOpenHostDetail: (id) {
             Navigator.of(context).pushReplacement(
               GrassBagPageRoute<void>(
@@ -1769,32 +1777,176 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   void _openAllFeatures() {
-    _composerFocus.unfocus();
+    _dismissKeyboardAndPopovers();
     Navigator.of(context).push(
       GrassBagPageRoute<void>(
-        builder: (_) => AllFeaturesPage(
-          onOpenTerminal: _openTerminal,
-          onOpenSessionDetail: _openSessionDetail,
-          onOpenHosts: () => _openSettings(initialSection: SettingsSection.hosts),
-          onOpenPlugins: () => Navigator.of(context).push(
+        builder: (featCtx) => AllFeaturesPage(
+          onOpenTerminal: () {
+            Navigator.of(featCtx).pop();
+            _openTerminal();
+          },
+          onOpenSessionDetail: () {
+            Navigator.of(featCtx).pop();
+            _openSessionDetail();
+          },
+          onOpenHosts: () {
+            Navigator.of(featCtx).pop();
+            _openSettings(initialSection: SettingsSection.hosts);
+          },
+          onOpenPlugins: () => Navigator.of(featCtx).pushReplacement(
             GrassBagPageRoute<void>(builder: (_) => const PluginsCenterPage()),
           ),
-          onOpenPhoneControl: () => _openSettings(initialSection: SettingsSection.phone),
-          onOpenWebUi: _openWebUi,
-          onOpenSubagents: () => Navigator.of(context).push(
+          onOpenPhoneControl: () {
+            Navigator.of(featCtx).pop();
+            _openSettings(initialSection: SettingsSection.phone);
+          },
+          onOpenWebUi: () {
+            Navigator.of(featCtx).pop();
+            _openWebUi();
+          },
+          onOpenSubagents: () => Navigator.of(featCtx).pushReplacement(
             GrassBagPageRoute<void>(builder: (_) => const SubagentsPage()),
           ),
-          onOpenSchedules: () => Navigator.of(context).push(
+          onOpenSchedules: () => Navigator.of(featCtx).pushReplacement(
             GrassBagPageRoute<void>(builder: (_) => const SchedulesPage()),
           ),
-          onOpenJobs: () => Navigator.of(context).push(
+          onOpenJobs: () => Navigator.of(featCtx).pushReplacement(
             GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
           ),
-          onOpenSdui: () => Navigator.of(context).push(
+          onOpenSdui: () => Navigator.of(featCtx).pushReplacement(
             GrassBagPageRoute<void>(builder: (_) => const SduiExtensionsPage()),
           ),
         ),
       ),
+    );
+  }
+
+  void _requestStartNewChat({
+    String? workspace,
+    bool enablePlanMode = false,
+  }) {
+    final snap = ref.read(appProvider);
+    final ctrl = ref.read(appProvider.notifier);
+    if (snap.isTemporaryChat && !snap.isEmptyChat) {
+      unawaited(() async {
+        final ok = await showGrassBagConfirmDialog(
+          context,
+          title: '结束临时聊天并新建对话？',
+          message: '当前无痕对话记录与临时沙箱文件将立即清理且无法恢复。',
+          confirmLabel: '结束并新建',
+          isDestructive: true,
+        );
+        if (ok != true || !mounted) return;
+        ctrl.startNewChat(workspace: workspace);
+        if (enablePlanMode) {
+          unawaited(ctrl.setPlanMode(true));
+        }
+      }());
+      return;
+    }
+    ctrl.startNewChat(workspace: workspace);
+    if (enablePlanMode) {
+      unawaited(ctrl.setPlanMode(true));
+    }
+  }
+
+  GrassBagLongPressMenuSpec? _buildDrawerLongPressMenu(BuildContext context) {
+    final appState = ref.read(appProvider);
+    final ctrl = ref.read(appProvider.notifier);
+    final t = GrassBagTokens.of(context);
+    final candidates = appState.sessions
+        .where((s) => !s.archived && s.id != appState.activeSessionId)
+        .toList(growable: false)
+      ..sort((a, b) {
+        final aUrgent = (a.pendingApproval ? 2 : 0) + (a.running ? 1 : 0);
+        final bUrgent = (b.pendingApproval ? 2 : 0) + (b.running ? 1 : 0);
+        if (aUrgent != bUrgent) return bUrgent - aUrgent;
+        return (b.updatedAt ?? 0).compareTo(a.updatedAt ?? 0);
+      });
+    final topSessions = candidates.take(5).toList(growable: false);
+    final isTab = _isTablet(context);
+    final canDualPane = MediaQuery.sizeOf(context).width >= 1080;
+    return GrassBagLongPressMenuSpec(
+      headerTitle: '快捷切换对话',
+      menuWidth: 248.0,
+      preferAbove: false,
+      items: [
+        for (final s in topSessions)
+          GrassBagContextMenuItem(
+            label: s.title,
+            icon: s.pendingApproval
+                ? CupertinoIcons.exclamationmark_shield_fill
+                : (s.running ? CupertinoIcons.bolt_fill : CupertinoIcons.chat_bubble_2),
+            accentColor: s.pendingApproval ? t.warn : (s.running ? t.primary : null),
+            badge: s.pendingApproval ? '待确认' : (s.running ? '生成中' : null),
+            onTap: () {
+              _dismissKeyboardAndPopovers();
+              ctrl.selectSession(s.id);
+            },
+          ),
+        GrassBagContextMenuItem(
+          label: '打开全部会话列表',
+          icon: CupertinoIcons.sidebar_left,
+          dividerBefore: topSessions.isNotEmpty,
+          onTap: () {
+            _dismissKeyboardAndPopovers();
+            if (isTab) {
+              if (!canDualPane && appState.tabletWorkbenchOpen) {
+                ctrl.setTabletWorkbenchOpen(false);
+              }
+              ctrl.setTabletSidebarOpen(true);
+            } else {
+              _openPhoneDrawer();
+            }
+          },
+        ),
+      ],
+    );
+  }
+
+  GrassBagLongPressMenuSpec _buildWorkbenchLongPressMenu(BuildContext context) {
+    final appState = ref.read(appProvider);
+    final diffCnt = appState.workspaceDiffs.length;
+    final subCnt =
+        appState.subagents.where((a) => a.status.toLowerCase() == 'running').length;
+    return GrassBagLongPressMenuSpec(
+      headerTitle: '工作台直达',
+      menuWidth: 224.0,
+      preferAbove: false,
+      items: [
+        GrassBagContextMenuItem(
+          label: '工作区文件',
+          icon: CupertinoIcons.folder,
+          onTap: () => _openSessionDetailAtTab(0),
+        ),
+        GrassBagContextMenuItem(
+          label: 'Git 改动',
+          icon: CupertinoIcons.arrow_branch,
+          badge: diffCnt > 0 ? '$diffCnt' : null,
+          onTap: () => _openSessionDetailAtTab(1),
+        ),
+        GrassBagContextMenuItem(
+          label: '终端与后台任务',
+          icon: CupertinoIcons.chevron_left_slash_chevron_right,
+          onTap: () => _openSessionDetailAtTab(2),
+        ),
+        GrassBagContextMenuItem(
+          label: '目标与待办进度',
+          icon: CupertinoIcons.checkmark_circle,
+          onTap: () => _openSessionDetailAtTab(3),
+        ),
+        GrassBagContextMenuItem(
+          label: '轨迹与生成速度',
+          icon: CupertinoIcons.speedometer,
+          onTap: () => _openSessionDetailAtTab(4),
+        ),
+        GrassBagContextMenuItem(
+          label: '子代理',
+          icon: CupertinoIcons.person_2,
+          badge: subCnt > 0 ? '$subCnt 运行' : null,
+          onTap: () => _openSessionDetailAtTab(5),
+        ),
+      ],
     );
   }
 
@@ -1816,23 +1968,30 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
     return GrassBagLongPressMenuSpec(
       headerTitle: '新建对话',
-      headerSubtitle: wsName.isNotEmpty ? '当前工作区 · $wsName' : '快速选择新建方式',
-      menuWidth: 254.0,
+      headerSubtitle: wsName.isNotEmpty ? '当前工作区 · $wsName' : null,
+      menuWidth: 244.0,
       preferAbove: false,
       items: [
         GrassBagContextMenuItem(
           label: '空白新对话',
-          subtitle: appState.isTemporaryChat ? '结束临时聊天并回到常规工作区' : '在当前工作区开启全新对话',
           icon: CupertinoIcons.square_pencil,
           accentColor: t.primary,
           onTap: () {
             _dismissKeyboardAndPopovers();
-            ctrl.startNewChat();
+            _requestStartNewChat();
+          },
+        ),
+        GrassBagContextMenuItem(
+          label: '计划模式新对话',
+          icon: CupertinoIcons.list_bullet_indent,
+          accentColor: t.dusk,
+          onTap: () {
+            _dismissKeyboardAndPopovers();
+            _requestStartNewChat(enablePlanMode: true);
           },
         ),
         GrassBagContextMenuItem(
           label: appState.isTemporaryChat ? '开启全新临时聊天' : '临时聊天（无痕）',
-          subtitle: '不保存记录与文件，关闭对话自动清理',
           icon: CupertinoIcons.eye_slash_fill,
           accentColor: t.dusk,
           onTap: () {
@@ -1843,32 +2002,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             ctrl.startTemporaryChat();
           },
         ),
-        if (appState.isTemporaryChat)
-          GrassBagContextMenuItem(
-            label: '结束临时聊天并清理',
-            subtitle: '立即销毁当前记录与临时沙箱文件',
-            icon: CupertinoIcons.trash,
-            destructive: true,
-            onTap: () {
-              _dismissKeyboardAndPopovers();
-              ctrl.exitTemporaryChat();
-            },
-          ),
-        GrassBagContextMenuItem(
-          label: '计划模式新对话',
-          subtitle: '先共同制定计划再执行改动',
-          icon: CupertinoIcons.list_bullet_indent,
-          accentColor: t.dusk,
-          onTap: () {
-            _dismissKeyboardAndPopovers();
-            ctrl.startNewChat();
-            unawaited(ctrl.setPlanMode(true));
-          },
-        ),
         if (!appState.isEmptyChat && !appState.isTemporaryChat)
           GrassBagContextMenuItem(
             label: '创建分支对话 (Fork)',
-            subtitle: '保留当前上下文分叉继续',
             icon: CupertinoIcons.arrow_branch,
             onTap: () {
               _dismissKeyboardAndPopovers();
@@ -1878,15 +2014,23 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         for (var i = 0; i < otherWorkspaces.length; i++)
           GrassBagContextMenuItem(
             label: '在「${otherWorkspaces[i].name}」新建',
-            subtitle: otherWorkspaces[i].path.isNotEmpty
-                ? otherWorkspaces[i].path
-                : null,
             icon: CupertinoIcons.folder,
             dividerBefore: i == 0,
             onTap: () {
               _dismissKeyboardAndPopovers();
               final w = otherWorkspaces[i];
-              ctrl.startNewChat(workspace: w.id.isNotEmpty ? w.id : w.name);
+              _requestStartNewChat(workspace: w.id.isNotEmpty ? w.id : w.name);
+            },
+          ),
+        if (appState.isTemporaryChat)
+          GrassBagContextMenuItem(
+            label: '结束临时聊天并清理',
+            icon: CupertinoIcons.trash,
+            destructive: true,
+            dividerBefore: true,
+            onTap: () {
+              _dismissKeyboardAndPopovers();
+              ctrl.exitTemporaryChat();
             },
           ),
       ],
@@ -1900,18 +2044,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final host = appState.activeHost;
 
     // Empty chat -> instant iOS Liquid Glass Host Switcher!
-    if (appState.isEmptyChat || appState.activeSession == null) {
+    if (appState.isEmptyChat) {
       final hosts = appState.hosts;
       return GrassBagLongPressMenuSpec(
         headerTitle: '切换运行主机',
         headerSubtitle: host.isLocal ? '当前：本机运行环境' : '当前：${host.address}',
-        menuWidth: 260.0,
+        menuWidth: 248.0,
         preferAbove: false,
         items: [
           for (final h in hosts.take(6))
             GrassBagContextMenuItem(
               label: h.name,
-              subtitle: h.isLocal ? '本机运行环境' : h.address,
               icon: h.isLocal
                   ? CupertinoIcons.device_phone_portrait
                   : CupertinoIcons.desktopcomputer,
@@ -1938,7 +2081,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       );
     }
 
-    final active = appState.activeSession!;
+    final active = appState.activeSession;
+    final activeTitle = active?.title ?? '新对话';
     final isTab = _isTablet(context);
     final canDualPane = MediaQuery.sizeOf(context).width >= 1080;
     final wbOpen =
@@ -1946,13 +2090,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final multiHost = !host.isLocal || appState.hosts.length > 1;
 
     return GrassBagLongPressMenuSpec(
-      headerTitle: appState.isTemporaryChat ? '临时聊天（无痕）' : active.title,
+      headerTitle: appState.isTemporaryChat ? '临时聊天（无痕）' : activeTitle,
       headerSubtitle: appState.isTemporaryChat
-          ? '不保存记录与文件 · 关闭自动清理'
+          ? '不保存记录与文件'
           : (appState.activeWorkspaceDisplayName.isNotEmpty
               ? '${appState.activeWorkspaceDisplayName} · ${host.name}'
               : host.name),
-      menuWidth: 266.0,
+      menuWidth: 256.0,
       preferAbove: false,
       quickActions: [
         GrassBagContextMenuQuickAction(
@@ -1978,21 +2122,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         ),
       ],
       items: [
-        if (appState.isTemporaryChat)
-          GrassBagContextMenuItem(
-            label: '结束临时聊天并清理',
-            subtitle: '立即销毁本轮对话记录与全部临时文件',
-            icon: CupertinoIcons.trash,
-            destructive: true,
-            onTap: () {
-              _dismissKeyboardAndPopovers();
-              ctrl.exitTemporaryChat();
-            },
-          ),
         if (isTab)
           GrassBagContextMenuItem(
             label: wbOpen ? '收起右侧工作台' : '展开右侧工作台',
-            subtitle: '文件、Git 改动、终端与轨迹',
             icon: CupertinoIcons.sidebar_right,
             selected: wbOpen,
             onTap: () {
@@ -2006,11 +2138,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         else
           GrassBagContextMenuItem(
             label: '对话详情与工作台',
-            subtitle: '文件、Git 改动、上下文与终端',
             icon: CupertinoIcons.sidebar_right,
             onTap: _openSessionDetail,
           ),
-        if (!appState.isTemporaryChat)
+        if (!appState.isTemporaryChat && active != null)
           GrassBagContextMenuItem(
             label: '重命名对话',
             icon: CupertinoIcons.pencil,
@@ -2021,7 +2152,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             !appState.autoFoldSteps)
           GrassBagContextMenuItem(
             label: '收起全部思考与过程',
-            subtitle: '一键折叠已展开的思考与工具执行详情',
             icon: CupertinoIcons.chevron_compact_up,
             onTap: () {
               ctrl.collapseAllTurnProcesses();
@@ -2032,12 +2162,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           GrassBagContextMenuItem(
             label: '导出为 Markdown',
             icon: CupertinoIcons.share,
+            dividerBefore: true,
             onTap: () => ctrl.exportActiveSession(),
           ),
           if (!host.directMode)
             GrassBagContextMenuItem(
               label: '导出完整会话 ZIP',
-              subtitle: '含对话全文、附件与子代理记录',
               icon: CupertinoIcons.archivebox,
               onTap: () => unawaited(ctrl.exportActiveSessionZip()),
             ),
@@ -2045,7 +2175,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         if (multiHost)
           GrassBagContextMenuItem(
             label: '切换主机 · ${host.name}',
-            subtitle: host.isLocal ? '本机运行环境' : host.address,
             icon: CupertinoIcons.desktopcomputer,
             dividerBefore: true,
             onTap: () => showHostQuickSheet(
@@ -2056,52 +2185,27 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               ),
             ),
           ),
-        ...() {
-          final quickSessions = appState.sessions
-              .where((s) => !s.archived && s.id != active.id)
-              .toList(growable: false)
-            ..sort((a, b) {
-              final aUrgent = (a.pendingApproval ? 2 : 0) + (a.running ? 1 : 0);
-              final bUrgent = (b.pendingApproval ? 2 : 0) + (b.running ? 1 : 0);
-              if (aUrgent != bUrgent) return bUrgent - aUrgent;
-              return (b.updatedAt ?? 0).compareTo(a.updatedAt ?? 0);
-            });
-          final topQuick = quickSessions.take(3).toList(growable: false);
-          return [
-            for (var qi = 0; qi < topQuick.length; qi++)
-              GrassBagContextMenuItem(
-                label: topQuick[qi].title,
-                subtitle: topQuick[qi].pendingApproval
-                    ? '等待确认 · 点击前往'
-                    : (topQuick[qi].running ? '正在生成 · 点击切换' : '最近对话 · 快速切换'),
-                icon: topQuick[qi].pendingApproval
-                    ? CupertinoIcons.exclamationmark_shield_fill
-                    : (topQuick[qi].running
-                        ? CupertinoIcons.bolt_fill
-                        : CupertinoIcons.chat_bubble_2),
-                accentColor: topQuick[qi].pendingApproval
-                    ? t.warn
-                    : (topQuick[qi].running ? t.primary : null),
-                badge: topQuick[qi].pendingApproval
-                    ? '待确认'
-                    : (topQuick[qi].running ? '生成中' : null),
-                dividerBefore: qi == 0,
-                onTap: () => ctrl.selectSession(topQuick[qi].id),
-              ),
-          ];
-        }(),
+        if (appState.isTemporaryChat)
+          GrassBagContextMenuItem(
+            label: '结束临时聊天并清理',
+            icon: CupertinoIcons.trash,
+            destructive: true,
+            dividerBefore: true,
+            onTap: () {
+              _dismissKeyboardAndPopovers();
+              ctrl.exitTemporaryChat();
+            },
+          ),
       ],
     );
   }
 
-  void _openSessionTitleAction({bool forceMenu = false}) {
-    final active = ref.read(appProvider).activeSession;
-    if ((!_isTablet(context) && !forceMenu) || active == null) {
+  void _openSessionTitleAction() {
+    final spec = _buildTitlePillLongPressMenu(context);
+    if (spec == null) {
       _openSessionDetail();
       return;
     }
-    final spec = _buildTitlePillLongPressMenu(context);
-    if (spec == null) return;
     final tier = ref.read(appProvider).glassTier;
     final media = MediaQuery.of(context);
     Rect? targetRect;
@@ -2661,8 +2765,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         ),
 
         // Left-edge swipe gesture zone on Phone placed BELOW floating Liquid Glass chrome:
-        // uses a `52dp` right-only drag capture strip (clearing Android's `0..28dp` system
-        // gesture-nav back dead zone) and disables cleanly while approval/question takeover cards show.
+        // uses a narrow `24dp` Apple HIG bezel capture strip so tapping/panning chat prose,
+        // code blocks, and process headers at `x >= 24dp` is never stolen!
         if (!isTab && !shellSlice.hasActiveTakeover)
           ValueListenableBuilder<double>(
             valueListenable: _composerHeightNotifier,
@@ -2670,7 +2774,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               top: topPad + 72,
               bottom: baseComposerBottom + compH + 16.0,
               left: 0,
-              width: 52,
+              width: 14,
               child: edgeChild!,
             ),
             child: RawGestureDetector(
@@ -2702,7 +2806,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                         final next = (cur >= 1.0 && rawDelta > 0)
                             ? (cur + rawDelta * 0.18).clamp(0.0, 1.05)
                             : (cur + rawDelta).clamp(0.0, 1.05);
-                        if (!_drawerEdgeDragDismissed && d.delta.dx > 0 && next > 0.02) {
+                        if (!_drawerEdgeDragDismissed && d.delta.dx > 0 && next > 0.16) {
                           _drawerEdgeDragDismissed = true;
                           _dismissKeyboardAndPopovers();
                         }
@@ -2813,18 +2917,23 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       height: 44,
                       child: GrassBagGlassBarLayer(
                         tier: shellSlice.glassTier,
-                        child: Builder(
-                          builder: (_) {
+                        child: LayoutBuilder(
+                          builder: (_, barBox) {
                             // Exact Apple iOS NavigationBar symmetric Stack geometry:
                             // Left & right chrome buttons sit pinned at 0..leftChromeW and
                             // rightChromeW..end, while the center title slot uses symmetric
                             // `left: sideClearance, right: sideClearance` so the title pill's
                             // horizontal midpoint is mathematically locked to `barWidth / 2.0`
                             // across EVERY phone, split-screen, tablet, and desktop state!
+                            final showPhoneWorkbenchBtn = !isTab &&
+                                !shellSlice.isEmptyChat &&
+                                barBox.maxWidth >= 280.0;
                             final leftChromeW = showTopLeftBtn
                                 ? ((isTab && !shellSlice.tabletSidebarOpen) ? 106.0 : 52.0)
                                 : 0.0;
-                            final rightChromeW = showTopRightBtn ? 52.0 : 0.0;
+                            final rightChromeW = showTopRightBtn
+                                ? (showPhoneWorkbenchBtn ? 104.0 : 52.0)
+                                : 0.0;
                             final sideClearance = math.max(leftChromeW, rightChromeW);
                             final showStackedHeader = !shellSlice.isEmptyChat &&
                                 (shellSlice.activeWorkspaceName.isNotEmpty ||
@@ -2910,19 +3019,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                                 ),
                                                               ),
                                                             ),
-                                                            if (isTab &&
-                                                                shellSlice.hasActiveSession) ...[
+                                                            if (shellSlice.hasActiveSession) ...[
                                                               const SizedBox(width: 4),
                                                               Icon(
                                                                 CupertinoIcons.chevron_down,
-                                                                size: 10.5,
-                                                                color: t.text2,
-                                                              ),
-                                                            ] else if (!isTab &&
-                                                                shellSlice.hasActiveSession) ...[
-                                                              const SizedBox(width: 4),
-                                                              Icon(
-                                                                CupertinoIcons.chevron_right,
                                                                 size: 10.5,
                                                                 color: t.text2,
                                                               ),
@@ -2998,19 +3098,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                             textScaler: clampedTitleScaler,
                                                           ),
                                                         if (shellSlice.isEmptyChat ||
-                                                            (shellSlice.hasActiveSession &&
-                                                                isTab)) ...[
+                                                            shellSlice.hasActiveSession) ...[
                                                           const SizedBox(width: 4.5),
                                                           Icon(
                                                             CupertinoIcons.chevron_down,
-                                                            size: 11.5,
-                                                            color: t.text2,
-                                                          ),
-                                                        ] else if (!isTab &&
-                                                            shellSlice.hasActiveSession) ...[
-                                                          const SizedBox(width: 4),
-                                                          Icon(
-                                                            CupertinoIcons.chevron_right,
                                                             size: 11.5,
                                                             color: t.text2,
                                                           ),
@@ -3022,13 +3113,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                           final pillButton = Tooltip(
                                             message: shellSlice.isEmptyChat
                                                 ? '点击管理主机 · 长按快速切换'
-                                                : (isTab ? '对话操作与详情' : '点击打开工作台 · 长按更多操作'),
+                                                : '对话操作菜单（搜索 / 大纲 / 重命名 / 导出）',
                                             child: GrassBagGlassPillButton(
                                               key: _titlePillKey,
                                               tier: shellSlice.glassTier,
                                               height: 44,
                                               useOwnLayer: false,
-                                              padding: const EdgeInsets.symmetric(horizontal: 14),
+                                              padding: EdgeInsets.symmetric(
+                                                horizontal: barBox.maxWidth < 350 ? 10 : 14,
+                                              ),
                                               onTap: shellSlice.isEmptyChat
                                                   ? () {
                                                       _dismissKeyboardAndPopovers();
@@ -3080,27 +3173,42 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                           child: Stack(
                                             clipBehavior: Clip.none,
                                             children: [
-                                              GrassBagGlassCircleButton(
-                                                key: ValueKey('top-left-$isTab'),
-                                                icon: isTab
-                                                    ? CupertinoIcons.sidebar_left
-                                                    : CupertinoIcons.line_horizontal_3,
-                                                iconSize: 20.5,
-                                                useOwnLayer: false,
-                                                tooltip: isTab ? '展开侧边栏' : '打开侧边栏',
+                                              GrassBagGlassLongPressTrigger(
                                                 tier: shellSlice.glassTier,
-                                                onTap: () {
-                                                  _dismissKeyboardAndPopovers();
-                                                  if (isTab) {
-                                                    if (!canDualPane &&
-                                                        shellSlice.tabletWorkbenchOpen) {
-                                                      ctrl.setTabletWorkbenchOpen(false);
+                                                isCircle: true,
+                                                onWillOpen: _closePopoversKeepKeyboard,
+                                                menuBuilder: _buildDrawerLongPressMenu,
+                                                liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                                  icon: isTab
+                                                      ? CupertinoIcons.sidebar_left
+                                                      : CupertinoIcons.line_horizontal_3,
+                                                  iconSize: 20.5,
+                                                  useOwnLayer: true,
+                                                  tier: shellSlice.glassTier,
+                                                  onTap: () {},
+                                                ),
+                                                child: GrassBagGlassCircleButton(
+                                                  key: ValueKey('top-left-$isTab'),
+                                                  icon: isTab
+                                                      ? CupertinoIcons.sidebar_left
+                                                      : CupertinoIcons.line_horizontal_3,
+                                                  iconSize: 20.5,
+                                                  useOwnLayer: false,
+                                                  tooltip: isTab ? '展开侧边栏' : '打开侧边栏',
+                                                  tier: shellSlice.glassTier,
+                                                  onTap: () {
+                                                    _dismissKeyboardAndPopovers();
+                                                    if (isTab) {
+                                                      if (!canDualPane &&
+                                                          shellSlice.tabletWorkbenchOpen) {
+                                                        ctrl.setTabletWorkbenchOpen(false);
+                                                      }
+                                                      ctrl.setTabletSidebarOpen(true);
+                                                    } else {
+                                                      _openPhoneDrawer();
                                                     }
-                                                    ctrl.setTabletSidebarOpen(true);
-                                                  } else {
-                                                    _openPhoneDrawer();
-                                                  }
-                                                },
+                                                  },
+                                                ),
                                               ),
                                               const Positioned(
                                                 top: -1,
@@ -3138,7 +3246,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                 tier: shellSlice.glassTier,
                                                 onTap: () {
                                                   _dismissKeyboardAndPopovers();
-                                                  ctrl.startNewChat();
+                                                  _requestStartNewChat();
                                                 },
                                               ),
                                             ),
@@ -3152,44 +3260,90 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     top: 0,
                                     bottom: 0,
                                     right: 0,
-                                    child: SizedBox(
-                                      width: 44,
-                                      height: 44,
-                                      child: GrassBagGlassLongPressTrigger(
-                                        tier: shellSlice.glassTier,
-                                        isCircle: true,
-                                        enabled: !isTab,
-                                        onWillOpen: _closePopoversKeepKeyboard,
-                                        menuBuilder: _buildNewChatLongPressMenu,
-                                        liftedBuilder: (_) => GrassBagGlassCircleButton(
-                                          icon: CupertinoIcons.square_pencil,
-                                          iconSize: 20.0,
-                                          useOwnLayer: true,
-                                          tier: shellSlice.glassTier,
-                                          onTap: () {},
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (showPhoneWorkbenchBtn) ...[
+                                          SizedBox(
+                                            width: 44,
+                                            height: 44,
+                                            child: Stack(
+                                              clipBehavior: Clip.none,
+                                              children: [
+                                                GrassBagGlassLongPressTrigger(
+                                                  tier: shellSlice.glassTier,
+                                                  isCircle: true,
+                                                  onWillOpen: _closePopoversKeepKeyboard,
+                                                  menuBuilder: _buildWorkbenchLongPressMenu,
+                                                  liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                                    icon: CupertinoIcons.sidebar_right,
+                                                    iconSize: 19.5,
+                                                    useOwnLayer: true,
+                                                    tier: shellSlice.glassTier,
+                                                    onTap: () {},
+                                                  ),
+                                                  child: GrassBagGlassCircleButton(
+                                                    key: const ValueKey('top-right-workbench-phone'),
+                                                    icon: CupertinoIcons.sidebar_right,
+                                                    iconSize: 19.5,
+                                                    useOwnLayer: false,
+                                                    tooltip: '工作台与文件改动 · 长按直达分栏',
+                                                    tier: shellSlice.glassTier,
+                                                    onTap: _openSessionDetail,
+                                                  ),
+                                                ),
+                                                const Positioned(
+                                                  top: -1,
+                                                  right: -1,
+                                                  child: IgnorePointer(
+                                                    child: _WorkbenchButtonStatusBadge(),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                        ],
+                                        SizedBox(
+                                          width: 44,
+                                          height: 44,
+                                          child: GrassBagGlassLongPressTrigger(
+                                            tier: shellSlice.glassTier,
+                                            isCircle: true,
+                                            enabled: !isTab,
+                                            onWillOpen: _closePopoversKeepKeyboard,
+                                            menuBuilder: _buildNewChatLongPressMenu,
+                                            liftedBuilder: (_) => GrassBagGlassCircleButton(
+                                              icon: CupertinoIcons.square_pencil,
+                                              iconSize: 20.0,
+                                              useOwnLayer: true,
+                                              tier: shellSlice.glassTier,
+                                              onTap: () {},
+                                            ),
+                                            child: GrassBagGlassCircleButton(
+                                              key: ValueKey('top-right-$isTab'),
+                                              icon: isTab
+                                                  ? CupertinoIcons.sidebar_right
+                                                  : CupertinoIcons.square_pencil,
+                                              iconSize: 20.0,
+                                              useOwnLayer: false,
+                                              tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
+                                              tier: shellSlice.glassTier,
+                                              onTap: () {
+                                                _dismissKeyboardAndPopovers();
+                                                if (isTab) {
+                                                  if (!canDualPane && shellSlice.tabletSidebarOpen) {
+                                                    ctrl.setTabletSidebarOpen(false);
+                                                  }
+                                                  ctrl.setTabletWorkbenchOpen(true);
+                                                } else {
+                                                  _requestStartNewChat();
+                                                }
+                                              },
+                                            ),
+                                          ),
                                         ),
-                                        child: GrassBagGlassCircleButton(
-                                          key: ValueKey('top-right-$isTab'),
-                                          icon: isTab
-                                              ? CupertinoIcons.sidebar_right
-                                              : CupertinoIcons.square_pencil,
-                                          iconSize: 20.0,
-                                          useOwnLayer: false,
-                                          tooltip: isTab ? '展开工作台' : '新对话 · 长按更多方式',
-                                          tier: shellSlice.glassTier,
-                                          onTap: () {
-                                            _dismissKeyboardAndPopovers();
-                                            if (isTab) {
-                                              if (!canDualPane && shellSlice.tabletSidebarOpen) {
-                                                ctrl.setTabletSidebarOpen(false);
-                                              }
-                                              ctrl.setTabletWorkbenchOpen(true);
-                                            } else {
-                                              ctrl.startNewChat();
-                                            }
-                                          },
-                                        ),
-                                      ),
+                                      ],
                                     ),
                                   ),
                               ],
@@ -3225,9 +3379,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             child: Center(
                               child: ConstrainedBox(
                                 constraints: const BoxConstraints(maxWidth: 520),
-                                child: GrassBagFresnelGlassSurface(
+                                child: GrassBagGlass(
+                                  tier: shellSlice.glassTier,
                                   borderRadius: 999,
-                                  padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+                                  elevated: true,
+                                  interactiveGlow: false,
+                                  padding: const EdgeInsets.fromLTRB(12, 5.5, 6, 5.5),
                                   child: Row(
                                     children: [
                                       Icon(
@@ -3253,26 +3410,21 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                         key: const ValueKey('exit-temp-chat-btn'),
                                         pressedScale: 0.94,
                                         haptic: true,
+                                        enablePointerGlow: false,
                                         onTap: () {
                                           _dismissKeyboardAndPopovers();
                                           ctrl.exitTemporaryChat();
                                         },
-                                        child: Container(
+                                        child: GrassBagFresnelGlassSurface(
+                                          isPill: true,
+                                          innerWell: true,
+                                          interactive: true,
+                                          tintColor: t.dusk.withValues(
+                                            alpha: t.isDark ? 0.22 : 0.14,
+                                          ),
                                           padding: const EdgeInsets.symmetric(
                                             horizontal: 10,
                                             vertical: 4.5,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: t.dusk.withValues(
-                                              alpha: t.isDark ? 0.22 : 0.14,
-                                            ),
-                                            borderRadius: BorderRadius.circular(999),
-                                            border: Border.all(
-                                              color: t.dusk.withValues(
-                                                alpha: t.isDark ? 0.38 : 0.28,
-                                              ),
-                                              width: 0.6,
-                                            ),
                                           ),
                                           child: Text(
                                             '结束并清理',
@@ -3312,9 +3464,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     final turns = ref.read(appProvider).turns;
                                     final matches = _computeInChatSearchHits(turns, q);
                                     _inChatSearchDebounceTimer?.cancel();
+                                    final initialIdx = matches.isNotEmpty ? matches.length - 1 : 0;
                                     setState(() {
                                       _inChatSearchQuery = q;
-                                      _inChatSearchCursor = 0;
+                                      _inChatSearchCursor = initialIdx;
                                       if (matches.isEmpty) {
                                         _highlightedTurnId = null;
                                         _activeOccurrenceInTurn = 0;
@@ -3330,11 +3483,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                             _inChatSearchQuery,
                                           );
                                           if (liveMatches.isNotEmpty) {
-                                            final first = liveMatches.first;
+                                            final targetIdx = liveMatches.length - 1;
+                                            if (_inChatSearchCursor != targetIdx) {
+                                              setState(() => _inChatSearchCursor = targetIdx);
+                                            }
+                                            final latest = liveMatches[targetIdx];
                                             _jumpToTurnById(
-                                              first.turnId,
-                                              relativeTurnOffset: first.relOffset,
-                                              occurrenceInTurn: first.occInTurn,
+                                              latest.turnId,
+                                              relativeTurnOffset: latest.relOffset,
+                                              occurrenceInTurn: latest.occInTurn,
                                             );
                                           }
                                         },
@@ -3877,32 +4034,36 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          GrassBagGlassPillButton(
-                            tier: shellSlice.glassTier,
-                            height: 36,
-                            padding: const EdgeInsets.symmetric(horizontal: 13),
-                            onTap: ctrl.returnToParentSession,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(CupertinoIcons.chevron_left, size: 13, color: t.primary),
-                                const SizedBox(width: 4),
-                                ConstrainedBox(
-                                  constraints: const BoxConstraints(maxWidth: 220),
-                                  child: Text(
-                                    shellSlice.parentStackLen > 1
-                                        ? '返回上一级「${shellSlice.parentSessionTitle ?? '父对话'}」'
-                                        : '返回主对话「${shellSlice.parentSessionTitle ?? '主对话'}」',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: t.primary,
+                          Flexible(
+                            child: GrassBagGlassPillButton(
+                              tier: shellSlice.glassTier,
+                              height: 36,
+                              padding: const EdgeInsets.symmetric(horizontal: 13),
+                              onTap: ctrl.returnToParentSession,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(CupertinoIcons.chevron_left, size: 13, color: t.primary),
+                                  const SizedBox(width: 4),
+                                  Flexible(
+                                    child: ConstrainedBox(
+                                      constraints: const BoxConstraints(maxWidth: 220),
+                                      child: Text(
+                                        shellSlice.parentStackLen > 1
+                                            ? '返回上一级「${shellSlice.parentSessionTitle ?? '父对话'}」'
+                                            : '返回主对话「${shellSlice.parentSessionTitle ?? '主对话'}」',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: t.primary,
+                                        ),
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                           if (shellSlice.parentStackLen > 1) ...[
@@ -3972,12 +4133,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
                 // Subtle right-edge Turn Scrubber rail for fast navigation across long (>=6 turns) conversations!
                 Positioned(
-                  right: 3,
+                  right: 0,
                   top: topPad + 124,
                   bottom: baseComposerBottom + 96,
                   child: _ChatTurnScrubberRail(
                     visibleTurnIndexListenable: _visibleTurnIndexNotifier,
                     onJumpToTurn: (turnId) => _jumpToTurnById(turnId),
+                    onOpenTurnOutline: _showTurnOutlineSheet,
                   ),
                 ),
 
@@ -4065,16 +4227,24 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       ctrl.setTabletWorkbenchWidth(curW - d.delta.dx);
                     },
                     child: SizedBox(
-                      width: 8,
-                      child: Center(
-                        child: Container(
-                          width: 2.5,
-                          height: 36,
-                          decoration: BoxDecoration(
-                            color: t.text3.withValues(alpha: 0.28),
-                            borderRadius: BorderRadius.circular(99),
+                      width: 6,
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          Positioned(
+                            top: 0,
+                            bottom: 0,
+                            child: Container(width: 0.5, color: t.sep),
                           ),
-                        ),
+                          Container(
+                            width: 3.0,
+                            height: 36,
+                            decoration: ShapeDecoration(
+                              color: t.text3.withValues(alpha: 0.26),
+                              shape: const StadiumBorder(),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ),
@@ -4093,6 +4263,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     onClose: () => ctrl.setTabletWorkbenchOpen(false),
                     onOpenTerminal: _openTerminal,
                     onOpenWebUi: _openWebUi,
+                    onJumpToTurn: _jumpToTurnById,
                     onOpenHostDetail: (id) => _openSettings(
                       initialSection: SettingsSection.hosts,
                       hostDetailId: id,
@@ -4284,8 +4455,32 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               _suggestionsOpenNotifier.value = false;
               return;
             }
+            if (anyFocused) {
+              _dismissKeyboardAndPopovers();
+              return;
+            }
             if (_editingContextNotifier.value != null) {
-              _cancelEditingTurn();
+              final editCtx = _editingContextNotifier.value!;
+              final curSerialized = _composerCtrl.serializedText.trim();
+              final origClean = GrassBagController.splitLeadingMarkdownQuote(editCtx.originalText)
+                  .body
+                  .trim();
+              if (curSerialized.isNotEmpty &&
+                  curSerialized != editCtx.originalText.trim() &&
+                  curSerialized != origClean) {
+                unawaited(() async {
+                  final ok = await showGrassBagConfirmDialog(
+                    context,
+                    title: '放弃对消息的修改？',
+                    message: '你已修改了这条历史消息的内容，退出编辑将恢复原有草稿。',
+                    confirmLabel: '放弃修改',
+                    isDestructive: true,
+                  );
+                  if (ok && mounted) _cancelEditingTurn();
+                }());
+              } else {
+                _cancelEditingTurn();
+              }
               return;
             }
             if (isTab && effectiveTabWorkbenchOpen) {
@@ -4295,10 +4490,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             if (isTab && drawerVisible) {
               final handledInsideDrawer = _drawerBackHandler.value?.call() ?? false;
               if (handledInsideDrawer) return;
-            }
-            if (anyFocused) {
-              _dismissKeyboardAndPopovers();
-              return;
             }
             if (ref.read(appProvider).parentSessionId != null) {
               ctrl.returnToParentSession();
@@ -4324,12 +4515,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         const SingleActivator(LogicalKeyboardKey.keyN, meta: true): () {
           if (_inChatSearchOpen) _closeInChatSearch();
           if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
-          ctrl.startNewChat();
+          _requestStartNewChat();
         },
         const SingleActivator(LogicalKeyboardKey.keyN, control: true): () {
           if (_inChatSearchOpen) _closeInChatSearch();
           if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
-          ctrl.startNewChat();
+          _requestStartNewChat();
         },
         const SingleActivator(LogicalKeyboardKey.keyN, meta: true, shift: true): () {
           if (_inChatSearchOpen) _closeInChatSearch();
@@ -4453,7 +4644,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             if (cur.isStreaming && !cur.isStopping && !hasTakeover) {
               // Flush latest composer text immediately so Stop restoring queued messages
               // merges cleanly with typing done within the 400ms debounce window!
-              final draftToFlush = _editingContextNotifier.value?.stashedDraft ?? _composerCtrl.text;
+              final draftToFlush =
+          _editingContextNotifier.value?.stashedDraft ?? _composerCtrl.serializedText;
               ctrl.setComposerDraftForActiveHost(draftToFlush);
               ctrl.cancelStreaming();
             }
@@ -5439,7 +5631,17 @@ class _ChatCanvasArea extends ConsumerWidget {
                       onSelectionChanged(content?.plainText ?? '');
                     },
                     contextMenuBuilder: buildGrassBagSelectableContextMenuWithQuote(
-                      onQuoteSelectedText: onQuoteExcerpt,
+                      onQuoteSelectedText: (selected) {
+                        if (onQuoteRichExcerpt != null) {
+                          onQuoteRichExcerpt!(
+                            selected,
+                            sourceLabel: GrassBagSelectionOriginTracker.lastSourceLabel,
+                            turnId: GrassBagSelectionOriginTracker.lastTurnId,
+                          );
+                        } else {
+                          onQuoteExcerpt(selected);
+                        }
+                      },
                       getSelectedText: getSelectedPlainText,
                     ),
                     child: GrassBagSelectionAutoScrollScope(
@@ -5829,6 +6031,7 @@ class _TurnListItem extends ConsumerWidget {
         (s) => (
           turn: index < s.turns.length ? s.turns[index] : null,
           isLast: s.turns.isNotEmpty && index == s.turns.length - 1,
+          chatFontSize: s.chatFontSize,
         ),
       ),
     );
@@ -5842,7 +6045,7 @@ class _TurnListItem extends ConsumerWidget {
     final shouldAnimate = turn.isStreaming &&
         slice.isLast &&
         animatedTurnIds.add(scopedTurnKey);
-    final turnView = TurnView(
+    final rawTurnView = TurnView(
       key: ValueKey(scopedTurnKey),
       turn: turn,
       turnIndex: index,
@@ -5857,21 +6060,38 @@ class _TurnListItem extends ConsumerWidget {
       onOpenModelSettings: onOpenModelSettings,
       onOpenHostSettings: onOpenHostSettings,
     );
+    final Widget turnView = slice.chatFontSize == 14
+        ? rawTurnView
+        : MediaQuery(
+            data: MediaQuery.of(context).copyWith(
+              textScaler: TextScaler.linear(
+                MediaQuery.textScalerOf(context).scale(1.0) * (slice.chatFontSize / 14.0),
+              ),
+            ),
+            child: rawTurnView,
+          );
 
     Widget wrapHighlight(bool isHighlighted) {
       return Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 680),
+          constraints: const BoxConstraints(maxWidth: 688),
           child: AnimatedContainer(
             key: anchorKey,
             duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
             curve: Curves.easeOutCubic,
+            padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
             decoration: ShapeDecoration(
               color: isHighlighted
                   ? t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08)
                   : Colors.transparent,
               shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(18),
+                borderRadius: BorderRadius.circular(20),
+                side: isHighlighted
+                    ? BorderSide(
+                        color: t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18),
+                        width: 0.65,
+                      )
+                    : BorderSide.none,
               ),
             ),
             child: turnView,
@@ -6141,9 +6361,9 @@ class _KeyboardAwareToastSlot extends StatelessWidget {
         final topPad = MediaQuery.viewPaddingOf(context).top;
         final maxSafeBottom = math.max(24.0, screenH - topPad - 124.0);
         if (drawerOpenNotifier.value) {
-          return GrassBagToastOverlay(
-            bottomOffset: (baseComposerBottom + 16.0).clamp(24.0, maxSafeBottom),
-            includeKeyboardInset: true,
+          return const GrassBagToastOverlay(
+            bottomOffset: 16.0,
+            anchorTop: true,
           );
         }
         final extraLift = plusOpenNotifier.value
@@ -6824,6 +7044,9 @@ class _DrawerButtonStatusBadge extends ConsumerWidget {
       }),
     );
     final t = GrassBagTokens.of(context);
+    final badgeCutoutBorder = t.isDark
+        ? Color.lerp(t.cardSolid, t.bgTop, 0.45)!.withValues(alpha: 0.92)
+        : Colors.white.withValues(alpha: 0.92);
     final Widget badgeChild;
     if (counts.pending == 0 && counts.unread == 0 && counts.running == 0) {
       badgeChild = const SizedBox.shrink(key: ValueKey('drawer-badge-none'));
@@ -6832,10 +7055,11 @@ class _DrawerButtonStatusBadge extends ConsumerWidget {
         key: ValueKey('drawer-badge-p-${counts.pending}'),
         constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
         padding: const EdgeInsets.symmetric(horizontal: 4),
-        decoration: BoxDecoration(
+        decoration: ShapeDecoration(
           color: t.warn,
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: t.bgSolid, width: 1.5),
+          shape: StadiumBorder(
+            side: BorderSide(color: badgeCutoutBorder, width: 1.5),
+          ),
         ),
         alignment: Alignment.center,
         child: Text(
@@ -6857,7 +7081,7 @@ class _DrawerButtonStatusBadge extends ConsumerWidget {
         decoration: BoxDecoration(
           color: dotColor,
           shape: BoxShape.circle,
-          border: Border.all(color: t.bgSolid, width: 1.5),
+          border: Border.all(color: badgeCutoutBorder, width: 1.5),
         ),
       );
     }
@@ -7019,32 +7243,36 @@ class _BackgroundApprovalBannerPillState
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    GrassBagGlassPillButton(
-                      tier: widget.tier,
-                      height: 36,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      onTap: () => ref.read(appProvider.notifier).selectSession(bgPending.id),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          GrassBagStatusDot(color: t.warn, pulsing: true, size: 7),
-                          const SizedBox(width: 7),
-                          ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 210),
-                            child: Text(
-                              '「${bgPending.title}」待确认 · 前往处理',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                color: t.warn,
+                    Flexible(
+                      child: GrassBagGlassPillButton(
+                        tier: widget.tier,
+                        height: 36,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        onTap: () => ref.read(appProvider.notifier).selectSession(bgPending.id),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            GrassBagStatusDot(color: t.warn, pulsing: true, size: 7),
+                            const SizedBox(width: 7),
+                            Flexible(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 210),
+                                child: Text(
+                                  '「${bgPending.title}」待确认 · 前往处理',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.warn,
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 4),
-                          Icon(CupertinoIcons.chevron_right, size: 11.5, color: t.warn),
-                        ],
+                            const SizedBox(width: 4),
+                            Icon(CupertinoIcons.chevron_right, size: 11.5, color: t.warn),
+                          ],
+                        ),
                       ),
                     ),
                     const SizedBox(width: 6),
@@ -7124,7 +7352,7 @@ class _InChatSearchBar extends ConsumerWidget {
         : '搜索本对话全部 ${turns.length} 轮…';
     return GrassBagGlass(
       tier: tier,
-      borderRadius: 20,
+      borderRadius: 22,
       elevated: true,
       interactiveGlow: false,
       padding: const EdgeInsets.fromLTRB(12, 3, 4, 3),
@@ -7171,6 +7399,8 @@ class _InChatSearchBar extends ConsumerWidget {
                     placeholder: placeholder,
                     placeholderStyle: TextStyle(fontSize: 13, color: t.text3),
                     style: TextStyle(fontSize: 13.5, color: t.text),
+                    cursorColor: t.primary,
+                    contextMenuBuilder: buildGrassBagEditableContextMenu,
                     decoration: const BoxDecoration(),
                     padding: const EdgeInsets.symmetric(vertical: 7),
                     textInputAction: TextInputAction.search,
@@ -7211,14 +7441,16 @@ class _InChatSearchBar extends ConsumerWidget {
                               child: GrassBagSpringTap(
                                 haptic: true,
                                 enablePointerGlow: false,
+                                minHitWidth: 36,
+                                minHitHeight: 38,
                                 onTap: () {
                                   controller.clear();
                                   onChanged('');
                                   focusNode.requestFocus();
                                 },
                                 child: SizedBox(
-                                  width: 28,
-                                  height: 34,
+                                  width: 34,
+                                  height: 36,
                                   child: Center(
                                     child: Icon(
                                       CupertinoIcons.clear_circled_solid,
@@ -7229,6 +7461,12 @@ class _InChatSearchBar extends ConsumerWidget {
                                 ),
                               ),
                             ),
+                          ),
+                          Container(
+                            width: 0.6,
+                            height: 16,
+                            margin: const EdgeInsets.symmetric(horizontal: 5),
+                            color: t.sep,
                           ),
                           Tooltip(
                             message: '上一条匹配（Shift+Enter）',
@@ -7241,10 +7479,12 @@ class _InChatSearchBar extends ConsumerWidget {
                                 enabled: matches.isNotEmpty,
                                 haptic: true,
                                 enablePointerGlow: false,
+                                minHitWidth: 38,
+                                minHitHeight: 38,
                                 onTap: () => onStep(-1),
                                 child: SizedBox(
-                                  width: 32,
-                                  height: 34,
+                                  width: 36,
+                                  height: 36,
                                   child: Center(
                                     child: Icon(
                                       CupertinoIcons.chevron_up,
@@ -7256,6 +7496,7 @@ class _InChatSearchBar extends ConsumerWidget {
                               ),
                             ),
                           ),
+                          const SizedBox(width: 4),
                           Tooltip(
                             message: '下一条匹配（Enter）',
                             excludeFromSemantics: true,
@@ -7267,10 +7508,12 @@ class _InChatSearchBar extends ConsumerWidget {
                                 enabled: matches.isNotEmpty,
                                 haptic: true,
                                 enablePointerGlow: false,
+                                minHitWidth: 38,
+                                minHitHeight: 38,
                                 onTap: () => onStep(1),
                                 child: SizedBox(
-                                  width: 32,
-                                  height: 34,
+                                  width: 36,
+                                  height: 36,
                                   child: Center(
                                     child: Icon(
                                       CupertinoIcons.chevron_down,
@@ -7282,6 +7525,7 @@ class _InChatSearchBar extends ConsumerWidget {
                               ),
                             ),
                           ),
+                          const SizedBox(width: 4),
                         ],
                       )
                     : const SizedBox.shrink(),
@@ -7295,10 +7539,12 @@ class _InChatSearchBar extends ConsumerWidget {
                   child: GrassBagSpringTap(
                     haptic: true,
                     enablePointerGlow: false,
+                    minHitWidth: 38,
+                    minHitHeight: 38,
                     onTap: onClose,
                     child: SizedBox(
-                      width: 34,
-                      height: 34,
+                      width: 36,
+                      height: 36,
                       child: Center(
                         child: Icon(CupertinoIcons.xmark, size: 14.5, color: t.text2),
                       ),
@@ -7338,6 +7584,7 @@ class _InChatSearchBar extends ConsumerWidget {
                         } else {
                           await ctrl.loadOlderTurns();
                         }
+                        if (!context.mounted) return;
                         final updated = ref.read(appProvider).turns;
                         if (hasQuery) {
                           final nextMatches = computeMatches(updated, query);
@@ -7550,16 +7797,22 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
                 final v = _running ? Curves.easeInOutSine.transform(_ctrl.value) : 0.45;
                 final alpha = (t.isDark ? 0.06 : 0.05) + v * (t.isDark ? 0.07 : 0.06);
                 final fill = (t.isDark ? Colors.white : Colors.black).withValues(alpha: alpha);
-                Widget bar(double widthFactor, double height, {double radius = 8}) => FractionallySizedBox(
+                Widget bar(double widthFactor, double height) => FractionallySizedBox(
                       widthFactor: widthFactor,
                       child: Container(
                         height: height,
-                        decoration: BoxDecoration(
+                        decoration: ShapeDecoration(
                           color: fill,
-                          borderRadius: BorderRadius.circular(radius),
+                          shape: const StadiumBorder(),
                         ),
                       ),
                     );
+                const bubbleTailRadius = BorderRadius.only(
+                  topLeft: Radius.circular(21),
+                  topRight: Radius.circular(21),
+                  bottomLeft: Radius.circular(21),
+                  bottomRight: Radius.circular(6),
+                );
                 return Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -7569,9 +7822,9 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
                       child: Container(
                         width: 210,
                         height: 40,
-                        decoration: BoxDecoration(
+                        decoration: ShapeDecoration(
                           color: t.primary.withValues(alpha: (t.isDark ? 0.14 : 0.09) + v * 0.06),
-                          borderRadius: BorderRadius.circular(18),
+                          shape: const RoundedSuperellipseBorder(borderRadius: bubbleTailRadius),
                         ),
                       ),
                     ),
@@ -7587,9 +7840,9 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
                       child: Container(
                         width: 156,
                         height: 36,
-                        decoration: BoxDecoration(
+                        decoration: ShapeDecoration(
                           color: t.primary.withValues(alpha: (t.isDark ? 0.12 : 0.08) + v * 0.05),
-                          borderRadius: BorderRadius.circular(18),
+                          shape: const RoundedSuperellipseBorder(borderRadius: bubbleTailRadius),
                         ),
                       ),
                     ),
@@ -7610,6 +7863,39 @@ class _ChatLoadingSkeletonState extends State<_ChatLoadingSkeleton>
   }
 }
 
+class _WorkbenchButtonStatusBadge extends ConsumerWidget {
+  const _WorkbenchButtonStatusBadge();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final status = ref.watch(
+      appProvider.select(
+        (s) => (
+          hasSubagent: s.subagents.any((a) => a.status.toLowerCase() == 'running'),
+          hasDiffs: s.workspaceDiffs.isNotEmpty,
+        ),
+      ),
+    );
+    if (!status.hasSubagent && !status.hasDiffs) return const SizedBox.shrink();
+    final t = GrassBagTokens.of(context);
+    final cutoutBorder = t.isDark
+        ? Color.lerp(t.cardSolid, t.bgTop, 0.45)!.withValues(alpha: 0.92)
+        : Colors.white.withValues(alpha: 0.92);
+    return Container(
+      width: 9.5,
+      height: 9.5,
+      decoration: BoxDecoration(
+        color: status.hasSubagent ? t.primary : t.ok,
+        shape: BoxShape.circle,
+        border: Border.all(
+          color: cutoutBorder,
+          width: 1.5,
+        ),
+      ),
+    );
+  }
+}
+
 /// Subtle right-edge Turn Scrubber rail for conversations with >= 6 turns.
 /// Isolated inside its own [ConsumerStatefulWidget] watching ONLY `turns.length`
 /// so streaming tokens NEVER rebuild the scrubber!
@@ -7617,10 +7903,12 @@ class _ChatTurnScrubberRail extends ConsumerStatefulWidget {
   const _ChatTurnScrubberRail({
     required this.onJumpToTurn,
     this.visibleTurnIndexListenable,
+    this.onOpenTurnOutline,
   });
 
   final ValueChanged<String> onJumpToTurn;
   final ValueListenable<int>? visibleTurnIndexListenable;
+  final VoidCallback? onOpenTurnOutline;
 
   @override
   ConsumerState<_ChatTurnScrubberRail> createState() => _ChatTurnScrubberRailState();
@@ -7629,6 +7917,15 @@ class _ChatTurnScrubberRail extends ConsumerStatefulWidget {
 class _ChatTurnScrubberRailState extends ConsumerState<_ChatTurnScrubberRail> {
   int? _scrubIndex;
   String _scrubPreview = '';
+  bool _pressingRail = false;
+  Timer? _pressSwellTimer;
+  Offset _downPos = Offset.zero;
+
+  @override
+  void dispose() {
+    _pressSwellTimer?.cancel();
+    super.dispose();
+  }
 
   void _handleScrubOffset(double dy, double height, int count) {
     if (count < 6 || height <= 16) return;
@@ -7650,8 +7947,12 @@ class _ChatTurnScrubberRailState extends ConsumerState<_ChatTurnScrubberRail> {
   }
 
   void _endScrub() {
-    if (_scrubIndex != null && mounted) {
-      setState(() => _scrubIndex = null);
+    _pressSwellTimer?.cancel();
+    if ((_scrubIndex != null || _pressingRail) && mounted) {
+      setState(() {
+        _scrubIndex = null;
+        _pressingRail = false;
+      });
     }
   }
 
@@ -7682,31 +7983,37 @@ class _ChatTurnScrubberRailState extends ConsumerState<_ChatTurnScrubberRail> {
               (visibleIdx >= 0 ? visibleIdx.clamp(0, slice.count - 1) : slice.count - 1);
           final activeTick =
               ((effectiveTurnIdx / math.max(1, slice.count - 1)) * (tickCount - 1)).round();
+          final expandedVisual = _scrubIndex != null || _pressingRail;
           return SizedBox(
-            width: 18,
+            width: 34,
             height: h,
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                for (var i = 0; i < tickCount; i++)
-                  AnimatedContainer(
-                    duration: const Duration(milliseconds: 90),
-                    width: i == activeTick
-                        ? (_scrubIndex != null ? 11.5 : 8.0)
-                        : (_scrubIndex != null ? 6 : 3.5),
-                    height: i == activeTick ? 3.5 : 2.5,
-                    margin: const EdgeInsets.only(right: 2),
-                    decoration: BoxDecoration(
-                      color: i == activeTick
-                          ? (_scrubIndex != null
-                              ? t.primary
-                              : t.primary.withValues(alpha: 0.72))
-                          : t.text3.withValues(alpha: _scrubIndex != null ? 0.45 : 0.22),
-                      borderRadius: BorderRadius.circular(99),
-                    ),
-                  ),
-              ],
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: Padding(
+                padding: const EdgeInsets.only(right: 5),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    for (var i = 0; i < tickCount; i++)
+                      AnimatedContainer(
+                        duration: const Duration(milliseconds: 90),
+                        width: i == activeTick
+                            ? (expandedVisual ? 13.0 : 8.5)
+                            : (expandedVisual ? 7.0 : 4.0),
+                        height: i == activeTick ? 3.5 : 2.5,
+                        decoration: BoxDecoration(
+                          color: i == activeTick
+                              ? (expandedVisual
+                                  ? t.primary
+                                  : t.primary.withValues(alpha: 0.74))
+                              : t.text3.withValues(alpha: expandedVisual ? 0.48 : 0.24),
+                          borderRadius: BorderRadius.circular(99),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             ),
           );
         }
@@ -7717,42 +8024,101 @@ class _ChatTurnScrubberRailState extends ConsumerState<_ChatTurnScrubberRail> {
           children: [
             if (_scrubIndex != null)
               Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: GrassBagFresnelGlassSurface(
-                  isPill: true,
-                  innerWell: true,
-                  elevated: true,
-                  tintColor: t.isDark
-                      ? Colors.black.withValues(alpha: 0.72)
-                      : Colors.white.withValues(alpha: 0.88),
-                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                  child: Text(
-                    '${_scrubIndex! + 1}/${slice.count} · $_scrubPreview',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: t.text,
+                padding: const EdgeInsets.only(right: 6),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: (MediaQuery.sizeOf(context).width - 64).clamp(140.0, 320.0),
+                  ),
+                  child: GrassBagGlass(
+                    tier: slice.tier,
+                    borderRadius: 999,
+                    height: 30,
+                    elevated: true,
+                    interactiveGlow: false,
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    alignment: Alignment.center,
+                    child: Text(
+                      '${_scrubIndex! + 1}/${slice.count} · $_scrubPreview',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: t.text,
+                      ),
                     ),
                   ),
                 ),
               ),
-            GestureDetector(
+            // Responsive 220ms hold-to-scrub with 34dp ergonomic touch zone + double-tap outline:
+            // ordinary taps & immediate right-edge vertical scrolls pass straight through to chat!
+            Listener(
               behavior: HitTestBehavior.translucent,
-              onTapDown: (d) => _handleScrubOffset(d.localPosition.dy, h, slice.count),
-              onTapUp: (_) => _endScrub(),
-              onTapCancel: _endScrub,
-              onVerticalDragStart: (d) => _handleScrubOffset(d.localPosition.dy, h, slice.count),
-              onVerticalDragUpdate: (d) => _handleScrubOffset(d.localPosition.dy, h, slice.count),
-              onVerticalDragEnd: (_) => _endScrub(),
-              onVerticalDragCancel: _endScrub,
-              child: widget.visibleTurnIndexListenable != null
-                  ? ValueListenableBuilder<int>(
-                      valueListenable: widget.visibleTurnIndexListenable!,
-                      builder: (_, visibleIdx, __) => buildTicks(visibleIdx),
-                    )
-                  : buildTicks(-1),
+              onPointerDown: (e) {
+                _downPos = e.position;
+                _pressSwellTimer?.cancel();
+                _pressSwellTimer = Timer(const Duration(milliseconds: 95), () {
+                  if (mounted && !_pressingRail) {
+                    setState(() => _pressingRail = true);
+                  }
+                });
+              },
+              onPointerMove: (e) {
+                if (_scrubIndex == null && (e.position - _downPos).distance > 12.0) {
+                  _pressSwellTimer?.cancel();
+                  if (_pressingRail && mounted) {
+                    setState(() => _pressingRail = false);
+                  }
+                }
+              },
+              onPointerUp: (_) {
+                _pressSwellTimer?.cancel();
+                if (_scrubIndex == null && _pressingRail && mounted) {
+                  setState(() => _pressingRail = false);
+                }
+              },
+              onPointerCancel: (_) {
+                _pressSwellTimer?.cancel();
+                if (_scrubIndex == null && _pressingRail && mounted) {
+                  setState(() => _pressingRail = false);
+                }
+              },
+              child: RawGestureDetector(
+                behavior: HitTestBehavior.translucent,
+                gestures: <Type, GestureRecognizerFactory>{
+                  LongPressGestureRecognizer:
+                      GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                    () => LongPressGestureRecognizer(
+                      duration: const Duration(milliseconds: 220),
+                      debugOwner: this,
+                    ),
+                    (instance) {
+                      instance
+                        ..onLongPressStart = (d) {
+                          GrassBagHaptics.boundary();
+                          _handleScrubOffset(d.localPosition.dy, h, slice.count);
+                        }
+                        ..onLongPressMoveUpdate = (d) {
+                          _handleScrubOffset(d.localPosition.dy, h, slice.count);
+                        }
+                        ..onLongPressEnd = (_) {
+                          _endScrub();
+                        }
+                        ..onLongPressCancel = _endScrub;
+                    },
+                  ),
+                },
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onDoubleTap: widget.onOpenTurnOutline,
+                  child: widget.visibleTurnIndexListenable != null
+                      ? ValueListenableBuilder<int>(
+                          valueListenable: widget.visibleTurnIndexListenable!,
+                          builder: (_, visibleIdx, __) => buildTicks(visibleIdx),
+                        )
+                      : buildTicks(-1),
+                ),
+              ),
             ),
           ],
         );

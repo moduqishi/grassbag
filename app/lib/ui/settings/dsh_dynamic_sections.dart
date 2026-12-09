@@ -15,73 +15,6 @@ import '../features/presets_manager_page.dart';
 import '../sdui/schemastery_form.dart';
 import 'dsh_settings_sheets.dart';
 
-/// Shared empty state card with consistent Apple iOS 26 spacing, icon badge, and optional CTA.
-class GrassBagEmptyStateCard extends StatelessWidget {
-  const GrassBagEmptyStateCard({
-    super.key,
-    required this.icon,
-    required this.title,
-    this.subtitle,
-    this.actionLabel,
-    this.actionIcon,
-    this.onAction,
-    required this.tier,
-  });
-
-  final IconData icon;
-  final String title;
-  final String? subtitle;
-  final String? actionLabel;
-  final IconData? actionIcon;
-  final VoidCallback? onAction;
-  final GrassBagGlassTier tier;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = GrassBagTokens.of(context);
-    return GrassBagCard(
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          GrassBagSquircleIcon(
-            icon: icon,
-            color: t.primary,
-            size: 42,
-            iconSize: 20,
-          ),
-          const SizedBox(height: 12),
-          Text(
-            title,
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: t.text),
-          ),
-          if (subtitle != null && subtitle!.isNotEmpty) ...[
-            const SizedBox(height: 4),
-            Text(
-              subtitle!,
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12.5, height: 1.45, color: t.text3),
-            ),
-          ],
-          if (actionLabel != null && onAction != null) ...[
-            const SizedBox(height: 14),
-            GrassBagSecondaryGlassButton(
-              label: actionLabel!,
-              icon: actionIcon,
-              height: 36,
-              tier: tier,
-              insideGlass: true,
-              accentForeground: true,
-              onTap: onAction!,
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
 class _DshOfflineBannerCard extends StatelessWidget {
   const _DshOfflineBannerCard({
     required this.hostName,
@@ -461,12 +394,36 @@ class DshGeneralSettingsView extends ConsumerWidget {
 /// DSH Web Search & Fetch Settings Page (`web-search` manifest section).
 /// Directly renders `web` (live provider selection from `web/listProviders`) plus
 /// all `web-*` plugin settings inline!
-class DshWebSearchSettingsView extends ConsumerWidget {
+class DshWebSearchSettingsView extends ConsumerStatefulWidget {
   const DshWebSearchSettingsView({super.key, this.namespaces = const []});
   final List<String> namespaces;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<DshWebSearchSettingsView> createState() => _DshWebSearchSettingsViewState();
+}
+
+class _DshWebSearchSettingsViewState extends ConsumerState<DshWebSearchSettingsView> {
+  bool _formDirty = false;
+
+  Future<void> _confirmDiscardAndPop() async {
+    final ok = await showGrassBagConfirmDialog(
+      context,
+      title: '放弃未保存的联网搜索配置？',
+      message: '你修改的搜索或抓取引擎设置尚未保存，返回将会丢失修改。',
+      confirmLabel: '放弃修改',
+      isDestructive: true,
+    );
+    if (!ok || !mounted) return;
+    setState(() => _formDirty = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
     ref.watch(
       appProvider.select(
         (s) => (
@@ -485,7 +442,7 @@ class DshWebSearchSettingsView extends ConsumerWidget {
     final webNs = nsMap['web'];
 
     final extraWebNs = <DshSettingsNamespace>[
-      for (final id in namespaces)
+      for (final id in widget.namespaces)
         if (id != 'web' && nsMap.containsKey(id)) nsMap[id]!,
     ];
     if (extraWebNs.isEmpty) {
@@ -516,61 +473,74 @@ class DshWebSearchSettingsView extends ConsumerWidget {
       );
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (webNs != null) ...[
-          SchemasteryForm(
-            key: ValueKey('${state.activeHostId}:${webNs.ns}'),
-            namespaceId: webNs.ns,
-            secretPaths: webNs.secrets,
-            schema: webNs.schema,
-            initialValues: webNs.value,
-            tier: state.glassTier,
-            readOnly: !webNs.writable || !state.isDshConnected,
-            readOnlyMessage: !state.isDshConnected
-                ? '当前主机未连接，恢复连接后即可修改保存。'
-                : null,
-            dynamicOptions: buildDynamicSchemaOptions(state),
-            submitLabel: '保存默认搜索与抓取引擎',
-            showJsonToggle: false,
-            insideGlass: false,
-            onSubmit: (vals) async {
-              final ops = computeSchemasteryMutationOps(
-                webNs.value,
-                vals,
-                secretPaths: webNs.secrets.toSet(),
-              );
-              if (ops.isEmpty) {
-                ctrl.showToast('配置未发生变化', tone: ToastTone.info);
-                return null;
-              }
-              return ctrl.mutateDshNamespace(webNs.ns, ops);
-            },
-          ),
-          const SizedBox(height: 18),
-        ],
-        if (extraWebNs.isNotEmpty)
-          GrassBagGroupedSection(
-            header: '搜索引擎详细参数与计费',
-            dividerIndent: 56,
-            children: [
-              for (final ns in extraWebNs)
-                GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
-                    icon: CupertinoIcons.search,
-                    color: t.isDark ? const Color(0xFF56C2B2) : const Color(0xFF2D746D),
-                    size: 32,
-                    iconSize: 15,
+    return PopScope(
+      canPop: !_formDirty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _formDirty) {
+          unawaited(_confirmDiscardAndPop());
+        }
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (webNs != null) ...[
+            SchemasteryForm(
+              key: ValueKey('${state.activeHostId}:${webNs.ns}'),
+              namespaceId: webNs.ns,
+              secretPaths: webNs.secrets,
+              schema: webNs.schema,
+              initialValues: webNs.value,
+              tier: state.glassTier,
+              readOnly: !webNs.writable || !state.isDshConnected,
+              readOnlyMessage: !state.isDshConnected
+                  ? '当前主机未连接，恢复连接后即可修改保存。'
+                  : null,
+              dynamicOptions: buildDynamicSchemaOptions(state),
+              submitLabel: '保存默认搜索与抓取引擎',
+              showJsonToggle: false,
+              insideGlass: false,
+              onDirtyChanged: (dirty) {
+                if (_formDirty != dirty && mounted) {
+                  setState(() => _formDirty = dirty);
+                }
+              },
+              onSubmit: (vals) async {
+                final ops = computeSchemasteryMutationOps(
+                  webNs.value,
+                  vals,
+                  secretPaths: webNs.secrets.toSet(),
+                );
+                if (ops.isEmpty) {
+                  ctrl.showToast('配置未发生变化', tone: ToastTone.info);
+                  return null;
+                }
+                return ctrl.mutateDshNamespace(webNs.ns, ops);
+              },
+            ),
+            const SizedBox(height: 18),
+          ],
+          if (extraWebNs.isNotEmpty)
+            GrassBagGroupedSection(
+              header: '搜索引擎详细参数与计费',
+              dividerIndent: 56,
+              children: [
+                for (final ns in extraWebNs)
+                  GrassBagListTile(
+                    leading: GrassBagSquircleIcon(
+                      icon: CupertinoIcons.search,
+                      color: t.isDark ? const Color(0xFF56C2B2) : const Color(0xFF2D746D),
+                      size: 32,
+                      iconSize: 15,
+                    ),
+                    title: Text(ns.title, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                    subtitle: Text(_summarizeNamespaceValue(ns)),
+                    showChevron: true,
+                    onTap: () => showDshNamespaceEditorSheet(context, ref, ns),
                   ),
-                  title: Text(ns.title, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-                  subtitle: Text(_summarizeNamespaceValue(ns)),
-                  showChevron: true,
-                  onTap: () => showDshNamespaceEditorSheet(context, ref, ns),
-                ),
-            ],
-          ),
-      ],
+              ],
+            ),
+        ],
+      ),
     );
   }
 }
@@ -647,11 +617,179 @@ class DshAgentRuntimeSettingsView extends ConsumerWidget {
 
 /// DSH MCP Servers Management Page (`mcp` manifest section):
 /// Live runtime server cards with Probe/Restart + inline recursive `mcp-manager` editor!
-class DshMcpSettingsView extends ConsumerWidget {
+class DshMcpSettingsView extends ConsumerStatefulWidget {
   const DshMcpSettingsView({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<DshMcpSettingsView> createState() => _DshMcpSettingsViewState();
+}
+
+class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
+  bool _formDirty = false;
+
+  Future<void> _confirmDiscardAndPop() async {
+    final ok = await showGrassBagConfirmDialog(
+      context,
+      title: '放弃未保存的 MCP 服务配置？',
+      message: '你修改的 MCP 服务器配置尚未提交保存，返回将会丢失修改。',
+      confirmLabel: '放弃修改',
+      isDestructive: true,
+    );
+    if (!ok || !mounted) return;
+    setState(() => _formDirty = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    });
+  }
+
+  void _showMcpServerDetailSheet(BuildContext context, McpServerItem mcp) {
+    showGrassBagSheet<void>(
+      context,
+      title: mcp.name,
+      subtitle: '${mcp.transport} · ${mcp.toolsCount} 个可用工具',
+      icon: CupertinoIcons.antenna_radiowaves_left_right,
+      bodyBuilder: (ctx) => Consumer(
+        builder: (ctx, ref, _) {
+          final t = GrassBagTokens.of(ctx);
+          final tier = ref.watch(appProvider.select((s) => s.glassTier));
+          final live = ref.watch(
+            appProvider.select(
+              (s) => s.mcpServers.where((e) => e.name == mcp.name).firstOrNull,
+            ),
+          ) ?? mcp;
+          final ctrl = ref.read(appProvider.notifier);
+          final statusZh = switch (live.status) {
+            'connected' => '运行正常',
+            'probing' => '探测中…',
+            'error' => '连接异常',
+            'stopped' => '已停止',
+            _ => live.status,
+          };
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              GrassBagSheetSection(
+                dividerIndent: 14,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                    child: Row(
+                      children: [
+                        Text('连接状态', style: TextStyle(fontSize: 13, color: t.text2)),
+                        const Spacer(),
+                        Text(
+                          '$statusZh${live.lastLatencyMs != null ? ' · ${live.lastLatencyMs}ms' : ''}',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: live.status == 'connected'
+                                ? t.ok
+                                : (live.status == 'error' ? t.err : t.warn),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                    child: Row(
+                      children: [
+                        Text('传输方式', style: TextStyle(fontSize: 13, color: t.text2)),
+                        const Spacer(),
+                        Text(
+                          '${live.transport}（${live.toolsCount} 个工具）',
+                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: t.text),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (live.endpoint.trim().isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Text('启动命令 / 端点地址', style: TextStyle(fontSize: 12.5, color: t.text2)),
+                              const Spacer(),
+                              GrassBagSpringTap(
+                                pressedScale: 0.93,
+                                enablePointerGlow: false,
+                                haptic: true,
+                                onTap: () {
+                                  Clipboard.setData(ClipboardData(text: live.endpoint));
+                                  ctrl.showToast('已复制端点信息', tone: ToastTone.ok);
+                                },
+                                child: Text(
+                                  '复制',
+                                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 5),
+                          SelectableText(
+                            live.endpoint,
+                            style: TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.4, color: t.text),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: GrassBagSecondaryGlassButton(
+                      label: live.status == 'probing' ? '探测中…' : '立即探测',
+                      icon: CupertinoIcons.antenna_radiowaves_left_right,
+                      tier: tier,
+                      insideGlass: true,
+                      enabled: live.status != 'probing',
+                      onTap: live.status == 'probing'
+                          ? null
+                          : () => unawaited(ctrl.probeMcpServer(live.name)),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: GrassBagPrimaryGlassButton(
+                      label: '重启服务',
+                      icon: CupertinoIcons.refresh,
+                      tier: tier,
+                      insideGlass: true,
+                      enabled: live.status != 'probing',
+                      onTap: live.status == 'probing'
+                          ? null
+                          : () async {
+                              final ok = await showGrassBagConfirmDialog(
+                                ctx,
+                                title: '重启 MCP 服务「${live.name}」？',
+                                message: '重启期间该服务暴露的工具将短暂不可用，完成后自动重连。',
+                                confirmLabel: '确认重启',
+                              );
+                              if (ok) {
+                                unawaited(ctrl.restartMcpServer(live.name));
+                              }
+                            },
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
     ref.watch(
       appProvider.select(
         (s) => (
@@ -680,123 +818,130 @@ class DshMcpSettingsView extends ConsumerWidget {
       );
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (state.mcpServers.isNotEmpty) ...[
-          GrassBagGroupedSection(
-            header: '运行中的 MCP 服务 (${state.mcpServers.length})',
-            dividerIndent: 56,
-            children: [
-              for (final mcp in state.mcpServers)
-                GrassBagListTile(
-                  leading: GrassBagSquircleIcon(
-                    icon: CupertinoIcons.antenna_radiowaves_left_right,
-                    color: mcp.status == 'connected'
-                        ? t.ok
-                        : (mcp.status == 'error' ? t.err : t.warn),
-                    size: 32,
-                    iconSize: 15,
+    return PopScope(
+      canPop: !_formDirty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _formDirty) {
+          unawaited(_confirmDiscardAndPop());
+        }
+      },
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (state.mcpServers.isNotEmpty) ...[
+            GrassBagGroupedSection(
+              header: '运行中的 MCP 服务 (${state.mcpServers.length})',
+              dividerIndent: 56,
+              children: [
+                for (final mcp in state.mcpServers)
+                  GrassBagListTile(
+                    leading: GrassBagSquircleIcon(
+                      icon: CupertinoIcons.antenna_radiowaves_left_right,
+                      color: mcp.status == 'connected'
+                          ? t.ok
+                          : (mcp.status == 'error' ? t.err : t.warn),
+                      size: 32,
+                      iconSize: 15,
+                    ),
+                    title: Text(
+                      mcp.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
+                    ),
+                    subtitle: Text(
+                      '${mcp.transport} · ${mcp.toolsCount} 个工具${mcp.lastLatencyMs != null ? ' · ${mcp.lastLatencyMs}ms' : ''}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    onTap: () => _showMcpServerDetailSheet(context, mcp),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        GrassBagSecondaryGlassButton(
+                          label: mcp.status == 'probing' ? '…' : '探测',
+                          height: 30,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          tier: state.glassTier,
+                          insideGlass: true,
+                          enabled: mcp.status != 'probing',
+                          onTap: mcp.status == 'probing' ? null : () => ctrl.probeMcpServer(mcp.name),
+                        ),
+                        const SizedBox(width: 6),
+                        GrassBagSecondaryGlassButton(
+                          label: '重启',
+                          height: 30,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          tier: state.glassTier,
+                          insideGlass: true,
+                          enabled: mcp.status != 'probing',
+                          onTap: mcp.status == 'probing'
+                              ? null
+                              : () async {
+                                  final ok = await showGrassBagConfirmDialog(
+                                    context,
+                                    title: '重启 MCP 服务「${mcp.name}」？',
+                                    message: '重启期间该服务暴露的工具将短暂不可用，完成后自动重连。',
+                                    confirmLabel: '确认重启',
+                                  );
+                                  if (ok) {
+                                    unawaited(ctrl.restartMcpServer(mcp.name));
+                                  }
+                                },
+                        ),
+                      ],
+                    ),
                   ),
-                  title: Text(
-                    mcp.name,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
-                  ),
-                  subtitle: Text(
-                    '${mcp.transport} · ${mcp.toolsCount} 个工具${mcp.lastLatencyMs != null ? ' · ${mcp.lastLatencyMs}ms' : ''}',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  onTap: () {
-                    ctrl.showToast(
-                      '${mcp.name}（${mcp.status}）· ${mcp.transport} · ${mcp.toolsCount} 个工具'
-                      '${mcp.lastLatencyMs != null ? ' · ${mcp.lastLatencyMs}ms' : ''}',
-                      tone: mcp.status == 'error' ? ToastTone.warn : ToastTone.info,
-                    );
-                  },
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      GrassBagSecondaryGlassButton(
-                        label: mcp.status == 'probing' ? '…' : '探测',
-                        height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        tier: state.glassTier,
-                        insideGlass: true,
-                        enabled: mcp.status != 'probing',
-                        onTap: mcp.status == 'probing' ? null : () => ctrl.probeMcpServer(mcp.name),
-                      ),
-                      const SizedBox(width: 6),
-                      GrassBagSecondaryGlassButton(
-                        label: '重启',
-                        height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        tier: state.glassTier,
-                        insideGlass: true,
-                        enabled: mcp.status != 'probing',
-                        onTap: mcp.status == 'probing'
-                            ? null
-                            : () async {
-                                final ok = await showGrassBagConfirmDialog(
-                                  context,
-                                  title: '重启 MCP 服务「${mcp.name}」？',
-                                  message: '重启期间该服务暴露的工具将短暂不可用，完成后自动重连。',
-                                  confirmLabel: '确认重启',
-                                );
-                                if (ok) {
-                                  unawaited(ctrl.restartMcpServer(mcp.name));
-                                }
-                              },
-                      ),
-                    ],
-                  ),
-                ),
-            ],
-          ),
-          const SizedBox(height: 16),
-        ],
-        if (mcpNs != null)
-          SchemasteryForm(
-            key: ValueKey('${state.activeHostId}:${mcpNs.ns}'),
-            namespaceId: mcpNs.ns,
-            secretPaths: mcpNs.secrets,
-            schema: mcpNs.schema,
-            initialValues: mcpNs.value,
-            tier: state.glassTier,
-            readOnly: !mcpNs.writable || !state.isDshConnected,
-            readOnlyMessage: !state.isDshConnected
-                ? '当前主机未连接，恢复连接后即可修改保存。'
-                : null,
-            submitLabel: '保存 MCP 服务器配置',
-            insideGlass: false,
-            onSubmit: (vals) async {
-              final ops = computeSchemasteryMutationOps(
-                mcpNs.value,
-                vals,
-                secretPaths: mcpNs.secrets.toSet(),
-              );
-              if (ops.isEmpty) {
-                ctrl.showToast('配置未发生变化', tone: ToastTone.info);
-                return null;
-              }
-              return ctrl.mutateDshNamespace(mcpNs.ns, ops);
-            },
-          )
-        else
-          GrassBagEmptyStateCard(
-            icon: CupertinoIcons.antenna_radiowaves_left_right,
-            title: '当前主机未启用 MCP 管理插件',
-            subtitle: '在插件中心启用 mcp-manager 后即可在此添加 stdio / HTTP MCP 服务。',
-            actionLabel: '打开插件中心',
-            actionIcon: CupertinoIcons.square_stack_3d_up,
-            onAction: () => Navigator.of(context).push(
-              GrassBagPageRoute<void>(builder: (_) => const PluginsCenterPage()),
+              ],
             ),
-            tier: state.glassTier,
-          ),
-      ],
+            const SizedBox(height: 16),
+          ],
+          if (mcpNs != null)
+            SchemasteryForm(
+              key: ValueKey('${state.activeHostId}:${mcpNs.ns}'),
+              namespaceId: mcpNs.ns,
+              secretPaths: mcpNs.secrets,
+              schema: mcpNs.schema,
+              initialValues: mcpNs.value,
+              tier: state.glassTier,
+              readOnly: !mcpNs.writable || !state.isDshConnected,
+              readOnlyMessage: !state.isDshConnected
+                  ? '当前主机未连接，恢复连接后即可修改保存。'
+                  : null,
+              submitLabel: '保存 MCP 服务器配置',
+              insideGlass: false,
+              onDirtyChanged: (dirty) {
+                if (_formDirty != dirty && mounted) {
+                  setState(() => _formDirty = dirty);
+                }
+              },
+              onSubmit: (vals) async {
+                final ops = computeSchemasteryMutationOps(
+                  mcpNs.value,
+                  vals,
+                  secretPaths: mcpNs.secrets.toSet(),
+                );
+                if (ops.isEmpty) {
+                  ctrl.showToast('配置未发生变化', tone: ToastTone.info);
+                  return null;
+                }
+                return ctrl.mutateDshNamespace(mcpNs.ns, ops);
+              },
+            )
+          else
+            GrassBagEmptyStateCard(
+              icon: CupertinoIcons.antenna_radiowaves_left_right,
+              title: '当前主机未启用 MCP 管理插件',
+              subtitle: '在插件中心启用 mcp-manager 后即可在此添加 stdio / HTTP MCP 服务。',
+              actionLabel: '打开插件中心',
+              actionIcon: CupertinoIcons.square_stack_3d_up,
+              onAction: () => Navigator.of(context).push(
+                GrassBagPageRoute<void>(builder: (_) => const PluginsCenterPage()),
+              ),
+              tier: state.glassTier,
+            ),
+        ],
+      ),
     );
   }
 }

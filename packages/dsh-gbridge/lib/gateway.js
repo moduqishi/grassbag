@@ -5,6 +5,90 @@ import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
  * Thin, resilient zero-patch adapter around DSH's official Cordis services
  * (`ctx.typertGateway`, `ctx.typert`, `ctx.connection`).
  */
+const CODEC_META_CACHE = new WeakMap();
+
+/**
+ * Introspects either a JSON-Schema-annotated parameter codec (`codec.jsonSchema`) or a
+ * real `@deepseek-ai/dsh-typert-generator` strict Zod codec (`codec.create()`) once and
+ * caches the structural metadata (`{ isObject, fields: { [key]: { optional } } }`).
+ */
+export function inspectCodecObjectMeta(codec) {
+  if (!codec || typeof codec !== 'object') return null;
+  if (CODEC_META_CACHE.has(codec)) {
+    return CODEC_META_CACHE.get(codec);
+  }
+  let meta = null;
+  const js = codec.jsonSchema;
+  if (js && typeof js === 'object') {
+    const props = js.properties && typeof js.properties === 'object' ? js.properties : null;
+    const reqSet = new Set(Array.isArray(js.required) ? js.required : []);
+    const schemaType = js.type;
+    const isObj =
+      schemaType === 'object' ||
+      (Array.isArray(schemaType) && schemaType.includes('object')) ||
+      Boolean(props) ||
+      Boolean(js.anyOf) ||
+      Boolean(js.oneOf);
+    if (isObj) {
+      const fields = {};
+      if (props) {
+        for (const k of Object.keys(props)) {
+          fields[k] = { optional: reqSet.size > 0 ? !reqSet.has(k) : true };
+        }
+      }
+      meta = { isObject: true, fields };
+    }
+  } else if (typeof codec.create === 'function') {
+    try {
+      const zSchema = codec.create();
+      const rawShape =
+        typeof zSchema?.shape === 'function'
+          ? zSchema.shape()
+          : (zSchema?.shape ??
+              (typeof zSchema?._def?.shape === 'function'
+                ? zSchema._def.shape()
+                : zSchema?._def?.shape));
+      if (rawShape && typeof rawShape === 'object') {
+        const fields = {};
+        for (const [k, fieldSchema] of Object.entries(rawShape)) {
+          const optional =
+            typeof fieldSchema?.isOptional === 'function'
+              ? Boolean(fieldSchema.isOptional())
+              : fieldSchema?._def?.typeName === 'ZodOptional' ||
+                fieldSchema?._def?.type === 'optional';
+          fields[k] = { optional };
+        }
+        meta = { isObject: true, fields };
+      } else {
+        const defType = String(zSchema?._def?.typeName ?? zSchema?._def?.type ?? '');
+        if (/object|union|intersection|record/i.test(defType)) {
+          meta = { isObject: true, fields: {} };
+        }
+      }
+    } catch {
+      meta = null;
+    }
+  }
+  CODEC_META_CACHE.set(codec, meta);
+  return meta;
+}
+
+export function inspectEndpointParamMeta(gateway, endpoint, paramIndex = 0) {
+  try {
+    const desc = gateway?.typert?.local?.get?.(endpoint);
+    const param = desc?.parameters?.[paramIndex];
+    if (!param) return null;
+    return {
+      name: param.name,
+      wire: param.wire ?? param.name,
+      acceptsUndefined: Boolean(param.acceptsUndefined),
+      codecMeta: inspectCodecObjectMeta(param.codec),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export class GatewayAdapter {
   constructor(ctx) {
     this.ctx = ctx;
@@ -277,15 +361,20 @@ export class GatewayAdapter {
     const params = descriptor.parameters.map((p) => ({
       wire: p.wire ?? p.name,
       schema: p.codec?.jsonSchema,
+      meta: inspectCodecObjectMeta(p.codec),
     }));
     if (params.length === 0) return {};
     if (params.length === 1) {
       const only = params[0];
       if (Object.hasOwn(clean, only.wire)) return { [only.wire]: clean[only.wire] };
       const schemaType = only.schema?.type;
-      const isObj = schemaType === 'object' || (Array.isArray(schemaType) && schemaType.includes('object')) ||
-        Boolean(only.schema?.properties) || Boolean(only.schema?.anyOf) || Boolean(only.schema?.oneOf);
-      if (isObj || only.wire === 'request' || only.wire === '_request' || only.wire === 'input' || only.wire === 'patch') {
+      const isObj = Boolean(only.meta?.isObject) ||
+        schemaType === 'object' ||
+        (Array.isArray(schemaType) && schemaType.includes('object')) ||
+        Boolean(only.schema?.properties) ||
+        Boolean(only.schema?.anyOf) ||
+        Boolean(only.schema?.oneOf);
+      if (isObj || only.wire === 'request' || only.wire === '_request' || only.wire === 'input' || only.wire === 'patch' || only.wire === 'client') {
         return { [only.wire]: clean };
       }
       const keys = Object.keys(clean);
@@ -303,7 +392,7 @@ export class GatewayAdapter {
     const missing = params.filter((p) => !Object.hasOwn(out, p.wire));
     if (missing.length === 1 && Object.keys(extras).length > 0) {
       const m = missing[0];
-      if (m.schema?.type === 'object' || m.wire === 'options' || m.wire === 'request' || m.wire === '_request') {
+      if (m.meta?.isObject || m.schema?.type === 'object' || m.wire === 'options' || m.wire === 'request' || m.wire === '_request' || m.wire === 'client') {
         out[m.wire] = extras;
       }
     }

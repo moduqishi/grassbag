@@ -901,6 +901,14 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   }, { domain: 'files' });
 
   async function resolveWorkspaceScope(idParam, querySessionId, peer) {
+    if (ephemeralSessions) {
+      const ephemRec =
+        ephemeralSessions.resolveActiveSessionRecord?.(idParam) ||
+        (querySessionId ? ephemeralSessions.resolveActiveSessionRecord?.(querySessionId) : null);
+      if (ephemRec) {
+        return { sid: ephemRec.sessionId, dirPath: ephemRec.workDir };
+      }
+    }
     let sid = querySessionId || null;
     const requestedPath = idParam.startsWith('/') || idParam.startsWith('~') ? expandHomePath(idParam) : null;
     const requestedReal = requestedPath ? safeRealpath(requestedPath) : null;
@@ -1417,9 +1425,31 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     });
   }, { domain: 'terminal' });
 
+  const resolveTerminalOwningAgentId = async (termId, explicitAgentId, peer) => {
+    if (explicitAgentId) return String(explicitAgentId);
+    const cached = terminalSessionMap.get(termId);
+    if (cached) return cached;
+    const recent = await listRecentSessionIds(gateway, peer, 8, ephemeralSessions);
+    if (gateway.has('terminal/list') && recent.length > 0) {
+      for (const sid of recent) {
+        const listed = await gateway.call('terminal/list', { agentId: sid }, { peer }).catch(() => null);
+        const arr = Array.isArray(listed) ? listed : (Array.isArray(listed?.terminals) ? listed.terminals : []);
+        if (arr.some((t) => String(t?.id ?? t?.terminalId ?? '') === String(termId))) {
+          trackBounded(terminalSessionMap, String(termId), String(sid));
+          return String(sid);
+        }
+      }
+    }
+    return recent[0];
+  };
+
   router.patch('/terminals/:id', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req);
-    const agentId = body.agentId ?? body.sessionId ?? terminalSessionMap.get(params.id);
+    const agentId = await resolveTerminalOwningAgentId(
+      params.id,
+      body.agentId ?? body.sessionId,
+      peer,
+    );
     const results = {};
     if (typeof body.title === 'string') {
       results.rename = await gateway.call('terminal/rename', {
@@ -1440,6 +1470,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         results.resize = { ok: true, via: 'uplink', cols, rows };
       } else if (gateway.has('terminal/resize')) {
         results.resize = await gateway.call('terminal/resize', {
+          ...(agentId ? { agentId } : {}),
           id: params.id,
           terminalId: params.id,
           cols,
@@ -1453,11 +1484,11 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   }, { domain: 'terminal' });
 
   router.delete('/terminals/:id', async (_req, res, { params, searchParams, peer }) => {
-    let agentId = searchParams.get('agentId') || searchParams.get('sessionId') || terminalSessionMap.get(params.id);
-    if (!agentId) {
-      const recent = await listRecentSessionIds(gateway, peer, 1, ephemeralSessions);
-      agentId = recent[0];
-    }
+    const agentId = await resolveTerminalOwningAgentId(
+      params.id,
+      searchParams.get('agentId') || searchParams.get('sessionId'),
+      peer,
+    );
     const result = await gateway.call('terminal/close', {
       ...(agentId ? { agentId } : {}),
       id: params.id,

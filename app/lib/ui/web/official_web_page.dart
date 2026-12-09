@@ -86,6 +86,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
   int _loadSeq = 0;
   String _resolvedUrl = '';
   String? _loadError;
+  String? _lastBackStallUrl;
 
   void _showToolbarOverflowMenu(GrassBagGlassTier tier) {
     Rect? targetRect;
@@ -101,11 +102,28 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
         targetRect: targetRect,
         headerTitle: '网页选项',
         items: [
+          if (_resolvedUrl.isNotEmpty)
+            GrassBagContextMenuItem(
+              label: '复制当前网页地址',
+              subtitle: _displayUrl(_resolvedUrl),
+              icon: CupertinoIcons.doc_on_doc,
+              onTap: () {
+                Clipboard.setData(ClipboardData(text: _stripTokenParam(_resolvedUrl)));
+                ref.read(appProvider.notifier).showToast('已复制网页地址', tone: ToastTone.ok);
+              },
+            ),
+          if (_canGoForward && _webController != null)
+            GrassBagContextMenuItem(
+              label: '网页前进',
+              icon: CupertinoIcons.chevron_forward,
+              onTap: _goForward,
+            ),
           GrassBagContextMenuItem(
             label: _pureOriginal ? '纯净原版（已开启）' : '切换纯净原版',
             subtitle: _pureOriginal ? '当前零样式注入，轻点恢复移动端适配' : '关闭样式适配，原样展示网页',
             icon: _pureOriginal ? CupertinoIcons.sparkles : CupertinoIcons.wand_stars,
             selected: _pureOriginal,
+            dividerBefore: _resolvedUrl.isNotEmpty,
             onTap: _togglePureOriginal,
           ),
           GrassBagContextMenuItem(
@@ -648,8 +666,20 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
           final nav = Navigator.of(context);
           unawaited(() async {
             if (await _webController?.canGoBack() == true) {
+              final beforeUrl = await _webController?.currentUrl();
               await _webController?.goBack();
-              unawaited(_syncNavAvailability());
+              await _syncNavAvailability();
+              final afterUrl = await _webController?.currentUrl();
+              if (beforeUrl != null && afterUrl == beforeUrl) {
+                if (_lastBackStallUrl == beforeUrl && mounted) {
+                  setState(() => _canGoBack = false);
+                  nav.pop();
+                  return;
+                }
+                _lastBackStallUrl = beforeUrl;
+              } else {
+                _lastBackStallUrl = null;
+              }
             } else if (mounted) {
               setState(() => _canGoBack = false);
               nav.pop();
@@ -666,16 +696,54 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
               children: [
                 GrassBagUnifiedHeader(
                   title: widget.customTitle ?? '官方网页版',
-                  subtitle: widget.hostName ?? state.activeHost.name,
+                  subtitle: _displayUrl(_resolvedUrl).isNotEmpty
+                      ? '${widget.hostName ?? state.activeHost.name} · ${_displayUrl(_resolvedUrl)}'
+                      : (widget.hostName ?? state.activeHost.name),
                   tier: state.glassTier,
                   floating: false,
                   onBack: () => Navigator.of(context).pop(),
-                  trailing: GrassBagGlassCircleButton(
-                    icon: CupertinoIcons.refresh,
-                    tooltip: '刷新页面',
-                    tier: state.glassTier,
-                    useOwnLayer: false,
-                    onTap: _reload,
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_webController != null && _canGoBack) ...[
+                        GrassBagGlassCircleButton(
+                          icon: CupertinoIcons.arrow_uturn_left,
+                          tooltip: '网页后退',
+                          tier: state.glassTier,
+                          useOwnLayer: false,
+                          onTap: _goBack,
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      GrassBagGlassCircleButton(
+                        icon: CupertinoIcons.refresh,
+                        tooltip: '刷新页面',
+                        tier: state.glassTier,
+                        useOwnLayer: false,
+                        onTap: _reload,
+                      ),
+                      if (supportsWebIframeEmbed) ...[
+                        const SizedBox(width: 8),
+                        GrassBagGlassCircleButton(
+                          icon: CupertinoIcons.arrow_up_right_square,
+                          tooltip: '在浏览器新标签页打开',
+                          tier: state.glassTier,
+                          useOwnLayer: false,
+                          onTap: _openInExternalNewTab,
+                        ),
+                      ] else if (_webController != null) ...[
+                        const SizedBox(width: 8),
+                        GrassBagGlassCircleButton(
+                          key: _moreMenuKey,
+                          icon: CupertinoIcons.ellipsis,
+                          iconColor: (_pureOriginal || _desktopMode) ? t.primary : null,
+                          tooltip: '更多网页选项',
+                          tier: state.glassTier,
+                          useOwnLayer: false,
+                          onTap: () => _showToolbarOverflowMenu(state.glassTier),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
                 Expanded(
@@ -706,188 +774,6 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                           ),
                         child: Column(
                           children: [
-                            Container(
-                              height: 46,
-                              padding: const EdgeInsets.symmetric(horizontal: 8),
-                              decoration: BoxDecoration(
-                                color: t.isDark
-                                    ? Colors.white.withValues(alpha: 0.04)
-                                    : t.fill1.withValues(alpha: 0.72),
-                                border: Border(bottom: BorderSide(color: t.sep, width: 0.5)),
-                              ),
-                              child: Row(
-                                children: [
-                                  if (_webController != null) ...[
-                                    Tooltip(
-                                      message: '后退',
-                                      child: GrassBagSpringTap(
-                                        enabled: _canGoBack,
-                                        borderRadius: 999,
-                                        haptic: true,
-                                        onTap: _goBack,
-                                        child: SizedBox(
-                                          width: 36,
-                                          height: 40,
-                                          child: Center(
-                                            child: Icon(
-                                              CupertinoIcons.chevron_back,
-                                              size: 17,
-                                              color: _canGoBack
-                                                  ? t.text2
-                                                  : t.text3.withValues(alpha: 0.38),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    Tooltip(
-                                      message: '前进',
-                                      child: GrassBagSpringTap(
-                                        enabled: _canGoForward,
-                                        borderRadius: 999,
-                                        haptic: true,
-                                        onTap: _goForward,
-                                        child: SizedBox(
-                                          width: 36,
-                                          height: 40,
-                                          child: Center(
-                                            child: Icon(
-                                              CupertinoIcons.chevron_forward,
-                                              size: 17,
-                                              color: _canGoForward
-                                                  ? t.text2
-                                                  : t.text3.withValues(alpha: 0.38),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                  Expanded(
-                                    child: Tooltip(
-                                      message: '轻点复制当前地址',
-                                      child: GrassBagSpringTap(
-                                        enablePointerGlow: false,
-                                        haptic: true,
-                                        onTap: () {
-                                          if (_resolvedUrl.isEmpty) return;
-                                          Clipboard.setData(
-                                            ClipboardData(text: _stripTokenParam(_resolvedUrl)),
-                                          );
-                                          ref
-                                              .read(appProvider.notifier)
-                                              .showToast('已复制网页地址', tone: ToastTone.ok);
-                                        },
-                                        child: GrassBagFresnelGlassSurface(
-                                          isPill: true,
-                                          innerWell: true,
-                                          interactive: true,
-                                          height: 34,
-                                          padding: const EdgeInsets.symmetric(horizontal: 11),
-                                          child: Row(
-                                            children: [
-                                              Icon(
-                                                _resolvedUrl.contains('token=')
-                                                    ? CupertinoIcons.checkmark_shield
-                                                    : (_resolvedUrl.startsWith('https://')
-                                                        ? CupertinoIcons.lock_fill
-                                                        : CupertinoIcons.lock_open),
-                                                size: 12.5,
-                                                color: _resolvedUrl.startsWith('https://')
-                                                    ? t.ok
-                                                    : (_resolvedUrl.contains('token=')
-                                                        ? t.primary
-                                                        : t.text3),
-                                              ),
-                                              const SizedBox(width: 5),
-                                              Expanded(
-                                                child: Text(
-                                                  _displayUrl(_resolvedUrl),
-                                                  maxLines: 1,
-                                                  overflow: TextOverflow.ellipsis,
-                                                  style: TextStyle(
-                                                    fontFamily: 'monospace',
-                                                    fontSize: 11.5,
-                                                    color: t.text2,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 6),
-                                  if (supportsWebIframeEmbed)
-                                    Tooltip(
-                                      message: '在浏览器新标签页打开',
-                                      child: GrassBagSpringTap(
-                                        onTap: _openInExternalNewTab,
-                                        pressedScale: 0.94,
-                                        enablePointerGlow: false,
-                                        haptic: true,
-                                        child: GrassBagFresnelGlassSurface(
-                                          isPill: true,
-                                          innerWell: true,
-                                          interactive: true,
-                                          height: 34,
-                                          tintColor: t.primarySoft,
-                                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Icon(
-                                                CupertinoIcons.arrow_up_right_square,
-                                                size: 12.5,
-                                                color: t.primary,
-                                              ),
-                                              const SizedBox(width: 4),
-                                              Text(
-                                                '新标签打开',
-                                                style: TextStyle(
-                                                  fontSize: 11.5,
-                                                  fontWeight: FontWeight.w600,
-                                                  color: t.primary,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    )
-                                  else if (_webController != null)
-                                    Tooltip(
-                                      message: '更多网页选项',
-                                      child: GrassBagSpringTap(
-                                        key: _moreMenuKey,
-                                        onTap: () => _showToolbarOverflowMenu(state.glassTier),
-                                        pressedScale: 0.90,
-                                        enablePointerGlow: false,
-                                        haptic: true,
-                                        child: GrassBagFresnelGlassSurface(
-                                          isCircle: true,
-                                          innerWell: true,
-                                          interactive: true,
-                                          tintColor: (_pureOriginal || _desktopMode)
-                                              ? t.primarySoft
-                                              : null,
-                                          width: 34,
-                                          height: 34,
-                                          alignment: Alignment.center,
-                                          child: Icon(
-                                            CupertinoIcons.ellipsis_circle,
-                                            size: 17,
-                                            color: (_pureOriginal || _desktopMode)
-                                                ? t.primary
-                                                : t.text2,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ),
                             Expanded(
                               child: Stack(
                                 children: [
@@ -986,7 +872,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                 ),
               ],
             ),
-            GrassBagToastOverlay(bottomOffset: 28 + MediaQuery.viewPaddingOf(context).bottom),
+            const GrassBagToastOverlay(bottomOffset: 28),
           ],
         ),
       ),

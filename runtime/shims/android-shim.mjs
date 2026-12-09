@@ -313,6 +313,11 @@ function resetUndiciGlobalDispatcher(proxyInfo = null) {
         delete process.env.HTTPS_PROXY;
         delete process.env.http_proxy;
         delete process.env.https_proxy;
+        delete process.env.NO_PROXY;
+        delete process.env.no_proxy;
+        if (globalThis[UNDICI_DISPATCHER_V7_SYM]?.constructor?.name !== 'EnvHttpProxyAgent') {
+          delete process.env.NODE_USE_ENV_PROXY;
+        }
       }
     }
 
@@ -936,9 +941,35 @@ if (isMainThread && (process.env.GBRIDGE_ZOD_DEDUPE !== '0' || isDshBoot)) {
     }
 
     if (typeof registerHooksFn === 'function' && bootSlotReal) {
+      const rootZodPkgPath = pathJoin(bootSlotReal, 'node_modules/zod/package.json');
       const hasRootZod =
         process.env.GBRIDGE_ZOD_DEDUPE !== '0' &&
-        origExists0.call(fs, pathJoin(bootSlotReal, 'node_modules/zod/package.json'));
+        origExists0.call(fs, rootZodPkgPath);
+      let rootZodMajor = '4';
+      if (hasRootZod) {
+        try {
+          const rootZodVer = String(JSON.parse(fs.readFileSync(rootZodPkgPath, 'utf8'))?.version || '');
+          const m = rootZodVer.split('.')[0];
+          if (m) rootZodMajor = m;
+        } catch {}
+      }
+      const nestedZodMajorCache = new Map();
+      const readNestedZodMajor = (resolvedUrl) => {
+        try {
+          const fp = fileURLToPath(resolvedUrl);
+          const marker = `${pathJoin('node_modules', 'zod')}`;
+          const idx = fp.lastIndexOf(marker);
+          if (idx < 0) return rootZodMajor;
+          const zodDir = fp.slice(0, idx + marker.length);
+          if (nestedZodMajorCache.has(zodDir)) return nestedZodMajorCache.get(zodDir);
+          const pkgJson = JSON.parse(fs.readFileSync(pathJoin(zodDir, 'package.json'), 'utf8'));
+          const major = String(pkgJson?.version || '').split('.')[0] || rootZodMajor;
+          nestedZodMajorCache.set(zodDir, major);
+          return major;
+        } catch {
+          return rootZodMajor;
+        }
+      };
       const rootAnchorUrl = pathToFileURL(pathJoin(bootSlotReal, 'package.json')).href;
       const rootUrlPrefix = pathToFileURL(bootSlotReal).href.replace(/\/?$/, '/');
       const slotsUrlPrefix = 'file:///opt/dsh-slots/';
@@ -958,11 +989,26 @@ if (isMainThread && (process.env.GBRIDGE_ZOD_DEDUPE !== '0' || isDshBoot)) {
                 return { url: hit[0], format: hit[1] || undefined, shortCircuit: true };
               }
             }
-            let nextCtx = context;
+            let res;
             if (hasRootZod && inSlotParent && (specifier === 'zod' || specifier.startsWith('zod/'))) {
-              nextCtx = { ...context, parentURL: rootAnchorUrl };
+              if (parent.includes('/node_modules/@deepseek-ai/')) {
+                res = nextResolve(specifier, { ...context, parentURL: rootAnchorUrl });
+              } else {
+                // Third-party plugin: preserve private `zod` ONLY if it bundles a different major version (e.g. zod@3.x);
+                // otherwise deduplicate same-major zod or supply root zod when nested zod is absent.
+                let natural = null;
+                try {
+                  natural = nextResolve(specifier, context);
+                } catch {}
+                if (natural?.url && readNestedZodMajor(natural.url) !== rootZodMajor) {
+                  res = natural;
+                } else {
+                  res = nextResolve(specifier, { ...context, parentURL: rootAnchorUrl });
+                }
+              }
+            } else {
+              res = nextResolve(specifier, context);
             }
-            const res = nextResolve(specifier, nextCtx);
             if (
               bootSnapshotActive &&
               recResolves &&

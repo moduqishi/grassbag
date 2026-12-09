@@ -42,7 +42,7 @@ class ParsedRemoteHostInput {
 }
 
 final RegExp _httpUrlInTextRe = RegExp(
-  r'https?://[^\s<>"\x27`(){}，。；：！？（）【】《》「」『』、\u200B-\u200D\uFEFF]+',
+  r'(?:https?|wss?)://[^\s<>"\x27`(){}，。；：！？（）【】《》「」『』、\u200B-\u200D\uFEFF]+',
   caseSensitive: false,
 );
 
@@ -198,6 +198,14 @@ ParsedRemoteHostInput? parseRemoteHostInput(
 
   // 2) Add scheme if omitted: private/IP/localhost/explicit-port -> http://, public domain -> https://.
   var withScheme = candidate;
+  var wasWsScheme = false;
+  if (RegExp(r'^ws://', caseSensitive: false).hasMatch(withScheme)) {
+    withScheme = 'http://${withScheme.substring(5)}';
+    wasWsScheme = true;
+  } else if (RegExp(r'^wss://', caseSensitive: false).hasMatch(withScheme)) {
+    withScheme = 'https://${withScheme.substring(6)}';
+    wasWsScheme = true;
+  }
   var autoPorted = false;
   if (!RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(withScheme)) {
     final hostPart = withScheme.split('/').first.split('?').first;
@@ -208,7 +216,7 @@ ParsedRemoteHostInput? parseRemoteHostInput(
         : hostPart;
     final hasPort = _hasExplicitPort(authorityHost);
     final bareHost = _extractHostOnly(authorityHost);
-    final isLocalOrIp = _isLocalOrIpHost(bareHost);
+    final isLocalOrIp = _isLocalOrIpHost(bareHost, allowSingleLabelLanHost: !strictQr);
     final scheme = (isLocalOrIp || hasPort) ? 'http' : 'https';
     final isBareIpv6 = !authorityHost.startsWith('[') &&
         authorityHost.indexOf(':') != authorityHost.lastIndexOf(':');
@@ -234,7 +242,9 @@ ParsedRemoteHostInput? parseRemoteHostInput(
   final hadExplicitPort = parsed.hasPort;
   // 3) Auto-append default DSH port `:3080` when user types a bare IP / localhost without a port
   //    (e.g., `192.168.1.8` or `http://100.64.0.5`), because stock `dsh web` defaults to `:3080`.
-  if (!parsed.hasPort && _isLocalOrIpHost(parsed.host) && parsed.scheme == 'http') {
+  if (!parsed.hasPort &&
+      _isLocalOrIpHost(parsed.host, allowSingleLabelLanHost: !strictQr) &&
+      parsed.scheme == 'http') {
     parsed = parsed.replace(port: defaultDshPort);
     autoPorted = true;
   }
@@ -276,6 +286,8 @@ ParsedRemoteHostInput? parseRemoteHostInput(
     ..remove('pairCode');
   var cleanPath = parsed.path == '/' ? '' : parsed.path.replaceFirst(RegExp(r'/+$'), '');
   if (cleanPath == '/connect' ||
+      cleanPath == r'/$ws' ||
+      (wasWsScheme && cleanPath == '/ws') ||
       cleanPath == '/gbridge/ui' ||
       cleanPath == '/gbridge/v1' ||
       cleanPath.startsWith('/gbridge/v1/') ||
@@ -363,13 +375,18 @@ String _extractHostOnly(String authority) {
   return authority;
 }
 
-bool _isLocalOrIpHost(String host) {
+bool _isLocalOrIpHost(String host, {bool allowSingleLabelLanHost = false}) {
   final h = host.toLowerCase();
   if (h == 'localhost' || h == '::1' || h.endsWith('.local') || h.endsWith('.lan')) {
     return true;
   }
   if (_ipv4HostRe.hasMatch(h)) return true;
   if (h.contains(':')) return true; // IPv6 literal
+  if (allowSingleLabelLanHost &&
+      !h.contains('.') &&
+      RegExp(r'^[a-z0-9][a-z0-9_-]{1,62}$').hasMatch(h)) {
+    return true;
+  }
   return false;
 }
 

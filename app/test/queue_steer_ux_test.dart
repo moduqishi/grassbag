@@ -89,15 +89,19 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 250));
 
-    // Queue tray header & items
+    // Floating Liquid Glass Queue Deck header & items
+    expect(find.byKey(const ValueKey('composer-queue-deck')), findsOneWidget);
     expect(find.text('插话 1 · 排队 2'), findsOneWidget);
+    expect(find.text('全撤回'), findsOneWidget);
     expect(find.text('清空'), findsOneWidget);
     expect(find.text('立即插话这一句'), findsOneWidget);
     expect(find.text('第一条排队消息'), findsOneWidget);
     expect(find.text('#1'), findsOneWidget);
     expect(find.text('#2'), findsOneWidget);
-    expect(find.text('改插话'), findsNWidgets(2));
-    expect(find.byIcon(CupertinoIcons.arrow_down_left), findsNWidgets(3));
+    expect(find.byKey(const ValueKey('queue-mode-st-1')), findsOneWidget);
+    expect(find.byKey(const ValueKey('queue-mode-q-1')), findsOneWidget);
+    expect(find.byKey(const ValueKey('queue-mode-q-2')), findsOneWidget);
+    expect(find.byIcon(CupertinoIcons.arrow_uturn_left), findsNWidgets(3));
 
     // Tap mode pill to open streaming send deck & switch default mode without sending!
     await tester.tap(find.text('排队').first);
@@ -123,6 +127,8 @@ void main() {
       appCtrl.getComposerDraftForScope(appCtrl.state.activeHostId, 's-live'),
       contains('第一条排队消息'),
     );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 6));
   });
 
   testWidgets('TurnView displays 插话引导 badge exclusively on steered turns', (tester) async {

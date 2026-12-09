@@ -6,3 +6,4 @@
 -keep class dev.grassbag.grassbag.SafetyGate { *; }
 -keep class dev.grassbag.grassbag.RuntimeController { *; }
 -keep class dev.grassbag.grassbag.PhoneControlDaemon { *; }
+-keep class dev.grassbag.grassbag.GrassBagNotificationActionReceiver { *; }

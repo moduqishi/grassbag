@@ -49,6 +49,23 @@ void main() {
       expect(wirelessSnap.privilegeReady, isTrue);
       expect(wirelessSnap.activeChannelShortLabel, '本机无线 ADB');
       expect(wirelessSnap.activeChannelDetailLabel, '无线 ADB (127.0.0.1:41288)');
+
+      final unhealthySdk37Snap = NativeAdbPrivilegeStatus.fromMap(const {
+        'sdkInt': 37,
+        'shizukuInstalled': true,
+        'shizukuRunning': true,
+        'shizukuAuthorized': true,
+        'shizukuHealthy': false,
+        'shizukuShellHealthy': false,
+        'adbConnected': false,
+        'privilegeReady': false,
+        'activeChannel': 'none',
+        'lastError': 'Shizuku 服务进程无响应',
+      });
+      expect(unhealthySdk37Snap.shizukuUnhealthy, isTrue);
+      expect(unhealthySdk37Snap.privilegeReady, isFalse);
+      expect(unhealthySdk37Snap.sdk37ShizukuAppListBug, isTrue);
+      expect(unhealthySdk37Snap.activeChannelDetailLabel, 'Shizuku (服务无响应)');
     });
   });
 
@@ -321,6 +338,112 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('sheet-adb-grant-all')));
         await tester.pumpAndSettle();
 
+        expect(find.text('已开启 6 / 6 项系统权限'), findsOneWidget);
+        await tester.pump(const Duration(seconds: 3));
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
+
+    testWidgets(
+      'Frozen Shizuku on Android 17 (SDK 37) shows unhealthy warning, SDK 37 app-list note, and supports offline WRITE_SECURE_SETTINGS self-heal',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+
+        var a11yEnabled = false;
+        var selfHealCalls = 0;
+
+        Map<String, Object?> buildPermsMap() => {
+              'accessibilityEnabled': a11yEnabled,
+              'accessibilitySettingEnabled': true,
+              'accessibilitySystemBound': a11yEnabled,
+              'overlayGranted': true,
+              'allFilesGranted': true,
+              'batteryOptIgnored': true,
+              'backgroundRestricted': false,
+              'engineServiceActive': true,
+              'notificationsGranted': true,
+              'microphoneGranted': true,
+              'shizukuInstalled': true,
+              'shizukuRunning': true,
+              'shizukuAuthorized': true,
+              'shizukuHealthy': false,
+              'writeSecureSettingsGranted': true,
+              'adbPrivilegeReady': false,
+              'activePrivilegeChannel': 'none',
+              'sdkInt': 37,
+            };
+
+        Map<String, Object?> buildAdbMap() => {
+              'sdkInt': 37,
+              'wirelessPairingSupported': true,
+              'developerOptionsEnabled': true,
+              'containerExtracted': true,
+              'containerAdbReady': true,
+              'hasSavedKeypair': true,
+              'writeSecureSettingsGranted': true,
+              'sdk37ShizukuAppListBug': true,
+              'shizukuInstalled': true,
+              'shizukuRunning': true,
+              'shizukuAuthorized': true,
+              'shizukuHealthy': false,
+              'shizukuShellHealthy': false,
+              'shizukuUid': 2000,
+              'shizukuPrivilegeMode': 'shell',
+              'adbConnected': false,
+              'privilegeReady': false,
+              'activeChannel': 'none',
+              'lastError': 'Shizuku 服务进程无响应（OriginOS 后台冻结）',
+            };
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(nativeChannel, (call) async {
+          switch (call.method) {
+            case 'permissions.status':
+              return buildPermsMap();
+            case 'safety.status':
+              return <String, Object?>{'policy': 'ask', 'audit': const <Object?>[]};
+            case 'adb.status':
+              return buildAdbMap();
+            case 'permissions.grantAllViaAdb':
+              selfHealCalls++;
+              a11yEnabled = true;
+              return <String, Object?>{
+                'ok': true,
+                'channel': 'secure_settings',
+                'channelLabel': '本机持久化安全设置权限',
+                'permissions': buildPermsMap(),
+                'status': buildAdbMap(),
+              };
+            default:
+              return null;
+          }
+        });
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.dark).toMaterialTheme(),
+              home: const Scaffold(
+                body: SingleChildScrollView(child: PermissionsCenterView()),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('banner-shizuku-unhealthy')), findsOneWidget);
+        expect(find.text('响应异常'), findsOneWidget);
+        expect(find.textContaining('Android 17 (SDK 37) 变更了系统 IPackageManager 接口'), findsOneWidget);
+        expect(find.text('一键自动修复无障碍（免连 ADB）'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('perm-cta-adb-grant-all')));
+        await tester.pumpAndSettle();
+
+        expect(selfHealCalls, 1);
         expect(find.text('已开启 6 / 6 项系统权限'), findsOneWidget);
         await tester.pump(const Duration(seconds: 3));
         debugDefaultTargetPlatformOverride = null;

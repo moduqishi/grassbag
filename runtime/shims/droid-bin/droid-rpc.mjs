@@ -18,9 +18,10 @@ if (!socketPath || !token) {
 const STDIN_ACTIONS = new Set(['clip', 'notify', 'share', 'tts', 'adb_exec']);
 const MAX_STDIN_BYTES = 512 * 1024;
 const STDIN_IDLE_TIMEOUT_MS = 250;
+const LONG_RPC_ACTIONS = new Set(['adb_exec', 'adb_grant_all', 'adb_pair', 'adb_connect']);
 const RPC_TIMEOUT_MS = Math.max(
   2_000,
-  Number.parseInt(process.env.DROID_RPC_TIMEOUT_MS || '', 10) || (action === 'adb_exec' ? 60_000 : 10_000),
+  Number.parseInt(process.env.DROID_RPC_TIMEOUT_MS || '', 10) || (LONG_RPC_ACTIONS.has(action) ? 60_000 : 10_000),
 );
 
 function readStdinIfPiped(shouldRead) {

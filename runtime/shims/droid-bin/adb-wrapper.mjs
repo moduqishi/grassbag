@@ -131,8 +131,16 @@ ensureAndroidKeyDir(env);
 const realAdb = resolveRealAdb();
 const { serial, subcommand, subArgs } = parseAdbGlobalArgs(rawArgs);
 
+function isShizukuBridgeReady(st) {
+  return (
+    st?.shizukuAuthorized === true &&
+    st?.shizukuHealthy !== false &&
+    st?.shizukuShellHealthy !== false
+  );
+}
+
 async function queryShizukuBridgeStatus() {
-  const res = await callDroidBridge('adb_status', [], 1800);
+  const res = await callDroidBridge('adb_status', [], 3800);
   if (!res || res.statusCode < 200 || res.statusCode >= 300 || res.body?.ok === false) {
     return null;
   }
@@ -163,7 +171,7 @@ if (subcommand === 'devices' && (!serial || serial === 'shizuku-local')) {
     process.exit(realCode);
   }
   const st = await queryShizukuBridgeStatus();
-  if (st?.shizukuAuthorized === true) {
+  if (isShizukuBridgeReady(st)) {
     const longFmt = subArgs.includes('-l');
     const header = realOut.trim().length > 0 ? realOut.replace(/\s+$/, '') : 'List of devices attached';
     const line = longFmt
@@ -192,7 +200,7 @@ if (
   }
   if (!hasReal) {
     const st = await queryShizukuBridgeStatus();
-    if (st?.shizukuAuthorized === true) {
+    if (isShizukuBridgeReady(st)) {
       if (subcommand === 'get-state') {
         process.stdout.write('device\n');
         process.exit(0);
@@ -219,6 +227,12 @@ if (
           process.exit(code);
         }
       }
+    } else if (st?.shizukuAuthorized === true) {
+      const diag =
+        st.lastError ||
+        'Shizuku 已授权但服务进程无响应（可能被系统后台冻结），请重启 Shizuku 服务或改用无线调试直接配对 (droid-adb pair <port> <code>)';
+      console.error(`adb: ${diag}`);
+      process.exit(1);
     }
   }
 }

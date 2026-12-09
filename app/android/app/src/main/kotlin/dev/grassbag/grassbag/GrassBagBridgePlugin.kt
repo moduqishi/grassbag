@@ -1907,7 +1907,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             .also { cachedShizukuInstalled = it }
         val shizukuRunning = AdbPrivilegeController.isShizukuRunning()
         val shizukuAuthorized = AdbPrivilegeController.isShizukuAuthorized()
+        val shizukuHealthy = shizukuAuthorized && AdbPrivilegeController.isShizukuHealthy(forceProbe = false)
         val shizukuUid = if (shizukuAuthorized) AdbPrivilegeController.getShizukuUid() else -1
+        val writeSecureSettingsGranted = AdbPrivilegeController.hasWriteSecureSettingsPermission(ctx)
         val activePrivChannel = AdbPrivilegeController.activePrivilegeChannel()
         return mapOf(
             "accessibilityEnabled" to a11yRunning,
@@ -1923,7 +1925,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "shizukuInstalled" to shizukuInstalled,
             "shizukuRunning" to shizukuRunning,
             "shizukuAuthorized" to shizukuAuthorized,
+            "shizukuHealthy" to shizukuHealthy,
             "shizukuUid" to shizukuUid,
+            "writeSecureSettingsGranted" to writeSecureSettingsGranted,
             "adbPrivilegeReady" to (activePrivChannel != "none"),
             "activePrivilegeChannel" to activePrivChannel,
             "sdkInt" to Build.VERSION.SDK_INT

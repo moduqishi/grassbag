@@ -313,12 +313,62 @@ class DroidBridgeDaemon(
             }
             "adb_status" -> {
                 AdbPrivilegeController.init(context.applicationContext)
-                val st = AdbPrivilegeController.getStatusSync()
+                val force = args.any { it == "--probe" || it == "--force" || it == "probe" }
+                val st = AdbPrivilegeController.getStatusSync(forceProbeAdb = force, forceProbeShizuku = force)
                 val json = JSONObject()
                 for ((k, v) in st) {
                     json.put(k, v ?: JSONObject.NULL)
                 }
                 json.put("ok", true)
+                json.put("output", json.toString(2))
+                json
+            }
+            "adb_grant_all" -> {
+                AdbPrivilegeController.init(context.applicationContext)
+                val res = AdbPrivilegeController.grantAllPermissionsSync()
+                val json = JSONObject()
+                for ((k, v) in res) {
+                    when (v) {
+                        is Map<*, *> -> {
+                            val sub = JSONObject()
+                            for ((sk, sv) in v) {
+                                sub.put(sk.toString(), sv ?: JSONObject.NULL)
+                            }
+                            json.put(k, sub)
+                        }
+                        else -> json.put(k, v ?: JSONObject.NULL)
+                    }
+                }
+                val ok = res["ok"] == true
+                if (!ok) json.put("exitCode", 1)
+                json.put("output", json.toString(2))
+                json
+            }
+            "adb_pair" -> {
+                AdbPrivilegeController.init(context.applicationContext)
+                val rawInput = args.joinToString(" ").trim().ifEmpty { stdin.trim() }
+                val res = AdbPrivilegeController.pairWirelessAdbSync(rawCodeInput = rawInput)
+                val json = JSONObject()
+                for ((k, v) in res) {
+                    if (v !is Map<*, *>) json.put(k, v ?: JSONObject.NULL)
+                }
+                val ok = res["ok"] == true
+                if (!ok) json.put("exitCode", 1)
+                json.put("output", json.toString(2))
+                json
+            }
+            "adb_connect" -> {
+                AdbPrivilegeController.init(context.applicationContext)
+                val target = args.firstOrNull()?.trim().orEmpty()
+                val host = if (target.contains(':')) target.substringBeforeLast(':').takeIf { it.isNotEmpty() } else null
+                val port = (if (target.contains(':')) target.substringAfterLast(':') else target).toIntOrNull()
+                val res = AdbPrivilegeController.connectWirelessAdbSync(explicitHost = host, explicitPort = port)
+                val json = JSONObject()
+                for ((k, v) in res) {
+                    if (v !is Map<*, *>) json.put(k, v ?: JSONObject.NULL)
+                }
+                val ok = res["ok"] == true
+                if (!ok) json.put("exitCode", 1)
                 json.put("output", json.toString(2))
                 json
             }

@@ -882,6 +882,10 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
     final batteryReady = perms.batteryOptIgnored && !perms.backgroundRestricted;
     final coreReady = perms.accessibilityEnabled && batteryReady && !needsRetoggle;
     final adbReady = adb.privilegeReady || perms.adbPrivilegeReady;
+    final writeSecureReady =
+        adb.writeSecureSettingsGranted || perms.writeSecureSettingsGranted;
+    final canOfflineSelfHealA11y =
+        !adbReady && writeSecureReady && (!perms.accessibilityEnabled || needsRetoggle);
     final anyPermMissing = grantedCount < 6 || needsRetoggle || !batteryReady;
 
     return Column(
@@ -921,12 +925,14 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                         const SizedBox(height: 3),
                         Text(
                           needsRetoggle
-                              ? (adbReady
+                              ? ((adbReady || writeSecureReady)
                                   ? '检测到无障碍服务未绑定，可点击下方通过 ${adb.activeChannelShortLabel} 一键自动修复'
                                   : '检测到无障碍开关已开但系统未绑定服务，请点击下方修复')
                               : (adbReady && anyPermMissing
                                   ? '${adb.activeChannelDetailLabel} 已就绪 · 点击下方免进设置一键开放全部权限'
-                                  : '集中管理操控手机、后台保活、文件挂载与语音所需权限'),
+                                  : (canOfflineSelfHealA11y
+                                      ? '已持有本机持久化安全权限 · 免连 ADB 即可一键开启无障碍'
+                                      : '集中管理操控手机、后台保活、文件挂载与语音所需权限')),
                           style: TextStyle(
                             fontSize: 12,
                             height: 1.35,
@@ -959,14 +965,18 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                   padding: const EdgeInsets.only(top: 12),
                   child: AnimatedSwitcher(
                     duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-                    child: (adbReady && anyPermMissing)
+                    child: ((adbReady && anyPermMissing) || canOfflineSelfHealA11y)
                         ? GrassBagPrimaryGlassButton(
                             key: const ValueKey('perm-cta-adb-grant-all'),
                             label: adb.grantAllBusy
                                 ? '正在通过 ${adb.activeChannelShortLabel} 一键开放…'
-                                : (needsRetoggle
-                                    ? '一键修复无障碍并开放全部权限（${adb.activeChannelShortLabel}）'
-                                    : '一键开放全部系统权限（通过 ${adb.activeChannelShortLabel}）'),
+                                : (canOfflineSelfHealA11y
+                                    ? (needsRetoggle
+                                        ? '一键自动修复无障碍（免连 ADB）'
+                                        : '一键开启无障碍（本机安全权限）')
+                                    : (needsRetoggle
+                                        ? '一键修复无障碍并开放全部权限（${adb.activeChannelShortLabel}）'
+                                        : '一键开放全部系统权限（通过 ${adb.activeChannelShortLabel}）')),
                             icon: CupertinoIcons.bolt_fill,
                             height: 40,
                             tier: tier,
@@ -1035,7 +1045,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  if (adbReady)
+                  if (adbReady || writeSecureReady)
                     GrassBagPrimaryGlassButton(
                       label: adb.grantAllBusy ? '正在自动修复…' : '通过 ${adb.activeChannelShortLabel} 一键修复',
                       icon: CupertinoIcons.bolt_fill,
@@ -1082,46 +1092,112 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
 
         const SizedBox(height: 16),
 
-        // 2b. Shizuku + Direct Wireless ADB Pairing + 1-Tap Grant All Permissions Section
+        // 2b. Live Warning Banner when Shizuku is authorized in memory/client but frozen/unresponsive!
+        GrassBagSmoothDisclosure(
+          expanded: adb.shizukuUnhealthy && !adb.adbConnected,
+          duration: const Duration(milliseconds: 220),
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: GrassBagStatusBanner(
+              key: const ValueKey('banner-shizuku-unhealthy'),
+              tone: GrassBagBannerTone.warn,
+              title: '检测到 Shizuku 服务进程无响应（已自动拦截假在线）',
+              message: adb.lastError ??
+                  'Shizuku 处于已授权状态，但底层 Binder / Shell 未响应（OriginOS / Android 17 后台冻结常见现象）。请打开 Shizuku 先「停止」再「启动」，或直接改用下方更稳定的「无线调试直接配对」。',
+              padding: const EdgeInsets.all(14),
+              borderRadius: 20,
+              action: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  GrassBagPrimaryGlassButton(
+                    key: const ValueKey('btn-switch-wireless-from-unhealthy'),
+                    label: '改用无线调试直连（推荐）',
+                    icon: CupertinoIcons.wifi,
+                    height: 34,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    tier: tier,
+                    insideGlass: true,
+                    onTap: () => showWirelessAdbPairingSheet(context, tier),
+                  ),
+                  GrassBagSecondaryGlassButton(
+                    label: '打开 Shizuku 重启',
+                    icon: CupertinoIcons.arrow_up_right_square,
+                    height: 34,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    tier: tier,
+                    insideGlass: true,
+                    onTap: () => native.openPermissionSettings('shizuku'),
+                  ),
+                  GrassBagSecondaryGlassButton(
+                    key: const ValueKey('btn-reprobe-shizuku'),
+                    label: '重新自检',
+                    icon: CupertinoIcons.arrow_2_circlepath,
+                    height: 34,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    tier: tier,
+                    insideGlass: true,
+                    accentForeground: true,
+                    onTap: () => unawaited(ctrl.authorizeViaShizuku()),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+
+        // 2c. Shizuku + Direct Wireless ADB Pairing + 1-Tap Grant All Permissions Section
         GrassBagGroupedSection(
           header: 'ADB 免设置授权与一键开放权限',
-          footer: 'ADB 工具链已预装在容器内并随更新自动发放。通过 Shizuku 授权或本机无线调试直接配对后，既可在容器与智能体中使用 adb 功能，也能免去逐个进系统设置的繁琐，一键自动开放全部权限。',
+          footer: adb.sdk37ShizukuAppListBug
+              ? 'ADB 工具链已预装在容器内。注：Android 17 (SDK 37) 变更了系统 IPackageManager 接口，会导致官方 Shizuku (≤13.6.0) 内的「已授权应用」列表显示为空（属 Shizuku 已知兼容问题，不影响 GrassBag 底层 Binder / Rish 直连）；若 Shizuku 后台易被系统冻结，推荐直接使用「无线调试直接配对」。'
+              : 'ADB 工具链已预装在容器内并随更新自动发放。通过 Shizuku 授权或本机无线调试直接配对后，既可在容器与智能体中使用 adb 功能，也能免去逐个进系统设置的繁琐，一键自动开放全部权限。',
           dividerIndent: 58,
           children: [
             GrassBagListTile(
               key: const ValueKey('tile-shizuku-auth'),
               leading: GrassBagSquircleIcon(
                 icon: CupertinoIcons.bolt_fill,
-                color: adb.shizukuAuthorized
-                    ? t.ok
-                    : (adb.shizukuRunning ? t.primary : t.text2),
+                color: adb.shizukuUnhealthy
+                    ? t.warn
+                    : (adb.shizukuReady
+                        ? t.ok
+                        : (adb.shizukuRunning ? t.primary : t.text2)),
                 size: 34,
                 iconSize: 16,
-                filled: adb.shizukuAuthorized,
+                filled: adb.shizukuReady || adb.shizukuUnhealthy,
               ),
               title: const Text('Shizuku 快捷授权'),
               subtitle: Text(
-                adb.shizukuAuthorized
-                    ? '已通过 Shizuku 授权 (${adb.shizukuUid == 0 ? 'Root UID 0' : 'ADB Shell UID 2000'}) · 容器 adb 已打通'
-                    : (adb.shizukuRunning
-                        ? '检测到 Shizuku 正在运行 · 点击弹窗一键授予 ADB 权限'
-                        : (adb.shizukuInstalled || perms.shizukuInstalled
-                            ? '已安装 Shizuku 但服务未启动 · 点击打开 Shizuku 启动服务'
-                            : '未安装 Shizuku · 已安装用户可直接授权，免配对使用 ADB')),
+                adb.shizukuUnhealthy
+                    ? 'Shizuku 已授权但服务进程无响应（后台被冻结）· 点此重测或改用无线调试直连'
+                    : (adb.shizukuReady
+                        ? '已通过 Shizuku 授权 (${adb.shizukuUid == 0 ? 'Root UID 0' : 'ADB Shell UID 2000'}) · Binder 直连与容器 adb 自检正常'
+                        : (adb.shizukuRunning
+                            ? '检测到 Shizuku 正在运行 · 点击弹窗一键授予 ADB 权限'
+                            : (adb.shizukuInstalled || perms.shizukuInstalled
+                                ? '已安装 Shizuku 但服务未启动 · 点击打开 Shizuku 启动服务'
+                                : '未安装 Shizuku · 已安装用户可直接授权，免配对使用 ADB'))),
               ),
               trailing: _PermBadge(
-                label: adb.shizukuAuthorized
-                    ? '已授权'
-                    : (adb.shizukuRunning
-                        ? '一键授权'
-                        : ((adb.shizukuInstalled || perms.shizukuInstalled) ? '去启动' : '了解')),
-                bg: adb.shizukuAuthorized
-                    ? t.okSoft
-                    : (adb.shizukuRunning ? t.primarySoft : t.fill1),
-                fg: adb.shizukuAuthorized
-                    ? t.ok
-                    : (adb.shizukuRunning ? t.primary : t.text2),
-                actionable: !adb.shizukuAuthorized,
+                label: adb.shizukuUnhealthy
+                    ? '响应异常'
+                    : (adb.shizukuReady
+                        ? '已就绪'
+                        : (adb.shizukuRunning
+                            ? '一键授权'
+                            : ((adb.shizukuInstalled || perms.shizukuInstalled) ? '去启动' : '了解'))),
+                bg: adb.shizukuUnhealthy
+                    ? t.warnSoft
+                    : (adb.shizukuReady
+                        ? t.okSoft
+                        : (adb.shizukuRunning ? t.primarySoft : t.fill1)),
+                fg: adb.shizukuUnhealthy
+                    ? t.warn
+                    : (adb.shizukuReady
+                        ? t.ok
+                        : (adb.shizukuRunning ? t.primary : t.text2)),
+                actionable: !adb.shizukuReady,
               ),
               onTap: () {
                 if (adb.shizukuRunning || adb.shizukuAuthorized) {
@@ -1172,10 +1248,12 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
               key: const ValueKey('tile-one-tap-grant-all'),
               leading: GrassBagSquircleIcon(
                 icon: CupertinoIcons.wand_stars,
-                color: adbReady ? (anyPermMissing ? t.primary : t.ok) : t.text3,
+                color: (adbReady || canOfflineSelfHealA11y)
+                    ? (anyPermMissing ? t.primary : t.ok)
+                    : t.text3,
                 size: 34,
                 iconSize: 16,
-                filled: adbReady,
+                filled: adbReady || canOfflineSelfHealA11y,
               ),
               title: Text(
                 adb.grantAllBusy
@@ -1184,22 +1262,30 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
               ),
               subtitle: Text(
                 adbReady
-                    ? '通过 ${adb.activeChannelDetailLabel} 自动开启无障碍（含解锁受限设置）、悬浮窗、电池白名单、存储与通知'
-                    : '请先完成上方 Shizuku 授权或无线调试直接配对，即可解锁一键自动配置',
+                    ? '通过 ${adb.activeChannelDetailLabel} 自动开启无障碍（含解锁受限设置与持久化自愈权限）、悬浮窗、电池白名单、存储与通知'
+                    : (canOfflineSelfHealA11y
+                        ? '当前未连 ADB，但已持有本机持久化安全权限 · 点击可直接自动开启/修复无障碍服务'
+                        : '请先完成上方 Shizuku 授权或无线调试直接配对，即可解锁一键自动配置'),
               ),
               trailing: _PermBadge(
                 label: adb.grantAllBusy
                     ? '执行中…'
-                    : (adbReady ? (anyPermMissing ? '立即执行' : '重新同步') : '需先授权'),
-                bg: adbReady ? (anyPermMissing ? t.primarySoft : t.okSoft) : t.fill1,
-                fg: adbReady ? (anyPermMissing ? t.primary : t.ok) : t.text3,
-                actionable: adbReady && !adb.grantAllBusy,
+                    : ((adbReady || canOfflineSelfHealA11y)
+                        ? (anyPermMissing ? '立即执行' : '重新同步')
+                        : '需先授权'),
+                bg: (adbReady || canOfflineSelfHealA11y)
+                    ? (anyPermMissing ? t.primarySoft : t.okSoft)
+                    : t.fill1,
+                fg: (adbReady || canOfflineSelfHealA11y)
+                    ? (anyPermMissing ? t.primary : t.ok)
+                    : t.text3,
+                actionable: (adbReady || canOfflineSelfHealA11y) && !adb.grantAllBusy,
               ),
               onTap: () {
                 if (adb.grantAllBusy) return;
-                if (adbReady) {
+                if (adbReady || canOfflineSelfHealA11y) {
                   unawaited(ctrl.grantAllSystemPermissionsOneTap());
-                } else if (adb.shizukuRunning) {
+                } else if (adb.shizukuRunning && !adb.shizukuUnhealthy) {
                   unawaited(ctrl.authorizeViaShizuku());
                 } else {
                   showWirelessAdbPairingSheet(context, tier);

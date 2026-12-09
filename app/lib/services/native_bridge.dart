@@ -349,7 +349,9 @@ class NativePermissionsStatus {
     this.shizukuInstalled = false,
     this.shizukuRunning = false,
     this.shizukuAuthorized = false,
+    this.shizukuHealthy = false,
     this.shizukuUid = -1,
+    this.writeSecureSettingsGranted = false,
     this.adbPrivilegeReady = false,
     this.activePrivilegeChannel = 'none',
     this.sdkInt = 34,
@@ -358,7 +360,14 @@ class NativePermissionsStatus {
   factory NativePermissionsStatus.fromMap(Map<Object?, Object?> m) {
     final running = m['accessibilityEnabled'] == true;
     final shizukuAuth = m['shizukuAuthorized'] == true;
-    final privChannel = m['activePrivilegeChannel']?.toString() ?? (shizukuAuth ? 'shizuku' : 'none');
+    final shizukuHealthy = m.containsKey('shizukuHealthy')
+        ? m['shizukuHealthy'] == true
+        : shizukuAuth;
+    final shizukuReady = shizukuAuth && shizukuHealthy;
+    final privChannel = m['activePrivilegeChannel']?.toString() ?? (shizukuReady ? 'shizuku' : 'none');
+    final adbReady = m.containsKey('adbPrivilegeReady')
+        ? m['adbPrivilegeReady'] == true
+        : (shizukuReady || privChannel != 'none');
     return NativePermissionsStatus(
       accessibilityEnabled: running,
       accessibilitySettingEnabled: m['accessibilitySettingEnabled'] == true || running,
@@ -373,8 +382,10 @@ class NativePermissionsStatus {
       shizukuInstalled: m['shizukuInstalled'] == true,
       shizukuRunning: m['shizukuRunning'] == true || shizukuAuth,
       shizukuAuthorized: shizukuAuth,
+      shizukuHealthy: shizukuHealthy,
       shizukuUid: (m['shizukuUid'] as num?)?.toInt() ?? -1,
-      adbPrivilegeReady: m['adbPrivilegeReady'] == true || shizukuAuth || privChannel != 'none',
+      writeSecureSettingsGranted: m['writeSecureSettingsGranted'] == true,
+      adbPrivilegeReady: adbReady,
       activePrivilegeChannel: privChannel,
       sdkInt: (m['sdkInt'] as num?)?.toInt() ?? 34,
     );
@@ -393,7 +404,9 @@ class NativePermissionsStatus {
   final bool shizukuInstalled;
   final bool shizukuRunning;
   final bool shizukuAuthorized;
+  final bool shizukuHealthy;
   final int shizukuUid;
+  final bool writeSecureSettingsGranted;
   final bool adbPrivilegeReady;
   final String activePrivilegeChannel;
   final int sdkInt;
@@ -427,7 +440,9 @@ class NativePermissionsStatus {
         other.shizukuInstalled == shizukuInstalled &&
         other.shizukuRunning == shizukuRunning &&
         other.shizukuAuthorized == shizukuAuthorized &&
+        other.shizukuHealthy == shizukuHealthy &&
         other.shizukuUid == shizukuUid &&
+        other.writeSecureSettingsGranted == writeSecureSettingsGranted &&
         other.adbPrivilegeReady == adbPrivilegeReady &&
         other.activePrivilegeChannel == activePrivilegeChannel &&
         other.sdkInt == sdkInt;
@@ -448,7 +463,9 @@ class NativePermissionsStatus {
         shizukuInstalled,
         shizukuRunning,
         shizukuAuthorized,
+        shizukuHealthy,
         shizukuUid,
+        writeSecureSettingsGranted,
         adbPrivilegeReady,
         activePrivilegeChannel,
         sdkInt,
@@ -464,9 +481,13 @@ class NativeAdbPrivilegeStatus {
     this.containerExtracted = false,
     this.containerAdbReady = false,
     this.hasSavedKeypair = false,
+    this.writeSecureSettingsGranted = false,
+    this.sdk37ShizukuAppListBug = false,
     this.shizukuInstalled = false,
     this.shizukuRunning = false,
     this.shizukuAuthorized = false,
+    this.shizukuHealthy = false,
+    this.shizukuShellHealthy = false,
     this.shizukuUid = -1,
     this.shizukuPrivilegeMode = '',
     this.pairingModeActive = false,
@@ -485,21 +506,38 @@ class NativeAdbPrivilegeStatus {
   });
 
   factory NativeAdbPrivilegeStatus.fromMap(Map<Object?, Object?> m) {
+    final parsedSdk = (m['sdkInt'] as num?)?.toInt() ?? 35;
+    final shizukuInst = m['shizukuInstalled'] == true;
     final shizukuAuth = m['shizukuAuthorized'] == true;
+    final shizukuHealthy = m.containsKey('shizukuHealthy')
+        ? m['shizukuHealthy'] == true
+        : shizukuAuth;
+    final shizukuShellHealthy = m.containsKey('shizukuShellHealthy')
+        ? m['shizukuShellHealthy'] == true
+        : shizukuHealthy;
+    final shizukuReady = shizukuAuth && shizukuHealthy;
     final adbConn = m['adbConnected'] == true;
     final channel = m['activeChannel']?.toString() ??
-        (shizukuAuth ? 'shizuku' : (adbConn ? 'wireless_adb' : 'none'));
+        (shizukuReady ? 'shizuku' : (adbConn ? 'wireless_adb' : 'none'));
+    final privReady = m.containsKey('privilegeReady')
+        ? m['privilegeReady'] == true
+        : (shizukuReady || adbConn);
     final rawErr = m['lastError']?.toString().trim();
     return NativeAdbPrivilegeStatus(
-      sdkInt: (m['sdkInt'] as num?)?.toInt() ?? 35,
+      sdkInt: parsedSdk,
       wirelessPairingSupported: m['wirelessPairingSupported'] != false,
       developerOptionsEnabled: m['developerOptionsEnabled'] == true,
       containerExtracted: m['containerExtracted'] == true,
       containerAdbReady: m['containerAdbReady'] == true,
       hasSavedKeypair: m['hasSavedKeypair'] == true,
-      shizukuInstalled: m['shizukuInstalled'] == true,
+      writeSecureSettingsGranted: m['writeSecureSettingsGranted'] == true,
+      sdk37ShizukuAppListBug:
+          m['sdk37ShizukuAppListBug'] == true || (parsedSdk >= 37 && shizukuInst),
+      shizukuInstalled: shizukuInst,
       shizukuRunning: m['shizukuRunning'] == true || shizukuAuth,
       shizukuAuthorized: shizukuAuth,
+      shizukuHealthy: shizukuHealthy,
+      shizukuShellHealthy: shizukuShellHealthy,
       shizukuUid: (m['shizukuUid'] as num?)?.toInt() ?? -1,
       shizukuPrivilegeMode: m['shizukuPrivilegeMode']?.toString() ?? '',
       pairingModeActive: m['pairingModeActive'] == true,
@@ -511,7 +549,7 @@ class NativeAdbPrivilegeStatus {
       discoveredConnectPort: (m['discoveredConnectPort'] as num?)?.toInt() ?? 0,
       adbConnected: adbConn,
       connectedAdbSerial: m['connectedAdbSerial']?.toString() ?? '',
-      privilegeReady: m['privilegeReady'] == true || shizukuAuth || adbConn,
+      privilegeReady: privReady,
       activeChannel: channel,
       lastMessage: m['lastMessage']?.toString() ?? '',
       lastError: (rawErr != null && rawErr.isNotEmpty) ? rawErr : null,
@@ -524,9 +562,13 @@ class NativeAdbPrivilegeStatus {
   final bool containerExtracted;
   final bool containerAdbReady;
   final bool hasSavedKeypair;
+  final bool writeSecureSettingsGranted;
+  final bool sdk37ShizukuAppListBug;
   final bool shizukuInstalled;
   final bool shizukuRunning;
   final bool shizukuAuthorized;
+  final bool shizukuHealthy;
+  final bool shizukuShellHealthy;
   final int shizukuUid;
   final String shizukuPrivilegeMode;
   final bool pairingModeActive;
@@ -543,20 +585,30 @@ class NativeAdbPrivilegeStatus {
   final String lastMessage;
   final String? lastError;
 
+  bool get shizukuReady => shizukuAuthorized && shizukuHealthy;
+  bool get shizukuUnhealthy => shizukuAuthorized && !shizukuHealthy;
+
   String get activeChannelShortLabel => switch (activeChannel) {
         'shizuku' => 'Shizuku',
         'wireless_adb' => '本机无线 ADB',
-        _ => 'ADB',
+        'secure_settings' => '本机安全权限',
+        _ => writeSecureSettingsGranted ? '本机安全权限' : 'ADB',
       };
 
   String get activeChannelDetailLabel {
-    if (shizukuAuthorized) {
+    if (shizukuReady) {
       return shizukuUid == 0 ? 'Shizuku (Root 权限)' : 'Shizuku (ADB Shell)';
     }
     if (adbConnected) {
       return connectedAdbSerial.isNotEmpty
           ? '无线 ADB ($connectedAdbSerial)'
           : '本机无线 ADB';
+    }
+    if (shizukuUnhealthy) {
+      return 'Shizuku (服务无响应)';
+    }
+    if (writeSecureSettingsGranted) {
+      return '本机持久化安全权限';
     }
     return '未授权';
   }
@@ -576,9 +628,13 @@ class NativeAdbPrivilegeStatus {
       containerExtracted: containerExtracted,
       containerAdbReady: containerAdbReady,
       hasSavedKeypair: hasSavedKeypair,
+      writeSecureSettingsGranted: writeSecureSettingsGranted,
+      sdk37ShizukuAppListBug: sdk37ShizukuAppListBug,
       shizukuInstalled: shizukuInstalled,
       shizukuRunning: shizukuRunning,
       shizukuAuthorized: shizukuAuthorized,
+      shizukuHealthy: shizukuHealthy,
+      shizukuShellHealthy: shizukuShellHealthy,
       shizukuUid: shizukuUid,
       shizukuPrivilegeMode: shizukuPrivilegeMode,
       pairingModeActive: pairingModeActive ?? this.pairingModeActive,
@@ -607,9 +663,13 @@ class NativeAdbPrivilegeStatus {
         other.containerExtracted == containerExtracted &&
         other.containerAdbReady == containerAdbReady &&
         other.hasSavedKeypair == hasSavedKeypair &&
+        other.writeSecureSettingsGranted == writeSecureSettingsGranted &&
+        other.sdk37ShizukuAppListBug == sdk37ShizukuAppListBug &&
         other.shizukuInstalled == shizukuInstalled &&
         other.shizukuRunning == shizukuRunning &&
         other.shizukuAuthorized == shizukuAuthorized &&
+        other.shizukuHealthy == shizukuHealthy &&
+        other.shizukuShellHealthy == shizukuShellHealthy &&
         other.shizukuUid == shizukuUid &&
         other.shizukuPrivilegeMode == shizukuPrivilegeMode &&
         other.pairingModeActive == pairingModeActive &&
@@ -635,9 +695,13 @@ class NativeAdbPrivilegeStatus {
         containerExtracted,
         containerAdbReady,
         hasSavedKeypair,
+        writeSecureSettingsGranted,
+        sdk37ShizukuAppListBug,
         shizukuInstalled,
         shizukuRunning,
         shizukuAuthorized,
+        shizukuHealthy,
+        shizukuShellHealthy,
         shizukuUid,
         shizukuPrivilegeMode,
         pairingModeActive,

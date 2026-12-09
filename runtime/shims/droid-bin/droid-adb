@@ -1,7 +1,17 @@
 #!/usr/bin/env sh
 SubCmd="${1:-status}"
 if [ "$SubCmd" = "status" ]; then
-  exec node "$(dirname "$0")/droid-rpc.mjs" "adb_status"
+  shift 2>/dev/null || true
+  exec node "$(dirname "$0")/droid-rpc.mjs" "adb_status" "$@"
+elif [ "$SubCmd" = "grant-all" ] || [ "$SubCmd" = "grant" ]; then
+  shift
+  exec node "$(dirname "$0")/droid-rpc.mjs" "adb_grant_all" "$@"
+elif [ "$SubCmd" = "pair" ]; then
+  shift
+  exec node "$(dirname "$0")/droid-rpc.mjs" "adb_pair" "$@"
+elif [ "$SubCmd" = "connect" ]; then
+  shift
+  exec node "$(dirname "$0")/droid-rpc.mjs" "adb_connect" "$@"
 elif [ "$SubCmd" = "shell" ]; then
   shift
   exec node "$(dirname "$0")/droid-rpc.mjs" "adb_exec" "$@"

@@ -111,3 +111,55 @@ test('adb-wrapper delegates directly to real /usr/bin/adb when a wireless TCP de
     },
   );
 });
+
+test('adb-wrapper refuses to show fake shizuku-local device and fails fast when Shizuku binder is unhealthy', async () => {
+  let execCalled = false;
+  await withMockDroidServer(
+    (payload) => {
+      if (payload.action === 'adb_status') {
+        return {
+          ok: true,
+          shizukuRunning: true,
+          shizukuAuthorized: true,
+          shizukuHealthy: false,
+          shizukuShellHealthy: false,
+          adbConnected: false,
+          lastError: 'Shizuku 服务进程无响应（常见于 OriginOS / Android 17 后台冻结）',
+        };
+      }
+      if (payload.action === 'adb_exec') {
+        execCalled = true;
+      }
+      return { ok: false };
+    },
+    async ({ dir, sock }) => {
+      const fakeAdb = join(dir, 'fake-adb');
+      writeFileSync(
+        fakeAdb,
+        '#!/usr/bin/env sh\nif [ "$1" = "devices" ]; then\n  printf "List of devices attached\\n\\n"\n  exit 0\nfi\nprintf "error: no devices/emulators found\\n" >&2\nexit 1\n',
+      );
+      chmodSync(fakeAdb, 0o755);
+
+      const env = {
+        ...process.env,
+        HOME: dir,
+        GRASSBAG_REAL_ADB_BIN: fakeAdb,
+        DROID_BRIDGE_SOCKET: sock,
+        DROID_BRIDGE_TOKEN: 'test-droid-tok',
+      };
+
+      const devRes = await execFileAsync(process.execPath, [WRAPPER_PATH, 'devices'], { env });
+      assert.doesNotMatch(devRes.stdout, /shizuku-local/);
+
+      await assert.rejects(
+        execFileAsync(process.execPath, [WRAPPER_PATH, 'shell', 'echo', 'ok'], { env }),
+        (err) => {
+          assert.equal(err.code, 1);
+          assert.match(err.stderr, /Shizuku 服务进程无响应/);
+          return true;
+        },
+      );
+      assert.equal(execCalled, false);
+    },
+  );
+});

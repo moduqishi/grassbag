@@ -25200,10 +25200,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _applyAdbStatusMapIfPresent(res['status']);
     await refreshPermissionsOnly();
     if (!mounted) return false;
-    final ok = res['ok'] == true && res['authorized'] == true;
+    final ok = res['ok'] == true && res['authorized'] == true && res['healthy'] != false;
     if (ok) {
       final modeLabel = state.adbPrivilege.shizukuUid == 0 ? 'Root' : 'ADB Shell';
-      showToast('已获得 Shizuku ($modeLabel) 授权，现可一键开放全部系统权限');
+      showToast('已获得 Shizuku ($modeLabel) 授权且通道自检正常，现可一键开放全部系统权限');
       return true;
     }
     final code = res['code']?.toString() ?? '';
@@ -25211,6 +25211,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (code == 'shizuku_not_running' || code == 'shizuku_denied_permanently') {
       showToast(errMsg, tone: ToastTone.warn);
       await native.openPermissionSettings('shizuku');
+    } else if (code == 'shizuku_unhealthy') {
+      showToast(errMsg, tone: ToastTone.warn);
     } else if (code == 'shizuku_not_installed') {
       showToast(errMsg, tone: ToastTone.info);
     } else {

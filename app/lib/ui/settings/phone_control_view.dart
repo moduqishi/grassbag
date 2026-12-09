@@ -348,11 +348,16 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (slice.adb.privilegeReady || perms.adbPrivilegeReady) ...[
+                    if (slice.adb.privilegeReady ||
+                        perms.adbPrivilegeReady ||
+                        slice.adb.writeSecureSettingsGranted ||
+                        perms.writeSecureSettingsGranted) ...[
                       GrassBagPrimaryGlassButton(
                         label: slice.adb.grantAllBusy
                             ? '正在通过 ${slice.adb.activeChannelShortLabel} 一键开启…'
-                            : '一键开启无障碍与全部权限（通过 ${slice.adb.activeChannelShortLabel}）',
+                            : ((slice.adb.privilegeReady || perms.adbPrivilegeReady)
+                                ? '一键开启无障碍与全部权限（通过 ${slice.adb.activeChannelShortLabel}）'
+                                : '一键开启无障碍服务（免连 ADB）'),
                         icon: CupertinoIcons.bolt_fill,
                         height: 40,
                         tier: slice.glassTier,
@@ -365,7 +370,10 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                     Row(
                       children: [
                         Expanded(
-                          child: (slice.adb.privilegeReady || perms.adbPrivilegeReady)
+                          child: (slice.adb.privilegeReady ||
+                                  perms.adbPrivilegeReady ||
+                                  slice.adb.writeSecureSettingsGranted ||
+                                  perms.writeSecureSettingsGranted)
                               ? GrassBagSecondaryGlassButton(
                                   label: needsRetoggle ? '手动重开无障碍' : '手动去系统设置',
                                   icon: CupertinoIcons.hand_draw_fill,
@@ -385,7 +393,7 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                         ),
                         const SizedBox(width: 9),
                         GrassBagSecondaryGlassButton(
-                          label: slice.adb.shizukuRunning
+                          label: (slice.adb.shizukuRunning && !slice.adb.shizukuUnhealthy)
                               ? 'Shizuku 一键开'
                               : (slice.adb.wirelessPairingSupported ? 'ADB 免设置开启' : '权限管理'),
                           height: (slice.adb.privilegeReady || perms.adbPrivilegeReady) ? 36 : 38,
@@ -394,7 +402,9 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                           insideGlass: true,
                           accentForeground: !(slice.adb.privilegeReady || perms.adbPrivilegeReady),
                           onTap: () {
-                            if (slice.adb.shizukuRunning && !slice.adb.shizukuAuthorized) {
+                            if (slice.adb.shizukuRunning &&
+                                !slice.adb.shizukuAuthorized &&
+                                !slice.adb.shizukuUnhealthy) {
                               unawaited(ctrl.authorizeViaShizuku());
                             } else {
                               Navigator.of(context).push(

@@ -1,5 +1,6 @@
 package dev.grassbag.grassbag
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -10,31 +11,58 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
+import android.os.Parcel
+import android.os.ParcelFileDescriptor
+import android.os.Process as AndroidProcess
+import android.os.ResultReceiver
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
+import androidx.core.content.ContextCompat
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuBinderWrapper
+import rikka.shizuku.ShizukuRemoteProcess
+import rikka.shizuku.SystemServiceHelper
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.lang.reflect.Method
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Unified Android Privileged ADB & Shizuku Engine for GrassBag:
- *  1. Official Shizuku SDK integration (`ShizukuProvider`, binder lifecycle, permission request,
- *     and direct UID 2000 `shell` / UID 0 `root` remote command execution).
+ *  1. Direct Non-Blocking Shizuku Execution Engine (`ShizukuBinderWrapper` + `RishService`):
+ *     - Eliminates deprecated `Shizuku.newProcess()` hangs by routing permission grants and system
+ *       service commands directly over Binder (`SHELL_COMMAND_TRANSACTION = 0x5f434d44` via
+ *       `ShizukuBinderWrapper` + `SystemServiceHelper`, zero `fork`/`sh` overhead, < 15ms), and
+ *       routing general `adb shell` commands through Shizuku's native C `RishService`
+ *       (`TRANSACTION_createHost = 30000` / `TRANSACTION_getExitCode = 30002`) with hard bounded
+ *       watchdog timeouts so frozen `shizuku_server` processes (e.g. OriginOS cgroup freezer)
+ *       never stall callers.
+ *     - Live server permission & execution health verification (`probeShizukuHealthSync`), automatically
+ *       clearing stale `Shizuku.permissionGranted` client caches and refusing to advertise a fake
+ *       `shizuku-local` virtual device when `shizuku_server` is unresponsive.
+ *     - Permanently grants `android.permission.WRITE_SECURE_SETTINGS` to GrassBag on first privileged
+ *       pass so Accessibility self-healing (`Settings.Secure`) and 1-tap Wireless Debugging re-enable
+ *       work in-process anytime—even when both Shizuku and Wireless ADB are offline.
  *  2. Shizuku-style Direct Wireless Debugging Pairing & Connection (`SDK >= 30`, Android 11+):
  *     - Real-time mDNS (`NsdManager`) discovery of `_adb-tls-pairing._tcp` & `_adb-tls-connect._tcp`
  *       restricted strictly to this device's own network interfaces.
@@ -42,14 +70,25 @@ import java.util.concurrent.atomic.AtomicInteger
  *       code directly from the notification shade without closing Android Settings' pairing dialog.
  *     - Persistent `/root/.android/adbkey` inside the Ubuntu container volume + automatic background
  *       reconnection whenever Wireless Debugging is toggled on.
- *  3. One-Tap Batch Permission Auto-Granter (`grantAllPermissionsSync`) unlocking Accessibility
- *     (including Android 13+ `ACCESS_RESTRICTED_SETTINGS` & stuck-service rebind), Overlay,
- *     Battery Whitelist & Unrestricted Background, All Files Access, Notifications, Microphone/Camera,
- *     and best-effort Android 12+ Phantom Process Killer protection in one atomic pass.
+ *  3. One-Tap Batch Permission Auto-Granter (`grantAllPermissionsSync`).
  */
 object AdbPrivilegeController {
     private const val TAG = "GrassBagAdbPriv"
     private const val SHIZUKU_PKG = "moe.shizuku.privileged.api"
+    private const val SHIZUKU_DESCRIPTOR = "moe.shizuku.server.IShizukuService"
+    private const val TRANSACTION_SHIZUKU_CHECK_SELF_PERMISSION = 16
+    private const val TRANSACTION_RISH_CREATE_HOST = 30000
+    private const val TRANSACTION_RISH_GET_EXIT_CODE = 30002
+    private const val BINDER_SHELL_COMMAND_TRANSACTION =
+        ('_'.code shl 24) or ('C'.code shl 16) or ('M'.code shl 8) or 'D'.code // 0x5f434d44
+
+    private val DEFAULT_RISH_ENV = arrayOf(
+        "RISH_PRESERVE_ENV=1",
+        "PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin",
+        "HOME=/data/local/tmp",
+        "TMPDIR=/data/local/tmp"
+    )
+
     private const val PAIRING_CHANNEL_ID = "grassbag_adb_pairing_channel"
     const val PAIRING_NOTIF_ID = 3880
     const val KEY_PAIRING_REMOTE_INPUT = "gb_wireless_adb_pair_input"
@@ -67,9 +106,15 @@ object AdbPrivilegeController {
         val exitCode: Int,
         val stdout: String,
         val stderr: String,
-        val channel: String, // "shizuku" | "wireless_adb" | "none"
+        val channel: String, // "shizuku" | "wireless_adb" | "secure_settings" | "none"
         val error: String? = null
     )
+
+    private sealed interface BoundedIpcOutcome<out T> {
+        data class Value<T>(val value: T) : BoundedIpcOutcome<T>
+        data object TimedOut : BoundedIpcOutcome<Nothing>
+        data class Failed(val error: Throwable) : BoundedIpcOutcome<Nothing>
+    }
 
     private val initialized = AtomicBoolean(false)
     private lateinit var appCtx: Context
@@ -77,6 +122,16 @@ object AdbPrivilegeController {
     private val worker = Executors.newCachedThreadPool { r ->
         Thread(r, "grassbag-adb-priv").apply { isDaemon = true }
     }
+    private val shizukuIpcPool = Executors.newCachedThreadPool { r ->
+        Thread(r, "grassbag-shizuku-ipc").apply { isDaemon = true }
+    }
+    // Cap concurrent synchronous Binder calls into shizuku_server so an OEM-frozen shizuku_server
+    // (cgroup.freeze = 1 on OriginOS / ColorOS) can never exhaust worker threads.
+    private val shizukuIpcPermits = Semaphore(4)
+    // RishService keys active RishHost instances by client PID (`HOSTS.put(callingPid, host)`),
+    // so concurrent Rish shell calls from our PID must execute sequentially.
+    private val rishExecLock = ReentrantLock()
+
     private val nsdResolveExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "grassbag-adb-nsd-resolve").apply { isDaemon = true }
     }
@@ -87,6 +142,23 @@ object AdbPrivilegeController {
 
     @Volatile
     private var shizukuNewProcessMethod: Method? = null
+
+    @Volatile
+    private var lastShizukuBinderHash: Int = 0
+    @Volatile
+    private var lastShizukuPermCheckMs: Long = 0L
+    @Volatile
+    private var cachedShizukuAuthorized: Boolean = false
+    @Volatile
+    private var lastShizukuHealthProbeMs: Long = 0L
+    @Volatile
+    private var cachedShizukuBinderHealthy: Boolean = false
+    @Volatile
+    private var cachedShizukuShellHealthy: Boolean = false
+    @Volatile
+    private var cachedShizukuHealthy: Boolean = false
+    @Volatile
+    private var cachedShizukuHealthError: String? = null
 
     @Volatile
     private var pairingModeActive: Boolean = false
@@ -119,21 +191,33 @@ object AdbPrivilegeController {
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         Log.i(TAG, "Shizuku binder received")
-        emitStateAsync()
+        invalidateShizukuHealthCache()
+        emitStateAsync(forceProbeShizuku = true)
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
         Log.i(TAG, "Shizuku binder dead")
+        invalidateShizukuHealthCache()
+        resetShizukuStaticPermissionCache()
         emitStateAsync()
     }
 
     private val permissionResultListener =
         Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
             val granted = grantResult == PackageManager.PERMISSION_GRANTED
-            lastErrorMessage = if (granted) null else "Shizuku 授权未通过"
-            lastStatusMessage = if (granted) "已获得 Shizuku ADB 授权" else "Shizuku 授权已被拒绝"
+            invalidateShizukuHealthCache()
+            if (!granted) {
+                resetShizukuStaticPermissionCache()
+                lastErrorMessage = "Shizuku 授权未通过"
+                lastStatusMessage = "Shizuku 授权已被拒绝"
+            } else {
+                cachedShizukuAuthorized = true
+                lastShizukuPermCheckMs = SystemClock.elapsedRealtime()
+                lastErrorMessage = null
+                lastStatusMessage = "已获得 Shizuku ADB 授权"
+            }
             pendingShizukuRequests.remove(requestCode)?.invoke(granted)
-            emitStateAsync()
+            emitStateAsync(forceProbeShizuku = granted)
         }
 
     fun init(context: Context) {
@@ -179,6 +263,14 @@ object AdbPrivilegeController {
     private fun hasSavedAdbKeypair(rt: RuntimeController): Boolean =
         File(rt.homeDir, ".android/adbkey").isFile
 
+    fun hasWriteSecureSettingsPermission(context: Context? = null): Boolean {
+        val ctx = context?.applicationContext ?: (if (::appCtx.isInitialized) appCtx else return false)
+        return runCatching {
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_SECURE_SETTINGS) ==
+                PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+    }
+
     fun isShizukuInstalled(context: Context? = null): Boolean {
         val ctx = context?.applicationContext ?: (if (::appCtx.isInitialized) appCtx else return false)
         return runCatching {
@@ -193,28 +285,235 @@ object AdbPrivilegeController {
     }
 
     fun isShizukuRunning(): Boolean = runCatching {
-        Shizuku.pingBinder() && !Shizuku.isPreV11()
+        val b = Shizuku.getBinder()
+        b != null && b.pingBinder() && !Shizuku.isPreV11()
     }.getOrDefault(false)
 
-    fun isShizukuAuthorized(): Boolean = runCatching {
-        isShizukuRunning() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-    }.getOrDefault(false)
+    private fun invalidateShizukuHealthCache() {
+        lastShizukuPermCheckMs = 0L
+        lastShizukuHealthProbeMs = 0L
+        cachedShizukuBinderHealthy = false
+        cachedShizukuShellHealthy = false
+        cachedShizukuHealthy = false
+        cachedShizukuHealthError = null
+    }
 
-    fun getShizukuUid(): Int = if (isShizukuAuthorized()) {
-        runCatching { Shizuku.getUid() }.getOrDefault(-1)
+    private fun resetShizukuStaticPermissionCache() {
+        cachedShizukuAuthorized = false
+        runCatching {
+            val f = Shizuku::class.java.getDeclaredField("permissionGranted")
+            f.isAccessible = true
+            f.setBoolean(null, false)
+        }
+    }
+
+    private fun <T> runBoundedShizukuIpc(timeoutMs: Long, block: () -> T): BoundedIpcOutcome<T> {
+        val acquireMs = minOf(timeoutMs, 1_200L).coerceAtLeast(150L)
+        val acquired = runCatching {
+            shizukuIpcPermits.tryAcquire(acquireMs, TimeUnit.MILLISECONDS)
+        }.getOrDefault(false)
+        if (!acquired) {
+            return BoundedIpcOutcome.TimedOut
+        }
+        val released = AtomicBoolean(false)
+        val future = try {
+            shizukuIpcPool.submit(Callable {
+                try {
+                    block()
+                } finally {
+                    if (released.compareAndSet(false, true)) {
+                        shizukuIpcPermits.release()
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            if (released.compareAndSet(false, true)) {
+                shizukuIpcPermits.release()
+            }
+            return BoundedIpcOutcome.Failed(t)
+        }
+        return try {
+            BoundedIpcOutcome.Value(future.get(timeoutMs.coerceAtLeast(250L), TimeUnit.MILLISECONDS))
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            BoundedIpcOutcome.TimedOut
+        } catch (t: Throwable) {
+            BoundedIpcOutcome.Failed(t.cause ?: t)
+        }
+    }
+
+    /**
+     * Queries `IShizukuService.checkSelfPermission()` directly over Binder with a bounded timeout,
+     * bypassing `Shizuku.checkSelfPermission()`'s sticky static `permissionGranted = true` cache
+     * (which otherwise stays `true` even after `shizuku_server` restarts on Android 17 / SDK 37
+     * where `ShizukuConfigManager` hits `IPackageManager.getInstalledPackages` `NoSuchMethodError`).
+     */
+    fun isShizukuAuthorized(forceLiveCheck: Boolean = false): Boolean {
+        val binder = runCatching { Shizuku.getBinder() }.getOrNull()
+        if (binder == null || !runCatching { binder.pingBinder() && !Shizuku.isPreV11() }.getOrDefault(false)) {
+            resetShizukuStaticPermissionCache()
+            invalidateShizukuHealthCache()
+            return false
+        }
+        val binderHash = System.identityHashCode(binder)
+        val now = SystemClock.elapsedRealtime()
+        if (binderHash != lastShizukuBinderHash) {
+            lastShizukuBinderHash = binderHash
+            invalidateShizukuHealthCache()
+        }
+        if (!forceLiveCheck && lastShizukuPermCheckMs > 0L && now - lastShizukuPermCheckMs < 2_500L) {
+            return cachedShizukuAuthorized
+        }
+        val outcome = runBoundedShizukuIpc(1_400L) {
+            val data = Parcel.obtain()
+            val reply = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
+                val ok = binder.transact(TRANSACTION_SHIZUKU_CHECK_SELF_PERMISSION, data, reply, 0)
+                if (!ok) return@runBoundedShizukuIpc false
+                reply.readException()
+                reply.readInt() != 0
+            } finally {
+                data.recycle()
+                reply.recycle()
+            }
+        }
+        lastShizukuPermCheckMs = SystemClock.elapsedRealtime()
+        return when (outcome) {
+            is BoundedIpcOutcome.Value -> {
+                cachedShizukuAuthorized = outcome.value
+                if (!outcome.value) {
+                    resetShizukuStaticPermissionCache()
+                    cachedShizukuHealthy = false
+                    cachedShizukuBinderHealthy = false
+                    cachedShizukuShellHealthy = false
+                }
+                outcome.value
+            }
+            is BoundedIpcOutcome.TimedOut -> {
+                // shizuku_server binder is frozen (e.g. OEM cgroup freezer); preserve static auth flag for UI diagnosis,
+                // while immediately marking execution health false!
+                cachedShizukuAuthorized = runCatching {
+                    Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+                }.getOrDefault(cachedShizukuAuthorized)
+                cachedShizukuBinderHealthy = false
+                cachedShizukuShellHealthy = false
+                cachedShizukuHealthy = false
+                cachedShizukuHealthError =
+                    "Shizuku 服务进程无响应（常见于 OriginOS / Android 17 后台冻结），请打开 Shizuku 重新启动服务，或改用「无线调试直接配对」"
+                lastShizukuHealthProbeMs = SystemClock.elapsedRealtime()
+                cachedShizukuAuthorized
+            }
+            is BoundedIpcOutcome.Failed -> {
+                resetShizukuStaticPermissionCache()
+                cachedShizukuBinderHealthy = false
+                cachedShizukuShellHealthy = false
+                cachedShizukuHealthy = false
+                false
+            }
+        }
+    }
+
+    /**
+     * Fast (~15ms when healthy, hard-capped at ~1.8s when frozen) live execution self-test verifying
+     * both `ShizukuBinderWrapper` (`system_server` `SHELL_COMMAND_TRANSACTION`) and `RishService`
+     * (`TRANSACTION_createHost = 30000`) actually respond.
+     */
+    fun probeShizukuHealthSync(force: Boolean = false): Boolean {
+        if (!isShizukuAuthorized(forceLiveCheck = force)) {
+            cachedShizukuBinderHealthy = false
+            cachedShizukuShellHealthy = false
+            cachedShizukuHealthy = false
+            return false
+        }
+        val now = SystemClock.elapsedRealtime()
+        val ttlMs = if (cachedShizukuHealthy) 15_000L else 3_500L
+        if (!force && lastShizukuHealthProbeMs > 0L && now - lastShizukuHealthProbeMs < ttlMs) {
+            return cachedShizukuHealthy
+        }
+
+        // 1. Test direct ShizukuBinderWrapper -> system_server ("package" cmd help / ping)
+        val binderProbe = execSystemServiceShellCommandViaShizuku(
+            serviceName = "package",
+            args = arrayOf("help"),
+            timeoutMs = 1_500L,
+            skipAuthRecheck = true
+        )
+        val binderOk = binderProbe.ok || binderProbe.stdout.isNotBlank() ||
+            (binderProbe.exitCode >= 0 && binderProbe.error?.contains("超时") != true &&
+                binderProbe.error?.contains("无响应") != true)
+
+        // 2. Test RishService native fork/exec ("echo gb_rish_ok") for general `adb shell` readiness
+        val rishProbe = if (binderOk) {
+            execViaShizukuRishSync(
+                shellCmd = "echo gb_rish_ok",
+                timeoutMs = 1_600L,
+                skipAuthRecheck = true
+            )
+        } else {
+            ShellExecResult(
+                ok = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                channel = "shizuku",
+                error = binderProbe.error
+            )
+        }
+        val shellOk = rishProbe.ok && rishProbe.stdout.contains("gb_rish_ok")
+
+        cachedShizukuBinderHealthy = binderOk
+        cachedShizukuShellHealthy = shellOk
+        cachedShizukuHealthy = binderOk || shellOk
+        lastShizukuHealthProbeMs = SystemClock.elapsedRealtime()
+
+        if (!cachedShizukuHealthy) {
+            val diag = binderProbe.error ?: rishProbe.error
+                ?: "Shizuku Binder 通道无响应，请打开 Shizuku 重新启动服务或改用无线调试直接配对"
+            cachedShizukuHealthError = diag
+            if (connectedAdbSerial.isBlank()) {
+                lastErrorMessage = diag
+            }
+        } else {
+            cachedShizukuHealthError = null
+            if (lastErrorMessage?.contains("Shizuku") == true) {
+                lastErrorMessage = null
+            }
+        }
+        return cachedShizukuHealthy
+    }
+
+    fun isShizukuHealthy(forceProbe: Boolean = false): Boolean =
+        probeShizukuHealthSync(force = forceProbe)
+
+    fun getShizukuUid(): Int = if (isShizukuAuthorized() && cachedShizukuHealthy) {
+        when (val res = runBoundedShizukuIpc(900L) { Shizuku.getUid() }) {
+            is BoundedIpcOutcome.Value -> res.value
+            else -> -1
+        }
+    } else if (cachedShizukuAuthorized) {
+        when (val res = runBoundedShizukuIpc(500L) { Shizuku.getUid() }) {
+            is BoundedIpcOutcome.Value -> res.value
+            else -> -1
+        }
     } else {
         -1
     }
 
     fun activePrivilegeChannel(): String = when {
-        isShizukuAuthorized() -> "shizuku"
+        isShizukuAuthorized() && probeShizukuHealthSync(force = false) -> "shizuku"
         connectedAdbSerial.isNotBlank() -> "wireless_adb"
         else -> "none"
     }
 
-    fun getStatusSync(forceProbeAdb: Boolean = false): Map<String, Any?> {
+    fun getStatusSync(
+        forceProbeAdb: Boolean = false,
+        forceProbeShizuku: Boolean = forceProbeAdb
+    ): Map<String, Any?> {
         val rt = ensureRuntime()
-        val containerExtracted = rt?.let { runCatching { it.getStatus()["containerExtracted"] == true }.getOrDefault(false) } ?: false
+        val containerExtracted = rt?.let {
+            runCatching { it.getStatus()["containerExtracted"] == true }.getOrDefault(false)
+        } ?: false
         val containerAdbReady = if (rt != null && containerExtracted) {
             rt.isContainerAdbReady() || rt.ensureContainerAdbOverlaySync()
         } else {
@@ -227,11 +526,16 @@ object AdbPrivilegeController {
         }
         val shizukuInst = isShizukuInstalled()
         val shizukuRun = isShizukuRunning()
-        val shizukuAuth = isShizukuAuthorized()
+        val shizukuAuth = if (shizukuRun) isShizukuAuthorized(forceLiveCheck = forceProbeShizuku) else false
+        val shizukuHealthy = if (shizukuAuth) probeShizukuHealthSync(force = forceProbeShizuku) else false
+        val shizukuShellHealthy = shizukuAuth && cachedShizukuShellHealthy
         val shizukuUid = if (shizukuAuth) getShizukuUid() else -1
         val adbConn = connectedAdbSerial.isNotBlank()
+        val writeSecureGranted = hasWriteSecureSettingsPermission()
+        val sdk37AppListBug = Build.VERSION.SDK_INT >= 37 && shizukuInst
+
         val activeChannel = when {
-            shizukuAuth -> "shizuku"
+            shizukuAuth && shizukuHealthy -> "shizuku"
             adbConn -> "wireless_adb"
             else -> "none"
         }
@@ -242,6 +546,11 @@ object AdbPrivilegeController {
         } else {
             false
         }
+        val effectiveError = lastErrorMessage ?: if (shizukuAuth && !shizukuHealthy && !adbConn) {
+            cachedShizukuHealthError
+        } else {
+            null
+        }
         return mapOf(
             "sdkInt" to Build.VERSION.SDK_INT,
             "wirelessPairingSupported" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R),
@@ -249,9 +558,13 @@ object AdbPrivilegeController {
             "containerExtracted" to containerExtracted,
             "containerAdbReady" to containerAdbReady,
             "hasSavedKeypair" to hasKeypair,
+            "writeSecureSettingsGranted" to writeSecureGranted,
+            "sdk37ShizukuAppListBug" to sdk37AppListBug,
             "shizukuInstalled" to shizukuInst,
             "shizukuRunning" to shizukuRun,
             "shizukuAuthorized" to shizukuAuth,
+            "shizukuHealthy" to shizukuHealthy,
+            "shizukuShellHealthy" to shizukuShellHealthy,
             "shizukuUid" to shizukuUid,
             "shizukuPrivilegeMode" to when (shizukuUid) {
                 0 -> "root"
@@ -267,16 +580,18 @@ object AdbPrivilegeController {
             "discoveredConnectPort" to discoveredConnectPort,
             "adbConnected" to adbConn,
             "connectedAdbSerial" to connectedAdbSerial,
-            "privilegeReady" to (shizukuAuth || adbConn),
+            "privilegeReady" to ((shizukuAuth && shizukuHealthy) || adbConn),
             "activeChannel" to activeChannel,
             "lastMessage" to lastStatusMessage,
-            "lastError" to lastErrorMessage
+            "lastError" to effectiveError
         )
     }
 
-    private fun emitStateAsync(forceProbeAdb: Boolean = false) {
+    private fun emitStateAsync(forceProbeAdb: Boolean = false, forceProbeShizuku: Boolean = false) {
         worker.execute {
-            val snap = runCatching { getStatusSync(forceProbeAdb = forceProbeAdb) }.getOrNull() ?: return@execute
+            val snap = runCatching {
+                getStatusSync(forceProbeAdb = forceProbeAdb, forceProbeShizuku = forceProbeShizuku)
+            }.getOrNull() ?: return@execute
             for (l in listeners) {
                 runCatching { l(snap) }
             }
@@ -307,17 +622,44 @@ object AdbPrivilegeController {
                 )
                 return@execute
             }
-            if (isShizukuAuthorized()) {
-                lastErrorMessage = null
-                lastStatusMessage = "Shizuku ADB 权限已授权就绪"
+            if (isShizukuAuthorized(forceLiveCheck = true)) {
+                val healthy = probeShizukuHealthSync(force = true)
                 val snap = getStatusSync()
                 for (l in listeners) runCatching { l(snap) }
-                done(mapOf("ok" to true, "authorized" to true, "status" to snap))
+                if (healthy) {
+                    lastErrorMessage = null
+                    lastStatusMessage = "Shizuku ADB 权限已授权且通道自检正常"
+                    done(mapOf("ok" to true, "authorized" to true, "healthy" to true, "status" to getStatusSync()))
+                } else {
+                    val msg = cachedShizukuHealthError
+                        ?: "Shizuku 已授权但服务进程无响应（可能被系统后台冻结），请打开 Shizuku 重启服务或改用「无线调试直接配对」"
+                    lastErrorMessage = msg
+                    done(
+                        mapOf(
+                            "ok" to false,
+                            "authorized" to true,
+                            "healthy" to false,
+                            "code" to "shizuku_unhealthy",
+                            "error" to msg,
+                            "status" to getStatusSync()
+                        )
+                    )
+                }
                 return@execute
             }
-            val rationaleBlocked = runCatching { Shizuku.shouldShowRequestPermissionRationale() }.getOrDefault(false)
+
+            val rationaleBlocked = when (
+                val r = runBoundedShizukuIpc(1_200L) { Shizuku.shouldShowRequestPermissionRationale() }
+            ) {
+                is BoundedIpcOutcome.Value -> r.value
+                else -> false
+            }
             if (rationaleBlocked) {
-                val msg = "此前已在 Shizuku 中设为拒绝且不再询问，请打开 Shizuku 应用在「已授权应用」中开启 GrassBag"
+                val msg = if (Build.VERSION.SDK_INT >= 37) {
+                    "此前已在 Shizuku 中设为拒绝且不再询问；Android 17 上官方 Shizuku 应用列表可能为空，请重启一次 Shizuku 服务后重试，或直接使用「无线调试直接配对」"
+                } else {
+                    "此前已在 Shizuku 中设为拒绝且不再询问，请打开 Shizuku 应用在「已授权应用」中开启 GrassBag"
+                }
                 lastErrorMessage = msg
                 done(
                     mapOf(
@@ -329,31 +671,57 @@ object AdbPrivilegeController {
                 )
                 return@execute
             }
+
             val code = reqSeq.incrementAndGet()
             val answered = AtomicBoolean(false)
             pendingShizukuRequests[code] = { granted ->
                 if (answered.compareAndSet(false, true)) {
                     worker.execute {
-                        done(
-                            mapOf(
-                                "ok" to granted,
-                                "authorized" to granted,
-                                if (!granted) "error" to "未授予 Shizuku 权限" else "channel" to "shizuku",
-                                "status" to getStatusSync()
+                        val healthy = if (granted) probeShizukuHealthSync(force = true) else false
+                        val snap = getStatusSync()
+                        if (granted && !healthy) {
+                            done(
+                                mapOf(
+                                    "ok" to false,
+                                    "authorized" to true,
+                                    "healthy" to false,
+                                    "code" to "shizuku_unhealthy",
+                                    "error" to (cachedShizukuHealthError
+                                        ?: "Shizuku 已授权但执行通道无响应，请重启 Shizuku 服务或改用无线调试直连"),
+                                    "status" to snap
+                                )
                             )
-                        )
+                        } else {
+                            done(
+                                mapOf(
+                                    "ok" to granted,
+                                    "authorized" to granted,
+                                    "healthy" to healthy,
+                                    if (!granted) "error" to "未授予 Shizuku 权限" else "channel" to "shizuku",
+                                    "status" to snap
+                                )
+                            )
+                        }
                     }
                 }
             }
             mainHandler.postDelayed({
                 if (pendingShizukuRequests.remove(code) != null && answered.compareAndSet(false, true)) {
                     worker.execute {
-                        val grantedNow = isShizukuAuthorized()
+                        val grantedNow = isShizukuAuthorized(forceLiveCheck = true)
+                        val healthyNow = if (grantedNow) probeShizukuHealthSync(force = true) else false
                         done(
                             mapOf(
-                                "ok" to grantedNow,
+                                "ok" to (grantedNow && healthyNow),
                                 "authorized" to grantedNow,
-                                if (!grantedNow) "error" to "等待 Shizuku 授权弹窗响应超时" else "channel" to "shizuku",
+                                "healthy" to healthyNow,
+                                if (!grantedNow) {
+                                    "error" to "等待 Shizuku 授权弹窗响应超时"
+                                } else if (!healthyNow) {
+                                    "error" to (cachedShizukuHealthError ?: "Shizuku 服务无响应")
+                                } else {
+                                    "channel" to "shizuku"
+                                },
                                 "status" to getStatusSync()
                             )
                         )
@@ -382,6 +750,407 @@ object AdbPrivilegeController {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // 3-Tier Direct Non-Blocking Shizuku Execution Engine
+    // -------------------------------------------------------------------------
+
+    private fun drainStreamBounded(stream: InputStream, out: ByteArrayOutputStream, maxBytes: Int = 262_144) {
+        runCatching {
+            stream.use { ins ->
+                val buf = ByteArray(8192)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    if (out.size() < maxBytes) {
+                        out.write(buf, 0, minOf(n, maxBytes - out.size()))
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Tier 1: Direct `IBinder.SHELL_COMMAND_TRANSACTION` (`0x5f434d44`) routed through
+     * `ShizukuBinderWrapper(SystemServiceHelper.getSystemService(serviceName))`.
+     * Executes directly inside Android `system_server` with Shizuku's UID 2000 / UID 0 identity—
+     * zero `fork()`, zero `/system/bin/sh`, zero `UNIXProcess` reaper hangs!
+     */
+    private fun execSystemServiceShellCommandViaShizuku(
+        serviceName: String,
+        args: Array<String>,
+        timeoutMs: Long = 5_000L,
+        skipAuthRecheck: Boolean = false
+    ): ShellExecResult {
+        if (!skipAuthRecheck && !isShizukuAuthorized()) {
+            return ShellExecResult(
+                ok = false,
+                exitCode = 126,
+                stdout = "",
+                stderr = "",
+                channel = "none",
+                error = "Shizuku 尚未运行或未授予 GrassBag 权限"
+            )
+        }
+        val rawService = runCatching { SystemServiceHelper.getSystemService(serviceName) }.getOrNull()
+            ?: return ShellExecResult(
+                ok = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                channel = "shizuku",
+                error = "未找到系统服务 $serviceName"
+            )
+
+        val devNull = runCatching {
+            ParcelFileDescriptor.open(File("/dev/null"), ParcelFileDescriptor.MODE_READ_ONLY)
+        }.getOrNull()
+        val inPipe = if (devNull == null) runCatching { ParcelFileDescriptor.createPipe() }.getOrNull() else null
+        val outPipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
+        val errPipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
+        if ((devNull == null && inPipe == null) || outPipe == null || errPipe == null) {
+            runCatching { devNull?.close() }
+            inPipe?.forEach { runCatching { it.close() } }
+            outPipe?.forEach { runCatching { it.close() } }
+            errPipe?.forEach { runCatching { it.close() } }
+            return ShellExecResult(
+                ok = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                channel = "shizuku",
+                error = "创建 Binder 管道失败"
+            )
+        }
+        // Immediately close write-end of fallback stdin pipe so service sees immediate EOF
+        if (inPipe != null) {
+            runCatching { inPipe[1].close() }
+        }
+        val inReadPfd = devNull ?: inPipe!![0]
+
+        val outBuf = ByteArrayOutputStream()
+        val errBuf = ByteArrayOutputStream()
+        val tOut = Thread({
+            drainStreamBounded(ParcelFileDescriptor.AutoCloseInputStream(outPipe[0]), outBuf)
+        }, "gb-shizuku-cmd-out").apply { isDaemon = true; start() }
+        val tErr = Thread({
+            drainStreamBounded(ParcelFileDescriptor.AutoCloseInputStream(errPipe[0]), errBuf)
+        }, "gb-shizuku-cmd-err").apply { isDaemon = true; start() }
+
+        val resultLatch = CountDownLatch(1)
+        val exitCodeRef = AtomicInteger(0)
+        val receiver = object : ResultReceiver(null) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                exitCodeRef.set(resultCode)
+                resultLatch.countDown()
+            }
+        }
+
+        val startMs = SystemClock.elapsedRealtime()
+        val transactOutcome = try {
+            runBoundedShizukuIpc(timeoutMs) {
+                val data = Parcel.obtain()
+                val reply = Parcel.obtain()
+                try {
+                    data.writeFileDescriptor(inReadPfd.fileDescriptor)
+                    data.writeFileDescriptor(outPipe[1].fileDescriptor)
+                    data.writeFileDescriptor(errPipe[1].fileDescriptor)
+                    data.writeStringArray(args)
+                    // ShellCallback.writeToParcel(null, data) writes a null strong binder
+                    data.writeStrongBinder(null)
+                    receiver.writeToParcel(data, 0)
+                    ShizukuBinderWrapper(rawService).transact(BINDER_SHELL_COMMAND_TRANSACTION, data, reply, 0)
+                    reply.readException()
+                } finally {
+                    data.recycle()
+                    reply.recycle()
+                }
+            }
+        } finally {
+            runCatching { inReadPfd.close() }
+            runCatching { outPipe[1].close() }
+            runCatching { errPipe[1].close() }
+        }
+
+        when (transactOutcome) {
+            is BoundedIpcOutcome.TimedOut -> {
+                runCatching { outPipe[0].close() }
+                runCatching { errPipe[0].close() }
+                runCatching { tOut.join(200) }
+                runCatching { tErr.join(200) }
+                cachedShizukuBinderHealthy = false
+                cachedShizukuHealthy = false
+                return ShellExecResult(
+                    ok = false,
+                    exitCode = -1,
+                    stdout = outBuf.toString(Charsets.UTF_8.name()),
+                    stderr = errBuf.toString(Charsets.UTF_8.name()),
+                    channel = "shizuku",
+                    error = "Shizuku Binder 调用系统服务 $serviceName 超时（Shizuku 服务可能已被系统后台冻结）"
+                )
+            }
+            is BoundedIpcOutcome.Failed -> {
+                runCatching { outPipe[0].close() }
+                runCatching { errPipe[0].close() }
+                runCatching { tOut.join(200) }
+                runCatching { tErr.join(200) }
+                val err = transactOutcome.error
+                if (err is SecurityException) {
+                    resetShizukuStaticPermissionCache()
+                }
+                return ShellExecResult(
+                    ok = false,
+                    exitCode = -1,
+                    stdout = outBuf.toString(Charsets.UTF_8.name()),
+                    stderr = errBuf.toString(Charsets.UTF_8.name()),
+                    channel = "shizuku",
+                    error = "Shizuku 系统服务调用失败：${err.message ?: err.javaClass.simpleName}"
+                )
+            }
+            is BoundedIpcOutcome.Value -> {
+                val remMs = (timeoutMs - (SystemClock.elapsedRealtime() - startMs)).coerceAtLeast(250L)
+                runCatching { resultLatch.await(minOf(remMs, 2_000L), TimeUnit.MILLISECONDS) }
+                runCatching { tOut.join(minOf(remMs, 1_200L)) }
+                runCatching { tErr.join(minOf(remMs, 1_200L)) }
+                runCatching { outPipe[0].close() }
+                runCatching { errPipe[0].close() }
+                val code = exitCodeRef.get()
+                val stdout = outBuf.toString(Charsets.UTF_8.name())
+                val stderr = errBuf.toString(Charsets.UTF_8.name())
+                return ShellExecResult(
+                    ok = code == 0,
+                    exitCode = code,
+                    stdout = stdout,
+                    stderr = stderr,
+                    channel = "shizuku",
+                    error = if (code == 0) null else "$stdout\n$stderr".trim().ifBlank { "cmd $serviceName exited with $code" }
+                )
+            }
+        }
+    }
+
+    /**
+     * Tier 2: Shizuku built-in `RishService` native C `fork()` / `execvpe()` / `waitpid()` engine
+     * (`TRANSACTION_createHost = 30000`, `TRANSACTION_getExitCode = 30002`).
+     * Note: `rikka_rish_RishHost.cpp` prepends `argv[0] = "/system/bin/sh"`, so `args` MUST be
+     * `arrayOf("-c", shellCmd)`.
+     */
+    private fun execViaShizukuRishSync(
+        shellCmd: String,
+        timeoutMs: Long = 20_000L,
+        skipAuthRecheck: Boolean = false
+    ): ShellExecResult {
+        if (!skipAuthRecheck && !isShizukuAuthorized()) {
+            return ShellExecResult(
+                ok = false,
+                exitCode = 126,
+                stdout = "",
+                stderr = "",
+                channel = "none",
+                error = "Shizuku 尚未运行或未授予 GrassBag 权限"
+            )
+        }
+        val binder = runCatching { Shizuku.getBinder() }.getOrNull()
+        if (binder == null || !runCatching { binder.pingBinder() }.getOrDefault(false)) {
+            return ShellExecResult(
+                ok = false,
+                exitCode = 126,
+                stdout = "",
+                stderr = "",
+                channel = "none",
+                error = "Shizuku Binder 未连接"
+            )
+        }
+
+        val lockWaitMs = minOf(timeoutMs, 8_000L).coerceAtLeast(400L)
+        val locked = runCatching { rishExecLock.tryLock(lockWaitMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!locked) {
+            return ShellExecResult(
+                ok = false,
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                channel = "shizuku",
+                error = "上一条 Shizuku Shell 命令仍在执行中，请稍候重试"
+            )
+        }
+
+        try {
+            val stdinPipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
+            val stdoutPipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
+            val stderrPipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
+            if (stdinPipe == null || stdoutPipe == null || stderrPipe == null) {
+                stdinPipe?.forEach { runCatching { it.close() } }
+                stdoutPipe?.forEach { runCatching { it.close() } }
+                stderrPipe?.forEach { runCatching { it.close() } }
+                return ShellExecResult(
+                    ok = false,
+                    exitCode = -1,
+                    stdout = "",
+                    stderr = "",
+                    channel = "shizuku",
+                    error = "创建 Rish 管道失败"
+                )
+            }
+
+            // Close stdin write-end immediately so child gets clean EOF if it reads from stdin
+            runCatching { stdinPipe[1].close() }
+
+            val startMs = SystemClock.elapsedRealtime()
+            val createOutcome = try {
+                runBoundedShizukuIpc(minOf(timeoutMs, 3_500L)) {
+                    val data = Parcel.obtain()
+                    val reply = Parcel.obtain()
+                    try {
+                        data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
+                        data.writeByte(0) // tty = 0 (non-PTY pipes for clean stdout/stderr separation)
+                        data.writeFileDescriptor(stdinPipe[0].fileDescriptor)
+                        data.writeFileDescriptor(stdoutPipe[1].fileDescriptor)
+                        data.writeFileDescriptor(stderrPipe[1].fileDescriptor)
+                        data.writeStringArray(arrayOf("-c", shellCmd))
+                        data.writeStringArray(DEFAULT_RISH_ENV)
+                        data.writeString("/data/local/tmp")
+                        val accepted = binder.transact(TRANSACTION_RISH_CREATE_HOST, data, reply, 0)
+                        if (!accepted) {
+                            throw UnsupportedOperationException("rish_transaction_unsupported")
+                        }
+                        reply.readException()
+                    } finally {
+                        data.recycle()
+                        reply.recycle()
+                    }
+                }
+            } finally {
+                // Parent FDs were duplicated across Binder into shizuku_server; close local ends immediately
+                // so EOF propagates as soon as the remote child exits!
+                runCatching { stdinPipe[0].close() }
+                runCatching { stdoutPipe[1].close() }
+                runCatching { stderrPipe[1].close() }
+            }
+
+            when (createOutcome) {
+                is BoundedIpcOutcome.TimedOut -> {
+                    runCatching { stdoutPipe[0].close() }
+                    runCatching { stderrPipe[0].close() }
+                    cachedShizukuShellHealthy = false
+                    cachedShizukuHealthy = false
+                    return ShellExecResult(
+                        ok = false,
+                        exitCode = -1,
+                        stdout = "",
+                        stderr = "",
+                        channel = "shizuku",
+                        error = "Shizuku 服务进程无响应（常见于 OriginOS / Android 17 后台冻结），请打开 Shizuku 重启服务或改用「无线调试直接配对」"
+                    )
+                }
+                is BoundedIpcOutcome.Failed -> {
+                    runCatching { stdoutPipe[0].close() }
+                    runCatching { stderrPipe[0].close() }
+                    val err = createOutcome.error
+                    if (err is SecurityException) {
+                        resetShizukuStaticPermissionCache()
+                    }
+                    return ShellExecResult(
+                        ok = false,
+                        exitCode = if (err is UnsupportedOperationException) -2 else -1,
+                        stdout = "",
+                        stderr = "",
+                        channel = "shizuku",
+                        error = err.message ?: err.javaClass.simpleName
+                    )
+                }
+                is BoundedIpcOutcome.Value -> Unit
+            }
+
+            val outBuf = ByteArrayOutputStream()
+            val errBuf = ByteArrayOutputStream()
+            val ioLatch = CountDownLatch(2)
+            val tOut = Thread({
+                try {
+                    drainStreamBounded(ParcelFileDescriptor.AutoCloseInputStream(stdoutPipe[0]), outBuf)
+                } finally {
+                    ioLatch.countDown()
+                }
+            }, "gb-rish-stdout").apply { isDaemon = true; start() }
+            val tErr = Thread({
+                try {
+                    drainStreamBounded(ParcelFileDescriptor.AutoCloseInputStream(stderrPipe[0]), errBuf)
+                } finally {
+                    ioLatch.countDown()
+                }
+            }, "gb-rish-stderr").apply { isDaemon = true; start() }
+
+            val remainingMs = (timeoutMs - (SystemClock.elapsedRealtime() - startMs)).coerceAtLeast(300L)
+            val finishedIo = runCatching { ioLatch.await(remainingMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            if (!finishedIo) {
+                // Closing stdoutPipe[0] triggers EPIPE in librish's transfer thread, which automatically
+                // sends SIGKILL to the forked remote child process!
+                runCatching { stdoutPipe[0].close() }
+                runCatching { stderrPipe[0].close() }
+                runCatching { tOut.join(250) }
+                runCatching { tErr.join(250) }
+                return ShellExecResult(
+                    ok = false,
+                    exitCode = -1,
+                    stdout = outBuf.toString(Charsets.UTF_8.name()),
+                    stderr = errBuf.toString(Charsets.UTF_8.name()),
+                    channel = "shizuku",
+                    error = "Shizuku 命令执行超时（超过 ${maxOf(1L, timeoutMs / 1000)} 秒）"
+                )
+            }
+
+            runCatching { stdoutPipe[0].close() }
+            runCatching { stderrPipe[0].close() }
+
+            // Poll TRANSACTION_RISH_GET_EXIT_CODE briefly while RishHost's native waitpid thread stores exitCode
+            var exitCode = 0
+            val exitPollDeadline = SystemClock.elapsedRealtime() + 360L
+            while (true) {
+                val codeOutcome = runBoundedShizukuIpc(700L) {
+                    val data = Parcel.obtain()
+                    val reply = Parcel.obtain()
+                    try {
+                        data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
+                        // Pass non-null `reply` (fixing upstream RishTerminal's null reply bug!)
+                        val ok = binder.transact(TRANSACTION_RISH_GET_EXIT_CODE, data, reply, 0)
+                        if (!ok) return@runBoundedShizukuIpc 0
+                        reply.readException()
+                        reply.readInt()
+                    } finally {
+                        data.recycle()
+                        reply.recycle()
+                    }
+                }
+                val polled = (codeOutcome as? BoundedIpcOutcome.Value)?.value ?: 0
+                if (polled != Int.MAX_VALUE) {
+                    exitCode = if (polled < 0) 1 else polled
+                    break
+                }
+                if (SystemClock.elapsedRealtime() >= exitPollDeadline) {
+                    exitCode = 0
+                    break
+                }
+                runCatching { Thread.sleep(15) }
+            }
+
+            cachedShizukuShellHealthy = true
+            cachedShizukuHealthy = true
+            lastShizukuHealthProbeMs = SystemClock.elapsedRealtime()
+
+            val stdout = outBuf.toString(Charsets.UTF_8.name())
+            val stderr = errBuf.toString(Charsets.UTF_8.name())
+            return ShellExecResult(
+                ok = exitCode == 0,
+                exitCode = exitCode,
+                stdout = stdout,
+                stderr = stderr,
+                channel = "shizuku",
+                error = if (exitCode == 0) null else "$stdout\n$stderr".trim().ifBlank { "Shizuku rish exited with $exitCode" }
+            )
+        } finally {
+            rishExecLock.unlock()
+        }
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun resolveShizukuNewProcessMethod(): Method {
         shizukuNewProcessMethod?.let { return it }
@@ -397,6 +1166,142 @@ object AdbPrivilegeController {
         return m
     }
 
+    /**
+     * Tier 3 legacy fallback used ONLY if a non-standard Shizuku/Sui fork does not implement
+     * `RishService` (`TRANSACTION_createHost = 30000`). Avoids touching `proc.outputStream`
+     * (redirecting `</dev/null` in shell instead) and uses `ShizukuRemoteProcess.waitForTimeout`.
+     */
+    private fun execViaLegacyShizukuRemoteProcessSync(shellCmd: String, timeoutMs: Long): ShellExecResult {
+        val createOutcome = runBoundedShizukuIpc(minOf(timeoutMs, 3_000L)) {
+            val method = resolveShizukuNewProcessMethod()
+            method.invoke(
+                null,
+                arrayOf("/system/bin/sh", "-c", "$shellCmd </dev/null"),
+                DEFAULT_RISH_ENV,
+                "/data/local/tmp"
+            ) as Process
+        }
+        val proc = when (createOutcome) {
+            is BoundedIpcOutcome.Value -> createOutcome.value
+            is BoundedIpcOutcome.TimedOut -> {
+                return ShellExecResult(
+                    ok = false,
+                    exitCode = -1,
+                    stdout = "",
+                    stderr = "",
+                    channel = "shizuku",
+                    error = "Shizuku 远程进程创建超时（服务无响应）"
+                )
+            }
+            is BoundedIpcOutcome.Failed -> {
+                val cause = createOutcome.error
+                return ShellExecResult(
+                    ok = false,
+                    exitCode = -1,
+                    stdout = "",
+                    stderr = "",
+                    channel = "shizuku",
+                    error = "Shizuku 远程进程创建失败：${cause.message ?: cause.javaClass.simpleName}"
+                )
+            }
+        }
+
+        val outBuf = ByteArrayOutputStream()
+        val errBuf = ByteArrayOutputStream()
+        val tOut = Thread({
+            runCatching { drainStreamBounded(proc.inputStream, outBuf) }
+        }, "gb-shizuku-legacy-out").apply { isDaemon = true; start() }
+        val tErr = Thread({
+            runCatching { drainStreamBounded(proc.errorStream, errBuf) }
+        }, "gb-shizuku-legacy-err").apply { isDaemon = true; start() }
+
+        val exited = runCatching {
+            if (proc is ShizukuRemoteProcess) {
+                proc.waitForTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            } else {
+                proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            }
+        }.getOrDefault(false)
+
+        if (!exited) {
+            runCatching { proc.destroy() }
+            runCatching { proc.inputStream.close() }
+            runCatching { proc.errorStream.close() }
+            runCatching { tOut.join(250) }
+            runCatching { tErr.join(250) }
+            return ShellExecResult(
+                ok = false,
+                exitCode = -1,
+                stdout = outBuf.toString(Charsets.UTF_8.name()),
+                stderr = errBuf.toString(Charsets.UTF_8.name()),
+                channel = "shizuku",
+                error = "Shizuku 命令执行超时（超过 ${maxOf(1L, timeoutMs / 1000)} 秒）"
+            )
+        }
+        runCatching { tOut.join(400) }
+        runCatching { tErr.join(400) }
+        val code = runCatching { proc.exitValue() }.getOrDefault(0)
+        val stdout = outBuf.toString(Charsets.UTF_8.name())
+        val stderr = errBuf.toString(Charsets.UTF_8.name())
+        return ShellExecResult(
+            ok = code == 0,
+            exitCode = code,
+            stdout = stdout,
+            stderr = stderr,
+            channel = "shizuku",
+            error = if (code == 0) null else "$stdout\n$stderr".trim().ifBlank { "Shizuku shell exited with $code" }
+        )
+    }
+
+    /**
+     * Parses simple single-command Android system service invocations (`cmd <svc> ...`, `pm ...`,
+     * `settings ...`, `appops ...`, `device_config ...`, `wm ...`, `dpm ...`) so they can run
+     * directly over `ShizukuBinderWrapper` in ~5ms without spawning any shell subprocess!
+     */
+    private fun tryParseDirectSystemServiceCommand(rawCmd: String): Pair<String, Array<String>>? {
+        val trimmed = rawCmd.trim()
+        if (trimmed.isEmpty()) return null
+        // Any compound shell syntax, pipes, redirects, variable expansions, or newlines must use Rish /bin/sh
+        if (trimmed.any { it in ";|&><$`\\\n\r()*?[]{}!~" }) return null
+
+        val tokens = ArrayList<String>()
+        val cur = StringBuilder()
+        var quote: Char = '\u0000'
+        for (ch in trimmed) {
+            when {
+                quote != '\u0000' -> {
+                    if (ch == quote) quote = '\u0000' else cur.append(ch)
+                }
+                ch == '\'' || ch == '"' -> quote = ch
+                ch.isWhitespace() -> {
+                    if (cur.isNotEmpty()) {
+                        tokens.add(cur.toString())
+                        cur.setLength(0)
+                    }
+                }
+                else -> cur.append(ch)
+            }
+        }
+        if (quote != '\u0000') return null
+        if (cur.isNotEmpty()) tokens.add(cur.toString())
+        if (tokens.isEmpty()) return null
+
+        val head = tokens[0].substringAfterLast('/')
+        return when (head) {
+            "cmd" -> {
+                if (tokens.size < 2) null
+                else tokens[1] to tokens.subList(2, tokens.size).toTypedArray()
+            }
+            "pm" -> "package" to tokens.subList(1, tokens.size).toTypedArray()
+            "settings" -> "settings" to tokens.subList(1, tokens.size).toTypedArray()
+            "appops" -> "appops" to tokens.subList(1, tokens.size).toTypedArray()
+            "device_config" -> "device_config" to tokens.subList(1, tokens.size).toTypedArray()
+            "dpm" -> "device_policy" to tokens.subList(1, tokens.size).toTypedArray()
+            "wm" -> "window" to tokens.subList(1, tokens.size).toTypedArray()
+            else -> null
+        }
+    }
+
     fun execViaShizukuSync(shellCmd: String, timeoutMs: Long = 20_000L): ShellExecResult {
         if (!isShizukuAuthorized()) {
             return ShellExecResult(
@@ -408,77 +1313,28 @@ object AdbPrivilegeController {
                 error = "Shizuku 尚未运行或未授予 GrassBag 权限"
             )
         }
-        val proc = try {
-            val method = resolveShizukuNewProcessMethod()
-            method.invoke(null, arrayOf("sh", "-c", shellCmd), null, null) as Process
-        } catch (t: Throwable) {
-            val cause = t.cause ?: t
-            return ShellExecResult(
-                ok = false,
-                exitCode = -1,
-                stdout = "",
-                stderr = "",
-                channel = "shizuku",
-                error = "Shizuku 远程进程创建失败：${cause.message ?: cause.javaClass.simpleName}"
+        // Fast-path: direct system_server SHELL_COMMAND_TRANSACTION for single `pm`/`cmd`/`settings`/`appops` calls
+        val directSvc = tryParseDirectSystemServiceCommand(shellCmd)
+        if (directSvc != null) {
+            val directRes = execSystemServiceShellCommandViaShizuku(
+                serviceName = directSvc.first,
+                args = directSvc.second,
+                timeoutMs = minOf(timeoutMs, 10_000L),
+                skipAuthRecheck = true
             )
+            if (directRes.ok || (directRes.exitCode > 0 && directRes.error?.contains("未找到系统服务") != true)) {
+                return directRes
+            }
         }
-        runCatching { proc.outputStream.close() }
-        val outBuf = ByteArrayOutputStream()
-        val errBuf = ByteArrayOutputStream()
-        val tOut = Thread({
-            runCatching {
-                val buf = ByteArray(8192)
-                while (true) {
-                    val n = proc.inputStream.read(buf)
-                    if (n <= 0) break
-                    if (outBuf.size() < 262_144) {
-                        outBuf.write(buf, 0, minOf(n, 262_144 - outBuf.size()))
-                    }
-                }
-            }
-        }, "gb-shizuku-stdout").apply { isDaemon = true; start() }
-        val tErr = Thread({
-            runCatching {
-                val buf = ByteArray(8192)
-                while (true) {
-                    val n = proc.errorStream.read(buf)
-                    if (n <= 0) break
-                    if (errBuf.size() < 262_144) {
-                        errBuf.write(buf, 0, minOf(n, 262_144 - errBuf.size()))
-                    }
-                }
-            }
-        }, "gb-shizuku-stderr").apply { isDaemon = true; start() }
 
-        val exited = runCatching { proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-        if (!exited) {
-            runCatching { proc.destroy() }
-            runCatching { proc.inputStream.close() }
-            runCatching { proc.errorStream.close() }
-            runCatching { tOut.join(300) }
-            runCatching { tErr.join(300) }
-            return ShellExecResult(
-                ok = false,
-                exitCode = -1,
-                stdout = outBuf.toString(Charsets.UTF_8.name()),
-                stderr = errBuf.toString(Charsets.UTF_8.name()),
-                channel = "shizuku",
-                error = "Shizuku 命令执行超时（超过 ${timeoutMs / 1000} 秒）"
-            )
+        // Primary general shell path: native RishService (`TRANSACTION_createHost = 30000`)
+        val rishRes = execViaShizukuRishSync(shellCmd, timeoutMs = timeoutMs, skipAuthRecheck = true)
+        if (rishRes.exitCode != -2 && rishRes.error != "rish_transaction_unsupported") {
+            return rishRes
         }
-        runCatching { tOut.join(400) }
-        runCatching { tErr.join(400) }
-        val code = runCatching { proc.exitValue() }.getOrDefault(1)
-        val stdout = outBuf.toString(Charsets.UTF_8.name())
-        val stderr = errBuf.toString(Charsets.UTF_8.name())
-        return ShellExecResult(
-            ok = code == 0,
-            exitCode = code,
-            stdout = stdout,
-            stderr = stderr,
-            channel = "shizuku",
-            error = if (code == 0) null else "$stdout\n$stderr".trim().ifBlank { "Shizuku shell exited with $code" }
-        )
+
+        // Legacy fallback only for custom forks lacking RishService
+        return execViaLegacyShizukuRemoteProcessSync(shellCmd, timeoutMs)
     }
 
     // -------------------------------------------------------------------------
@@ -783,7 +1639,6 @@ object AdbPrivilegeController {
                     }
                 }
                 override fun onServiceLost(service: NsdServiceInfo) {
-                    // Pairing dialog in Settings was closed or expired
                     if (pairingModeActive && !pairingBusy) {
                         discoveredPairingPort = 0
                         discoveredPairingHost = ""
@@ -913,7 +1768,6 @@ object AdbPrivilegeController {
     private fun parsePairingUserInput(rawInput: String, explicitHost: String?, explicitPort: Int?): ParsedPairingInput? {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return null
-        // Case 1: explicit `<host>:<port> <code>` or `<port> <code>` typed into notification RemoteInput
         val hostPortCode = Regex("""^([0-9a-zA-Z.:-]+):(\d{2,5})[\s,;/]+(\d{6})$""").matchEntire(trimmed)
         if (hostPortCode != null) {
             return ParsedPairingInput(
@@ -930,7 +1784,6 @@ object AdbPrivilegeController {
                 code = portAndCode.groupValues[2]
             )
         }
-        // Case 2: standard 6-digit pairing code (allow spaces like `123 456`)
         val digitsOnly = trimmed.filter { it.isDigit() }
         if (digitsOnly.length == 6) {
             return ParsedPairingInput(
@@ -998,7 +1851,6 @@ object AdbPrivilegeController {
             lastErrorMessage = err
             return mapOf("ok" to false, "error" to err, "status" to getStatusSync())
         }
-        // Wait briefly up to 1.8s if mDNS resolution is just finishing right as the user hits submit
         var pairPort = parsed.port ?: discoveredPairingPort
         if (pairPort <= 0) {
             val deadline = SystemClock.elapsedRealtime() + 1800L
@@ -1056,7 +1908,6 @@ object AdbPrivilegeController {
                 return mapOf("ok" to false, "error" to err, "status" to getStatusSync())
             }
 
-            // Pairing succeeded! Stop pairing mDNS discovery and immediately auto-connect `_adb-tls-connect._tcp`!
             pairingModeActive = false
             discoveredPairingPort = 0
             discoveredPairingHost = ""
@@ -1120,7 +1971,21 @@ object AdbPrivilegeController {
             if (!silent) lastErrorMessage = err
             return mapOf("ok" to false, "error" to err, "status" to getStatusSync())
         }
+        acquireMulticastLockIfNeeded()
         ensureConnectDiscoveryStarted()
+
+        // If GrassBag already holds WRITE_SECURE_SETTINGS and no connect port is visible yet,
+        // opportunistically ensure `adb_wifi_enabled = 1` when user explicitly asked to reconnect!
+        if (!silent && explicitPort == null && discoveredConnectPort <= 0 && hasWriteSecureSettingsPermission()) {
+            runCatching {
+                Settings.Global.putInt(appCtx.contentResolver, "adb_wifi_enabled", 1)
+            }
+            val waitDeadline = SystemClock.elapsedRealtime() + 2_200L
+            while (discoveredConnectPort <= 0 && SystemClock.elapsedRealtime() < waitDeadline) {
+                runCatching { Thread.sleep(160) }
+            }
+        }
+
         val port = explicitPort?.takeIf { it in 1..65535 } ?: discoveredConnectPort
         if (port !in 1..65535) {
             refreshConnectedAdbDevicesSync(rt, force = true)
@@ -1228,54 +2093,263 @@ object AdbPrivilegeController {
     // Unified Privileged Execution & 1-Tap Grant All Permissions
     // -------------------------------------------------------------------------
 
+    private fun execViaWirelessAdbIfConnectedSync(shellCmd: String, timeoutMs: Long): ShellExecResult? {
+        val rt = ensureRuntime() ?: return null
+        if (!rt.isContainerAdbReady()) return null
+        var serial = refreshConnectedAdbDevicesSync(rt, force = false)
+        if (serial.isBlank() && discoveredConnectPort > 0 && hasSavedAdbKeypair(rt)) {
+            connectWirelessAdbSync(discoveredConnectHost, discoveredConnectPort, silent = true)
+            serial = connectedAdbSerial
+        }
+        if (serial.isBlank()) return null
+        val res = rt.execContainerAdbCommandSync(
+            adbArgs = listOf("-s", serial, "shell", shellCmd),
+            timeoutMs = timeoutMs
+        )
+        return ShellExecResult(
+            ok = res.ok,
+            exitCode = res.exitCode,
+            stdout = res.stdout,
+            stderr = res.stderr,
+            channel = "wireless_adb",
+            error = res.error
+        )
+    }
+
     fun execPrivilegedShellSync(shellCmd: String, timeoutMs: Long = 22_000L): ShellExecResult {
-        // 1. Prefer direct Shizuku Binder execution when authorized (0 TCP overhead, works even before container bootstrap!)
+        var shizukuFailErr: String? = null
+        // 1. Prefer direct Shizuku execution when authorized & healthy; automatically fall through
+        //    to Wireless ADB if Shizuku is frozen/unhealthy!
         if (isShizukuAuthorized()) {
-            return execViaShizukuSync(shellCmd, timeoutMs)
+            if (probeShizukuHealthSync(force = false)) {
+                val shizukuRes = execViaShizukuSync(shellCmd, timeoutMs)
+                if (shizukuRes.ok || shizukuRes.exitCode > 0) {
+                    return shizukuRes
+                }
+                shizukuFailErr = shizukuRes.error
+            } else {
+                shizukuFailErr = cachedShizukuHealthError
+            }
         }
+
         // 2. Fall back to connected local Wireless ADB inside the Ubuntu container
-        val rt = ensureRuntime()
-        if (rt != null && rt.isContainerAdbReady()) {
-            var serial = refreshConnectedAdbDevicesSync(rt, force = false)
-            if (serial.isBlank() && discoveredConnectPort > 0 && hasSavedAdbKeypair(rt)) {
-                connectWirelessAdbSync(discoveredConnectHost, discoveredConnectPort, silent = true)
-                serial = connectedAdbSerial
-            }
-            if (serial.isNotBlank()) {
-                val res = rt.execContainerAdbCommandSync(
-                    adbArgs = listOf("-s", serial, "shell", shellCmd),
-                    timeoutMs = timeoutMs
-                )
-                return ShellExecResult(
-                    ok = res.ok,
-                    exitCode = res.exitCode,
-                    stdout = res.stdout,
-                    stderr = res.stderr,
-                    channel = "wireless_adb",
-                    error = res.error
-                )
-            }
-        }
+        execViaWirelessAdbIfConnectedSync(shellCmd, timeoutMs)?.let { return it }
+
         return ShellExecResult(
             ok = false,
             exitCode = 126,
             stdout = "",
             stderr = "",
-            channel = "none",
-            error = "尚未授权 Shizuku 或连接无线调试 ADB，请先完成其中任意一种授权"
+            channel = if (shizukuFailErr != null) "shizuku" else "none",
+            error = shizukuFailErr ?: "尚未授权 Shizuku 或连接无线调试 ADB，请先完成其中任意一种授权"
         )
     }
 
+    private fun computeNextAccessibilityList(
+        currentRaw: String?,
+        a11yFull: String,
+        a11yShort: String
+    ): Pair<String, String> {
+        val cleanItems = currentRaw
+            .orEmpty()
+            .trim()
+            .takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+            ?.split(':')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() && it != a11yFull && it != a11yShort }
+            .orEmpty()
+        val cleanList = cleanItems.joinToString(":")
+        val nextList = if (cleanList.isEmpty()) a11yFull else "$cleanList:$a11yFull"
+        return cleanList to nextList
+    }
+
     /**
-     * Grants all GrassBag Android permissions in a single atomic privileged shell invocation:
-     *  - Unlocks Android 13+ `ACCESS_RESTRICTED_SETTINGS`
-     *  - Enables (or cleanly re-binds if stuck) `GrassBagAccessibilityService` while preserving all
-     *    existing user accessibility services
-     *  - Grants `SYSTEM_ALERT_WINDOW` (overlay), `MANAGE_EXTERNAL_STORAGE` / storage permissions,
-     *    `POST_NOTIFICATIONS`, `RECORD_AUDIO`, and `CAMERA`
-     *  - Whitelists GrassBag from Doze / battery optimization (`deviceidle whitelist`) and allows
-     *    unrestricted background execution (`RUN_IN_BACKGROUND` + `RUN_ANY_IN_BACKGROUND`)
-     *  - Best-effort relaxes Android 12+ phantom-process killer limit for stable background Linux containers
+     * Enables (or cleanly re-binds if stuck) `GrassBagAccessibilityService` directly in-process
+     * via `ContentResolver` whenever GrassBag holds `WRITE_SECURE_SETTINGS`.
+     */
+    private fun enableAccessibilityInProcessViaSecureSettings(forceRebind: Boolean): Boolean {
+        if (!::appCtx.isInitialized || !hasWriteSecureSettingsPermission()) return false
+        return runCatching {
+            val pkg = appCtx.packageName
+            val a11yFull = "$pkg/${GrassBagAccessibilityService::class.java.name}"
+            val a11yShort = "$pkg/.GrassBagAccessibilityService"
+            val cr = appCtx.contentResolver
+            val cur = Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            val (cleanList, nextList) = computeNextAccessibilityList(cur, a11yFull, a11yShort)
+            if (forceRebind) {
+                Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, cleanList)
+                runCatching { Thread.sleep(240) }
+            }
+            val ok1 = Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, nextList)
+            val ok2 = Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, 1)
+            ok1 && ok2
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Pure-Binder 1-Tap Permission Auto-Granter via `ShizukuBinderWrapper` -> `system_server`:
+     * Grants all 6 core permission groups + permanent `WRITE_SECURE_SETTINGS` in ~80ms with ZERO
+     * `sh` subprocesses and ZERO `Shizuku.newProcess()` risk.
+     */
+    private fun grantAllPermissionsViaShizukuBinderSync(
+        pkg: String,
+        a11yFull: String,
+        a11yShort: String,
+        sdk: Int,
+        forceRebind: Boolean
+    ): Pair<Boolean, LinkedHashMap<String, String>> {
+        val grantedItems = LinkedHashMap<String, String>()
+        val userId = AndroidProcess.myUid() / 100_000
+
+        fun pmGrant(perm: String): ShellExecResult {
+            val args = if (userId != 0) {
+                arrayOf("grant", "--user", userId.toString(), pkg, perm)
+            } else {
+                arrayOf("grant", pkg, perm)
+            }
+            return execSystemServiceShellCommandViaShizuku("package", args, timeoutMs = 4_000L, skipAuthRecheck = true)
+        }
+
+        fun appOpsAllow(op: String): ShellExecResult {
+            val args = if (userId != 0) {
+                arrayOf("set", "--user", userId.toString(), pkg, op, "allow")
+            } else {
+                arrayOf("set", pkg, op, "allow")
+            }
+            return execSystemServiceShellCommandViaShizuku("appops", args, timeoutMs = 4_000L, skipAuthRecheck = true)
+        }
+
+        // 0. Android 13+ Restricted Settings unlock + permanent WRITE_SECURE_SETTINGS grant
+        if (sdk >= 33) {
+            appOpsAllow("ACCESS_RESTRICTED_SETTINGS")
+        }
+        pmGrant(Manifest.permission.WRITE_SECURE_SETTINGS)
+
+        // 1. Accessibility Service (in-process Settings.Secure first, fallback to "settings" service Binder)
+        var a11yOk = enableAccessibilityInProcessViaSecureSettings(forceRebind)
+        if (!a11yOk) {
+            val curRes = execSystemServiceShellCommandViaShizuku(
+                "settings",
+                arrayOf("get", "secure", "enabled_accessibility_services"),
+                timeoutMs = 4_000L,
+                skipAuthRecheck = true
+            )
+            if (curRes.error?.contains("超时") == true) {
+                return false to grantedItems
+            }
+            val (cleanList, nextList) = computeNextAccessibilityList(curRes.stdout, a11yFull, a11yShort)
+            if (forceRebind) {
+                execSystemServiceShellCommandViaShizuku(
+                    "settings",
+                    arrayOf("put", "secure", "enabled_accessibility_services", cleanList),
+                    timeoutMs = 4_000L,
+                    skipAuthRecheck = true
+                )
+                runCatching { Thread.sleep(240) }
+            }
+            val putList = execSystemServiceShellCommandViaShizuku(
+                "settings",
+                arrayOf("put", "secure", "enabled_accessibility_services", nextList),
+                timeoutMs = 4_000L,
+                skipAuthRecheck = true
+            )
+            val putFlag = execSystemServiceShellCommandViaShizuku(
+                "settings",
+                arrayOf("put", "secure", "accessibility_enabled", "1"),
+                timeoutMs = 4_000L,
+                skipAuthRecheck = true
+            )
+            a11yOk = putList.ok && putFlag.ok
+        }
+        grantedItems["accessibility"] = if (a11yOk) "ok" else "warn"
+
+        // 2. Overlay (SYSTEM_ALERT_WINDOW)
+        val overlayRes = appOpsAllow("SYSTEM_ALERT_WINDOW")
+        grantedItems["overlay"] = if (overlayRes.ok) "ok" else "warn"
+
+        // 3. Battery optimization whitelist & unrestricted background execution
+        execSystemServiceShellCommandViaShizuku(
+            "deviceidle",
+            arrayOf("whitelist", "+$pkg"),
+            timeoutMs = 4_000L,
+            skipAuthRecheck = true
+        )
+        appOpsAllow("RUN_IN_BACKGROUND")
+        appOpsAllow("RUN_ANY_IN_BACKGROUND")
+        appOpsAllow("WAKE_LOCK")
+        execSystemServiceShellCommandViaShizuku(
+            "activity",
+            arrayOf("set-standby-bucket", pkg, "active"),
+            timeoutMs = 4_000L,
+            skipAuthRecheck = true
+        )
+        grantedItems["battery"] = "ok"
+
+        // 4. All Files Access / External Storage
+        if (sdk >= 30) {
+            val storageRes = appOpsAllow("MANAGE_EXTERNAL_STORAGE")
+            grantedItems["storage"] = if (storageRes.ok) "ok" else "warn"
+        } else {
+            pmGrant(Manifest.permission.READ_EXTERNAL_STORAGE)
+            pmGrant(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            grantedItems["storage"] = "ok"
+        }
+
+        // 5. Notifications (Android 13+ POST_NOTIFICATIONS + AppOps)
+        if (sdk >= 33) {
+            pmGrant(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        appOpsAllow("POST_NOTIFICATION")
+        grantedItems["notifications"] = "ok"
+
+        // 6. Microphone & Camera runtime permissions
+        pmGrant(Manifest.permission.RECORD_AUDIO)
+        appOpsAllow("RECORD_AUDIO")
+        pmGrant(Manifest.permission.CAMERA)
+        appOpsAllow("CAMERA")
+        grantedItems["microphone"] = "ok"
+
+        // 7. Best-effort Android 12+ Phantom Process Killer relaxation for container stability
+        if (sdk >= 31) {
+            if (hasWriteSecureSettingsPermission()) {
+                runCatching {
+                    Settings.Global.putString(
+                        appCtx.contentResolver,
+                        "settings_enable_monitor_phantom_procs",
+                        "false"
+                    )
+                }
+            }
+            execSystemServiceShellCommandViaShizuku(
+                "settings",
+                arrayOf("put", "global", "settings_enable_monitor_phantom_procs", "false"),
+                timeoutMs = 3_500L,
+                skipAuthRecheck = true
+            )
+            execSystemServiceShellCommandViaShizuku(
+                "device_config",
+                arrayOf("set_sync_disabled_for_tests", "persistent"),
+                timeoutMs = 3_500L,
+                skipAuthRecheck = true
+            )
+            execSystemServiceShellCommandViaShizuku(
+                "device_config",
+                arrayOf("put", "activity_manager", "max_phantom_processes", "2147483647"),
+                timeoutMs = 3_500L,
+                skipAuthRecheck = true
+            )
+            grantedItems["phantom_procs"] = "ok"
+        }
+
+        val anySucceeded = a11yOk || overlayRes.ok || hasWriteSecureSettingsPermission()
+        return anySucceeded to grantedItems
+    }
+
+    /**
+     * Grants all GrassBag Android permissions in a single atomic operation:
+     *  - Tier 1: Pure `ShizukuBinderWrapper` direct `system_server` calls (~80ms, zero `sh` process)
+     *  - Tier 2: Connected local Wireless ADB (`/usr/bin/adb -s <serial> shell ...`)
+     *  - Tier 3: Offline in-process Accessibility self-heal via permanently granted `WRITE_SECURE_SETTINGS`
      */
     fun grantAllPermissionsSync(): Map<String, Any?> {
         if (!::appCtx.isInitialized) {
@@ -1292,121 +2366,160 @@ object AdbPrivilegeController {
             val wasSettingOn = GrassBagAccessibilityService.isSettingEnabled(appCtx, precheckedSystemBound = wasSystemBound)
             val forceRebind = wasSettingOn && !GrassBagAccessibilityService.isRunning()
 
-            val script = buildString {
-                append("PKG='$pkg'; ")
-                append("A11Y_FULL='$a11yFull'; ")
-                append("A11Y_SHORT='$a11yShort'; ")
-                append("run_op() { \"\$@\" >/dev/null 2>&1 || true; }; ")
-
-                // 0. Android 13+ Restricted Settings unlock so Accessibility never blocks
-                if (sdk >= 33) {
-                    append("run_op cmd appops set \"\$PKG\" ACCESS_RESTRICTED_SETTINGS allow; ")
-                    append("run_op appops set \"\$PKG\" ACCESS_RESTRICTED_SETTINGS allow; ")
-                }
-
-                // 1. Accessibility Service (preserving other enabled services; clean toggle-off/on if stuck!)
-                append("CUR_A11Y=\$(settings get secure enabled_accessibility_services 2>/dev/null || echo ''); ")
-                append("if [ \"\$CUR_A11Y\" = 'null' ]; then CUR_A11Y=''; fi; ")
-                append("CLEAN_LIST=''; ")
-                append("OLD_IFS=\"\$IFS\"; IFS=':'; ")
-                append("for item in \$CUR_A11Y; do ")
-                append("  if [ -n \"\$item\" ] && [ \"\$item\" != \"\$A11Y_FULL\" ] && [ \"\$item\" != \"\$A11Y_SHORT\" ]; then ")
-                append("    if [ -z \"\$CLEAN_LIST\" ]; then CLEAN_LIST=\"\$item\"; else CLEAN_LIST=\"\${CLEAN_LIST}:\${item}\"; fi; ")
-                append("  fi; ")
-                append("done; ")
-                append("IFS=\"\$OLD_IFS\"; ")
-                if (forceRebind) {
-                    append("settings put secure enabled_accessibility_services \"\$CLEAN_LIST\" >/dev/null 2>&1 || true; ")
-                    append("sleep 0.25; ")
-                }
-                append("if [ -z \"\$CLEAN_LIST\" ]; then NEXT_A11Y=\"\$A11Y_FULL\"; else NEXT_A11Y=\"\${CLEAN_LIST}:\${A11Y_FULL}\"; fi; ")
-                append("if settings put secure enabled_accessibility_services \"\$NEXT_A11Y\" >/dev/null 2>&1 && ")
-                append("   settings put secure accessibility_enabled 1 >/dev/null 2>&1; then ")
-                append("  echo 'GB_GRANT:accessibility:ok'; ")
-                append("else echo 'GB_GRANT:accessibility:warn'; fi; ")
-
-                // 2. Overlay (SYSTEM_ALERT_WINDOW)
-                append("if cmd appops set \"\$PKG\" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1 || appops set \"\$PKG\" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1; then ")
-                append("  echo 'GB_GRANT:overlay:ok'; else echo 'GB_GRANT:overlay:warn'; fi; ")
-
-                // 3. Battery optimization whitelist & unrestricted background run
-                append("run_op dumpsys deviceidle whitelist +\"\$PKG\"; ")
-                append("run_op cmd deviceidle whitelist +\"\$PKG\"; ")
-                append("run_op cmd appops set \"\$PKG\" RUN_IN_BACKGROUND allow; ")
-                append("run_op cmd appops set \"\$PKG\" RUN_ANY_IN_BACKGROUND allow; ")
-                append("run_op cmd appops set \"\$PKG\" WAKE_LOCK allow; ")
-                append("run_op am set-standby-bucket \"\$PKG\" active; ")
-                append("echo 'GB_GRANT:battery:ok'; ")
-
-                // 4. All Files Access / External Storage
-                if (sdk >= 30) {
-                    append("if cmd appops set \"\$PKG\" MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1 || appops set \"\$PKG\" MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1; then ")
-                    append("  echo 'GB_GRANT:storage:ok'; else echo 'GB_GRANT:storage:warn'; fi; ")
-                } else {
-                    append("run_op pm grant \"\$PKG\" android.permission.READ_EXTERNAL_STORAGE; ")
-                    append("run_op pm grant \"\$PKG\" android.permission.WRITE_EXTERNAL_STORAGE; ")
-                    append("echo 'GB_GRANT:storage:ok'; ")
-                }
-                append("run_op pm grant \"\$PKG\" android.permission.READ_MEDIA_IMAGES; ")
-                append("run_op pm grant \"\$PKG\" android.permission.READ_MEDIA_VIDEO; ")
-                append("run_op pm grant \"\$PKG\" android.permission.READ_MEDIA_AUDIO; ")
-
-                // 5. Notifications (Android 13+ POST_NOTIFICATIONS + AppOps)
-                if (sdk >= 33) {
-                    append("run_op pm grant \"\$PKG\" android.permission.POST_NOTIFICATIONS; ")
-                }
-                append("run_op cmd appops set \"\$PKG\" POST_NOTIFICATION allow; ")
-                append("echo 'GB_GRANT:notifications:ok'; ")
-
-                // 6. Microphone & Camera runtime permissions
-                append("run_op pm grant \"\$PKG\" android.permission.RECORD_AUDIO; ")
-                append("run_op cmd appops set \"\$PKG\" RECORD_AUDIO allow; ")
-                append("run_op pm grant \"\$PKG\" android.permission.CAMERA; ")
-                append("run_op cmd appops set \"\$PKG\" CAMERA allow; ")
-                append("echo 'GB_GRANT:microphone:ok'; ")
-
-                // 7. Best-effort Android 12+ Phantom Process Killer relaxation for container stability
-                if (sdk >= 31) {
-                    append("run_op settings put global settings_enable_monitor_phantom_procs false; ")
-                    append("run_op device_config set_sync_disabled_for_tests persistent; ")
-                    append("run_op device_config put activity_manager max_phantom_processes 2147483647; ")
-                    append("echo 'GB_GRANT:phantom_procs:ok'; ")
-                }
-            }
-
-            val execRes = execPrivilegedShellSync(script, timeoutMs = 25_000L)
-            if (!execRes.ok && execRes.channel == "none") {
-                lastErrorMessage = execRes.error
-                return mapOf(
-                    "ok" to false,
-                    "error" to (execRes.error ?: "尚未完成 Shizuku 或无线 ADB 授权"),
-                    "status" to getStatusSync()
-                )
-            }
-
+            var usedChannel = "none"
+            var channelLabel = "ADB"
             val grantedItems = LinkedHashMap<String, String>()
-            for (line in execRes.stdout.lines()) {
-                val trimmed = line.trim()
-                if (trimmed.startsWith("GB_GRANT:")) {
-                    val parts = trimmed.split(':')
-                    if (parts.size >= 3) {
-                        grantedItems[parts[1]] = parts[2]
+            var shizukuAttemptError: String? = null
+
+            // Path 1: Direct Shizuku Binder execution (no shell / no newProcess!)
+            if (isShizukuAuthorized(forceLiveCheck = true)) {
+                val (okBinder, items) = grantAllPermissionsViaShizukuBinderSync(
+                    pkg = pkg,
+                    a11yFull = a11yFull,
+                    a11yShort = a11yShort,
+                    sdk = sdk,
+                    forceRebind = forceRebind
+                )
+                if (okBinder) {
+                    usedChannel = "shizuku"
+                    channelLabel = "Shizuku"
+                    grantedItems.putAll(items)
+                } else {
+                    shizukuAttemptError = cachedShizukuHealthError
+                        ?: "Shizuku 服务进程无响应（可能被系统后台冻结），请打开 Shizuku 重启服务或改用无线调试直接配对"
+                }
+            }
+
+            // Path 2: Local Wireless ADB inside Ubuntu container
+            if (usedChannel == "none") {
+                val script = buildString {
+                    append("PKG='$pkg'; ")
+                    append("A11Y_FULL='$a11yFull'; ")
+                    append("A11Y_SHORT='$a11yShort'; ")
+                    append("run_op() { \"\$@\" >/dev/null 2>&1 || true; }; ")
+
+                    if (sdk >= 33) {
+                        append("run_op cmd appops set \"\$PKG\" ACCESS_RESTRICTED_SETTINGS allow; ")
+                        append("run_op appops set \"\$PKG\" ACCESS_RESTRICTED_SETTINGS allow; ")
+                    }
+                    // Persist WRITE_SECURE_SETTINGS so GrassBag can self-heal Accessibility offline forever!
+                    append("run_op pm grant \"\$PKG\" android.permission.WRITE_SECURE_SETTINGS; ")
+
+                    append("CUR_A11Y=\$(settings get secure enabled_accessibility_services 2>/dev/null || echo ''); ")
+                    append("if [ \"\$CUR_A11Y\" = 'null' ]; then CUR_A11Y=''; fi; ")
+                    append("CLEAN_LIST=''; ")
+                    append("OLD_IFS=\"\$IFS\"; IFS=':'; ")
+                    append("for item in \$CUR_A11Y; do ")
+                    append("  if [ -n \"\$item\" ] && [ \"\$item\" != \"\$A11Y_FULL\" ] && [ \"\$item\" != \"\$A11Y_SHORT\" ]; then ")
+                    append("    if [ -z \"\$CLEAN_LIST\" ]; then CLEAN_LIST=\"\$item\"; else CLEAN_LIST=\"\${CLEAN_LIST}:\${item}\"; fi; ")
+                    append("  fi; ")
+                    append("done; ")
+                    append("IFS=\"\$OLD_IFS\"; ")
+                    if (forceRebind) {
+                        append("settings put secure enabled_accessibility_services \"\$CLEAN_LIST\" >/dev/null 2>&1 || true; ")
+                        append("sleep 0.25; ")
+                    }
+                    append("if [ -z \"\$CLEAN_LIST\" ]; then NEXT_A11Y=\"\$A11Y_FULL\"; else NEXT_A11Y=\"\${CLEAN_LIST}:\${A11Y_FULL}\"; fi; ")
+                    append("if settings put secure enabled_accessibility_services \"\$NEXT_A11Y\" >/dev/null 2>&1 && ")
+                    append("   settings put secure accessibility_enabled 1 >/dev/null 2>&1; then ")
+                    append("  echo 'GB_GRANT:accessibility:ok'; ")
+                    append("else echo 'GB_GRANT:accessibility:warn'; fi; ")
+
+                    append("if cmd appops set \"\$PKG\" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1 || appops set \"\$PKG\" SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1; then ")
+                    append("  echo 'GB_GRANT:overlay:ok'; else echo 'GB_GRANT:overlay:warn'; fi; ")
+
+                    append("run_op dumpsys deviceidle whitelist +\"\$PKG\"; ")
+                    append("run_op cmd deviceidle whitelist +\"\$PKG\"; ")
+                    append("run_op cmd appops set \"\$PKG\" RUN_IN_BACKGROUND allow; ")
+                    append("run_op cmd appops set \"\$PKG\" RUN_ANY_IN_BACKGROUND allow; ")
+                    append("run_op cmd appops set \"\$PKG\" WAKE_LOCK allow; ")
+                    append("run_op am set-standby-bucket \"\$PKG\" active; ")
+                    append("echo 'GB_GRANT:battery:ok'; ")
+
+                    if (sdk >= 30) {
+                        append("if cmd appops set \"\$PKG\" MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1 || appops set \"\$PKG\" MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1; then ")
+                        append("  echo 'GB_GRANT:storage:ok'; else echo 'GB_GRANT:storage:warn'; fi; ")
+                    } else {
+                        append("run_op pm grant \"\$PKG\" android.permission.READ_EXTERNAL_STORAGE; ")
+                        append("run_op pm grant \"\$PKG\" android.permission.WRITE_EXTERNAL_STORAGE; ")
+                        append("echo 'GB_GRANT:storage:ok'; ")
+                    }
+
+                    if (sdk >= 33) {
+                        append("run_op pm grant \"\$PKG\" android.permission.POST_NOTIFICATIONS; ")
+                    }
+                    append("run_op cmd appops set \"\$PKG\" POST_NOTIFICATION allow; ")
+                    append("echo 'GB_GRANT:notifications:ok'; ")
+
+                    append("run_op pm grant \"\$PKG\" android.permission.RECORD_AUDIO; ")
+                    append("run_op cmd appops set \"\$PKG\" RECORD_AUDIO allow; ")
+                    append("run_op pm grant \"\$PKG\" android.permission.CAMERA; ")
+                    append("run_op cmd appops set \"\$PKG\" CAMERA allow; ")
+                    append("echo 'GB_GRANT:microphone:ok'; ")
+
+                    if (sdk >= 31) {
+                        append("run_op settings put global settings_enable_monitor_phantom_procs false; ")
+                        append("run_op device_config set_sync_disabled_for_tests persistent; ")
+                        append("run_op device_config put activity_manager max_phantom_processes 2147483647; ")
+                        append("echo 'GB_GRANT:phantom_procs:ok'; ")
+                    }
+                }
+
+                val wirelessRes = execViaWirelessAdbIfConnectedSync(script, timeoutMs = 25_000L)
+                if (wirelessRes != null) {
+                    for (line in wirelessRes.stdout.lines()) {
+                        val trimmed = line.trim()
+                        if (trimmed.startsWith("GB_GRANT:")) {
+                            val parts = trimmed.split(':')
+                            if (parts.size >= 3) {
+                                grantedItems[parts[1]] = parts[2]
+                            }
+                        }
+                    }
+                    if (wirelessRes.ok || grantedItems.isNotEmpty()) {
+                        usedChannel = "wireless_adb"
+                        channelLabel = "本机无线 ADB"
+                    } else {
+                        val err = "通过本机无线 ADB 授权权限失败：${wirelessRes.error ?: "命令执行异常"}"
+                        lastErrorMessage = err
+                        return mapOf("ok" to false, "channel" to "wireless_adb", "error" to err, "status" to getStatusSync())
                     }
                 }
             }
 
-            // Wait up to ~950ms for AccessibilityManagerService to bind `GrassBagAccessibilityService`
-            // so Flutter's immediate `permissions.status` refresh sees `accessibilityEnabled == true`!
-            val bindDeadline = SystemClock.elapsedRealtime() + 950L
-            while (!GrassBagAccessibilityService.isRunning() && SystemClock.elapsedRealtime() < bindDeadline) {
-                runCatching { Thread.sleep(95) }
+            // Path 3: Offline Self-Heal when GrassBag already holds permanent WRITE_SECURE_SETTINGS!
+            if (usedChannel == "none" && hasWriteSecureSettingsPermission()) {
+                val repaired = enableAccessibilityInProcessViaSecureSettings(forceRebind)
+                if (sdk >= 31) {
+                    runCatching {
+                        Settings.Global.putString(
+                            appCtx.contentResolver,
+                            "settings_enable_monitor_phantom_procs",
+                            "false"
+                        )
+                    }
+                }
+                if (repaired) {
+                    usedChannel = "secure_settings"
+                    channelLabel = "本机持久化安全设置权限"
+                    grantedItems["accessibility"] = "ok"
+                }
             }
 
-            val channelLabel = if (execRes.channel == "shizuku") "Shizuku" else "本机无线 ADB"
-            if (grantedItems.isEmpty() && !execRes.ok) {
-                val err = "通过 $channelLabel 授权权限失败：${execRes.error ?: "命令执行异常"}"
+            if (usedChannel == "none") {
+                val err = shizukuAttemptError ?: "尚未完成 Shizuku 或无线 ADB 授权"
                 lastErrorMessage = err
-                return mapOf("ok" to false, "channel" to execRes.channel, "error" to err, "status" to getStatusSync())
+                return mapOf(
+                    "ok" to false,
+                    "error" to err,
+                    "status" to getStatusSync()
+                )
+            }
+
+            // Wait up to ~1050ms for AccessibilityManagerService to bind `GrassBagAccessibilityService`
+            val bindDeadline = SystemClock.elapsedRealtime() + 1_050L
+            while (!GrassBagAccessibilityService.isRunning() && SystemClock.elapsedRealtime() < bindDeadline) {
+                runCatching { Thread.sleep(95) }
             }
 
             lastErrorMessage = null
@@ -1415,7 +2528,7 @@ object AdbPrivilegeController {
             for (l in listeners) runCatching { l(snap) }
             return mapOf(
                 "ok" to true,
-                "channel" to execRes.channel,
+                "channel" to usedChannel,
                 "channelLabel" to channelLabel,
                 "items" to grantedItems,
                 "accessibilityBound" to GrassBagAccessibilityService.isRunning(),

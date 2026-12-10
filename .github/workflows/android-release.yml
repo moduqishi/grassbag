@@ -631,6 +631,7 @@ jobs:
             if node scripts/sync_release_version_branch.mjs \
               --branch "${VERSION_STATE_BRANCH}" \
               --source-file "${RUNNER_TEMP}/release-assets/pubspec.yaml" \
+              --target-file "${FLUTTER_WORKDIR}/pubspec.yaml" \
               --message "chore: sync stable version state ${RELEASE_TAG}"; then
               exit 0
             fi

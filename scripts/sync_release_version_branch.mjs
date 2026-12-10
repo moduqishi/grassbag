@@ -35,10 +35,13 @@ function main() {
   const options = parseArgs(process.argv.slice(2));
   const branch = options.branch ?? 'release-version';
   const sourceFile = options['source-file'] ?? 'app/pubspec.yaml';
-  const targetFile = options['target-file'] ?? sourceFile;
-  const message = options.message ?? 'chore: sync release version state';
   const repoRoot = runGit(['rev-parse', '--show-toplevel']);
   const sourcePath = path.resolve(repoRoot, sourceFile);
+  const relSource = path.relative(repoRoot, sourcePath);
+  const defaultTargetFile =
+    !relSource.startsWith('..') && !path.isAbsolute(relSource) ? relSource : 'app/pubspec.yaml';
+  const targetFile = options['target-file'] ?? defaultTargetFile;
+  const message = options.message ?? 'chore: sync release version state';
 
   if (!fs.existsSync(sourcePath)) {
     throw new Error(`Source file not found: ${sourcePath}`);

@@ -492,11 +492,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       _phoneDrawerPrewarmTimer?.cancel();
       setState(() => _phoneDrawerMounted = true);
     }
+    SessionsSidebar.dismissOpenRowSwipe(snap: true);
     _dismissKeyboardAndPopovers();
     _animateDrawerTo(1.0);
   }
 
   void _closePhoneDrawer() {
+    SessionsSidebar.dismissOpenRowSwipe();
     _animateDrawerTo(0.0);
   }
 

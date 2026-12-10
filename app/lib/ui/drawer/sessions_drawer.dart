@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
@@ -33,6 +35,10 @@ class SessionsSidebar extends ConsumerStatefulWidget {
   final VoidCallback onOpenFeatures;
   final VoidCallback onOpenSettings;
   final VoidCallback onOpenHostsSettings;
+
+  /// Smoothly closes any currently swiped-open conversation row tray.
+  static bool dismissOpenRowSwipe({bool snap = false}) =>
+      _SessionListRowState.closeAnyOpenSwipe(snap: snap);
 
   @override
   ConsumerState<SessionsSidebar> createState() => _SessionsSidebarState();
@@ -488,6 +494,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
 
   bool _handleDrawerBack() {
     if (!mounted) return false;
+    if (_SessionListRowState.closeAnyOpenSwipe()) {
+      return true;
+    }
     if (_multiSelectMode) {
       setState(_exitMultiSelectRestoringCollapsed);
       return true;
@@ -1733,7 +1742,14 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         // Grouped Sessions List (always keeps CustomScrollView + pull-to-refresh + keyboard dismiss;
         // subtle scroll-coupled top hairline separator without any ShaderMask saveLayer!)
         Expanded(
-          child: GrassBagScrollProgressHost(
+          child: NotificationListener<ScrollStartNotification>(
+            onNotification: (n) {
+              if (n.dragDetails != null) {
+                _SessionListRowState.closeAnyOpenSwipe();
+              }
+              return false;
+            },
+            child: GrassBagScrollProgressHost(
             threshold: 18.0,
             builder: (ctx, listScrollProgress) => Stack(
               children: [
@@ -2179,6 +2195,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                       selected: _selectedIds.contains(s.id),
                       onTap: () {
                         GrassBagHaptics.selection();
+                        _SessionListRowState.closeAnyOpenSwipe();
                         if (_multiSelectMode) {
                           setState(() {
                             if (!_selectedIds.add(s.id)) _selectedIds.remove(s.id);
@@ -2229,6 +2246,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 ),
               ],
             ),
+          ),
           ),
         ),
 
@@ -2489,38 +2507,101 @@ class _SessionListRow extends StatefulWidget {
   State<_SessionListRow> createState() => _SessionListRowState();
 }
 
-class _SessionListRowState extends State<_SessionListRow> {
-  static const double _kLeftTrayExtent = 112.0;
+class _SessionListRowState extends State<_SessionListRow>
+    with SingleTickerProviderStateMixin {
+  static const double _kSingleActionWidth = 68.0;
+  static const double _kRightPinThreshold = 52.0;
 
   static final ValueNotifier<String?> _activeSwipedSessionId = ValueNotifier<String?>(null);
 
+  /// Closes any currently open swipe tray across the conversation list.
+  static bool closeAnyOpenSwipe({bool snap = false}) {
+    if (_activeSwipedSessionId.value == null) return false;
+    _snapCloseRequested = snap;
+    _activeSwipedSessionId.value = null;
+    _snapCloseRequested = false;
+    return true;
+  }
+
+  static bool _snapCloseRequested = false;
+
+  late final SingleSpringController _swipeSpring;
   final ValueNotifier<bool> _pressed = ValueNotifier<bool>(false);
   Timer? _pressDelay;
   Timer? _quickFlash;
   bool _didShowPress = false;
   bool _hovered = false;
-  double _swipeDx = 0.0;
   bool _draggingSwipe = false;
+  double _rawDragDx = 0.0;
+  bool _startedWithLeftTrayOpen = false;
+  bool _rightPinArmed = false;
+  bool _fullSwipeDeleteArmed = false;
+
+  double get _leftTrayExtent {
+    final count =
+        (widget.onToggleArchive != null ? 1 : 0) + (widget.onRequestDelete != null ? 1 : 0);
+    return count * _kSingleActionWidth;
+  }
+
+  double get _fullSwipeDeleteThreshold => _leftTrayExtent + 56.0;
+
+  void _animateSwipeTo(double target, {double velocity = 0.0, bool snap = false}) {
+    if (!mounted) return;
+    if (snap || GrassBagMotion.reduceMotion(context)) {
+      _swipeSpring.setValue(target);
+      return;
+    }
+    _swipeSpring.spring = GlassSpring.snappy(duration: const Duration(milliseconds: 220));
+    _swipeSpring.animateTo(target, fromVelocity: velocity);
+  }
+
+  void _closeSwipe({bool snap = false}) {
+    _draggingSwipe = false;
+    _rightPinArmed = false;
+    _fullSwipeDeleteArmed = false;
+    if (_activeSwipedSessionId.value == widget.session.id) {
+      _activeSwipedSessionId.value = null;
+    }
+    _animateSwipeTo(0.0, snap: snap);
+  }
 
   void _onGlobalSwipedChanged() {
     if (!mounted) return;
-    if (_activeSwipedSessionId.value != widget.session.id && _swipeDx != 0.0) {
-      setState(() => _swipeDx = 0.0);
+    if (_activeSwipedSessionId.value != widget.session.id &&
+        _swipeSpring.value.abs() > 0.5 &&
+        !_draggingSwipe) {
+      _rightPinArmed = false;
+      _fullSwipeDeleteArmed = false;
+      _animateSwipeTo(0.0, snap: _snapCloseRequested);
     }
   }
 
   @override
   void initState() {
     super.initState();
+    _swipeSpring = SingleSpringController(
+      vsync: this,
+      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 220)),
+      initialValue: 0.0,
+    );
     _activeSwipedSessionId.addListener(_onGlobalSwipedChanged);
   }
 
+  @override
+  void didUpdateWidget(covariant _SessionListRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.multiSelectMode && !oldWidget.multiSelectMode && _swipeSpring.value.abs() > 0.5) {
+      _closeSwipe(snap: true);
+    }
+  }
+
   void _schedulePress() {
+    if (_draggingSwipe || _swipeSpring.value.abs() > 3.0) return;
     _pressDelay?.cancel();
     _quickFlash?.cancel();
     _didShowPress = false;
-    _pressDelay = Timer(const Duration(milliseconds: 50), () {
-      if (mounted && !_pressed.value) {
+    _pressDelay = Timer(const Duration(milliseconds: 85), () {
+      if (mounted && !_pressed.value && !_draggingSwipe && _swipeSpring.value.abs() <= 3.0) {
         _didShowPress = true;
         _pressed.value = true;
       }
@@ -2543,6 +2624,123 @@ class _SessionListRowState extends State<_SessionListRow> {
     });
   }
 
+  double _applyRubberBand(double rawDx) {
+    if (_startedWithLeftTrayOpen && rawDx > 0.0) {
+      // Closing an already-open left tray: stop cleanly at 0 so a close flick
+      // NEVER overshoots into pinning the conversation!
+      return 0.0;
+    }
+    if (rawDx > 0.0) {
+      const knee = 60.0;
+      if (rawDx <= knee) return rawDx;
+      return knee + 30.0 * (1.0 - math.exp(-(rawDx - knee) / 56.0));
+    }
+    final trayW = _leftTrayExtent;
+    if (trayW <= 0.0) {
+      return -14.0 * (1.0 - math.exp(rawDx / 36.0));
+    }
+    final absLeft = -rawDx;
+    if (absLeft <= trayW) return rawDx;
+    final over = absLeft - trayW;
+    return -(trayW + over * 0.46).clamp(0.0, trayW + 96.0);
+  }
+
+  void _handleHorizontalDragStart(DragStartDetails _) {
+    if (widget.multiSelectMode) return;
+    _clearPress();
+    if (_activeSwipedSessionId.value != null &&
+        _activeSwipedSessionId.value != widget.session.id) {
+      _activeSwipedSessionId.value = null;
+    }
+    _draggingSwipe = true;
+    _rawDragDx = _swipeSpring.value;
+    _startedWithLeftTrayOpen = _rawDragDx < -12.0;
+    _rightPinArmed = _rawDragDx >= _kRightPinThreshold;
+    _fullSwipeDeleteArmed = false;
+  }
+
+  void _handleHorizontalDragUpdate(DragUpdateDetails d) {
+    if (!_draggingSwipe || widget.multiSelectMode) return;
+    _rawDragDx += d.delta.dx;
+    final mapped = _applyRubberBand(_rawDragDx);
+
+    final nextPinArmed = !_startedWithLeftTrayOpen && mapped >= _kRightPinThreshold;
+    if (nextPinArmed != _rightPinArmed) {
+      _rightPinArmed = nextPinArmed;
+      GrassBagHaptics.selection();
+    }
+
+    if (widget.onRequestDelete != null && _leftTrayExtent > 0) {
+      final fullThresh = _fullSwipeDeleteThreshold;
+      final nextDeleteArmed = !_fullSwipeDeleteArmed
+          ? mapped <= -fullThresh
+          : mapped <= -(fullThresh - 10.0);
+      if (nextDeleteArmed != _fullSwipeDeleteArmed) {
+        _fullSwipeDeleteArmed = nextDeleteArmed;
+        GrassBagHaptics.boundary();
+      }
+    }
+
+    _swipeSpring.setValue(mapped);
+  }
+
+  void _handleHorizontalDragEnd(DragEndDetails d) {
+    if (!_draggingSwipe) return;
+    _draggingSwipe = false;
+    final cur = _swipeSpring.value;
+    final vx = d.primaryVelocity ?? 0.0;
+
+    if (!_startedWithLeftTrayOpen &&
+        (cur >= _kRightPinThreshold || (cur >= 22.0 && vx > 360.0))) {
+      _rightPinArmed = false;
+      _fullSwipeDeleteArmed = false;
+      _activeSwipedSessionId.value = null;
+      GrassBagHaptics.confirm();
+      _animateSwipeTo(0.0, velocity: vx * 0.25);
+      widget.onTogglePin();
+      return;
+    }
+
+    if (_fullSwipeDeleteArmed && widget.onRequestDelete != null) {
+      _rightPinArmed = false;
+      _fullSwipeDeleteArmed = false;
+      _activeSwipedSessionId.value = null;
+      GrassBagHaptics.confirm();
+      _animateSwipeTo(0.0);
+      widget.onRequestDelete!();
+      return;
+    }
+
+    _rightPinArmed = false;
+    _fullSwipeDeleteArmed = false;
+    final trayW = _leftTrayExtent;
+    final shouldOpenLeftTray = trayW > 0.0 &&
+        (cur <= -trayW * 0.35 ||
+            (cur < -18.0 && vx < -300.0) ||
+            (_startedWithLeftTrayOpen && cur < -trayW * 0.68 && vx <= 260.0));
+
+    if (shouldOpenLeftTray) {
+      _activeSwipedSessionId.value = widget.session.id;
+      _animateSwipeTo(-trayW, velocity: vx.clamp(-1400.0, 1400.0));
+    } else {
+      if (_activeSwipedSessionId.value == widget.session.id) {
+        _activeSwipedSessionId.value = null;
+      }
+      _animateSwipeTo(0.0, velocity: vx.clamp(-1400.0, 1400.0));
+    }
+  }
+
+  void _handleHorizontalDragCancel() {
+    if (!_draggingSwipe) return;
+    _draggingSwipe = false;
+    _rightPinArmed = false;
+    _fullSwipeDeleteArmed = false;
+    if (_activeSwipedSessionId.value == widget.session.id) {
+      _activeSwipedSessionId.value = null;
+    }
+    _animateSwipeTo(0.0);
+  }
+
   @override
   void dispose() {
     _activeSwipedSessionId.removeListener(_onGlobalSwipedChanged);
@@ -2551,6 +2749,7 @@ class _SessionListRowState extends State<_SessionListRow> {
     }
     _pressDelay?.cancel();
     _quickFlash?.cancel();
+    _swipeSpring.dispose();
     _pressed.dispose();
     super.dispose();
   }
@@ -2870,6 +3069,10 @@ class _SessionListRowState extends State<_SessionListRow> {
                             child: GestureDetector(
                               behavior: HitTestBehavior.opaque,
                               onTap: () {
+                                if (_swipeSpring.value.abs() > 4.0) {
+                                  _closeSwipe();
+                                  return;
+                                }
                                 HapticFeedback.selectionClick();
                                 final box = btnCtx.findRenderObject() as RenderBox?;
                                 final rect = (box != null && box.hasSize && box.attached)
@@ -2902,79 +3105,24 @@ class _SessionListRowState extends State<_SessionListRow> {
       ],
     );
 
-    final canSwipe = !widget.multiSelectMode;
-    final useScrubMenu =
-        !widget.multiSelectMode && widget.longPressMenuBuilder != null && _swipeDx.abs() < 2.0;
+    final hasScrubMenu = widget.longPressMenuBuilder != null;
     final rowCard = GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTapDown: (_) => _schedulePress(),
       onTapUp: (_) => _clearPress(),
       onTapCancel: _clearPress,
       onTap: () {
-        if (_swipeDx.abs() > 4.0) {
-          setState(() => _swipeDx = 0.0);
+        if (_swipeSpring.value.abs() > 4.0) {
+          _closeSwipe();
           return;
         }
         _flashOnQuickTap();
         widget.onTap();
       },
-      onHorizontalDragStart: !canSwipe
-          ? null
-          : (_) {
-              _clearPress();
-              if (_activeSwipedSessionId.value != null &&
-                  _activeSwipedSessionId.value != widget.session.id) {
-                _activeSwipedSessionId.value = null;
-              }
-              setState(() => _draggingSwipe = true);
-            },
-      onHorizontalDragUpdate: !canSwipe
+      onLongPressStart: (widget.multiSelectMode || hasScrubMenu)
           ? null
           : (d) {
-              // Right-swipe (>= 58dp) toggles pin inside the open drawer (opposite direction of
-              // left-dragging to close the drawer), while left-swipe reveals archive/delete tray.
-              final canLeft = widget.onToggleArchive != null || widget.onRequestDelete != null;
-              final minDx = canLeft ? -_kLeftTrayExtent - 16.0 : 0.0;
-              final next = (_swipeDx + d.delta.dx).clamp(minDx, 88.0);
-              if ((next >= 58.0) != (_swipeDx >= 58.0)) {
-                GrassBagHaptics.selection();
-              }
-              setState(() => _swipeDx = next);
-            },
-      onHorizontalDragEnd: !canSwipe
-          ? null
-          : (d) {
-              final vx = d.primaryVelocity ?? 0.0;
-              if (_swipeDx >= 58.0 || (_swipeDx >= 28.0 && vx > 420.0)) {
-                GrassBagHaptics.confirm();
-                setState(() {
-                  _draggingSwipe = false;
-                  _swipeDx = 0.0;
-                });
-                _activeSwipedSessionId.value = null;
-                widget.onTogglePin();
-                return;
-              }
-              final canLeft = widget.onToggleArchive != null || widget.onRequestDelete != null;
-              final shouldOpenLeftTray = canLeft &&
-                  (_swipeDx <= -_kLeftTrayExtent * 0.45 || (_swipeDx < -22.0 && vx < -420.0));
-              setState(() {
-                _draggingSwipe = false;
-                _swipeDx = shouldOpenLeftTray ? -_kLeftTrayExtent : 0.0;
-              });
-              _activeSwipedSessionId.value = shouldOpenLeftTray ? widget.session.id : null;
-            },
-      onHorizontalDragCancel: !canSwipe
-          ? null
-          : () {
-              setState(() {
-                _draggingSwipe = false;
-                _swipeDx = 0.0;
-              });
-            },
-      onLongPressStart: (widget.multiSelectMode || useScrubMenu)
-          ? null
-          : (d) {
+              if (_draggingSwipe || _swipeSpring.value.abs() > 4.0) return;
               _clearPress();
               GrassBagHaptics.boundary();
               final box = context.findRenderObject() as RenderBox?;
@@ -2983,9 +3131,10 @@ class _SessionListRowState extends State<_SessionListRow> {
                   : null;
               widget.onMoreActions(d.globalPosition, rect);
             },
-      onSecondaryTapDown: (widget.multiSelectMode || useScrubMenu)
+      onSecondaryTapDown: (widget.multiSelectMode || hasScrubMenu)
           ? null
           : (d) {
+              if (_draggingSwipe || _swipeSpring.value.abs() > 4.0) return;
               final box = context.findRenderObject() as RenderBox?;
               final rect = (box != null && box.hasSize && box.attached)
                   ? (box.localToGlobal(Offset.zero) & box.size)
@@ -3000,7 +3149,6 @@ class _SessionListRowState extends State<_SessionListRow> {
             child: rowContent,
             builder: (_, pressed, child) {
               final showActiveFill = pressed || menuActive;
-              final swiped = _swipeDx.abs() > 1.0;
               return AnimatedScale(
                 scale: pressed && !menuActive && !GrassBagMotion.reduceMotion(rowCtx)
                     ? 0.985
@@ -3031,14 +3179,10 @@ class _SessionListRowState extends State<_SessionListRow> {
                           : [
                               showActiveFill
                                   ? t.fill2
-                                  : (_hovered
-                                      ? t.fill1
-                                      : (swiped ? t.card : t.fill1.withValues(alpha: 0.0))),
+                                  : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0)),
                               showActiveFill
                                   ? t.fill2
-                                  : (_hovered
-                                      ? t.fill1
-                                      : (swiped ? t.card : t.fill1.withValues(alpha: 0.0))),
+                                  : (_hovered ? t.fill1 : t.fill1.withValues(alpha: 0.0)),
                             ],
                     ),
                     shape: RoundedSuperellipseBorder(
@@ -3054,158 +3198,213 @@ class _SessionListRowState extends State<_SessionListRow> {
       ),
     );
 
-    final Widget interactiveCard = useScrubMenu
+    // CRITICAL: Keep `GrassBagGlassLongPressTrigger` PERMANENTLY mounted with a constant tree
+    // structure regardless of `_swipeSpring.value` — NEVER unmount it mid-drag!
+    final Widget interactiveCard = hasScrubMenu
         ? GrassBagGlassLongPressTrigger(
             tier: widget.glassTier,
+            enabled: !widget.multiSelectMode,
             anticipationBorderRadius: 18.0,
             onWillOpen: _clearPress,
             liftedBuilder: (_) => IgnorePointer(child: rowCard),
-            menuBuilder: widget.longPressMenuBuilder!,
+            menuBuilder: (ctx) {
+              if (_draggingSwipe || _swipeSpring.value.abs() > 3.0) return null;
+              return widget.longPressMenuBuilder!(ctx);
+            },
             child: rowCard,
           )
         : rowCard;
 
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 1.5),
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: !canSwipe
-            ? interactiveCard
-            : ClipRSuperellipse(
-                borderRadius: BorderRadius.circular(18),
-                child: Stack(
+    final canSwipe = !widget.multiSelectMode;
+    final swipeBackingColor = Color.lerp(t.cardSolid, Colors.black, t.isDark ? 0.12 : 0.0)!;
+    final archivePillColor = t.isDark ? const Color(0xFF3D4B66) : const Color(0xFF5A6B86);
+
+    Widget buildActionCapsuleContent({
+      required IconData icon,
+      required String label,
+      required Color fg,
+      required double availableWidth,
+      double iconScale = 1.0,
+    }) {
+      final opacity = ((availableWidth - 20.0) / 22.0).clamp(0.0, 1.0);
+      if (opacity <= 0.01) return const SizedBox.shrink();
+      return ClipRect(
+        child: Opacity(
+          opacity: opacity,
+          child: OverflowBox(
+            minWidth: 0,
+            maxWidth: 96,
+            alignment: Alignment.center,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Transform.scale(
+                  scale: iconScale,
+                  child: Icon(icon, size: 15, color: fg),
+                ),
+                if (availableWidth >= 42.0) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.fade,
+                    softWrap: false,
+                    style: TextStyle(
+                      fontSize: 10.8,
+                      fontWeight: FontWeight.w600,
+                      color: fg,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragStart: canSwipe ? _handleHorizontalDragStart : null,
+      onHorizontalDragUpdate: canSwipe ? _handleHorizontalDragUpdate : null,
+      onHorizontalDragEnd: canSwipe ? _handleHorizontalDragEnd : null,
+      onHorizontalDragCancel: canSwipe ? _handleHorizontalDragCancel : null,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 1.5),
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(18),
+            child: ListenableBuilder(
+              listenable: _swipeSpring,
+              child: interactiveCard,
+              builder: (context, cardChild) {
+                final dx = canSwipe ? _swipeSpring.value : 0.0;
+                final absDx = dx.abs();
+                final swiping = absDx > 0.5;
+                final pinArmed = dx >= _kRightPinThreshold;
+                final hasArchive = widget.onToggleArchive != null;
+                final hasDelete = widget.onRequestDelete != null;
+                final fullDeleteNow =
+                    hasDelete && dx <= -(_fullSwipeDeleteThreshold - 4.0);
+                final rightPinW = dx > 1.0 ? math.max(0.0, dx - 4.0) : 0.0;
+                final leftRevealedW = dx < -1.0 ? math.max(0.0, -dx - 4.0) : 0.0;
+                final bothLeftActions = hasArchive && hasDelete;
+                final archiveW = !hasArchive
+                    ? 0.0
+                    : (fullDeleteNow
+                        ? 0.0
+                        : (bothLeftActions
+                            ? math.max(0.0, (leftRevealedW - 4.0) * 0.5)
+                            : leftRevealedW));
+                final deleteW = !hasDelete
+                    ? 0.0
+                    : (fullDeleteNow
+                        ? leftRevealedW
+                        : (bothLeftActions
+                            ? math.max(0.0, (leftRevealedW - 4.0) * 0.5)
+                            : leftRevealedW));
+
+                return Stack(
                   alignment: Alignment.center,
                   children: [
-                    if (_swipeDx > 1.0)
+                    if (rightPinW > 0.5)
                       Positioned(
                         top: 2,
                         bottom: 2,
                         left: 0,
-                        width: 76,
-                        child: Container(
-                          margin: const EdgeInsets.only(left: 2, right: 4),
+                        width: rightPinW,
+                        child: DecoratedBox(
                           decoration: ShapeDecoration(
-                            color: _swipeDx >= 58.0
-                                ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
-                                : (t.isDark
-                                    ? Colors.white.withValues(alpha: 0.10)
-                                    : Colors.black.withValues(alpha: 0.06)),
+                            color: pinArmed
+                                ? t.primary
+                                : t.primary.withValues(alpha: t.isDark ? 0.22 : 0.14),
                             shape: RoundedSuperellipseBorder(
-                              borderRadius: BorderRadius.circular(14),
+                              borderRadius: BorderRadius.circular(15),
                             ),
                           ),
-                          alignment: Alignment.center,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                s.pinned ? CupertinoIcons.pin_slash_fill : CupertinoIcons.pin_fill,
-                                size: 14.5,
-                                color: _swipeDx >= 58.0 ? t.primary : t.text2,
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                s.pinned ? '取消置顶' : '置顶',
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: _swipeDx >= 58.0 ? t.primary : t.text2,
-                                ),
-                              ),
-                            ],
+                          child: Center(
+                            child: buildActionCapsuleContent(
+                              icon: s.pinned
+                                  ? CupertinoIcons.pin_slash_fill
+                                  : CupertinoIcons.pin_fill,
+                              label: s.pinned ? '取消置顶' : '置顶',
+                              fg: pinArmed ? t.onPrimary : t.primary,
+                              availableWidth: rightPinW,
+                              iconScale: pinArmed ? 1.12 : 1.0,
+                            ),
                           ),
                         ),
                       ),
-                    if (_swipeDx < -1.0)
+                    if (leftRevealedW > 0.5 && (hasArchive || hasDelete))
                       Positioned(
                         top: 2,
                         bottom: 2,
                         right: 0,
-                        width: _kLeftTrayExtent,
+                        width: leftRevealedW,
                         child: Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            if (widget.onToggleArchive != null)
-                              Expanded(
+                            if (hasArchive && archiveW > 0.5)
+                              SizedBox(
+                                width: archiveW,
                                 child: GestureDetector(
                                   key: ValueKey('swipe-archive-${s.id}'),
                                   behavior: HitTestBehavior.opaque,
                                   onTap: () {
                                     GrassBagHaptics.selection();
-                                    setState(() => _swipeDx = 0.0);
+                                    _closeSwipe();
                                     widget.onToggleArchive!();
                                   },
-                                  child: Container(
-                                    margin: const EdgeInsets.only(left: 4, right: 2),
+                                  child: DecoratedBox(
                                     decoration: ShapeDecoration(
-                                      color: t.isDark
-                                          ? Colors.white.withValues(alpha: 0.13)
-                                          : Colors.black.withValues(alpha: 0.075),
+                                      color: archivePillColor,
                                       shape: RoundedSuperellipseBorder(
-                                        borderRadius: BorderRadius.circular(14),
+                                        borderRadius: BorderRadius.circular(15),
                                       ),
                                     ),
-                                    alignment: Alignment.center,
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          CupertinoIcons.archivebox_fill,
-                                          size: 14.5,
-                                          color: t.text,
-                                        ),
-                                        const SizedBox(height: 2),
-                                        Text(
-                                          s.archived ? '还原' : '归档',
-                                          style: TextStyle(
-                                            fontSize: 10.5,
-                                            fontWeight: FontWeight.w600,
-                                            color: t.text,
-                                          ),
-                                        ),
-                                      ],
+                                    child: Center(
+                                      child: buildActionCapsuleContent(
+                                        icon: CupertinoIcons.archivebox_fill,
+                                        label: s.archived ? '还原' : '归档',
+                                        fg: Colors.white,
+                                        availableWidth: archiveW,
+                                      ),
                                     ),
                                   ),
                                 ),
                               ),
-                            if (widget.onRequestDelete != null)
-                              Expanded(
+                            if (bothLeftActions && archiveW > 0.5 && deleteW > 0.5)
+                              const SizedBox(width: 4),
+                            if (hasDelete && deleteW > 0.5)
+                              SizedBox(
+                                width: deleteW,
                                 child: GestureDetector(
                                   key: ValueKey('swipe-delete-${s.id}'),
                                   behavior: HitTestBehavior.opaque,
                                   onTap: () {
                                     GrassBagHaptics.selection();
-                                    setState(() => _swipeDx = 0.0);
+                                    _closeSwipe();
                                     widget.onRequestDelete!();
                                   },
-                                  child: Container(
-                                    margin: const EdgeInsets.only(left: 2, right: 2),
+                                  child: DecoratedBox(
                                     decoration: ShapeDecoration(
-                                      color: t.err.withValues(alpha: t.isDark ? 0.24 : 0.14),
+                                      color: t.err,
                                       shape: RoundedSuperellipseBorder(
-                                        borderRadius: BorderRadius.circular(14),
+                                        borderRadius: BorderRadius.circular(15),
                                       ),
                                     ),
-                                    alignment: Alignment.center,
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          CupertinoIcons.trash_fill,
-                                          size: 14.5,
-                                          color: t.err,
-                                        ),
-                                        const SizedBox(height: 2),
-                                        Text(
-                                          '删除',
-                                          style: TextStyle(
-                                            fontSize: 10.5,
-                                            fontWeight: FontWeight.w600,
-                                            color: t.err,
-                                          ),
-                                        ),
-                                      ],
+                                    child: Center(
+                                      child: buildActionCapsuleContent(
+                                        icon: CupertinoIcons.trash_fill,
+                                        label: '删除',
+                                        fg: Colors.white,
+                                        availableWidth: deleteW,
+                                        iconScale: fullDeleteNow ? 1.14 : 1.0,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -3213,17 +3412,38 @@ class _SessionListRowState extends State<_SessionListRow> {
                           ],
                         ),
                       ),
-                    AnimatedContainer(
-                      duration: _draggingSwipe || GrassBagMotion.reduceMotion(context)
-                          ? Duration.zero
-                          : const Duration(milliseconds: 200),
-                      curve: Curves.easeOutCubic,
-                      transform: Matrix4.translationValues(_swipeDx, 0.0, 0.0),
-                      child: interactiveCard,
+                    Transform.translate(
+                      offset: Offset(dx, 0.0),
+                      child: swiping
+                          ? DecoratedBox(
+                              decoration: ShapeDecoration(
+                                color: swipeBackingColor.withValues(
+                                  alpha: (absDx / 5.0).clamp(0.0, 1.0),
+                                ),
+                                shape: RoundedSuperellipseBorder(
+                                  borderRadius: BorderRadius.circular(18),
+                                ),
+                                shadows: [
+                                  BoxShadow(
+                                    color: Colors.black.withValues(
+                                      alpha: (t.isDark ? 0.24 : 0.10) *
+                                          (absDx / 18.0).clamp(0.0, 1.0),
+                                    ),
+                                    blurRadius: 8,
+                                    offset: Offset(dx < 0 ? 3 : -3, 0),
+                                  ),
+                                ],
+                              ),
+                              child: cardChild,
+                            )
+                          : cardChild!,
                     ),
                   ],
-                ),
-              ),
+                );
+              },
+            ),
+          ),
+        ),
       ),
     );
   }

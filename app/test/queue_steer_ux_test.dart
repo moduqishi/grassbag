@@ -103,18 +103,19 @@ void main() {
     expect(find.byKey(const ValueKey('queue-mode-q-2')), findsOneWidget);
     expect(find.byIcon(CupertinoIcons.arrow_uturn_left), findsNWidgets(3));
 
-    // Tap mode pill to open streaming send deck & switch default mode without sending!
-    await tester.tap(find.text('排队').first);
-    await tester.pump(const Duration(milliseconds: 250));
+    // No '排队' / '插话' text pill next to the Send orb — only clean long-press on Send!
+    expect(find.text('排队'), findsNothing);
+    await tester.longPress(find.byKey(const ValueKey('composer-action-btn')));
+    await tester.pumpAndSettle();
 
     expect(find.text('插话引导'), findsOneWidget);
     expect(find.text('本轮后排队'), findsOneWidget);
     expect(find.text('打断并改问'), findsOneWidget);
-    expect(find.text('默认发送'), findsOneWidget);
+    expect(find.text('默认点按改为插话'), findsOneWidget);
 
-    // Switch default mode in deck footer -> composer text stays intact!
-    await tester.tap(find.byKey(const ValueKey('busy-default-steer')));
-    await tester.pump(const Duration(milliseconds: 200));
+    // Switch default mode in long-press menu -> composer text stays intact!
+    await tester.tap(find.text('默认点按改为插话'));
+    await tester.pumpAndSettle();
     expect(controller.text, '正在输入的补充');
     final convNs = appCtrl.state.dshNamespaces.where((n) => n.ns == 'ui-conversation').firstOrNull;
     expect(convNs?.value['busyEnter'], 'steer');
@@ -127,6 +128,14 @@ void main() {
       appCtrl.getComposerDraftForScope(appCtrl.state.activeHostId, 's-live'),
       contains('第一条排队消息'),
     );
+
+    // When reduced down to 1 single queued item, renders sleek single-line capsule without 2-story header!
+    await appCtrl.recallQueuedMessage('st-1');
+    await tester.pumpAndSettle();
+    expect(appCtrl.state.queuedMessages, hasLength(1));
+    expect(find.byKey(const ValueKey('queue-collapse-toggle')), findsNothing);
+    expect(find.text('待发'), findsOneWidget);
+    expect(find.text('附带截图的第二条'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 6));
   });

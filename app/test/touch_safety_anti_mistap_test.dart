@@ -742,15 +742,20 @@ void main() {
         expect(rowFinder, findsOneWidget);
         expect(container.read(appProvider).sessions.first.pinned, isFalse);
 
-        // Swipe right >= 58dp -> pins session immediately!
-        await tester.drag(rowFinder, const Offset(82, 0));
+        // Swipe right >= 52dp across real vsync frames (`timedDrag`) -> never freezes mid-drag & pins session!
+        await tester.timedDrag(
+          rowFinder,
+          const Offset(88, 0),
+          const Duration(milliseconds: 240),
+        );
         await tester.pumpAndSettle();
         expect(container.read(appProvider).sessions.first.pinned, isTrue);
 
-        // Swipe left -> reveals swipe-archive & swipe-delete action buttons!
-        await tester.drag(
+        // Swipe left across real vsync frames (`timedDrag`) -> reveals swipe-archive & swipe-delete smoothly!
+        await tester.timedDrag(
           find.byKey(const ValueKey('row-pending-session-phone-nav')),
-          const Offset(-120, 0),
+          const Offset(-140, 0),
+          const Duration(milliseconds: 240),
         );
         await tester.pumpAndSettle();
         expect(
@@ -759,6 +764,31 @@ void main() {
         );
         expect(
           find.byKey(const ValueKey('swipe-delete-pending-session-phone-nav')),
+          findsOneWidget,
+        );
+
+        // Swiping right on an already-open left tray closes the tray cleanly WITHOUT accidentally unpinning!
+        await tester.timedDrag(
+          find.byKey(const ValueKey('row-pending-session-phone-nav')),
+          const Offset(160, 0),
+          const Duration(milliseconds: 220),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('swipe-delete-pending-session-phone-nav')),
+          findsNothing,
+        );
+        expect(container.read(appProvider).sessions.first.pinned, isTrue);
+
+        // Swipe left again and tap Archive -> archives cleanly!
+        await tester.timedDrag(
+          find.byKey(const ValueKey('row-pending-session-phone-nav')),
+          const Offset(-140, 0),
+          const Duration(milliseconds: 240),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('swipe-archive-pending-session-phone-nav')),
           findsOneWidget,
         );
 

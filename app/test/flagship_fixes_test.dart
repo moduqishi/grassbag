@@ -1746,10 +1746,9 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.textContaining('正在编辑'), findsOneWidget);
-        // While streaming, editing queues at the tail rather than branching before the turn -> shows concise truthful badge!
-        expect(find.text('生成中·排队'), findsOneWidget);
-        // Streaming follow-up mode pill reflects default busyEnter ('排队')
-        expect(find.text('排队'), findsOneWidget);
+        // While streaming, branch-resend toggle is hidden and no noisy '排队' label is shown beside Send!
+        expect(find.byKey(const ValueKey('composer-edit-branch-toggle')), findsNothing);
+        expect(find.text('排队'), findsNothing);
 
         // Simulate active CJK IME composing range + Escape -> MUST NOT cancel edit banner!
         focusNode.requestFocus();
@@ -1949,7 +1948,7 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('排队中的原始消息'), findsOneWidget);
-        await tester.tap(find.byIcon(CupertinoIcons.pencil).first);
+        await tester.tap(find.text('排队中的原始消息'));
         await tester.pumpAndSettle();
         expect(find.text('编辑排队消息'), findsOneWidget);
         await tester.tap(find.text('取消'));
@@ -2621,13 +2620,14 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        // Tap streaming mode pill ('排队') to open native Kyant0 floating mode deck
-        await tester.tap(find.text('排队'));
+        // No '排队' text label beside Send; long-pressing Send orb opens native Liquid Glass menu
+        expect(find.text('排队'), findsNothing);
+        await tester.longPress(find.byKey(const ValueKey('composer-action-btn')));
         await tester.pumpAndSettle();
         expect(find.text('插话引导'), findsOneWidget);
         expect(find.text('本轮后排队'), findsOneWidget);
         expect(find.text('打断并改问'), findsOneWidget);
-        // Pick Steer ('插话引导') and verify deck closes & mode updates
+        // Pick Steer ('插话引导') and verify menu closes cleanly
         await tester.tap(find.text('插话引导'));
         await tester.pumpAndSettle();
         expect(find.text('本轮后排队'), findsNothing);

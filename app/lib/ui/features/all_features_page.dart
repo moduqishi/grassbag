@@ -134,8 +134,9 @@ class AllFeaturesPage extends ConsumerWidget {
       ctrl.showToast(hint, tone: ToastTone.info);
     }
 
+    final sz = MediaQuery.sizeOf(context);
     final isTabletLayout =
-        MediaQuery.sizeOf(context).width >= 840 && MediaQuery.sizeOf(context).height >= 480;
+        (sz.width >= 840 && sz.height >= 480) || (sz.width >= 680 && sz.height >= 640);
 
     void pushOrCall(VoidCallback? cb, WidgetBuilder builder) {
       if (cb != null) {

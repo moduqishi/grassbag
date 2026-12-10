@@ -8,11 +8,14 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gbridge_client/gbridge_client.dart';
 
+import '../../services/models_dev_service.dart';
+import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/file_preview_sheet.dart';
 import '../common/grassbag_sheets.dart';
+import '../common/live_port_preview_sheet.dart';
 import '../common/preview_highlight_utils.dart';
 import '../features/jobs_page.dart';
 import '../features/subagents_page.dart';
@@ -74,6 +77,11 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
   String? _loadingDirPath;
   bool _exportingSession = false;
   final ScrollController _breadcrumbScrollCtrl = ScrollController();
+  final TextEditingController _commitMsgCtrl = TextEditingController();
+  Map<String, dynamic> _gitStatus = const {};
+  bool _committingGit = false;
+  bool _pushingGit = false;
+  final Set<String> _busyGitPaths = <String>{};
 
   void _scrollBreadcrumbsToEnd({bool animate = true}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -248,6 +256,11 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
   void initState() {
     super.initState();
     _tab = widget.initialTab.clamp(0, _tabLabels.length - 1);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        ref.read(appProvider.notifier).warmModelsDevCatalogInBackground();
+      }
+    });
     if (_tab == 0) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -340,19 +353,31 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     _breadcrumbScrollCtrl.dispose();
     _todoCtrl.dispose();
     _fileFilterCtrl.dispose();
+    _commitMsgCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _refreshGitStatus() async {
+    final st = await ref.read(appProvider.notifier).getWorkspaceGitStatus();
+    if (mounted) {
+      setState(() => _gitStatus = st);
+    }
   }
 
   Future<void> _refreshDiffs(String scope, {bool silent = false}) async {
     final seq = ++_diffLoadSeq;
-    if (mounted) {
+    final showLoadingBar = !silent || ref.read(appProvider).workspaceDiffs.isEmpty;
+    if (mounted && showLoadingBar) {
       setState(() {
         _loadingDiffs = true;
         _pendingDiffScope = scope;
       });
     }
     try {
-      await ref.read(appProvider.notifier).refreshWorkspaceDiffs(silent: silent, scope: scope);
+      await Future.wait([
+        ref.read(appProvider.notifier).refreshWorkspaceDiffs(silent: silent, scope: scope),
+        _refreshGitStatus(),
+      ]);
     } finally {
       if (mounted && seq == _diffLoadSeq) {
         setState(() {
@@ -589,7 +614,8 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
               // Tab 4 (`轨迹`) isolates `s.turns` & `sessionTelemetry` inside a dedicated leaf
               // Consumer below so streaming tokens NEVER rebuild the whole Workbench page!
               4 => s.connectionPhase,
-              _ => (s.subagents, s.connectionPhase),
+              5 => (s.subagents, s.teamMode, s.connectionPhase),
+              _ => (s.subagents, s.teamMode, s.connectionPhase),
             },
           );
         },
@@ -1199,7 +1225,55 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   ),
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
+              if (!state.activeHost.directMode) ...[
+                GrassBagSpringTap(
+                  enablePointerGlow: false,
+                  haptic: true,
+                  onTap: () => _showCreateWorkspaceFileSheet(context),
+                  child: GrassBagFresnelGlassSurface(
+                    isPill: true,
+                    innerWell: true,
+                    interactive: true,
+                    padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(CupertinoIcons.add, size: 12.5, color: t.primary),
+                        const SizedBox(width: 3),
+                        Text(
+                          '新建',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                GrassBagSpringTap(
+                  enablePointerGlow: false,
+                  haptic: true,
+                  onTap: () => showLivePortPreviewSheet(context),
+                  child: GrassBagFresnelGlassSurface(
+                    isPill: true,
+                    innerWell: true,
+                    interactive: true,
+                    padding: const EdgeInsets.symmetric(horizontal: 9.5, vertical: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(CupertinoIcons.globe, size: 12.5, color: t.ok),
+                        const SizedBox(width: 3),
+                        Text(
+                          '预览',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.ok),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+              ],
               GrassBagSpringTap(
                 enabled: !_loadingFiles,
                 enablePointerGlow: false,
@@ -1343,8 +1417,10 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
 
                       void citeNodePath() {
                         ref.read(appProvider.notifier).insertComposerReference(node.path);
-                        if (MediaQuery.sizeOf(context).width < 840 &&
-                            Navigator.of(context).canPop()) {
+                        final sz = MediaQuery.sizeOf(context);
+                        final isSplit = (sz.width >= 840 && sz.height >= 480) ||
+                            (sz.width >= 680 && sz.height >= 640);
+                        if (!isSplit && Navigator.of(context).canPop()) {
                           Navigator.of(context).pop();
                         }
                       }
@@ -1474,6 +1550,26 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                   : CupertinoIcons.doc_text_search,
                               onTap: openNode,
                             ),
+                            if (!node.isDir &&
+                                !state.activeHost.directMode &&
+                                fKind != PreviewFileKind.binary &&
+                                fKind != PreviewFileKind.rasterImage &&
+                                fKind != PreviewFileKind.archive &&
+                                fKind != PreviewFileKind.pdf &&
+                                fKind != PreviewFileKind.office &&
+                                fKind != PreviewFileKind.audio &&
+                                fKind != PreviewFileKind.video)
+                              GrassBagContextMenuItem(
+                                label: '内联编辑代码',
+                                icon: CupertinoIcons.pencil,
+                                accentColor: t.primary,
+                                onTap: () => showWorkspaceFilePreviewSheet(
+                                  context,
+                                  path: node.path,
+                                  title: node.name,
+                                  initialEditMode: true,
+                                ),
+                              ),
                             if (nodeDiff != null)
                               GrassBagContextMenuItem(
                                 label: '查看改动 (Diff)',
@@ -1502,6 +1598,52 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                 ctrl.showToast('已复制路径', tone: ToastTone.ok);
                               },
                             ),
+                            if (!node.isDir && GrassBagNativeBridge.instance.isAndroidNative)
+                              GrassBagContextMenuItem(
+                                label: '导出 / 分享原文件',
+                                icon: CupertinoIcons.share,
+                                onTap: () async {
+                                  final bytes = await ctrl.readWorkspaceFileBytes(node.path);
+                                  if (bytes == null || bytes.isEmpty) {
+                                    ctrl.showToast('读取原文件失败或文件为空', tone: ToastTone.warn);
+                                    return;
+                                  }
+                                  await GrassBagNativeBridge.instance.shareFileBytes(
+                                    bytes: bytes,
+                                    filename: node.name,
+                                  );
+                                },
+                              ),
+                            if (!state.activeHost.directMode) ...[
+                              GrassBagContextMenuItem(
+                                label: '重命名',
+                                icon: CupertinoIcons.textbox,
+                                onTap: () => _showRenameWorkspaceNodeSheet(context, node),
+                              ),
+                              GrassBagContextMenuItem(
+                                label: node.isDir ? '删除目录' : '删除文件',
+                                icon: CupertinoIcons.trash,
+                                destructive: true,
+                                dividerBefore: true,
+                                onTap: () async {
+                                  final ok = await showGrassBagConfirmDialog(
+                                    context,
+                                    title: '删除「${node.name}」？',
+                                    message: node.isDir
+                                        ? '将递归删除目录 ${node.path} 及其内部全部文件，此操作不可撤销。'
+                                        : '将删除工作区文件 ${node.path}，此操作不可撤销。',
+                                    confirmLabel: '确认删除',
+                                    isDestructive: true,
+                                  );
+                                  if (ok && mounted) {
+                                    await ctrl.mutateWorkspaceFile(
+                                      action: 'delete',
+                                      path: node.path,
+                                    );
+                                  }
+                                },
+                              ),
+                            ],
                           ],
                         ),
                         child: tile,
@@ -1623,6 +1765,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (!state.activeHost.directMode) _buildGitToolbarAndCheckpointsHeader(context, state, t),
           scopeBar,
           if (_loadingDiffs)
             GrassBagCard(
@@ -1702,6 +1845,10 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (!state.activeHost.directMode) ...[
+          _buildGitToolbarAndCheckpointsHeader(context, state, t),
+          _buildGitCommitWorkbenchCard(context, state, t),
+        ],
         scopeBar,
         if (_loadingDiffs)
           Padding(
@@ -1987,6 +2134,57 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                           Row(
                             mainAxisAlignment: MainAxisAlignment.end,
                             children: [
+                              if (!state.activeHost.directMode && _gitStatus['isRepo'] == true) ...[
+                                () {
+                                  final stagedList = (_gitStatus['stagedPaths'] as List?)
+                                          ?.map((e) => e.toString())
+                                          .toSet() ??
+                                      const <String>{};
+                                  final isStaged = diffScope == 'staged' || stagedList.contains(diff.path);
+                                  final busy = _busyGitPaths.contains(diff.path);
+                                  return Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      GrassBagSpringTap(
+                                        enabled: !busy,
+                                        pressedScale: 0.94,
+                                        haptic: true,
+                                        onTap: () => unawaited(_toggleFileStage(diff.path, unstage: isStaged)),
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                                          child: Text(
+                                            isStaged ? '取消暂存' : '暂存',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              color: isStaged ? t.warn : t.ok,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 4),
+                                      GrassBagSpringTap(
+                                        enabled: !busy,
+                                        pressedScale: 0.94,
+                                        haptic: true,
+                                        onTap: () => unawaited(_confirmDiscardDiff(context, diff)),
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                                          child: Text(
+                                            '丢弃',
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              color: t.err,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                    ],
+                                  );
+                                }(),
+                              ],
                               if (!diff.binary && diff.unifiedDiff.trim().isNotEmpty) ...[
                                 GrassBagSpringTap(
                                   pressedScale: 0.95,
@@ -2146,6 +2344,21 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
           ),
           const SizedBox(height: 12),
         ],
+        if (widget.isTabletPane) ...[
+          SizedBox(
+            height: 410,
+            child: ClipRSuperellipse(
+              borderRadius: BorderRadius.circular(18),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  border: Border.all(color: t.sep, width: 0.7),
+                ),
+                child: const TerminalPage(embedded: true),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         GrassBagCard(
           padding: const EdgeInsets.all(15),
           child: Column(
@@ -2180,15 +2393,31 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                 ],
               ),
               const SizedBox(height: 12),
-              SizedBox(
-                width: double.infinity,
-                child: GrassBagPrimaryGlassButton(
-                  label: '进入全屏终端',
-                  icon: CupertinoIcons.play_fill,
-                  tier: state.glassTier,
-                  insideGlass: true,
-                  onTap: widget.onOpenTerminal,
-                ),
+              Row(
+                children: [
+                  Expanded(
+                    child: GrassBagPrimaryGlassButton(
+                      label: '进入全屏终端',
+                      icon: CupertinoIcons.play_fill,
+                      tier: state.glassTier,
+                      insideGlass: true,
+                      onTap: widget.onOpenTerminal,
+                    ),
+                  ),
+                  if (!state.activeHost.directMode) ...[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: GrassBagSecondaryGlassButton(
+                        label: 'Web 端口预览',
+                        icon: CupertinoIcons.globe,
+                        tier: state.glassTier,
+                        insideGlass: true,
+                        accentForeground: true,
+                        onTap: () => showLivePortPreviewSheet(context),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ],
           ),
@@ -2975,7 +3204,12 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                       ),
                       child: Text(
                         '实时 ${tel.liveTps!.toStringAsFixed(1)} tok/s',
-                        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: t.ok),
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: t.ok,
+                        ),
                       ),
                     )
                   else if (tel.stepsCount > 0)
@@ -3177,6 +3411,29 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                 subValue: formatExactInt(tel.totalTokens),
                 emphasize: true,
               ),
+              ...() {
+                final est = _estimateSessionPricing(state, tel);
+                if (est == null) return const <Widget>[];
+                final usd = est.costUsd;
+                final cny = usd * 7.25;
+                final savedUsd = est.cacheSavedUsd;
+                return <Widget>[
+                  _TelemetryKvRow(
+                    dotColor: t.primary,
+                    label: '真实模型费率估算 (models.dev)',
+                    value: '\$${usd.toStringAsFixed(usd < 0.01 ? 4 : 3)}',
+                    subValue: '≈ ¥${cny.toStringAsFixed(cny < 0.1 ? 3 : 2)}',
+                    emphasize: true,
+                  ),
+                  if (savedUsd > 0.0001)
+                    _TelemetryKvRow(
+                      dotColor: t.ok,
+                      label: 'Prompt 缓存已为你节省',
+                      value: '\$${savedUsd.toStringAsFixed(savedUsd < 0.01 ? 4 : 3)}',
+                      subValue: '≈ ¥${(savedUsd * 7.25).toStringAsFixed(2)}',
+                    ),
+                ];
+              }(),
               if (tel.summaryInputTokens + tel.summaryOutputTokens + tel.summaryCacheReadTokens > 0)
                 _TelemetryKvRow(
                   label: '压缩摘要消耗',
@@ -3997,9 +4254,52 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     GrassBagController ctrl,
     GrassBagTokens t,
   ) {
+    final teamSwitchCard = Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: GrassBagCard(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        child: Row(
+          children: [
+            GrassBagSquircleIcon(
+              icon: CupertinoIcons.person_2_fill,
+              color: t.primary,
+              size: 32,
+              iconSize: 15,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Agent Team 并行协作模式',
+                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text),
+                  ),
+                  Text(
+                    '复杂任务自动派生多角色子代理并行调研、编码与核验',
+                    style: TextStyle(fontSize: 11.3, color: t.text3),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            GrassBagGlassSwitch(
+              value: state.teamMode,
+              tier: state.glassTier,
+              onChanged: ctrl.setTeamMode,
+            ),
+          ],
+        ),
+      ),
+    );
+
     if (state.subagents.isEmpty) {
       final isOffline = state.connectionPhase != ConnectionPhase.connected;
-      return GrassBagCard(
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (!isOffline) teamSwitchCard,
+          GrassBagCard(
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -4069,12 +4369,15 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             ),
           ],
         ),
+      ),
+        ],
       );
     }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        teamSwitchCard,
         Padding(
           padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
           child: Row(
@@ -4150,6 +4453,731 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
           const SizedBox(height: 10),
         ],
       ],
+    );
+  }
+
+  // ---------------- Pocket IDE Helpers: File Create/Rename, Git Commit/Branch, Checkpoints, Pricing ----------------
+  ({double costUsd, double cacheSavedUsd})? _estimateSessionPricing(
+    GrassBagAppState state,
+    SessionTelemetry tel,
+  ) {
+    if (tel.totalTokens <= 0) return null;
+    final svc = ModelsDevCatalogService.instance;
+    if (tel.modelGroups.isNotEmpty) {
+      var totalUsd = 0.0;
+      var savedUsd = 0.0;
+      var matchedAny = false;
+      for (final g in tel.modelGroups) {
+        final q = g.provider.isNotEmpty ? '${g.provider}/${g.model}' : g.model;
+        final spec = svc.lookupCachedSync(q) ?? svc.lookupCachedSync(g.model);
+        if (spec == null || !spec.hasPricing) continue;
+        matchedAny = true;
+        totalUsd += spec.estimateCostUsd(
+              uncachedInputTokens: g.uncachedInputTokens,
+              outputTokens: g.outputTokens,
+              cacheReadTokens: g.cacheReadTokens,
+              cacheWriteTokens: g.cacheWriteTokens,
+            ) ??
+            0.0;
+        savedUsd += spec.estimateCacheSavingsUsd(cacheReadTokens: g.cacheReadTokens) ?? 0.0;
+      }
+      if (matchedAny) return (costUsd: totalUsd, cacheSavedUsd: savedUsd);
+    }
+    final fallbackModel = tel.lastModel.isNotEmpty ? tel.lastModel : state.activeModelId;
+    if (fallbackModel.isEmpty) return null;
+    final spec = svc.lookupCachedSync(fallbackModel);
+    if (spec == null || !spec.hasPricing) return null;
+    final usd = spec.estimateCostUsd(
+      uncachedInputTokens: tel.uncachedInputTokens,
+      outputTokens: tel.outputTokens,
+      cacheReadTokens: tel.cacheReadTokens,
+      cacheWriteTokens: tel.cacheWriteTokens,
+    );
+    if (usd == null) return null;
+    final saved = spec.estimateCacheSavingsUsd(cacheReadTokens: tel.cacheReadTokens) ?? 0.0;
+    return (costUsd: usd, cacheSavedUsd: saved);
+  }
+
+  void _showCreateWorkspaceFileSheet(BuildContext context) {
+    final s = ref.read(appProvider);
+    final ctrl = ref.read(appProvider.notifier);
+    final baseDir = _dirStack.isNotEmpty ? _dirStack.last.path : s.workspaceCurrentPath;
+    final prefix = (baseDir.isEmpty || baseDir == '.') ? '' : '$baseDir/';
+    final nameCtrl = TextEditingController(text: prefix);
+    bool isFolder = false;
+    showGrassBagSheet<void>(
+      context,
+      title: '新建文件或文件夹',
+      subtitle: '直接写入当前挂载的工作区目录',
+      icon: CupertinoIcons.plus_square_fill,
+      bodyBuilder: (sheetCtx) => StatefulBuilder(
+        builder: (sheetCtx, setModalState) {
+          final tier = s.glassTier;
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              GrassBagSegmentedControl(
+                labels: const ['新建文件', '新建文件夹'],
+                selectedIndex: isFolder ? 1 : 0,
+                tier: tier,
+                height: 36,
+                onSelected: (idx) => setModalState(() => isFolder = idx == 1),
+              ),
+              const SizedBox(height: 12),
+              GrassBagTextField(
+                controller: nameCtrl,
+                autofocus: true,
+                placeholder: isFolder ? '例如 src/components' : '例如 src/utils/helper.ts',
+                insideGlass: true,
+                textInputAction: TextInputAction.done,
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: GrassBagSecondaryGlassButton(
+                      label: '取消',
+                      tier: tier,
+                      insideGlass: true,
+                      onTap: () => Navigator.of(sheetCtx).pop(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: GrassBagPrimaryGlassButton(
+                      label: isFolder ? '创建文件夹' : '创建并编辑',
+                      tier: tier,
+                      insideGlass: true,
+                      onTap: () async {
+                        final target = nameCtrl.text.trim();
+                        if (target.isEmpty) return;
+                        final ok = await ctrl.mutateWorkspaceFile(
+                          action: isFolder ? 'mkdir' : 'create',
+                          path: target,
+                        );
+                        if (!sheetCtx.mounted) return;
+                        if (ok) {
+                          Navigator.of(sheetCtx).pop();
+                          if (!isFolder && context.mounted) {
+                            showWorkspaceFilePreviewSheet(
+                              context,
+                              path: target,
+                              initialEditMode: true,
+                            );
+                          }
+                        }
+                      },
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  void _showRenameWorkspaceNodeSheet(BuildContext context, WorkspaceFileNode node) {
+    final s = ref.read(appProvider);
+    final ctrl = ref.read(appProvider.notifier);
+    final pathCtrl = TextEditingController(text: node.path);
+    showGrassBagSheet<void>(
+      context,
+      title: '重命名 / 移动',
+      subtitle: node.path,
+      icon: CupertinoIcons.pencil,
+      bodyBuilder: (sheetCtx) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          GrassBagTextField(
+            controller: pathCtrl,
+            autofocus: true,
+            placeholder: '输入新的工作区相对路径…',
+            insideGlass: true,
+            textInputAction: TextInputAction.done,
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  label: '取消',
+                  tier: s.glassTier,
+                  insideGlass: true,
+                  onTap: () => Navigator.of(sheetCtx).pop(),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: GrassBagPrimaryGlassButton(
+                  label: '确认重命名',
+                  tier: s.glassTier,
+                  insideGlass: true,
+                  onTap: () async {
+                    final nextPath = pathCtrl.text.trim();
+                    if (nextPath.isEmpty || nextPath == node.path) {
+                      Navigator.of(sheetCtx).pop();
+                      return;
+                    }
+                    final ok = await ctrl.mutateWorkspaceFile(
+                      action: 'rename',
+                      path: node.path,
+                      newPath: nextPath,
+                    );
+                    if (ok && sheetCtx.mounted) {
+                      Navigator.of(sheetCtx).pop();
+                      ctrl.showToast('已重命名为 $nextPath', tone: ToastTone.ok);
+                    }
+                  },
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _toggleFileStage(String filePath, {required bool unstage}) async {
+    if (_busyGitPaths.contains(filePath)) return;
+    setState(() => _busyGitPaths.add(filePath));
+    try {
+      final ctrl = ref.read(appProvider.notifier);
+      if (unstage) {
+        await ctrl.unstageWorkspaceGit(paths: [filePath]);
+      } else {
+        await ctrl.stageWorkspaceGit(paths: [filePath]);
+      }
+      await _refreshGitStatus();
+    } finally {
+      if (mounted) setState(() => _busyGitPaths.remove(filePath));
+    }
+  }
+
+  Future<void> _confirmDiscardDiff(BuildContext context, WorkspaceDiffRecord diff) async {
+    final ok = await showGrassBagConfirmDialog(
+      context,
+      title: '丢弃「${diff.path}」的改动？',
+      message: '该文件未提交的修改（或未跟踪的新增文件）将被彻底还原，建议先创建代码快照。',
+      confirmLabel: '确认丢弃',
+      isDestructive: true,
+    );
+    if (!ok || !mounted) return;
+    setState(() => _busyGitPaths.add(diff.path));
+    try {
+      await ref.read(appProvider.notifier).discardWorkspaceGit([diff.path]);
+      await _refreshGitStatus();
+    } finally {
+      if (mounted) setState(() => _busyGitPaths.remove(diff.path));
+    }
+  }
+
+  String _synthesizeSmartCommitMessage(List<WorkspaceDiffRecord> diffs) {
+    if (diffs.isEmpty) return 'chore: update workspace';
+    final addedOnly = diffs.every((d) => d.summary == '新增' || d.summary == '未跟踪');
+    final prefix = addedOnly ? 'feat' : 'fix';
+    final names = diffs
+        .take(3)
+        .map((d) => d.path.split('/').last)
+        .where((s) => s.isNotEmpty)
+        .toList(growable: false);
+    final scopeSummary = names.join(', ');
+    final more = diffs.length > 3 ? ' (+${diffs.length - 3} files)' : '';
+    return '$prefix: update $scopeSummary$more';
+  }
+
+  Widget _buildGitToolbarAndCheckpointsHeader(
+    BuildContext context,
+    GrassBagAppState state,
+    GrassBagTokens t,
+  ) {
+    final isRepo = _gitStatus['isRepo'] == true;
+    final branch = (_gitStatus['branch'] ?? 'HEAD').toString();
+    final ahead = (_gitStatus['ahead'] as num?)?.toInt() ?? 0;
+    final behind = (_gitStatus['behind'] as num?)?.toInt() ?? 0;
+    final syncTag = [
+      if (ahead > 0) '↑$ahead',
+      if (behind > 0) '↓$behind',
+    ].join(' ');
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          if (isRepo) ...[
+            GrassBagSpringTap(
+              pressedScale: 0.95,
+              haptic: true,
+              onTap: () => _showGitBranchSwitcherSheet(context),
+              child: GrassBagFresnelGlassSurface(
+                isPill: true,
+                innerWell: true,
+                interactive: true,
+                tintColor: t.primarySoft,
+                padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(CupertinoIcons.arrow_branch, size: 12.5, color: t.primary),
+                    const SizedBox(width: 5),
+                    Text(
+                      syncTag.isNotEmpty ? '$branch · $syncTag' : branch,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 11.8,
+                        fontWeight: FontWeight.w700,
+                        color: t.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                    Icon(CupertinoIcons.chevron_down, size: 10, color: t.primary),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            if (ahead > 0)
+              GrassBagSpringTap(
+                enabled: !_pushingGit,
+                pressedScale: 0.95,
+                haptic: true,
+                onTap: () async {
+                  setState(() => _pushingGit = true);
+                  try {
+                    await ref.read(appProvider.notifier).pushWorkspaceGit();
+                    await _refreshGitStatus();
+                  } finally {
+                    if (mounted) setState(() => _pushingGit = false);
+                  }
+                },
+                child: GrassBagFresnelGlassSurface(
+                  isPill: true,
+                  innerWell: true,
+                  interactive: !_pushingGit,
+                  tintColor: t.okSoft,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  child: Text(
+                    _pushingGit ? '推送中…' : '推送 ↑$ahead',
+                    style: TextStyle(fontSize: 11.8, fontWeight: FontWeight.w600, color: t.ok),
+                  ),
+                ),
+              ),
+          ],
+          const Spacer(),
+          GrassBagSpringTap(
+            pressedScale: 0.95,
+            haptic: true,
+            onTap: () => _showWorkspaceCheckpointsSheet(context),
+            child: GrassBagFresnelGlassSurface(
+              isPill: true,
+              innerWell: true,
+              interactive: true,
+              padding: const EdgeInsets.symmetric(horizontal: 10.5, vertical: 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(CupertinoIcons.clock_fill, size: 12.5, color: t.dusk),
+                  const SizedBox(width: 4.5),
+                  Text(
+                    '代码快照',
+                    style: TextStyle(fontSize: 11.8, fontWeight: FontWeight.w600, color: t.text),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGitCommitWorkbenchCard(
+    BuildContext context,
+    GrassBagAppState state,
+    GrassBagTokens t,
+  ) {
+    final showGitCard = _gitStatus['isRepo'] == true && state.workspaceDiffs.isNotEmpty;
+    final stagedCount = (_gitStatus['stagedCount'] as num?)?.toInt() ?? 0;
+    final ctrl = ref.read(appProvider.notifier);
+    return GrassBagSmoothDisclosure(
+      expanded: showGitCard,
+      fade: false,
+      child: !showGitCard
+          ? const SizedBox.shrink()
+          : Padding(
+              padding: const EdgeInsets.only(bottom: 10),
+              child: GrassBagCard(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(CupertinoIcons.checkmark_seal_fill, size: 14, color: t.primary),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            stagedCount > 0 ? 'Git 提交台（已暂存 $stagedCount 个文件）' : 'Git 快捷提交台（一键暂存全部并提交）',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                              color: t.text,
+                            ),
+                          ),
+                ),
+                GrassBagSpringTap(
+                  pressedScale: 0.94,
+                  haptic: true,
+                  onTap: () {
+                    setState(() {
+                      _commitMsgCtrl.text = _synthesizeSmartCommitMessage(state.workspaceDiffs);
+                    });
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                    child: Text(
+                      '✨ 生成说明',
+                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: t.primary),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            GrassBagTextField(
+              controller: _commitMsgCtrl,
+              placeholder: '输入 Commit 提交说明…',
+              insideGlass: true,
+              fontSize: 12.5,
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                GrassBagSecondaryGlassButton(
+                  label: stagedCount > 0 ? '全部取消暂存' : '全部暂存',
+                  height: 34,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  tier: state.glassTier,
+                  insideGlass: true,
+                  onTap: () async {
+                    if (stagedCount > 0) {
+                      await ctrl.unstageWorkspaceGit(all: true);
+                    } else {
+                      await ctrl.stageWorkspaceGit(all: true);
+                    }
+                    await _refreshGitStatus();
+                  },
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: GrassBagPrimaryGlassButton(
+                    label: _committingGit
+                        ? '提交中…'
+                        : (stagedCount > 0 ? '提交已暂存 ($stagedCount)' : '暂存全部并提交'),
+                    icon: CupertinoIcons.arrow_up_circle_fill,
+                    height: 34,
+                    tier: state.glassTier,
+                    insideGlass: true,
+                    enabled: !_committingGit,
+                    onTap: _committingGit
+                        ? null
+                        : () async {
+                            var msg = _commitMsgCtrl.text.trim();
+                            if (msg.isEmpty) {
+                              msg = _synthesizeSmartCommitMessage(state.workspaceDiffs);
+                              _commitMsgCtrl.text = msg;
+                            }
+                            setState(() => _committingGit = true);
+                            try {
+                              final ok = await ctrl.commitWorkspaceGit(
+                                msg,
+                                stageAll: stagedCount == 0,
+                              );
+                              if (ok && mounted) {
+                                _commitMsgCtrl.clear();
+                                await _refreshGitStatus();
+                              }
+                            } finally {
+                              if (mounted) setState(() => _committingGit = false);
+                            }
+                          },
+                  ),
+                ),
+                const SizedBox(width: 6),
+                GrassBagSecondaryGlassButton(
+                  label: _pushingGit ? '…' : 'Push',
+                  icon: CupertinoIcons.cloud_upload,
+                  height: 34,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  tier: state.glassTier,
+                  insideGlass: true,
+                  accentForeground: true,
+                  enabled: !_pushingGit,
+                  onTap: _pushingGit
+                      ? null
+                      : () async {
+                          setState(() => _pushingGit = true);
+                          try {
+                            await ctrl.pushWorkspaceGit();
+                            await _refreshGitStatus();
+                          } finally {
+                            if (mounted) setState(() => _pushingGit = false);
+                          }
+                        },
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      ),
+    );
+  }
+
+  void _showGitBranchSwitcherSheet(BuildContext context) {
+    final s = ref.read(appProvider);
+    final ctrl = ref.read(appProvider.notifier);
+    final curBranch = (_gitStatus['branch'] ?? 'HEAD').toString();
+    final branches = (_gitStatus['branches'] as List?)?.map((e) => e.toString()).toList() ?? <String>[];
+    final newBranchCtrl = TextEditingController();
+    showGrassBagSheet<void>(
+      context,
+      title: '切换或新建 Git 分支',
+      subtitle: '当前分支：$curBranch',
+      icon: CupertinoIcons.arrow_branch,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: GrassBagTextField(
+                    controller: newBranchCtrl,
+                    placeholder: '输入新分支名（如 feat/mobile-ide）…',
+                    insideGlass: true,
+                    fontSize: 12.5,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                GrassBagPrimaryGlassButton(
+                  label: '新建切换',
+                  height: 36,
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  tier: s.glassTier,
+                  insideGlass: true,
+                  onTap: () async {
+                    final name = newBranchCtrl.text.trim();
+                    if (name.isEmpty) return;
+                    final ok = await ctrl.checkoutWorkspaceGit(name, create: true);
+                    if (ok && sheetCtx.mounted) {
+                      Navigator.of(sheetCtx).pop();
+                      unawaited(_refreshGitStatus());
+                    }
+                  },
+                ),
+              ],
+            ),
+            if (branches.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              GrassBagSheetSection(
+                children: [
+                  for (final b in branches)
+                    GrassBagListTile(
+                      leading: Icon(
+                        b == curBranch ? CupertinoIcons.checkmark_circle_fill : CupertinoIcons.arrow_branch,
+                        size: 16,
+                        color: b == curBranch ? t.ok : t.text3,
+                      ),
+                      title: Text(
+                        b,
+                        style: TextStyle(
+                          fontFamily: 'monospace',
+                          fontWeight: b == curBranch ? FontWeight.w700 : FontWeight.w500,
+                          color: t.text,
+                        ),
+                      ),
+                      onTap: () async {
+                        if (b == curBranch) {
+                          Navigator.of(sheetCtx).pop();
+                          return;
+                        }
+                        final ok = await ctrl.checkoutWorkspaceGit(b);
+                        if (ok && sheetCtx.mounted) {
+                          Navigator.of(sheetCtx).pop();
+                          unawaited(_refreshGitStatus());
+                        }
+                      },
+                    ),
+                ],
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+
+  void _showWorkspaceCheckpointsSheet(BuildContext context) {
+    final s = ref.read(appProvider);
+    final ctrl = ref.read(appProvider.notifier);
+    final labelCtrl = TextEditingController();
+    showGrassBagSheet<void>(
+      context,
+      title: '工作区代码快照 (Checkpoints)',
+      subtitle: '不污染 Git 提交历史与 Stash · 包含未跟踪文件 · 回滚前自动备份',
+      icon: CupertinoIcons.clock_fill,
+      expandable: true,
+      bodyBuilder: (sheetCtx) {
+        List<Map<String, dynamic>>? items;
+        bool busy = false;
+        return StatefulBuilder(
+          builder: (sheetCtx, setModalState) {
+            final t = GrassBagTokens.of(sheetCtx);
+            if (items == null && !busy) {
+              busy = true;
+              ctrl.listWorkspaceCheckpoints().then((loaded) {
+                if (sheetCtx.mounted) {
+                  setModalState(() {
+                    items = loaded;
+                    busy = false;
+                  });
+                }
+              });
+            }
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: GrassBagTextField(
+                        controller: labelCtrl,
+                        placeholder: '快照备注（可选，如「大改前备份」）…',
+                        insideGlass: true,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    GrassBagPrimaryGlassButton(
+                      label: '创建快照',
+                      icon: CupertinoIcons.plus_circle_fill,
+                      height: 36,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      tier: s.glassTier,
+                      insideGlass: true,
+                      enabled: !busy,
+                      onTap: busy
+                          ? null
+                          : () async {
+                              setModalState(() => busy = true);
+                              await ctrl.createWorkspaceCheckpoint(label: labelCtrl.text.trim());
+                              labelCtrl.clear();
+                              final refreshed = await ctrl.listWorkspaceCheckpoints();
+                              if (sheetCtx.mounted) {
+                                setModalState(() {
+                                  items = refreshed;
+                                  busy = false;
+                                });
+                              }
+                            },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                if (busy && (items == null || items!.isEmpty))
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 20),
+                    child: Center(child: GrassBagActivityIndicator(color: t.primary)),
+                  )
+                else if (items == null || items!.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 18),
+                    child: Text(
+                      '当前 Git 工作区暂无快照。让 AI 大幅重构前点一次「创建快照」，随时可一键无损回滚全部代码！',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 12.3, color: t.text3),
+                    ),
+                  )
+                else
+                  GrassBagSheetSection(
+                    children: [
+                      for (final ckpt in items!)
+                        () {
+                          final id = ckpt['id']?.toString() ?? '';
+                          final label = ckpt['label']?.toString() ?? id;
+                          final branch = ckpt['branch']?.toString() ?? '';
+                          final ts = (ckpt['createdAt'] as num?)?.toInt() ?? 0;
+                          final dt = ts > 0 ? DateTime.fromMillisecondsSinceEpoch(ts) : null;
+                          final timeStr = dt != null
+                              ? '${dt.month}/${dt.day} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}'
+                              : '';
+                          return GrassBagListTile(
+                            leading: GrassBagSquircleIcon(
+                              icon: CupertinoIcons.clock,
+                              color: t.dusk,
+                              size: 32,
+                              iconSize: 15,
+                            ),
+                            title: Text(label, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                            subtitle: Text([if (branch.isNotEmpty) branch, if (timeStr.isNotEmpty) timeStr].join(' · ')),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                GrassBagSecondaryGlassButton(
+                                  label: '回滚',
+                                  height: 30,
+                                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                                  tier: s.glassTier,
+                                  insideGlass: true,
+                                  accentForeground: true,
+                                  onTap: () async {
+                                    final ok = await showGrassBagConfirmDialog(
+                                      sheetCtx,
+                                      title: '回滚到此代码快照？',
+                                      message: '工作区将恢复至「$label」时的完整状态（回滚前会自动创建一份当前状态的备份快照）。',
+                                      confirmLabel: '立即回滚',
+                                    );
+                                    if (!ok || !sheetCtx.mounted) return;
+                                    final done = await ctrl.restoreWorkspaceCheckpoint(id);
+                                    if (done && sheetCtx.mounted) {
+                                      Navigator.of(sheetCtx).pop();
+                                      unawaited(_refreshGitStatus());
+                                    }
+                                  },
+                                ),
+                                const SizedBox(width: 4),
+                                GrassBagSpringTap(
+                                  onTap: () async {
+                                    await ctrl.deleteWorkspaceCheckpoint(id);
+                                    final refreshed = await ctrl.listWorkspaceCheckpoints();
+                                    if (sheetCtx.mounted) {
+                                      setModalState(() => items = refreshed);
+                                    }
+                                  },
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(6),
+                                    child: Icon(CupertinoIcons.trash, size: 14.5, color: t.text3),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }(),
+                    ],
+                  ),
+              ],
+            );
+          },
+        );
+      },
     );
   }
 }

@@ -33,8 +33,13 @@ class _CachedHostTerminalState {
 
 class _TerminalSessionStore {
   final Map<String, _CachedHostTerminalState> _byHost = <String, _CachedHostTerminalState>{};
+  StreamSubscription<NativeEvent>? _bgNativeSub;
 
-  _CachedHostTerminalState? take(String hostId) => _byHost.remove(hostId);
+  _CachedHostTerminalState? take(String hostId) {
+    final res = _byHost.remove(hostId);
+    _syncBgNativeSubscription();
+    return res;
+  }
 
   void save(
     String hostId, {
@@ -44,6 +49,7 @@ class _TerminalSessionStore {
   }) {
     if (hostId.isEmpty || tabs.isEmpty) {
       _byHost.remove(hostId);
+      _syncBgNativeSubscription();
       return;
     }
     _byHost[hostId] = _CachedHostTerminalState(
@@ -51,10 +57,65 @@ class _TerminalSessionStore {
       activeIndex: activeIndex.clamp(0, tabs.length - 1),
       tabLabelSeq: tabLabelSeq,
     );
+    _syncBgNativeSubscription();
+  }
+
+  void _syncBgNativeSubscription() {
+    final hasLocalTabs = _byHost.values.any(
+      (entry) => entry.tabs.any((t) => !t.closed && t.backend == _TermBackend.androidLocal),
+    );
+    if (hasLocalTabs) {
+      _bgNativeSub ??= GrassBagNativeBridge.instance.events.listen(_onBgNativeEvent);
+    } else {
+      final sub = _bgNativeSub;
+      _bgNativeSub = null;
+      if (sub != null) {
+        unawaited(sub.cancel());
+      }
+    }
+  }
+
+  /// Captures Android local Ubuntu shell output while `TerminalPage` is unmounted (e.g. user
+  /// returned to Chat while `npm run build` / `apt` / `pytest` runs in the background)!
+  void _onBgNativeEvent(NativeEvent evt) {
+    if (evt.type != 'local_term_data' &&
+        evt.type != 'local_term_mode' &&
+        evt.type != 'local_term_exit') {
+      return;
+    }
+    final id = evt.data['tabId']?.toString();
+    if (id == null || id.isEmpty) return;
+    _LocalTermTab? matched;
+    for (final state in _byHost.values) {
+      for (final t in state.tabs) {
+        if (t.id == id && t.backend == _TermBackend.androidLocal && !t.closed) {
+          matched = t;
+          break;
+        }
+      }
+      if (matched != null) break;
+    }
+    if (matched == null || matched.attachedState != null) return;
+    if (evt.type == 'local_term_data') {
+      final text = evt.data['data']?.toString() ?? '';
+      if (text.isNotEmpty) {
+        matched.terminal.write(
+          matched.isLocalPty ? text : text.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n'),
+        );
+      }
+    } else if (evt.type == 'local_term_mode') {
+      matched.isLocalPty = evt.data['isPty'] == true;
+      matched.localModeLocked = true;
+    } else if (evt.type == 'local_term_exit') {
+      final code = evt.data['exitCode'] ?? 0;
+      matched.terminal.write('\r\n\x1b[90m[进程已退出 code=$code]\x1b[0m\r\n');
+      matched.exited = true;
+    }
   }
 
   void clearHost(String hostId) {
     final prev = _byHost.remove(hostId);
+    _syncBgNativeSubscription();
     if (prev == null) return;
     for (final tab in prev.tabs) {
       tab.closed = true;
@@ -78,6 +139,11 @@ class _TerminalSessionStore {
   }
 
   void disposeAll() {
+    final sub = _bgNativeSub;
+    _bgNativeSub = null;
+    if (sub != null) {
+      unawaited(sub.cancel());
+    }
     final keys = _byHost.keys.toList(growable: false);
     for (final k in keys) {
       clearHost(k);
@@ -101,11 +167,13 @@ class TerminalPage extends ConsumerStatefulWidget {
     this.initialTerminalId,
     this.initialSessionId,
     this.initialTitle,
+    this.embedded = false,
   });
 
   final String? initialTerminalId;
   final String? initialSessionId;
   final String? initialTitle;
+  final bool embedded;
 
   @override
   ConsumerState<TerminalPage> createState() => _TerminalPageState();
@@ -1014,6 +1082,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         try {
           res = await client.createTerminal(
             sessionId: sid,
+            shell: tab.requestedShell,
             cols: tab.lastCols,
             rows: tab.lastRows,
           );
@@ -1043,6 +1112,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
             sid = preferred.id;
             res = await client.createTerminal(
               sessionId: sid,
+              shell: tab.requestedShell,
               cols: tab.lastCols,
               rows: tab.lastRows,
             );
@@ -1070,6 +1140,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         sid = created.id;
         res = await client.createTerminal(
           sessionId: sid,
+          shell: tab.requestedShell,
           cols: tab.lastCols,
           rows: tab.lastRows,
         );
@@ -1357,6 +1428,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     required String cwd,
     required _TermBackend backend,
     GbridgeClient? ownerClient,
+    String? requestedShell,
     List<String> bootLines = const [],
   }) {
     late final _LocalTermTab tab;
@@ -1373,6 +1445,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       terminal: term,
       backend: backend,
       ownerClient: ownerClient,
+      requestedShell: requestedShell,
     )..attachToPage(this);
     for (final line in bootLines) {
       term.write('$line\r\n');
@@ -1393,7 +1466,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
 
   void _addTab() => _addTabWithCwd(null);
 
-  void _addTabWithCwd(String? customCwd) {
+  void _addTabWithCwd(String? customCwd, {String? shellPath, String? shellLabel}) {
     final n = ++_tabLabelSeq;
     final live = ref.read(appProvider.notifier).liveClient;
     final native = GrassBagNativeBridge.instance;
@@ -1405,10 +1478,13 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         ? _TermBackend.remoteWs
         : (canUseAndroidLocal ? _TermBackend.androidLocal : _TermBackend.simulated);
 
+    final baseLabel = (shellLabel != null && shellLabel.trim().isNotEmpty)
+        ? shellLabel.trim()
+        : (backend == _TermBackend.androidLocal ? 'bash' : 'shell');
     final newTab = _createTab(
       id: _nextTabId(host.id),
       hostId: host.id,
-      title: backend == _TermBackend.androidLocal ? 'bash #$n' : 'shell #$n',
+      title: '$baseLabel #$n',
       cwd: (customCwd != null && customCwd.trim().isNotEmpty)
           ? customCwd.trim()
           : (backend == _TermBackend.androidLocal
@@ -1416,6 +1492,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
               : _resolveRemoteCwd(appState)),
       backend: backend,
       ownerClient: backend == _TermBackend.remoteWs ? live : null,
+      requestedShell: shellPath,
       bootLines: backend == _TermBackend.simulated
           ? ['\x1b[90m主机「${host.name}」尚未连接，暂无法打开实时 PTY\x1b[0m']
           : const [],
@@ -1982,89 +2059,105 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
       }
     }
 
-    return PopScope(
-      canPop: true,
-      child: GrassBagGlassPage(
-      child: Scaffold(
-        backgroundColor: Colors.transparent,
-        resizeToAvoidBottomInset: false,
-        body: Stack(
+    final headerActions = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (tab.exited ||
+            tab.disconnected ||
+            tab.backend == _TermBackend.simulated) ...[
+          GrassBagGlassCircleButton(
+            icon: CupertinoIcons.refresh,
+            iconSize: 17,
+            iconColor: t.primary,
+            tooltip: tab.backend == _TermBackend.simulated
+                ? '重连主机'
+                : (tab.backend == _TermBackend.remoteWs ? '重连' : '重启'),
+            tier: glassTier,
+            useOwnLayer: false,
+            onTap: () {
+              if (tab.disconnected &&
+                  !tab.exited &&
+                  tab.backend == _TermBackend.remoteWs) {
+                unawaited(
+                  ref
+                      .read(appProvider.notifier)
+                      .probeAndRefreshHost(ref.read(appProvider).activeHost.id),
+                );
+              } else {
+                unawaited(_confirmAndRestartActiveTab());
+              }
+            },
+          ),
+          const SizedBox(width: 8),
+        ],
+        Builder(
+          builder: (quoteBtnCtx) => GrassBagGlassCircleButton(
+            icon: CupertinoIcons.quote_bubble,
+            iconSize: 16,
+            tooltip: '引用终端输出到对话',
+            tier: glassTier,
+            useOwnLayer: false,
+            onTap: () {
+              final box = quoteBtnCtx.findRenderObject();
+              final rect = (box is RenderBox && box.hasSize && box.attached)
+                  ? (box.localToGlobal(Offset.zero) & box.size)
+                  : null;
+              _handleHeaderQuoteTap(rect);
+            },
+          ),
+        ),
+        const SizedBox(width: 8),
+        Builder(
+          builder: (btnCtx) => GrassBagGlassCircleButton(
+            icon: CupertinoIcons.ellipsis,
+            tooltip: '更多',
+            tier: glassTier,
+            useOwnLayer: false,
+            onTap: () {
+              final box = btnCtx.findRenderObject();
+              final rect = (box is RenderBox && box.hasSize && box.attached)
+                  ? (box.localToGlobal(Offset.zero) & box.size)
+                  : null;
+              _openMoreSheet(targetRect: rect);
+            },
+          ),
+        ),
+      ],
+    );
+
+    final bodyStack = Stack(
+      children: [
+        Column(
           children: [
-            Column(
-              children: [
-                GrassBagUnifiedHeader(
-                  title: '终端',
-                  subtitle: '${slice.activeHostName} · ${_formatTerminalCwd(tab.cwd)}',
-                  tier: glassTier,
-                  floating: false,
-                  onBack: handleBackToChat,
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (tab.exited ||
-                          tab.disconnected ||
-                          tab.backend == _TermBackend.simulated) ...[
-                        GrassBagGlassCircleButton(
-                          icon: CupertinoIcons.refresh,
-                          iconSize: 17,
-                          iconColor: t.primary,
-                          tooltip: tab.backend == _TermBackend.simulated
-                              ? '重连主机'
-                              : (tab.backend == _TermBackend.remoteWs ? '重连' : '重启'),
-                          tier: glassTier,
-                          useOwnLayer: false,
-                          onTap: () {
-                            if (tab.disconnected &&
-                                !tab.exited &&
-                                tab.backend == _TermBackend.remoteWs) {
-                              // Re-probe host connection without tearing down the live remote PTY!
-                              unawaited(
-                                ref
-                                    .read(appProvider.notifier)
-                                    .probeAndRefreshHost(ref.read(appProvider).activeHost.id),
-                              );
-                            } else {
-                              unawaited(_confirmAndRestartActiveTab());
-                            }
-                          },
-                        ),
-                        const SizedBox(width: 8),
-                      ],
-                      Builder(
-                        builder: (quoteBtnCtx) => GrassBagGlassCircleButton(
-                          icon: CupertinoIcons.quote_bubble,
-                          iconSize: 16,
-                          tooltip: '引用终端输出到对话',
-                          tier: glassTier,
-                          useOwnLayer: false,
-                          onTap: () {
-                            final box = quoteBtnCtx.findRenderObject();
-                            final rect = (box is RenderBox && box.hasSize && box.attached)
-                                ? (box.localToGlobal(Offset.zero) & box.size)
-                                : null;
-                            _handleHeaderQuoteTap(rect);
-                          },
-                        ),
+            if (widget.embedded)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+                child: Row(
+                  children: [
+                    Icon(CupertinoIcons.chevron_left_slash_chevron_right, size: 14, color: t.primary),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '${slice.activeHostName} · ${_formatTerminalCwd(tab.cwd)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.text2),
                       ),
-                      const SizedBox(width: 8),
-                      Builder(
-                        builder: (btnCtx) => GrassBagGlassCircleButton(
-                          icon: CupertinoIcons.ellipsis,
-                          tooltip: '更多',
-                          tier: glassTier,
-                          useOwnLayer: false,
-                          onTap: () {
-                            final box = btnCtx.findRenderObject();
-                            final rect = (box is RenderBox && box.hasSize && box.attached)
-                                ? (box.localToGlobal(Offset.zero) & box.size)
-                                : null;
-                            _openMoreSheet(targetRect: rect);
-                          },
-                        ),
-                      ),
-                    ],
-                  ),
+                    ),
+                    headerActions,
+                  ],
                 ),
+              )
+            else
+              GrassBagUnifiedHeader(
+                title: '终端',
+                subtitle: '${slice.activeHostName} · ${_formatTerminalCwd(tab.cwd)}',
+                tier: glassTier,
+                floating: false,
+                minTrailingSlots: 3,
+                onBack: handleBackToChat,
+                trailing: headerActions,
+              ),
                 SizedBox(
                   height: 42,
                   child: ListView.separated(
@@ -2078,20 +2171,51 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                     itemBuilder: (_, idx) {
                       if (idx == _tabs.length) {
                         return Center(
-                          child: Tooltip(
-                            message: '新建终端标签',
-                            child: GrassBagSpringTap(
-                              onTap: _addTab,
-                              pressedScale: 0.90,
-                              enablePointerGlow: false,
-                              haptic: true,
-                              child: GrassBagFresnelGlassSurface(
-                                isCircle: true,
-                                interactive: true,
-                                width: 36,
-                                height: 36,
-                                alignment: Alignment.center,
-                                child: Icon(CupertinoIcons.add, size: 17, color: t.text2),
+                          child: GrassBagGlassLongPressTrigger(
+                            tier: glassTier,
+                            isCircle: true,
+                            menuBuilder: (_) => GrassBagLongPressMenuSpec(
+                              headerTitle: '选择 Shell 新建标签',
+                              menuWidth: 210,
+                              preferAbove: false,
+                              items: [
+                                GrassBagContextMenuItem(
+                                  label: '默认 Shell',
+                                  icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                                  onTap: _addTab,
+                                ),
+                                GrassBagContextMenuItem(
+                                  label: 'zsh (/bin/zsh)',
+                                  icon: CupertinoIcons.chevron_right_2,
+                                  onTap: () => _addTabWithCwd(null, shellPath: '/bin/zsh', shellLabel: 'zsh'),
+                                ),
+                                GrassBagContextMenuItem(
+                                  label: 'bash (/bin/bash)',
+                                  icon: CupertinoIcons.chevron_right,
+                                  onTap: () => _addTabWithCwd(null, shellPath: '/bin/bash', shellLabel: 'bash'),
+                                ),
+                                GrassBagContextMenuItem(
+                                  label: 'sh (/bin/sh)',
+                                  icon: CupertinoIcons.command,
+                                  onTap: () => _addTabWithCwd(null, shellPath: '/bin/sh', shellLabel: 'sh'),
+                                ),
+                              ],
+                            ),
+                            child: Tooltip(
+                              message: '新建终端标签（长按选择 Shell）',
+                              child: GrassBagSpringTap(
+                                onTap: _addTab,
+                                pressedScale: 0.90,
+                                enablePointerGlow: false,
+                                haptic: true,
+                                child: GrassBagFresnelGlassSurface(
+                                  isCircle: true,
+                                  interactive: true,
+                                  width: 36,
+                                  height: 36,
+                                  alignment: Alignment.center,
+                                  child: Icon(CupertinoIcons.add, size: 17, color: t.text2),
+                                ),
                               ),
                             ),
                           ),
@@ -2362,7 +2486,8 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                   child: AnimatedBuilder(
                                     animation: _tabPulseOpacity,
                                     builder: (_, child) => GrassBagControlledOpacity(
-                                      opacity: _tabPulseOpacity.value,
+                                      // Keep terminal console at 1.0 (zero OpacityLayer flash on tab switch!).
+                                      opacity: 1.0,
                                       child: child,
                                     ),
                                     child: Stack(
@@ -2816,7 +2941,12 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                       );
                                     }
 
-                                    return Container(
+                                    return AnimatedContainer(
+                                      duration: GrassBagMotion.duration(
+                                        context,
+                                        const Duration(milliseconds: 160),
+                                      ),
+                                      curve: Curves.easeOutCubic,
                                       height: useTwoRows ? 88 : 52,
                                       decoration: BoxDecoration(
                                         color: darkTerm.codeBar,
@@ -3244,13 +3374,24 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                 ),
               ],
             ),
-            GrassBagToastOverlay(
-              bottomOffset: restingBottomMargin + 56.0,
-              includeKeyboardInset: true,
-            ),
+            if (!widget.embedded)
+              GrassBagToastOverlay(
+                bottomOffset: restingBottomMargin + 56.0,
+                includeKeyboardInset: true,
+              ),
           ],
+        );
+    if (widget.embedded) {
+      return bodyStack;
+    }
+    return PopScope(
+      canPop: true,
+      child: GrassBagGlassPage(
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          resizeToAvoidBottomInset: false,
+          body: bodyStack,
         ),
-      ),
       ),
     );
   }
@@ -3265,6 +3406,7 @@ class _LocalTermTab {
     required this.terminal,
     required this.backend,
     this.ownerClient,
+    this.requestedShell,
   });
 
   final String id;
@@ -3272,6 +3414,7 @@ class _LocalTermTab {
   String title;
   final String cwd;
   final Terminal terminal;
+  final String? requestedShell;
   final StringBuffer lineBuffer = StringBuffer();
   _TerminalPageState? attachedState;
   GlobalKey<TerminalViewState> viewKey = GlobalKey<TerminalViewState>();

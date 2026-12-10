@@ -63,6 +63,21 @@ class GbridgeHttpTransport {
     );
   }
 
+  Future<PreviewHttpResult> requestPreview(
+    String method,
+    String path, {
+    Map<String, String>? query,
+    Uint8List? bodyBytes,
+    String? contentType,
+    bool retryAuth = true,
+  }) async {
+    throw const GbridgeException(
+      status: 503,
+      code: 'gbridge/web_preview_only',
+      message: 'Direct socket transport is disabled in Flutter Web preview mode.',
+    );
+  }
+
   void close({bool force = false}) {}
 }
 

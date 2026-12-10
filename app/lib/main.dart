@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -47,13 +49,35 @@ void _ensureLiquidGlassInitialized({
       enablePerformanceMonitor: false,
     ).catchError((_) {}),
   );
-  if (tier == GrassBagGlassTier.liquid) {
-    unawaited(KyantLiquidGlassEngine.warmUp().catchError((_) {}));
+}
+
+/// Strips ambient screen-level `MediaQuery.padding` (status bar & gesture/nav bar insets)
+/// from all automatically-constructed scrollbars so interior horizontal/vertical scrollbars
+/// inside cards, code blocks, tables, and sheets never shift upward onto text.
+class GrassBagScrollBehavior extends MaterialScrollBehavior {
+  const GrassBagScrollBehavior();
+
+  @override
+  Widget buildScrollbar(BuildContext context, Widget child, ScrollableDetails details) {
+    return MediaQuery.removePadding(
+      context: context,
+      removeTop: true,
+      removeBottom: true,
+      removeLeft: true,
+      removeRight: true,
+      child: super.buildScrollbar(context, child, details),
+    );
   }
 }
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  if (!kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS)) {
+    // Smoothly align touch input sampling (240Hz/300Hz) with 120Hz/144Hz display VSYNC frames.
+    GestureBinding.instance.resamplingEnabled = true;
+  }
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   // Preload ONLY tiny SharedPreferences (~1-3ms) before Frame 0 so the OS splash lifts
   // directly into GrassBagShell (for returning users) with exact saved theme/host polarity,
@@ -187,11 +211,17 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
     final accent = ref.watch(appProvider.select((s) => s.accent));
     final isDark = ref.watch(appProvider.select((s) => s.isDark));
     final glassTier = ref.watch(appProvider.select((s) => s.glassTier));
+    final thermalThrottled =
+        ref.watch(appProvider.select((s) => s.thermalGlassThrottled));
+    final effectiveGlassTier =
+        (glassTier == GrassBagGlassTier.liquid && thermalThrottled)
+            ? GrassBagGlassTier.frosted
+            : glassTier;
     final glassOpticalStrength =
         ref.watch(appProvider.select((s) => s.glassOpticalStrength));
     _syncSystemOverlay(isDark);
-    if (glassTier != GrassBagGlassTier.solid && !_liquidGlassInitialized) {
-      _ensureLiquidGlassInitialized(tier: glassTier);
+    if (effectiveGlassTier != GrassBagGlassTier.solid && !_liquidGlassInitialized) {
+      _ensureLiquidGlassInitialized(tier: effectiveGlassTier);
     }
 
     final accessibility = ui.PlatformDispatcher.instance.accessibilityFeatures;
@@ -208,18 +238,16 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
     );
     final activeTheme = (isDark ? darkTokens : lightTokens).toMaterialTheme();
     final overlayStyle = _systemOverlayStyleFor(isDark);
-    final reduceSystemMotion =
-        accessibility.disableAnimations || accessibility.reduceMotion;
 
     return GrassBagGlassTierScope(
-      tier: glassTier,
+      tier: effectiveGlassTier,
       opticalStrength: glassOpticalStrength,
       child: LiquidGlassWidgets.wrap(
         brightnessResolver: Theme.maybeBrightnessOf,
         theme: GrassBagGlassConfig.themeDataFor(
           lightTokens,
           darkTokens,
-          glassTier,
+          effectiveGlassTier,
           opticalStrength: glassOpticalStrength,
         ),
         child: AnnotatedRegion<SystemUiOverlayStyle>(
@@ -228,13 +256,13 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
             navigatorKey: grassBagNavigatorKey,
             title: 'GrassBag',
             debugShowCheckedModeBanner: false,
+            scrollBehavior: const GrassBagScrollBehavior(),
             theme: activeTheme,
             darkTheme: activeTheme,
             themeMode: isDark ? ThemeMode.dark : ThemeMode.light,
-            themeAnimationDuration: reduceSystemMotion
-                ? Duration.zero
-                : const Duration(milliseconds: 220),
-            themeAnimationCurve: Curves.easeOutCubic,
+            // Instant appearance/accent switching (matching native iOS/macOS) eliminates
+            // AnimatedTheme's mid-lerp `t = 0.5` `isDark` boolean flip flash across Liquid Glass shaders!
+            themeAnimationDuration: Duration.zero,
             builder: (context, child) {
               return GlassAccessibilityScope(
                 child: Builder(

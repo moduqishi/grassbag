@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import 'app_update_transport.dart';
+import 'native_bridge.dart';
 
 /// Model specification resolved from `https://models.dev/api.json`.
 @immutable
@@ -18,6 +19,10 @@ class ModelsDevSpec {
     this.reasoning = false,
     this.reasoningEfforts = const [],
     this.supportsImage = false,
+    this.inputCostPer1M,
+    this.outputCostPer1M,
+    this.cacheReadCostPer1M,
+    this.cacheWriteCostPer1M,
   });
 
   final String id;
@@ -29,6 +34,41 @@ class ModelsDevSpec {
   final bool reasoning;
   final List<String> reasoningEfforts;
   final bool supportsImage;
+
+  /// Pricing in USD per 1,000,000 tokens from `models.dev` `cost` object.
+  final double? inputCostPer1M;
+  final double? outputCostPer1M;
+  final double? cacheReadCostPer1M;
+  final double? cacheWriteCostPer1M;
+
+  bool get hasPricing => inputCostPer1M != null && outputCostPer1M != null;
+
+  double? estimateCostUsd({
+    required int uncachedInputTokens,
+    required int outputTokens,
+    int cacheReadTokens = 0,
+    int cacheWriteTokens = 0,
+  }) {
+    final inRate = inputCostPer1M;
+    final outRate = outputCostPer1M;
+    if (inRate == null || outRate == null) return null;
+    final readRate = cacheReadCostPer1M ?? (inRate * 0.1);
+    final writeRate = cacheWriteCostPer1M ?? inRate;
+    return (uncachedInputTokens * inRate +
+            outputTokens * outRate +
+            cacheReadTokens * readRate +
+            cacheWriteTokens * writeRate) /
+        1000000.0;
+  }
+
+  double? estimateCacheSavingsUsd({required int cacheReadTokens}) {
+    final inRate = inputCostPer1M;
+    if (inRate == null || cacheReadTokens <= 0) return null;
+    final readRate = cacheReadCostPer1M ?? (inRate * 0.1);
+    final diff = inRate - readRate;
+    if (diff <= 0) return 0.0;
+    return (cacheReadTokens * diff) / 1000000.0;
+  }
 }
 
 class _IndexedModelSpec {
@@ -122,7 +162,10 @@ class ModelsDevCatalogService {
 
   static const String catalogUrl = 'https://models.dev/api.json';
   static const Duration _cacheTtl = Duration(hours: 12);
+  static const Duration _diskCacheMaxStale = Duration(days: 14);
   static const Duration _failureCooldown = Duration(seconds: 60);
+  static const String _diskMetaFile = 'models_dev_meta_v1.json';
+  static const String _diskRawFile = 'models_dev_raw_v1.json';
   static final RegExp _nonAlnumRe = RegExp(r'[^a-z0-9]');
   static const Set<String> _primaryProviders = {
     'deepseek',
@@ -199,23 +242,87 @@ class ModelsDevCatalogService {
     return _CatalogIndex.fromSpecs(parseCatalogJson(rawJson));
   }
 
+  /// Synchronous lookup against already-loaded in-memory catalog (ideal for 60/120fps UI telemetry).
+  ModelsDevSpec? lookupCachedSync(String rawQuery) {
+    final specs = _cachedSpecs;
+    if (specs == null || specs.isEmpty) return null;
+    return matchInList(specs, rawQuery);
+  }
+
   Future<({List<ModelsDevSpec> specs, _CatalogIndex? index, bool ok})> _fetchAndParse({
     Future<String?> Function(Uri uri)? fetcher,
   }) async {
     try {
+      // 1. Hydrate from dedicated off-SharedPreferences Android file cache (`gb_cache/*.json`)
+      // if fresh (< 12h) so `FlutterSharedPreferences.xml` stays < 3 KB and widget tests stay 0ms!
+      String? diskBody;
+      int diskTsMs = 0;
+      final canUseNativeDiskCache = fetcher == null &&
+          GrassBagNativeBridge.instance.isAndroidNative &&
+          GrassBagNativeBridge.instance.isPluginVerified;
+      if (canUseNativeDiskCache) {
+        try {
+          final rawMeta = await GrassBagNativeBridge.instance
+              .readCacheJson(_diskMetaFile)
+              .timeout(const Duration(milliseconds: 300), onTimeout: () => null);
+          if (rawMeta != null && rawMeta.isNotEmpty) {
+            final meta = jsonDecode(rawMeta);
+            if (meta is Map) {
+              diskTsMs = (meta['ts'] as num?)?.toInt() ?? 0;
+            }
+          }
+          if (diskTsMs > 0) {
+            diskBody = await GrassBagNativeBridge.instance
+                .readCacheJson(_diskRawFile)
+                .timeout(const Duration(milliseconds: 600), onTimeout: () => null);
+          }
+          if (diskBody != null && diskBody.isNotEmpty && diskTsMs > 0) {
+            final age = DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(diskTsMs));
+            if (age < _cacheTtl) {
+              final builtDisk = diskBody.length > 64 * 1024
+                  ? await compute(_parseAndIndexCatalog, diskBody)
+                  : _parseAndIndexCatalog(diskBody);
+              if (builtDisk.specs.isNotEmpty) {
+                return (specs: builtDisk.specs, index: builtDisk, ok: true);
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
       final uri = Uri.parse(catalogUrl);
       final String? body;
       if (fetcher != null) {
         body = await fetcher(uri);
       } else {
-        final resp = await fetchAppUpdateJson(
-          uri,
-          timeout: const Duration(seconds: 9),
-          maxBytes: 12 * 1024 * 1024,
-        );
-        body = resp.statusCode == 200 ? resp.body : null;
+        String? fetched;
+        try {
+          final resp = await fetchAppUpdateJson(
+            uri,
+            timeout: const Duration(seconds: 9),
+            maxBytes: 12 * 1024 * 1024,
+          );
+          fetched = resp.statusCode == 200 ? resp.body : null;
+        } catch (_) {
+          fetched = null;
+        }
+        body = fetched;
       }
       if (body == null || body.isEmpty) {
+        // Offline fallback: serve stale disk cache up to 14 days old if network fetch failed!
+        if (fetcher == null && diskBody != null && diskBody.isNotEmpty) {
+          final age = diskTsMs > 0
+              ? DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(diskTsMs))
+              : Duration.zero;
+          if (age < _diskCacheMaxStale) {
+            final builtFallback = diskBody.length > 64 * 1024
+                ? await compute(_parseAndIndexCatalog, diskBody)
+                : _parseAndIndexCatalog(diskBody);
+            if (builtFallback.specs.isNotEmpty) {
+              return (specs: builtFallback.specs, index: builtFallback, ok: true);
+            }
+          }
+        }
         return (specs: _cachedSpecs ?? const <ModelsDevSpec>[], index: _catalogIndex, ok: false);
       }
       final built = body.length > 64 * 1024
@@ -223,6 +330,15 @@ class ModelsDevCatalogService {
           : _parseAndIndexCatalog(body);
       if (built.specs.isEmpty) {
         return (specs: _cachedSpecs ?? const <ModelsDevSpec>[], index: _catalogIndex, ok: false);
+      }
+      if (canUseNativeDiskCache && body.length <= 6 * 1024 * 1024) {
+        unawaited(GrassBagNativeBridge.instance.writeCacheJson(_diskRawFile, body));
+        unawaited(
+          GrassBagNativeBridge.instance.writeCacheJson(
+            _diskMetaFile,
+            jsonEncode({'ts': DateTime.now().millisecondsSinceEpoch}),
+          ),
+        );
       }
       return (specs: built.specs, index: built, ok: true);
     } catch (_) {
@@ -282,6 +398,11 @@ class ModelsDevCatalogService {
         } else if (rawM['attachment'] == true) {
           supportsImage = true;
         }
+        final cost = rawM['cost'];
+        final inCost = cost is Map ? _asDouble(cost['input']) : null;
+        final outCost = cost is Map ? _asDouble(cost['output']) : null;
+        final cacheReadCost = cost is Map ? _asDouble(cost['cache_read']) : null;
+        final cacheWriteCost = cost is Map ? _asDouble(cost['cache_write']) : null;
         out.add(
           ModelsDevSpec(
             id: id,
@@ -293,6 +414,10 @@ class ModelsDevCatalogService {
             reasoning: reasoning,
             reasoningEfforts: efforts,
             supportsImage: supportsImage,
+            inputCostPer1M: inCost,
+            outputCostPer1M: outCost,
+            cacheReadCostPer1M: cacheReadCost,
+            cacheWriteCostPer1M: cacheWriteCost,
           ),
         );
       }
@@ -434,6 +559,13 @@ class ModelsDevCatalogService {
     if (raw is int) return raw;
     if (raw is num) return raw.toInt();
     if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
+  static double? _asDouble(Object? raw) {
+    if (raw is double) return raw.isFinite ? raw : null;
+    if (raw is num) return raw.toDouble();
+    if (raw is String) return double.tryParse(raw.trim());
     return null;
   }
 }

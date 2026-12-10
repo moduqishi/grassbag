@@ -911,6 +911,14 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     replySafe(result) { it.success(ok) }
                 }
             }
+            "safety.notifyTurnStart" -> {
+                val sid = call.argument<String>("sessionId")?.takeIf { it.isNotBlank() }
+                val tid = call.argument<String>("turnId")?.takeIf { it.isNotBlank() }
+                runBg(result) {
+                    val reset = SafetyGate.onNewUserTurnStarted(sid, tid)
+                    replySafe(result) { it.success(reset) }
+                }
+            }
             "safety.notifyTurnDone" -> {
                 val sid = call.argument<String>("sessionId")?.takeIf { it.isNotBlank() }
                 val reason = call.argument<String>("reason") ?: "completed"
@@ -2011,6 +2019,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         val appDetails = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri)
         val candidates: List<Intent> = when (target) {
             "accessibility" -> {
+                AdbPrivilegeController.noteManualAccessibilitySettingsOpened()
                 val componentName = ComponentName(
                     activity.packageName,
                     GrassBagAccessibilityService::class.java.name

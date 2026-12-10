@@ -68,7 +68,11 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
   const filesFeatures = featuresOf([
     ['workspaces', has('workspace/create')],
     ['browse', true],
-    ['changes', has('workspaceFiles/changes')],
+    ['write', true],
+    ['changes', true],
+    ['gitOps', true],
+    ['checkpoints', true],
+    ['portPreview', true],
     ['upload', has('fileUploads/upload') || has('session/uploadFileBinary')],
     ['officeToPdf', has('officeKit/render') || has('officeToPdf/render')],
   ]);

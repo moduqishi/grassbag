@@ -1507,21 +1507,38 @@ class QueuedMessageItem {
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
-    return other is QueuedMessageItem &&
-        other.id == id &&
-        other.text == text &&
-        other.mode == mode &&
-        other.serverAcked == serverAcked &&
-        other.hasAttachments == hasAttachments &&
-        other.attachmentCount == attachmentCount &&
-        other.hasText == hasText &&
-        other.rpcId == rpcId &&
-        other.rawSerializedText == rawSerializedText &&
-        other.attachments.length == attachments.length &&
-        other.references.length == references.length &&
-        other.quoteText == quoteText &&
-        other.quoteSourceLabel == quoteSourceLabel &&
-        other.quoteTurnId == quoteTurnId;
+    if (other is! QueuedMessageItem ||
+        other.id != id ||
+        other.text != text ||
+        other.mode != mode ||
+        other.serverAcked != serverAcked ||
+        other.hasAttachments != hasAttachments ||
+        other.attachmentCount != attachmentCount ||
+        other.hasText != hasText ||
+        other.rpcId != rpcId ||
+        other.rawSerializedText != rawSerializedText ||
+        other.attachments.length != attachments.length ||
+        other.references.length != references.length ||
+        other.quoteText != quoteText ||
+        other.quoteSourceLabel != quoteSourceLabel ||
+        other.quoteTurnId != quoteTurnId) {
+      return false;
+    }
+    for (var i = 0; i < attachments.length; i++) {
+      final a = attachments[i];
+      final b = other.attachments[i];
+      if (a.id != b.id || a.uploadedId != b.uploadedId || a.name != b.name || a.sizeBytes != b.sizeBytes) {
+        return false;
+      }
+    }
+    for (var i = 0; i < references.length; i++) {
+      final a = references[i];
+      final b = other.references[i];
+      if (a['path'] != b['path'] || a['kind'] != b['kind'] || a['label'] != b['label']) {
+        return false;
+      }
+    }
+    return true;
   }
 
   @override
@@ -2322,4 +2339,31 @@ class SessionBranchNode {
         branchTurnId,
         createdAtMs,
       );
+}
+
+/// Value-compared `< currentIndex / totalCount >` sibling branch summary so `appProvider.select`
+/// never rebuilds historical branched turns at 60/120Hz when streaming deltas arrive!
+@immutable
+class BranchSiblingInfo {
+  const BranchSiblingInfo({
+    required this.currentIndex,
+    required this.totalCount,
+    required this.siblingIds,
+  });
+
+  final int currentIndex;
+  final int totalCount;
+  final List<String> siblingIds;
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is BranchSiblingInfo &&
+        other.currentIndex == currentIndex &&
+        other.totalCount == totalCount &&
+        listEquals(other.siblingIds, siblingIds);
+  }
+
+  @override
+  int get hashCode => Object.hash(currentIndex, totalCount, Object.hashAll(siblingIds));
 }

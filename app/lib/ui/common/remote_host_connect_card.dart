@@ -851,24 +851,33 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
 
           // Nearby Devices — ONLY displayed on native platforms when scanning OR results exist
           // (or when an explicit rescan returned empty, highlighting "扫码或粘贴链接")
-          if (_supportsLanDiscovery &&
-              (slice.discoveredLanHosts.isNotEmpty ||
-                  slice.scanningLan ||
-                  _explicitEmptyScan)) ...[
-            const SizedBox(height: 11),
-            _NearbyDevicesSection(
-              scanning: slice.scanningLan,
-              hosts: slice.discoveredLanHosts,
-              selectedAddr: _selectedLanAddr,
-              tier: slice.glassTier,
-              onRescan: () {
-                setState(() => _explicitEmptyScan = true);
-                ctrl.scanLanForHosts(silent: true);
-              },
-              onSelectHost: _onTapLanHost,
-              onScanOrPaste: _supportsQrScan ? _scanQrCode : _pasteFromClipboard,
-            ),
-          ],
+          GrassBagSmoothDisclosure(
+            expanded: _supportsLanDiscovery &&
+                (slice.discoveredLanHosts.isNotEmpty ||
+                    slice.scanningLan ||
+                    _explicitEmptyScan),
+            fade: false,
+            child: !(_supportsLanDiscovery &&
+                    (slice.discoveredLanHosts.isNotEmpty ||
+                        slice.scanningLan ||
+                        _explicitEmptyScan))
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.only(top: 11),
+                    child: _NearbyDevicesSection(
+                      scanning: slice.scanningLan,
+                      hosts: slice.discoveredLanHosts,
+                      selectedAddr: _selectedLanAddr,
+                      tier: slice.glassTier,
+                      onRescan: () {
+                        setState(() => _explicitEmptyScan = true);
+                        ctrl.scanLanForHosts(silent: true);
+                      },
+                      onSelectHost: _onTapLanHost,
+                      onScanOrPaste: _supportsQrScan ? _scanQrCode : _pasteFromClipboard,
+                    ),
+                  ),
+          ),
 
           // Action 3: "电脑上还没有链接？" + Collapsible Manual / Advanced Options row
           const SizedBox(height: 8),
@@ -952,8 +961,12 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
           ),
 
           // Collapsible Manual / Advanced Options (Token, Name, Self-signed TLS, Manual LAN scan)
-          if (_showAdvanced)
-            Padding(
+          GrassBagSmoothDisclosure(
+            expanded: _showAdvanced,
+            fade: false,
+            child: !_showAdvanced
+                ? const SizedBox.shrink()
+                : Padding(
               padding: const EdgeInsets.only(top: 6, bottom: 4),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1061,13 +1074,19 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
                 ],
               ),
             ),
+          ),
 
           // Preparation Guide: first choose "我用 DSH Desktop" or "我已运行 dsh web"
-          if (_showGuide)
-            Padding(
-              padding: const EdgeInsets.only(top: 10),
-              child: _buildPreparationGuide(t, slice.glassTier),
-            ),
+          GrassBagSmoothDisclosure(
+            expanded: _showGuide,
+            fade: false,
+            child: !_showGuide
+                ? const SizedBox.shrink()
+                : Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: _buildPreparationGuide(t, slice.glassTier),
+                  ),
+          ),
         ],
       ],
     );

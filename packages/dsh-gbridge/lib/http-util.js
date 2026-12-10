@@ -303,15 +303,28 @@ export class Router {
     const upper = method.toUpperCase();
     const parts = pattern.split('/').filter(Boolean);
     const paramNames = [];
-    const regexParts = parts.map((seg) => {
-      if (seg.startsWith(':')) {
+    const wildcardParams = new Set();
+    let hasTrailingOptionalWildcard = false;
+    const regexParts = [];
+    for (let idx = 0; idx < parts.length; idx++) {
+      const seg = parts[idx];
+      if (seg.startsWith(':') && seg.endsWith('*') && idx === parts.length - 1) {
+        const name = seg.slice(1, -1);
+        paramNames.push(name);
+        wildcardParams.add(name);
+        hasTrailingOptionalWildcard = true;
+      } else if (seg.startsWith(':')) {
         paramNames.push(seg.slice(1));
-        return '([^/]+)';
+        regexParts.push('([^/]+)');
+      } else {
+        regexParts.push(seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
       }
-      return seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    });
-    const regex = new RegExp(`^/${regexParts.join('/')}$`);
-    const route = { method: upper, pattern, regex, paramNames, handler, domain };
+    }
+    const prefixExpr = regexParts.length > 0 ? `/${regexParts.join('/')}` : '';
+    const regex = hasTrailingOptionalWildcard
+      ? new RegExp(`^${prefixExpr}(?:/(.*))?$`)
+      : new RegExp(`^/${regexParts.join('/')}$`);
+    const route = { method: upper, pattern, regex, paramNames, wildcardParams, handler, domain };
     this.routes.push(route);
     if (paramNames.length === 0) {
       const normPath = `/${parts.join('/')}`;
@@ -351,8 +364,16 @@ export class Router {
       if (route.method === upper || (upper === 'HEAD' && route.method === 'GET')) {
         const params = {};
         for (let i = 0; i < route.paramNames.length; i++) {
+          const name = route.paramNames[i];
+          const rawVal = m[i + 1];
           try {
-            params[route.paramNames[i]] = decodeURIComponent(m[i + 1]);
+            if (route.wildcardParams?.has(name)) {
+              params[name] = rawVal
+                ? rawVal.split('/').map((part) => decodeURIComponent(part)).join('/')
+                : '';
+            } else {
+              params[name] = decodeURIComponent(rawVal);
+            }
           } catch {
             throw new GbridgeError(400, 'gbridge/invalid_url', 'malformed percent-encoding in route parameter');
           }

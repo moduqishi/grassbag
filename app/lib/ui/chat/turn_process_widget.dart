@@ -1851,20 +1851,27 @@ class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseR
             child: ValueListenableBuilder<int>(
               valueListenable: _elapsedTenthsNotifier,
               builder: (_, tenths, __) {
-                return AnimatedOpacity(
-                  opacity: tenths < 3 ? 0.0 : 1.0,
-                  duration: GrassBagMotion.duration(context, const Duration(milliseconds: 160)),
-                  child: tenths < 3
-                      ? const SizedBox.shrink()
-                      : Text(
-                          '${(tenths * 0.1).toStringAsFixed(1)}s',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w500,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                            color: t.text3,
-                          ),
-                        ),
+                return ConstrainedBox(
+                  constraints: const BoxConstraints(minWidth: 34),
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    widthFactor: 1.0,
+                    child: AnimatedOpacity(
+                      opacity: tenths < 3 ? 0.0 : 1.0,
+                      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 160)),
+                      child: tenths < 3
+                          ? const SizedBox.shrink()
+                          : Text(
+                              '${(tenths * 0.1).toStringAsFixed(1)}s',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                                color: t.text3,
+                              ),
+                            ),
+                    ),
+                  ),
                 );
               },
             ),
@@ -1982,7 +1989,7 @@ class _UserMessageBlock extends StatefulWidget {
   final String? turnId;
   final bool isSteer;
   final bool isTurnStreaming;
-  final ({int currentIndex, int totalCount, List<String> siblingIds})? branchInfo;
+  final BranchSiblingInfo? branchInfo;
   final ValueChanged<int>? onSwitchBranch;
   final VoidCallback onCopy;
   final ValueChanged<String>? onPrefillPrompt;
@@ -3979,10 +3986,17 @@ class _LiveElapsedClockState extends State<_LiveElapsedClock> {
           final label = tenths >= 100
               ? '${tenths ~/ 10}s'
               : '${(tenths * 0.1).toStringAsFixed(1)}s';
-          return AnimatedOpacity(
-            opacity: visible ? 1.0 : 0.0,
-            duration: GrassBagMotion.duration(context, const Duration(milliseconds: 160)),
-            child: visible ? Text(label, style: resolvedStyle) : const SizedBox.shrink(),
+          return ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 32),
+            child: Align(
+              alignment: Alignment.centerRight,
+              widthFactor: 1.0,
+              child: AnimatedOpacity(
+                opacity: visible ? 1.0 : 0.0,
+                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 160)),
+                child: visible ? Text(label, style: resolvedStyle) : const SizedBox.shrink(),
+              ),
+            ),
           );
         },
       ),
@@ -5051,7 +5065,6 @@ class _SmoothDisclosure extends StatefulWidget {
 class _SmoothDisclosureState extends State<_SmoothDisclosure>
     with SingleTickerProviderStateMixin {
   late final AnimationController _ctrl;
-  late final Animation<double> _fadeAnim;
   bool _didInitialMount = false;
   late final bool _startCollapsed;
 
@@ -5065,11 +5078,6 @@ class _SmoothDisclosureState extends State<_SmoothDisclosure>
       reverseDuration: const Duration(milliseconds: 190),
       value: _startCollapsed ? 0.0 : (widget.expanded ? 1.0 : 0.0),
     )..addStatusListener(_onStatus);
-    _fadeAnim = CurvedAnimation(
-      parent: _ctrl,
-      curve: const Interval(0.08, 1.0, curve: Curves.easeOut),
-      reverseCurve: const Interval(0.0, 0.72, curve: Curves.easeIn),
-    );
   }
 
   @override
@@ -5148,17 +5156,15 @@ class _SmoothDisclosureState extends State<_SmoothDisclosure>
     }
     final child = widget.builder();
     final settledOpen = widget.expanded && _ctrl.isCompleted;
-    // Keep wrapper topology 100% constant between animating and settled-open so Stateful
-    // children (scroll positions, copied states, expanded subtrees) NEVER unmount/remount!
+    // Keep wrapper topology 100% constant between animating and settled-open AND omit
+    // FadeTransition (`OpacityLayer` saveLayer) so inner `BlendMode.plus` Fresnel glass rims
+    // never flash brightly when crossing opacity 0.999 <-> 1.0!
     return ClipRect(
       clipBehavior: settledOpen ? Clip.none : Clip.hardEdge,
-      child: FadeTransition(
-        opacity: _fadeAnim,
-        child: SizeTransition(
-          sizeFactor: _ctrl,
-          axisAlignment: -1.0,
-          child: child,
-        ),
+      child: SizeTransition(
+        sizeFactor: _ctrl,
+        axisAlignment: -1.0,
+        child: child,
       ),
     );
   }
@@ -6372,7 +6378,10 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                     if (currentChild != null) currentChild,
                   ],
                 ),
-                child: showLiveTicker ? buildLiveTickerView() : buildExpandedThinkingCard(),
+                // Keep rendering the compact live ticker while `!expanded` (including during
+                // collapse right after thinking finishes!) so collapse NEVER mounts the full
+                // multi-hundred-pixel expanded thinking card on frame 0!
+                child: !expanded ? buildLiveTickerView() : buildExpandedThinkingCard(),
               ),
             );
           },
@@ -8598,7 +8607,7 @@ class _AssistantBody extends StatefulWidget {
   final bool cancelledPartial;
   final TurnUsage? usage;
   final String? feedback;
-  final ({int currentIndex, int totalCount, List<String> siblingIds})? branchInfo;
+  final BranchSiblingInfo? branchInfo;
   final ValueChanged<int>? onSwitchBranch;
   final bool isTtsSpeaking;
   final VoidCallback? onToggleSpeak;
@@ -12132,7 +12141,11 @@ class _AssistantBodyState extends State<_AssistantBody>
             ),
           ),
         ],
-        if (widget.showFooter && widget.isStreaming && widget.modifiedFiles.isNotEmpty) ...[
+        // Single persistent slot for modified files across BOTH streaming and settled states
+        // so stream completion NEVER unmounts & re-expands file pills from 0px!
+        if (widget.showFooter &&
+            (widget.isStreaming || !isTyping) &&
+            widget.modifiedFiles.isNotEmpty) ...[
           const SizedBox(height: 10),
           SelectionContainer.disabled(
             child: _ModifiedFilesWrapStrip(
@@ -12145,7 +12158,11 @@ class _AssistantBodyState extends State<_AssistantBody>
         // Unified streaming -> completed footer cross-fade (constant >=44px slot & constant tree depth
         // so streaming completion NEVER suffers a 44px height dip!).
         SelectionContainer.disabled(
-          child: AnimatedSwitcher(
+          child: AnimatedSize(
+            duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topLeft,
+            child: AnimatedSwitcher(
             duration: GrassBagMotion.duration(context, const Duration(milliseconds: 200)),
             switchInCurve: Curves.easeOutCubic,
             switchOutCurve: Curves.easeInCubic,
@@ -12181,16 +12198,6 @@ class _AssistantBodyState extends State<_AssistantBody>
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                if (widget.modifiedFiles.isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  SelectionContainer.disabled(
-                    child: _ModifiedFilesWrapStrip(
-                      files: widget.modifiedFiles,
-                      allExpanded: _allFilesExpanded,
-                      onExpandAll: () => setState(() => _allFilesExpanded = true),
-                    ),
-                  ),
-                ],
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Wrap(
@@ -12510,6 +12517,7 @@ class _AssistantBodyState extends State<_AssistantBody>
           ),
           )
                     : const SizedBox.shrink(key: ValueKey('reply-footer-empty')),
+            ),
           ),
         ),
       ],
@@ -14500,6 +14508,18 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
     if (l == 'html' || l == 'htm') return 'html';
     return null;
   }
+  static final Map<String, bool> _persistedCodeExpandedState = <String, bool>{};
+
+  String get _persistenceKey =>
+      '${widget.lang}|${widget.code.length}|${widget.code.hashCode}';
+
+  void _recordUserExpanded(bool next) {
+    if (_persistedCodeExpandedState.length >= 256) {
+      _persistedCodeExpandedState.remove(_persistedCodeExpandedState.keys.first);
+    }
+    _persistedCodeExpandedState[_persistenceKey] = next;
+  }
+
   late bool _expanded;
   String? _cachedHighlightLang;
   bool? _cachedHighlightStreaming;
@@ -14520,7 +14540,13 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
   @override
   void initState() {
     super.initState();
-    _expanded = widget.isStreaming || widget.initiallyExpanded;
+    final saved = !widget.isStreaming ? _persistedCodeExpandedState[_persistenceKey] : null;
+    if (saved != null) {
+      _userToggled = true;
+      _expanded = saved;
+    } else {
+      _expanded = widget.isStreaming || widget.initiallyExpanded;
+    }
   }
 
   @override
@@ -14553,12 +14579,11 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
     if (!_userToggled) {
       if (widget.isStreaming && !_expanded) {
         _expanded = true;
-      } else if (oldWidget.isStreaming &&
-          !widget.isStreaming &&
-          _expanded &&
-          _lineCountFor(widget.code) > 120) {
-        _expanded = false;
       }
+      // Note: when `oldWidget.isStreaming && !widget.isStreaming`, we intentionally leave
+      // `_expanded = true` on this live instance (zero collapse jump!), WITHOUT writing into
+      // `_persistedCodeExpandedState`, so a separate historical turn with identical code still
+      // defaults to `widget.initiallyExpanded` unless manually toggled by the user.
     }
   }
 
@@ -15038,6 +15063,7 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                                 onTap: () => setState(() {
                                   _userToggled = true;
                                   _expanded = !_expanded;
+                                  _recordUserExpanded(_expanded);
                                 }),
                                 child: Padding(
                                   padding: actionPad,
@@ -15285,6 +15311,7 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                       onTap: () => setState(() {
                         _userToggled = true;
                         _expanded = true;
+                        _recordUserExpanded(true);
                       }),
                       child: Container(
                         constraints: const BoxConstraints(minHeight: 36),
@@ -15304,6 +15331,7 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                           style: TextStyle(
                             fontSize: 11.5,
                             fontWeight: FontWeight.w600,
+                            fontFeatures: const [FontFeature.tabularFigures()],
                             color: t.text2,
                           ),
                         ),
@@ -15345,6 +15373,7 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                                   onCollapse: () => setState(() {
                                     _userToggled = true;
                                     _expanded = false;
+                                    _recordUserExpanded(false);
                                   }),
                                 ),
                                 child: Padding(
@@ -15633,8 +15662,8 @@ class _ReplyActionStripRevealState extends State<_ReplyActionStripReveal>
           child: SizeTransition(
             sizeFactor: size,
             axisAlignment: -1.0,
-            child: FadeTransition(
-              opacity: fade,
+            child: GrassBagControlledOpacity(
+              opacity: fade.value,
               child: child,
             ),
           ),
@@ -16669,14 +16698,22 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
                     if (_softWrap) {
                       return SelectionArea(
                         contextMenuBuilder: buildGrassBagSelectableContextMenu,
-                        child: Scrollbar(
-                          controller: _vCtrl,
-                          child: ListView.builder(
+                        child: MediaQuery.removePadding(
+                          context: context,
+                          removeTop: true,
+                          removeBottom: true,
+                          removeLeft: true,
+                          removeRight: true,
+                          child: Scrollbar(
                             controller: _vCtrl,
-                            padding: const EdgeInsets.symmetric(vertical: 8),
-                            itemCount: _lines.length,
-                            physics: const BouncingScrollPhysics(),
-                            itemBuilder: (_, idx) => buildRow(idx, wrap: true),
+                            notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+                            child: ListView.builder(
+                              controller: _vCtrl,
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              itemCount: _lines.length,
+                              physics: const BouncingScrollPhysics(),
+                              itemBuilder: (_, idx) => buildRow(idx, wrap: true),
+                            ),
                           ),
                         ),
                       );
@@ -16687,25 +16724,33 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
                     final contentW = math.max(availW, scaledPx + gutterW + 36.0);
                     return SelectionArea(
                       contextMenuBuilder: buildGrassBagSelectableContextMenu,
-                      child: Scrollbar(
-                        controller: _hCtrl,
-                        notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
-                        child: SingleChildScrollView(
-                          controller: _hCtrl,
-                          scrollDirection: Axis.horizontal,
-                          physics: const BouncingScrollPhysics(),
-                          child: SizedBox(
-                            width: contentW,
-                            height: box.maxHeight,
-                            child: Scrollbar(
-                              controller: _vCtrl,
-                              child: ListView.builder(
-                                controller: _vCtrl,
-                                padding: const EdgeInsets.symmetric(vertical: 8),
-                                itemCount: _lines.length,
-                                itemExtent: lineExtent,
-                                physics: const BouncingScrollPhysics(),
-                                itemBuilder: (_, idx) => buildRow(idx, wrap: false),
+                      child: MediaQuery.removePadding(
+                        context: context,
+                        removeTop: true,
+                        removeBottom: true,
+                        removeLeft: true,
+                        removeRight: true,
+                        child: Scrollbar(
+                          controller: _vCtrl,
+                          notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+                          child: Scrollbar(
+                            controller: _hCtrl,
+                            notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
+                            child: SingleChildScrollView(
+                              controller: _hCtrl,
+                              scrollDirection: Axis.horizontal,
+                              physics: const BouncingScrollPhysics(),
+                              child: SizedBox(
+                                width: contentW,
+                                height: box.maxHeight,
+                                child: ListView.builder(
+                                  controller: _vCtrl,
+                                  padding: const EdgeInsets.fromLTRB(0, 8, 0, 14),
+                                  itemCount: _lines.length,
+                                  itemExtent: lineExtent,
+                                  physics: const BouncingScrollPhysics(),
+                                  itemBuilder: (_, idx) => buildRow(idx, wrap: false),
+                                ),
                               ),
                             ),
                           ),
@@ -16958,23 +17003,34 @@ class _HorizontalCodeScrollerState extends State<_HorizontalCodeScroller> {
                 _syncFade(n.metrics);
                 return false;
               },
-              child: CupertinoScrollbar(
-                controller: widget.controller,
-                thumbVisibility: false,
-                child: ScrollConfiguration(
-                  behavior: ScrollConfiguration.of(context).copyWith(
-                    dragDevices: const {
-                      PointerDeviceKind.touch,
-                      PointerDeviceKind.trackpad,
-                      PointerDeviceKind.stylus,
-                    },
-                  ),
-                  child: SingleChildScrollView(
-                    controller: widget.controller,
-                    scrollDirection: Axis.horizontal,
-                    physics: const BouncingScrollPhysics(),
-                    padding: const EdgeInsets.all(12),
-                    child: widget.child,
+              child: MediaQuery.removePadding(
+                context: context,
+                removeTop: true,
+                removeBottom: true,
+                removeLeft: true,
+                removeRight: true,
+                child: CupertinoScrollbar(
+                  controller: widget.controller,
+                  notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
+                  thumbVisibility: false,
+                  thickness: 3.0,
+                  radius: const Radius.circular(2.0),
+                  child: ScrollConfiguration(
+                    behavior: ScrollConfiguration.of(context).copyWith(
+                      scrollbars: false,
+                      dragDevices: const {
+                        PointerDeviceKind.touch,
+                        PointerDeviceKind.trackpad,
+                        PointerDeviceKind.stylus,
+                      },
+                    ),
+                    child: SingleChildScrollView(
+                      controller: widget.controller,
+                      scrollDirection: Axis.horizontal,
+                      physics: const BouncingScrollPhysics(),
+                      padding: const EdgeInsets.fromLTRB(12, 11, 12, 16),
+                      child: widget.child,
+                    ),
                   ),
                 ),
               ),

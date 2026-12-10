@@ -649,6 +649,13 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 walk(root, 0, false)
             }
 
+            val rootClass = runCatching { root?.className?.toString().orEmpty() }.getOrDefault("")
+            val isCanvasBlindSpot = elements.length() <= 2 &&
+                (rootClass.contains("Flutter", ignoreCase = true) ||
+                    rootClass.contains("SurfaceView", ignoreCase = true) ||
+                    rootClass.contains("WebView", ignoreCase = true) ||
+                    elements.length() == 0)
+
             return JSONObject()
                 .put("ok", true)
                 .put("package", pkg)
@@ -658,6 +665,12 @@ class GrassBagAccessibilityService : AccessibilityService() {
                     .put("height", sh)
                     .put("density", resources.displayMetrics.density.toDouble()))
                 .put("elements", elements)
+                .apply {
+                    if (isCanvasBlindSpot) {
+                        put("canvasBlindSpot", true)
+                        put("recommendedTool", "phone_screenshot")
+                    }
+                }
         } finally {
             recycleCompat(root)
         }
@@ -802,7 +815,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
         val path = Path().apply { moveTo(cx, cy) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, clampedDur)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchSafeGesture(gesture, clampedDur + 1500L).put("x", cx).put("y", cy)
+        return dispatchSafeGesture(gesture, clampedDur + 1500L, cx, cy, cx, cy).put("x", cx).put("y", cy)
     }
 
     fun executeSwipeGesture(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 300L): JSONObject {
@@ -817,13 +830,29 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchSafeGesture(gesture, dur + 1500L)
-            .put("x1", cx1).put("y1", cy1).put("x2", cx2).put("y2", cy2)
+        return dispatchSafeGesture(
+            gesture,
+            dur + 1500L,
+            minOf(cx1, cx2),
+            minOf(cy1, cy2),
+            maxOf(cx1, cx2),
+            maxOf(cy1, cy2)
+        ).put("x1", cx1).put("y1", cy1).put("x2", cx2).put("y2", cy2)
     }
 
-    private fun dispatchSafeGesture(gesture: GestureDescription, timeoutMs: Long): JSONObject {
+    private fun dispatchSafeGesture(
+        gesture: GestureDescription,
+        timeoutMs: Long,
+        minX: Float = 0f,
+        minY: Float = 0f,
+        maxX: Float = 9999f,
+        maxY: Float = 9999f
+    ): JSONObject {
         val overlay = PhoneOverlayController.getInstance(applicationContext)
-        overlay.setInjectingGesture(true)
+        val toggleHud = overlay.gestureIntersectsHud(minX, minY, maxX, maxY)
+        if (toggleHud) {
+            overlay.setInjectingGesture(true)
+        }
         try {
             val latch = CountDownLatch(1)
             val ok = AtomicBoolean(false)
@@ -853,7 +882,9 @@ class GrassBagAccessibilityService : AccessibilityService() {
             }
             return res
         } finally {
-            overlay.setInjectingGesture(false)
+            if (toggleHud) {
+                overlay.setInjectingGesture(false)
+            }
         }
     }
 
@@ -864,7 +895,12 @@ class GrassBagAccessibilityService : AccessibilityService() {
             "home" -> GLOBAL_ACTION_HOME
             "recents" -> GLOBAL_ACTION_RECENTS
             "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
-            else -> return JSONObject().put("ok", false).put("reason", "unsupported_key_action:$action")
+            "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
+            "lock_screen" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) GLOBAL_ACTION_LOCK_SCREEN else -1
+            else -> -1
+        }
+        if (globalAction == -1) {
+            return JSONObject().put("ok", false).put("reason", "unsupported_key_action:$action")
         }
         val ok = performGlobalAction(globalAction)
         return JSONObject().put("ok", ok).put("action", normAction)

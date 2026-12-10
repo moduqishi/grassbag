@@ -463,91 +463,102 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                   ),
                 ],
               ),
-              if (!hasUsableModel && isConnected && !state.hydratingDomains) ...[
-                const SizedBox(height: 12),
-                Row(
+              AnimatedSize(
+                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Expanded(
-                      child: GrassBagPrimaryGlassButton(
-                        label: '登录 DeepSeek',
-                        icon: CupertinoIcons.person_crop_circle_badge_checkmark,
-                        height: 36,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        tier: state.glassTier,
-                        insideGlass: true,
-                        onTap: () => unawaited(launchDeepSeekSignInFlow(context, ref)),
+                    if (!hasUsableModel && isConnected && !state.hydratingDomains) ...[
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: GrassBagPrimaryGlassButton(
+                              label: '登录 DeepSeek',
+                              icon: CupertinoIcons.person_crop_circle_badge_checkmark,
+                              height: 36,
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              tier: state.glassTier,
+                              insideGlass: true,
+                              onTap: () => unawaited(launchDeepSeekSignInFlow(context, ref)),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: GrassBagSecondaryGlassButton(
+                              label: '添加自定义渠道',
+                              icon: CupertinoIcons.plus_circle,
+                              height: 36,
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              tier: state.glassTier,
+                              insideGlass: true,
+                              accentForeground: true,
+                              onTap: () => showVisualProviderEditorSheet(
+                                context,
+                                providerId: '',
+                                settingsNs: 'llm-pi-ai',
+                                initialDisplayName: '',
+                                initialBaseUrl: '',
+                                initialEnvRef: '',
+                                initialProtocol: 'openai-completions',
+                                isCustomNew: true,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '添加自定义渠道',
-                        icon: CupertinoIcons.plus_circle,
-                        height: 36,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        tier: state.glassTier,
-                        insideGlass: true,
-                        accentForeground: true,
-                        onTap: () => showVisualProviderEditorSheet(
-                          context,
-                          providerId: '',
-                          settingsNs: 'llm-pi-ai',
-                          initialDisplayName: '',
-                          initialBaseUrl: '',
-                          initialEnvRef: '',
-                          initialProtocol: 'openai-completions',
-                          isCustomNew: true,
+                    ] else if (hasUsableModel && supportsReasoning) ...[
+                      const SizedBox(height: 13),
+                      Padding(
+                        padding: const EdgeInsets.only(left: 2, bottom: 6),
+                        child: Text(
+                          '默认推理思考深度',
+                          style: TextStyle(fontSize: 11.5, color: t.text3),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-              ] else if (hasUsableModel && supportsReasoning) ...[
-                const SizedBox(height: 13),
-                Padding(
-                  padding: const EdgeInsets.only(left: 2, bottom: 6),
-                  child: Text(
-                    '默认推理思考深度',
-                    style: TextStyle(fontSize: 11.5, color: t.text3),
-                  ),
-                ),
-                GrassBagSegmentedControl(
-                  labels: [for (final e in effortOpts) e.zhLabel],
-                  selectedIndex: curEffortIdx,
-                  tier: state.glassTier,
-                  height: 36,
-                  onSelected: (idx) {
-                    final picked = effortOpts[idx];
-                    ctrl.setModel(
-                      effectiveModelName,
-                      effectiveModelShort,
-                      provider: effectiveProviderId,
-                      modelId: effectiveModelId,
-                      effort: picked.zhLabel,
-                      effortId: picked.id,
-                    );
-                  },
-                ),
-              ] else if (hasUsableModel) ...[
-                const SizedBox(height: 11),
-                GrassBagFresnelGlassSurface(
-                  borderRadius: 12,
-                  innerWell: true,
-                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                  child: Row(
-                    children: [
-                      Icon(CupertinoIcons.info_circle, size: 14, color: t.text3),
-                      const SizedBox(width: 7),
-                      Expanded(
-                        child: Text(
-                          '当前模型为标准模式（不支持单独调节思考深度）',
-                          style: TextStyle(fontSize: 12, color: t.text3),
+                      GrassBagSegmentedControl(
+                        labels: [for (final e in effortOpts) e.zhLabel],
+                        selectedIndex: curEffortIdx,
+                        tier: state.glassTier,
+                        height: 36,
+                        onSelected: (idx) {
+                          final picked = effortOpts[idx];
+                          ctrl.setModel(
+                            effectiveModelName,
+                            effectiveModelShort,
+                            provider: effectiveProviderId,
+                            modelId: effectiveModelId,
+                            effort: picked.zhLabel,
+                            effortId: picked.id,
+                          );
+                        },
+                      ),
+                    ] else if (hasUsableModel) ...[
+                      const SizedBox(height: 11),
+                      GrassBagFresnelGlassSurface(
+                        borderRadius: 12,
+                        innerWell: true,
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                        child: Row(
+                          children: [
+                            Icon(CupertinoIcons.info_circle, size: 14, color: t.text3),
+                            const SizedBox(width: 7),
+                            Expanded(
+                              child: Text(
+                                '当前模型为标准模式（不支持单独调节思考深度）',
+                                style: TextStyle(fontSize: 12, color: t.text3),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ],
-                  ),
+                  ],
                 ),
-              ],
+              ),
             ],
           ),
         ),
@@ -887,6 +898,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                 ),
                 GrassBagSmoothDisclosure(
                   expanded: _showAllBuiltin,
+                  fade: false,
                   child: _showAllBuiltin
                       ? Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1078,6 +1090,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                 ),
                 GrassBagSmoothDisclosure(
                   expanded: _showRawSchemas,
+                  fade: false,
                   child: _showRawSchemas
                       ? Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3428,10 +3441,15 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                if (_modelsDevLoading)
-                                  GrassBagActivityIndicator(radius: 6, color: t.primary)
-                                else
-                                  Icon(CupertinoIcons.sparkles, size: 12, color: t.primary),
+                                SizedBox(
+                                  width: 13,
+                                  height: 13,
+                                  child: Center(
+                                    child: _modelsDevLoading
+                                        ? GrassBagActivityIndicator(radius: 6, color: t.primary)
+                                        : Icon(CupertinoIcons.sparkles, size: 12, color: t.primary),
+                                  ),
+                                ),
                                 const SizedBox(width: 4),
                                 Text(
                                   _modelsDevLoading ? '查询中…' : 'models.dev 智能填充',

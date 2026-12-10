@@ -14,6 +14,7 @@
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { request } from 'node:http';
+import { createConnection } from 'node:net';
 import { join } from 'node:path';
 
 const REAL_ADB_CANDIDATES = [
@@ -154,12 +155,30 @@ async function execViaShizukuBridge(cmdTokens) {
   return res.body;
 }
 
-// 1. `adb devices [-l]`: merge `shizuku-local` virtual device when Shizuku is authorized and no TCP adbd is attached.
+function isAdbServerListening(env) {
+  if (env.GRASSBAG_REAL_ADB_BIN) return Promise.resolve(true);
+  const port = Number.parseInt(env.ANDROID_ADB_SERVER_PORT || '5037', 10) || 5037;
+  return new Promise((resolve) => {
+    const sock = createConnection({ host: '127.0.0.1', port });
+    const done = (ok) => {
+      sock.destroy();
+      resolve(ok);
+    };
+    sock.setTimeout(120);
+    sock.once('connect', () => done(true));
+    sock.once('timeout', () => done(false));
+    sock.once('error', () => done(false));
+  });
+}
+
+// 1. `adb devices [-l]`: skip spawning `/usr/bin/adb` when `:5037` adb server is not even running
+//    and Shizuku is ready (avoids 2.5s cold `adb start-server` + 35MB idle daemon!).
 if (subcommand === 'devices' && (!serial || serial === 'shizuku-local')) {
   let realOut = 'List of devices attached\n';
   let realErr = '';
   let realCode = 0;
-  if (realAdb) {
+  const serverUp = realAdb ? await isAdbServerListening(env) : false;
+  if (realAdb && serverUp) {
     const proc = spawnSync(realAdb, rawArgs, { env, encoding: 'utf8' });
     realOut = proc.stdout || '';
     realErr = proc.stderr || '';
@@ -188,13 +207,14 @@ if (subcommand === 'devices' && (!serial || serial === 'shizuku-local')) {
   process.exit(realCode);
 }
 
-// 2. `adb get-state` / `adb get-serialno` / `adb shell <cmd...>` fallback to Shizuku when authorized!
+// 2. `adb get-state` / `adb get-serialno` / `adb shell <cmd...>`:
+//    Only probe `/usr/bin/adb devices` when `:5037` adb server is already listening!
 if (
   (subcommand === 'shell' || subcommand === 'get-state' || subcommand === 'get-serialno') &&
   (!serial || serial === 'shizuku-local')
 ) {
   let hasReal = false;
-  if (realAdb && serial !== 'shizuku-local') {
+  if (realAdb && serial !== 'shizuku-local' && (await isAdbServerListening(env))) {
     const probe = spawnSync(realAdb, ['devices'], { env, encoding: 'utf8' });
     hasReal = probe.status === 0 && hasAttachedRealDevice(probe.stdout || '');
   }

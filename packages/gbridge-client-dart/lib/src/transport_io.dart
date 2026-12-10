@@ -694,6 +694,60 @@ class GbridgeHttpTransport {
     return res.bytes;
   }
 
+  /// Proxies an HTTP request to `/gbridge/v1/preview/:port/...` preserving upstream dev-server
+  /// HTTP status codes (e.g. 200, 304, 404) and `Content-Type` header for local WebView rendering.
+  Future<PreviewHttpResult> requestPreview(
+    String method,
+    String path, {
+    Map<String, String>? query,
+    Uint8List? bodyBytes,
+    String? contentType,
+    bool retryAuth = true,
+  }) async {
+    final usedCookie = _cookieHeader;
+    final res = await _send(
+      method,
+      path,
+      query: query,
+      rawBody: bodyBytes,
+      contentType: contentType,
+    );
+    if (res.statusCode == 401 &&
+        retryAuth &&
+        !endpoint.isUnixSocket &&
+        (endpoint.token?.isNotEmpty ?? false)) {
+      if (_cookieHeader != null && _cookieHeader != usedCookie) {
+        return requestPreview(
+          method,
+          path,
+          query: query,
+          bodyBytes: bodyBytes,
+          contentType: contentType,
+          retryAuth: false,
+        );
+      }
+      final exchanged = await exchangeAuthToken();
+      if (exchanged) {
+        return requestPreview(
+          method,
+          path,
+          query: query,
+          bodyBytes: bodyBytes,
+          contentType: contentType,
+          retryAuth: false,
+        );
+      }
+    }
+    return PreviewHttpResult(
+      statusCode: res.statusCode,
+      contentType: res.fullContentType.isNotEmpty
+          ? res.fullContentType
+          : (res.contentType.isNotEmpty ? res.contentType : 'application/octet-stream'),
+      bytes: res.bytes,
+      upstreamLocation: res.upstreamLocation,
+    );
+  }
+
   /// Lightweight probe run only after a WebSocket upgrade fails with 302/redirect or
   /// an unknown non-101 status, distinguishing reverse-proxy SSO login walls
   /// (Cloudflare Access / Authelia / 401 / 403) from transient 502/503/504 restarts.
@@ -940,6 +994,8 @@ class GbridgeHttpTransport {
       return _RawHttpResponse(
         statusCode: res.statusCode,
         contentType: res.headers.contentType?.mimeType ?? '',
+        fullContentType: res.headers.value(HttpHeaders.contentTypeHeader) ?? '',
+        upstreamLocation: res.headers.value('x-gbridge-upstream-location'),
         bytes: bytes,
         retryAfter: res.headers.value(HttpHeaders.retryAfterHeader),
       );
@@ -1118,11 +1174,15 @@ class _RawHttpResponse {
     required this.statusCode,
     required this.contentType,
     required this.bytes,
+    this.fullContentType = '',
+    this.upstreamLocation,
     this.retryAfter,
   });
 
   final int statusCode;
   final String contentType;
+  final String fullContentType;
+  final String? upstreamLocation;
   final Uint8List bytes;
   final String? retryAfter;
 }
@@ -1339,7 +1399,6 @@ class GbridgeStreamClient {
           _pendingImmediateReconnect = false;
           _setPhase(ConnectionPhase.needsAuth);
         } else {
-          final isLocalUds = _transport.endpoint.isUnixSocket;
           final willReconnect =
               autoReconnect && !_manualDisconnect && !_disposed && !_reconnectPaused;
           if (willReconnect) {
@@ -1348,10 +1407,6 @@ class GbridgeStreamClient {
               _reconnectAttempt = 0;
               _setPhase(ConnectionPhase.reconnecting);
               _scheduleReconnect(immediate: true);
-            } else if (!isLocalUds && _reconnectAttempt >= maxRemoteAutoReconnectAttempts) {
-              _reconnectTimer?.cancel();
-              _reconnectTimer = null;
-              _setPhase(ConnectionPhase.disconnected);
             } else {
               _setPhase(ConnectionPhase.reconnecting);
               if (_reconnectTimer == null) {
@@ -1712,8 +1767,7 @@ class GbridgeStreamClient {
       _setPhase(ConnectionPhase.needsAuth);
       return;
     }
-    final isLocalUds = _transport.endpoint.isUnixSocket;
-    if (autoReconnect && (isLocalUds || _reconnectAttempt < maxRemoteAutoReconnectAttempts)) {
+    if (autoReconnect) {
       _setPhase(ConnectionPhase.reconnecting);
       if (_reconnectTimer == null) _scheduleReconnect();
     } else {
@@ -1729,13 +1783,14 @@ class GbridgeStreamClient {
       return;
     }
     final isLocalUds = _transport.endpoint.isUnixSocket;
-    if (!immediate && !isLocalUds && _reconnectAttempt >= maxRemoteAutoReconnectAttempts) {
-      _setPhase(ConnectionPhase.disconnected);
-      return;
-    }
     final int delayMs;
     if (immediate) {
       delayMs = 0;
+    } else if (!isLocalUds && _reconnectAttempt >= maxRemoteAutoReconnectAttempts) {
+      // Adaptive infinite slow-poll (30s +/- 20%) so transient Wi-Fi loss or desktop sleep
+      // automatically recovers without draining battery or permanently bricking the session.
+      final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4;
+      delayMs = (30000 * jitterFactor).round().clamp(24000, 36000);
     } else {
       final baseMs = isLocalUds
           ? (150 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(150, 3000)

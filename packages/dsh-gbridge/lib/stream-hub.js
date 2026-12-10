@@ -1656,11 +1656,13 @@ export class StreamHub {
         entry.uplink?.close?.();
         entry.abort.abort();
       };
-      // Generous 30s grace window for `session:` streams (and 10s for interactive `terminal:` PTYs)
-      // so brief mobile app switches or Wi-Fi/5G handoffs reconnect with zero-gap replay!
+      // Keep upstream `session:` and `terminal:` streams alive across mobile screen locks,
+      // background app switches, and Wi-Fi/5G handoffs (10 min during an active turn, 3 min idle)
+      // so `resumeFromSeq` replays with zero missed deltas!
       if (!this._disposed && (channel.startsWith('session:') || channel.startsWith('terminal:'))) {
         if (entry.releaseTimer) clearTimeout(entry.releaseTimer);
-        const graceMs = channel.startsWith('session:') ? 30_000 : 10_000;
+        const isActiveSessionTurn = channel.startsWith('session:') && this.activeTurns.has(channel.slice(8));
+        const graceMs = isActiveSessionTurn ? 600_000 : 180_000;
         entry.releaseTimer = setTimeout(teardown, graceMs);
         entry.releaseTimer.unref?.();
       } else {

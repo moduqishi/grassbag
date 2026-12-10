@@ -145,7 +145,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   bool _isTablet(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    return size.width >= 840 && size.height >= 480;
+    return (size.width >= 840 && size.height >= 480) ||
+        (size.width >= 680 && size.height >= 640);
   }
 
   void _selectSection(SettingsSection section) {
@@ -1856,19 +1857,27 @@ class _SettingsDetailBody extends ConsumerWidget {
                     ],
                   ),
                 ),
-                if (state.chatFontSize != 14 || state.codeFontSize != 12)
-                  GrassBagListTile(
-                    leading: GrassBagSquircleIcon(
-                      icon: CupertinoIcons.arrow_counterclockwise,
-                      color: t.text2,
-                      size: 32,
-                      iconSize: 15,
-                    ),
-                    title: Text('恢复默认字号', style: TextStyle(color: t.primary, fontWeight: FontWeight.w600)),
-                    onTap: () => unawaited(
-                      ctrl.setUiThemeFontSizes(fontSize: 14, codeFontSize: 12),
-                    ),
-                  ),
+                GrassBagSmoothDisclosure(
+                  expanded: state.chatFontSize != 14 || state.codeFontSize != 12,
+                  fade: false,
+                  child: (state.chatFontSize == 14 && state.codeFontSize == 12)
+                      ? const SizedBox.shrink()
+                      : GrassBagListTile(
+                          leading: GrassBagSquircleIcon(
+                            icon: CupertinoIcons.arrow_counterclockwise,
+                            color: t.text2,
+                            size: 32,
+                            iconSize: 15,
+                          ),
+                          title: Text(
+                            '恢复默认字号',
+                            style: TextStyle(color: t.primary, fontWeight: FontWeight.w600),
+                          ),
+                          onTap: () => unawaited(
+                            ctrl.setUiThemeFontSizes(fontSize: 14, codeFontSize: 12),
+                          ),
+                        ),
+                ),
               ],
             ),
             const SizedBox(height: 18),
@@ -1925,7 +1934,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                                     decoration: ShapeDecoration(
                                       color: selected
                                           ? accT.primary.withValues(alpha: t.isDark ? 0.22 : 0.12)
-                                          : Colors.transparent,
+                                          : accT.primary.withValues(alpha: 0.0),
                                       shape: RoundedSuperellipseBorder(
                                         borderRadius: BorderRadius.circular(14),
                                       ),
@@ -2528,12 +2537,12 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
   @override
   void initState() {
     super.initState();
-    final spring = GlassSpring.bouncy(duration: const Duration(milliseconds: 420));
+    final spring = GlassSpring.smooth(duration: const Duration(milliseconds: 280));
     _dragX = SingleSpringController(vsync: this, spring: spring, initialValue: 0.0);
     _dragY = SingleSpringController(vsync: this, spring: spring, initialValue: 0.0);
     _pressLift = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 220)),
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 200)),
       initialValue: 0.0,
     );
     _dragMerged = Listenable.merge([_dragX, _dragY, _pressLift]);
@@ -2666,7 +2675,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                   padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 12),
                   child: Row(
                     children: [
-                      GrassBagStatusDot(color: t.ok, size: 8, pulsing: true),
+                      GrassBagStatusDot(color: t.ok, size: 8, pulsing: false),
                       const SizedBox(width: 9),
                       Expanded(
                         child: Text(
@@ -2905,20 +2914,33 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
         ),
         Padding(
           padding: const EdgeInsets.only(left: 12, right: 12, top: 6),
-          child: AnimatedSwitcher(
+          child: AnimatedSize(
             duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-            switchInCurve: Curves.easeOutCubic,
-            switchOutCurve: Curves.easeInCubic,
-            child: Align(
-              key: ValueKey(widget.glassTier),
-              alignment: Alignment.centerLeft,
-              child: Text(
-                switch (widget.glassTier) {
-                  GrassBagGlassTier.liquid => '通透液态玻璃：开启完整实时光学折射、色散、SDF 融球与镜面高光（拖动上方棱镜可实时预览）',
-                  GrassBagGlassTier.frosted => '轻柔磨砂：均衡 GPU 功耗与半透明通透层次，无折射色散，适合日常续航',
-                  GrassBagGlassTier.solid => '纯色简约：零实时模糊开销，极致清晰对比度与省电表现',
-                },
-                style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topLeft,
+            child: AnimatedSwitcher(
+              duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              layoutBuilder: (currentChild, previousChildren) => Stack(
+                alignment: Alignment.topLeft,
+                children: [
+                  for (final prev in previousChildren)
+                    Positioned(top: 0, left: 0, right: 0, child: prev),
+                  if (currentChild != null) currentChild,
+                ],
+              ),
+              child: Align(
+                key: ValueKey(widget.glassTier),
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  switch (widget.glassTier) {
+                    GrassBagGlassTier.liquid => '通透液态玻璃：开启完整实时光学折射、色散、SDF 融球与镜面高光（拖动上方棱镜可实时预览）',
+                    GrassBagGlassTier.frosted => '轻柔磨砂：均衡 GPU 功耗与半透明通透层次，无折射色散，适合日常续航',
+                    GrassBagGlassTier.solid => '纯色简约：零实时模糊开销，极致清晰对比度与省电表现',
+                  },
+                  style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
+                ),
               ),
             ),
           ),

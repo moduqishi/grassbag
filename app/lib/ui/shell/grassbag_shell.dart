@@ -407,7 +407,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
   bool _isTablet(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
-    return size.width >= 840 && size.height >= 480;
+    // Support standard tablets (`>= 840 x 480dp`) AND unfolded book-style foldables (`>= 680 x 640dp`)
+    // while keeping landscape phones & 800x600 phone viewports in single-column phone layout!
+    return (size.width >= 840 && size.height >= 480) ||
+        (size.width >= 680 && size.height >= 640);
   }
 
   void _onComposerFocusChanged() {
@@ -2535,6 +2538,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             showAppUpdateBanner: s.showAppUpdateBanner,
             appUpdateVersionName: s.appUpdateInfo?.versionName ?? '',
             phoneLiveActive: s.phoneLiveActive,
+            emergencyStopped: s.emergencyStopped,
             hasActiveTakeover: s.pendingApprovalCommand != null ||
                 s.activeQuestion != null ||
                 s.activeCordisRequest != null,
@@ -2729,7 +2733,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               top: topPad + 72,
               bottom: baseComposerBottom + compH + 16.0,
               left: 0,
-              width: 14,
+              width: 26,
               child: edgeChild!,
             ),
             child: RawGestureDetector(
@@ -2935,7 +2939,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                               child: showStackedHeader
                                                   ? Column(
                                                       key: ValueKey(
-                                                        'stacked:${shellSlice.hostId}:${shellSlice.activeWorkspaceName}:${shellSlice.activeSessionTitle}',
+                                                        'stacked:${shellSlice.hostId}',
                                                       ),
                                                       mainAxisSize: MainAxisSize.min,
                                                       mainAxisAlignment: MainAxisAlignment.center,
@@ -3010,8 +3014,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                   : Row(
                                                       key: ValueKey(
                                                         shellSlice.isEmptyChat
-                                                            ? 'host:${shellSlice.hostId}:${shellSlice.hostName}'
-                                                            : '${shellSlice.hostId}:${shellSlice.activeSessionTitle}',
+                                                            ? 'host:${shellSlice.hostId}'
+                                                            : 'session:${shellSlice.hostId}',
                                                       ),
                                                       mainAxisSize: MainAxisSize.min,
                                                       children: [
@@ -3269,11 +3273,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                           child: GrassBagGlassLongPressTrigger(
                                             tier: shellSlice.glassTier,
                                             isCircle: true,
-                                            enabled: !isTab,
+                                            enabled: true,
                                             onWillOpen: _closePopoversKeepKeyboard,
-                                            menuBuilder: _buildNewChatLongPressMenu,
+                                            menuBuilder: isTab
+                                                ? _buildWorkbenchLongPressMenu
+                                                : _buildNewChatLongPressMenu,
                                             liftedBuilder: (_) => GrassBagGlassCircleButton(
-                                              icon: CupertinoIcons.square_pencil,
+                                              icon: isTab
+                                                  ? CupertinoIcons.sidebar_right
+                                                  : CupertinoIcons.square_pencil,
                                               iconSize: 20.0,
                                               useOwnLayer: true,
                                               tier: shellSlice.glassTier,
@@ -3331,8 +3339,84 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         GrassBagSmoothDisclosure(
+                          expanded: shellSlice.emergencyStopped,
+                          fade: false,
+                          useMaterialize: true,
+                          materializeTier: shellSlice.glassTier,
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Center(
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 520),
+                                child: GrassBagGlass(
+                                  tier: shellSlice.glassTier,
+                                  borderRadius: 999,
+                                  elevated: true,
+                                  interactiveGlow: false,
+                                  padding: const EdgeInsets.fromLTRB(12, 5.5, 6, 5.5),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        CupertinoIcons.hand_raised_fill,
+                                        size: 14,
+                                        color: t.warn,
+                                      ),
+                                      const SizedBox(width: 7),
+                                      Expanded(
+                                        child: Text(
+                                          '已急停手机操控 · 发送新消息将自动恢复',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12.0,
+                                            fontWeight: FontWeight.w500,
+                                            color: t.text2,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      GrassBagSpringTap(
+                                        key: const ValueKey('reset-emergency-stop-btn'),
+                                        pressedScale: 0.94,
+                                        haptic: true,
+                                        enablePointerGlow: false,
+                                        onTap: () {
+                                          unawaited(ctrl.resetEmergencyStop());
+                                          ctrl.showToast('已恢复手机操控能力', tone: ToastTone.ok);
+                                        },
+                                        child: GrassBagFresnelGlassSurface(
+                                          isPill: true,
+                                          innerWell: true,
+                                          interactive: true,
+                                          tintColor: t.primary.withValues(
+                                            alpha: t.isDark ? 0.24 : 0.14,
+                                          ),
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 10,
+                                            vertical: 4.5,
+                                          ),
+                                          child: Text(
+                                            '立即恢复',
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: t.primary,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        GrassBagSmoothDisclosure(
                           expanded: shellSlice.isTemporaryChat && !shellSlice.isEmptyChat,
-                          fade: true,
+                          fade: false,
+                          useMaterialize: true,
+                          materializeTier: shellSlice.glassTier,
                           child: Padding(
                             padding: const EdgeInsets.only(bottom: 8),
                             child: Center(
@@ -4212,13 +4296,19 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               _AnimatedTabletPane(
                 open: effectiveTabWorkbenchOpen,
                 snapClose: false,
-                width: shellSlice.tabletWorkbenchWidth,
+                width: shellSlice.tabletWorkbenchWidth.clamp(
+                  280.0,
+                  (screenSize.width * 0.46).clamp(280.0, 520.0),
+                ),
                 alignment: Alignment.centerLeft,
                 keepAlive: true,
                 child: RepaintBoundary(
                   child: SessionDetailContent(
                     isTabletPane: true,
-                    paneWidth: shellSlice.tabletWorkbenchWidth,
+                    paneWidth: shellSlice.tabletWorkbenchWidth.clamp(
+                      280.0,
+                      (screenSize.width * 0.46).clamp(280.0, 520.0),
+                    ),
                     onClose: () => ctrl.setTabletWorkbenchOpen(false),
                     onOpenTerminal: _openTerminal,
                     onOpenWebUi: _openWebUi,
@@ -4775,6 +4865,7 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
       final delta = _pendingImeAnchorDelta;
       _pendingImeAnchorDelta = 0.0;
       if (controller.allowImeAnchor &&
+          !isUserDrivenActivity &&
           oldPosition.hasContentDimensions &&
           oldPosition.hasPixels) {
         final prevMax = oldPosition.maxScrollExtent;
@@ -4842,6 +4933,16 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
         } else {
           controller.onLargeStreamGrowth?.call();
         }
+      } else if (growth < -0.1) {
+        // Keep bottom-pinned scroll smoothly anchored when `_TurnProcessBlock` auto-folds
+        // on the first assistant token so visible prose lines never bounce vertically!
+        final tightAtBottom = distFromPrevBottom <= 32.0;
+        if (tightAtBottom && growth >= -96.0) {
+          if ((nextMax - pixels).abs() > 0.1) {
+            correctPixels(nextMax);
+            return false;
+          }
+        }
       }
     }
     return super.correctForNewDimensions(oldPosition, newPosition);
@@ -4905,11 +5006,6 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
     stiffness: 380.0,
     ratio: 1.0,
   );
-  static final SpringDescription _toolbarSpring = SpringDescription.withDampingRatio(
-    mass: 1.0,
-    stiffness: 480.0,
-    ratio: 1.0,
-  );
   static final SpringDescription _choreographySpring = SpringDescription.withDampingRatio(
     mass: 1.0,
     stiffness: 260.0,
@@ -4923,6 +5019,7 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
   final ValueNotifier<double> _knownKbHeightNotifier = ValueNotifier<double>(300.0);
   late final _ImeMotionData _data;
 
+  final Stopwatch _imeClock = Stopwatch()..start();
   bool _initialized = false;
   double _lastRawKb = 0.0;
   double _lastRawDeltaSign = 0.0;
@@ -4983,22 +5080,19 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
     final delta = rawKb - _lastRawKb;
     if (delta.abs() < 0.5) return;
 
-    final nowUs = SchedulerBinding.instance.schedulerPhase != SchedulerPhase.idle
-        ? SchedulerBinding.instance.currentFrameTimeStamp.inMicroseconds
-        : DateTime.now().microsecondsSinceEpoch;
+    final nowUs = _imeClock.elapsedMicroseconds;
     final dtMs = (_lastRawChangeUs == 0 || nowUs < _lastRawChangeUs)
         ? 999.0
         : (nowUs - _lastRawChangeUs) / 1000.0;
     final sign = delta > 0 ? 1.0 : -1.0;
     final sameDir = _lastRawDeltaSign == sign;
 
-    if (dtMs <= 48.0 && sameDir) {
+    if (dtMs <= 64.0 && sameDir) {
       _consecutiveStreamFrames++;
     } else {
       _consecutiveStreamFrames = 0;
     }
 
-    final prevRaw = _lastRawKb;
     _lastRawKb = rawKb;
     _lastRawDeltaSign = sign;
     _lastRawChangeUs = nowUs;
@@ -5008,8 +5102,6 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
         _knownKbSettleTimer?.cancel();
         _knownKbHeightNotifier.value = rawKb;
       } else if ((rawKb - _knownKbHeightNotifier.value).abs() > 4.0) {
-        // Wait briefly before shrinking knownKeyboardHeight so mid-stream OS frames
-        // (e.g. 140 → 200 → 310) never pull `openTop` downward and then snap back up!
         _knownKbSettleTimer?.cancel();
         _knownKbSettleTimer = Timer(const Duration(milliseconds: 140), () {
           if (mounted && _lastRawKb >= 140.0 && (_lastRawKb - _knownKbHeightNotifier.value).abs() > 4.0) {
@@ -5022,53 +5114,54 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
     }
 
     // 1. Update smooth inset tracker:
-    //    - Continuous OS 60/120Hz IME animation -> lock 1:1 synchronously (zero gap!)
-    //    - Once 2+ consecutive native stream frames arrive, hand back to 1:1 tracking even if
-    //      a spring was running (prevents spring-lag lockout on fast Android 120Hz IME frames!)
-    //    - Single-frame OEM jump (> 180px) or post-settle toolbar resize -> smooth spring!
-    final isNativeStream = _consecutiveStreamFrames >= 1 ||
-        (delta.abs() <= 180.0 && !(prevRaw > 100.0 && rawKb > 100.0 && dtMs > 70.0));
-    final hasLargeSpringGap = _consecutiveStreamFrames < 2 &&
-        _insetCtrl.isAnimating &&
-        (rawKb - _insetNotifier.value).abs() > 16.0;
+    //    - On Android 11-17 (WindowInsetsAnimation) and iOS, the OS ALREADY interpolates
+    //      `viewInsets.bottom` frame-by-frame at 60/90/120/144Hz (typically 8-60px per frame).
+    //      Lock 1:1 immediately on EVERY native frame (including Frame 1 of closing!) so the
+    //      floating composer bar is glued to the soft keyboard with ZERO air gap or lag!
+    //    - Only synthesize a critically-damped spring when a legacy OEM IME jumps > 210px in a
+    //      single instantaneous snap (e.g. 0 -> 320 or 320 -> 0 in 1 frame), and hand straight
+    //      back to 1:1 tracking the instant continuous OS stream frames arrive.
     final reduceMotion = mounted && GrassBagMotion.reduceMotion(context);
-    if (reduceMotion || (isNativeStream && !hasLargeSpringGap)) {
+    final isInstantSnap = _consecutiveStreamFrames == 0 && delta.abs() > 210.0;
+    if (reduceMotion || !isInstantSnap) {
       if (_insetCtrl.isAnimating) {
         _insetCtrl.stop();
       }
       _insetCtrl.value = rawKb;
       _insetNotifier.value = rawKb;
     } else {
-      final spring = (prevRaw > 100.0 && rawKb > 100.0) || hasLargeSpringGap
-          ? _toolbarSpring
-          : _insetSpring;
       final sim = SpringSimulation(
-        spring,
+        _insetSpring,
         _insetNotifier.value,
         rawKb,
-        _insetCtrl.velocity.clamp(-2400.0, 2400.0),
+        _insetCtrl.velocity.clamp(-2800.0, 2800.0),
         tolerance: const Tolerance(distance: 0.4, velocity: 1.0),
       );
       _insetCtrl.animateWith(sim);
     }
 
-    // 2. Drive independent choreography spring with hysteresis (24px open / 12px close)
-    //    so Empty Stage ALWAYS plays a silky, jitter-free 300ms spring morph!
-    final nextOpenTarget = rawKb > 24.0
-        ? 1.0
-        : (rawKb <= 12.0 ? 0.0 : _openTarget);
-    if ((nextOpenTarget - _openTarget).abs() > 0.01) {
-      _openTarget = nextOpenTarget;
-      if (reduceMotion) {
-        if (_openCtrl.isAnimating) _openCtrl.stop();
-        _openCtrl.value = nextOpenTarget;
-        _openProgressNotifier.value = nextOpenTarget;
-      } else {
+    // 2. Drive Empty-Stage openProgress:
+    //    - During continuous OS 120Hz keyboard open/close flight, track `rawKb / knownKb`
+    //      synchronously 1:1 so Empty Stage hero & composer move as one cohesive physical unit!
+    //    - Use choreography spring only on single-frame instantaneous snaps.
+    final refKbH = math.max(180.0, _knownKbHeightNotifier.value);
+    final liveRatio = (rawKb <= 2.0) ? 0.0 : (rawKb / refKbH).clamp(0.0, 1.0);
+    if (reduceMotion || !isInstantSnap) {
+      if (_openCtrl.isAnimating) _openCtrl.stop();
+      _openTarget = liveRatio > 0.5 ? 1.0 : 0.0;
+      _openCtrl.value = liveRatio;
+      _openProgressNotifier.value = liveRatio;
+    } else {
+      final nextOpenTarget = rawKb > 24.0
+          ? 1.0
+          : (rawKb <= 12.0 ? 0.0 : _openTarget);
+      if ((nextOpenTarget - _openTarget).abs() > 0.01) {
+        _openTarget = nextOpenTarget;
         final sim = SpringSimulation(
           _choreographySpring,
           _openProgressNotifier.value,
           nextOpenTarget,
-          _openCtrl.velocity.clamp(-6.0, 6.0),
+          _openCtrl.velocity.clamp(-8.0, 8.0),
           tolerance: const Tolerance(distance: 0.002, velocity: 0.01),
         );
         _openCtrl.animateWith(sim);
@@ -5766,11 +5859,18 @@ class _ChatCanvasArea extends ConsumerWidget {
           ),
           transitionBuilder: (child, anim) => IgnorePointer(
             ignoring: anim.status == AnimationStatus.reverse,
-            child: FadeTransition(
-              opacity: anim,
-              child: ScaleTransition(
-                scale: Tween<double>(begin: 0.975, end: 1.0).animate(anim),
-                child: child,
+            child: GrassBagMaterializeScope(
+              animation: anim,
+              child: AnimatedBuilder(
+                animation: anim,
+                child: ScaleTransition(
+                  scale: Tween<double>(begin: 0.985, end: 1.0).animate(anim),
+                  child: child,
+                ),
+                builder: (_, scaledChild) => GrassBagControlledOpacity(
+                  opacity: anim.value,
+                  child: scaledChild,
+                ),
               ),
             ),
           ),
@@ -6057,15 +6157,15 @@ class _TurnListItem extends ConsumerWidget {
             decoration: ShapeDecoration(
               color: isHighlighted
                   ? t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08)
-                  : Colors.transparent,
+                  : t.primary.withValues(alpha: 0.0),
               shape: RoundedSuperellipseBorder(
                 borderRadius: BorderRadius.circular(20),
-                side: isHighlighted
-                    ? BorderSide(
-                        color: t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18),
-                        width: 0.65,
-                      )
-                    : BorderSide.none,
+                side: BorderSide(
+                  color: isHighlighted
+                      ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
+                      : t.primary.withValues(alpha: 0.0),
+                  width: 0.65,
+                ),
               ),
             ),
             child: turnView,
@@ -6884,8 +6984,7 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
         ),
       ),
     );
-    if (!slice.active && slice.handoffReason.isEmpty) return const SizedBox.shrink();
-
+    final showLivePill = slice.active || slice.handoffReason.isNotEmpty;
     final t = GrassBagTokens.of(context);
     final ctrl = ref.read(appProvider.notifier);
     final hasHandoff = slice.handoffReason.isNotEmpty;
@@ -6901,7 +7000,14 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
       if (!hasHandoff && slice.app.isNotEmpty) slice.app,
     ];
 
-    return Padding(
+    return GrassBagSmoothDisclosure(
+      expanded: showLivePill,
+      fade: false,
+      useMaterialize: true,
+      materializeTier: slice.tier,
+      child: !showLivePill
+          ? const SizedBox.shrink()
+          : Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Center(
         child: ConstrainedBox(
@@ -6946,7 +7052,11 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
                             subParts.join(' · '),
                             maxLines: hasHandoff ? 2 : 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 11, color: hasHandoff ? t.text2 : t.text3),
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                              color: hasHandoff ? t.text2 : t.text3,
+                            ),
                           ),
                       ],
                     ),
@@ -7025,6 +7135,7 @@ class _LivePhoneControlOverlayPill extends ConsumerWidget {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -7200,10 +7311,16 @@ class _ReconnectingRecoveryBannerPill extends ConsumerWidget {
         ),
       ),
     );
-    if (!slice.reconnecting) return const SizedBox.shrink();
     final t = GrassBagTokens.of(context);
     final ctrl = ref.read(appProvider.notifier);
-    return Padding(
+    return GrassBagSmoothDisclosure(
+      expanded: slice.reconnecting,
+      fade: false,
+      useMaterialize: true,
+      materializeTier: tier,
+      child: !slice.reconnecting
+          ? const SizedBox.shrink()
+          : Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Center(
         child: ConstrainedBox(
@@ -7259,6 +7376,7 @@ class _ReconnectingRecoveryBannerPill extends ConsumerWidget {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -7749,15 +7867,21 @@ class _PendingInboxBannerPill extends ConsumerWidget {
     final actionableOutsideComposer = uncoveredBackgroundInteractions +
         slice.failedJobs +
         (slice.hasInlineUnsentStrip ? 0 : slice.unsentCount);
-    if (actionableOutsideComposer <= 0) return const SizedBox.shrink();
-
+    final showInboxPill = actionableOutsideComposer > 0;
     final t = GrassBagTokens.of(context);
     final parts = <String>[
       if (backgroundInteractions > 0) '$backgroundInteractions 待确认',
       if (slice.failedJobs > 0) '${slice.failedJobs} 任务失败',
       if (!slice.hasInlineUnsentStrip && slice.unsentCount > 0) '${slice.unsentCount} 未发送',
     ];
-    return Padding(
+    return GrassBagSmoothDisclosure(
+      expanded: showInboxPill,
+      fade: false,
+      useMaterialize: true,
+      materializeTier: tier,
+      child: !showInboxPill
+          ? const SizedBox.shrink()
+          : Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Center(
         child: ConstrainedBox(
@@ -7787,6 +7911,7 @@ class _PendingInboxBannerPill extends ConsumerWidget {
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
+                        fontFeatures: const [FontFeature.tabularFigures()],
                         color: t.text,
                       ),
                     ),
@@ -7798,6 +7923,7 @@ class _PendingInboxBannerPill extends ConsumerWidget {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -8049,14 +8175,20 @@ class _ChatTurnScrubberRailState extends ConsumerState<_ChatTurnScrubberRail> {
       ),
     );
     if (slice.count < 6) return const SizedBox.shrink();
-    // Leaf-only keyboard avoidance: hide scrubber while IME is open so it never overlaps keyboard/composer.
-    if (MediaQuery.viewInsetsOf(context).bottom > 80.0) {
+    // Leaf-only keyboard avoidance: smoothly fade scrubber while IME is open instead of hard-snapping!
+    final kbBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final railOpacity = (1.0 - (kbBottom / 110.0)).clamp(0.0, 1.0);
+    if (railOpacity <= 0.01) {
       return const SizedBox.shrink();
     }
     final t = GrassBagTokens.of(context);
     final tickCount = math.min(slice.count, 18);
 
-    return LayoutBuilder(
+    return IgnorePointer(
+      ignoring: kbBottom > 48.0,
+      child: GrassBagControlledOpacity(
+        opacity: railOpacity,
+        child: LayoutBuilder(
       builder: (ctx, box) {
         final h = box.maxHeight.isFinite ? box.maxHeight : 220.0;
         if (h < 100) return const SizedBox.shrink();
@@ -8205,6 +8337,8 @@ class _ChatTurnScrubberRailState extends ConsumerState<_ChatTurnScrubberRail> {
           ],
         );
       },
+      ),
+      ),
     );
   }
 }

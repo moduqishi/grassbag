@@ -510,6 +510,68 @@ class GbridgeHttpTransport {
     }
   }
 
+  Future<PreviewHttpResult> requestPreview(
+    String method,
+    String path, {
+    Map<String, String>? query,
+    Uint8List? bodyBytes,
+    String? contentType,
+    bool retryAuth = true,
+  }) async {
+    if (_closed) {
+      throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
+    }
+    final uri = endpoint.resolveHttpUri(path, query);
+    final headersObj = JSObject();
+    for (final e in buildAuthHeaders().entries) {
+      headersObj.setProperty(e.key.toJS, e.value.toJS);
+    }
+    final init = JSObject();
+    init.setProperty('method'.toJS, method.toJS);
+    init.setProperty('credentials'.toJS, _credentialsModeFor(uri).toJS);
+    if (bodyBytes != null) {
+      headersObj.setProperty('Content-Type'.toJS, (contentType ?? 'application/octet-stream').toJS);
+      init.setProperty('body'.toJS, bodyBytes.toJS);
+    }
+    init.setProperty('headers'.toJS, headersObj);
+    final fetched = await _fetchWithAbort(uri, init);
+    final response = fetched.response;
+    final status = (response.getProperty<JSNumber>('status'.toJS)).toDartInt;
+    if (status == 401 && retryAuth && (endpoint.token?.isNotEmpty ?? false)) {
+      _abortQuietly(fetched.abortCtrl);
+      final exchanged = await exchangeAuthToken();
+      if (exchanged) {
+        return requestPreview(
+          method,
+          path,
+          query: query,
+          bodyBytes: bodyBytes,
+          contentType: contentType,
+          retryAuth: false,
+        );
+      }
+    }
+    String ct = 'application/octet-stream';
+    String? upstreamLoc;
+    try {
+      final headersRes = response.getProperty<JSObject?>('headers'.toJS);
+      final ctVal = headersRes?.callMethod<JSAny?>('get'.toJS, 'content-type'.toJS);
+      if (ctVal != null && ctVal.isA<JSString>()) ct = (ctVal as JSString).toDart;
+      final locVal = headersRes?.callMethod<JSAny?>('get'.toJS, 'x-gbridge-upstream-location'.toJS);
+      if (locVal != null && locVal.isA<JSString>()) upstreamLoc = (locVal as JSString).toDart;
+    } catch (_) {}
+    final buf = await response
+        .callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS)
+        .toDart
+        .timeout(_remainingFor(fetched.deadline));
+    return PreviewHttpResult(
+      statusCode: status,
+      contentType: ct,
+      bytes: buf.toDart.asUint8List(),
+      upstreamLocation: upstreamLoc,
+    );
+  }
+
   Never _throwTextError(int status, String text) {
     String code = 'gbridge/http_$status';
     String message = 'HTTP $status';
@@ -856,13 +918,11 @@ class GbridgeStreamClient {
         } else {
           final willReconnect =
               autoReconnect && !_manualDisconnect && !_disposed && !_reconnectPaused;
-          if (willReconnect && _reconnectAttempt < maxRemoteAutoReconnectAttempts) {
+          if (willReconnect) {
             _setPhase(ConnectionPhase.reconnecting);
             if (_reconnectTimer == null) _scheduleReconnect();
           } else {
-            _setPhase(_reconnectPaused || _reconnectAttempt >= maxRemoteAutoReconnectAttempts
-                ? ConnectionPhase.disconnected
-                : ConnectionPhase.error);
+            _setPhase(_reconnectPaused ? ConnectionPhase.disconnected : ConnectionPhase.error);
           }
         }
       }
@@ -1169,7 +1229,7 @@ class GbridgeStreamClient {
       _setPhase(ConnectionPhase.needsAuth);
       return;
     }
-    if (autoReconnect && _reconnectAttempt < maxRemoteAutoReconnectAttempts) {
+    if (autoReconnect) {
       // If WS closed before welcome (browser hides HTTP 401/403 status), probe HTTP capabilities once
       // so invalid/expired credentials stop reconnecting and surface `needsAuth`.
       if (pending != null) {
@@ -1213,13 +1273,18 @@ class GbridgeStreamClient {
   void _scheduleReconnect() {
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
-    if (_reconnectPaused || _reconnectAttempt >= maxRemoteAutoReconnectAttempts) {
+    if (_reconnectPaused) {
       _setPhase(ConnectionPhase.disconnected);
       return;
     }
-    final baseMs = (600 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(600, 15000);
     final jitterFactor = 0.8 + _jitterRng.nextDouble() * 0.4; // +/- 20% jitter
-    final delayMs = (baseMs * jitterFactor).round().clamp(450, 18000);
+    final int delayMs;
+    if (_reconnectAttempt >= maxRemoteAutoReconnectAttempts) {
+      delayMs = (30000 * jitterFactor).round().clamp(24000, 36000);
+    } else {
+      final baseMs = (600 * (1 << _reconnectAttempt.clamp(0, 5))).clamp(600, 15000);
+      delayMs = (baseMs * jitterFactor).round().clamp(450, 18000);
+    }
     _reconnectAttempt++;
     _reconnectTimer = Timer(Duration(milliseconds: delayMs), () {
       _reconnectTimer = null;

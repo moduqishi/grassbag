@@ -1090,6 +1090,335 @@ class GbridgeClient {
     );
   }
 
+  Future<Map<String, dynamic>> writeWorkspaceFile(
+    String workspaceId, {
+    required String path,
+    required String content,
+    String? encoding,
+    num? expectedMtimeMs,
+    bool createParents = true,
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '代码编辑写盘需要启用 GrassBag 桥接服务',
+      ));
+    }
+    return _transport.requestJson(
+      'PUT',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/files/content',
+      body: {
+        'path': path,
+        'content': content,
+        'createParents': createParents,
+        if (encoding != null) 'encoding': encoding,
+        if (expectedMtimeMs != null) 'expectedMtimeMs': expectedMtimeMs,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> mutateWorkspaceFile(
+    String workspaceId, {
+    required String action, // create | mkdir | rename | delete
+    required String path,
+    String? newPath,
+    String? content,
+    bool overwrite = false,
+    bool recursive = true,
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '文件增删重命名需要启用 GrassBag 桥接服务',
+      ));
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/files/mutate',
+      body: {
+        'action': action,
+        'path': path,
+        'overwrite': overwrite,
+        'recursive': recursive,
+        if (newPath != null) 'newPath': newPath,
+        if (content != null) 'content': content,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> getWorkspaceGitStatus(
+    String workspaceId, {
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.value(const {
+        'v': 1,
+        'status': {'isRepo': false},
+      });
+    }
+    return _transport.requestJson(
+      'GET',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/git/status',
+      query: {if (sessionId != null) 'sessionId': sessionId},
+    );
+  }
+
+  Future<Map<String, dynamic>> stageWorkspaceGit(
+    String workspaceId, {
+    List<String>? paths,
+    bool all = false,
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'Git 暂存需要启用 GrassBag 桥接服务',
+      ));
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/git/stage',
+      body: {
+        if (all) 'all': true,
+        if (paths != null) 'paths': paths,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> unstageWorkspaceGit(
+    String workspaceId, {
+    List<String>? paths,
+    bool all = false,
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'Git 取消暂存需要启用 GrassBag 桥接服务',
+      ));
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/git/unstage',
+      body: {
+        if (all) 'all': true,
+        if (paths != null) 'paths': paths,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> discardWorkspaceGit(
+    String workspaceId, {
+    required List<String> paths,
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'Git 丢弃变更需要启用 GrassBag 桥接服务',
+      ));
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/git/discard',
+      body: {
+        'paths': paths,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> commitWorkspaceGit(
+    String workspaceId, {
+    required String message,
+    bool stageAll = false,
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'Git 提交需要启用 GrassBag 桥接服务',
+      ));
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/git/commit',
+      body: {
+        'message': message,
+        if (stageAll) 'stageAll': true,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> pushWorkspaceGit(
+    String workspaceId, {
+    String? remote,
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'Git 推送需要启用 GrassBag 桥接服务',
+      ));
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/git/push',
+      body: {
+        if (remote != null) 'remote': remote,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> checkoutWorkspaceGit(
+    String workspaceId, {
+    required String branch,
+    bool create = false,
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'Git 分支切换需要启用 GrassBag 桥接服务',
+      ));
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/git/checkout',
+      body: {
+        'branch': branch,
+        'create': create,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> listWorkspaceCheckpoints(
+    String workspaceId, {
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.value(const {'v': 1, 'isRepo': false, 'checkpoints': <Object>[]});
+    }
+    return _transport.requestJson(
+      'GET',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/checkpoints',
+      query: {if (sessionId != null) 'sessionId': sessionId},
+    );
+  }
+
+  Future<Map<String, dynamic>> createWorkspaceCheckpoint(
+    String workspaceId, {
+    String? label,
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '工作区代码快照需要启用 GrassBag 桥接服务',
+      ));
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/checkpoints',
+      body: {
+        if (label != null && label.isNotEmpty) 'label': label,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> restoreWorkspaceCheckpoint(
+    String workspaceId, {
+    required String checkpointId,
+    bool skipAutoBackup = false,
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '工作区代码快照回滚需要启用 GrassBag 桥接服务',
+      ));
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/checkpoints/restore',
+      body: {
+        'id': checkpointId,
+        if (skipAutoBackup) 'skipAutoBackup': true,
+        if (sessionId != null) 'sessionId': sessionId,
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> deleteWorkspaceCheckpoint(
+    String workspaceId,
+    String checkpointId, {
+    String? sessionId,
+  }) {
+    if (_vanilla != null) {
+      return Future.value(const {'v': 1, 'deleted': false});
+    }
+    return _transport.requestJson(
+      'DELETE',
+      '$prefix/workspaces/${Uri.encodeComponent(workspaceId)}/checkpoints/${Uri.encodeComponent(checkpointId)}',
+      query: {if (sessionId != null) 'sessionId': sessionId},
+    );
+  }
+
+  Future<Map<String, dynamic>> listListeningPorts() {
+    if (_vanilla != null) {
+      return Future.value(const {'v': 1, 'ports': <Object>[]});
+    }
+    return _transport.requestJson('GET', '$prefix/ports');
+  }
+
+  Future<PreviewHttpResult> proxyPreviewHttp(
+    int port,
+    String subPath, {
+    String method = 'GET',
+    Map<String, String>? query,
+    Uint8List? bodyBytes,
+    String? contentType,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '实时端口预览需要启用 GrassBag 桥接服务',
+      ));
+    }
+    final cleanSub = subPath.startsWith('/') ? subPath.substring(1) : subPath;
+    final encodedSub = cleanSub.isEmpty
+        ? ''
+        : '/${cleanSub.split('/').map(Uri.encodeComponent).join('/')}';
+    return _transport.requestPreview(
+      method,
+      '$prefix/preview/$port$encodedSub',
+      query: query,
+      bodyBytes: bodyBytes,
+      contentType: contentType,
+    );
+  }
+
   Future<Uint8List> uploadBinary(
     Uint8List bytes, {
     required String filename,

@@ -802,13 +802,18 @@ class _JobLogConsoleState extends State<_JobLogConsole> {
     final total = widget.lines.length;
     final tailOffset = total > maxTailLines ? total - maxTailLines : 0;
     final visibleCount = total - tailOffset;
-    final viewportHeight =
-        visibleCount == 0 ? 44.0 : (visibleCount * 17.5 + 24.0 + (tailOffset > 0 ? 22.0 : 0.0)).clamp(64.0, 260.0);
+    final minRunningHeight = widget.running ? 168.0 : 64.0;
+    final viewportHeight = visibleCount == 0
+        ? (widget.running ? 112.0 : 44.0)
+        : (visibleCount * 17.5 + 24.0 + (tailOffset > 0 ? 22.0 : 0.0))
+            .clamp(minRunningHeight, 260.0);
     final logTier = resolveAmbientGlassTier(context);
     final logSolid = logTier == GrassBagGlassTier.solid;
     final logBox = ClipRSuperellipse(
       borderRadius: BorderRadius.circular(14),
-      child: Container(
+      child: AnimatedContainer(
+        duration: GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
+        curve: Curves.easeOutCubic,
         width: double.infinity,
         height: viewportHeight,
         padding: const EdgeInsets.all(11),

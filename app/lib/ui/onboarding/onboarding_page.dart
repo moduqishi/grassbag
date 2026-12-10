@@ -774,14 +774,29 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               ),
               const SizedBox(height: 14),
 
-              AnimatedSwitcher(
+              AnimatedSize(
                 duration: GrassBagMotion.duration(
                   context,
-                  const Duration(milliseconds: 240),
+                  const Duration(milliseconds: 220),
                 ),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                child: _selectedMode == 0
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: AnimatedSwitcher(
+                  duration: GrassBagMotion.duration(
+                    context,
+                    const Duration(milliseconds: 220),
+                  ),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  layoutBuilder: (currentChild, previousChildren) => Stack(
+                    alignment: Alignment.topCenter,
+                    children: [
+                      for (final prev in previousChildren)
+                        Positioned(top: 0, left: 0, right: 0, child: prev),
+                      if (currentChild != null) currentChild,
+                    ],
+                  ),
+                  child: _selectedMode == 0
                     ? KeyedSubtree(
                         key: const ValueKey('mode-local'),
                         child: GrassBagCard(
@@ -1088,6 +1103,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                           ],
                         ),
                       ),
+                ),
               ),
             ],
           ),

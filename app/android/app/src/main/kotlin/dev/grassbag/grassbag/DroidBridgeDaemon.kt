@@ -1,21 +1,30 @@
 package dev.grassbag.grassbag
 
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
+import android.os.StatFs
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.speech.tts.TextToSpeech
+import android.view.Display
+import android.webkit.MimeTypeMap
+import android.widget.Toast
+import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
@@ -44,6 +53,34 @@ class DroidBridgeDaemon(
     private var tts: TextToSpeech? = null
     private var ttsReady: Boolean = false
     private var pendingTtsText: String? = null
+
+    private fun resolveContainerHomeFile(rawPath: String): File? {
+        val clean = rawPath.trim()
+        if (clean.isEmpty()) return null
+        val homeDir = File(context.filesDir, "volumes/home").canonicalFile
+        val candidate = when {
+            clean == "/root" || clean == "~" -> homeDir
+            clean.startsWith("/root/") -> File(homeDir, clean.removePrefix("/root/"))
+            clean.startsWith("~/") -> File(homeDir, clean.removePrefix("~/"))
+            clean.startsWith("/") -> File(clean)
+            else -> File(File(homeDir, "workspace"), clean)
+        }.canonicalFile
+        return if (candidate.path.startsWith(homeDir.path) && candidate.isFile) candidate else null
+    }
+
+    private fun guessMimeType(file: File): String {
+        val ext = file.extension.lowercase()
+        if (ext.isNotEmpty()) {
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)?.let { return it }
+        }
+        return when (ext) {
+            "apk" -> "application/vnd.android.package-archive"
+            "md", "markdown" -> "text/markdown"
+            "json" -> "application/json"
+            "txt", "log", "py", "js", "ts", "dart", "kt", "sh" -> "text/plain"
+            else -> "application/octet-stream"
+        }
+    }
 
     fun start(): Boolean = synchronized(lifecycleLock) {
         if (running.get() && socketFile.exists()) return true
@@ -221,20 +258,195 @@ class DroidBridgeDaemon(
                 JSONObject().put("ok", true).put("output", "notified")
             }
             "share" -> {
-                val text = args.joinToString(" ").ifEmpty { stdin }
-                val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_TEXT, text)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val fileFlagIdx = args.indexOfFirst { it == "--file" || it == "-f" }
+                val candidateFilePath = when {
+                    fileFlagIdx >= 0 && fileFlagIdx + 1 < args.size -> args[fileFlagIdx + 1]
+                    args.size == 1 && (args[0].startsWith("/root/") || args[0].startsWith("~/")) -> args[0]
+                    else -> null
                 }
+                val fileObj = candidateFilePath?.let { resolveContainerHomeFile(it) }
                 val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
-                val res = runCatching {
-                    launchCtx.startActivity(Intent.createChooser(intent, "分享").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                }
-                if (res.isSuccess) {
-                    JSONObject().put("ok", true).put("output", "shared")
+                if (fileObj != null) {
+                    val res = runCatching {
+                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", fileObj)
+                        val mime = guessMimeType(fileObj)
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = mime
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            clipData = ClipData.newRawUri(fileObj.name, uri)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        val chooser = Intent.createChooser(intent, "分享文件").apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        launchCtx.startActivity(chooser)
+                    }
+                    if (res.isSuccess) {
+                        JSONObject().put("ok", true).put("output", "shared file ${fileObj.name}")
+                    } else {
+                        JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "share_file_failed")
+                    }
                 } else {
-                    JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "share_failed")
+                    val text = args.joinToString(" ").ifEmpty { stdin }
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, text)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val res = runCatching {
+                        launchCtx.startActivity(Intent.createChooser(intent, "分享").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
+                    if (res.isSuccess) {
+                        JSONObject().put("ok", true).put("output", "shared")
+                    } else {
+                        JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "share_failed")
+                    }
+                }
+            }
+            "open" -> {
+                val target = args.firstOrNull()?.trim().orEmpty().ifEmpty { stdin.trim() }
+                if (target.isEmpty()) {
+                    JSONObject().put("ok", false).put("error", "droid-open requires a container file path, URL, or package name")
+                } else {
+                    val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
+                    val fileObj = resolveContainerHomeFile(target)
+                    if (fileObj != null) {
+                        val res = runCatching {
+                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", fileObj)
+                            val mime = guessMimeType(fileObj)
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, mime)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            launchCtx.startActivity(intent)
+                        }
+                        if (res.isSuccess) JSONObject().put("ok", true).put("output", "opened ${fileObj.name}")
+                        else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "open_file_failed")
+                    } else if (target.startsWith("http://") || target.startsWith("https://")) {
+                        val uri = Uri.parse(target)
+                        val resolvedPkg = context.packageManager.resolveActivity(Intent(Intent.ACTION_VIEW, uri), 0)?.activityInfo?.packageName
+                        if (SafetyGate.isPackageBlocked(resolvedPkg)) {
+                            JSONObject().put("ok", false).put("error", "blocked_sensitive_package")
+                        } else {
+                            val res = runCatching {
+                                launchCtx.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            }
+                            if (res.isSuccess) JSONObject().put("ok", true).put("output", "opened $target")
+                            else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "open_url_failed")
+                        }
+                    } else if (SafetyGate.isPackageBlocked(target)) {
+                        JSONObject().put("ok", false).put("error", "blocked_sensitive_package")
+                    } else {
+                        val launch = context.packageManager.getLaunchIntentForPackage(target)
+                        if (launch == null) {
+                            JSONObject().put("ok", false).put("error", "target_not_found: $target")
+                        } else {
+                            val res = runCatching { launchCtx.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                            if (res.isSuccess) JSONObject().put("ok", true).put("output", "launched $target")
+                            else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "launch_failed")
+                        }
+                    }
+                }
+            }
+            "toast" -> {
+                val msg = args.joinToString(" ").trim().ifEmpty { stdin.trim() }
+                if (msg.isNotEmpty()) {
+                    mainHandler.post {
+                        runCatching { Toast.makeText(context, msg.take(160), Toast.LENGTH_SHORT).show() }
+                    }
+                }
+                JSONObject().put("ok", true).put("output", "toasted")
+            }
+            "notification" -> {
+                val sub = args.firstOrNull()?.lowercase() ?: "list"
+                when (sub) {
+                    "list" -> {
+                        val res = GrassBagNotificationListenerService.listRecentJson()
+                        res.put("output", res.toString(2))
+                    }
+                    "reply" -> {
+                        val key = args.getOrNull(1).orEmpty()
+                        val text = args.drop(2).joinToString(" ").ifEmpty { stdin }.trim()
+                        if (key.isEmpty() || text.isEmpty()) {
+                            JSONObject().put("ok", false).put("error", "usage: droid-notification reply <key> <message>")
+                        } else {
+                            val res = GrassBagNotificationListenerService.replySync(context, key, text)
+                            res.put("output", res.toString(2))
+                        }
+                    }
+                    else -> JSONObject().put("ok", false).put("error", "unknown subcommand: $sub (use list | reply)")
+                }
+            }
+            "schedule" -> {
+                val sub = args.firstOrNull()?.lowercase() ?: "list"
+                when (sub) {
+                    "list" -> {
+                        val arr = NativeScheduleAlarmBridge.listWakeupsJson(context)
+                        val obj = JSONObject().put("ok", true).put("schedules", arr)
+                        obj.put("output", obj.toString(2))
+                    }
+                    "set" -> {
+                        val id = args.getOrNull(1).orEmpty()
+                        val epochMs = args.getOrNull(2)?.toLongOrNull() ?: 0L
+                        val label = args.drop(3).joinToString(" ").ifBlank { "定时任务" }
+                        val ok = NativeScheduleAlarmBridge.registerWakeup(context, id, epochMs, label)
+                        if (ok) JSONObject().put("ok", true).put("output", "scheduled $id at $epochMs")
+                        else JSONObject().put("ok", false).put("error", "invalid schedule id or past timestamp")
+                    }
+                    "cancel", "remove" -> {
+                        val id = args.getOrNull(1).orEmpty()
+                        val ok = NativeScheduleAlarmBridge.cancelWakeup(context, id)
+                        JSONObject().put("ok", ok).put("output", if (ok) "cancelled $id" else "not found")
+                    }
+                    else -> JSONObject().put("ok", false).put("error", "usage: droid-schedule <list|set|cancel>")
+                }
+            }
+            "pm" -> {
+                val sub = args.firstOrNull()?.lowercase() ?: "help"
+                if (sub == "install") {
+                    val apkPath = args.getOrNull(1).orEmpty()
+                    val apkFile = resolveContainerHomeFile(apkPath)
+                    if (apkFile == null || !apkFile.name.endsWith(".apk", ignoreCase = true)) {
+                        JSONObject().put("ok", false).put("error", "APK file not found under /root: $apkPath")
+                    } else {
+                        val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
+                        val res = runCatching {
+                            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "application/vnd.android.package-archive")
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            launchCtx.startActivity(intent)
+                        }
+                        if (res.isSuccess) JSONObject().put("ok", true).put("output", "launched installer for ${apkFile.name}")
+                        else JSONObject().put("ok", false).put("error", res.exceptionOrNull()?.message ?: "install_launch_failed")
+                    }
+                } else {
+                    JSONObject().put("ok", false).put("error", "usage: droid-pm install </root/path/to/app.apk>")
+                }
+            }
+            "wake" -> {
+                val sub = args.firstOrNull()?.lowercase() ?: "acquire"
+                if (sub == "release" || sub == "stop") {
+                    if (GrassBagEngineService.isServiceActive()) {
+                        GrassBagEngineService.startOrUpdate(
+                            ctx = context,
+                            heading = "GrassBag 本机引擎运行中",
+                            detail = "容器保活锁已释放 · 后台待命",
+                            releaseWakeLock = true
+                        )
+                    }
+                    JSONObject().put("ok", true).put("output", "wake lock released")
+                } else {
+                    val mins = (args.getOrNull(1) ?: args.firstOrNull())?.toLongOrNull()?.coerceIn(1L, 60L) ?: 15L
+                    GrassBagEngineService.startOrUpdate(
+                        ctx = context,
+                        heading = "GrassBag 容器任务保活中",
+                        detail = "已锁定后台 CPU 与网络保活 ${mins} 分钟",
+                        wakeLockMs = mins * 60 * 1000L,
+                        holdWifiLock = true
+                    )
+                    JSONObject().put("ok", true).put("output", "wake lock held for ${mins}m")
                 }
             }
             "vibrate" -> {
@@ -303,12 +515,28 @@ class DroidBridgeDaemon(
             "info" -> {
                 val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
                 val battery = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                val memInfo = ActivityManager.MemoryInfo().also { info -> runCatching { am?.getMemoryInfo(info) } }
+                val statFs = runCatching { StatFs(context.filesDir.absolutePath) }.getOrNull()
+                val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+                val maxHz = disp?.supportedModes?.maxOfOrNull { it.refreshRate } ?: (disp?.refreshRate ?: 60f)
                 val info = JSONObject()
                     .put("manufacturer", Build.MANUFACTURER)
                     .put("model", Build.MODEL)
                     .put("sdkInt", Build.VERSION.SDK_INT)
                     .put("abi", Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown")
                     .put("batteryPct", battery)
+                    .put("powerSaveMode", pm?.isPowerSaveMode == true)
+                    .put("thermalStatus", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) (pm?.currentThermalStatus ?: 0) else 0)
+                    .put("availRamMb", memInfo.availMem / (1024 * 1024))
+                    .put("totalRamMb", memInfo.totalMem / (1024 * 1024))
+                    .put("freeDiskMb", (statFs?.availableBytes ?: 0L) / (1024 * 1024))
+                    .put("activeRefreshHz", disp?.refreshRate ?: 60f)
+                    .put("maxRefreshHz", maxHz)
+                    .put("accessibilityConnected", GrassBagAccessibilityService.isRunning())
+                    .put("notificationListenerConnected", GrassBagNotificationListenerService.isConnected())
                 JSONObject().put("ok", true).put("output", info.toString(2))
             }
             "adb_status" -> {
@@ -375,8 +603,16 @@ class DroidBridgeDaemon(
             "adb_exec" -> {
                 AdbPrivilegeController.init(context.applicationContext)
                 val cmd = args.joinToString(" ").trim().ifEmpty { stdin.trim() }
+                val a11y = GrassBagAccessibilityService.current()
+                val fgPkg = a11y?.currentForegroundPackage()
+                val blockedWin = a11y?.findBlockedVisibleWindowPackage(ignoreSelf = true)
+                val touchesUiOrScreen = Regex("""\b(input|screencap|screenrecord|uiautomator|am\s+start)\b""").containsMatchIn(cmd)
                 if (cmd.isEmpty()) {
                     JSONObject().put("ok", false).put("exitCode", 2).put("error", "empty adb shell command")
+                } else if (touchesUiOrScreen && SafetyGate.isEmergencyStopped()) {
+                    JSONObject().put("ok", false).put("exitCode", 126).put("error", "blocked by SafetyGate: emergency_stop_active")
+                } else if (touchesUiOrScreen && (SafetyGate.isPackageBlocked(fgPkg) || blockedWin != null)) {
+                    JSONObject().put("ok", false).put("exitCode", 126).put("error", "blocked by SafetyGate: protected financial/payment window is visible")
                 } else {
                     val res = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 55_000L)
                     JSONObject()

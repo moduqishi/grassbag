@@ -55,11 +55,11 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
   final Set<String> _busyInteractionIds = <String>{};
   final Set<String> _expandedInteractionIds = <String>{};
 
-  String _sessionTitle(List<ChatSessionItem> sessions, String? sid) {
+  String _sessionTitle(Map<String, String> sessionTitles, String? sid) {
     if (sid == null || sid.isEmpty) return '当前主机';
-    final matched = sessions.where((s) => s.id == sid).firstOrNull;
-    if (matched != null && matched.title.trim().isNotEmpty) {
-      return matched.title.trim();
+    final matchedTitle = sessionTitles[sid]?.trim() ?? '';
+    if (matchedTitle.isNotEmpty) {
+      return matchedTitle;
     }
     return sid.length > 16 ? '${sid.substring(0, 14)}…' : sid;
   }
@@ -185,32 +185,36 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
 
   @override
   Widget build(BuildContext context) {
-        final slice = ref.watch(
+    final slice = ref.watch(
       appProvider.select(
         (s) => (
           glassTier: s.glassTier,
           isDshConnected: s.isDshConnected,
-          pendingInteractions: s.pendingInteractions,
-          failedJobs: s.failedJobs,
-          unsentItems: s.unsentOutboxForActiveHost,
-          queuedMessages: s.queuedMessages,
-          sessions: s.sessions,
+          pendingInteractionsCount: s.pendingInteractions.length,
+          firstInteractionId: s.pendingInteractions.isEmpty ? '' : s.pendingInteractions.first.id,
+          failedJobsCount: s.failedJobs.length,
+          unsentCount: s.unsentOutboxForActiveHost.length,
+          queuedCount: s.queuedMessages.length,
         ),
       ),
     );
+    final fullState = ref.read(appProvider);
+    final sessionTitles = <String, String>{
+      for (final s in fullState.sessions) s.id: s.title,
+    };
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final tier = slice.glassTier;
     final connected = slice.isDshConnected;
 
-    final approvals = slice.pendingInteractions
+    final approvals = fullState.pendingInteractions
         .where((i) => i.kind != 'user_questions')
         .toList(growable: false);
-    final questions = slice.pendingInteractions
+    final questions = fullState.pendingInteractions
         .where((i) => i.kind == 'user_questions')
         .toList(growable: false);
-    final failedJobs = slice.failedJobs;
-    final unsentItems = slice.unsentItems;
+    final failedJobs = fullState.failedJobs;
+    final unsentItems = fullState.unsentOutboxForActiveHost;
     final queuedSessions = ctrl.queuedSessionsForActiveHost();
     final queuedCount = queuedSessions.fold<int>(0, (sum, entry) => sum + entry.items.length);
     final total =
@@ -275,7 +279,11 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
       );
     }
 
-    return Column(
+    return AnimatedSize(
+      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
+      curve: Curves.easeOutCubic,
+      alignment: Alignment.topCenter,
+      child: Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -333,7 +341,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                             Expanded(
                               child: Text(
                                 _sessionTitle(
-                                  slice.sessions,
+                                  sessionTitles,
                                   item.sessionId ?? item.payload['sessionId']?.toString(),
                                 ),
                                 maxLines: 1,
@@ -501,7 +509,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                         Expanded(
                           child: Text(
                             _sessionTitle(
-                              slice.sessions,
+                              sessionTitles,
                               item.sessionId ?? item.payload['sessionId']?.toString(),
                             ),
                             maxLines: 1,
@@ -808,7 +816,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                           child: Text(
                             item.sessionId.isEmpty
                                 ? '新建对话'
-                                : _sessionTitle(slice.sessions, item.sessionId),
+                                : _sessionTitle(sessionTitles, item.sessionId),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: t.text2),
@@ -914,6 +922,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
           ],
         ],
       ],
+      ),
     );
   }
 }

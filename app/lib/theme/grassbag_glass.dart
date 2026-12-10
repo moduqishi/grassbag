@@ -189,7 +189,7 @@ abstract final class GrassBagGlassConfig {
     if (t.isDark) {
       return LiquidGlassSettings(
         glassColor: const Color(0xFFFFFFFF).withValues(alpha: elevated ? 0.16 : 0.10),
-        blur: elevated ? 0.70 : 0.55,
+        blur: elevated ? 1.40 : 1.15,
         blurWeight: 2.5,
         frost: elevated ? 14.0 : 8.0,
         frostOpacity: elevated ? 0.58 : 0.26,
@@ -199,7 +199,7 @@ abstract final class GrassBagGlassConfig {
         refractiveIndex: ior,
         lensModel: GlassLensModel.paraxial,
         chromaticAberration: ca,
-        saturation: elevated ? 1.44 : 1.54,
+        saturation: elevated ? 1.38 : 1.46,
         lightAngle: 0.75 * math.pi,
         lightIntensity: 0.14,
         ambientStrength: 0.03,
@@ -217,7 +217,7 @@ abstract final class GrassBagGlassConfig {
 
     return LiquidGlassSettings(
       glassColor: const Color(0xFFFBFBFF).withValues(alpha: elevated ? 0.38 : 0.22),
-      blur: elevated ? 0.70 : 0.55,
+      blur: elevated ? 1.45 : 1.35,
       blurWeight: 0.8,
       frost: elevated ? 14.0 : 8.0,
       frostOpacity: elevated ? 0.52 : 0.22,
@@ -227,7 +227,7 @@ abstract final class GrassBagGlassConfig {
       refractiveIndex: ior,
       lensModel: GlassLensModel.paraxial,
       chromaticAberration: ca,
-      saturation: elevated ? 1.88 : 1.98,
+      saturation: elevated ? 1.46 : 1.52,
       lightAngle: 0.75 * math.pi,
       lightIntensity: 0.12,
       ambientStrength: 0.02,
@@ -336,7 +336,7 @@ abstract final class GrassBagGlassConfig {
     if (t.isDark) {
       return LiquidGlassSettings(
         glassColor: const Color(0xFFFFFFFF).withValues(alpha: 0.13),
-        blur: 0.60,
+        blur: 1.30,
         blurWeight: 2.5,
         frost: 12.0,
         frostOpacity: 0.50,
@@ -346,7 +346,7 @@ abstract final class GrassBagGlassConfig {
         refractiveIndex: ior,
         lensModel: GlassLensModel.paraxial,
         chromaticAberration: ca,
-        saturation: 1.50,
+        saturation: 1.42,
         lightAngle: 0.75 * math.pi,
         lightIntensity: 0.14,
         ambientStrength: 0.03,
@@ -364,7 +364,7 @@ abstract final class GrassBagGlassConfig {
 
     return LiquidGlassSettings(
       glassColor: const Color(0xFFFBFBFF).withValues(alpha: 0.32),
-      blur: 0.60,
+      blur: 1.50,
       blurWeight: 0.8,
       frost: 12.0,
       frostOpacity: 0.44,
@@ -374,7 +374,7 @@ abstract final class GrassBagGlassConfig {
       refractiveIndex: ior,
       lensModel: GlassLensModel.paraxial,
       chromaticAberration: ca,
-      saturation: 1.94,
+      saturation: 1.48,
       lightAngle: 0.75 * math.pi,
       lightIntensity: 0.12,
       ambientStrength: 0.02,
@@ -1111,11 +1111,19 @@ class _GrassBagInteractiveHighlightState extends State<GrassBagInteractiveHighli
     final scrollable = Scrollable.maybeOf(context);
     _scrollableAxis =
         scrollable != null ? axisDirectionToAxis(scrollable.axisDirection) : null;
+    if (scrollable?.position.isScrollingNotifier.value == true) {
+      _suppressed = true;
+      return;
+    }
     if (_scrollableAxis != null) {
-      // Defer lazy AnimationController allocation & setState until the pointer actually
-      // dwells (not an immediate scroll drag), eliminating synchronous rebuilds on scroll touch-down!
-      _scrollDeferTimer = Timer(const Duration(milliseconds: 45), () {
+      // Defer lazy AnimationController allocation & setState until kPressTimeout (105ms) so
+      // normal scroll initiation NEVER flashes a radial spotlight on cards/rows while scrolling!
+      _scrollDeferTimer = Timer(const Duration(milliseconds: 105), () {
         if (!mounted || _suppressed || _activePointerId != e.pointer) return;
+        if (Scrollable.maybeOf(context)?.position.isScrollingNotifier.value == true) {
+          _suppressed = true;
+          return;
+        }
         _ensureAnim();
         _touchPos?.value = _downPos ?? e.localPosition;
         _shown = true;
@@ -1132,14 +1140,20 @@ class _GrassBagInteractiveHighlightState extends State<GrassBagInteractiveHighli
   void _onMove(PointerMoveEvent e) {
     if (_activePointerId != e.pointer || _suppressed) return;
     final down = _downPos;
-    final scrollAxis = _scrollableAxis;
-    if (down != null && scrollAxis != null) {
+    if (down != null) {
       final delta = e.localPosition - down;
-      final isVert = scrollAxis == Axis.vertical;
-      final scrollDragged = isVert
-          ? (delta.dy.abs() > 10.0 && delta.dy.abs() > delta.dx.abs() * 1.15)
-          : (delta.dx.abs() > 10.0 && delta.dx.abs() > delta.dy.abs() * 1.15);
-      if (scrollDragged) {
+      final scrollAxis = _scrollableAxis;
+      final bool draggedAway;
+      if (scrollAxis != null) {
+        final isVert = scrollAxis == Axis.vertical;
+        draggedAway = isVert
+            ? (delta.dy.abs() > 6.5 || delta.distance > 12.0)
+            : (delta.dx.abs() > 6.5 || delta.distance > 12.0);
+      } else {
+        // Also cancel on sheet-header swipe-down or drag gestures outside a Scrollable!
+        draggedAway = delta.distance > 10.0;
+      }
+      if (draggedAway) {
         _suppressed = true;
         _scrollDeferTimer?.cancel();
         _scrollDeferTimer = null;
@@ -1161,10 +1175,12 @@ class _GrassBagInteractiveHighlightState extends State<GrassBagInteractiveHighli
     _scrollDeferTimer = null;
     final ctrl = _alphaCtrl;
     if (ctrl == null) return;
-    if (!_suppressed && !_shown) {
+    final isScrolling =
+        Scrollable.maybeOf(context)?.position.isScrollingNotifier.value == true;
+    if (!_suppressed && !_shown && !isScrolling) {
       // Brisk tap inside a ScrollView: emit a clean micro-glint without sticking!
-      ctrl.forward(from: 0.32);
-      _quickGlintTimer = Timer(const Duration(milliseconds: 110), () {
+      ctrl.forward(from: 0.28);
+      _quickGlintTimer = Timer(const Duration(milliseconds: 95), () {
         if (mounted) _alphaCtrl?.reverse();
       });
       return;
@@ -1456,15 +1472,17 @@ class GrassBagFresnelGlassSurface extends StatelessWidget {
     }
 
     final useFresnelRim = !isSolid && !highContrast;
+    // Keep CustomPaint tree depth constant across runtime thermal/tier switches so child
+    // stateful widgets never unmount & remount when `useFresnelRim` toggles!
     Widget decorated = DecoratedBox(
       decoration: ShapeDecoration(
         color: surfaceColor,
         shape: baseShape,
         shadows: solidShadows,
       ),
-      child: useFresnelRim
-          ? CustomPaint(
-              foregroundPainter: GrassBagFresnelRimPainter(
+      child: CustomPaint(
+        foregroundPainter: useFresnelRim
+            ? GrassBagFresnelRimPainter(
                 isDark: t.isDark,
                 borderRadius: borderRadius,
                 isPill: isPill,
@@ -1474,10 +1492,10 @@ class GrassBagFresnelGlassSurface extends StatelessWidget {
                 innerWell: innerWell,
                 frosted: ambientTier == GrassBagGlassTier.frosted,
                 paintTopSheen: paintTopSheen,
-              ),
-              child: body,
-            )
-          : body,
+              )
+            : null,
+        child: body,
+      ),
     );
 
     // Clip translucent card shadows strictly to the unshifted exterior (`_InverseGlassShapeClipper`
@@ -2367,6 +2385,7 @@ class GrassBagGlassCircleButton extends StatelessWidget {
         platformViewBackdrop || tintColor != null || (useOwnLayer && !inSharedBarLayer);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
     final longPressActive = isGrassBagLongPressActive(context);
+    final inScrollable = Scrollable.maybeOf(context) != null;
     final rawNavSettings = !effectiveOwnLayer
         ? null
         : GrassBagGlassConfig.navBarSettings(
@@ -2396,12 +2415,16 @@ class GrassBagGlassCircleButton extends StatelessWidget {
         tintColor: tintColor,
         platformViewBackdrop: platformViewBackdrop,
         settings: clampedButtonSettings,
-        // Yield scale & drag stretch cleanly to `GrassBagGlassLongPressTrigger` during hold/scrub
-        // so the button NEVER oscillates or slides away underneath the open context menu!
-        interactionScale: longPressActive ? 1.0 : 1.055,
-        stretch: longPressActive ? 0.0 : (effectiveOwnLayer ? 0.32 : 0.16),
+        // Yield scale & drag stretch cleanly during long-press scrub AND inside Scrollables
+        // so scrolling over buttons never triggers 500ms jelly stretch bounce or press flash!
+        interactionScale: (longPressActive || inScrollable) ? 1.0 : 1.055,
+        stretch: (longPressActive || inScrollable) ? 0.0 : (effectiveOwnLayer ? 0.24 : 0.0),
+        persistPressOnDrag: !inScrollable,
         anchorStretch: true,
-        glowColor: (tintColor ?? t.primaryHi).withValues(alpha: t.isDark ? 0.34 : 0.22),
+        glowRadius: inScrollable ? 0.0 : null,
+        glowColor: inScrollable
+            ? Colors.transparent
+            : (tintColor ?? t.primaryHi).withValues(alpha: t.isDark ? 0.34 : 0.22),
         child: iconWidget,
       ),
     );
@@ -2595,6 +2618,7 @@ class GrassBagGlassPillButton extends StatelessWidget {
             ? LiquidRoundedRectangle(borderRadius: borderRadius)
             : LiquidRoundedSuperellipse(borderRadius: borderRadius));
 
+    final inScrollable = Scrollable.maybeOf(context) != null;
     Widget pillBtn = Semantics(
       button: true,
       child: GlassButton.custom(
@@ -2611,10 +2635,14 @@ class GrassBagGlassPillButton extends StatelessWidget {
         style: GlassButtonStyle.filled,
         tintColor: prominent ? null : tintColor,
         settings: resolvedSettings,
-        interactionScale: longPressActive ? 1.0 : 1.035,
-        stretch: longPressActive ? 0.0 : (effectiveOwnLayer ? 0.22 : 0.12),
+        interactionScale: (longPressActive || inScrollable) ? 1.0 : 1.035,
+        stretch: (longPressActive || inScrollable) ? 0.0 : (effectiveOwnLayer ? 0.18 : 0.0),
+        persistPressOnDrag: !inScrollable,
         anchorStretch: true,
-        glowColor: (tintColor ?? t.primaryHi).withValues(alpha: t.isDark ? 0.26 : 0.18),
+        glowRadius: inScrollable ? 0.0 : null,
+        glowColor: inScrollable
+            ? Colors.transparent
+            : (tintColor ?? t.primaryHi).withValues(alpha: t.isDark ? 0.26 : 0.18),
         child: Padding(
           padding: padding,
           child: child,
@@ -3075,7 +3103,7 @@ class _GrassBagSolidSpringSwitch extends StatefulWidget {
 }
 
 class _GrassBagSolidSpringSwitchState extends State<_GrassBagSolidSpringSwitch>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   static const double _width = 60.0;
   static const double _height = 28.0;
   static const double _thumbW = 36.0;
@@ -3085,17 +3113,33 @@ class _GrassBagSolidSpringSwitchState extends State<_GrassBagSolidSpringSwitch>
   static const double _runway = _width - _pad * 2 - _thumbW;
 
   late final SingleSpringController _spring;
+  late final SingleSpringController _pressSpring;
+  late final Listenable _combinedSpring;
   double? _dragPos;
-  bool _pressed = false;
 
   @override
   void initState() {
     super.initState();
     _spring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 240)),
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 220)),
       initialValue: widget.value ? 1.0 : 0.0,
     );
+    _pressSpring = SingleSpringController(
+      vsync: this,
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 130)),
+      initialValue: 0.0,
+    );
+    _combinedSpring = Listenable.merge([_spring, _pressSpring]);
+  }
+
+  void _setPressed(bool next) {
+    final target = (next && mounted && !GrassBagMotion.reduceMotion(context)) ? 1.0 : 0.0;
+    if (mounted && GrassBagMotion.reduceMotion(context)) {
+      _pressSpring.setValue(target);
+    } else {
+      _pressSpring.animateTo(target);
+    }
   }
 
   double? _pendingDragVelocity;
@@ -3119,6 +3163,7 @@ class _GrassBagSolidSpringSwitchState extends State<_GrassBagSolidSpringSwitch>
 
   @override
   void dispose() {
+    _pressSpring.dispose();
     _spring.dispose();
     super.dispose();
   }
@@ -3142,16 +3187,16 @@ class _GrassBagSolidSpringSwitchState extends State<_GrassBagSolidSpringSwitch>
   @override
   Widget build(BuildContext context) {
     final enabled = widget.onChanged != null;
-    final reduceMotion = GrassBagMotion.reduceMotion(context);
-    final activeThumbW = (_pressed && !reduceMotion) ? _thumbPressedW : _thumbW;
-    final activeRunway = _width - _pad * 2 - activeThumbW;
     final body = ListenableBuilder(
-      listenable: _spring,
+      listenable: _combinedSpring,
       builder: (context, _) {
         final rawT = _dragPos ?? _spring.value;
         final t = rawT.clamp(0.0, 1.0);
+        final pressT = _pressSpring.value.clamp(0.0, 1.0);
+        final activeThumbW = _thumbW + (_thumbPressedW - _thumbW) * pressT;
+        final activeRunway = _width - _pad * 2 - activeThumbW;
         final trackColor = Color.lerp(widget.inactiveColor, widget.activeColor, t)!;
-        final dx = _pad + activeRunway * rawT.clamp(-0.08, 1.08);
+        final dx = _pad + activeRunway * rawT.clamp(-0.04, 1.04);
         return SizedBox(
           width: _width,
           height: _height,
@@ -3166,12 +3211,7 @@ class _GrassBagSolidSpringSwitchState extends State<_GrassBagSolidSpringSwitch>
                 Positioned(
                   left: dx,
                   top: _pad,
-                  child: AnimatedContainer(
-                    duration: GrassBagMotion.duration(
-                      context,
-                      const Duration(milliseconds: 130),
-                    ),
-                    curve: Curves.easeOutCubic,
+                  child: Container(
                     width: activeThumbW,
                     height: _thumbH,
                     decoration: const ShapeDecoration(
@@ -3199,13 +3239,13 @@ class _GrassBagSolidSpringSwitchState extends State<_GrassBagSolidSpringSwitch>
       enabled: enabled,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTapDown: enabled ? (_) => setState(() => _pressed = true) : null,
-        onTapUp: enabled ? (_) => setState(() => _pressed = false) : null,
-        onTapCancel: enabled ? () => setState(() => _pressed = false) : null,
+        onTapDown: enabled ? (_) => _setPressed(true) : null,
+        onTapUp: enabled ? (_) => _setPressed(false) : null,
+        onTapCancel: enabled ? () => _setPressed(false) : null,
         onTap: enabled ? () => _toggle(!widget.value) : null,
         onHorizontalDragStart: enabled
             ? (_) {
-                setState(() => _pressed = true);
+                _setPressed(true);
                 _dragPos = _spring.value.clamp(0.0, 1.0);
               }
             : null,
@@ -3219,7 +3259,7 @@ class _GrassBagSolidSpringSwitchState extends State<_GrassBagSolidSpringSwitch>
             : null,
         onHorizontalDragEnd: enabled
             ? (details) {
-                setState(() => _pressed = false);
+                _setPressed(false);
                 final vx = details.primaryVelocity ?? 0.0;
                 final pos = _dragPos ?? _spring.value;
                 final startPos = widget.value ? 1.0 : 0.0;
@@ -3239,7 +3279,7 @@ class _GrassBagSolidSpringSwitchState extends State<_GrassBagSolidSpringSwitch>
             : null,
         onHorizontalDragCancel: enabled
             ? () {
-                setState(() => _pressed = false);
+                _setPressed(false);
                 _dragPos = null;
                 if (mounted && GrassBagMotion.reduceMotion(context)) {
                   _spring.setValue(widget.value ? 1.0 : 0.0);
@@ -3288,12 +3328,14 @@ class GrassBagSegmentedControl extends StatelessWidget {
       fontSize: height <= 34 ? 12.5 : 13.0,
       fontWeight: FontWeight.w600,
       letterSpacing: -0.15,
+      fontFeatures: const [FontFeature.tabularFigures()],
       color: t.isDark ? Colors.white : t.text,
     );
     final unselectedStyle = TextStyle(
       fontSize: height <= 34 ? 12.5 : 13.0,
       fontWeight: FontWeight.w500,
       letterSpacing: -0.1,
+      fontFeatures: const [FontFeature.tabularFigures()],
       color: t.text2,
     );
 
@@ -3614,12 +3656,12 @@ class _GrassBagScrollableSolidSegmentedControlState
     _itemKeys = List<GlobalKey>.generate(widget.labels.length, (_) => GlobalKey());
     _leftSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 240)),
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 220)),
       initialValue: 0.0,
     );
     _widthSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 240)),
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 220)),
       initialValue: 0.0,
     );
     _scrollCtrl.addListener(_updateScrollAffordance);
@@ -3756,27 +3798,48 @@ class _GrassBagScrollableSolidSegmentedControlState
                   Row(
                     children: [
                       for (var i = 0; i < widget.labels.length; i++)
-                        Semantics(
-                          button: true,
-                          selected: i == widget.selectedIndex,
-                          label: widget.labels[i],
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () => widget.onSelected(i),
-                            child: Container(
-                              key: _itemKeys[i],
-                              padding: const EdgeInsets.symmetric(horizontal: 14),
-                              alignment: Alignment.center,
-                              child: Text(
-                                widget.labels[i],
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: i == widget.selectedIndex
-                                    ? widget.selectedStyle
-                                    : widget.unselectedStyle,
+                        Builder(
+                          builder: (itemContext) {
+                            final tp = TextPainter(
+                              text: TextSpan(
+                                text: widget.labels[i],
+                                style: widget.selectedStyle,
                               ),
-                            ),
-                          ),
+                              maxLines: 1,
+                              textDirection: Directionality.of(itemContext),
+                              textScaler: MediaQuery.textScalerOf(itemContext),
+                            )..layout();
+                            final boldWidth = tp.width.ceilToDouble();
+                            tp.dispose();
+                            return Semantics(
+                              button: true,
+                              selected: i == widget.selectedIndex,
+                              label: widget.labels[i],
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () => widget.onSelected(i),
+                                child: Container(
+                                  key: _itemKeys[i],
+                                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                                  alignment: Alignment.center,
+                                  child: ConstrainedBox(
+                                    constraints: BoxConstraints(minWidth: boldWidth),
+                                    child: Center(
+                                      widthFactor: 1.0,
+                                      child: Text(
+                                        widget.labels[i],
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: i == widget.selectedIndex
+                                            ? widget.selectedStyle
+                                            : widget.unselectedStyle,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
                         ),
                     ],
                   ),
@@ -3857,9 +3920,8 @@ class _GrassBagSolidSpringSegmentedControlState
     super.initState();
     _spring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.interactive(
-        duration: const Duration(milliseconds: 260),
-        extraBounce: 0.12,
+      spring: GlassSpring.smooth(
+        duration: const Duration(milliseconds: 220),
       ),
       initialValue: widget.selectedIndex.toDouble(),
     );
@@ -4691,12 +4753,14 @@ class _GrassBagListTileState extends State<GrassBagListTile> {
     _pressDelayTimer?.cancel();
     _quickFlashTimer?.cancel();
     _didShowPress = false;
-    if (Scrollable.maybeOf(context) != null) {
-      _pressDelayTimer = Timer(const Duration(milliseconds: 45), () {
-        if (mounted) {
-          _didShowPress = true;
-          _pressedNotifier.value = true;
-        }
+    final scrollable = Scrollable.maybeOf(context);
+    if (scrollable != null) {
+      if (scrollable.position.isScrollingNotifier.value) return;
+      _pressDelayTimer = Timer(const Duration(milliseconds: 95), () {
+        if (!mounted) return;
+        if (Scrollable.maybeOf(context)?.position.isScrollingNotifier.value == true) return;
+        _didShowPress = true;
+        _pressedNotifier.value = true;
       });
     } else {
       _setPressed(true);
@@ -4844,7 +4908,7 @@ class _GrassBagListTileState extends State<GrassBagListTile> {
     final rowShape = RoundedSuperellipseBorder(
       borderRadius: BorderRadius.circular(resolvedRadius),
       side: BorderSide(
-        color: widget.selected ? selectedBorder : Colors.transparent,
+        color: widget.selected ? selectedBorder : selectedBorder.withValues(alpha: 0.0),
         width: 0.7,
       ),
     );
@@ -4857,7 +4921,7 @@ class _GrassBagListTileState extends State<GrassBagListTile> {
           padding: innerPad,
           alignment: Alignment.centerLeft,
           decoration: ShapeDecoration(
-            color: widget.selected ? null : Colors.transparent,
+            color: widget.selected ? null : pressedBg.withValues(alpha: 0.0),
             gradient: widget.selected ? selectedGrad : null,
             shape: rowShape,
           ),
@@ -4868,13 +4932,14 @@ class _GrassBagListTileState extends State<GrassBagListTile> {
 
     // Isolate press/hover highlight into ListenableBuilder so tapping a row NEVER rebuilds
     // title/subtitle/trailing GrassBagGlassSwitch children!
+    final restingZeroBg = pressedBg.withValues(alpha: 0.0);
     final interactiveRow = ListenableBuilder(
       listenable: _interactionListenable,
       child: rowInner,
       builder: (context, child) {
         final pressed = _pressedNotifier.value;
         final hovered = _hoveredNotifier.value;
-        final bgColor = pressed ? pressedBg : (hovered ? hoveredBg : Colors.transparent);
+        final bgColor = pressed ? pressedBg : (hovered ? hoveredBg : restingZeroBg);
         // Always provide a 2-stop LinearGradient (never switching between `color` and
         // `gradient`) so `AnimatedContainer` -> `ShapeDecoration.lerp` never violates
         // `!(color != null && gradient != null)` during selection transitions!
@@ -5096,12 +5161,12 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
     if (_dragXSpring != null) return;
     _dragXSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 220)),
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 190)),
       initialValue: 0.0,
     )..addListener(_tickProxy.notify);
     _dragYSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 220)),
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 190)),
       initialValue: 0.0,
     )..addListener(_tickProxy.notify);
   }
@@ -5144,17 +5209,15 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
     _pressSpring!.animateTo(1.0);
   }
 
-  /// Ensures brisk 35–55ms taps inside a `Scrollable` still deliver a crisp tactile bounce
-  /// even when `onPointerUp` fires before the scroll-disambiguation defer timer elapses!
+  /// Ensures brisk 35–85ms taps inside a `Scrollable` still deliver a crisp tactile response
+  /// without post-release underdamped oscillation!
   void _triggerQuickTapImpulse() {
     if (!mounted || GrassBagMotion.reduceMotion(context)) return;
     _ensurePressSpring();
-    _pressSpring!.spring = GlassSpring.interactive(
-      duration: const Duration(milliseconds: 220),
-      extraBounce: 0.08,
+    _pressSpring!.spring = GlassSpring.smooth(
+      duration: const Duration(milliseconds: 185),
     );
-    // Smooth spring-velocity impulse from rest instead of a 1-frame 0 -> 0.65 snap!
-    _pressSpring!.animateTo(0.0, fromVelocity: 11.0);
+    _pressSpring!.animateTo(0.0, fromVelocity: 8.5);
   }
 
   void _release({bool force = false}) {
@@ -5171,9 +5234,8 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
       if (reduceMotion) {
         press.setValue(0.0);
       } else {
-        press.spring = GlassSpring.interactive(
-          duration: const Duration(milliseconds: 240),
-          extraBounce: 0.08,
+        press.spring = GlassSpring.smooth(
+          duration: const Duration(milliseconds: 185),
         );
         press.animateTo(0.0);
       }
@@ -5270,11 +5332,24 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
                 _didEngageThisGesture = false;
                 _startPos = e.localPosition;
                 _pointerPosNotifier.value = e.localPosition;
-                _inScrollable = Scrollable.maybeOf(context) != null;
+                final scrollable = Scrollable.maybeOf(context);
+                _inScrollable = scrollable != null;
+                if (scrollable?.position.isScrollingNotifier.value == true) {
+                  _tracking = false;
+                  _activePointerId = null;
+                  return;
+                }
                 if (_inScrollable) {
-                  // Defer press-scale slightly inside scrollables so normal ListView drags
-                  // cancel cleanly before shrinking or pulling cards under the thumb!
-                  _scrollDeferTimer = Timer(const Duration(milliseconds: 55), _engagePress);
+                  // Defer press-scale inside scrollables until kPressTimeout (~95ms) so normal
+                  // ListView/GridView drags cancel cleanly before shrinking or bouncing cards!
+                  _scrollDeferTimer = Timer(const Duration(milliseconds: 95), () {
+                    if (!mounted) return;
+                    if (Scrollable.maybeOf(context)?.position.isScrollingNotifier.value == true) {
+                      _release();
+                      return;
+                    }
+                    _engagePress();
+                  });
                 } else {
                   _engagePress();
                 }
@@ -5652,6 +5727,8 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
             ],
           );
 
+    final inScrollable = Scrollable.maybeOf(context) != null;
+    final longPressActive = isGrassBagLongPressActive(context);
     return Semantics(
       button: true,
       enabled: active,
@@ -5671,11 +5748,12 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
         style: GlassButtonStyle.filled,
         color: renderAsSolidCapsule ? bg.withValues(alpha: insideGlass && !isSolid ? 0.92 : 1.0) : null,
         settings: glassSettings,
-        interactionScale: 1.035,
-        stretch: useOwn ? 0.26 : 0.18,
+        interactionScale: (inScrollable || longPressActive) ? 1.0 : 1.03,
+        stretch: (inScrollable || longPressActive || !useOwn) ? 0.0 : 0.18,
+        persistPressOnDrag: !inScrollable,
         anchorStretch: true,
-        glowColor: Colors.white.withValues(alpha: 0.28),
-        glowRadius: 1.35,
+        glowRadius: inScrollable ? 0.0 : 1.35,
+        glowColor: inScrollable ? Colors.transparent : Colors.white.withValues(alpha: 0.28),
         child: labelRow,
       ),
     );
@@ -5826,6 +5904,8 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
                   ],
           );
 
+    final inScrollable = Scrollable.maybeOf(context) != null;
+    final longPressActive = isGrassBagLongPressActive(context);
     return Semantics(
       button: true,
       enabled: active,
@@ -5849,11 +5929,14 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
         style: GlassButtonStyle.filled,
         color: renderAsSolidCapsule ? solidBg : null,
         settings: glassSettings,
-        interactionScale: 1.035,
-        stretch: useOwn ? 0.24 : 0.16,
+        interactionScale: (inScrollable || longPressActive) ? 1.0 : 1.03,
+        stretch: (inScrollable || longPressActive || !useOwn) ? 0.0 : 0.16,
+        persistPressOnDrag: !inScrollable,
         anchorStretch: true,
-        glowColor: (destructive ? t.err : t.primaryHi).withValues(alpha: 0.24),
-        glowRadius: 1.35,
+        glowRadius: inScrollable ? 0.0 : 1.35,
+        glowColor: inScrollable
+            ? Colors.transparent
+            : (destructive ? t.err : t.primaryHi).withValues(alpha: 0.24),
         child: labelRow,
       ),
     );
@@ -6221,6 +6304,7 @@ class GrassBagUnifiedHeader extends StatelessWidget {
     this.glassTitlePill = true,
     this.floating = true,
     this.wideTrailing,
+    this.minTrailingSlots,
     this.scrollProgressListenable,
     this.revealTitleOnScroll = false,
   });
@@ -6234,6 +6318,7 @@ class GrassBagUnifiedHeader extends StatelessWidget {
   final bool glassTitlePill;
   final bool floating;
   final bool? wideTrailing;
+  final int? minTrailingSlots;
   final ValueListenable<double>? scrollProgressListenable;
   final bool revealTitleOnScroll;
 
@@ -6261,7 +6346,10 @@ class GrassBagUnifiedHeader extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
     final topPad = MediaQuery.viewPaddingOf(context).top;
-    final trailingCount = _trailingItemCount(trailing);
+    final rawTrailingCount = _trailingItemCount(trailing);
+    final trailingCount = minTrailingSlots != null && minTrailingSlots! > rawTrailingCount
+        ? minTrailingSlots!
+        : rawTrailingCount;
     final hasExtraWideTrailing = trailingCount >= 3;
     final hasWideTrailing = wideTrailing ??
         (trailingCount >= 2 ||
@@ -6350,15 +6438,24 @@ class GrassBagUnifiedHeader extends StatelessWidget {
                       onTap: onBack,
                     ),
                   ),
-                  Padding(
+                  AnimatedPadding(
+                    duration: GrassBagMotion.duration(
+                      context,
+                      const Duration(milliseconds: 160),
+                    ),
+                    curve: Curves.easeOutCubic,
                     padding: titlePadding,
                     child: () {
+                      final useScrollReveal =
+                          revealTitleOnScroll && scrollProgressListenable != null;
                       final Widget resolvedTitleVisual = glassTitlePill
                           ? GrassBagGlass(
                               tier: tier,
                               borderRadius: 999,
                               height: 44,
-                              useOwnLayer: platformViewBackdrop,
+                              // Own layer when scroll-revealed so grouped GrassBagGlassBarLayer SDF
+                              // never snaps on at 100% refraction at alpha=0.006!
+                              useOwnLayer: platformViewBackdrop || useScrollReveal,
                               platformViewBackdrop: platformViewBackdrop,
                               padding: const EdgeInsets.symmetric(horizontal: 18),
                               child: ConstrainedBox(
@@ -6370,8 +6467,6 @@ class GrassBagUnifiedHeader extends StatelessWidget {
                               ),
                             )
                           : titleContent;
-                      final useScrollReveal =
-                          revealTitleOnScroll && scrollProgressListenable != null;
                       if (useScrollReveal) {
                         final reduceMotion = GrassBagMotion.reduceMotion(context);
                         return ValueListenableBuilder<double>(
@@ -6381,11 +6476,14 @@ class GrassBagUnifiedHeader extends StatelessWidget {
                             final alpha = ((p - 0.55) / 0.45).clamp(0.0, 1.0);
                             if (alpha <= 0.005) return const SizedBox.shrink();
                             final dy = reduceMotion ? 0.0 : (1.0 - alpha) * 4.0;
-                            return GrassBagControlledOpacity(
-                              opacity: alpha,
-                              child: Transform.translate(
-                                offset: Offset(0, dy),
-                                child: child,
+                            return Transform.translate(
+                              offset: Offset(0, dy),
+                              child: GrassBagMaterializeTransition(
+                                animation: AlwaysStoppedAnimation<double>(alpha),
+                                tier: tier,
+                                scaleFrom: 1.0,
+                                contentSigma: 0.0,
+                                child: child!,
                               ),
                             );
                           },
@@ -6852,18 +6950,25 @@ class _GrassBagTextFieldState extends State<GrassBagTextField> {
     final t = GrassBagTokens.of(context);
     final ambientTier = resolveAmbientGlassTier(context);
     final isSolid = ambientTier == GrassBagGlassTier.solid;
-    final baseFillColor = widget.insideGlass
+    // Eliminate straight-ARGB `Color(0x0D0E1E32) <-> Colors.white` 50%-gray focus flash:
+    // hold the resting recessed well tint in an outer DecoratedBox and animate ONLY a pure-white
+    // alpha overlay with constant RGB channels + non-null 0-alpha resting shadow!
+    final Color restingWellColor = widget.insideGlass
         ? (t.isDark
-            ? Colors.white.withValues(alpha: _focused ? 0.115 : 0.075)
-            : (_focused
-                ? Colors.white.withValues(alpha: 0.92)
-                : (isSolid ? const Color(0xFFF3F6FA) : const Color(0x0D0E1E32))))
+            ? Colors.white.withValues(alpha: 0.075)
+            : (isSolid ? const Color(0xFFF3F6FA) : const Color(0x0D0E1E32)))
         : (t.isDark
             ? (isSolid ? t.cardSolid : t.cardSolid.withValues(alpha: 0.84))
-            : Colors.white.withValues(alpha: _focused ? 0.96 : (isSolid ? 1.0 : 0.88)));
-    final fillColor = widget.enabled
-        ? baseFillColor
-        : baseFillColor.withValues(alpha: baseFillColor.a * 0.65);
+            : Colors.white.withValues(alpha: isSolid ? 1.0 : 0.88));
+    final double focusOverlayAlpha = widget.insideGlass
+        ? (t.isDark ? (_focused ? 0.042 : 0.0) : (_focused ? 0.90 : 0.0))
+        : (t.isDark ? (_focused ? 0.03 : 0.0) : (_focused && !isSolid ? 0.10 : 0.0));
+    final effectiveRestingColor = widget.enabled
+        ? restingWellColor
+        : restingWellColor.withValues(alpha: restingWellColor.a * 0.65);
+    final focusOverlayColor = Colors.white.withValues(
+      alpha: widget.enabled ? focusOverlayAlpha : focusOverlayAlpha * 0.65,
+    );
     final borderColor = widget.hasError
         ? t.err
         : (_focused
@@ -6878,42 +6983,48 @@ class _GrassBagTextFieldState extends State<GrassBagTextField> {
         );
 
     final highContrast = MediaQuery.highContrastOf(context);
-    // Clean recessed well with whisper hairline at rest + crisp focus/error ring (never invisible white-on-white in Light sheets!)
     final restingBorderColor = highContrast
         ? t.sepStrong
         : (isSolid
             ? (t.isDark ? Colors.white.withValues(alpha: 0.16) : t.sepStrong)
             : (t.isDark ? Colors.white.withValues(alpha: 0.08) : const Color(0x140E1E32)));
-    return AnimatedContainer(
-      duration: GrassBagMotion.duration(context, const Duration(milliseconds: 160)),
-      curve: Curves.easeOutCubic,
+    final shadowSeed = widget.hasError ? t.err : t.primary;
+    final targetShadowAlpha = _focused
+        ? (isSolid ? 0.18 : (t.isDark ? 0.24 : 0.15))
+        : 0.0;
+    final fieldShape = RoundedSuperellipseBorder(
+      borderRadius: BorderRadius.circular(widget.borderRadius),
+    );
+    return DecoratedBox(
       decoration: ShapeDecoration(
-        color: fillColor,
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(widget.borderRadius),
-        ),
-        shadows: _focused
-            ? [
-                BoxShadow(
-                  color: (widget.hasError ? t.err : t.primary)
-                      .withValues(alpha: isSolid ? 0.18 : (t.isDark ? 0.24 : 0.15)),
-                  blurRadius: isSolid ? 6 : 10,
-                  spreadRadius: 0.5,
-                  blurStyle: BlurStyle.outer,
-                ),
-              ]
-            : null,
+        color: effectiveRestingColor,
+        shape: fieldShape,
       ),
-      foregroundDecoration: ShapeDecoration(
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(widget.borderRadius),
-          side: BorderSide(
-            color: (_focused || widget.hasError) ? borderColor : restingBorderColor,
-            width: (_focused || widget.hasError) ? 1.25 : (highContrast ? 1.1 : 0.65),
+      child: AnimatedContainer(
+        duration: GrassBagMotion.duration(context, const Duration(milliseconds: 160)),
+        curve: Curves.easeOutCubic,
+        decoration: ShapeDecoration(
+          color: focusOverlayColor,
+          shape: fieldShape,
+          shadows: [
+            BoxShadow(
+              color: shadowSeed.withValues(alpha: targetShadowAlpha),
+              blurRadius: isSolid ? 6 : 10,
+              spreadRadius: 0.5,
+              blurStyle: BlurStyle.outer,
+            ),
+          ],
+        ),
+        foregroundDecoration: ShapeDecoration(
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(widget.borderRadius),
+            side: BorderSide(
+              color: (_focused || widget.hasError) ? borderColor : restingBorderColor,
+              width: (_focused || widget.hasError) ? 1.25 : (highContrast ? 1.1 : 0.65),
+            ),
           ),
         ),
-      ),
-      child: CupertinoTextField(
+        child: CupertinoTextField(
         controller: widget.controller,
         focusNode: _effectiveFocus,
         placeholder: widget.placeholder,
@@ -6947,6 +7058,7 @@ class _GrassBagTextFieldState extends State<GrassBagTextField> {
           color: t.text3,
         ),
         decoration: const BoxDecoration(color: Colors.transparent),
+      ),
       ),
     );
   }
@@ -7333,6 +7445,7 @@ class GrassBagFilterChip extends StatelessWidget {
                 style: TextStyle(
                   fontSize: fontSize,
                   fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                   color: fg,
                 ),
                 child: Text(
@@ -7342,13 +7455,15 @@ class GrassBagFilterChip extends StatelessWidget {
                 ),
               ),
             ),
-            if (showDot && !selected) ...[
+            if (showDot) ...[
               const SizedBox(width: 5),
-              Container(
+              AnimatedContainer(
+                duration: animDur,
+                curve: Curves.easeOutCubic,
                 width: 6,
                 height: 6,
                 decoration: BoxDecoration(
-                  color: dotColor ?? t.warn,
+                  color: selected ? t.onPrimary.withValues(alpha: 0.92) : (dotColor ?? t.warn),
                   shape: BoxShape.circle,
                 ),
               ),
@@ -7358,40 +7473,46 @@ class GrassBagFilterChip extends StatelessWidget {
       ),
     );
     final highContrast = MediaQuery.highContrastOf(context);
-    final pillFill = selected
-        ? t.primary
-        : (t.isDark
-            ? Colors.white.withValues(alpha: isSolid ? 0.095 : 0.082)
-            : (isSolid ? const Color(0x11162E42) : const Color(0x0F122436)));
-    Widget pillBody = AnimatedContainer(
-      duration: animDur,
-      curve: Curves.easeOutCubic,
-      decoration: ShapeDecoration(
-        color: pillFill,
-        shape: StadiumBorder(
-          side: (isSolid || highContrast)
-              ? BorderSide(
-                  color: selected ? t.primary : (highContrast ? t.sepStrong : t.sep),
-                  width: highContrast ? 1.1 : 0.65,
-                )
-              : BorderSide.none,
+    final unselectedFill = t.isDark
+        ? Colors.white.withValues(alpha: isSolid ? 0.095 : 0.082)
+        : (isSolid ? const Color(0x11162E42) : const Color(0x0F122436));
+    // Keep CustomPaint permanently mounted (toggling only `foregroundPainter`) AND layer
+    // the active `t.primary` fill with constant RGB over the resting well so toggling
+    // `selected` NEVER unmounts `_AnimatedContainerState` or lerps through gray!
+    final pillBody = CustomPaint(
+      foregroundPainter: (!isSolid && !highContrast && !selected)
+          ? GrassBagFresnelRimPainter(
+              isDark: t.isDark,
+              isPill: true,
+              innerWell: true,
+              frosted: ambientTier == GrassBagGlassTier.frosted,
+              accent: t.primaryHi,
+              paintTopSheen: false,
+            )
+          : null,
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: unselectedFill,
+          shape: const StadiumBorder(),
+        ),
+        child: AnimatedContainer(
+          duration: animDur,
+          curve: Curves.easeOutCubic,
+          decoration: ShapeDecoration(
+            color: t.primary.withValues(alpha: selected ? 1.0 : 0.0),
+            shape: StadiumBorder(
+              side: (isSolid || highContrast)
+                  ? BorderSide(
+                      color: selected ? t.primary : (highContrast ? t.sepStrong : t.sep),
+                      width: highContrast ? 1.1 : 0.65,
+                    )
+                  : BorderSide.none,
+            ),
+          ),
+          child: chipContent,
         ),
       ),
-      child: chipContent,
     );
-    if (!isSolid && !highContrast && !selected) {
-      pillBody = CustomPaint(
-        foregroundPainter: GrassBagFresnelRimPainter(
-          isDark: t.isDark,
-          isPill: true,
-          innerWell: true,
-          frosted: ambientTier == GrassBagGlassTier.frosted,
-          accent: t.primaryHi,
-          paintTopSheen: false,
-        ),
-        child: pillBody,
-      );
-    }
     return GrassBagSpringTap(
       onTap: onTap,
       pressedScale: 0.94,
@@ -7530,18 +7651,19 @@ class _GrassBagSpringBloomCurve extends Curve {
   const _GrassBagSpringBloomCurve();
 
   static final SpringSimulation _sim = SpringSimulation(
-    const SpringDescription(mass: 1.0, stiffness: 330.0, damping: 24.5),
+    const SpringDescription(mass: 1.0, stiffness: 330.0, damping: 26.5),
     0.0,
     1.0,
     0.0,
   );
+  static final double _endScale = _sim.x(0.48);
 
   @override
   double transformInternal(double t) {
     if (t <= 0.0) return 0.0;
     if (t >= 1.0) return 1.0;
-    // Scale simulation time to ~420ms so overshoot peeks gently (~1.035) and settles smoothly.
-    return _sim.x(t * 0.42);
+    // Normalized to exact 1.0 at t=1.0 so menu scale/anchor NEVER snaps at completion!
+    return _endScale > 0.0 ? (_sim.x(t * 0.48) / _endScale) : t;
   }
 }
 
@@ -8176,25 +8298,25 @@ class _GrassBagGlassContextMenuViewState
       reverseDuration: widget.reduceMotion
           ? const Duration(milliseconds: 70)
           : const Duration(milliseconds: 175),
-    )..addListener(_refreshLiveTargetRect);
+    );
     _rowTopSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 180)),
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 170)),
       initialValue: 0.0,
     );
     _rowHeightSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 180)),
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 170)),
       initialValue: 42.0,
     );
     _quickLeftSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 180)),
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 170)),
       initialValue: 0.0,
     );
     _quickWidthSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 180)),
+      spring: GlassSpring.smooth(duration: const Duration(milliseconds: 170)),
       initialValue: 64.0,
     );
     _scrimCurve = CurvedAnimation(
@@ -9314,7 +9436,7 @@ class _GrassBagContextMenuRowState extends State<_GrassBagContextMenuRow> {
                 : (item.accentColor ?? t.text.withValues(alpha: 0.86))));
     final staticSelectedBg = item.selected && !widget.activeHover
         ? accent.withValues(alpha: t.isDark ? 0.14 : 0.085)
-        : Colors.transparent;
+        : accent.withValues(alpha: 0.0);
 
     return Semantics(
       button: true,
@@ -9360,7 +9482,7 @@ class _GrassBagContextMenuRowState extends State<_GrassBagContextMenuRow> {
                   side: BorderSide(
                     color: item.selected && !widget.activeHover
                         ? accent.withValues(alpha: t.isDark ? 0.28 : 0.20)
-                        : Colors.transparent,
+                        : accent.withValues(alpha: 0.0),
                     width: 0.6,
                   ),
                 ),
@@ -10349,7 +10471,15 @@ class _GrassBagDirectionalTabSwitcherState
         fit: StackFit.passthrough,
         clipBehavior: Clip.none,
         children: [
-          ...previousChildren,
+          // Size strictly to `currentChild` on frame 1 so switching from a tall tab to a
+          // short tab NEVER holds a stale 3600px scroll extent for 140ms before collapsing!
+          for (final prev in previousChildren)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: prev,
+            ),
           if (currentChild != null) currentChild,
         ],
       ),
@@ -10388,10 +10518,12 @@ class _DirectionalSlideFadeTransitionState
   late CurvedAnimation _slideCurve;
 
   void _init() {
+    // Smooth overlapping crossfade (outgoing 0.0..0.72, incoming 0.0..1.0) so switching
+    // card panes NEVER dips combined opacity to 0.0 (zero bare-canvas flash at t=0.45)!
     _fadeCurve = CurvedAnimation(
       parent: widget.animation,
-      curve: GrassBagMotion.nonOverlappingInCurve,
-      reverseCurve: GrassBagMotion.nonOverlappingOutCurve,
+      curve: Curves.easeOutCubic,
+      reverseCurve: const Interval(0.28, 1.0, curve: Curves.easeIn),
     );
     _slideCurve = CurvedAnimation(
       parent: widget.animation,
@@ -10425,28 +10557,31 @@ class _DirectionalSlideFadeTransitionState
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
+    return GrassBagMaterializeScope(
       animation: widget.animation,
-      child: widget.child,
-      builder: (context, child) {
-        final fade = _fadeCurve.value.clamp(0.0, 1.0);
-        final dir = widget.reduceMotion ? 0 : widget.directionNotifier.value;
-        if (dir == 0) {
-          return GrassBagControlledOpacity(opacity: fade, child: child!);
-        }
-        // Read live direction + animation.status on EVERY tick so rapid 0->1->0
-        // tab reversals slide outgoing tabs cleanly in the latest direction!
-        final isOutgoing = widget.animation.status == AnimationStatus.reverse;
-        final dx = (dir >= 0 ? 0.03 : -0.03) * (isOutgoing ? -1.0 : 1.0);
-        final offsetX = dx * (1.0 - _slideCurve.value);
-        return GrassBagControlledOpacity(
-          opacity: fade,
-          child: FractionalTranslation(
-            translation: Offset(offsetX, 0),
-            child: child,
-          ),
-        );
-      },
+      child: AnimatedBuilder(
+        animation: widget.animation,
+        child: widget.child,
+        builder: (context, child) {
+          final fade = _fadeCurve.value.clamp(0.0, 1.0);
+          final dir = widget.reduceMotion ? 0 : widget.directionNotifier.value;
+          if (dir == 0) {
+            return GrassBagControlledOpacity(opacity: fade, child: child!);
+          }
+          // Read live direction + animation.status on EVERY tick so rapid 0->1->0
+          // tab reversals slide outgoing tabs cleanly in the latest direction!
+          final isOutgoing = widget.animation.status == AnimationStatus.reverse;
+          final dx = (dir >= 0 ? 0.024 : -0.024) * (isOutgoing ? -1.0 : 1.0);
+          final offsetX = dx * (1.0 - _slideCurve.value);
+          return GrassBagControlledOpacity(
+            opacity: fade,
+            child: FractionalTranslation(
+              translation: Offset(offsetX, 0),
+              child: child,
+            ),
+          );
+        },
+      ),
     );
   }
 }
@@ -10751,14 +10886,19 @@ class _GrassBagShimmerTextState extends State<GrassBagShimmerText>
       return _shimmerTp!;
     }
     final phase = stepBucket / 48.0;
-    final slide = -0.6 + phase * 2.2;
+    // Fixed 240px world-space sweep band so changing text length or sibling elapsed-clock
+    // width NEVER jumps the shimmer highlight band horizontally mid-sweep!
+    const bandPeriodPx = 240.0;
+    const bandHalfW = 72.0;
+    final centerPx = -bandHalfW + phase * (bandPeriodPx + bandHalfW * 2.0);
+    final shaderRect = Rect.fromLTWH(centerPx - bandHalfW, 0, bandHalfW * 2.0, math.max(16.0, rect.height));
     final fgPaint = Paint()
       ..shader = LinearGradient(
-        begin: Alignment(slide - 0.55, 0),
-        end: Alignment(slide + 0.55, 0),
+        begin: Alignment.centerLeft,
+        end: Alignment.centerRight,
         colors: [baseColor, hiColor, baseColor],
         stops: const [0.0, 0.5, 1.0],
-      ).createShader(rect);
+      ).createShader(shaderRect);
     final shaderStyle = TextStyle(
       inherit: style.inherit,
       fontSize: style.fontSize,
@@ -10802,7 +10942,9 @@ class _GrassBagShimmerTextPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    final stepBucket = (animation.value * 48.0).floor().clamp(0, 48);
+    // Monotonic wall-clock bucket so mounted/updated shimmer rows share continuous phase!
+    final wallPhase = (DateTime.now().millisecondsSinceEpoch % 1750) / 1750.0;
+    final stepBucket = (wallPhase * 48.0).floor().clamp(0, 48);
     final tp = resolvePainter(rect, stepBucket);
     tp.paint(canvas, Offset.zero);
   }
@@ -11125,12 +11267,9 @@ class _GrassBagSmoothDisclosureState extends State<GrassBagSmoothDisclosure>
     if (!_mountedChild && !widget.expanded && _ctrl.value <= 0.001) {
       return const SizedBox.shrink();
     }
-    Widget content = KeyedSubtree(
-      key: _contentKey,
-      child: (!widget.expanded && _isEmptyShrink(widget.child) && _cachedChild != null)
-          ? _cachedChild!
-          : widget.child,
-    );
+    Widget content = (!widget.expanded && _isEmptyShrink(widget.child) && _cachedChild != null)
+        ? _cachedChild!
+        : widget.child;
     if (widget.useMaterialize) {
       content = GrassBagMaterializeTransition(
         animation: _ctrl,
@@ -11150,19 +11289,22 @@ class _GrassBagSmoothDisclosureState extends State<GrassBagSmoothDisclosure>
             GrassBagControlledOpacity(opacity: _fadeCurve.value, child: child),
       );
     }
-    // Relax `SizeTransition` (`ClipRect`) when fully expanded at rest so outer Liquid Glass
-    // shadows are never sheared, while `_contentKey` reparents the live child Element in O(1)
-    // so active `TextField` / `FocusNode` IME keyboard focus is NEVER dropped!
+    // Place `_contentKey` OUTSIDE `GrassBagMaterializeTransition` / `AnimatedBuilder` so
+    // relaxing `SizeTransition` (`ClipRect`) at rest NEVER unmounts/recreates transition state!
+    final keyedContent = KeyedSubtree(
+      key: _contentKey,
+      child: content,
+    );
     final fullyExpandedAtRest =
         widget.expanded && !_ctrl.isAnimating && _ctrl.value >= 0.999;
     if (fullyExpandedAtRest) {
-      return content;
+      return keyedContent;
     }
     return SizeTransition(
       axis: widget.axis,
       axisAlignment: widget.axisAlignment,
       sizeFactor: _ctrl,
-      child: content,
+      child: keyedContent,
     );
   }
 }

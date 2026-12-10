@@ -701,6 +701,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
                       : (widget.hostName ?? state.activeHost.name),
                   tier: state.glassTier,
                   floating: false,
+                  minTrailingSlots: 3,
                   onBack: () => Navigator.of(context).pop(),
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,

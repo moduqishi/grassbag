@@ -64,7 +64,11 @@ object SafetyGate {
     private val activeTurnsBySession = ConcurrentHashMap<String, Long>()
     private val activeSessionIds = ConcurrentHashMap<String, Long>()
     private val sessionTurnGrants = ConcurrentHashMap<String, Long>()
+    private val turnToSessionMap = ConcurrentHashMap<String, String>()
+    private val stoppedTurnKeys = CopyOnWriteArraySet<String>()
     private val emergencyStopped = AtomicBoolean(false)
+    @Volatile
+    private var emergencyStoppedAtMs: Long = 0L
     private val paused = AtomicBoolean(false)
     private val confirmHighRisk = AtomicBoolean(true)
     private val autoReturnOnComplete = AtomicBoolean(true)
@@ -298,13 +302,43 @@ object SafetyGate {
     fun beginTurn(turnId: String?, sessionId: String? = null) {
         synchronized(turnPolicyLock) {
             val now = System.currentTimeMillis()
-            val key = sessionKey(sessionId, turnId)
-            activeTurnsBySession[key] = now
             val cleanSid = sessionId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+            val cleanTid = turnId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+            val key = sessionKey(cleanSid, cleanTid)
+            activeTurnsBySession[key] = now
             if (cleanSid != null) {
                 activeSessionIds[cleanSid] = now
+                if (cleanTid != null) {
+                    turnToSessionMap[cleanTid] = cleanSid
+                }
+            } else if (cleanTid != null) {
+                turnToSessionMap.putIfAbsent(cleanTid, "__anon__")
             }
         }
+    }
+
+    /**
+     * Automatically clears a prior Emergency Stop latch when the user explicitly initiates
+     * a brand-new conversation turn so hitting 急停 on one task never bricks future phone control!
+     */
+    fun onNewUserTurnStarted(sessionId: String? = null, turnId: String? = null): Boolean {
+        val cleanTid = turnId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+        if (cleanTid != null && stoppedTurnKeys.contains(cleanTid)) {
+            return false
+        }
+        val wasStopped = emergencyStopped.getAndSet(false)
+        if (wasStopped) {
+            stoppedTurnKeys.clear()
+            emergencyStoppedAtMs = 0L
+            record("emergency_stop_auto_reset", sessionId ?: cleanTid ?: "new_turn", true, "new_user_turn_started")
+        }
+        return wasStopped
+    }
+
+    fun isEmergencyStoppedForCall(turnId: String? = null): Boolean {
+        if (emergencyStopped.get()) return true
+        val cleanTid = turnId?.trim()?.takeIf { it.isNotEmpty() && it != "null" }
+        return cleanTid != null && stoppedTurnKeys.contains(cleanTid)
     }
 
     fun grantTurnAllow(sessionId: String?, turnId: String? = null) {
@@ -343,10 +377,26 @@ object SafetyGate {
                     anyRemoved = (activeTurnsBySession.remove(key) != null) || anyRemoved
                     anyRemoved = (activeSessionIds.remove(key) != null) || anyRemoved
                     anyRemoved = (sessionTurnGrants.remove(key) != null) || anyRemoved
+                    val matchedTurns = turnToSessionMap.entries
+                        .filter { it.value == key || it.value == "__anon__" }
+                        .map { it.key }
+                    for (mt in matchedTurns) {
+                        turnToSessionMap.remove(mt)
+                        anyRemoved = (activeTurnsBySession.remove(mt) != null) || anyRemoved
+                        anyRemoved = (sessionTurnGrants.remove(mt) != null) || anyRemoved
+                    }
+                    anyRemoved = (activeTurnsBySession.remove("default") != null) || anyRemoved
                 }
                 if (tKey != null && tKey != key) {
+                    turnToSessionMap.remove(tKey)
                     anyRemoved = (activeTurnsBySession.remove(tKey) != null) || anyRemoved
                     anyRemoved = (sessionTurnGrants.remove(tKey) != null) || anyRemoved
+                }
+                if (activeSessionIds.isEmpty() && activeTurnsBySession.isNotEmpty()) {
+                    activeTurnsBySession.clear()
+                    sessionTurnGrants.clear()
+                    turnToSessionMap.clear()
+                    anyRemoved = true
                 }
                 anyRemoved
             } else {
@@ -354,6 +404,7 @@ object SafetyGate {
                 activeTurnsBySession.clear()
                 activeSessionIds.clear()
                 sessionTurnGrants.clear()
+                turnToSessionMap.clear()
                 hadAny
             }
             pruneExpiredTurns()
@@ -371,6 +422,8 @@ object SafetyGate {
         }
         return removed
     }
+
+    fun endAllTurns(): Boolean = endTurn(null, null)
 
     fun isNonSuccessTurnEndReason(reason: String?): Boolean {
         if (emergencyStopped.get()) return true
@@ -403,13 +456,17 @@ object SafetyGate {
 
     fun triggerEmergencyStop(): List<String> {
         emergencyStopped.set(true)
+        emergencyStoppedAtMs = System.currentTimeMillis()
         setPaused(false)
         val affectedSessionIds = synchronized(turnPolicyLock) {
             pruneExpiredTurns()
+            stoppedTurnKeys.addAll(activeTurnsBySession.keys)
+            stoppedTurnKeys.addAll(turnToSessionMap.keys)
             val captured = activeSessionIds.keys.toList().sorted()
             activeTurnsBySession.clear()
             activeSessionIds.clear()
             sessionTurnGrants.clear()
+            turnToSessionMap.clear()
             allowTurnSetAtMs = 0L
             policy.compareAndSet(PolicyTier.ALLOW_TURN, PolicyTier.ASK)
             captured
@@ -423,7 +480,30 @@ object SafetyGate {
 
     fun resetEmergencyStop() {
         emergencyStopped.set(false)
-        paused.set(false)
+        emergencyStoppedAtMs = 0L
+        stoppedTurnKeys.clear()
+        setPaused(false)
+        record("emergency_stop_reset", "all", true, "user_reset_stop")
+    }
+
+    /**
+     * Redacts OTP/verification codes and drops notifications from hard-denied financial apps
+     * BEFORE any notification text enters memory buffers or reaches an LLM.
+     */
+    fun sanitizeNotificationText(pkg: String?, rawText: String?): String? {
+        if (pkg.isNullOrBlank() || isPackageBlocked(pkg)) return null
+        val text = rawText?.trim().orEmpty()
+        if (text.isEmpty()) return ""
+        val hasOtpContext = secretInputKeywords.any { text.contains(it, ignoreCase = true) } ||
+            shortSecretTokenRe.containsMatchIn(text) ||
+            text.contains("verification", ignoreCase = true) ||
+            text.contains("动态码") ||
+            text.contains("校验码")
+        return if (hasOtpContext) {
+            text.replace(Regex("""\b\d{4,8}\b"""), "[REDACTED_CODE]")
+        } else {
+            text
+        }
     }
 
     fun isEmergencyStopped(): Boolean = emergencyStopped.get()

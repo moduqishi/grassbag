@@ -1149,6 +1149,14 @@ class GrassBagNativeBridge {
     return (await _safeInvoke<bool>('safety.returnToApp')) == true;
   }
 
+  Future<bool> notifyPhoneTurnStart({String? sessionId}) async {
+    if (!isAndroidNative) return false;
+    return (await _safeInvoke<bool>('safety.notifyTurnStart', {
+          if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
+        })) ==
+        true;
+  }
+
   Future<bool> notifyPhoneTurnDone({
     String? sessionId,
     String reason = 'completed',
@@ -1161,6 +1169,10 @@ class GrassBagNativeBridge {
         })) ==
         true;
   }
+
+  Future<Map<String, dynamic>> ensureAccessibilityAutoHeal() => _safeInvokeMap(
+        'permissions.ensureAccessibilityAutoHeal',
+      );
 
   Future<List<String>> triggerEmergencyStop() async {
     final res = await _safeInvoke<Object?>('safety.emergencyStop');

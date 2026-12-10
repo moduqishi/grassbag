@@ -11,6 +11,7 @@ import 'package:xterm/xterm.dart';
 
 import '../data/grassbag_storage.dart';
 import '../services/app_update_service.dart';
+import '../services/models_dev_service.dart';
 import '../services/native_bridge.dart';
 import '../theme/grassbag_glass.dart' show GrassBagGlassConfig, GrassBagHaptics;
 import '../theme/grassbag_theme.dart';
@@ -1107,6 +1108,7 @@ class GrassBagAppState {
     this.activePermissionId = 'workspace-write',
     this.permissionTiers = kPermissionTiers,
     this.planMode = false,
+    this.teamMode = false,
     this.activeModelProvider = '',
     this.activeModelId = '',
     this.modelName = '未连接模型',
@@ -1302,6 +1304,7 @@ class GrassBagAppState {
   final String activePermissionId;
   final List<PermissionTier> permissionTiers;
   final bool planMode;
+  final bool teamMode;
   final String activeModelProvider;
   final String activeModelId;
   final String modelName;
@@ -1537,7 +1540,7 @@ class GrassBagAppState {
 
   /// Computes `< currentIndex / totalCount >` sibling branch variants for [turnIndex] (`0`-based)
   /// across the active session's branch tree so edited/regenerated/forked turns can switch inline!
-  ({int currentIndex, int totalCount, List<String> siblingIds})? branchSiblingsForTurn(
+  BranchSiblingInfo? branchSiblingsForTurn(
     int turnIndex,
   ) {
     final activeSid = activeSessionId;
@@ -1612,10 +1615,10 @@ class GrassBagAppState {
     final siblingIds = [for (final h in orderedHeads) headToTargetSid[h]!];
     final curIdx = orderedHeads.indexOf(activeHead);
     if (curIdx < 0) return null;
-    return (
+    return BranchSiblingInfo(
       currentIndex: curIdx + 1,
       totalCount: siblingIds.length,
-      siblingIds: siblingIds,
+      siblingIds: List<String>.unmodifiable(siblingIds),
     );
   }
 
@@ -2056,6 +2059,7 @@ class GrassBagAppState {
     String? activePermissionId,
     List<PermissionTier>? permissionTiers,
     bool? planMode,
+    bool? teamMode,
     String? activeModelProvider,
     String? activeModelId,
     String? modelName,
@@ -2281,6 +2285,7 @@ class GrassBagAppState {
       activePermissionId: activePermissionId ?? this.activePermissionId,
       permissionTiers: permissionTiers ?? this.permissionTiers,
       planMode: planMode ?? this.planMode,
+      teamMode: teamMode ?? this.teamMode,
       activeModelProvider: activeModelProvider ?? this.activeModelProvider,
       activeModelId: activeModelId ?? this.activeModelId,
       modelName: modelName ?? this.modelName,
@@ -5664,7 +5669,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           unawaited(refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true));
         } else if (evt.type == 'accessibility_state') {
           final connected = evt.data['connected'];
-          if (connected is! bool || connected != state.nativePermissions.accessibilityEnabled) {
+          if (connected == false && state.adbPrivilege.privilegeReady) {
+            // Debounce transient 220ms `Settings.Secure` re-toggle during automatic Accessibility
+            // self-heal so PermissionsCenterPage never flashes a false disconnected warning!
+            Future<void>.delayed(const Duration(milliseconds: 380), () {
+              if (!mounted) return;
+              unawaited(refreshPermissionsOnly());
+            });
+          } else if (connected is! bool || connected != state.nativePermissions.accessibilityEnabled) {
             unawaited(refreshPermissionsOnly());
           }
         } else if (evt.type == 'adb_privilege_state') {
@@ -5839,7 +5851,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           );
           _cancelSpecificLocalSessions(targetSids, announce: false);
           unawaited(refreshNativeStatus(skipAutoConnect: true));
-          showToast('已急停手机操控并终止对应操控任务', tone: ToastTone.warn);
+          showToast('已急停手机操控（发送新消息或点击恢复即可重新启用）', tone: ToastTone.warn);
+        } else if (evt.type == 'phone_emergency_stop_cleared') {
+          if (state.emergencyStopped) {
+            state = state.copyWith(emergencyStopped: false);
+          }
+        } else if (evt.type == 'quick_ask_requested') {
+          startNewChat();
         } else if (evt.type == 'notification.opened') {
           unawaited(handleNotificationOpened(evt.data));
         } else if (evt.type == 'notification.action') {
@@ -6630,6 +6648,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final native = GrassBagNativeBridge.instance;
     if (native.isAndroidNative) {
       _syncAndroidKeepalive(force: true);
+      // Auto-heal Accessibility if OEM ROM killed/unbound it while backgrounded and ADB/Shizuku is authorized!
+      unawaited(native.ensureAccessibilityAutoHeal());
       // refreshNativeStatus already fetches runtime + permissions + safety in a single parallel batch!
       unawaited(refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true));
     }
@@ -9551,6 +9571,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             (txt.isEmpty ? 0 : txt.split('\n').length);
         final totalLines = (fileObj['totalLines'] as num?)?.toInt();
         final fileBytes = (fileObj['bytes'] as num?)?.toInt();
+        final mtimeMs = fileObj['mtimeMs'] as num?;
         final binary = fileObj['binary'] == true;
         return {
           'text': txt,
@@ -9558,6 +9579,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           'lines': lines,
           if (totalLines != null) 'totalLines': totalLines,
           if (fileBytes != null) 'bytes': fileBytes,
+          if (mtimeMs != null) 'mtimeMs': mtimeMs,
           'binary': binary,
           'offset': offset,
         };
@@ -12085,6 +12107,373 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     showToast(enabled ? '已开启计划模式' : '已关闭计划模式', tone: ToastTone.info);
     return true;
+  }
+
+  Future<bool> setTeamMode(bool enabled) async {
+    final client = _liveClient;
+    final prev = state.teamMode;
+    state = state.copyWith(teamMode: enabled);
+    final sid = state.activeSessionId;
+    if (client != null && sid != null && !sid.startsWith('pending-session-')) {
+      try {
+        await client.setTeamMode(sid, enabled);
+        if (!_isStillLive(client)) return false;
+      } catch (e) {
+        if (!_isStillLive(client)) return false;
+        state = state.copyWith(teamMode: prev);
+        showError('切换 Agent Team 协作模式失败', error: e);
+        return false;
+      }
+    }
+    showToast(
+      enabled ? '已开启 Agent Team 并行协作模式' : '已关闭 Agent Team 协作模式',
+      tone: ToastTone.info,
+    );
+    return true;
+  }
+
+  Future<bool> moveSessionToWorkspace(String sessionId, WorkspaceItem targetWorkspace) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('尚未连接主机，无法移动对话所属工作区', tone: ToastTone.warn);
+      return false;
+    }
+    final wsId = targetWorkspace.id.isNotEmpty ? targetWorkspace.id : targetWorkspace.path;
+    try {
+      await client.attachSessionToWorkspace(wsId, sessionId);
+      if (!_isStillLive(client)) return false;
+      state = state.copyWith(
+        sessions: [
+          for (final s in state.sessions)
+            if (s.id == sessionId)
+              s.copyWith(
+                workspaceId: targetWorkspace.id,
+                workspaceName: targetWorkspace.name,
+                cwd: targetWorkspace.path.isNotEmpty ? targetWorkspace.path : s.cwd,
+              )
+            else
+              s,
+        ],
+      );
+      showToast('已移入工作区「${targetWorkspace.name}」', tone: ToastTone.ok);
+      return true;
+    } catch (e) {
+      showError('移动对话工作区失败', error: e);
+      return false;
+    }
+  }
+
+  // ---------------- Pocket IDE: Atomic File Write, Mutations, Git, Checkpoints & Ports ----------------
+  Future<({bool ok, num? mtimeMs, String? error})> writeWorkspaceFileContent(
+    String filePath,
+    String content, {
+    num? expectedMtimeMs,
+  }) async {
+    final client = _liveClient;
+    if (client == null) {
+      return (ok: false, mtimeMs: null, error: '尚未连接到 DSH 主机');
+    }
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) {
+      return (ok: false, mtimeMs: null, error: '未选择工作区');
+    }
+    try {
+      final resp = await client.writeWorkspaceFile(
+        scope.scopeId,
+        path: filePath,
+        content: content,
+        expectedMtimeMs: expectedMtimeMs,
+        sessionId: scope.sessionId,
+      );
+      unawaited(refreshWorkspaceDiffs(silent: true));
+      return (ok: true, mtimeMs: resp['mtimeMs'] as num?, error: null);
+    } catch (e) {
+      final msg = formatReadableError(e);
+      showToast('保存文件失败：$msg', tone: ToastTone.error);
+      return (ok: false, mtimeMs: null, error: msg);
+    }
+  }
+
+  Future<bool> mutateWorkspaceFile({
+    required String action,
+    required String path,
+    String? newPath,
+    String? content,
+    bool overwrite = false,
+  }) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('尚未连接到 DSH 主机', tone: ToastTone.warn);
+      return false;
+    }
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) {
+      showToast('当前未挂载工作区目录', tone: ToastTone.warn);
+      return false;
+    }
+    try {
+      await client.mutateWorkspaceFile(
+        scope.scopeId,
+        action: action,
+        path: path,
+        newPath: newPath,
+        content: content,
+        overwrite: overwrite,
+        sessionId: scope.sessionId,
+      );
+      unawaited(
+        loadWorkspaceDirectory(
+          path: state.workspaceCurrentPath.isEmpty ? '.' : state.workspaceCurrentPath,
+          silent: true,
+        ),
+      );
+      unawaited(refreshWorkspaceDiffs(silent: true));
+      return true;
+    } catch (e) {
+      showError('文件操作失败', error: e);
+      return false;
+    }
+  }
+
+  Future<Map<String, dynamic>> getWorkspaceGitStatus() async {
+    final client = _liveClient;
+    if (client == null) return const {'isRepo': false};
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return const {'isRepo': false};
+    try {
+      final resp = await client.getWorkspaceGitStatus(scope.scopeId, sessionId: scope.sessionId);
+      final st = resp['status'];
+      return st is Map<String, dynamic>
+          ? st
+          : (st is Map ? Map<String, dynamic>.from(st) : const {'isRepo': false});
+    } catch (_) {
+      return const {'isRepo': false};
+    }
+  }
+
+  Future<bool> stageWorkspaceGit({List<String>? paths, bool all = false}) async {
+    final client = _liveClient;
+    if (client == null) return false;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return false;
+    try {
+      await client.stageWorkspaceGit(
+        scope.scopeId,
+        paths: paths,
+        all: all,
+        sessionId: scope.sessionId,
+      );
+      await refreshWorkspaceDiffs(silent: true);
+      return true;
+    } catch (e) {
+      showError('Git 暂存失败', error: e);
+      return false;
+    }
+  }
+
+  Future<bool> unstageWorkspaceGit({List<String>? paths, bool all = false}) async {
+    final client = _liveClient;
+    if (client == null) return false;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return false;
+    try {
+      await client.unstageWorkspaceGit(
+        scope.scopeId,
+        paths: paths,
+        all: all,
+        sessionId: scope.sessionId,
+      );
+      await refreshWorkspaceDiffs(silent: true);
+      return true;
+    } catch (e) {
+      showError('取消暂存失败', error: e);
+      return false;
+    }
+  }
+
+  Future<bool> discardWorkspaceGit(List<String> paths) async {
+    final client = _liveClient;
+    if (client == null || paths.isEmpty) return false;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return false;
+    try {
+      await client.discardWorkspaceGit(
+        scope.scopeId,
+        paths: paths,
+        sessionId: scope.sessionId,
+      );
+      await refreshWorkspaceDiffs(silent: true);
+      unawaited(
+        loadWorkspaceDirectory(
+          path: state.workspaceCurrentPath.isEmpty ? '.' : state.workspaceCurrentPath,
+          silent: true,
+        ),
+      );
+      showToast('已丢弃 ${paths.length} 个文件的未提交改动', tone: ToastTone.ok);
+      return true;
+    } catch (e) {
+      showError('丢弃改动失败', error: e);
+      return false;
+    }
+  }
+
+  Future<bool> commitWorkspaceGit(String message, {bool stageAll = false}) async {
+    final client = _liveClient;
+    if (client == null) return false;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return false;
+    try {
+      final resp = await client.commitWorkspaceGit(
+        scope.scopeId,
+        message: message,
+        stageAll: stageAll,
+        sessionId: scope.sessionId,
+      );
+      await refreshWorkspaceDiffs(silent: true);
+      final sha = resp['sha']?.toString() ?? '';
+      showToast(sha.isNotEmpty ? '已提交 Commit ($sha)' : '已成功创建 Git 提交', tone: ToastTone.ok);
+      return true;
+    } catch (e) {
+      showError('Git 提交失败', error: e);
+      return false;
+    }
+  }
+
+  Future<bool> pushWorkspaceGit() async {
+    final client = _liveClient;
+    if (client == null) return false;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return false;
+    try {
+      await client.pushWorkspaceGit(scope.scopeId, sessionId: scope.sessionId);
+      showToast('已推送到远程仓库', tone: ToastTone.ok);
+      return true;
+    } catch (e) {
+      showError('Git 推送失败', error: e);
+      return false;
+    }
+  }
+
+  Future<bool> checkoutWorkspaceGit(String branch, {bool create = false}) async {
+    final client = _liveClient;
+    if (client == null) return false;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return false;
+    try {
+      await client.checkoutWorkspaceGit(
+        scope.scopeId,
+        branch: branch,
+        create: create,
+        sessionId: scope.sessionId,
+      );
+      await refreshWorkspaceDiffs(silent: true);
+      unawaited(
+        loadWorkspaceDirectory(
+          path: state.workspaceCurrentPath.isEmpty ? '.' : state.workspaceCurrentPath,
+          silent: true,
+        ),
+      );
+      showToast('已切换到分支 $branch', tone: ToastTone.ok);
+      return true;
+    } catch (e) {
+      showError('切换分支失败', error: e);
+      return false;
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> listWorkspaceCheckpoints() async {
+    final client = _liveClient;
+    if (client == null) return const [];
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return const [];
+    try {
+      final resp = await client.listWorkspaceCheckpoints(scope.scopeId, sessionId: scope.sessionId);
+      final raw = resp['checkpoints'];
+      if (raw is! List) return const [];
+      return raw.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList(growable: false);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<Map<String, dynamic>?> createWorkspaceCheckpoint({String? label}) async {
+    final client = _liveClient;
+    if (client == null) return null;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return null;
+    try {
+      final resp = await client.createWorkspaceCheckpoint(
+        scope.scopeId,
+        label: label,
+        sessionId: scope.sessionId,
+      );
+      final ckpt = resp['checkpoint'];
+      showToast('已创建工作区代码快照', tone: ToastTone.ok);
+      return ckpt is Map ? Map<String, dynamic>.from(ckpt) : null;
+    } catch (e) {
+      showError('创建代码快照失败', error: e);
+      return null;
+    }
+  }
+
+  Future<bool> restoreWorkspaceCheckpoint(String checkpointId) async {
+    final client = _liveClient;
+    if (client == null) return false;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return false;
+    try {
+      await client.restoreWorkspaceCheckpoint(
+        scope.scopeId,
+        checkpointId: checkpointId,
+        sessionId: scope.sessionId,
+      );
+      await refreshWorkspaceDiffs(silent: true);
+      unawaited(
+        loadWorkspaceDirectory(
+          path: state.workspaceCurrentPath.isEmpty ? '.' : state.workspaceCurrentPath,
+          silent: true,
+        ),
+      );
+      showToast('已恢复到所选代码快照（已自动生成回滚前备份）', tone: ToastTone.ok);
+      return true;
+    } catch (e) {
+      showError('回滚代码快照失败', error: e);
+      return false;
+    }
+  }
+
+  Future<bool> deleteWorkspaceCheckpoint(String checkpointId) async {
+    final client = _liveClient;
+    if (client == null) return false;
+    final scope = _resolveWorkspaceFileScope();
+    if (scope.scopeId.isEmpty) return false;
+    try {
+      await client.deleteWorkspaceCheckpoint(
+        scope.scopeId,
+        checkpointId,
+        sessionId: scope.sessionId,
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> listListeningPorts() async {
+    final client = _liveClient;
+    if (client == null) return const [];
+    try {
+      final resp = await client.listListeningPorts();
+      final raw = resp['ports'];
+      if (raw is! List) return const [];
+      return raw.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList(growable: false);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  void warmModelsDevCatalogInBackground() {
+    unawaited(ModelsDevCatalogService.instance.loadCatalog());
   }
 
   ModelCatalogEntry? _findModelEntry(String providerId, String modelId) {
@@ -17423,6 +17812,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           (mode == 'interrupt' && preserveClearedQueueToDraft && state.queuedMessages.isNotEmpty)
               ? List<QueuedMessageItem>.of(state.queuedMessages)
               : const <QueuedMessageItem>[];
+      // Automatically unlock Emergency Stop on any brand-new user turn so hitting `急停` stops
+      // the previous runaway turn without permanently bricking future Phone Control across the app!
+      if (state.emergencyStopped || GrassBagNativeBridge.instance.isAndroidNative) {
+        unawaited(GrassBagNativeBridge.instance.notifyPhoneTurnStart(sessionId: sessionId));
+      }
       state = state.copyWith(
         sessions: optimisticSessions,
         activeSessionId: sessionId,
@@ -17437,6 +17831,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         uploadTotalCount: attached.length,
         isStopping: false,
         streamStalled: false,
+        emergencyStopped: false,
         scrollSignal: state.scrollSignal + 1,
       );
       if (clearedInterruptQueue.isNotEmpty) {
@@ -17510,7 +17905,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               );
             }
             final stillOnTemp = state.activeSessionId == prevTempId;
-            if (created.id.isNotEmpty) sessionId = created.id;
+            if (created.id.isNotEmpty) {
+              sessionId = created.id;
+              if (GrassBagNativeBridge.instance.isAndroidNative) {
+                unawaited(GrassBagNativeBridge.instance.notifyPhoneTurnStart(sessionId: sessionId));
+              }
+            }
             if (isEphemeralSend) {
               _ephemeralSessionIds.remove(prevTempId);
               if (!stillOnTemp || !state.isTemporaryChat) {
@@ -18283,6 +18683,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     final client = _liveClient;
+    if (sid != null && sid.isNotEmpty) {
+      if (state.phoneLiveActive) {
+        state = state.copyWith(
+          phoneLiveActive: false,
+          phoneLivePaused: false,
+          phoneLiveAction: '',
+          phoneLiveApp: '',
+          phoneLiveSteps: 0,
+        );
+      }
+      unawaited(
+        GrassBagNativeBridge.instance.notifyPhoneTurnDone(
+          sessionId: sid,
+          reason: 'stopped',
+        ),
+      );
+    }
     final hasLiveRemoteCancel =
         sid != null && !sid.startsWith('pending-session-') && (client != null || _bootstrapClient != null);
     if (sid != null && !sid.startsWith('pending-session-')) {
@@ -23699,6 +24116,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (settled) {
           _backgroundSessionReducers.remove(bgSid);
           client.stream.unsubscribe(ch);
+          unawaited(
+            GrassBagNativeBridge.instance.notifyPhoneTurnDone(
+              sessionId: bgSid,
+              reason: 'completed',
+            ),
+          );
         }
       }
     } else if (type == 'interaction.requested') {

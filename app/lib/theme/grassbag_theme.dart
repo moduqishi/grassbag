@@ -1008,7 +1008,7 @@ class _AtmosphericSilkPainter extends CustomPainter {
           colors: [
             glowTopRight.withValues(alpha: topGlowAlpha),
             glowTopRight.withValues(alpha: topSecondaryAlpha),
-            Colors.transparent,
+            glowTopRight.withValues(alpha: 0.0),
           ],
           stops: const [0.0, 0.44, 1.0],
         ).createShader(Rect.fromCircle(center: topOrbCenter, radius: topOrbRadius)),
@@ -1024,7 +1024,7 @@ class _AtmosphericSilkPainter extends CustomPainter {
           colors: [
             glowTopRight.withValues(alpha: midGlowAlpha),
             glowBottomLeft.withValues(alpha: midGlowAlpha * 0.60),
-            Colors.transparent,
+            glowBottomLeft.withValues(alpha: 0.0),
           ],
           stops: const [0.0, 0.46, 1.0],
         ).createShader(Rect.fromCircle(center: midOrbCenter, radius: midOrbRadius)),
@@ -1040,7 +1040,7 @@ class _AtmosphericSilkPainter extends CustomPainter {
           colors: [
             glowBottomLeft.withValues(alpha: botGlowAlpha),
             glowBottomLeft.withValues(alpha: botSecondaryAlpha),
-            Colors.transparent,
+            glowBottomLeft.withValues(alpha: 0.0),
           ],
           stops: const [0.0, 0.45, 1.0],
         ).createShader(Rect.fromCircle(center: botOrbCenter, radius: botOrbRadius)),
@@ -1059,7 +1059,7 @@ class _AtmosphericSilkPainter extends CustomPainter {
             glowBottomLeft.withValues(
               alpha: (glowBottomLeft.a * (isDark ? 0.28 : 0.30)).clamp(0.0, 0.14),
             ),
-            Colors.transparent,
+            glowBottomLeft.withValues(alpha: 0.0),
           ],
           stops: const [0.0, 1.0],
         ).createShader(Rect.fromCircle(center: topCausticCenter, radius: topCausticRadius)),
@@ -1076,7 +1076,7 @@ class _AtmosphericSilkPainter extends CustomPainter {
             glowTopRight.withValues(
               alpha: (glowTopRight.a * (isDark ? 0.30 : 0.34)).clamp(0.0, 0.16),
             ),
-            Colors.transparent,
+            glowTopRight.withValues(alpha: 0.0),
           ],
           stops: const [0.0, 1.0],
         ).createShader(Rect.fromCircle(center: botCausticCenter, radius: botCausticRadius)),

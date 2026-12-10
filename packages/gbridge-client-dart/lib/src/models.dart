@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:meta/meta.dart';
 
 /// Connection target for either local Android Unix Domain Socket or a remote HTTP/HTTPS DSH host.
@@ -1142,4 +1144,19 @@ class WelcomeInfo {
   final int replayedCount;
   final int heartbeatMs;
   final List<PendingInteraction> pendingInteractions;
+}
+
+@immutable
+class PreviewHttpResult {
+  const PreviewHttpResult({
+    required this.statusCode,
+    required this.contentType,
+    required this.bytes,
+    this.upstreamLocation,
+  });
+
+  final int statusCode;
+  final String contentType;
+  final Uint8List bytes;
+  final String? upstreamLocation;
 }

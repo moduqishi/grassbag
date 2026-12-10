@@ -696,57 +696,73 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 },
               ),
               const SizedBox(height: 8),
-              AnimatedSwitcher(
+              AnimatedSize(
                 duration: GrassBagMotion.duration(
                   context,
                   const Duration(milliseconds: 180),
                 ),
-                switchInCurve: Curves.easeOutCubic,
-                switchOutCurve: Curves.easeInCubic,
-                child: polIdx == 2
-                    ? GrassBagFresnelGlassSurface(
-                        key: const ValueKey('policy-desc-always'),
-                        borderRadius: 12,
-                        innerWell: true,
-                        tintColor: t.warnSoft,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.only(top: 1.5),
-                              child: Icon(
-                                CupertinoIcons.exclamationmark_triangle_fill,
-                                size: 13.5,
-                                color: t.warn,
-                              ),
-                            ),
-                            const SizedBox(width: 7),
-                            Expanded(
-                              child: Text(
-                                '高自动化模式：日常应用将免弹窗直接执行；银行、支付、系统设置与密码框仍永久受硬安全隔离保护。',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  height: 1.38,
-                                  fontWeight: FontWeight.w500,
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topLeft,
+                child: AnimatedSwitcher(
+                  duration: GrassBagMotion.duration(
+                    context,
+                    const Duration(milliseconds: 180),
+                  ),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  layoutBuilder: (currentChild, previousChildren) => Stack(
+                    alignment: Alignment.topLeft,
+                    children: [
+                      for (final prev in previousChildren)
+                        Positioned(top: 0, left: 0, right: 0, child: prev),
+                      if (currentChild != null) currentChild,
+                    ],
+                  ),
+                  child: polIdx == 2
+                      ? GrassBagFresnelGlassSurface(
+                          key: const ValueKey('policy-desc-always'),
+                          borderRadius: 12,
+                          innerWell: true,
+                          tintColor: t.warnSoft,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.only(top: 1.5),
+                                child: Icon(
+                                  CupertinoIcons.exclamationmark_triangle_fill,
+                                  size: 13.5,
                                   color: t.warn,
                                 ),
                               ),
-                            ),
-                          ],
+                              const SizedBox(width: 7),
+                              Expanded(
+                                child: Text(
+                                  '高自动化模式：日常应用将免弹窗直接执行；银行、支付、系统设置与密码框仍永久受硬安全隔离保护。',
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    height: 1.38,
+                                    fontWeight: FontWeight.w500,
+                                    color: t.warn,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : Align(
+                          key: ValueKey('policy-desc-$polIdx'),
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            switch (polIdx) {
+                              0 => '每次点击或打开应用前在屏幕下方弹出液态玻璃确认卡，可单步放行或升级为「本轮允许」。',
+                              _ => '确认一次后本轮对话内流畅连续执行，但银行/支付/密码框与微信敏感操作仍强制拦截确认。',
+                            },
+                            style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
+                          ),
                         ),
-                      )
-                    : Align(
-                        key: ValueKey('policy-desc-$polIdx'),
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          switch (polIdx) {
-                            0 => '每次点击或打开应用前在屏幕下方弹出液态玻璃确认卡，可单步放行或升级为「本轮允许」。',
-                            _ => '确认一次后本轮对话内流畅连续执行，但银行/支付/密码框与微信敏感操作仍强制拦截确认。',
-                          },
-                          style: TextStyle(fontSize: 11.5, height: 1.4, color: t.text3),
-                        ),
-                      ),
+                ),
               ),
               const SizedBox(height: 10),
               GrassBagListTile(

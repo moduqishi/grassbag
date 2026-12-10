@@ -121,6 +121,7 @@ void showWorkspaceFilePreviewSheet(
   String? inlineContent,
   ValueChanged<String>? onApplyReference,
   bool popOnApplyReference = false,
+  bool initialEditMode = false,
 }) {
   final parsed = parseFilePathAnchor(path);
   final clean = parsed.path.trim();
@@ -147,6 +148,7 @@ void showWorkspaceFilePreviewSheet(
     highlightEndLine: endLine,
     onApplyReference: onApplyReference,
     popOnApplyReference: popOnApplyReference,
+    initialEditMode: initialEditMode,
   );
 }
 
@@ -249,6 +251,7 @@ void showUnifiedFilePreviewSheet(
   int? highlightEndLine,
   ValueChanged<String>? onApplyReference,
   bool popOnApplyReference = false,
+  bool initialEditMode = false,
 }) {
   final displayTitle = (title != null && title.trim().isNotEmpty) ? title.trim() : source.name;
   final icon = previewFileIcon(
@@ -270,6 +273,7 @@ void showUnifiedFilePreviewSheet(
       highlightEndLine: highlightEndLine,
       onApplyReference: onApplyReference,
       popOnApplyReference: popOnApplyReference,
+      initialEditMode: initialEditMode,
     ),
   );
 }
@@ -287,6 +291,7 @@ class _UnifiedFilePreviewBody extends ConsumerStatefulWidget {
     this.highlightEndLine,
     this.onApplyReference,
     this.popOnApplyReference = false,
+    this.initialEditMode = false,
   });
 
   final FilePreviewSource source;
@@ -294,6 +299,7 @@ class _UnifiedFilePreviewBody extends ConsumerStatefulWidget {
   final int? highlightEndLine;
   final ValueChanged<String>? onApplyReference;
   final bool popOnApplyReference;
+  final bool initialEditMode;
 
   @override
   ConsumerState<_UnifiedFilePreviewBody> createState() => _UnifiedFilePreviewBodyState();
@@ -304,6 +310,15 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
   final ScrollController _hScrollCtrl = ScrollController();
   final TextEditingController _searchCtrl = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
+  final TextEditingController _editCtrl = TextEditingController();
+  final FocusNode _editFocus = FocusNode();
+  final UndoHistoryController _editUndoCtrl = UndoHistoryController();
+
+  bool _editing = false;
+  bool _editDirty = false;
+  bool _savingEdit = false;
+  bool _preparingEdit = false;
+  num? _loadedMtimeMs;
 
   bool _loading = true;
   bool _loadingMore = false;
@@ -449,6 +464,9 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     _hScrollCtrl.dispose();
     _searchCtrl.dispose();
     _searchFocus.dispose();
+    _editCtrl.dispose();
+    _editFocus.dispose();
+    _editUndoCtrl.dispose();
     super.dispose();
   }
 
@@ -460,8 +478,93 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
     _imgInfoListener = null;
   }
 
+  static Size? _tryParseImageDimsSync(Uint8List bytes) {
+    final len = bytes.length;
+    if (len < 10) return null;
+    // PNG: 8-byte signature + IHDR chunk (width @ 16..19, height @ 20..23 big-endian)
+    if (len >= 24 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47) {
+      final w = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+      final h = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+      if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+    }
+    // GIF87a / GIF89a (width @ 6..7, height @ 8..9 little-endian)
+    if (bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46) {
+      final w = bytes[6] | (bytes[7] << 8);
+      final h = bytes[8] | (bytes[9] << 8);
+      if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+    }
+    // JPEG SOF0..SOF15 markers
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8) {
+      var i = 2;
+      while (i + 8 < len) {
+        if (bytes[i] != 0xFF) {
+          i++;
+          continue;
+        }
+        while (i < len && bytes[i] == 0xFF) {
+          i++;
+        }
+        if (i >= len) break;
+        final marker = bytes[i++];
+        if (marker == 0xD9 || marker == 0xDA) break;
+        if (i + 1 >= len) break;
+        final segLen = (bytes[i] << 8) | bytes[i + 1];
+        if (segLen < 2) break;
+        if (marker >= 0xC0 &&
+            marker <= 0xCF &&
+            marker != 0xC4 &&
+            marker != 0xC8 &&
+            marker != 0xCC &&
+            i + 6 < len) {
+          final h = (bytes[i + 3] << 8) | bytes[i + 4];
+          final w = (bytes[i + 5] << 8) | bytes[i + 6];
+          if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+        }
+        i += segLen;
+      }
+    }
+    // WebP (RIFF....WEBP)
+    if (len >= 30 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      if (bytes[12] == 0x56 && bytes[13] == 0x50 && bytes[14] == 0x38) {
+        final subtype = bytes[15];
+        if (subtype == 0x20 && len >= 30) {
+          final w = (bytes[26] | (bytes[27] << 8)) & 0x3FFF;
+          final h = (bytes[28] | (bytes[29] << 8)) & 0x3FFF;
+          if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+        } else if (subtype == 0x4C && len >= 25) {
+          final b0 = bytes[21], b1 = bytes[22], b2 = bytes[23], b3 = bytes[24];
+          final w = 1 + (b0 | ((b1 & 0x3F) << 8));
+          final h = 1 + (((b1 & 0xC0) >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10));
+          if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+        } else if (subtype == 0x58 && len >= 30) {
+          final w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+          final h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+          if (w > 0 && h > 0) return Size(w.toDouble(), h.toDouble());
+        }
+      }
+    }
+    return null;
+  }
+
   void _resolveImageDims(Uint8List bytes) {
     _disposeImageStream();
+    final syncDims = _tryParseImageDimsSync(bytes);
+    if (syncDims != null) {
+      _imageDims = syncDims;
+      return;
+    }
     final stream = MemoryImage(bytes).resolve(ImageConfiguration.empty);
     final listener = ImageStreamListener(
       (info, _) {
@@ -979,6 +1082,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
           (txt.isEmpty ? 0 : txt.split('\n').length);
       final totalLines = (page['totalLines'] as num?)?.toInt();
       final pageBytes = (page['bytes'] as num?)?.toInt();
+      final pageMtimeMs = page['mtimeMs'] as num?;
       Uint8List? fetchedBin;
       if (!isError && isBin) {
         fetchedBin = await ctrl.readWorkspaceFileBytes(targetPath);
@@ -1032,6 +1136,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         _binary = isBin;
         _binaryBytes = fetchedBin;
         _byteSize = pageBytes ?? fetchedBin?.length ?? _byteSize;
+        _loadedMtimeMs = pageMtimeMs ?? _loadedMtimeMs;
         _totalLines = latestTotalLines;
         if (isError) {
           _error = txt.isNotEmpty ? txt : '读取文件失败';
@@ -1048,6 +1153,12 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         }
       });
       _scheduleScrollToInitialLine();
+      if (widget.initialEditMode &&
+          !isError &&
+          !isBin &&
+          widget.source.kind == FilePreviewSourceKind.workspace) {
+        unawaited(_enterEditMode());
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -1450,7 +1561,9 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       }
     }
     ref.read(appProvider.notifier).insertComposerReference(targetRef);
-    if (mounted && MediaQuery.sizeOf(context).width < 840 && Navigator.of(context).canPop()) {
+    final sz = MediaQuery.sizeOf(context);
+    final isSplit = (sz.width >= 840 && sz.height >= 480) || (sz.width >= 680 && sz.height >= 640);
+    if (mounted && !isSplit && Navigator.of(context).canPop()) {
       Navigator.of(context).pop();
     }
   }
@@ -1464,9 +1577,118 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
           sourceLabel: refLabel.isNotEmpty ? refLabel : null,
         );
     GrassBagHaptics.selection();
-    if (mounted && MediaQuery.sizeOf(context).width < 840 && Navigator.of(context).canPop()) {
+    final sz = MediaQuery.sizeOf(context);
+    final isSplit = (sz.width >= 840 && sz.height >= 480) || (sz.width >= 680 && sz.height >= 640);
+    if (mounted && !isSplit && Navigator.of(context).canPop()) {
       Navigator.of(context).pop();
     }
+  }
+
+  bool get _canEditWorkspaceTextFile =>
+      !_loading &&
+      _error == null &&
+      !_binary &&
+      _imageBytes == null &&
+      _resolvedPath.isNotEmpty &&
+      (widget.source.kind == FilePreviewSourceKind.workspace ||
+          widget.source.kind == FilePreviewSourceKind.deliverable) &&
+      !ref.read(appProvider).activeHost.directMode;
+
+  Future<void> _enterEditMode() async {
+    if (_preparingEdit || !_canEditWorkspaceTextFile) return;
+    final ctrl = ref.read(appProvider.notifier);
+    var fullText = _rawText;
+    if (!_eof || _firstLineNumber > 1) {
+      setState(() => _preparingEdit = true);
+      try {
+        final rawBytes = await ctrl.readWorkspaceFileBytes(_resolvedPath);
+        if (!mounted) return;
+        if (rawBytes != null) {
+          if (rawBytes.length > 2 * 1024 * 1024) {
+            ctrl.showToast('文件超过 2MB，暂不支持在手机端内联编辑', tone: ToastTone.warn);
+            setState(() => _preparingEdit = false);
+            return;
+          }
+          fullText = utf8.decode(rawBytes, allowMalformed: true).replaceAll('\r\n', '\n');
+        }
+      } finally {
+        if (mounted) setState(() => _preparingEdit = false);
+      }
+    }
+    _editCtrl.text = fullText;
+    setState(() {
+      _editing = true;
+      _editDirty = false;
+      _showSearch = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _editFocus.requestFocus();
+    });
+  }
+
+  Future<void> _exitEditMode({bool confirmDiscard = true}) async {
+    if (_editDirty && confirmDiscard) {
+      final discard = await showGrassBagConfirmDialog(
+        context,
+        title: '放弃未保存的代码修改？',
+        message: '退出编辑模式将丢弃当前尚未保存的更改。',
+        confirmLabel: '放弃修改',
+        isDestructive: true,
+      );
+      if (!discard || !mounted) return;
+    }
+    _editFocus.unfocus();
+    setState(() {
+      _editing = false;
+      _editDirty = false;
+    });
+  }
+
+  Future<void> _saveEditedFile() async {
+    if (_savingEdit || _resolvedPath.isEmpty) return;
+    setState(() => _savingEdit = true);
+    final nextText = _editCtrl.text;
+    final res = await ref.read(appProvider.notifier).writeWorkspaceFileContent(
+          _resolvedPath,
+          nextText,
+          expectedMtimeMs: _loadedMtimeMs,
+        );
+    if (!mounted) return;
+    if (!res.ok) {
+      setState(() => _savingEdit = false);
+      return;
+    }
+    _editFocus.unfocus();
+    setState(() {
+      _savingEdit = false;
+      _editing = false;
+      _editDirty = false;
+      _loadedMtimeMs = res.mtimeMs ?? _loadedMtimeMs;
+      _firstLineNumber = 1;
+      _eof = true;
+      _byteSize = utf8.encode(nextText).length;
+      _ingestTextContent(nextText, setInitialRichMode: false);
+      _totalLines = _lines.length;
+    });
+    GrassBagHaptics.confirm();
+    ref.read(appProvider.notifier).showToast('已保存 $_resolvedPath', tone: ToastTone.ok);
+  }
+
+  void _insertCodingSymbol(String symbol, {int cursorBack = 0}) {
+    final val = _editCtrl.value;
+    final text = val.text;
+    final start = val.selection.isValid ? val.selection.start : text.length;
+    final end = val.selection.isValid ? val.selection.end : text.length;
+    final nextText = text.replaceRange(start, end, symbol);
+    final nextOffset = (start + symbol.length - cursorBack).clamp(0, nextText.length);
+    _editCtrl.value = TextEditingValue(
+      text: nextText,
+      selection: TextSelection.collapsed(offset: nextOffset),
+    );
+    if (!_editDirty) {
+      setState(() => _editDirty = true);
+    }
+    HapticFeedback.selectionClick();
   }
 
   Future<void> _convertOfficeToPdf() async {
@@ -1810,8 +2032,32 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // ── Top compact glass toolbar ─────────────────────────────────────────
-        if (!_loading && _error == null)
+        // ── Top compact glass toolbar (always reserves 30+8px height during loading so viewport NEVER jumps!) ──
+        if (_loading)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: SizedBox(
+              height: 30,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: GrassBagFresnelGlassSurface(
+                  isPill: true,
+                  innerWell: true,
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                  child: Text(
+                    '$langBadge · 正在加载…',
+                    style: TextStyle(
+                      fontSize: 11.2,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                      color: t.text3,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          )
+        else if (_error == null)
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: SingleChildScrollView(
@@ -1824,15 +2070,34 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                     innerWell: true,
                     padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
                     child: Text(
-                      metaSummary,
+                      _editing
+                          ? '$langBadge · 编辑中${_editDirty ? ' · 未保存' : ''}'
+                          : metaSummary,
                       style: TextStyle(
                         fontSize: 11.2,
                         fontWeight: FontWeight.w600,
                         fontFeatures: const [FontFeature.tabularFigures()],
-                        color: t.text2,
+                        color: (_editing && _editDirty) ? t.warn : t.text2,
                       ),
                     ),
                   ),
+                  if (_canEditWorkspaceTextFile) ...[
+                    const SizedBox(width: 6),
+                    _PreviewToolbarPill(
+                      icon: _editing ? CupertinoIcons.eye : CupertinoIcons.pencil,
+                      label: _preparingEdit
+                          ? '读取全文…'
+                          : (_editing ? '退出编辑' : '编辑'),
+                      active: _editing,
+                      onTap: () {
+                        if (_editing) {
+                          unawaited(_exitEditMode());
+                        } else {
+                          unawaited(_enterEditMode());
+                        }
+                      },
+                    ),
+                  ],
                   if (isCodeLike && _supportsRichMode) ...[
                     const SizedBox(width: 6),
                     _PreviewToolbarPill(
@@ -2103,95 +2368,117 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                   ),
             child: ClipRSuperellipse(
               borderRadius: BorderRadius.circular(16),
-              child: Container(
-                decoration: ShapeDecoration(
-                  color: (isImage ||
+              child: Builder(
+                builder: (context) {
+                  final predictRichFillWhileLoading = _loading &&
+                      (_fileKind == PreviewFileKind.rasterImage ||
+                          _fileKind == PreviewFileKind.pdf ||
+                          _fileKind == PreviewFileKind.office ||
+                          _fileKind == PreviewFileKind.archive ||
+                          _fileKind == PreviewFileKind.audio ||
+                          _fileKind == PreviewFileKind.video ||
+                          _fileKind == PreviewFileKind.binary ||
+                          (widget.initialLine == null &&
+                              (_fileKind == PreviewFileKind.markdown ||
+                                  _fileKind == PreviewFileKind.html ||
+                                  _fileKind == PreviewFileKind.svg ||
+                                  _supportsPlainTextReading)));
+                  final useLightViewportFill = !_editing &&
+                      (predictRichFillWhileLoading ||
+                          isImage ||
                           (_binary && !showingBinaryHex) ||
                           showingMarkdownRich ||
                           showingHtmlRich ||
                           showingSvgRich ||
-                          showingTextRich)
-                      ? t.fill1
-                      : t.codeBg,
-                  shape: RoundedSuperellipseBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    side: tier == GrassBagGlassTier.solid
-                        ? BorderSide(
-                            color: (isImage ||
-                                    (_binary && !showingBinaryHex) ||
-                                    showingMarkdownRich ||
-                                    showingHtmlRich ||
-                                    showingSvgRich ||
-                                    showingTextRich)
-                                ? t.sep
-                                : (t.isDark
-                                    ? Colors.white.withValues(alpha: 0.11)
-                                    : t.sep),
-                            width: 0.7,
-                          )
-                        : BorderSide.none,
-                  ),
-                ),
-                child: AnimatedSwitcher(
-                  duration: GrassBagMotion.duration(
-                    context,
-                    const Duration(milliseconds: 185),
-                  ),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeInCubic,
-                  layoutBuilder: (currentChild, previousChildren) {
-                    final curKey = currentChild?.key;
-                    return Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        for (final prev in previousChildren)
-                          if (prev.key != curKey) prev,
-                        if (currentChild != null) currentChild,
-                      ],
-                    );
-                  },
-                  child: KeyedSubtree(
-                    key: ValueKey(
-                      _loading
-                          ? 'fp-loading'
-                          : (_error != null
-                              ? 'fp-error'
-                              : (isImage
-                                  ? 'fp-img'
-                                  : (_binary
-                                      ? (showingBinaryHex
-                                          ? 'fp-hex'
-                                          : 'fp-bin-${_officeShowArchive ? 'arch' : (_officePreferPdf ? 'pdf' : _fileKind.name)}')
-                                      : (showingDiff
-                                          ? 'fp-diff'
-                                          : (showingMarkdownRich
-                                              ? 'fp-md'
-                                              : (showingHtmlRich
-                                                  ? 'fp-html'
-                                                  : (showingSvgRich
-                                                      ? 'fp-svg'
-                                                      : (showingTextRich
-                                                          ? 'fp-txt'
-                                                          : (showingCsvRich && _csvRows != null
-                                                              ? 'fp-csv'
-                                                              : 'fp-code'))))))))),
-                    ),
-                    child: _buildViewportContent(
+                          showingTextRich);
+                  return AnimatedContainer(
+                    duration: GrassBagMotion.duration(
                       context,
-                      t: t,
-                      tier: tier,
-                      matchingDiff: matchingDiff,
-                      isImage: isImage,
-                      showingDiff: showingDiff,
-                      showingMarkdownRich: showingMarkdownRich,
-                      showingHtmlRich: showingHtmlRich,
-                      showingSvgRich: showingSvgRich,
-                      showingTextRich: showingTextRich,
-                      showingCsvRich: showingCsvRich,
-                      showingBinaryHex: showingBinaryHex,
+                      const Duration(milliseconds: 185),
                     ),
-                  ),
-                ),
+                    curve: Curves.easeOutCubic,
+                    decoration: ShapeDecoration(
+                      color: useLightViewportFill ? t.fill1 : t.codeBg,
+                      shape: RoundedSuperellipseBorder(
+                        borderRadius: BorderRadius.circular(16),
+                        side: tier == GrassBagGlassTier.solid
+                            ? BorderSide(
+                                color: useLightViewportFill
+                                    ? t.sep
+                                    : (t.isDark
+                                        ? Colors.white.withValues(alpha: 0.11)
+                                        : t.sep),
+                                width: 0.7,
+                              )
+                            : BorderSide.none,
+                      ),
+                    ),
+                    child: AnimatedSwitcher(
+                      duration: GrassBagMotion.duration(
+                        context,
+                        const Duration(milliseconds: 185),
+                      ),
+                      switchInCurve: Curves.easeOutCubic,
+                      switchOutCurve: Curves.easeInCubic,
+                      layoutBuilder: (currentChild, previousChildren) {
+                        final curKey = currentChild?.key;
+                        return Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            for (final prev in previousChildren)
+                              if (prev.key != curKey) prev,
+                            if (currentChild != null) currentChild,
+                          ],
+                        );
+                      },
+                      child: KeyedSubtree(
+                        key: ValueKey(
+                          _loading
+                              ? 'fp-loading'
+                              : (_error != null
+                                  ? 'fp-error'
+                                  : (_editing
+                                      ? 'fp-edit'
+                                      : (isImage
+                                          ? 'fp-img'
+                                          : (_binary
+                                              ? (showingBinaryHex
+                                                  ? 'fp-hex'
+                                                  : 'fp-bin-${_officeShowArchive ? 'arch' : (_officePreferPdf ? 'pdf' : _fileKind.name)}')
+                                              : (showingDiff
+                                                  ? 'fp-diff'
+                                                  : (showingMarkdownRich
+                                                      ? 'fp-md'
+                                                      : (showingHtmlRich
+                                                          ? 'fp-html'
+                                                          : (showingSvgRich
+                                                              ? 'fp-svg'
+                                                              : (showingTextRich
+                                                                  ? 'fp-txt'
+                                                                  : (showingCsvRich && _csvRows != null
+                                                                      ? 'fp-csv'
+                                                                      : 'fp-code')))))))))),
+                        ),
+                        child: _editing
+                            ? _buildInlineCodeEditor(context, t: t)
+                            : _buildViewportContent(
+                                context,
+                                t: t,
+                                tier: tier,
+                                matchingDiff: matchingDiff,
+                                isImage: isImage,
+                                showingDiff: showingDiff,
+                                showingMarkdownRich: showingMarkdownRich,
+                                showingHtmlRich: showingHtmlRich,
+                                showingSvgRich: showingSvgRich,
+                                showingTextRich: showingTextRich,
+                                showingCsvRich: showingCsvRich,
+                                showingBinaryHex: showingBinaryHex,
+                              ),
+                      ),
+                    ),
+                  );
+                },
               ),
             ),
           ),
@@ -2304,8 +2591,140 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                 ),
         ),
 
+        // ── Mobile Coding Symbol Bar (shown smoothly in Edit Mode) ────────────
+        GrassBagSmoothDisclosure(
+          expanded: _editing && !_loading && !_binary && _error == null,
+          fade: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const SizedBox(height: 8),
+              SizedBox(
+                height: 36,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  children: [
+                    for (final sym in const <(String, String, int)>[
+                      ('Tab', '  ', 0),
+                      ('{ }', '{}', 1),
+                      ('( )', '()', 1),
+                      ('[ ]', '[]', 1),
+                      ('< >', '<>', 1),
+                      ('=', ' = ', 0),
+                      (';', ';', 0),
+                      (':', ': ', 0),
+                      ('"', '""', 1),
+                      ("'", "''", 1),
+                      ('/', '/', 0),
+                      ('=>', ' => ', 0),
+                    ])
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: GrassBagSpringTap(
+                          pressedScale: 0.92,
+                          enablePointerGlow: false,
+                          onTap: () => _insertCodingSymbol(sym.$2, cursorBack: sym.$3),
+                          child: GrassBagFresnelGlassSurface(
+                            borderRadius: 10,
+                            innerWell: true,
+                            interactive: true,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            child: Text(
+                              sym.$1,
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: t.text,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ValueListenableBuilder<UndoHistoryValue>(
+                      valueListenable: _editUndoCtrl,
+                      builder: (_, undoVal, __) => Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: GrassBagSpringTap(
+                              enabled: undoVal.canUndo,
+                              pressedScale: 0.92,
+                              onTap: () => _editUndoCtrl.undo(),
+                              child: GrassBagFresnelGlassSurface(
+                                borderRadius: 10,
+                                innerWell: true,
+                                interactive: undoVal.canUndo,
+                                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                child: Icon(
+                                  CupertinoIcons.arrow_uturn_left,
+                                  size: 13.5,
+                                  color: undoVal.canUndo ? t.text : t.text3,
+                                ),
+                              ),
+                            ),
+                          ),
+                          GrassBagSpringTap(
+                            enabled: undoVal.canRedo,
+                            pressedScale: 0.92,
+                            onTap: () => _editUndoCtrl.redo(),
+                            child: GrassBagFresnelGlassSurface(
+                              borderRadius: 10,
+                              innerWell: true,
+                              interactive: undoVal.canRedo,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                              child: Icon(
+                                CupertinoIcons.arrow_uturn_right,
+                                size: 13.5,
+                                color: undoVal.canRedo ? t.text : t.text3,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+
         // ── Pinned Footer Actions (never auto-pops on copy!) ──────────────────
         const SizedBox(height: 10),
+        if (_editing)
+          Row(
+            children: [
+              Expanded(
+                child: GrassBagSecondaryGlassButton(
+                  label: '取消编辑',
+                  icon: CupertinoIcons.xmark,
+                  height: 38,
+                  tier: tier,
+                  insideGlass: true,
+                  enabled: !_savingEdit,
+                  onTap: _savingEdit ? null : () => unawaited(_exitEditMode()),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: GrassBagPrimaryGlassButton(
+                  key: const ValueKey('preview-save-edit-btn'),
+                  label: _savingEdit ? '正在保存…' : '保存修改',
+                  icon: CupertinoIcons.checkmark_alt,
+                  height: 38,
+                  tier: tier,
+                  insideGlass: true,
+                  enabled: !_savingEdit && _editDirty,
+                  onTap: (!_savingEdit && _editDirty) ? _saveEditedFile : null,
+                ),
+              ),
+            ],
+          )
+        else
         Row(
           children: [
             if (_resolvedPath.isNotEmpty) ...[
@@ -2411,6 +2830,44 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         ),
       ],
     ),
+    );
+  }
+
+  Widget _buildInlineCodeEditor(BuildContext context, {required GrassBagTokens t}) {
+    return Container(
+      color: t.codeBg,
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      child: TextField(
+        controller: _editCtrl,
+        focusNode: _editFocus,
+        undoController: _editUndoCtrl,
+        maxLines: null,
+        expands: true,
+        keyboardType: TextInputType.multiline,
+        textAlignVertical: TextAlignVertical.top,
+        autocorrect: false,
+        enableSuggestions: false,
+        smartDashesType: SmartDashesType.disabled,
+        smartQuotesType: SmartQuotesType.disabled,
+        contextMenuBuilder: buildGrassBagEditableContextMenu,
+        style: TextStyle(
+          fontFamily: 'monospace',
+          fontSize: _fontSize,
+          height: 1.52,
+          color: t.codeFg,
+        ),
+        cursorColor: t.primaryHi,
+        decoration: const InputDecoration(
+          border: InputBorder.none,
+          isCollapsed: true,
+          contentPadding: EdgeInsets.zero,
+        ),
+        onChanged: (_) {
+          if (!_editDirty) {
+            setState(() => _editDirty = true);
+          }
+        },
+      ),
     );
   }
 
@@ -2871,15 +3328,23 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                 _selectedCodeText = content?.plainText ?? '';
               },
               contextMenuBuilder: codeMenuBuilder,
-              child: Scrollbar(
-                controller: _vScrollCtrl,
-                child: ListView.builder(
+              child: MediaQuery.removePadding(
+                context: context,
+                removeTop: true,
+                removeBottom: true,
+                removeLeft: true,
+                removeRight: true,
+                child: Scrollbar(
                   controller: _vScrollCtrl,
-                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  itemCount: lines.length,
-                  physics: const BouncingScrollPhysics(),
-                  itemBuilder: (_, idx) => buildLineRow(idx, wrap: true),
+                  notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+                  child: ListView.builder(
+                    controller: _vScrollCtrl,
+                    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    itemCount: lines.length,
+                    physics: const BouncingScrollPhysics(),
+                    itemBuilder: (_, idx) => buildLineRow(idx, wrap: true),
+                  ),
                 ),
               ),
             ),
@@ -2908,36 +3373,42 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
             _selectedCodeText = content?.plainText ?? '';
           },
           contextMenuBuilder: codeMenuBuilder,
-          child: Scrollbar(
-            controller: _vScrollCtrl,
-            notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+          child: MediaQuery.removePadding(
+            context: context,
+            removeTop: true,
+            removeBottom: true,
+            removeLeft: true,
+            removeRight: true,
             child: Scrollbar(
-              controller: _hScrollCtrl,
-              notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
-              child: SingleChildScrollView(
+              controller: _vScrollCtrl,
+              notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+              child: Scrollbar(
                 controller: _hScrollCtrl,
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                child: SizedBox(
-                  width: contentW,
-                  height: box.maxHeight,
-                  child: NotificationListener<ScrollNotification>(
-                    onNotification: (n) {
-                      if (!_eof &&
-                          !_loadingMore &&
-                          _loadMoreError == null &&
-                          n.metrics.axis == Axis.vertical &&
-                          n.metrics.pixels >= n.metrics.maxScrollExtent - 320) {
-                        unawaited(_loadMore());
-                      }
-                      return false;
-                    },
-                    child: ListView.builder(
-                      controller: _vScrollCtrl,
-                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                    itemCount: lines.length,
-                    itemExtent: lineExtent,
+                notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
+                child: SingleChildScrollView(
+                  controller: _hScrollCtrl,
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  child: SizedBox(
+                    width: contentW,
+                    height: box.maxHeight,
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: (n) {
+                        if (!_eof &&
+                            !_loadingMore &&
+                            _loadMoreError == null &&
+                            n.metrics.axis == Axis.vertical &&
+                            n.metrics.pixels >= n.metrics.maxScrollExtent - 320) {
+                          unawaited(_loadMore());
+                        }
+                        return false;
+                      },
+                      child: ListView.builder(
+                        controller: _vScrollCtrl,
+                        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+                        padding: const EdgeInsets.fromLTRB(0, 8, 0, 14),
+                        itemCount: lines.length,
+                        itemExtent: lineExtent,
                     physics: const BouncingScrollPhysics(),
                     itemBuilder: (_, idx) => buildLineRow(idx, wrap: false),
                   ),
@@ -2945,6 +3416,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
                 ),
               ),
             ),
+          ),
           ),
         );
       },
@@ -3247,7 +3719,9 @@ class _PreviewInteractiveImageStageState extends State<_PreviewInteractiveImageS
                                           ? (surfaceTokens.isDark
                                               ? Colors.white.withValues(alpha: 0.18)
                                               : Colors.black.withValues(alpha: 0.09))
-                                          : Colors.transparent,
+                                          : (surfaceTokens.isDark
+                                              ? Colors.white.withValues(alpha: 0.0)
+                                              : Colors.black.withValues(alpha: 0.0)),
                                       shape: const StadiumBorder(),
                                     ),
                                     alignment: Alignment.center,
@@ -3255,7 +3729,7 @@ class _PreviewInteractiveImageStageState extends State<_PreviewInteractiveImageS
                                       opt.shortLabel,
                                       style: TextStyle(
                                         fontSize: 11,
-                                        fontWeight: _surface == opt ? FontWeight.w700 : FontWeight.w500,
+                                        fontWeight: FontWeight.w600,
                                         color: _surface == opt
                                             ? surfaceTokens.text
                                             : surfaceTokens.text.withValues(alpha: 0.72),

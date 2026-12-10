@@ -654,6 +654,32 @@ if (isLocalAndroid && typeof globalThis.fetch === 'function' && process.env.GBRI
 
   const SAFE_RETRY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
+  // Strictly pre-connect transport codes where zero request bytes could have reached the server.
+  // Post-connect errors (`ECONNRESET`, `UND_ERR_SOCKET`, `UND_ERR_HEADERS_TIMEOUT`, etc.) are
+  // intentionally EXCLUDED here so non-idempotent POST requests never risk duplicate execution.
+  const PRE_CONNECT_ONLY_CODES = new Set([
+    'EAI_AGAIN',
+    'ENETUNREACH',
+    'EHOSTUNREACH',
+    'UND_ERR_CONNECT_TIMEOUT',
+  ]);
+
+  const isPreConnectOnlyError = (err) => {
+    if (!err || typeof err !== 'object') return false;
+    if (err.name === 'AbortError' || err.name === 'TimeoutError') return false;
+    let sawPreConnectCode = false;
+    let cur = err;
+    for (let depth = 0; cur && depth < 5; depth++) {
+      const code = typeof cur.code === 'string' ? cur.code : '';
+      if (code && PERMANENT_TLS_CODES.has(code)) return false;
+      if (code && PRE_CONNECT_ONLY_CODES.has(code)) {
+        sawPreConnectCode = true;
+      }
+      cur = cur.cause;
+    }
+    return sawPreConnectCode;
+  };
+
   const extractMethod = (input, init) => {
     const raw = init?.method ?? (input && typeof input === 'object' && !(input instanceof URL) ? input.method : undefined) ?? 'GET';
     return String(raw).trim().toUpperCase() || 'GET';
@@ -675,15 +701,14 @@ if (isLocalAndroid && typeof globalThis.fetch === 'function' && process.env.GBRI
     const urlStr = extractUrlString(input);
     const method = extractMethod(input, init);
     const signal = init?.signal ?? (input && typeof input === 'object' ? input.signal : undefined);
-    // Strictly restrict automatic transport retries to RFC-safe read-only methods (GET/HEAD/OPTIONS)
-    // so non-idempotent POST/PATCH/DELETE calls (e.g. LLM completions or mutations) are NEVER
-    // duplicated after the server may have already accepted the first attempt.
-    const canRetry =
-      Boolean(urlStr) &&
-      !isLoopbackUrl(urlStr) &&
-      SAFE_RETRY_METHODS.has(method) &&
-      isBodyReplayable(input, init);
-    const delaysMs = [350, 900, 1800];
+    // Automatic transport retries:
+    // 1. Read-only RFC-safe methods (GET/HEAD/OPTIONS) retry up to 3 times on any pre-response transport fault.
+    // 2. Non-idempotent methods with replayable bodies (e.g. POST LLM turns during Wi-Fi <-> 5G handoff)
+    //    retry up to 2 times STRICTLY on pre-connect errors (`EAI_AGAIN`, `ENETUNREACH`, `EHOSTUNREACH`,
+    //    `UND_ERR_CONNECT_TIMEOUT`) where no TCP connection was established and zero bytes reached the server.
+    const isSafeMethod = SAFE_RETRY_METHODS.has(method);
+    const eligibleTarget = Boolean(urlStr) && !isLoopbackUrl(urlStr) && isBodyReplayable(input, init);
+    const delaysMs = isSafeMethod ? [350, 900, 1800] : [350, 900];
     // Before initiating an outbound non-loopback request (including POST LLM turns), check whether
     // Android signalled a Wi-Fi/5G/VPN/proxy transition so we never pick a poisoned pooled socket!
     if (urlStr && !isLoopbackUrl(urlStr)) {
@@ -696,17 +721,20 @@ if (isLocalAndroid && typeof globalThis.fetch === 'function' && process.env.GBRI
         const effectiveInit = attempt === 0 ? init : withFreshConnectionHeader(input, init);
         return await origFetch(input, effectiveInit);
       } catch (err) {
-        if (isRetryableTransportError(err)) {
-          // Even for non-retryable methods (POST), refresh DNS AND recycle the stale undici pool
-          // immediately after a transport fault so the caller's next turn uses fresh sockets!
+        const retryableTransport = isRetryableTransportError(err);
+        if (retryableTransport) {
+          // Refresh DNS AND recycle the stale undici pool immediately after a transport fault
+          // so either the immediate retry or the caller's next turn uses fresh sockets!
           syncDnsFromResolvConf(true);
           resetUndiciGlobalDispatcher();
         }
+        const canRetryThisError =
+          eligibleTarget &&
+          (isSafeMethod ? retryableTransport : isPreConnectOnlyError(err));
         if (
-          !canRetry ||
+          !canRetryThisError ||
           attempt >= delaysMs.length ||
-          signal?.aborted ||
-          !isRetryableTransportError(err)
+          signal?.aborted
         ) {
           throw err;
         }

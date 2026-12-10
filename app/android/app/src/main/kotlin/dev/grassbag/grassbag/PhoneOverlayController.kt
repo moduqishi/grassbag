@@ -350,6 +350,26 @@ class PhoneOverlayController(private val appContext: Context) {
 
     fun currentAppLabel(): String = currentAppAtomic.get()
 
+    fun isPromptActive(): Boolean = activeConfirmContainer != null
+
+    /**
+     * Checks whether a gesture bounding box could overlap the floating HUD pill.
+     * Skipping `setInjectingGesture` when a tap/swipe is nowhere near the HUD eliminates
+     * two synchronous main-thread `WindowManager.updateViewLayout` IPCs per gesture!
+     */
+    fun gestureIntersectsHud(minX: Float, minY: Float, maxX: Float, maxY: Float): Boolean {
+        val container = hudContainer ?: return false
+        if (!container.isAttachedToWindow || container.visibility != View.VISIBLE) return false
+        val loc = IntArray(2)
+        runCatching { container.getLocationOnScreen(loc) }.onFailure { return true }
+        val pad = dp(appContext, 20)
+        val left = (loc[0] - pad).toFloat()
+        val top = (loc[1] - pad).toFloat()
+        val right = (loc[0] + container.width + pad).toFloat()
+        val bottom = (loc[1] + container.height + pad).toFloat()
+        return maxX >= left && minX <= right && maxY >= top && minY <= bottom
+    }
+
     fun setInjectingGesture(injecting: Boolean) {
         val count = if (injecting) {
             gestureInjectRefCount.incrementAndGet()
@@ -4144,7 +4164,8 @@ class PhoneOverlayController(private val appContext: Context) {
                 // Throttle ambient-only edge aurora to ~33fps (28ms cadence) to cut GPU power by ~70% on 120Hz phones
                 // while keeping full native 60/120fps whenever gesture ripples, swipes, or fade transitions are active!
                 if (ambientSettled && lastDrawNanos != 0L && (frameTimeNanos - lastDrawNanos) < 28_000_000L) {
-                    Choreographer.getInstance().postFrameCallback(this)
+                    val waitMs = ((28_000_000L - (frameTimeNanos - lastDrawNanos)) / 1_000_000L).coerceIn(4L, 28L)
+                    Choreographer.getInstance().postFrameCallbackDelayed(this, waitMs)
                     return
                 }
                 lastDrawNanos = frameTimeNanos

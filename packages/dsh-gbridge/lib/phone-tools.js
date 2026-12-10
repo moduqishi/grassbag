@@ -201,6 +201,7 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
   const activeTurnBySession = new Map();
   const trackedActiveJobs = new Set();
   const phoneActiveSessions = new Set();
+  let hasUsedPhoneToolInWave = false;
   let keepaliveTimer = null;
   let lastReportedActive = false;
   let lastReportedTurns = 0;
@@ -292,7 +293,7 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
 
   let keepaliveRetryTimer = null;
   let phoneStateDisposed = false;
-  const syncKeepaliveState = (reason = '', { force = false } = {}) => {
+  const syncKeepaliveState = (reason = '', { force = false, sessionId = null, turnId = null } = {}) => {
     if (phoneStateDisposed) return false;
     const activeTurns = activeTurnBySession.size;
     const activeJobs = countActiveJobs();
@@ -313,6 +314,8 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
       activeTurns,
       activeJobs,
       ...(reason ? { reason } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      ...(turnId ? { turnId } : {}),
     }, undefined, 8_000)
       .then(() => {
         // Commit reported state strictly AFTER Android PhoneControlDaemon acknowledges it!
@@ -335,6 +338,7 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
 
   const IDEMPOTENT_DAEMON_PATHS = new Set([
     '/v1/keepalive',
+    '/v1/turn-start',
     '/v1/turn-end',
     '/v1/status',
     '/v1/screenshot',
@@ -474,8 +478,9 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
   const notifyTurnStart = (sessionId, turnId = null) => {
     const sid = sessionId ? String(sessionId) : null;
     if (!sid) return false;
-    activeTurnBySession.set(sid, String(turnId || `turn-${Date.now()}`));
-    syncKeepaliveState('turn_start');
+    const tid = String(turnId || `turn-${Date.now()}`);
+    activeTurnBySession.set(sid, tid);
+    syncKeepaliveState('turn_start', { force: true, sessionId: sid, turnId: tid });
     return true;
   };
 
@@ -486,8 +491,13 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
     } else {
       activeTurnBySession.clear();
     }
-    const shouldNotifyPhone = sid ? phoneActiveSessions.delete(sid) : phoneActiveSessions.size > 0;
-    if (!sid && shouldNotifyPhone) phoneActiveSessions.clear();
+    const deletedDirect = sid ? phoneActiveSessions.delete(sid) : phoneActiveSessions.size > 0;
+    const waveDrained = activeTurnBySession.size === 0 && (phoneActiveSessions.size > 0 || hasUsedPhoneToolInWave);
+    const shouldNotifyPhone = deletedDirect || waveDrained;
+    if (!sid || activeTurnBySession.size === 0) {
+      phoneActiveSessions.clear();
+      hasUsedPhoneToolInWave = false;
+    }
     if (shouldNotifyPhone) {
       callDaemon('/v1/turn-end', {
         sessionId: sid,
@@ -495,8 +505,6 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
         ...(summary ? { summary: String(summary).slice(0, 120) } : {}),
       }, undefined, 10_000).catch(() => {});
     }
-    // Always reconcile native keepalive state on EVERY turn-end path (including fallback
-    // `session.status === false` callbacks) so CPU/Wi-Fi locks never remain stuck until stale timeout!
     syncKeepaliveState('turn_end');
     return shouldNotifyPhone;
   };
@@ -590,7 +598,9 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
             }),
           },
           async execute(args, execCtx) {
-            const sessionId = execCtx?.agent?.session?.id ?? execCtx?.session?.id ?? null;
+            const fallbackSid = activeTurnBySession.size === 1 ? [...activeTurnBySession.keys()][0] : null;
+            const sessionId = execCtx?.agent?.session?.id ?? execCtx?.session?.id ?? fallbackSid;
+            hasUsedPhoneToolInWave = true;
             if (sessionId) phoneActiveSessions.add(sessionId);
             const turnId = execCtx?.turnId
               ?? (sessionId ? activeTurnBySession.get(sessionId) : null)

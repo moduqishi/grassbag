@@ -16,6 +16,7 @@ import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Private 0600 Unix Domain Socket HTTP daemon serving `dsh-gbridge/lib/phone-tools.js`.
@@ -52,6 +53,61 @@ class PhoneControlDaemon(
     private var cachedApps: List<CachedApp>? = null
     @Volatile
     private var cachedAppsAtMs: Long = 0L
+    private val inFlightToolCalls = AtomicInteger(0)
+    @Volatile
+    private var lastReportedActiveTurns: Int = 0
+    @Volatile
+    private var lastToolDoneAtMs: Long = 0L
+
+    private fun requireAccessibilityOrAutoHeal(toolName: String): GrassBagAccessibilityService? {
+        GrassBagAccessibilityService.current()?.let { return it }
+        AdbPrivilegeController.init(context.applicationContext)
+        if (AdbPrivilegeController.canAutoEnableAccessibility()) {
+            AdbPrivilegeController.ensureAccessibilityEnabledAndBoundSync(
+                timeoutMs = 2_800L,
+                trigger = "phone_tool_$toolName"
+            )
+        }
+        return GrassBagAccessibilityService.current()
+    }
+
+    private fun finalizeOrphanedPhoneHudIfIdle(reason: String = "completed") {
+        if (inFlightToolCalls.get() > 0 || SafetyGate.isPaused()) return
+        val overlay = PhoneOverlayController.getInstance(context)
+        if (overlay.isPromptActive()) return
+        val hadTurn = SafetyGate.hasActiveTurn()
+        val hadHud = overlay.isHudSessionActive()
+        if (!hadTurn && !hadHud) return
+        val stepsCount = overlay.currentStepCount()
+        val lastApp = overlay.currentAppLabel()
+        SafetyGate.endAllTurns()
+        val isStopped = SafetyGate.isNonSuccessTurnEndReason(reason)
+        val shouldAutoReturn = !isStopped && SafetyGate.isAutoReturnEnabled()
+        overlay.showCompletionAndReturn(
+            summary = "",
+            reason = reason,
+            autoReturn = shouldAutoReturn
+        )
+        if (GrassBagEngineService.isServiceActive()) {
+            GrassBagEngineService.startOrUpdate(
+                ctx = context,
+                heading = "GrassBag 本机引擎运行中",
+                detail = "手机操控已完成 · 后台待命保活",
+                releaseWakeLock = true
+            )
+        }
+        onEvent(
+            "phone_turn_end",
+            mapOf(
+                "sessionId" to "",
+                "reason" to reason,
+                "summary" to "",
+                "autoReturn" to shouldAutoReturn,
+                "stepsCount" to stepsCount,
+                "appLabel" to lastApp
+            )
+        )
+    }
 
     private fun JSONObject.optCleanString(key: String, fallback: String = ""): String =
         if (isNull(key)) fallback else optString(key, fallback)
@@ -147,18 +203,39 @@ class PhoneControlDaemon(
                     return
                 }
                 when (req.path) {
+                    "/v1/turn-start" -> {
+                        val sid = body.optCleanString("sessionId").ifBlank { null }
+                        val tid = body.optCleanString("turnId").ifBlank { null }
+                        val resetStop = SafetyGate.onNewUserTurnStarted(sid, tid)
+                        if (resetStop) {
+                            onEvent("phone_emergency_stop_cleared", mapOf("sessionId" to (sid ?: "")))
+                        }
+                        writeJson(out, 200, JSONObject().put("ok", true).put("resetEmergencyStop", resetStop))
+                    }
                     "/v1/keepalive" -> {
                         val active = body.optBoolean("active", false)
                         val rawTurns = body.optInt("activeTurns", if (active) 1 else 0).coerceAtLeast(0)
                         val activeJobs = body.optInt("activeJobs", 0).coerceAtLeast(0)
                         val resolvedTurns = if (active && rawTurns == 0 && activeJobs == 0) 1 else rawTurns
                         val reason = body.optCleanString("reason", "").ifBlank { null }
+                        val startedSid = body.optCleanString("sessionId").ifBlank { null }
+                        val startedTid = body.optCleanString("turnId").ifBlank { null }
+                        lastReportedActiveTurns = resolvedTurns
+                        if (resolvedTurns > 0 && reason == "turn_start") {
+                            if (SafetyGate.onNewUserTurnStarted(startedSid, startedTid)) {
+                                onEvent("phone_emergency_stop_cleared", mapOf("sessionId" to (startedSid ?: "")))
+                            }
+                        }
                         GrassBagEngineService.updateNativeActiveWork(
                             ctx = context,
                             activeTurns = resolvedTurns,
                             activeJobs = activeJobs,
                             reason = reason
                         )
+                        // Guarantee Phone Control HUD & SafetyGate turn state ALWAYS stop when all DSH turns end!
+                        if (resolvedTurns == 0) {
+                            finalizeOrphanedPhoneHudIfIdle(reason = if (reason == "error") "error" else "completed")
+                        }
                         writeJson(
                             out,
                             200,
@@ -237,7 +314,7 @@ class PhoneControlDaemon(
                                 hadActiveTurn = hadActiveTurnBeforePause
                             )
                         }
-                        if (SafetyGate.isEmergencyStopped()) {
+                        if (SafetyGate.isEmergencyStoppedForCall(turnId)) {
                             writeJson(
                                 out,
                                 403,
@@ -245,7 +322,7 @@ class PhoneControlDaemon(
                                     .put("ok", false)
                                     .put("blocked", true)
                                     .put("reason", "emergency_stop_active")
-                                    .put("hint", "用户已触发急停，请立即停止后续手机操控。")
+                                    .put("hint", "用户已触发急停，请立即停止本轮手机操控。")
                             )
                             return
                         }
@@ -284,14 +361,28 @@ class PhoneControlDaemon(
                             holdWifiLock = true
                         )
 
-                        val res = dispatchTool(
-                            tool = tool,
-                            args = args,
-                            sessionId = sessionId,
-                            turnId = turnId,
-                            permissionPreset = permissionPreset,
-                            userApproved = userApproved
-                        )
+                        inFlightToolCalls.incrementAndGet()
+                        val res = try {
+                            dispatchTool(
+                                tool = tool,
+                                args = args,
+                                sessionId = sessionId,
+                                turnId = turnId,
+                                permissionPreset = permissionPreset,
+                                userApproved = userApproved
+                            )
+                        } finally {
+                            lastToolDoneAtMs = System.currentTimeMillis()
+                            if (inFlightToolCalls.decrementAndGet() <= 0 && lastReportedActiveTurns == 0) {
+                                // If turn-end arrived just as the final tool finished, sweep immediately!
+                                pool.execute {
+                                    runCatching { Thread.sleep(450) }
+                                    if (lastReportedActiveTurns == 0 && inFlightToolCalls.get() == 0) {
+                                        finalizeOrphanedPhoneHudIfIdle("completed")
+                                    }
+                                }
+                            }
+                        }
                         val blocked = res.optBoolean("blocked", false)
                         val status = if (blocked) 403 else 200
                         writeJson(out, status, res)
@@ -579,7 +670,7 @@ class PhoneControlDaemon(
                 JSONObject().put("ok", true).put("waitedMs", ms)
             }
             "phone_screen" -> {
-                val svc = GrassBagAccessibilityService.current() ?: return accessibilityMissingError()
+                val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
                 val pkg = svc.currentForegroundPackage()
                 val appLabel = svc.resolveAppLabel(pkg)
                 if (pkg != "dev.grassbag.grassbag") {
@@ -600,7 +691,7 @@ class PhoneControlDaemon(
                 svc.captureScreenTree(maxNodes)
             }
             "phone_screenshot" -> {
-                val svc = GrassBagAccessibilityService.current() ?: return accessibilityMissingError()
+                val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
                 val pkg = svc.currentForegroundPackage()
                 val appLabel = svc.resolveAppLabel(pkg)
                 val denied = gateAndConfirm(
@@ -621,7 +712,7 @@ class PhoneControlDaemon(
                 )
             }
             "phone_tap", "phone_long_press" -> {
-                val svc = GrassBagAccessibilityService.current() ?: return accessibilityMissingError()
+                val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
                 val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true)
                 if (blockedMultiWin != null) {
                     SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
@@ -688,12 +779,30 @@ class PhoneControlDaemon(
                     }
                 }
                 val dur = if (isLong) args.optLong("durationMs", 650L).coerceIn(400L, 1800L) else 65L
-                svc.executeTapGesture(x.toFloat(), y.toFloat(), dur, elemLabel).apply {
+                val tapRes = svc.executeTapGesture(x.toFloat(), y.toFloat(), dur, elemLabel).apply {
                     if (!elemLabel.isNullOrBlank()) put("label", elemLabel)
                 }
+                if (!tapRes.optBoolean("ok", false) &&
+                    !SafetyGate.isEmergencyStoppedForCall(turnId) &&
+                    AdbPrivilegeController.activePrivilegeChannel() != "none"
+                ) {
+                    val xi = x.toInt()
+                    val yi = y.toInt()
+                    val cmd = if (isLong) "input swipe $xi $yi $xi $yi $dur" else "input tap $xi $yi"
+                    val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_000L)
+                    if (shRes.ok) {
+                        return JSONObject()
+                            .put("ok", true)
+                            .put("x", x)
+                            .put("y", y)
+                            .put("via", shRes.channel)
+                            .apply { if (!elemLabel.isNullOrBlank()) put("label", elemLabel) }
+                    }
+                }
+                tapRes
             }
             "phone_swipe" -> {
-                val svc = GrassBagAccessibilityService.current() ?: return accessibilityMissingError()
+                val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
                 val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true)
                 if (blockedMultiWin != null) {
                     SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
@@ -739,10 +848,24 @@ class PhoneControlDaemon(
                         return JSONObject().put("ok", false).put("blocked", true).put("reason", "foreground_changed_or_stopped")
                     }
                 }
-                svc.executeSwipeGesture(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur)
+                val swipeRes = svc.executeSwipeGesture(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur)
+                if (!swipeRes.optBoolean("ok", false) &&
+                    !SafetyGate.isEmergencyStoppedForCall(turnId) &&
+                    AdbPrivilegeController.activePrivilegeChannel() != "none"
+                ) {
+                    val cmd = "input swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} ${dur.coerceIn(80L, 2000L)}"
+                    val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_500L)
+                    if (shRes.ok) {
+                        return JSONObject()
+                            .put("ok", true)
+                            .put("x1", x1).put("y1", y1).put("x2", x2).put("y2", y2)
+                            .put("via", shRes.channel)
+                    }
+                }
+                swipeRes
             }
             "phone_key" -> {
-                val svc = GrassBagAccessibilityService.current() ?: return accessibilityMissingError()
+                val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
                 val action = args.optCleanString("action", "back").ifBlank { "back" }.lowercase()
                 val label = when (action) {
                     "back" -> "返回上一页"
@@ -768,7 +891,7 @@ class PhoneControlDaemon(
                 svc.executeSystemAction(action)
             }
             "phone_type" -> {
-                val svc = GrassBagAccessibilityService.current() ?: return accessibilityMissingError()
+                val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
                 val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true)
                 if (blockedMultiWin != null) {
                     SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
@@ -900,6 +1023,13 @@ class PhoneControlDaemon(
                 val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
                 val launchErr = runCatching { launchCtx.startActivity(intent) }.exceptionOrNull()
                 if (launchErr != null) {
+                    val comp = intent.component?.flattenToShortString()
+                    if (comp != null && AdbPrivilegeController.activePrivilegeChannel() != "none") {
+                        val sh = AdbPrivilegeController.execPrivilegedShellSync("am start -n $comp", timeoutMs = 5_000L)
+                        if (sh.ok) {
+                            return JSONObject().put("ok", true).put("opened", resolvedLabel).put("resolvedPackage", resolvedPkg).put("via", sh.channel)
+                        }
+                    }
                     JSONObject().put("ok", false).put("reason", "activity_launch_failed:${launchErr.message ?: launchErr.javaClass.simpleName}")
                 } else {
                     JSONObject().put("ok", true).put("opened", resolvedLabel).put("resolvedPackage", resolvedPkg)
@@ -1051,7 +1181,37 @@ class PhoneControlDaemon(
                 JSONObject().put("ok", true).put("returned", true)
             }
             "phone_shell" -> {
-                JSONObject().put("ok", false).put("reason", "unsupported_shizuku_not_integrated")
+                val cmd = args.optCleanString("command", "").ifBlank { args.optCleanString("cmd", "") }.trim()
+                if (cmd.isEmpty()) {
+                    return JSONObject().put("ok", false).put("reason", "empty_command")
+                }
+                val svc = GrassBagAccessibilityService.current()
+                val fgPkg = svc?.currentForegroundPackage()
+                val blockedWin = svc?.findBlockedVisibleWindowPackage(ignoreSelf = true)
+                if (SafetyGate.isPackageBlocked(fgPkg) || blockedWin != null) {
+                    return JSONObject().put("ok", false).put("blocked", true).put("reason", "blocked_sensitive_package")
+                }
+                val denied = gateAndConfirm(
+                    tool = tool,
+                    targetPackage = fgPkg ?: "shell",
+                    targetAppLabel = "本机特权 Shell",
+                    actionSummary = "执行特权指令：${cmd.take(64)}",
+                    hudActionLabel = "执行系统指令",
+                    sessionId = sessionId,
+                    turnId = turnId,
+                    permissionPreset = permissionPreset,
+                    isSensitiveTarget = true,
+                    userApproved = userApproved
+                )
+                if (denied != null) return denied
+                val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 20_000L)
+                JSONObject()
+                    .put("ok", shRes.ok)
+                    .put("exitCode", shRes.exitCode)
+                    .put("stdout", shRes.stdout)
+                    .put("stderr", shRes.stderr)
+                    .put("channel", shRes.channel)
+                    .apply { if (shRes.error != null) put("error", shRes.error) }
             }
             else -> JSONObject().put("ok", false).put("reason", "unknown_tool:$tool")
         }

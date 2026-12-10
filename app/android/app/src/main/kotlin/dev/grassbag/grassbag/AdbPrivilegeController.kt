@@ -7,6 +7,11 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -188,6 +193,71 @@ object AdbPrivilegeController {
     private var connectDiscoveryListener: NsdManager.DiscoveryListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val autoConnectInFlight = AtomicBoolean(false)
+    private val autoHealInFlight = AtomicBoolean(false)
+    @Volatile
+    private var lastAutoHealAttemptMs: Long = 0L
+    @Volatile
+    private var manualA11ySettingsOpenedAtMs: Long = 0L
+
+    private const val PREFS_PRIV = "gb_adb_priv_v1"
+    private const val KEY_A11Y_AUTO_HEAL_ARMED = "a11y_auto_heal_armed"
+
+    fun isAccessibilityAutoHealArmed(): Boolean {
+        if (!::appCtx.isInitialized) return false
+        val sp = appCtx.getSharedPreferences(PREFS_PRIV, Context.MODE_PRIVATE)
+        return sp.getBoolean(KEY_A11Y_AUTO_HEAL_ARMED, false)
+    }
+
+    fun setAccessibilityAutoHealArmed(armed: Boolean) {
+        if (!::appCtx.isInitialized) return
+        appCtx.getSharedPreferences(PREFS_PRIV, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_A11Y_AUTO_HEAL_ARMED, armed)
+            .apply()
+    }
+
+    /**
+     * Called when the user explicitly taps manual "无障碍设置" in GrassBag so if they intentionally
+     * flip the switch OFF inside System Settings within the next 45s, the watchdog respects their choice.
+     */
+    fun noteManualAccessibilitySettingsOpened() {
+        manualA11ySettingsOpenedAtMs = SystemClock.elapsedRealtime()
+    }
+
+    fun canAutoEnableAccessibility(): Boolean =
+        hasWriteSecureSettingsPermission() ||
+            (isShizukuAuthorized() && isShizukuHealthy(forceProbe = false)) ||
+            connectedAdbSerial.isNotBlank() ||
+            (ensureRuntime()?.let { hasSavedAdbKeypair(it) } == true)
+
+    private fun scheduleAccessibilityAutoHeal(trigger: String, delayMs: Long = 380L) {
+        if (!::appCtx.isInitialized) return
+        mainHandler.postDelayed({
+            worker.execute {
+                runCatching {
+                    if (GrassBagAccessibilityService.isRunning()) {
+                        setAccessibilityAutoHealArmed(true)
+                        return@execute
+                    }
+                    // Respect explicit manual toggle-off in System Settings
+                    val recentlyOpenedManualSettings =
+                        manualA11ySettingsOpenedAtMs > 0L &&
+                            (SystemClock.elapsedRealtime() - manualA11ySettingsOpenedAtMs) < 45_000L
+                    if (recentlyOpenedManualSettings && !GrassBagAccessibilityService.isSettingEnabled(appCtx)) {
+                        setAccessibilityAutoHealArmed(false)
+                        return@execute
+                    }
+                    if (!isAccessibilityAutoHealArmed() && !GrassBagAccessibilityService.isSettingEnabled(appCtx)) {
+                        return@execute
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastAutoHealAttemptMs < 3_500L) return@execute
+                    if (!canAutoEnableAccessibility()) return@execute
+                    ensureAccessibilityEnabledAndBoundSync(timeoutMs = 2_800L, trigger = trigger)
+                }
+            }
+        }, delayMs)
+    }
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         Log.i(TAG, "Shizuku binder received")
@@ -230,8 +300,45 @@ object AdbPrivilegeController {
         }.onFailure { err ->
             Log.w(TAG, "Shizuku listener registration warning: ${err.message}")
         }
-        // Passively start connect-port mDNS watcher on Android 11+ if an ADB keypair already exists
-        // so previously paired devices auto-connect seamlessly on launch!
+
+        // Arm auto-heal immediately if Accessibility is currently running or enabled in Settings.Secure,
+        // and monitor both live service state & Settings.Secure changes so OEM background auto-close
+        // (e.g. OriginOS / HyperOS / ColorOS) is healed automatically whenever ADB/Shizuku/WRITE_SECURE_SETTINGS is authorized!
+        runCatching {
+            if (GrassBagAccessibilityService.isRunning() || GrassBagAccessibilityService.isSettingEnabled(appCtx)) {
+                setAccessibilityAutoHealArmed(true)
+            }
+            GrassBagAccessibilityService.addStateListener { connected ->
+                if (connected) {
+                    setAccessibilityAutoHealArmed(true)
+                } else {
+                    scheduleAccessibilityAutoHeal("a11y_service_unbound", delayMs = 420L)
+                }
+            }
+            appCtx.contentResolver.registerContentObserver(
+                Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
+                false,
+                object : ContentObserver(mainHandler) {
+                    override fun onChange(selfChange: Boolean) {
+                        if (GrassBagAccessibilityService.isSettingEnabled(appCtx)) {
+                            if (GrassBagAccessibilityService.isRunning()) {
+                                setAccessibilityAutoHealArmed(true)
+                            } else {
+                                scheduleAccessibilityAutoHeal("a11y_setting_on_but_unbound", delayMs = 450L)
+                            }
+                        } else {
+                            scheduleAccessibilityAutoHeal("a11y_setting_cleared", delayMs = 450L)
+                        }
+                    }
+                }
+            )
+            // Initial startup self-heal check if Accessibility was closed while app was dead
+            if (!GrassBagAccessibilityService.isRunning()) {
+                scheduleAccessibilityAutoHeal("app_init", delayMs = 600L)
+            }
+        }
+
+        // Passively start connect-port mDNS watcher & Wi-Fi auto-reconnect on Android 11+ if an ADB keypair exists!
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             worker.execute {
                 runCatching {
@@ -241,6 +348,29 @@ object AdbPrivilegeController {
                         refreshConnectedAdbDevicesSync(rt, force = true)
                     }
                 }
+            }
+            runCatching {
+                val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val req = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build()
+                cm?.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        worker.execute {
+                            runCatching {
+                                val rt = ensureRuntime() ?: return@execute
+                                if (!hasSavedAdbKeypair(rt) || connectedAdbSerial.isNotBlank()) return@execute
+                                if (isShizukuAuthorized() && isShizukuHealthy(forceProbe = false)) return@execute
+                                ensureConnectDiscoveryStarted()
+                                if (discoveredConnectPort <= 0 && hasWriteSecureSettingsPermission()) {
+                                    runCatching {
+                                        Settings.Global.putInt(appCtx.contentResolver, "adb_wifi_enabled", 1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
             }
         }
     }
@@ -1298,6 +1428,12 @@ object AdbPrivilegeController {
             "device_config" -> "device_config" to tokens.subList(1, tokens.size).toTypedArray()
             "dpm" -> "device_policy" to tokens.subList(1, tokens.size).toTypedArray()
             "wm" -> "window" to tokens.subList(1, tokens.size).toTypedArray()
+            "input" -> "input" to tokens.subList(1, tokens.size).toTypedArray()
+            "am" -> "activity" to tokens.subList(1, tokens.size).toTypedArray()
+            "ime" -> "ime" to tokens.subList(1, tokens.size).toTypedArray()
+            "statusbar" -> "statusbar" to tokens.subList(1, tokens.size).toTypedArray()
+            "media_session" -> "media_session" to tokens.subList(1, tokens.size).toTypedArray()
+            "notification" -> "notification" to tokens.subList(1, tokens.size).toTypedArray()
             else -> null
         }
     }
@@ -2187,10 +2323,125 @@ object AdbPrivilegeController {
     }
 
     /**
-     * Pure-Binder 1-Tap Permission Auto-Granter via `ShizukuBinderWrapper` -> `system_server`:
-     * Grants all 6 core permission groups + permanent `WRITE_SECURE_SETTINGS` in ~80ms with ZERO
-     * `sh` subprocesses and ZERO `Shizuku.newProcess()` risk.
+     * Automatically re-enables and waits for `GrassBagAccessibilityService` to bind whenever
+     * Accessibility was auto-closed/unbound by the OS/OEM and ANY authorized channel exists:
+     *  1) Permanent in-process `WRITE_SECURE_SETTINGS` (~5ms, works offline without Shizuku/Wi-Fi!)
+     *  2) Authorized Shizuku direct `ShizukuBinderWrapper` (`appops` + `package grant WRITE_SECURE_SETTINGS` + `settings`)
+     *  3) Connected / saved-keypair local Wireless ADB
      */
+    fun ensureAccessibilityEnabledAndBoundSync(
+        timeoutMs: Long = 2_800L,
+        trigger: String = "demand"
+    ): Boolean {
+        if (!::appCtx.isInitialized) return false
+        if (GrassBagAccessibilityService.isRunning()) {
+            setAccessibilityAutoHealArmed(true)
+            return true
+        }
+        if (!autoHealInFlight.compareAndSet(false, true)) {
+            val waitDeadline = SystemClock.elapsedRealtime() + timeoutMs
+            while (!GrassBagAccessibilityService.isRunning() && SystemClock.elapsedRealtime() < waitDeadline) {
+                runCatching { Thread.sleep(80) }
+            }
+            return GrassBagAccessibilityService.isRunning()
+        }
+        lastAutoHealAttemptMs = SystemClock.elapsedRealtime()
+        try {
+            val pkg = appCtx.packageName
+            val a11yFull = "$pkg/${GrassBagAccessibilityService::class.java.name}"
+            val a11yShort = "$pkg/.GrassBagAccessibilityService"
+            val sdk = Build.VERSION.SDK_INT
+            val wasSettingOn = GrassBagAccessibilityService.isSettingEnabled(appCtx)
+            val forceRebind = wasSettingOn && !GrassBagAccessibilityService.isRunning()
+            var wrote = false
+
+            // Tier 1: Direct in-process ContentResolver via permanently granted WRITE_SECURE_SETTINGS
+            if (hasWriteSecureSettingsPermission()) {
+                wrote = enableAccessibilityInProcessViaSecureSettings(forceRebind)
+            }
+
+            // Tier 2: Shizuku direct Binder (also permanently grants WRITE_SECURE_SETTINGS for future offline heals!)
+            if (!wrote && isShizukuAuthorized()) {
+                val userId = AndroidProcess.myUid() / 100_000
+                if (sdk >= 33) {
+                    val opArgs = if (userId != 0) arrayOf("set", "--user", userId.toString(), pkg, "ACCESS_RESTRICTED_SETTINGS", "allow")
+                    else arrayOf("set", pkg, "ACCESS_RESTRICTED_SETTINGS", "allow")
+                    execSystemServiceShellCommandViaShizuku("appops", opArgs, timeoutMs = 2_500L, skipAuthRecheck = true)
+                }
+                val grantArgs = if (userId != 0) arrayOf("grant", "--user", userId.toString(), pkg, Manifest.permission.WRITE_SECURE_SETTINGS)
+                else arrayOf("grant", pkg, Manifest.permission.WRITE_SECURE_SETTINGS)
+                execSystemServiceShellCommandViaShizuku("package", grantArgs, timeoutMs = 2_500L, skipAuthRecheck = true)
+
+                wrote = enableAccessibilityInProcessViaSecureSettings(forceRebind)
+                if (!wrote) {
+                    val curRes = execSystemServiceShellCommandViaShizuku(
+                        "settings",
+                        arrayOf("get", "secure", "enabled_accessibility_services"),
+                        timeoutMs = 2_500L,
+                        skipAuthRecheck = true
+                    )
+                    val (cleanList, nextList) = computeNextAccessibilityList(curRes.stdout, a11yFull, a11yShort)
+                    if (forceRebind) {
+                        execSystemServiceShellCommandViaShizuku(
+                            "settings",
+                            arrayOf("put", "secure", "enabled_accessibility_services", cleanList),
+                            timeoutMs = 2_500L,
+                            skipAuthRecheck = true
+                        )
+                        runCatching { Thread.sleep(220) }
+                    }
+                    val p1 = execSystemServiceShellCommandViaShizuku(
+                        "settings",
+                        arrayOf("put", "secure", "enabled_accessibility_services", nextList),
+                        timeoutMs = 2_500L,
+                        skipAuthRecheck = true
+                    )
+                    val p2 = execSystemServiceShellCommandViaShizuku(
+                        "settings",
+                        arrayOf("put", "secure", "accessibility_enabled", "1"),
+                        timeoutMs = 2_500L,
+                        skipAuthRecheck = true
+                    )
+                    wrote = p1.ok && p2.ok
+                }
+            }
+
+            // Tier 3: Local Wireless ADB
+            if (!wrote) {
+                val cmd = buildString {
+                    if (sdk >= 33) append("cmd appops set '$pkg' ACCESS_RESTRICTED_SETTINGS allow >/dev/null 2>&1 || true; ")
+                    append("pm grant '$pkg' android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1 || true; ")
+                    append("CUR=\$(settings get secure enabled_accessibility_services 2>/dev/null || echo ''); ")
+                    append("if [ \"\$CUR\" = 'null' ]; then CUR=''; fi; ")
+                    append("CLEAN=''; OLD_IFS=\"\$IFS\"; IFS=':'; ")
+                    append("for it in \$CUR; do if [ -n \"\$it\" ] && [ \"\$it\" != '$a11yFull' ] && [ \"\$it\" != '$a11yShort' ]; then ")
+                    append("if [ -z \"\$CLEAN\" ]; then CLEAN=\"\$it\"; else CLEAN=\"\${CLEAN}:\${it}\"; fi; fi; done; IFS=\"\$OLD_IFS\"; ")
+                    if (forceRebind) append("settings put secure enabled_accessibility_services \"\$CLEAN\" >/dev/null 2>&1 || true; sleep 0.22; ")
+                    append("if [ -z \"\$CLEAN\" ]; then NEXT='$a11yFull'; else NEXT=\"\${CLEAN}:$a11yFull\"; fi; ")
+                    append("settings put secure enabled_accessibility_services \"\$NEXT\" && settings put secure accessibility_enabled 1")
+                }
+                val adbRes = execViaWirelessAdbIfConnectedSync(cmd, timeoutMs = 8_000L)
+                wrote = adbRes?.ok == true || enableAccessibilityInProcessViaSecureSettings(false)
+            }
+
+            if (!wrote) return false
+
+            setAccessibilityAutoHealArmed(true)
+            val deadline = SystemClock.elapsedRealtime() + timeoutMs.coerceIn(400L, 5_000L)
+            while (!GrassBagAccessibilityService.isRunning() && SystemClock.elapsedRealtime() < deadline) {
+                runCatching { Thread.sleep(85) }
+            }
+            val bound = GrassBagAccessibilityService.isRunning()
+            if (bound) {
+                Log.i(TAG, "Auto-healed GrassBagAccessibilityService (trigger=$trigger)")
+                lastStatusMessage = "已自动恢复无障碍服务连接"
+                emitStateAsync()
+            }
+            return bound
+        } finally {
+            autoHealInFlight.set(false)
+        }
+    }
     private fun grantAllPermissionsViaShizukuBinderSync(
         pkg: String,
         a11yFull: String,

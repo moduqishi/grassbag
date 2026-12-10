@@ -1253,7 +1253,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
     }
     _dragSpring = SingleSpringController(
       vsync: this,
-      spring: GlassSpring.snappy(duration: const Duration(milliseconds: 300)),
+      spring: GrassBagMotion.sheetSpring,
       initialValue: 0.0,
     )..addListener(_syncDragBarrierProgress);
     _bodyScrollCtrl.addListener(_onBodyScroll);
@@ -1483,14 +1483,9 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                             builder: (_, __) {
                               final dragging = _draggingNotifier.value;
                               final pull = (_dragSpring.value.abs() / 72.0).clamp(0.0, 1.0);
-                              final w = dragging ? (44.0 + 10.0 * pull) : 38.0;
-                              final boost = dragging ? (0.35 + 0.65 * pull) : 0.0;
-                              return AnimatedContainer(
-                                duration: GrassBagMotion.duration(
-                                  context,
-                                  Duration(milliseconds: dragging ? 45 : 160),
-                                ),
-                                curve: Curves.easeOutCubic,
+                              final w = dragging ? (44.0 + 10.0 * pull) : (38.0 + 12.0 * pull);
+                              final boost = dragging ? (0.35 + 0.65 * pull) : (0.5 * pull);
+                              return Container(
                                 width: w,
                                 height: 4,
                                 decoration: BoxDecoration(
@@ -1518,22 +1513,42 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                   ],
                   Builder(
                     builder: (hdrCtx) {
-                      final compactForKb = !isDesktopDialog &&
-                          (GrassBagSheetMetrics.maybeOf(hdrCtx)?.keyboardVisible ?? false);
+                      final metrics = GrassBagSheetMetrics.maybeOf(hdrCtx);
+                      final kbT = isDesktopDialog
+                          ? 0.0
+                          : (metrics?.keyboardProgress ??
+                              ((metrics?.keyboardVisible ?? false) ? 1.0 : 0.0));
+                      final keepFactor = (1.0 - kbT).clamp(0.0, 1.0);
                       return Padding(
-                        padding: EdgeInsets.fromLTRB(4, compactForKb ? 0 : 4, 0, compactForKb ? 8 : 14),
+                        padding: EdgeInsets.fromLTRB(
+                          4,
+                          4.0 * keepFactor,
+                          0,
+                          8.0 + 6.0 * keepFactor,
+                        ),
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.center,
                           children: [
-                            if (widget.icon != null && !compactForKb) ...[
-                              GrassBagSquircleIcon(
-                                icon: widget.icon!,
-                                color: widget.iconColor ?? t.primary,
-                                size: 36,
-                                iconSize: 17.5,
+                            if (widget.icon != null && keepFactor > 0.01)
+                              ClipRect(
+                                child: Align(
+                                  alignment: Alignment.centerLeft,
+                                  widthFactor: keepFactor,
+                                  heightFactor: math.max(0.75, keepFactor),
+                                  child: GrassBagControlledOpacity(
+                                    opacity: keepFactor,
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(right: 11),
+                                      child: GrassBagSquircleIcon(
+                                        icon: widget.icon!,
+                                        color: widget.iconColor ?? t.primary,
+                                        size: 36,
+                                        iconSize: 17.5,
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               ),
-                              const SizedBox(width: 11),
-                            ],
                             Expanded(
                               child: GestureDetector(
                                 behavior: HitTestBehavior.opaque,
@@ -1547,25 +1562,34 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontSize: compactForKb ? 16.0 : 17.5,
+                                        fontSize: 16.0 + 1.5 * keepFactor,
                                         fontWeight: FontWeight.w700,
                                         letterSpacing: -0.35,
                                         color: t.text,
                                       ),
                                     ),
-                                    if (!compactForKb &&
+                                    if (keepFactor > 0.01 &&
                                         widget.subtitle != null &&
                                         widget.subtitle!.isNotEmpty)
-                                      Padding(
-                                        padding: const EdgeInsets.only(top: 2.5),
-                                        child: Text(
-                                          widget.subtitle!,
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 12.2,
-                                            height: 1.35,
-                                            color: t.text3,
+                                      ClipRect(
+                                        child: Align(
+                                          alignment: Alignment.topLeft,
+                                          heightFactor: keepFactor,
+                                          child: GrassBagControlledOpacity(
+                                            opacity: keepFactor,
+                                            child: Padding(
+                                              padding: const EdgeInsets.only(top: 2.5),
+                                              child: Text(
+                                                widget.subtitle!,
+                                                maxLines: 2,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 12.2,
+                                                  height: 1.35,
+                                                  color: t.text3,
+                                                ),
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -1863,17 +1887,20 @@ class _GrassBagSheetRouteTransitionState
         valueListenable: _dismissedByDrag,
         child: widget.child,
         builder: (_, byDrag, child) {
-          if (byDrag) {
-            return GrassBagMaterializeTransition(
-              animation: widget.animation,
+          // Keep constant SlideTransition -> GrassBagMaterializeTransition tree depth when
+          // `byDrag` flips on swipe-dismiss so `_IntrinsicLiquidGlassSheetState` NEVER unmounts
+          // or resets `_dragSpring` back to y=0!
+          return SlideTransition(
+            position: byDrag ? const AlwaysStoppedAnimation<Offset>(Offset.zero) : _sheetSlide,
+            child: GrassBagMaterializeTransition(
+              animation: byDrag ? widget.animation : kAlwaysCompleteAnimation,
               tier: widget.tier,
               alignment: Alignment.bottomCenter,
               scaleFrom: 1.0,
               contentSigma: 0.0,
               child: child!,
-            );
-          }
-          return SlideTransition(position: _sheetSlide, child: child!);
+            ),
+          );
         },
       );
     } else if (widget.tier == GrassBagGlassTier.solid || kIsWeb) {
@@ -1935,12 +1962,14 @@ class GrassBagSheetMetrics extends InheritedWidget {
     required this.expanded,
     required this.maxBodyHeight,
     this.keyboardVisible = false,
+    this.keyboardProgress = 0.0,
     required super.child,
   });
 
   final bool expanded;
   final double maxBodyHeight;
   final bool keyboardVisible;
+  final double keyboardProgress;
 
   static GrassBagSheetMetrics? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<GrassBagSheetMetrics>();
@@ -1949,6 +1978,7 @@ class GrassBagSheetMetrics extends InheritedWidget {
   bool updateShouldNotify(GrassBagSheetMetrics oldWidget) =>
       expanded != oldWidget.expanded ||
       keyboardVisible != oldWidget.keyboardVisible ||
+      (keyboardProgress - oldWidget.keyboardProgress).abs() > 0.02 ||
       (maxBodyHeight - oldWidget.maxBodyHeight).abs() > 1.0;
 }
 
@@ -1979,16 +2009,12 @@ class _SheetKeyboardFrameState extends State<_SheetKeyboardFrame>
     with SingleTickerProviderStateMixin {
   Timer? _settleTimer;
   double? _settledMaxH;
-  double _lastKbInset = -1.0;
-  double _lastViewportH = -1.0;
-  bool _lastExpanded = false;
   bool _ensureVisibleScheduled = false;
   late final SingleSpringController _expandSpring;
 
   @override
   void initState() {
     super.initState();
-    _lastExpanded = widget.expanded;
     _expandSpring = SingleSpringController(
       vsync: this,
       spring: GrassBagMotion.sheetSpring,
@@ -2055,38 +2081,21 @@ class _SheetKeyboardFrameState extends State<_SheetKeyboardFrame>
         : defaultCapH;
     final expandedCapH = math.max(hintedCapH, widget.size.height - topMargin - baseMargin);
     final kbVisible = kbInset > 40.0;
-    final capH = (widget.expanded || (kbVisible && !widget.isDesktopDialog))
+    final kbProgress = (kbInset / 160.0).clamp(0.0, 1.0);
+    final capH = widget.expanded
         ? expandedCapH
-        : hintedCapH;
+        : (widget.isDesktopDialog
+            ? hintedCapH
+            : (hintedCapH + (expandedCapH - hintedCapH) * kbProgress));
     final unclampedMaxH = math.min(capH, rawAvailableH).clamp(88.0, capH);
-    final viewportResized =
-        _lastViewportH > 0 && (widget.size.height - _lastViewportH).abs() > 1.0;
-    final expandedChanged = _lastExpanded != widget.expanded;
 
-    // Shrink promptly whenever the rising keyboard impinges on a tall sheet (never let the
-    // bottom action bar or focused input sink behind the keyboard for 90ms!), while keeping
-    // upward expansion settled cleanly once the keyboard finishes dismissing.
     final prevSettled = _settledMaxH;
-    final shrinkingForKeyboard = prevSettled != null && unclampedMaxH < prevSettled - 1.0;
-    if (prevSettled == null || kbInset <= 0.5 || viewportResized || expandedChanged) {
-      _settleTimer?.cancel();
-      _settledMaxH = unclampedMaxH;
-    } else if (shrinkingForKeyboard) {
-      _settleTimer?.cancel();
-      _settledMaxH = unclampedMaxH;
+    // Track live 120Hz keyboard opening AND closing smoothly without a 90ms post-flight freeze/snap!
+    _settleTimer?.cancel();
+    _settledMaxH = unclampedMaxH;
+    if (prevSettled != null && unclampedMaxH < prevSettled - 1.0) {
       _scheduleEnsureFocusedVisible();
-    } else if ((kbInset - _lastKbInset).abs() > 0.5) {
-      _settleTimer?.cancel();
-      final targetMaxH = unclampedMaxH;
-      _settleTimer = Timer(const Duration(milliseconds: 90), () {
-        if (mounted && _settledMaxH != targetMaxH) {
-          setState(() => _settledMaxH = targetMaxH);
-        }
-      });
     }
-    _lastKbInset = kbInset;
-    _lastViewportH = widget.size.height;
-    _lastExpanded = widget.expanded;
 
     final collapsedMaxH = math.min(hintedCapH, rawAvailableH).clamp(88.0, hintedCapH);
     final expandedMaxH = math.min(expandedCapH, rawAvailableH).clamp(88.0, expandedCapH);
@@ -2121,8 +2130,9 @@ class _SheetKeyboardFrameState extends State<_SheetKeyboardFrame>
           final maxW = baseMaxW + (expandedMaxW - baseMaxW) * e;
           return GrassBagSheetMetrics(
             expanded: widget.expanded,
-            maxBodyHeight: math.max(180.0, springMaxH - (kbVisible ? 72.0 : 120.0)),
+            maxBodyHeight: math.max(180.0, springMaxH - (120.0 - 48.0 * kbProgress)),
             keyboardVisible: kbVisible,
+            keyboardProgress: kbProgress,
             child: CustomSingleChildLayout(
               delegate: _SafeSheetKeyboardLayoutDelegate(
                 isDesktopDialog: widget.isDesktopDialog,
@@ -6313,14 +6323,22 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
       return SelectionArea(
         onSelectionChanged: (c) => _selectedDiffContent = c,
         contextMenuBuilder: diffContextMenu,
-        child: Scrollbar(
-          controller: _vScrollCtrl,
-          child: ListView.builder(
+        child: MediaQuery.removePadding(
+          context: context,
+          removeTop: true,
+          removeBottom: true,
+          removeLeft: true,
+          removeRight: true,
+          child: Scrollbar(
             controller: _vScrollCtrl,
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            itemCount: visibleCount,
-            physics: const BouncingScrollPhysics(),
-            itemBuilder: (_, idx) => buildDiffRow(idx, wrap: true),
+            notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+            child: ListView.builder(
+              controller: _vScrollCtrl,
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              itemCount: visibleCount,
+              physics: const BouncingScrollPhysics(),
+              itemBuilder: (_, idx) => buildDiffRow(idx, wrap: true),
+            ),
           ),
         ),
       );
@@ -6336,27 +6354,34 @@ class _DiffSheetBodyState extends ConsumerState<_DiffSheetBody> {
         return SelectionArea(
           onSelectionChanged: (c) => _selectedDiffContent = c,
           contextMenuBuilder: diffContextMenu,
-          child: Scrollbar(
-            controller: _vScrollCtrl,
-            notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+          child: MediaQuery.removePadding(
+            context: ctx,
+            removeTop: true,
+            removeBottom: true,
+            removeLeft: true,
+            removeRight: true,
             child: Scrollbar(
-              controller: _hScrollCtrl,
-              notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
-              child: SingleChildScrollView(
+              controller: _vScrollCtrl,
+              notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+              child: Scrollbar(
                 controller: _hScrollCtrl,
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                child: SizedBox(
-                  width: effectiveW.clamp(280.0, 12000.0),
-                  height: box.maxHeight,
-                  child: ListView.builder(
-                    controller: _vScrollCtrl,
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    itemCount: visibleCount,
-                    itemExtent: rowExtent,
-                    cacheExtent: 360,
-                    physics: const BouncingScrollPhysics(),
-                    itemBuilder: (_, idx) => buildDiffRow(idx, wrap: false),
+                notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
+                child: SingleChildScrollView(
+                  controller: _hScrollCtrl,
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  child: SizedBox(
+                    width: effectiveW.clamp(280.0, 12000.0),
+                    height: box.maxHeight,
+                    child: ListView.builder(
+                      controller: _vScrollCtrl,
+                      padding: const EdgeInsets.fromLTRB(0, 6, 0, 14),
+                      itemCount: visibleCount,
+                      itemExtent: rowExtent,
+                      cacheExtent: 360,
+                      physics: const BouncingScrollPhysics(),
+                      itemBuilder: (_, idx) => buildDiffRow(idx, wrap: false),
+                    ),
                   ),
                 ),
               ),
@@ -7019,14 +7044,22 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
                                   return SelectionArea(
                                     onSelectionChanged: (c) => _selectedLogContent = c,
                                     contextMenuBuilder: logContextMenu,
-                                    child: Scrollbar(
-                                      controller: _vCtrl,
-                                      child: ListView.builder(
+                                    child: MediaQuery.removePadding(
+                                      context: context,
+                                      removeTop: true,
+                                      removeBottom: true,
+                                      removeLeft: true,
+                                      removeRight: true,
+                                      child: Scrollbar(
                                         controller: _vCtrl,
-                                        padding: const EdgeInsets.symmetric(vertical: 8),
-                                        itemCount: visible.length,
-                                        physics: const BouncingScrollPhysics(),
-                                        itemBuilder: (_, vi) => buildLogRow(vi, wrap: true),
+                                        notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+                                        child: ListView.builder(
+                                          controller: _vCtrl,
+                                          padding: const EdgeInsets.symmetric(vertical: 8),
+                                          itemCount: visible.length,
+                                          physics: const BouncingScrollPhysics(),
+                                          itemBuilder: (_, vi) => buildLogRow(vi, wrap: true),
+                                        ),
                                       ),
                                     ),
                                   );
@@ -7037,25 +7070,32 @@ class _CommandOutputSheetBodyState extends ConsumerState<_CommandOutputSheetBody
                                 return SelectionArea(
                                   onSelectionChanged: (c) => _selectedLogContent = c,
                                   contextMenuBuilder: logContextMenu,
-                                  child: Scrollbar(
-                                    controller: _vCtrl,
-                                    notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+                                  child: MediaQuery.removePadding(
+                                    context: context,
+                                    removeTop: true,
+                                    removeBottom: true,
+                                    removeLeft: true,
+                                    removeRight: true,
                                     child: Scrollbar(
-                                      controller: _hCtrl,
-                                      notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
-                                      child: SingleChildScrollView(
+                                      controller: _vCtrl,
+                                      notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
+                                      child: Scrollbar(
                                         controller: _hCtrl,
-                                        scrollDirection: Axis.horizontal,
-                                        physics: const BouncingScrollPhysics(),
-                                        child: SizedBox(
-                                          width: contentW.clamp(280.0, 12000.0),
-                                          height: box.maxHeight,
-                                          child: ListView.builder(
-                                            controller: _vCtrl,
-                                            padding: const EdgeInsets.symmetric(vertical: 8),
-                                            itemCount: visible.length,
-                                            physics: const BouncingScrollPhysics(),
-                                            itemBuilder: (_, vi) => buildLogRow(vi, wrap: false),
+                                        notificationPredicate: (n) => n.metrics.axis == Axis.horizontal,
+                                        child: SingleChildScrollView(
+                                          controller: _hCtrl,
+                                          scrollDirection: Axis.horizontal,
+                                          physics: const BouncingScrollPhysics(),
+                                          child: SizedBox(
+                                            width: contentW.clamp(280.0, 12000.0),
+                                            height: box.maxHeight,
+                                            child: ListView.builder(
+                                              controller: _vCtrl,
+                                              padding: const EdgeInsets.fromLTRB(0, 8, 0, 14),
+                                              itemCount: visible.length,
+                                              physics: const BouncingScrollPhysics(),
+                                              itemBuilder: (_, vi) => buildLogRow(vi, wrap: false),
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -7185,7 +7225,10 @@ class _SheetOptionRow extends StatelessWidget {
                     accent.withValues(alpha: t.isDark ? 0.22 : 0.12),
                     accent.withValues(alpha: t.isDark ? 0.11 : 0.055),
                   ]
-                : const [Colors.transparent, Colors.transparent],
+                : [
+                    accent.withValues(alpha: 0.0),
+                    accent.withValues(alpha: 0.0),
+                  ],
           ),
           shape: RoundedSuperellipseBorder(
             borderRadius: BorderRadius.circular(12),
@@ -7261,28 +7304,32 @@ class _SheetOptionRow extends StatelessWidget {
               const SizedBox(width: 4),
               trailingExtra!,
             ],
-            AnimatedSwitcher(
-              duration: GrassBagMotion.duration(context, const Duration(milliseconds: 170)),
-              switchInCurve: GrassBagMotion.nonOverlappingInCurve,
-              switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
-              transitionBuilder: (child, anim) => FadeTransition(
-                opacity: anim,
-                child: ScaleTransition(
-                  scale: Tween<double>(begin: 0.72, end: 1.0).animate(anim),
-                  child: child,
+            SizedBox(
+              width: 27,
+              height: 21,
+              child: AnimatedSwitcher(
+                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 170)),
+                switchInCurve: GrassBagMotion.nonOverlappingInCurve,
+                switchOutCurve: GrassBagMotion.nonOverlappingOutCurve,
+                transitionBuilder: (child, anim) => FadeTransition(
+                  opacity: anim,
+                  child: ScaleTransition(
+                    scale: Tween<double>(begin: 0.72, end: 1.0).animate(anim),
+                    child: child,
+                  ),
                 ),
+                child: selected
+                    ? Padding(
+                        key: const ValueKey('opt-selected'),
+                        padding: const EdgeInsets.only(left: 6),
+                        child: Icon(
+                          CupertinoIcons.checkmark_circle_fill,
+                          size: 21,
+                          color: accent,
+                        ),
+                      )
+                    : const SizedBox.shrink(key: ValueKey('opt-idle')),
               ),
-              child: selected
-                  ? Padding(
-                      key: const ValueKey('opt-selected'),
-                      padding: const EdgeInsets.only(left: 6),
-                      child: Icon(
-                        CupertinoIcons.checkmark_circle_fill,
-                        size: 21,
-                        color: accent,
-                      ),
-                    )
-                  : const SizedBox.shrink(key: ValueKey('opt-idle')),
             ),
           ],
         ),
@@ -8011,8 +8058,7 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
                         opt.$2,
                         style: TextStyle(
                           fontSize: 11.5,
-                          fontWeight:
-                              _localeMode == opt.$1 ? FontWeight.w700 : FontWeight.w500,
+                          fontWeight: FontWeight.w600,
                           color: _localeMode == opt.$1 ? t.primary : t.text2,
                         ),
                       ),
@@ -8092,6 +8138,7 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
                                 fontFamily: 'monospace',
                                 fontSize: 12,
                                 fontWeight: FontWeight.w600,
+                                fontFeatures: const [FontFeature.tabularFigures()],
                                 color: t.err,
                               ),
                             ),
@@ -9403,7 +9450,9 @@ class _LightboxSurfaceSelectorPill extends StatelessWidget {
                         ? (t.isDark
                             ? Colors.white.withValues(alpha: 0.18)
                             : Colors.black.withValues(alpha: 0.09))
-                        : Colors.transparent,
+                        : (t.isDark
+                            ? Colors.white.withValues(alpha: 0.0)
+                            : Colors.black.withValues(alpha: 0.0)),
                     shape: const StadiumBorder(),
                   ),
                   child: Row(
@@ -9416,7 +9465,7 @@ class _LightboxSurfaceSelectorPill extends StatelessWidget {
                         style: TextStyle(
                           color: selected == opt ? fg : fg.withValues(alpha: 0.74),
                           fontSize: 11.8,
-                          fontWeight: selected == opt ? FontWeight.w700 : FontWeight.w500,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ],

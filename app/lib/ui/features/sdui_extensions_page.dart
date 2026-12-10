@@ -186,7 +186,15 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                           child: AnimatedSwitcher(
                             duration: GrassBagMotion.duration(
                               context,
-                              const Duration(milliseconds: 170),
+                              const Duration(milliseconds: 150),
+                            ),
+                            layoutBuilder: (currentChild, previousChildren) => Stack(
+                              alignment: Alignment.topCenter,
+                              children: [
+                                for (final prev in previousChildren)
+                                  Positioned(top: 0, left: 0, right: 0, child: prev),
+                                if (currentChild != null) currentChild,
+                              ],
                             ),
                             child: (_loading && activeView == null)
                                 ? GrassBagCard(

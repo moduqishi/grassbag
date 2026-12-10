@@ -630,6 +630,47 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
             });
           },
         ),
+        if (ref.read(appProvider).workspaces.isNotEmpty)
+          GrassBagContextMenuItem(
+            label: '移入工作区…',
+            icon: CupertinoIcons.folder_badge_plus,
+            onTap: () async {
+              await Future<void>.delayed(const Duration(milliseconds: 90));
+              if (!mounted || !context.mounted) return;
+              final snap = ref.read(appProvider);
+              showGrassBagSheet<void>(
+                context,
+                title: '移入工作区',
+                subtitle: '将「${s.title}」归入指定项目工作区',
+                icon: CupertinoIcons.folder_fill,
+                bodyBuilder: (sheetCtx) {
+                  final t = GrassBagTokens.of(sheetCtx);
+                  return GrassBagSheetSection(
+                    children: [
+                      for (final ws in snap.workspaces)
+                        GrassBagListTile(
+                          leading: GrassBagSquircleIcon(
+                            icon: CupertinoIcons.folder_fill,
+                            color: ws.id == s.workspaceId ? t.ok : t.primary,
+                            size: 32,
+                            iconSize: 15,
+                          ),
+                          title: Text(ws.name, style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                          subtitle: ws.path.isNotEmpty ? Text(ws.path, maxLines: 1, overflow: TextOverflow.ellipsis) : null,
+                          trailing: ws.id == s.workspaceId
+                              ? Icon(CupertinoIcons.checkmark_alt, size: 16, color: t.ok)
+                              : null,
+                          onTap: () async {
+                            Navigator.of(sheetCtx).pop();
+                            await ctrl.moveSessionToWorkspace(s.id, ws);
+                          },
+                        ),
+                    ],
+                  );
+                },
+              );
+            },
+          ),
         GrassBagContextMenuItem(
           label: (_cachedBranchBadgeBySessionId[s.id]?.familyIds.length ?? 0) >= 2
               ? '仅删除当前分支'
@@ -1053,32 +1094,42 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                       ),
                     ),
                   ),
-                  if (showCancel) ...[
-                    const SizedBox(width: 8),
-                    GrassBagSpringTap(
-                      pressedScale: 0.92,
-                      enablePointerGlow: false,
-                      haptic: true,
-                      minHitHeight: 36,
-                      onTap: () {
-                        _searchCtrl.clear();
-                        ctrl.setSearchQuery('');
-                        FocusScope.of(context).unfocus();
-                        _searchFocused.value = false;
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-                        child: Text(
-                          '取消',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: t.primary,
-                          ),
-                        ),
-                      ),
+                  AnimatedSize(
+                    duration: GrassBagMotion.duration(
+                      context,
+                      const Duration(milliseconds: 170),
                     ),
-                  ],
+                    curve: Curves.easeOutCubic,
+                    alignment: Alignment.centerRight,
+                    child: !showCancel
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding: const EdgeInsets.only(left: 8),
+                            child: GrassBagSpringTap(
+                              pressedScale: 0.92,
+                              enablePointerGlow: false,
+                              haptic: true,
+                              minHitHeight: 36,
+                              onTap: () {
+                                _searchCtrl.clear();
+                                ctrl.setSearchQuery('');
+                                FocusScope.of(context).unfocus();
+                                _searchFocused.value = false;
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                                child: Text(
+                                  '取消',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.primary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                  ),
                 ],
               );
             },
@@ -1123,50 +1174,56 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         ),
 
         // Subtle Workspace Filter + Compact Action Cluster (leaves ≥145dp for workspace label!)
-        if (crossWorkspacePendingCount > 0)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
-            child: GrassBagSpringTap(
-              haptic: true,
-              onTap: () {
-                ctrl.setSidebarWorkspaceFilter(null);
-                ctrl.setFilter(SessionFilter.pending);
-              },
-              child: GrassBagFresnelGlassSurface(
-                borderRadius: 12,
-                innerWell: true,
-                interactive: true,
-                tintColor: t.warnSoft,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                child: Row(
-                  children: [
-                    GrassBagStatusDot(size: 6.5, color: t.warn, pulsing: true),
-                    const SizedBox(width: 7),
-                    Expanded(
-                      child: Text(
-                        '其他工作区有 $crossWorkspacePendingCount 个对话待确认',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
-                          color: t.warn,
-                        ),
+        GrassBagSmoothDisclosure(
+          expanded: crossWorkspacePendingCount > 0,
+          fade: false,
+          child: crossWorkspacePendingCount <= 0
+              ? const SizedBox.shrink()
+              : Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+                  child: GrassBagSpringTap(
+                    haptic: true,
+                    onTap: () {
+                      ctrl.setSidebarWorkspaceFilter(null);
+                      ctrl.setFilter(SessionFilter.pending);
+                    },
+                    child: GrassBagFresnelGlassSurface(
+                      borderRadius: 12,
+                      innerWell: true,
+                      interactive: true,
+                      tintColor: t.warnSoft,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      child: Row(
+                        children: [
+                          GrassBagStatusDot(size: 6.5, color: t.warn, pulsing: true),
+                          const SizedBox(width: 7),
+                          Expanded(
+                            child: Text(
+                              '其他工作区有 $crossWorkspacePendingCount 个对话待确认',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                                color: t.warn,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            '查看 ›',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: t.warn,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    Text(
-                      '查看 ›',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w700,
-                        color: t.warn,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
-            ),
-          ),
+        ),
         ValueListenableBuilder<bool>(
           valueListenable: _searchFocused,
           builder: (_, searchFocused, child) => GrassBagSmoothDisclosure(
@@ -1541,8 +1598,12 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
         Builder(
           builder: (inboxCtx) {
             final inboxCount = ref.watch(appProvider.select((s) => s.pendingInboxCount));
-            if (inboxCount <= 0) return const SizedBox.shrink();
-            return Padding(
+            return GrassBagSmoothDisclosure(
+              expanded: inboxCount > 0,
+              fade: false,
+              child: inboxCount <= 0
+                  ? const SizedBox.shrink()
+                  : Padding(
               padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
               child: GrassBagSpringTap(
                 key: const ValueKey('drawer-pending-inbox-btn'),
@@ -1602,6 +1663,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                   ),
                 ),
               ),
+            ),
             );
           },
         ),
@@ -2971,12 +3033,12 @@ class _SessionListRowState extends State<_SessionListRow> {
                                   ? t.fill2
                                   : (_hovered
                                       ? t.fill1
-                                      : (swiped ? t.card : Colors.transparent)),
+                                      : (swiped ? t.card : t.fill1.withValues(alpha: 0.0))),
                               showActiveFill
                                   ? t.fill2
                                   : (_hovered
                                       ? t.fill1
-                                      : (swiped ? t.card : Colors.transparent)),
+                                      : (swiped ? t.card : t.fill1.withValues(alpha: 0.0))),
                             ],
                     ),
                     shape: RoundedSuperellipseBorder(

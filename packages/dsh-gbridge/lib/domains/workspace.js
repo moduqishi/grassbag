@@ -1,13 +1,14 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { copyFile, mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Transform } from 'node:stream';
 import { promisify } from 'node:util';
-import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, readJsonBody, sendBinary, sendJson } from '../http-util.js';
+import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, readJsonBody, readRawBody, securityHeaders, sendBinary, sendJson } from '../http-util.js';
 import { isEphemeralScratchPath } from '../ephemeral-sessions.js';
 import { logSuppressed } from '../diagnostics.js';
 
@@ -1118,6 +1119,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         file: {
           path: relPathClean,
           bytes: st.size,
+          mtimeMs: st.mtimeMs,
           text: slice.join('\n'),
           lines: slice.length,
           offset,
@@ -1138,6 +1140,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           path: relPathClean,
           binary: true,
           bytes: st.size,
+          mtimeMs: st.mtimeMs,
           text: '',
           lines: 0,
           totalLines: 0,
@@ -1166,6 +1169,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       file: {
         path: relPathClean,
         bytes: st.size,
+        mtimeMs: st.mtimeMs,
         text: slice.join('\n'),
         lines: slice.length,
         totalLines: allLines.length,
@@ -1174,6 +1178,148 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         eof,
       },
     });
+  }, { domain: 'files' });
+
+  // ---------------- Pocket IDE: Atomic File Write & Mutations ----------------
+  function assertNotProtectedGitInternal(realBase, fullPath) {
+    const rel = relative(realBase, fullPath).replace(/\\/g, '/');
+    if (!rel || rel === '.') {
+      throw new GbridgeError(400, 'gbridge/protected_path', 'cannot overwrite or delete workspace root directory');
+    }
+    if (rel === '.git' || rel.startsWith('.git/')) {
+      throw new GbridgeError(403, 'gbridge/protected_path', 'direct mutation of .git internals is forbidden');
+    }
+    return rel;
+  }
+
+  async function atomicWriteContainedFile(fullPath, dataBuffer, { createParents = true } = {}) {
+    const parentDir = dirname(fullPath);
+    if (createParents) {
+      await mkdir(parentDir, { recursive: true });
+    }
+    const tmpPath = join(parentDir, `.${basename(fullPath)}.gb-write-${randomUUID().slice(0, 8)}.tmp`);
+    let existingMode = undefined;
+    try {
+      const curSt = await stat(fullPath);
+      if (curSt.isDirectory()) {
+        throw new GbridgeError(400, 'gbridge/not_a_regular_file', 'target path is a directory');
+      }
+      existingMode = curSt.mode & 0o777;
+    } catch (err) {
+      if (err instanceof GbridgeError) throw err;
+    }
+    try {
+      await writeFile(tmpPath, dataBuffer, existingMode ? { mode: existingMode } : undefined);
+      await rename(tmpPath, fullPath);
+    } catch (err) {
+      await unlink(tmpPath).catch(() => {});
+      throw err;
+    }
+    SAFE_REALPATH_CACHE.clear();
+    return stat(fullPath);
+  }
+
+  router.put('/workspaces/:id/files/content', async (req, res, { params, searchParams, peer }) => {
+    const body = await readJsonBody(req, 16 * 1024 * 1024);
+    const reqPath = String(body.path ?? searchParams.get('path') ?? '').trim();
+    if (!reqPath) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'file path is required');
+    }
+    if (typeof body.content !== 'string') {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'string content is required');
+    }
+    const { dirPath } = await resolveWorkspaceScope(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    if (!dirPath) {
+      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
+    }
+    const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, reqPath);
+    const relPathClean = assertNotProtectedGitInternal(realBase, fullPath);
+    if (body.expectedMtimeMs != null && Number.isFinite(Number(body.expectedMtimeMs))) {
+      try {
+        const curSt = await stat(fullPath);
+        if (Math.abs(curSt.mtimeMs - Number(body.expectedMtimeMs)) > 50) {
+          throw new GbridgeError(409, 'gbridge/file_conflict', 'file was modified on disk since it was opened', {
+            details: { currentMtimeMs: curSt.mtimeMs },
+          });
+        }
+      } catch (err) {
+        if (err instanceof GbridgeError) throw err;
+      }
+    }
+    const buf = body.encoding === 'base64'
+      ? Buffer.from(body.content, 'base64')
+      : Buffer.from(body.content, 'utf8');
+    const nextSt = await atomicWriteContainedFile(fullPath, buf, {
+      createParents: body.createParents !== false,
+    });
+    sendJson(res, 200, {
+      v: 1,
+      saved: true,
+      path: relPathClean,
+      bytes: nextSt.size,
+      mtimeMs: nextSt.mtimeMs,
+    });
+  }, { domain: 'files' });
+
+  router.post('/workspaces/:id/files/mutate', async (req, res, { params, searchParams, peer }) => {
+    const body = await readJsonBody(req, 8 * 1024 * 1024);
+    const action = String(body.action ?? '').trim().toLowerCase();
+    const reqPath = String(body.path ?? '').trim();
+    if (!action || !reqPath) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'action and path are required');
+    }
+    const { dirPath } = await resolveWorkspaceScope(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    if (!dirPath) {
+      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'requested workspace path is outside allowed roots');
+    }
+    const { realBase, fullPath } = assertContainedWorkspacePath(dirPath, reqPath);
+    const relPathClean = assertNotProtectedGitInternal(realBase, fullPath);
+
+    if (action === 'create') {
+      if (!body.overwrite && existsSync(fullPath)) {
+        throw new GbridgeError(409, 'gbridge/file_exists', `path already exists: ${relPathClean}`);
+      }
+      const initial = typeof body.content === 'string' ? Buffer.from(body.content, 'utf8') : Buffer.alloc(0);
+      const st = await atomicWriteContainedFile(fullPath, initial, { createParents: true });
+      sendJson(res, 201, { v: 1, action, path: relPathClean, bytes: st.size, mtimeMs: st.mtimeMs });
+      return;
+    }
+    if (action === 'mkdir') {
+      await mkdir(fullPath, { recursive: true });
+      SAFE_REALPATH_CACHE.clear();
+      sendJson(res, 201, { v: 1, action, path: relPathClean, created: true });
+      return;
+    }
+    if (action === 'rename') {
+      const rawNewPath = String(body.newPath ?? '').trim();
+      if (!rawNewPath) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'newPath is required for rename');
+      }
+      const { fullPath: destFull } = assertContainedWorkspacePath(dirPath, rawNewPath);
+      const destRelClean = assertNotProtectedGitInternal(realBase, destFull);
+      if (!existsSync(fullPath)) {
+        throw new GbridgeError(404, 'gbridge/file_not_found', `source path not found: ${relPathClean}`);
+      }
+      if (!body.overwrite && existsSync(destFull)) {
+        throw new GbridgeError(409, 'gbridge/file_exists', `destination already exists: ${destRelClean}`);
+      }
+      await mkdir(dirname(destFull), { recursive: true });
+      await rename(fullPath, destFull);
+      SAFE_REALPATH_CACHE.clear();
+      sendJson(res, 200, { v: 1, action, path: relPathClean, newPath: destRelClean, renamed: true });
+      return;
+    }
+    if (action === 'delete') {
+      if (!existsSync(fullPath)) {
+        sendJson(res, 200, { v: 1, action, path: relPathClean, deleted: false });
+        return;
+      }
+      await rm(fullPath, { recursive: Boolean(body.recursive ?? true), force: false });
+      SAFE_REALPATH_CACHE.clear();
+      sendJson(res, 200, { v: 1, action, path: relPathClean, deleted: true });
+      return;
+    }
+    throw new GbridgeError(400, 'gbridge/validation_error', `unsupported file action: ${action}`);
   }, { domain: 'files' });
 
   router.get('/workspaces/:id/files/archive/list', async (_req, res, { params, searchParams, peer }) => {
@@ -1290,6 +1436,611 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     }
     sendJson(res, 200, { v: 1, preview: result });
   }, { domain: 'files' });
+
+  // ---------------- Pocket IDE: Git Workbench & Shadow Checkpoints ----------------
+  async function resolveGitRepoDirOrThrow(paramsId, sessionId, peer) {
+    const { dirPath } = await resolveWorkspaceScope(paramsId, sessionId, peer);
+    if (!dirPath || !existsSync(dirPath)) {
+      throw new GbridgeError(403, 'gbridge/workspace_not_allowed', 'workspace directory unavailable');
+    }
+    const dir = safeRealpath(dirPath);
+    const execOpts = { cwd: dir, encoding: 'utf8', timeout: 8000, maxBuffer: 8 * 1024 * 1024 };
+    try {
+      const top = (await runGitAsync(['rev-parse', '--show-toplevel'], execOpts)).trim();
+      if (!top) throw new Error('not a git repo');
+      return { dir, gitRoot: safeRealpath(top) || dir, execOpts };
+    } catch {
+      throw new GbridgeError(400, 'gbridge/not_a_git_repo', 'current workspace is not inside a Git repository');
+    }
+  }
+
+  function sanitizeGitRelativePaths(baseDir, rawPaths) {
+    if (!Array.isArray(rawPaths) || rawPaths.length === 0) return [];
+    const out = [];
+    for (const p of rawPaths) {
+      const clean = String(p ?? '').trim();
+      if (!clean) continue;
+      const { realBase, fullPath } = assertContainedWorkspacePath(baseDir, clean);
+      const rel = relative(realBase, fullPath).replace(/\\/g, '/');
+      if (rel && rel !== '.' && rel !== '.git' && !rel.startsWith('.git/')) {
+        out.push(rel);
+      }
+    }
+    return [...new Set(out)];
+  }
+
+  router.get('/workspaces/:id/git/status', async (_req, res, { params, searchParams, peer }) => {
+    const { dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
+    if (!dirPath || !existsSync(dirPath)) {
+      sendJson(res, 200, { v: 1, status: { isRepo: false } });
+      return;
+    }
+    const dir = safeRealpath(dirPath);
+    const execOpts = { cwd: dir, encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024 };
+    try {
+      const inside = (await runGitAsync(['rev-parse', '--is-inside-work-tree'], execOpts)).trim();
+      if (inside !== 'true') {
+        sendJson(res, 200, { v: 1, status: { isRepo: false } });
+        return;
+      }
+    } catch {
+      sendJson(res, 200, { v: 1, status: { isRepo: false } });
+      return;
+    }
+    const [porcelainB, branchesRaw] = await Promise.all([
+      runGitAsync(['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-b', '-uall'], execOpts).catch(() => ''),
+      runGitAsync(['for-each-ref', '--format=%(refname:short)', 'refs/heads'], execOpts).catch(() => ''),
+    ]);
+    const lines = porcelainB.split('\n').filter((l) => l.length > 0);
+    let branch = 'HEAD';
+    let upstream = null;
+    let ahead = 0;
+    let behind = 0;
+    let stagedCount = 0;
+    let unstagedCount = 0;
+    let untrackedCount = 0;
+    const stagedPaths = [];
+    const unstagedPaths = [];
+    const untrackedPaths = [];
+    for (const line of lines) {
+      if (line.startsWith('## ')) {
+        const hdr = line.slice(3).trim();
+        const bracketMatch = /\[([^\]]+)\]$/.exec(hdr);
+        if (bracketMatch) {
+          const aMatch = /ahead\s+(\d+)/.exec(bracketMatch[1]);
+          const bMatch = /behind\s+(\d+)/.exec(bracketMatch[1]);
+          if (aMatch) ahead = Number(aMatch[1]);
+          if (bMatch) behind = Number(bMatch[1]);
+        }
+        const branchPart = hdr.replace(/\s*\[[^\]]+\]$/, '');
+        if (branchPart.startsWith('No commits yet on ')) {
+          branch = branchPart.slice('No commits yet on '.length).trim();
+        } else if (branchPart.includes('...')) {
+          const [localB, upB] = branchPart.split('...');
+          branch = localB.trim();
+          upstream = upB.trim() || null;
+        } else {
+          branch = branchPart.trim() || 'HEAD';
+        }
+        continue;
+      }
+      if (line.length < 4) continue;
+      const xy = line.slice(0, 2);
+      const x = xy[0];
+      const y = xy[1];
+      let filePath = line.slice(3).replace(/\r$/, '');
+      if (filePath.includes(' -> ')) {
+        const parts = filePath.split(' -> ');
+        filePath = parts[parts.length - 1];
+      }
+      filePath = filePath.replace(/^"|"$/g, '');
+      if (xy === '??') {
+        untrackedCount += 1;
+        untrackedPaths.push(filePath);
+      } else {
+        if (x !== ' ' && x !== '?') {
+          stagedCount += 1;
+          stagedPaths.push(filePath);
+        }
+        if (y !== ' ') {
+          unstagedCount += 1;
+          unstagedPaths.push(filePath);
+        }
+      }
+    }
+    const branches = branchesRaw.split('\n').map((s) => s.trim()).filter(Boolean);
+    if (branch && branch !== 'HEAD' && !branches.includes(branch)) {
+      branches.unshift(branch);
+    }
+    sendJson(res, 200, {
+      v: 1,
+      status: {
+        isRepo: true,
+        branch,
+        upstream,
+        ahead,
+        behind,
+        clean: stagedCount === 0 && unstagedCount === 0 && untrackedCount === 0,
+        stagedCount,
+        unstagedCount,
+        untrackedCount,
+        stagedPaths,
+        unstagedPaths,
+        untrackedPaths,
+        branches,
+      },
+    });
+  }, { domain: 'files' });
+
+  router.post('/workspaces/:id/git/stage', async (req, res, { params, searchParams, peer }) => {
+    const body = await readJsonBody(req);
+    const { dir, execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    if (body.all === true) {
+      await runGitAsync(['add', '-A'], execOpts);
+    } else {
+      const paths = sanitizeGitRelativePaths(dir, body.paths);
+      if (paths.length === 0) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'paths or all:true required');
+      }
+      await runGitAsync(['add', '--', ...paths], execOpts);
+    }
+    sendJson(res, 200, { v: 1, staged: true });
+  }, { domain: 'files' });
+
+  router.post('/workspaces/:id/git/unstage', async (req, res, { params, searchParams, peer }) => {
+    const body = await readJsonBody(req);
+    const { dir, execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    const hasHead = await runGitAsync(['rev-parse', '--verify', 'HEAD'], execOpts).then(() => true).catch(() => false);
+    if (body.all === true) {
+      if (hasHead) {
+        await runGitAsync(['reset', 'HEAD'], execOpts);
+      } else {
+        await runGitAsync(['rm', '--cached', '-r', '.'], execOpts).catch(() => {});
+      }
+    } else {
+      const paths = sanitizeGitRelativePaths(dir, body.paths);
+      if (paths.length === 0) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'paths or all:true required');
+      }
+      if (hasHead) {
+        await runGitAsync(['reset', 'HEAD', '--', ...paths], execOpts);
+      } else {
+        await runGitAsync(['rm', '--cached', '-r', '--', ...paths], execOpts);
+      }
+    }
+    sendJson(res, 200, { v: 1, unstaged: true });
+  }, { domain: 'files' });
+
+  router.post('/workspaces/:id/git/discard', async (req, res, { params, searchParams, peer }) => {
+    const body = await readJsonBody(req);
+    const { dir, execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    const paths = sanitizeGitRelativePaths(dir, body.paths);
+    if (paths.length === 0) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'paths array is required for discard');
+    }
+    const untrackedRaw = await runGitAsync(['-c', 'core.quotepath=false', 'ls-files', '--others', '--exclude-standard', '--', ...paths], execOpts).catch(() => '');
+    const untrackedSet = new Set(untrackedRaw.split('\n').map((s) => s.trim()).filter(Boolean));
+    const tracked = paths.filter((p) => !untrackedSet.has(p));
+    if (tracked.length > 0) {
+      await runGitAsync(['checkout', 'HEAD', '--', ...tracked], execOpts).catch(async () => {
+        await runGitAsync(['checkout', '--', ...tracked], execOpts);
+      });
+    }
+    for (const unt of untrackedSet) {
+      const { fullPath } = assertContainedWorkspacePath(dir, unt);
+      await rm(fullPath, { recursive: true, force: true });
+    }
+    SAFE_REALPATH_CACHE.clear();
+    sendJson(res, 200, { v: 1, discarded: true, count: paths.length });
+  }, { domain: 'files' });
+
+  router.post('/workspaces/:id/git/commit', async (req, res, { params, searchParams, peer }) => {
+    const body = await readJsonBody(req);
+    const message = String(body.message ?? '').trim();
+    if (!message) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'commit message is required');
+    }
+    const { execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    if (body.stageAll === true) {
+      await runGitAsync(['add', '-A'], execOpts);
+    }
+    const userName = (await runGitAsync(['config', 'user.name'], execOpts).catch(() => '')).trim();
+    const userEmail = (await runGitAsync(['config', 'user.email'], execOpts).catch(() => '')).trim();
+    const commitArgs = [];
+    if (!userName) commitArgs.push('-c', 'user.name=GrassBag');
+    if (!userEmail) commitArgs.push('-c', 'user.email=grassbag@local');
+    commitArgs.push('commit', '-m', message);
+    try {
+      const out = await runGitAsync(commitArgs, { ...execOpts, timeout: 15_000 });
+      const sha = (await runGitAsync(['rev-parse', '--short', 'HEAD'], execOpts).catch(() => '')).trim();
+      sendJson(res, 200, { v: 1, committed: true, sha, output: out.trim() });
+    } catch (err) {
+      const stderr = String(err?.stderr || err?.stdout || err?.message || 'git commit failed').trim();
+      throw new GbridgeError(400, 'gbridge/git_commit_failed', stderr);
+    }
+  }, { domain: 'files' });
+
+  router.post('/workspaces/:id/git/push', async (req, res, { params, searchParams, peer }) => {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const { execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    const pushOpts = { ...execOpts, timeout: 30_000 };
+    try {
+      const hasUpstream = await runGitAsync(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], execOpts)
+        .then(() => true)
+        .catch(() => false);
+      let out;
+      if (hasUpstream) {
+        out = await runGitAsync(['push'], pushOpts);
+      } else {
+        const branch = (await runGitAsync(['rev-parse', '--abbrev-ref', 'HEAD'], execOpts)).trim();
+        out = await runGitAsync(['push', '-u', body.remote ? String(body.remote) : 'origin', branch], pushOpts);
+      }
+      sendJson(res, 200, { v: 1, pushed: true, output: String(out || '').trim() });
+    } catch (err) {
+      const stderr = String(err?.stderr || err?.stdout || err?.message || 'git push failed').trim();
+      throw new GbridgeError(400, 'gbridge/git_push_failed', stderr);
+    }
+  }, { domain: 'files' });
+
+  router.post('/workspaces/:id/git/checkout', async (req, res, { params, searchParams, peer }) => {
+    const body = await readJsonBody(req);
+    const branch = String(body.branch ?? '').trim();
+    if (!branch) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'branch name is required');
+    }
+    const { execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    await runGitAsync(['check-ref-format', '--branch', branch], execOpts).catch(() => {
+      throw new GbridgeError(400, 'gbridge/invalid_branch_name', `invalid Git branch name: ${branch}`);
+    });
+    try {
+      if (body.create === true) {
+        await runGitAsync(['checkout', '-b', branch], execOpts);
+      } else {
+        await runGitAsync(['checkout', branch], execOpts);
+      }
+      sendJson(res, 200, { v: 1, branch, switched: true });
+    } catch (err) {
+      const stderr = String(err?.stderr || err?.stdout || err?.message || 'git checkout failed').trim();
+      throw new GbridgeError(400, 'gbridge/git_checkout_failed', stderr);
+    }
+  }, { domain: 'files' });
+
+  // Shadow Checkpoints: GC-safe Git tree snapshots (including untracked files!) without touching HEAD/index/stash
+  async function resolveGitMetaDir(gitRoot, execOpts) {
+    const rawGitDir = (await runGitAsync(['rev-parse', '--git-dir'], { ...execOpts, cwd: gitRoot })).trim();
+    return isAbsolute(rawGitDir) ? rawGitDir : resolve(gitRoot, rawGitDir);
+  }
+
+  async function readCheckpointsManifest(gitMetaDir) {
+    const file = join(gitMetaDir, 'grassbag-checkpoints.json');
+    try {
+      const raw = await readFile(file, 'utf8');
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed?.checkpoints) ? parsed.checkpoints : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function writeCheckpointsManifest(gitMetaDir, checkpoints) {
+    const file = join(gitMetaDir, 'grassbag-checkpoints.json');
+    const tmp = `${file}.tmp.${randomUUID().slice(0, 8)}`;
+    await writeFile(tmp, JSON.stringify({ v: 1, checkpoints: checkpoints.slice(0, 50) }, null, 2), 'utf8');
+    await rename(tmp, file);
+  }
+
+  async function createShadowCheckpoint(gitRoot, execOpts, label) {
+    const gitMetaDir = await resolveGitMetaDir(gitRoot, execOpts);
+    const rootOpts = { ...execOpts, cwd: gitRoot };
+    const tmpIdx = join(gitMetaDir, `gb-ckpt-idx-${randomUUID().slice(0, 8)}`);
+    const realIdx = join(gitMetaDir, 'index');
+    if (existsSync(realIdx)) {
+      await copyFile(realIdx, tmpIdx).catch(() => {});
+    }
+    const idxEnv = { ...process.env, GIT_INDEX_FILE: tmpIdx };
+    let treeSha = '';
+    let commitSha = '';
+    try {
+      await runGitAsync(['add', '-A'], { ...rootOpts, env: idxEnv });
+      treeSha = (await runGitAsync(['write-tree'], { ...rootOpts, env: idxEnv })).trim();
+      const headSha = (await runGitAsync(['rev-parse', '--verify', 'HEAD'], rootOpts).catch(() => '')).trim();
+      const branch = (await runGitAsync(['rev-parse', '--abbrev-ref', 'HEAD'], rootOpts).catch(() => 'HEAD')).trim();
+      const statusLines = (await runGitAsync(['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-uall'], rootOpts).catch(() => ''))
+        .split('\n')
+        .filter((l) => l.length >= 4);
+      const id = `ckpt-${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`;
+      const cleanLabel = String(label || '').trim() || `快照 (${statusLines.length} 个变更文件)`;
+      const commitTreeArgs = ['-c', 'user.name=GrassBag', '-c', 'user.email=grassbag@local', 'commit-tree', treeSha];
+      if (headSha) commitTreeArgs.push('-p', headSha);
+      commitTreeArgs.push('-m', cleanLabel);
+      commitSha = (await runGitAsync(commitTreeArgs, rootOpts)).trim();
+      if (commitSha) {
+        await runGitAsync(['update-ref', `refs/grassbag/checkpoints/${id}`, commitSha], rootOpts).catch(() => {});
+      }
+      const entry = {
+        id,
+        label: cleanLabel,
+        createdAt: Date.now(),
+        treeSha,
+        commitSha,
+        headSha: headSha || null,
+        branch,
+        changedCount: statusLines.length,
+      };
+      const existing = await readCheckpointsManifest(gitMetaDir);
+      await writeCheckpointsManifest(gitMetaDir, [entry, ...existing]);
+      return entry;
+    } finally {
+      await unlink(tmpIdx).catch(() => {});
+    }
+  }
+
+  router.get('/workspaces/:id/checkpoints', async (_req, res, { params, searchParams, peer }) => {
+    try {
+      const { gitRoot, execOpts } = await resolveGitRepoDirOrThrow(params.id, searchParams.get('sessionId'), peer);
+      const gitMetaDir = await resolveGitMetaDir(gitRoot, execOpts);
+      const checkpoints = await readCheckpointsManifest(gitMetaDir);
+      sendJson(res, 200, { v: 1, isRepo: true, checkpoints });
+    } catch (err) {
+      if (err instanceof GbridgeError && err.code === 'gbridge/not_a_git_repo') {
+        sendJson(res, 200, { v: 1, isRepo: false, checkpoints: [] });
+        return;
+      }
+      throw err;
+    }
+  }, { domain: 'files' });
+
+  router.post('/workspaces/:id/checkpoints', async (req, res, { params, searchParams, peer }) => {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const { gitRoot, execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    const checkpoint = await createShadowCheckpoint(gitRoot, execOpts, body.label);
+    sendJson(res, 201, { v: 1, checkpoint });
+  }, { domain: 'files' });
+
+  router.post('/workspaces/:id/checkpoints/restore', async (req, res, { params, searchParams, peer }) => {
+    const body = await readJsonBody(req);
+    const targetId = String(body.id ?? body.checkpointId ?? '').trim();
+    if (!targetId) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'checkpoint id is required');
+    }
+    const { gitRoot, execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
+    const rootOpts = { ...execOpts, cwd: gitRoot };
+    const gitMetaDir = await resolveGitMetaDir(gitRoot, execOpts);
+    const list = await readCheckpointsManifest(gitMetaDir);
+    const found = list.find((c) => c.id === targetId);
+    if (!found || !found.treeSha) {
+      throw new GbridgeError(404, 'gbridge/checkpoint_not_found', `checkpoint ${targetId} not found`);
+    }
+    let backup = null;
+    if (body.skipAutoBackup !== true) {
+      const dirty = (await runGitAsync(['status', '--porcelain=v1', '-uall'], rootOpts).catch(() => '')).trim();
+      if (dirty) {
+        backup = await createShadowCheckpoint(gitRoot, execOpts, `回滚前自动备份 -> ${found.label}`);
+      }
+    }
+    // Materialize exact treeSha into working directory and remove files created after that snapshot
+    const prevTreeFilesRaw = await runGitAsync(['-c', 'core.quotepath=false', 'ls-tree', '-r', '--name-only', found.treeSha], rootOpts);
+    const targetFileSet = new Set(prevTreeFilesRaw.split('\n').map((s) => s.trim()).filter(Boolean));
+    const currentTrackedAndUntrackedRaw = await runGitAsync(
+      ['-c', 'core.quotepath=false', 'ls-files', '--cached', '--others', '--exclude-standard'],
+      rootOpts,
+    ).catch(() => '');
+    for (const relFile of currentTrackedAndUntrackedRaw.split('\n').map((s) => s.trim()).filter(Boolean)) {
+      if (!targetFileSet.has(relFile)) {
+        const { fullPath } = assertContainedWorkspacePath(gitRoot, relFile);
+        await rm(fullPath, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+    await runGitAsync(['read-tree', found.treeSha], rootOpts);
+    await runGitAsync(['checkout-index', '-a', '-f'], rootOpts);
+    const hasHead = await runGitAsync(['rev-parse', '--verify', 'HEAD'], rootOpts).then(() => true).catch(() => false);
+    if (hasHead) {
+      await runGitAsync(['read-tree', 'HEAD'], rootOpts).catch(() => {});
+    }
+    SAFE_REALPATH_CACHE.clear();
+    sendJson(res, 200, { v: 1, restored: true, checkpoint: found, autoBackup: backup });
+  }, { domain: 'files' });
+
+  router.delete('/workspaces/:id/checkpoints/:checkpointId', async (_req, res, { params, searchParams, peer }) => {
+    const { gitRoot, execOpts } = await resolveGitRepoDirOrThrow(params.id, searchParams.get('sessionId'), peer);
+    const gitMetaDir = await resolveGitMetaDir(gitRoot, execOpts);
+    const list = await readCheckpointsManifest(gitMetaDir);
+    const next = list.filter((c) => c.id !== params.checkpointId);
+    await writeCheckpointsManifest(gitMetaDir, next);
+    await runGitAsync(['update-ref', '-d', `refs/grassbag/checkpoints/${params.checkpointId}`], { ...execOpts, cwd: gitRoot }).catch(() => {});
+    sendJson(res, 200, { v: 1, deleted: next.length !== list.length });
+  }, { domain: 'files' });
+
+  // ---------------- Pocket IDE: Live :PORT Sniffer & HTTP Reverse Proxy Preview ----------------
+  function hintForDevPort(port) {
+    if (port === 5173 || port === 5174 || port === 4173) return 'Vite';
+    if (port === 3000 || port === 3001) return 'Web / Next.js';
+    if (port === 4321) return 'Astro';
+    if (port === 8000 || port === 8080 || port === 8888) return 'HTTP / Python / Go';
+    if (port === 5000 || port === 5001) return 'Flask / Dev';
+    if (port === 4200) return 'Angular';
+    if (port === 8501) return 'Streamlit';
+    if (port === 7860) return 'Gradio';
+    return 'Local Server';
+  }
+
+  async function discoverListeningLoopbackPorts(excludedPorts = new Set()) {
+    const found = new Map(); // port -> { port, address, label }
+    const skipPort = (p) => (
+      !Number.isInteger(p) ||
+      p < 1024 ||
+      p > 65535 ||
+      p === 5037 || // ADB server
+      (p >= 3081 && p <= 3099 && excludedPorts.has(p)) ||
+      excludedPorts.has(p)
+    );
+    const parseProcNetTcp = (raw, isV6 = false) => {
+      const lines = raw.split('\n').slice(1);
+      for (const line of lines) {
+        const cols = line.trim().split(/\s+/);
+        if (cols.length < 4) continue;
+        // st === '0A' is TCP_LISTEN
+        if (cols[3].toUpperCase() !== '0A') continue;
+        const localParts = cols[1].split(':');
+        if (localParts.length !== 2) continue;
+        const port = parseInt(localParts[1], 16);
+        if (skipPort(port)) continue;
+        if (!found.has(port)) {
+          found.set(port, {
+            port,
+            address: isV6 ? '::1' : '127.0.0.1',
+            frameworkHint: hintForDevPort(port),
+          });
+        }
+      }
+    };
+    let readProc = false;
+    for (const [procFile, isV6] of [['/proc/net/tcp', false], ['/proc/net/tcp6', true]]) {
+      if (existsSync(procFile)) {
+        try {
+          parseProcNetTcp(await readFile(procFile, 'utf8'), isV6);
+          readProc = true;
+        } catch (_procErr) {
+          // Non-fatal: /proc/net/tcp may be restricted in hardened sandboxes.
+        }
+      }
+    }
+    if (!readProc && process.platform === 'darwin') {
+      try {
+        const { stdout } = await execFileAsync('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn'], {
+          encoding: 'utf8',
+          timeout: 1800,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+        for (const line of String(stdout || '').split('\n')) {
+          if (!line.startsWith('n')) continue;
+          const m = /:(\d+)$/.exec(line.trim());
+          if (!m) continue;
+          const port = Number(m[1]);
+          if (skipPort(port)) continue;
+          if (!found.has(port)) {
+            found.set(port, {
+              port,
+              address: '127.0.0.1',
+              frameworkHint: hintForDevPort(port),
+            });
+          }
+        }
+      } catch (_lsofErr) {
+        // Non-fatal: lsof may be absent or fail without open TCP listeners.
+      }
+    }
+    // Prioritize well-known frontend dev ports first, then ascending port number
+    const preferred = new Set([5173, 3000, 8080, 8000, 4321, 5174, 4173, 5000, 7860, 8501]);
+    return [...found.values()].sort((a, b) => {
+      const ap = preferred.has(a.port) ? 0 : 1;
+      const bp = preferred.has(b.port) ? 0 : 1;
+      return ap - bp || a.port - b.port;
+    });
+  }
+
+  router.get('/ports', async (_req, res, { lanPort }) => {
+    const excluded = new Set([5037]);
+    if (Number.isInteger(Number(lanPort)) && Number(lanPort) > 0) {
+      excluded.add(Number(lanPort));
+    }
+    const webPort = Number(ctx?.get?.('webServer')?.port ?? ctx?.webServer?.port ?? 0);
+    if (Number.isInteger(webPort) && webPort > 0) {
+      excluded.add(webPort);
+    }
+    const ports = await discoverListeningLoopbackPorts(excluded);
+    sendJson(res, 200, { v: 1, ports });
+  }, { domain: 'files' });
+
+  const handlePortPreviewProxy = async (req, res, { params, searchParams }) => {
+    const port = Number(params.port);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 5037) {
+      throw new GbridgeError(400, 'gbridge/invalid_preview_port', 'preview port must be an unprivileged user port (1024-65535)');
+    }
+    const restPath = params.rest ? `/${params.rest}` : (req.url?.includes(`/preview/${port}/`) ? '/' : '/');
+    const fwdParams = new URLSearchParams(searchParams);
+    fwdParams.delete('__gb_token');
+    const qs = fwdParams.toString();
+    const targetPath = `${restPath}${qs ? `?${qs}` : ''}`;
+
+    const method = (req.method || 'GET').toUpperCase();
+    const hasBody = method !== 'GET' && method !== 'HEAD';
+    const bodyBuf = hasBody ? await readRawBody(req, 16 * 1024 * 1024) : null;
+
+    const fwdHeaders = {
+      host: `127.0.0.1:${port}`,
+      'accept-encoding': 'identity', // uncompressed so Flutter loopback proxy can inject inspector script cleanly
+    };
+    for (const hdr of ['accept', 'accept-language', 'content-type', 'user-agent', 'cache-control']) {
+      if (typeof req.headers?.[hdr] === 'string') {
+        fwdHeaders[hdr] = req.headers[hdr];
+      }
+    }
+    if (bodyBuf && bodyBuf.length > 0) {
+      fwdHeaders['content-length'] = String(bodyBuf.length);
+    }
+
+    await new Promise((resolveProxy, rejectProxy) => {
+      const upstreamReq = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port,
+          method,
+          path: targetPath,
+          headers: fwdHeaders,
+          timeout: 12_000,
+        },
+        (upstreamRes) => {
+          const chunks = [];
+          let total = 0;
+          upstreamRes.on('data', (c) => {
+            total += c.length;
+            if (total <= 24 * 1024 * 1024) {
+              chunks.push(c);
+            } else {
+              upstreamReq.destroy(new GbridgeError(413, 'gbridge/preview_response_too_large', 'upstream preview response exceeds 24MB'));
+            }
+          });
+          upstreamRes.on('error', rejectProxy);
+          upstreamRes.on('end', () => {
+            const payload = Buffer.concat(chunks, total);
+            const outHeaders = securityHeaders({
+              'content-type': upstreamRes.headers['content-type'] || 'application/octet-stream',
+              'content-length': payload.length,
+            });
+            if (typeof upstreamRes.headers.location === 'string') {
+              outHeaders['x-gbridge-upstream-location'] = upstreamRes.headers.location;
+            }
+            if (!res.headersSent && !res.writableEnded) {
+              res.writeHead(upstreamRes.statusCode || 200, outHeaders);
+              res.end(payload);
+            }
+            resolveProxy();
+          });
+        },
+      );
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new GbridgeError(504, 'gbridge/preview_timeout', `local server 127.0.0.1:${port} timed out`));
+      });
+      upstreamReq.on('error', (err) => {
+        if (err instanceof GbridgeError) {
+          rejectProxy(err);
+        } else {
+          rejectProxy(new GbridgeError(502, 'gbridge/preview_unreachable', `cannot connect to 127.0.0.1:${port}: ${err?.code || err?.message || 'error'}`));
+        }
+      });
+      if (bodyBuf && bodyBuf.length > 0) {
+        upstreamReq.write(bodyBuf);
+      }
+      upstreamReq.end();
+    });
+  };
+
+  router.get('/preview/:port/:rest*', handlePortPreviewProxy, { domain: 'files' });
+  router.post('/preview/:port/:rest*', handlePortPreviewProxy, { domain: 'files' });
+  router.put('/preview/:port/:rest*', handlePortPreviewProxy, { domain: 'files' });
+  router.patch('/preview/:port/:rest*', handlePortPreviewProxy, { domain: 'files' });
+  router.delete('/preview/:port/:rest*', handlePortPreviewProxy, { domain: 'files' });
 
   // Helper to list currently live/in-memory agent session IDs without resuming cold historical sessions.
   const listLiveAgentIdsIfAvailable = () => {

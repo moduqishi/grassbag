@@ -960,69 +960,67 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
                     needsRetoggle ||
                     !perms.accessibilityEnabled ||
                     !batteryReady,
+                fade: false,
                 duration: const Duration(milliseconds: 220),
                 child: Padding(
                   padding: const EdgeInsets.only(top: 12),
-                  child: AnimatedSwitcher(
-                    duration: GrassBagMotion.duration(context, const Duration(milliseconds: 180)),
-                    child: ((adbReady && anyPermMissing) || canOfflineSelfHealA11y)
-                        ? GrassBagPrimaryGlassButton(
-                            key: const ValueKey('perm-cta-adb-grant-all'),
-                            label: adb.grantAllBusy
-                                ? '正在通过 ${adb.activeChannelShortLabel} 一键开放…'
-                                : (canOfflineSelfHealA11y
-                                    ? (needsRetoggle
-                                        ? '一键自动修复无障碍（免连 ADB）'
-                                        : '一键开启无障碍（本机安全权限）')
-                                    : (needsRetoggle
-                                        ? '一键修复无障碍并开放全部权限（${adb.activeChannelShortLabel}）'
-                                        : '一键开放全部系统权限（通过 ${adb.activeChannelShortLabel}）')),
-                            icon: CupertinoIcons.bolt_fill,
-                            height: 40,
-                            tier: tier,
-                            insideGlass: true,
-                            enabled: !adb.grantAllBusy,
-                            onTap: ctrl.grantAllSystemPermissionsOneTap,
-                          )
-                        : needsRetoggle
-                            ? GrassBagPrimaryGlassButton(
-                                key: const ValueKey('perm-cta-retoggle'),
-                                label: '前往修复无障碍服务',
-                                icon: CupertinoIcons.wrench_fill,
-                                height: 38,
-                                tier: tier,
-                                insideGlass: true,
-                                onTap: () => native.openPermissionSettings('accessibility'),
-                              )
-                            : !perms.accessibilityEnabled
-                                ? GrassBagPrimaryGlassButton(
-                                    key: const ValueKey('perm-cta-a11y'),
-                                    label: perms.sdkInt >= 33 ? '开启无障碍（含解锁指南）' : '开启无障碍服务',
-                                    icon: CupertinoIcons.hand_draw_fill,
-                                    height: 38,
-                                    tier: tier,
-                                    insideGlass: true,
-                                    onTap: () {
-                                      if (perms.sdkInt >= 33) {
-                                        _showRestrictedSettingsGuide(context, tier);
-                                      } else {
-                                        native.openPermissionSettings('accessibility');
-                                      }
-                                    },
-                                  )
-                                : GrassBagSecondaryGlassButton(
-                                    key: const ValueKey('perm-cta-battery'),
-                                    label: '开启后台保活（忽略电池优化）',
-                                    icon: CupertinoIcons.battery_100,
-                                    height: 38,
-                                    tier: tier,
-                                    insideGlass: true,
-                                    accentForeground: true,
-                                    onTap: () => native.openPermissionSettings(
-                                      !perms.batteryOptIgnored ? 'battery' : 'oem_keepalive',
-                                    ),
+                  child: ((adbReady && anyPermMissing) || canOfflineSelfHealA11y)
+                      ? GrassBagPrimaryGlassButton(
+                          key: const ValueKey('perm-cta-adb-grant-all'),
+                          label: adb.grantAllBusy
+                              ? '正在通过 ${adb.activeChannelShortLabel} 一键开放…'
+                              : (canOfflineSelfHealA11y
+                                  ? (needsRetoggle
+                                      ? '一键自动修复无障碍（免连 ADB）'
+                                      : '一键开启无障碍（本机安全权限）')
+                                  : (needsRetoggle
+                                      ? '一键修复无障碍并开放全部权限（${adb.activeChannelShortLabel}）'
+                                      : '一键开放全部系统权限（通过 ${adb.activeChannelShortLabel}）')),
+                          icon: CupertinoIcons.bolt_fill,
+                          height: 40,
+                          tier: tier,
+                          insideGlass: true,
+                          enabled: !adb.grantAllBusy,
+                          onTap: ctrl.grantAllSystemPermissionsOneTap,
+                        )
+                      : needsRetoggle
+                          ? GrassBagPrimaryGlassButton(
+                              key: const ValueKey('perm-cta-retoggle'),
+                              label: '前往修复无障碍服务',
+                              icon: CupertinoIcons.wrench_fill,
+                              height: 40,
+                              tier: tier,
+                              insideGlass: true,
+                              onTap: () => native.openPermissionSettings('accessibility'),
+                            )
+                          : !perms.accessibilityEnabled
+                              ? GrassBagPrimaryGlassButton(
+                                  key: const ValueKey('perm-cta-a11y'),
+                                  label: perms.sdkInt >= 33 ? '开启无障碍（含解锁指南）' : '开启无障碍服务',
+                                  icon: CupertinoIcons.hand_draw_fill,
+                                  height: 40,
+                                  tier: tier,
+                                  insideGlass: true,
+                                  onTap: () {
+                                    if (perms.sdkInt >= 33) {
+                                      _showRestrictedSettingsGuide(context, tier);
+                                    } else {
+                                      native.openPermissionSettings('accessibility');
+                                    }
+                                  },
+                                )
+                              : GrassBagSecondaryGlassButton(
+                                  key: const ValueKey('perm-cta-battery'),
+                                  label: '开启后台保活（忽略电池优化）',
+                                  icon: CupertinoIcons.battery_100,
+                                  height: 40,
+                                  tier: tier,
+                                  insideGlass: true,
+                                  accentForeground: true,
+                                  onTap: () => native.openPermissionSettings(
+                                    !perms.batteryOptIgnored ? 'battery' : 'oem_keepalive',
                                   ),
-                  ),
+                                ),
                 ),
               ),
             ],
@@ -1032,6 +1030,7 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
         // 2. Special Diagnostic Card when Android Settings says ON but service is NOT bound!
         GrassBagSmoothDisclosure(
           expanded: needsRetoggle,
+          fade: false,
           duration: const Duration(milliseconds: 240),
           child: Padding(
             padding: const EdgeInsets.only(top: 12),

@@ -5,10 +5,16 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
+import android.view.Display
+import android.view.Surface
+import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.core.view.WindowCompat
@@ -16,10 +22,12 @@ import androidx.core.view.WindowInsetsControllerCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import java.lang.ref.WeakReference
+import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
     private var bridgePlugin: GrassBagBridgePlugin? = null
     private var preDrawListener: ViewTreeObserver.OnPreDrawListener? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
     @Volatile
     private var flutterUiReady = false
 
@@ -46,6 +54,8 @@ class MainActivity : FlutterActivity() {
             window.isStatusBarContrastEnforced = false
         }
         applySavedLaunchSurfaceTheme()
+        applyBestDisplayRefreshRate()
+        registerDisplayRefreshListener()
 
         // Hold initial window draw briefly until Flutter's Frame 0 is rendered (max 900ms cap)
         // so there is ZERO white/black SurfaceView hole-punch flash between OS splash and Flutter!
@@ -89,6 +99,7 @@ class MainActivity : FlutterActivity() {
     override fun onFlutterUiDisplayed() {
         super.onFlutterUiDisplayed()
         flutterUiReady = true
+        applyBestDisplayRefreshRate()
         val contentView: View? = findViewById<View>(android.R.id.content) ?: window?.decorView
         preDrawListener?.let { l ->
             val vto = contentView?.viewTreeObserver
@@ -109,8 +120,16 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         startedActivityRef = WeakReference(this)
         resumedActivityRef = WeakReference(this)
+        applyBestDisplayRefreshRate()
         RuntimeController.ensureForegroundServiceIfRunning(applicationContext)
         bridgePlugin?.notifyForegroundResumed()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyBestDisplayRefreshRate()
+        }
     }
 
     override fun onPause() {
@@ -133,7 +152,106 @@ class MainActivity : FlutterActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applySavedLaunchSurfaceTheme()
+        applyBestDisplayRefreshRate()
         PhoneOverlayController.peekInstance()?.onConfigurationChanged()
+    }
+
+    private fun registerDisplayRefreshListener() {
+        if (displayListener != null) return
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {}
+            override fun onDisplayRemoved(displayId: Int) {}
+            override fun onDisplayChanged(displayId: Int) {
+                if (!isFinishing && !isDestroyed) {
+                    applyBestDisplayRefreshRate()
+                }
+            }
+        }
+        displayListener = listener
+        runCatching { dm.registerDisplayListener(listener, null) }
+    }
+
+    private fun unregisterDisplayRefreshListener() {
+        val l = displayListener ?: return
+        displayListener = null
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        runCatching { dm?.unregisterDisplayListener(l) }
+    }
+
+    private fun findFlutterSurfaceView(root: View?): SurfaceView? {
+        if (root == null) return null
+        if (root is SurfaceView) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findFlutterSurfaceView(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun applyBestDisplayRefreshRate() {
+        val win = window ?: return
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val powerSave = pm?.isPowerSaveMode == true
+            val overheated = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                (pm?.currentThermalStatus ?: 0) >= PowerManager.THERMAL_STATUS_SEVERE
+            if (powerSave || overheated) {
+                val attrs = win.attributes
+                if (attrs.preferredDisplayModeId != 0 || attrs.preferredRefreshRate != 0f) {
+                    win.attributes = attrs.apply {
+                        preferredDisplayModeId = 0
+                        preferredRefreshRate = 0f
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    findFlutterSurfaceView(win.decorView)?.holder?.surface
+                        ?.takeIf { it.isValid }
+                        ?.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                }
+                return
+            }
+
+            val disp: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            }
+            val activeMode = disp?.mode ?: return
+            val modes = disp.supportedModes ?: return
+            val sameResModes = modes.filter {
+                it.physicalWidth == activeMode.physicalWidth &&
+                    it.physicalHeight == activeMode.physicalHeight
+            }.ifEmpty { modes.toList() }
+
+            var bestMode = activeMode
+            for (candidate in sameResModes) {
+                if (candidate.refreshRate > bestMode.refreshRate + 0.05f ||
+                    (abs(candidate.refreshRate - bestMode.refreshRate) <= 0.05f &&
+                        candidate.modeId == activeMode.modeId)
+                ) {
+                    bestMode = candidate
+                }
+            }
+
+            val attrs = win.attributes
+            if (attrs.preferredDisplayModeId != bestMode.modeId ||
+                abs(attrs.preferredRefreshRate - bestMode.refreshRate) > 0.1f
+            ) {
+                win.attributes = attrs.apply {
+                    preferredDisplayModeId = bestMode.modeId
+                    preferredRefreshRate = bestMode.refreshRate
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && bestMode.refreshRate > 61f) {
+                findFlutterSurfaceView(win.decorView)?.holder?.surface
+                    ?.takeIf { it.isValid }
+                    ?.setFrameRate(bestMode.refreshRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+            }
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -177,6 +295,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        unregisterDisplayRefreshListener()
         if (resumedActivityRef.get() === this) {
             resumedActivityRef = WeakReference(null)
         }

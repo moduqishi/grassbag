@@ -1276,7 +1276,7 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                                   const Duration(milliseconds: 180),
                                 ),
                                 child: Row(
-                                  key: ValueKey('$statusReady:$isStaticTagline:$statusText'),
+                                  key: ValueKey('$statusReady:$isStaticTagline'),
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     if (statusReady)
@@ -1302,6 +1302,7 @@ class _GrassBagSplashLayer extends ConsumerWidget {
                                         style: TextStyle(
                                           fontSize: 12.5,
                                           fontWeight: FontWeight.w500,
+                                          fontFeatures: const [FontFeature.tabularFigures()],
                                           color: statusReady ? t.ok : t.text2,
                                         ),
                                       ),

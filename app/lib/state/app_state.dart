@@ -423,6 +423,7 @@ class ManagedHost {
     String? dshLatest,
     this.dshPrevVersion = '',
     this.helperVersion,
+    this.bridgeMode,
     this.containerVersion = 'Ubuntu 24.04.5 · Node 24.22.3',
     String? containerLatest,
     this.containerNode = 'Node 24.22',
@@ -470,6 +471,7 @@ class ManagedHost {
       dshLatest: safeLatest,
       dshPrevVersion: safePrev,
       helperVersion: m['helperVersion']?.toString(),
+      bridgeMode: m['bridgeMode']?.toString(),
       containerVersion: cVer,
       containerLatest: safeCLatest,
       launcherMode: m['launcherMode']?.toString() ?? '高速模式',
@@ -495,6 +497,7 @@ class ManagedHost {
   final String dshLatest;
   final String dshPrevVersion;
   final String? helperVersion;
+  final String? bridgeMode;
   final String containerVersion;
   final String containerLatest;
   final String containerNode;
@@ -517,9 +520,10 @@ class ManagedHost {
       !isLocal && !online && (lastErrorCode == 'needs_auth' || lastErrorCode == 'html_proxy');
   bool get isHtmlProxyAuth => !isLocal && !online && lastErrorCode == 'html_proxy';
 
-  /// True when targeting the Desktop GUI's built-in `:3081` API-only LAN bridge.
+  /// True when targeting the Desktop GUI's built-in `:3081` LAN bridge.
   bool get isDesktopLanBridge {
     if (isLocal) return false;
+    if (bridgeMode == 'lan') return true;
     final uri = Uri.tryParse(address);
     return uri != null && uri.port == 3081;
   }
@@ -563,6 +567,7 @@ class ManagedHost {
         'dshLatest': dshLatest,
         'dshPrevVersion': dshPrevVersion,
         if (helperVersion != null) 'helperVersion': helperVersion,
+        if (bridgeMode != null) 'bridgeMode': bridgeMode,
         'containerVersion': containerVersion,
         'containerLatest': containerLatest,
         'launcherMode': launcherMode,
@@ -582,6 +587,7 @@ class ManagedHost {
     String? dshLatest,
     String? dshPrevVersion,
     String? helperVersion,
+    String? bridgeMode,
     String? containerVersion,
     String? containerLatest,
     String? launcherMode,
@@ -611,6 +617,7 @@ class ManagedHost {
       dshLatest: dshLatest ?? this.dshLatest,
       dshPrevVersion: dshPrevVersion ?? this.dshPrevVersion,
       helperVersion: helperVersion ?? this.helperVersion,
+      bridgeMode: bridgeMode ?? this.bridgeMode,
       containerVersion: containerVersion ?? this.containerVersion,
       containerLatest: containerLatest ?? this.containerLatest,
       containerNode: containerNode,
@@ -643,6 +650,7 @@ class ManagedHost {
         other.dshLatest == dshLatest &&
         other.dshPrevVersion == dshPrevVersion &&
         other.helperVersion == helperVersion &&
+        other.bridgeMode == bridgeMode &&
         other.containerVersion == containerVersion &&
         other.containerLatest == containerLatest &&
         other.containerNode == containerNode &&
@@ -672,6 +680,7 @@ class ManagedHost {
         dshLatest,
         dshPrevVersion,
         helperVersion,
+        bridgeMode,
         containerVersion,
         containerLatest,
         containerNode,
@@ -3777,8 +3786,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : trimmedLang;
       final resp = await client.transcribeSpeech({
         'audioBase64': b64,
-        'audio': b64,
-        'data': b64,
         'mimeType': 'audio/wav',
         'fileName': 'dictation.wav',
         if (effectiveLang != null) 'language': effectiveLang,
@@ -9728,7 +9735,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             ? (state.workspaces.first.id.isNotEmpty
                 ? state.workspaces.first.id
                 : state.workspaces.first.path)
-            : (activeWs.startsWith('/') ? activeWs : null);
+            : (isFilesystemPathValue(activeWs) &&
+                    (state.activeHost.isLocal || !isAndroidContainerOnlyPath(activeWs))
+                ? activeWs
+                : null);
         if (wsId != null && wsId.isNotEmpty) {
           final nowMs = DateTime.now().millisecondsSinceEpoch;
           List<String>? cachedPaths;
@@ -11890,13 +11900,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final restartRequired = resp['restartRequired'] == true;
       showToast(
         restartRequired
-            ? '已导入预设「$pName」，重启本机引擎后立即生效'
+            ? (state.activeHost.isLocal
+                ? '已导入预设「$pName」，重启本机引擎后立即生效'
+                : '已导入预设「$pName」，在目标主机重启引擎后生效')
             : '已导入并启用预设「$pName」',
         tone: restartRequired ? ToastTone.info : ToastTone.ok,
       );
       return resp;
     } catch (e) {
-      _reportPresetOpError(client, '导入本地预设失败', e);
+      _reportPresetOpError(client, '导入预设失败', e);
       return null;
     }
   }
@@ -11936,12 +11948,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       await Future.wait([refreshPresets(silent: true), _refreshInstalledPluginsOnly()]);
       final restartRequired = resp['restartRequired'] == true;
       showToast(
-        restartRequired ? '已创建预设「$name」，重启引擎后生效' : '已创建本地预设「$name」',
+        restartRequired ? '已创建预设「$name」，重启引擎后生效' : '已创建预设「$name」',
         tone: restartRequired ? ToastTone.info : ToastTone.ok,
       );
       return resp;
     } catch (e) {
-      _reportPresetOpError(client, '创建本地预设失败', e);
+      _reportPresetOpError(client, '创建预设失败', e);
       return null;
     }
   }
@@ -11981,7 +11993,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       return resp;
     } catch (e) {
-      _reportPresetOpError(client, '更新本地预设失败', e);
+      _reportPresetOpError(client, '更新预设失败', e);
       return null;
     }
   }
@@ -12007,7 +12019,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       final restartRequired = resp['restartRequired'] == true;
       showToast(
-        restartRequired ? '已删除预设，重启引擎后彻底移除' : '已删除本地预设',
+        restartRequired ? '已删除预设，重启引擎后彻底移除' : '已删除预设',
         tone: ToastTone.info,
       );
       return true;
@@ -12032,6 +12044,25 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return await client.exportPresetZip(id);
     } catch (e) {
       _reportPresetOpError(client, '导出预设失败', e);
+      return null;
+    }
+  }
+
+  Future<Uint8List?> exportAllLocalPresetsZip() async {
+    final client = _liveClient;
+    if (client == null || state.connectionPhase != ConnectionPhase.connected) {
+      if (state.activeHost.isLocal) {
+        showToast('本机 DSH 引擎正在启动或重连，请稍候再试', tone: ToastTone.warn);
+        unawaited(probeAndRefreshHost(state.activeHostId));
+      } else {
+        showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      }
+      return null;
+    }
+    try {
+      return await client.exportAllPresetsZip();
+    } catch (e) {
+      _reportPresetOpError(client, '批量导出预设失败', e);
       return null;
     }
   }
@@ -13079,7 +13110,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required String cronExpr,
     required String humanSchedule,
     required String prompt,
-    String timezone = 'Asia/Shanghai',
+    String? timezone,
   }) async {
     final cleanName = name.trim();
     final cleanCron = cronExpr.trim();
@@ -13093,15 +13124,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast(msg, tone: ToastTone.warn);
       return msg;
     }
+    final resolvedTz = (timezone != null && timezone.trim().isNotEmpty)
+        ? timezone.trim()
+        : (state.liveCapabilities?.host.timeZone ?? 'Asia/Shanghai');
+    final rawCwd = state.activeWorkspaceItem?.path;
+    final safeCwd = (rawCwd != null &&
+            rawCwd.isNotEmpty &&
+            !(!state.activeHost.isLocal && isAndroidContainerOnlyPath(rawCwd)))
+        ? rawCwd
+        : null;
     try {
       await client.createSchedule({
         'title': cleanName,
         'name': cleanName,
         'cronExpr': cleanCron,
-        'timeZone': timezone,
+        'timeZone': resolvedTz,
         'prompt': cleanPrompt,
-        if (state.activeWorkspaceItem?.path.isNotEmpty == true)
-          'cwd': state.activeWorkspaceItem!.path,
+        if (safeCwd != null) 'cwd': safeCwd,
       });
       if (!_isStillLive(client)) return null;
       await _refreshSchedulesOnly();
@@ -13823,6 +13862,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       await client.setPluginEntryEnabled(entryId, enabled);
       if (!_isStillLive(client)) return;
       await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
+      _scheduleLiveDomainsRefresh();
       if (_isStillLive(client)) {
         showToast('组件已${enabled ? '启用' : '停用'}', tone: ToastTone.info);
       }
@@ -13852,6 +13892,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final inner = resp['result'] is Map ? resp['result'] as Map : resp;
       final appState = inner['application']?.toString() ?? '';
       await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
+      _scheduleLiveDomainsRefresh();
       if (!_isStillLive(client)) return false;
       if (state.marketPlugins.any((p) => p.name == name)) {
         final refreshed = state.plugins.where((p) => p.id == name || p.name == name).firstOrNull;
@@ -14079,6 +14120,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         activeInstallLogs: [...state.activeInstallLogs, '> 安装完成：$spec$note'],
       );
       await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
+      _scheduleLiveDomainsRefresh();
       if (_isStillLive(client)) {
         if (state.marketPlugins.any((p) => p.name == spec || spec.startsWith('${p.name}@'))) {
           state = state.copyWith(
@@ -14223,6 +14265,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       await client.removePluginBundle(id);
       if (!_isStillLive(client)) return;
       await _refreshInstalledPluginsOnly(alsoRefreshPresets: true);
+      _scheduleLiveDomainsRefresh();
       if (_isStillLive(client)) showToast('已卸载插件', tone: ToastTone.info);
     } catch (e) {
       if (!_isStillLive(client)) return;
@@ -14756,6 +14799,31 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       });
       if (err != null) return err;
       if (!_isStillLive(client)) return _disconnectedSaveError;
+    } else if (settingsNs.trim().isNotEmpty && settingsNs != 'account' && settingsNs != 'plugin-managed') {
+      final targetNsName = settingsNs.trim();
+      final targetNs = state.dshNamespaces.where((n) => n.ns == targetNsName).firstOrNull;
+      final existingVal = targetNs?.value ?? const <String, dynamic>{};
+      final urlKey = existingVal.containsKey('apiBase') && !existingVal.containsKey('baseURL')
+          ? 'apiBase'
+          : 'baseURL';
+      final ops = <Map<String, dynamic>>[
+        if (cleanUrl.isNotEmpty)
+          {'op': 'set', 'path': [urlKey], 'value': cleanUrl}
+        else if (existingVal.containsKey(urlKey))
+          {'op': 'unset', 'path': [urlKey]},
+        if (cleanEnv.isNotEmpty) {'op': 'set', 'path': ['apiKeyEnv'], 'value': cleanEnv},
+      ];
+      if (ops.isNotEmpty) {
+        final err = await mutateDshNamespace(
+          targetNsName,
+          ops,
+          silent: true,
+          skipHydrate: true,
+          clientOverride: client,
+        );
+        if (err != null) return err;
+        if (!_isStillLive(client)) return _disconnectedSaveError;
+      }
     }
 
     // 3. Immediately refresh authoritative models, providers & credentials from DSH!
@@ -14837,37 +14905,74 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final wasActiveModel = state.activeModelProvider == cleanProv && state.activeModelId == matchId;
     final resolvedDisplayName = displayName.trim().isEmpty ? cleanId : displayName.trim();
 
+    final isBuiltinProvider = state.providerCredentials.any((p) => p.id == cleanProv && p.isBuiltin);
     final queueKey = '${state.activeHostId}:llm-pi-ai';
     final err = await _serializeNamespaceWrite<String?>(queueKey, () async {
       if (!_isStillLive(client)) return _disconnectedSaveError;
       final ns = state.dshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
-      final rootCopy = Map<String, dynamic>.from(ns?.value ?? const <String, dynamic>{});
-      final rawProviders = rootCopy['providers'];
-      final providersMap = rawProviders is Map
-          ? Map<String, dynamic>.from(rawProviders)
-          : <String, dynamic>{};
-      final entry = providersMap[cleanProv] is Map
-          ? Map<String, dynamic>.from(providersMap[cleanProv] as Map)
-          : <String, dynamic>{};
+      final initialRoot = ns?.value ?? const <String, dynamic>{};
+
+      // Locate whether `cleanProv` lives in `providers`, `customProviders` (Map), or `customProviders` (List)
+      Map<String, dynamic> extractRouteEntry(Map<String, dynamic> root) {
+        final pMap = root['providers'];
+        if (pMap is Map && pMap[cleanProv] is Map) {
+          return Map<String, dynamic>.from(pMap[cleanProv] as Map);
+        }
+        final cRaw = root['customProviders'];
+        if (cRaw is Map && cRaw[cleanProv] is Map) {
+          return Map<String, dynamic>.from(cRaw[cleanProv] as Map);
+        }
+        if (cRaw is List) {
+          for (final item in cRaw) {
+            if (item is Map &&
+                (item['id'] ?? item['provider'] ?? item['name'])?.toString().trim() == cleanProv) {
+              return Map<String, dynamic>.from(item);
+            }
+          }
+        }
+        return <String, dynamic>{};
+      }
+
+      final entry = extractRouteEntry(initialRoot);
       final rawModels = entry['models'];
+      final rawOverrides = entry['modelOverrides'];
+      final hasExplicitModels = rawModels is List && rawModels.isNotEmpty;
+      final hasOverrides = rawOverrides is Map && rawOverrides.isNotEmpty;
+      // Built-in `llm-pi-ai` providers without an explicit `models` array MUST use `modelOverrides`
+      // so editing a single model's contextWindow/reasoning NEVER wipes 30+ sibling built-in models
+      // or triggers DSH's `PiAiCatalogError` (`models` and `modelOverrides` cannot coexist)!
+      final useModelOverrides = !hasExplicitModels &&
+          (hasOverrides || (isBuiltinProvider && matchId == cleanId));
+
       final modelsList = <Map<String, dynamic>>[
         if (rawModels is List)
           for (final m in rawModels)
             if (m is Map) Map<String, dynamic>.from(m),
       ];
 
-      final existingIdx = modelsList.indexWhere((m) => m['id']?.toString() == matchId);
-      final duplicateIdx = modelsList.indexWhere((m) => m['id']?.toString() == cleanId);
-      if (duplicateIdx >= 0 && duplicateIdx != existingIdx) {
-        const dupMsg = '该渠道下已存在同名的模型 ID，请修改后再保存';
-        showToast(dupMsg, tone: ToastTone.warn);
-        return dupMsg;
+      if (!useModelOverrides) {
+        final existingIdx = modelsList.indexWhere((m) => m['id']?.toString() == matchId);
+        final duplicateIdx = modelsList.indexWhere((m) => m['id']?.toString() == cleanId);
+        if (duplicateIdx >= 0 && duplicateIdx != existingIdx) {
+          const dupMsg = '该渠道下已存在同名的模型 ID，请修改后再保存';
+          showToast(dupMsg, tone: ToastTone.warn);
+          return dupMsg;
+        }
       }
 
-      final updatedModel = existingIdx >= 0
-          ? Map<String, dynamic>.from(modelsList[existingIdx])
-          : <String, dynamic>{};
-      updatedModel['id'] = cleanId;
+      final existingIdx = modelsList.indexWhere((m) => m['id']?.toString() == matchId);
+      final updatedModel = useModelOverrides
+          ? (rawOverrides is Map && rawOverrides[matchId] is Map
+              ? Map<String, dynamic>.from(rawOverrides[matchId] as Map)
+              : <String, dynamic>{})
+          : (existingIdx >= 0
+              ? Map<String, dynamic>.from(modelsList[existingIdx])
+              : <String, dynamic>{});
+      if (!useModelOverrides) {
+        updatedModel['id'] = cleanId;
+      } else {
+        updatedModel.remove('id');
+      }
       updatedModel['name'] = resolvedDisplayName;
       if (contextWindow != null && contextWindow > 0) {
         updatedModel['contextWindow'] = contextWindow;
@@ -14921,14 +15026,71 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       updatedModel['input'] = supportsImage ? const ['text', 'image'] : const ['text'];
 
-      if (existingIdx >= 0) {
-        modelsList[existingIdx] = updatedModel;
-      } else {
-        modelsList.add(updatedModel);
+      Map<String, dynamic> applyModelMutation(Map<String, dynamic> baseRoot) {
+        final mergedRoot = Map<String, dynamic>.from(baseRoot);
+        Map<String, dynamic> mutateRouteObj(Map<String, dynamic> routeObj) {
+          final nextEntry = Map<String, dynamic>.from(routeObj);
+          if (useModelOverrides) {
+            final ovMap = nextEntry['modelOverrides'] is Map
+                ? Map<String, dynamic>.from(nextEntry['modelOverrides'] as Map)
+                : <String, dynamic>{};
+            if (matchId != cleanId) ovMap.remove(matchId);
+            ovMap[cleanId] = Map<String, dynamic>.from(updatedModel);
+            nextEntry['modelOverrides'] = ovMap;
+            nextEntry.remove('models');
+          } else {
+            final freshModels = <Map<String, dynamic>>[
+              if (nextEntry['models'] is List)
+                for (final m in nextEntry['models'] as List)
+                  if (m is Map) Map<String, dynamic>.from(m),
+            ];
+            final idx = freshModels.indexWhere((m) => m['id']?.toString() == matchId);
+            if (idx >= 0) {
+              freshModels[idx] = Map<String, dynamic>.from(updatedModel);
+            } else {
+              freshModels.add(Map<String, dynamic>.from(updatedModel));
+            }
+            nextEntry['models'] = freshModels;
+            nextEntry.remove('modelOverrides');
+          }
+          return nextEntry;
+        }
+
+        final cRaw = mergedRoot['customProviders'];
+        if (cRaw is Map && cRaw.containsKey(cleanProv)) {
+          final cMap = Map<String, dynamic>.from(cRaw);
+          cMap[cleanProv] = mutateRouteObj(
+            cMap[cleanProv] is Map ? Map<String, dynamic>.from(cMap[cleanProv] as Map) : const {},
+          );
+          mergedRoot['customProviders'] = cMap;
+          return mergedRoot;
+        }
+        if (cRaw is List) {
+          final idx = cRaw.indexWhere(
+            (x) =>
+                x is Map &&
+                (x['id'] ?? x['provider'] ?? x['name'])?.toString().trim() == cleanProv,
+          );
+          if (idx >= 0) {
+            final nextList = List<dynamic>.of(cRaw);
+            nextList[idx] = mutateRouteObj(Map<String, dynamic>.from(cRaw[idx] as Map));
+            mergedRoot['customProviders'] = nextList;
+            return mergedRoot;
+          }
+        }
+        final freshProviders = mergedRoot['providers'] is Map
+            ? Map<String, dynamic>.from(mergedRoot['providers'] as Map)
+            : <String, dynamic>{};
+        freshProviders[cleanProv] = mutateRouteObj(
+          freshProviders[cleanProv] is Map
+              ? Map<String, dynamic>.from(freshProviders[cleanProv] as Map)
+              : const {},
+        );
+        mergedRoot['providers'] = freshProviders;
+        return mergedRoot;
       }
-      entry['models'] = modelsList;
-      providersMap[cleanProv] = entry;
-      rootCopy['providers'] = providersMap;
+
+      final rootCopy = applyModelMutation(initialRoot);
 
       return _patchDshNamespaceLocked(
         client,
@@ -14937,30 +15099,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         replace: true,
         silent: true,
         skipHydrate: true,
-        mergeOnConflict: (freshSection) {
-          final mergedRoot = Map<String, dynamic>.from(freshSection);
-          final freshProviders = mergedRoot['providers'] is Map
-              ? Map<String, dynamic>.from(mergedRoot['providers'] as Map)
-              : <String, dynamic>{};
-          final freshEntry = freshProviders[cleanProv] is Map
-              ? Map<String, dynamic>.from(freshProviders[cleanProv] as Map)
-              : <String, dynamic>{};
-          final freshModels = <Map<String, dynamic>>[
-            if (freshEntry['models'] is List)
-              for (final m in freshEntry['models'] as List)
-                if (m is Map) Map<String, dynamic>.from(m),
-          ];
-          final idx = freshModels.indexWhere((m) => m['id']?.toString() == matchId);
-          if (idx >= 0) {
-            freshModels[idx] = Map<String, dynamic>.from(updatedModel);
-          } else {
-            freshModels.add(Map<String, dynamic>.from(updatedModel));
-          }
-          freshEntry['models'] = freshModels;
-          freshProviders[cleanProv] = freshEntry;
-          mergedRoot['providers'] = freshProviders;
-          return mergedRoot;
-        },
+        mergeOnConflict: applyModelMutation,
       );
     });
     if (err != null) return err;
@@ -15007,31 +15146,53 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!_isStillLive(client)) return _disconnectedSaveError;
       final ns = state.dshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
       if (ns == null) return null;
-      final rootCopy = Map<String, dynamic>.from(ns.value);
-      final rawProviders = rootCopy['providers'];
-      if (rawProviders is! Map || !rawProviders.containsKey(cleanId)) return null;
-      final removedEntry = rawProviders[cleanId] is Map
-          ? Map<String, dynamic>.from(rawProviders[cleanId] as Map)
-          : const <String, dynamic>{};
-      removedEnv = removedEntry['apiKeyEnv']?.toString().trim() ?? '';
-      final providersMap = Map<String, dynamic>.from(rawProviders)..remove(cleanId);
-      rootCopy['providers'] = providersMap;
+      Map<String, dynamic> applyDelete(Map<String, dynamic> baseSection) {
+        final mergedRoot = Map<String, dynamic>.from(baseSection);
+        final rawProviders = mergedRoot['providers'];
+        if (rawProviders is Map && rawProviders.containsKey(cleanId)) {
+          final removedEntry = rawProviders[cleanId] is Map
+              ? Map<String, dynamic>.from(rawProviders[cleanId] as Map)
+              : const <String, dynamic>{};
+          removedEnv = removedEntry['apiKeyEnv']?.toString().trim() ?? removedEnv;
+          final providersMap = Map<String, dynamic>.from(rawProviders)..remove(cleanId);
+          mergedRoot['providers'] = providersMap;
+        }
+        final rawCustom = mergedRoot['customProviders'];
+        if (rawCustom is Map && rawCustom.containsKey(cleanId)) {
+          final removedEntry = rawCustom[cleanId] is Map
+              ? Map<String, dynamic>.from(rawCustom[cleanId] as Map)
+              : const <String, dynamic>{};
+          removedEnv = removedEntry['apiKeyEnv']?.toString().trim() ?? removedEnv;
+          final customMap = Map<String, dynamic>.from(rawCustom)..remove(cleanId);
+          mergedRoot['customProviders'] = customMap;
+        } else if (rawCustom is List) {
+          final nextList = <dynamic>[];
+          for (final item in rawCustom) {
+            final itemId = item is Map
+                ? (item['id'] ?? item['provider'] ?? item['name'])?.toString().trim()
+                : null;
+            if (itemId == cleanId) {
+              removedEnv = (item as Map)['apiKeyEnv']?.toString().trim() ?? removedEnv;
+            } else {
+              nextList.add(item);
+            }
+          }
+          mergedRoot['customProviders'] = nextList;
+        }
+        return mergedRoot;
+      }
+
+      final beforeRoot = ns.value;
+      final afterRoot = applyDelete(beforeRoot);
+      if (identical(beforeRoot, afterRoot)) return null;
       return _patchDshNamespaceLocked(
         client,
         'llm-pi-ai',
-        rootCopy,
+        afterRoot,
         replace: true,
         silent: true,
         skipHydrate: true,
-        mergeOnConflict: (freshSection) {
-          final mergedRoot = Map<String, dynamic>.from(freshSection);
-          final freshProviders = mergedRoot['providers'] is Map
-              ? Map<String, dynamic>.from(mergedRoot['providers'] as Map)
-              : <String, dynamic>{};
-          freshProviders.remove(cleanId);
-          mergedRoot['providers'] = freshProviders;
-          return mergedRoot;
-        },
+        mergeOnConflict: applyDelete,
       );
     });
     if (err != null) return err;
@@ -15166,7 +15327,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       var rawModels = inner['models'] ?? resp['models'];
       final parsedUri = Uri.tryParse(cleanUrl);
       final canAutoTryV1 = apiProtocol.startsWith('openai') &&
-          (envRef == null || envRef.trim().isEmpty) &&
           parsedUri != null &&
           (parsedUri.path.isEmpty || parsedUri.path == '/');
       if (canAutoTryV1 && (rawModels is! List || rawModels.isEmpty) && inner['reachable'] != true) {
@@ -15198,6 +15358,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               if (item['contextWindow'] is num) 'contextWindow': item['contextWindow'],
               if (item['maxTokens'] is num) 'maxTokens': item['maxTokens'],
               if (item['reasoning'] is bool) 'reasoning': item['reasoning'],
+              if (item['reasoningEfforts'] != null) 'reasoningEfforts': item['reasoningEfforts'],
               if (rawInput is List && rawInput.isNotEmpty)
                 'input': rawInput.map((e) => e.toString()).toList(growable: false),
             });
@@ -15220,6 +15381,86 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         reachable: false,
         resolvedBaseUrl: null,
       );
+    }
+  }
+
+  /// Queries the connected host's `/gbridge/v1/models/autocomplete` index (powered by cached
+  /// `models.dev` specs on the host) so phones without direct internet access to `models.dev`
+  /// still get instant parameter suggestions and exact matches.
+  Future<({ModelsDevSpec? matched, List<ModelsDevSpec> suggestions})?> lookupHostModelAutocomplete(
+    String query, {
+    String? providerId,
+    String? baseUrl,
+  }) async {
+    final client = _liveClient;
+    final cleanQ = query.trim();
+    if (client == null || client.isVanillaDirect || cleanQ.length < 2) return null;
+    try {
+      final resp = await client.getModelsAutocomplete(
+        query: cleanQ,
+        provider: providerId,
+        baseUrl: baseUrl,
+      );
+      ModelsDevSpec? matched;
+      final rawMatch = resp['match'];
+      if (rawMatch is Map && (rawMatch['id']?.toString().isNotEmpty ?? false)) {
+        matched = ModelsDevSpec.fromHostJson(Map<String, dynamic>.from(rawMatch));
+      } else if (resp['matches'] is Map) {
+        final m = (resp['matches'] as Map)[cleanQ];
+        if (m is Map && (m['id']?.toString().isNotEmpty ?? false)) {
+          matched = ModelsDevSpec.fromHostJson(Map<String, dynamic>.from(m));
+        }
+      }
+      final suggestions = <ModelsDevSpec>[];
+      final rawSugs = resp['suggestions'];
+      if (rawSugs is List) {
+        for (final item in rawSugs) {
+          if (item is Map && (item['id']?.toString().isNotEmpty ?? false)) {
+            suggestions.add(ModelsDevSpec.fromHostJson(Map<String, dynamic>.from(item)));
+          }
+        }
+      }
+      return (matched: matched, suggestions: suggestions);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Runs one-tap `models.dev` batch parameter auto-completion across all custom/override
+  /// providers on the connected host (`POST /gbridge/v1/models/autocomplete` `applyAll`).
+  Future<void> autoCompleteAllProvidersFromHost({bool overwrite = false}) async {
+    final client = _liveClient;
+    if (client == null) {
+      showToast('请先连接到运行中的 DSH 主机', tone: ToastTone.warn);
+      return;
+    }
+    if (client.isVanillaDirect) {
+      showToast('一键参数补全需要目标主机启用 dsh-gbridge 插件', tone: ToastTone.info);
+      return;
+    }
+    try {
+      final resp = await client.applyModelsAutocomplete({
+        'action': 'applyAll',
+        'overwrite': overwrite,
+      });
+      if (!_isStillLive(client)) return;
+      final providersUpdated = (resp['providersUpdated'] as num?)?.toInt() ?? 0;
+      final modelsUpdated = (resp['modelsUpdated'] as num?)?.toInt() ?? 0;
+      if (modelsUpdated > 0) {
+        await _hydrateLiveDomains(client, skipAutoDefaultSync: true);
+        if (_isStillLive(client)) {
+          showToast(
+            '已自动补全 $providersUpdated 个渠道共 $modelsUpdated 个模型参数',
+            tone: ToastTone.ok,
+          );
+        }
+      } else {
+        showToast('当前渠道模型参数已完整，无需额外补全', tone: ToastTone.info);
+      }
+    } catch (e) {
+      if (_isStillLive(client)) {
+        showError('自动补全模型参数失败', error: e);
+      }
     }
   }
 
@@ -15306,6 +15547,36 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     await _hydrateLiveDomains(client);
     if (_isStillLive(client)) showToast('已从 DSH 清除 $envRef 凭据', tone: ToastTone.info);
+  }
+
+  Future<void> refreshMcpServersOnly() async {
+    final client = _liveClient;
+    if (client == null || !mounted) return;
+    try {
+      final mcpResp = await client.listMcpServers();
+      if (!_isStillLive(client)) return;
+      final rawMcp = mcpResp['servers'];
+      if (rawMcp is! List) return;
+      final mappedMcp = <McpServerItem>[];
+      for (final s in rawMcp) {
+        if (s is! Map) continue;
+        final rawErr = (s['error'] ?? s['lastError'] ?? s['reason'] ?? s['message'])
+            ?.toString()
+            .trim();
+        mappedMcp.add(
+          McpServerItem(
+            name: s['name']?.toString() ?? 'mcp',
+            transport: s['transport']?.toString() ?? 'stdio',
+            status: s['status']?.toString() ?? 'connected',
+            endpoint: s['command']?.toString() ?? s['url']?.toString() ?? '',
+            toolsCount: (s['toolsCount'] as num?)?.toInt() ??
+                (s['tools'] is List ? (s['tools'] as List).length : 0),
+            error: (rawErr != null && rawErr.isNotEmpty) ? rawErr : null,
+          ),
+        );
+      }
+      state = state.copyWith(mcpServers: mappedMcp);
+    } catch (_) {}
   }
 
   Future<void> probeMcpServer(String name) async {
@@ -17456,7 +17727,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             final rawCwd = activeWsItem?.path;
             final activeCwd = (rawCwd != null &&
                     rawCwd.isNotEmpty &&
-                    !((rawCwd == '/root' || rawCwd.startsWith('/root/')) && state.isActiveHostDesktop))
+                    !(!state.activeHost.isLocal && isAndroidContainerOnlyPath(rawCwd)))
                 ? rawCwd
                 : null;
             final effModel = state.effectiveActiveModelEntry;
@@ -17743,11 +18014,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       final activeWsItem = state.activeWorkspaceItem;
       final rawCwd = activeWsItem?.path ??
-          (state.activeWorkspace.startsWith('/') ? state.activeWorkspace : null);
-      // Never pass a stale mobile '/root' or '/root/workspace' path to a macOS/desktop host!
+          (isFilesystemPathValue(state.activeWorkspace) ? state.activeWorkspace : null);
+      // Never pass a stale Android container path (`/root/*`, `/sdcard/*`, `/storage/emulated/*`) to a remote host!
       final activeCwd = (rawCwd != null &&
               rawCwd.isNotEmpty &&
-              !((rawCwd == '/root' || rawCwd.startsWith('/root/')) && state.isActiveHostDesktop))
+              !(!state.activeHost.isLocal && isAndroidContainerOnlyPath(rawCwd)))
           ? rawCwd
           : null;
       String? createdWorkspaceId = activeWsItem?.explicit == true ? activeWsItem!.id : null;
@@ -17812,9 +18083,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           (mode == 'interrupt' && preserveClearedQueueToDraft && state.queuedMessages.isNotEmpty)
               ? List<QueuedMessageItem>.of(state.queuedMessages)
               : const <QueuedMessageItem>[];
-      // Automatically unlock Emergency Stop on any brand-new user turn so hitting `急停` stops
-      // the previous runaway turn without permanently bricking future Phone Control across the app!
-      if (state.emergencyStopped || GrassBagNativeBridge.instance.isAndroidNative) {
+      // Automatically unlock local Android Emergency Stop ONLY when sending on the local Android host,
+      // so remote desktop chats never mutate or clear local phone-control safety state!
+      final isLocalHostSend = state.activeHost.isLocal;
+      if (isLocalHostSend && (state.emergencyStopped || GrassBagNativeBridge.instance.isAndroidNative)) {
         unawaited(GrassBagNativeBridge.instance.notifyPhoneTurnStart(sessionId: sessionId));
       }
       state = state.copyWith(
@@ -17831,7 +18103,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         uploadTotalCount: attached.length,
         isStopping: false,
         streamStalled: false,
-        emergencyStopped: false,
+        emergencyStopped: isLocalHostSend ? false : state.emergencyStopped,
         scrollSignal: state.scrollSignal + 1,
       );
       if (clearedInterruptQueue.isNotEmpty) {
@@ -17907,7 +18179,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             final stillOnTemp = state.activeSessionId == prevTempId;
             if (created.id.isNotEmpty) {
               sessionId = created.id;
-              if (GrassBagNativeBridge.instance.isAndroidNative) {
+              if (isLocalHostSend && GrassBagNativeBridge.instance.isAndroidNative) {
                 unawaited(GrassBagNativeBridge.instance.notifyPhoneTurnStart(sessionId: sessionId));
               }
             }
@@ -18693,12 +18965,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           phoneLiveSteps: 0,
         );
       }
-      unawaited(
-        GrassBagNativeBridge.instance.notifyPhoneTurnDone(
-          sessionId: sid,
-          reason: 'stopped',
-        ),
-      );
+      if (state.activeHost.isLocal) {
+        unawaited(
+          GrassBagNativeBridge.instance.notifyPhoneTurnDone(
+            sessionId: sid,
+            reason: 'stopped',
+          ),
+        );
+      }
     }
     final hasLiveRemoteCancel =
         sid != null && !sid.startsWith('pending-session-') && (client != null || _bootstrapClient != null);
@@ -20847,6 +21121,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         onStageChanged?.call(PairingStage.failed, computerName: resolvedName);
         return RemoteConnectOutcome(diagnosis: probeDiag, connected: false);
       }
+      stagingClient.transport.clearPairCode();
+      stagingClient.transport.setOnCookieUpdated((c) => _persistHostCookie(saved.id, c));
+      final activeCookie = stagingClient.transport.cookieHeader;
+      if (activeCookie != null && activeCookie.isNotEmpty) {
+        _persistHostCookie(saved.id, activeCookie);
+      }
       final latLabel = '${ms}ms';
       if (switchOnSuccess) {
         handedOff = true;
@@ -20873,6 +21153,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       latency: latLabel,
                       dshVersion: caps.dshVersion,
                       helperVersion: isDirect ? null : caps.bridgeVersion,
+                      bridgeMode: caps.bridgeMode ?? (isDirect ? 'direct' : h.bridgeMode),
                       clearLastError: true,
                     )
                   : h,
@@ -20986,7 +21267,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final hostId = target.id;
     final isSameHostReconnect = state.activeHostId == hostId;
     final prevActiveSessionId = state.activeSessionId;
-    if (!isSameHostReconnect || state.pendingAttachments.isNotEmpty || prevActiveSessionId != null) {
+    final outgoingWasTemp = state.isTemporaryChat || isEphemeralSessionId(prevActiveSessionId);
+    if (!isSameHostReconnect && (outgoingWasTemp || _ephemeralSessionIds.isNotEmpty)) {
+      _purgeAllEphemeralSessions(
+        clientOverride: _liveClient,
+        bootstrapOverride: _bootstrapClient,
+        hostId: state.activeHostId,
+      );
+    }
+    if (!outgoingWasTemp &&
+        (!isSameHostReconnect || state.pendingAttachments.isNotEmpty || prevActiveSessionId != null)) {
       _stashPendingAttachmentsForScope(state.activeHostId, prevActiveSessionId);
       _stashQueuedMessagesForScope(state.activeHostId, prevActiveSessionId);
       _saveCurrentHostContext(hostIdOverride: state.activeHostId);
@@ -21004,6 +21294,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       activeHostId: hostId,
       clearActiveSession: true,
       clearParentSession: true,
+      isTemporaryChat: isSameHostReconnect ? state.isTemporaryChat : false,
+      clearTemporaryChatCwd: !isSameHostReconnect,
+      sessionBranches: _readSessionBranchesForHost(hostId),
+      sessionAllowedCommandPrefixes:
+          isSameHostReconnect ? state.sessionAllowedCommandPrefixes : const {},
       clearSidebarWorkspaceFilter: true,
       clearPendingApproval: true,
       clearActiveQuestion: true,
@@ -21559,6 +21854,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       ? state.updateCheck!.recommendedVersion
                       : caps.dshVersion,
                   helperVersion: isDirect ? null : caps.bridgeVersion,
+                  bridgeMode: caps.bridgeMode ?? (isDirect ? 'direct' : h.bridgeMode),
                   containerVersion: hostEnvLabel ?? h.containerVersion,
                   containerLatest: hostEnvLabel ?? h.containerVersion,
                 )
@@ -22109,12 +22405,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             'pinnedSessionIds': preloadedBootstrap['pinnedSessionIds'],
         };
         final rawModels = preloadedBootstrap['models'];
-        final hasBootstrapModels = preloadedBootstrap['modelsOk'] == true && rawModels is Map;
+        final hasBootstrapModels = preloadedBootstrap['modelsOk'] == true &&
+            preloadedBootstrap['modelsDeferred'] != true &&
+            _hasNonEmptyModelsCatalog(rawModels);
+        final bootstrapModelsCached =
+            hasBootstrapModels && rawModels is Map && rawModels['cached'] == true;
         final rawAccount = preloadedBootstrap['account'];
         final hasBootstrapAccount = rawAccount is Map;
         stage0bFuture = Future.wait<Map<String, dynamic>>([
           hasBootstrapModels
-              ? Future.value(Map<String, dynamic>.from(rawModels))
+              ? Future.value(Map<String, dynamic>.from(rawModels as Map))
               : client.getModels().catchError((_) {
                   modelsFailed = true;
                   return const <String, dynamic>{};
@@ -22123,6 +22423,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               ? Future.value(Map<String, dynamic>.from(rawAccount))
               : client.getAccount(fast: true).catchError((_) => const <String, dynamic>{}),
         ]);
+        if (bootstrapModelsCached) {
+          Future<void>.delayed(const Duration(milliseconds: 420), () {
+            if (mounted && identical(_liveClient, client) && myHydrateGen == _hydrationGen) {
+              unawaited(_refreshModelsOnly(client));
+            }
+          });
+        }
       } else {
         stage0bFuture = Future.wait<Map<String, dynamic>>([
           client.getModels().catchError((_) {
@@ -22286,7 +22593,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       ModelCatalogEntry? autoFallbackModel;
       String autoFallbackEffort = '';
       final rawCatalog = modelsResp['catalog'];
-      if (rawCatalog is Map<String, dynamic>) {
+      if (rawCatalog is Map) {
         final routable = (rawCatalog['routableProviders'] as List<dynamic>?)
                 ?.map((e) => e.toString())
                 .toList(growable: false) ??
@@ -22475,11 +22782,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final needsModelWarmupRetry = attempt == 0 &&
           (modelsFailed || modelsDeferredFromBootstrap || (!allowEmptyModels && wave0Next.modelGroups.isEmpty)) &&
           identical(_liveClient, client);
+      final keepHydratingForModels = needsModelWarmupRetry && wave0Next.modelGroups.isEmpty;
 
-      // Commit Stage 0b IMMEDIATELY: never trap the splash behind Wave 1 / Stage 2 RPCs when
-      // models are deferred or empty! Background model warmup updates `modelGroups` seamlessly.
+      // Commit Stage 0b IMMEDIATELY: never trap the splash behind Wave 1 / Stage 2 RPCs,
+      // while keeping `hydratingDomains: true` during bounded model warmup retries when
+      // `modelGroups` is still empty so UI never flashes a false "尚未配置可用模型" state!
       state = wave0Next.copyWith(
-        hydratingDomains: false,
+        hydratingDomains: keepHydratingForModels,
         initialDomainsHydrated: true,
       );
 
@@ -22506,18 +22815,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _flushBootDeferredSendsIfReady();
 
       // Never abort Wave 1 / Stage 2 mid-flight with a full `_hydrateLiveDomains()` storm when
-      // models are still warming up: arm ONLY a lightweight `_refreshModelsOnly()` fallback!
+      // models are still warming up: run bounded multi-step `_refreshModelsOnly()` retries!
       if (needsModelWarmupRetry) {
         _modelsRefreshTimer?.cancel();
-        _modelsRefreshTimer = Timer(const Duration(milliseconds: 750), () {
-          _modelsRefreshTimer = null;
-          if (mounted &&
-              identical(_liveClient, client) &&
-              myHydrateGen == _hydrationGen &&
-              (state.modelGroups.isEmpty || modelsDeferredFromBootstrap)) {
-            unawaited(_refreshModelsOnly(client));
-          }
-        });
+        _modelsRefreshTimer = null;
+        unawaited(
+          _runBoundedModelWarmupRetries(
+            client,
+            myHydrateGen,
+            forceFirstRefresh: modelsDeferredFromBootstrap,
+          ),
+        );
       }
 
       if (deferredActiveWorkbenchSid != null) {
@@ -22635,8 +22943,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
 
       // 5. REAL 22+ DSH Schemastery Settings Namespaces
-      final desc = schemaResp['description'];
-      if (desc is Map<String, dynamic>) {
+      final rawDesc = schemaResp['description'];
+      if (rawDesc is Map) {
+        final desc = Map<String, dynamic>.from(rawDesc);
         final parsedNamespaces = parseDshSettingsNamespaces(desc);
         if (parsedNamespaces.isNotEmpty) {
           next = next.copyWith(dshNamespaces: parsedNamespaces);
@@ -22652,11 +22961,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
           }
           _syncNativeChatPermissionPreset(next.activePermissionId);
-        } else if (desc['schema'] is Map<String, dynamic>) {
+        } else if (desc['schema'] is Map) {
           next = next.copyWith(
-            engineSchema: desc['schema'] as Map<String, dynamic>,
-            engineValues: desc['values'] is Map<String, dynamic>
-                ? desc['values'] as Map<String, dynamic>
+            engineSchema: Map<String, dynamic>.from(desc['schema'] as Map),
+            engineValues: desc['values'] is Map
+                ? Map<String, dynamic>.from(desc['values'] as Map)
                 : next.engineValues,
           );
         }
@@ -22905,11 +23214,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           );
         }
       }
-      // Also include any user-defined custom providers declared in `llm-pi-ai.providers`
-      for (final entry in piAiProviders.entries) {
-        final pid = entry.key;
-        if (pid.isEmpty || !seenProviderIds.add(pid)) continue;
-        final cfg = entry.value is Map ? Map<String, dynamic>.from(entry.value as Map) : const <String, dynamic>{};
+      // Also include any user-defined custom providers declared in `llm-pi-ai.providers` & `llm-pi-ai.customProviders`
+      void appendCustomPiAiRoute(String pid, Map<String, dynamic> cfg) {
+        if (pid.isEmpty || !seenProviderIds.add(pid)) return;
         final envRef = cfg['apiKeyEnv']?.toString().trim().isNotEmpty == true
             ? cfg['apiKeyEnv'].toString().trim()
             : '${pid.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]+'), '_')}_API_KEY';
@@ -22926,12 +23233,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final modelCount = next.modelGroups
             .where((g) => g.id == pid)
             .fold<int>(0, (acc, g) => acc + g.models.length);
+        final rawDisp = (cfg['displayName'] ?? cfg['name'])?.toString().trim() ?? '';
         mappedCreds.add(
           ProviderCredentialItem(
             id: pid,
-            name: cfg['displayName']?.toString().trim().isNotEmpty == true
-                ? cfg['displayName'].toString().trim()
-                : pid,
+            name: rawDisp.isNotEmpty ? rawDisp : pid,
             settingsNs: 'llm-pi-ai',
             envRef: envRef,
             baseUrl: cfg['baseURL']?.toString() ?? '',
@@ -22946,7 +23252,107 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           ),
         );
       }
-      if (!providersFailed && !credsFailed) {
+
+      for (final entry in piAiProviders.entries) {
+        final cfg = entry.value is Map
+            ? Map<String, dynamic>.from(entry.value as Map)
+            : const <String, dynamic>{};
+        appendCustomPiAiRoute(entry.key, cfg);
+      }
+      final rawCustomProviders = piAiNs?.value['customProviders'];
+      if (rawCustomProviders is Map) {
+        for (final entry in rawCustomProviders.entries) {
+          final cfg = entry.value is Map
+              ? Map<String, dynamic>.from(entry.value as Map)
+              : const <String, dynamic>{};
+          appendCustomPiAiRoute(entry.key.toString(), cfg);
+        }
+      } else if (rawCustomProviders is List) {
+        for (final item in rawCustomProviders) {
+          if (item is! Map) continue;
+          final cfg = Map<String, dynamic>.from(item);
+          final pid = (cfg['id'] ?? cfg['provider'] ?? cfg['name'] ?? '').toString().trim();
+          appendCustomPiAiRoute(pid, cfg);
+        }
+      }
+
+      // Also surface active plugin-managed & account-managed providers (e.g. `deepseek-account`,
+      // `zcode-start-plan`, `zcode-start-plan-acct-...`, `dsh-cline-pass`) present in
+      // `providersResp['providers']` or `next.modelGroups` so desktop channels are never invisible!
+      String? resolvePluginNsForProvider(String pid) {
+        final lower = pid.toLowerCase();
+        final collapsedPid = lower
+            .replaceFirst(RegExp(r'-acct-.*$'), '')
+            .replaceFirst(RegExp(r'^dsh-'), '')
+            .replaceAll(RegExp(r'[-_./]+'), '');
+        for (final ns in next.dshNamespaces) {
+          if (ns.ns == 'llm-pi-ai' || ns.ns == 'llm-deepseek' || ns.ns == 'llm-commandcode') {
+            continue;
+          }
+          final n = ns.ns.toLowerCase();
+          final collapsedNs = n.replaceFirst(RegExp(r'^llm-'), '').replaceAll(RegExp(r'[-_./]+'), '');
+          if (n == lower ||
+              n == 'llm-$lower' ||
+              (collapsedPid.length >= 5 && collapsedNs == collapsedPid)) {
+            return ns.ns;
+          }
+        }
+        return null;
+      }
+
+      final rawRuntimeProviders = providersResp['providers'];
+      final runtimeProviderMeta = <String, Map<String, dynamic>>{};
+      if (rawRuntimeProviders is List) {
+        for (final p in rawRuntimeProviders) {
+          if (p is! Map) continue;
+          final pid = (p['provider'] ?? p['id'] ?? '').toString().trim();
+          if (pid.isNotEmpty) runtimeProviderMeta[pid] = Map<String, dynamic>.from(p);
+        }
+      }
+      final extraGroupIds = <String>{
+        ...runtimeProviderMeta.keys,
+        for (final g in next.modelGroups)
+          if (g.id.isNotEmpty) g.id,
+      };
+      for (final pid in extraGroupIds) {
+        if (pid.isEmpty || seenProviderIds.contains(pid)) continue;
+        final group = next.modelGroups.where((g) => g.id == pid).firstOrNull;
+        final meta = runtimeProviderMeta[pid];
+        final isRoutable = next.routableProviders.contains(pid) || (group?.routable == true);
+        final modelCount = group?.models.length ?? 0;
+        final isAccount = pid == 'deepseek-account';
+        // Only surface unconfigured third-party runtime entries when they actually expose models or are routable
+        if (!isRoutable && modelCount == 0 && !isAccount) continue;
+        seenProviderIds.add(pid);
+        final matchedNs = isAccount ? 'account' : (resolvePluginNsForProvider(pid) ?? 'plugin-managed');
+        final displayName = isAccount
+            ? 'DeepSeek 账号登录'
+            : ((group != null && group.name.trim().isNotEmpty && group.name != pid)
+                ? group.name.trim()
+                : ((meta?['displayName'] ?? meta?['name'])?.toString().trim().isNotEmpty == true
+                    ? (meta!['displayName'] ?? meta['name']).toString().trim()
+                    : pid));
+        mappedCreds.add(
+          ProviderCredentialItem(
+            id: pid,
+            name: displayName,
+            settingsNs: matchedNs,
+            envRef: isAccount ? 'DeepSeek OAuth' : '插件托管渠道',
+            baseUrl: meta?['baseURL']?.toString() ?? '',
+            configured: isAccount ? (next.isAccountSignedIn || isRoutable) : isRoutable,
+            maskedKey: isAccount
+                ? (next.isAccountSignedIn ? '已登录' : '')
+                : (isRoutable ? '插件已授权' : ''),
+            modelsCount: modelCount,
+            description: isAccount ? 'llm-deepseek-account' : '插件扩展渠道',
+            isBuiltin: isAccount,
+            isPluginManaged: !isAccount,
+            isAccountManaged: isAccount,
+          ),
+        );
+      }
+      if ((!providersFailed && !credsFailed) ||
+          (next.providerCredentials.isEmpty && mappedCreds.isNotEmpty)) {
         next = next.copyWith(providerCredentials: mappedCreds);
       }
 
@@ -22957,6 +23363,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (rawMcp is List) {
           for (final s in rawMcp) {
             if (s is! Map) continue;
+            final rawErr = (s['error'] ?? s['lastError'] ?? s['reason'] ?? s['message'])
+                ?.toString()
+                .trim();
             mappedMcp.add(
               McpServerItem(
                 name: s['name']?.toString() ?? 'mcp',
@@ -22965,6 +23374,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 endpoint: s['command']?.toString() ?? s['url']?.toString() ?? '',
                 toolsCount: (s['toolsCount'] as num?)?.toInt() ??
                     (s['tools'] is List ? (s['tools'] as List).length : 0),
+                error: (rawErr != null && rawErr.isNotEmpty) ? rawErr : null,
               ),
             );
           }
@@ -23239,6 +23649,40 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       showError('发起 DeepSeek 登录失败', error: e);
       return null;
+    }
+  }
+
+  /// Relays a remote DeepSeek OAuth loopback callback URL (`http://127.0.0.1:<port>/...`)
+  /// intercepted by the mobile in-app WebView over the authenticated host channel so the
+  /// remote PC completes its OAuth handshake without requiring a browser on the PC.
+  Future<bool> completeRemoteDeepSeekCallback(String callbackUrl) async {
+    final client = _liveClient;
+    if (client == null) return false;
+    try {
+      final resp = await client.completeAccountSignInCallback(callbackUrl);
+      if (!_isStillLive(client)) return false;
+      final acct = resp['account'];
+      if (acct is Map && acct.isNotEmpty) {
+        state = state.copyWith(
+          accountSnapshot: Map<String, dynamic>.from(acct),
+          accountSigningIn: false,
+        );
+      }
+      await refreshAccount(silent: true);
+      if (!_isStillLive(client)) return false;
+      await _refreshModelsOnly(client);
+      _scheduleLiveDomainsRefresh();
+      if (state.isAccountSignedIn) {
+        _accountPollTimer?.cancel();
+        _accountPollTimer = null;
+        showToast('DeepSeek 账号已登录并同步至远程电脑', tone: ToastTone.ok);
+        return true;
+      }
+      return resp['ok'] == true;
+    } catch (e) {
+      if (!_isStillLive(client)) return false;
+      showError('远程授权回调同步失败', error: e);
+      return false;
     }
   }
 
@@ -23605,13 +24049,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             phoneLiveSteps: 0,
           );
         }
-        unawaited(
-          GrassBagNativeBridge.instance.notifyPhoneTurnDone(
-            sessionId: sid,
-            reason: reason,
-            summary: trimmed,
-          ),
-        );
+        if (state.activeHost.isLocal) {
+          unawaited(
+            GrassBagNativeBridge.instance.notifyPhoneTurnDone(
+              sessionId: sid,
+              reason: reason,
+              summary: trimmed,
+            ),
+          );
+        }
       }
     }
   }
@@ -24116,12 +24562,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (settled) {
           _backgroundSessionReducers.remove(bgSid);
           client.stream.unsubscribe(ch);
-          unawaited(
-            GrassBagNativeBridge.instance.notifyPhoneTurnDone(
-              sessionId: bgSid,
-              reason: 'completed',
-            ),
-          );
+          if (state.activeHost.isLocal) {
+            unawaited(
+              GrassBagNativeBridge.instance.notifyPhoneTurnDone(
+                sessionId: bgSid,
+                reason: 'completed',
+              ),
+            );
+          }
         }
       }
     } else if (type == 'interaction.requested') {
@@ -24726,10 +25174,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
             return _appendNavHashToUrl(tempClient.endpoint.resolveHttpUri(authUrl).toString(), navKind, navTarget);
           }
+        } on GbridgeException catch (e) {
+          if (e.isUnsupported || e.code == 'gbridge/web_unavailable_on_lan_bridge') {
+            return null;
+          }
         } catch (_) {
-          // Fallback to direct host URL below
+          // Fallback to direct host URL below when non-LAN-bridge
         } finally {
           await tempClient.dispose();
+        }
+        if (host.isDesktopLanBridge) {
+          return null;
         }
         final fallback = tok != null && tok.isNotEmpty
             ? cleanUri.replace(queryParameters: {'token': tok}).toString()
@@ -25938,6 +26393,132 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     });
   }
 
+  static bool isFilesystemPathValue(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return false;
+    return trimmed.startsWith('/') ||
+        trimmed.startsWith('~') ||
+        trimmed.startsWith(r'\\') ||
+        RegExp(r'^[a-zA-Z]:[\\/]').hasMatch(trimmed);
+  }
+
+  static bool isAndroidContainerOnlyPath(String raw) {
+    final trimmed = raw.trim().replaceAll('\\', '/');
+    if (trimmed.isEmpty) return false;
+    return trimmed == '/root' ||
+        trimmed.startsWith('/root/') ||
+        trimmed == '/sdcard' ||
+        trimmed.startsWith('/sdcard/') ||
+        trimmed.startsWith('/storage/emulated/') ||
+        trimmed.startsWith('/data/user/') ||
+        trimmed.startsWith('/data/data/');
+  }
+
+  bool isSameOriginAsActiveHost(String rawUrl) {
+    final client = _liveClient;
+    if (client == null || client.endpoint.isUnixSocket) return false;
+    final base = client.endpoint.baseUri;
+    final target = Uri.tryParse(rawUrl.trim());
+    if (base == null || target == null || !target.hasScheme) return false;
+    final basePort = base.hasPort ? base.port : (base.scheme == 'https' ? 443 : 80);
+    final targetPort = target.hasPort ? target.port : (target.scheme == 'https' ? 443 : 80);
+    return base.scheme.toLowerCase() == target.scheme.toLowerCase() &&
+        base.host.toLowerCase() == target.host.toLowerCase() &&
+        basePort == targetPort;
+  }
+
+  Map<String, String>? buildActiveHostImageHeaders(String rawUrl) {
+    final client = _liveClient;
+    if (client == null || !isSameOriginAsActiveHost(rawUrl)) return null;
+    final hdrs = client.transport.buildAuthHeaders();
+    return hdrs.isEmpty ? null : hdrs;
+  }
+
+  Future<Uint8List?> fetchAuthenticatedHostBytes(String rawUrl) async {
+    final client = _liveClient;
+    if (client == null) return null;
+    final parsed = Uri.tryParse(rawUrl.trim());
+    if (parsed == null) return null;
+    if (parsed.hasScheme && !isSameOriginAsActiveHost(rawUrl)) return null;
+    try {
+      final path = parsed.path.isEmpty ? '/' : parsed.path;
+      return await client.transport.requestBytes(
+        'GET',
+        path,
+        query: parsed.queryParameters.isEmpty ? null : parsed.queryParameters,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Uint8List?> readPluginDetailAssetBytes({
+    required String bundle,
+    String document = 'README.md',
+    required String path,
+  }) async {
+    final client = _liveClient;
+    if (client == null || client.isVanillaDirect) return null;
+    try {
+      return await client.readPluginDetailFile(
+        bundle: bundle,
+        document: document,
+        path: path,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static bool _hasNonEmptyModelsCatalog(Object? rawModels) {
+    if (rawModels is! Map) return false;
+    final cat = rawModels['catalog'];
+    if (cat is! Map) return false;
+    final groups = cat['groups'];
+    if (groups is List) {
+      for (final g in groups) {
+        if (g is Map && g['models'] is List && (g['models'] as List).isNotEmpty) {
+          return true;
+        }
+      }
+    }
+    final flat = cat['models'];
+    return flat is List && flat.isNotEmpty;
+  }
+
+  Future<void> _runBoundedModelWarmupRetries(
+    GbridgeClient client,
+    int hydrateGen, {
+    bool forceFirstRefresh = false,
+  }) async {
+    var didForceFirst = false;
+    for (final delayMs in const [350, 1100, 2500]) {
+      await Future<void>.delayed(Duration(milliseconds: delayMs));
+      if (!mounted || !identical(_liveClient, client) || hydrateGen != _hydrationGen) return;
+      if (state.modelGroups.isNotEmpty && (!forceFirstRefresh || didForceFirst)) {
+        if (state.hydratingDomains) {
+          state = state.copyWith(hydratingDomains: false);
+        }
+        return;
+      }
+      didForceFirst = true;
+      await _refreshModelsOnly(client);
+      if (!mounted || !identical(_liveClient, client) || hydrateGen != _hydrationGen) return;
+      if (state.modelGroups.isNotEmpty) {
+        if (state.hydratingDomains) {
+          state = state.copyWith(hydratingDomains: false);
+        }
+        return;
+      }
+    }
+    if (mounted &&
+        identical(_liveClient, client) &&
+        hydrateGen == _hydrationGen &&
+        state.hydratingDomains) {
+      state = state.copyWith(hydratingDomains: false);
+    }
+  }
+
   /// Targeted model catalog refresh (`GET /models` ONLY) that NEVER bumps `_hydrationGen`
   /// or triggers a 19-request full `_hydrateLiveDomains()` storm!
   Future<void> _refreshModelsOnly(GbridgeClient client) async {
@@ -25947,7 +26528,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final modelsResp = await client.getModels();
       if (!mounted || !identical(_liveClient, client)) return;
       final rawCatalog = modelsResp['catalog'];
-      if (rawCatalog is! Map<String, dynamic>) return;
+      if (rawCatalog is! Map) return;
 
       final routable = (rawCatalog['routableProviders'] as List<dynamic>?)
               ?.map((e) => e.toString())
@@ -26021,6 +26602,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       var next = state.copyWith(
         modelGroups: groups,
         routableProviders: routable,
+        hydratingDomains: groups.isNotEmpty ? false : state.hydratingDomains,
       );
       final defObj = rawCatalog['default'];
       final defProv = defObj is Map ? (defObj['provider']?.toString().trim() ?? '') : '';

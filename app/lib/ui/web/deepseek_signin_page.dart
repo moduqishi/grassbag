@@ -76,6 +76,7 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
   bool _popped = false;
   bool _callbackHit = false;
   bool _pollingAfterCallback = false;
+  bool _relayingRemoteCallback = false;
   bool _handedOffExternally = false;
   bool _manualChecking = false;
   bool _canGoBack = false;
@@ -112,6 +113,19 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setNavigationDelegate(
         NavigationDelegate(
+          onNavigationRequest: (req) {
+            if (!req.isMainFrame) return NavigationDecision.navigate;
+            final uri = Uri.tryParse(req.url);
+            if (uri != null && _isLoopbackHost(uri.host)) {
+              final appState = ref.read(appProvider);
+              if (!appState.activeHost.isLocal) {
+                _callbackHit = true;
+                unawaited(_relayRemoteLoopbackCallback(req.url));
+                return NavigationDecision.prevent;
+              }
+            }
+            return NavigationDecision.navigate;
+          },
           onProgress: (p) {
             if (!mounted) return;
             _progress.value = (p / 100.0).clamp(0.05, 1.0);
@@ -154,10 +168,10 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
             // already accepted the callback is harmless; on a remote host, 127.0.0.1 is the
             // remote computer's loopback so show clear guidance instead of a broken WebView!
             if (_callbackHit) {
-              if (appState.activeHost.isLocal) return;
+              if (appState.activeHost.isLocal || _relayingRemoteCallback) return;
               setState(() {
                 _loadError =
-                    '授权回调指向目标电脑的本机回环地址，手机端无法直接访问。请点击下方「复制授权链接」，在目标电脑浏览器中打开并完成登录。';
+                    '未能自动回传远程电脑本机授权回调。若电脑端插件版本较旧，请升级电脑端 dsh-gbridge 插件，或点击下方「复制授权链接」在目标电脑浏览器打开。';
               });
               return;
             }
@@ -243,6 +257,44 @@ class _DeepSeekSignInPageState extends ConsumerState<DeepSeekSignInPage> {
       return 'HTTPS 安全证书校验失败，请检查系统时间或网络代理。';
     }
     return description.isNotEmpty ? '授权页面加载失败：$description' : '授权页面加载失败（错误码 $errorCode）';
+  }
+
+  Future<void> _relayRemoteLoopbackCallback(String callbackUrl) async {
+    if (_relayingRemoteCallback || _completed) return;
+    setState(() {
+      _relayingRemoteCallback = true;
+      _loadError = null;
+      _currentHost = '正在同步远程电脑授权…';
+    });
+    _progress.value = 0.78;
+    try {
+      final ctrl = ref.read(appProvider.notifier);
+      final ok = await ctrl.completeRemoteDeepSeekCallback(callbackUrl);
+      if (!mounted || _completed) return;
+      if (ok || ref.read(appProvider).isAccountSignedIn) {
+        await _pollFastAfterCallback();
+        if (!mounted) return;
+        if (ref.read(appProvider).isAccountSignedIn) {
+          _completed = true;
+          _progress.value = 1.0;
+          if (!_popped) {
+            _popped = true;
+            HapticFeedback.mediumImpact();
+            Navigator.of(context).pop();
+          }
+          return;
+        }
+      }
+      setState(() {
+        _progress.value = 1.0;
+        _loadError =
+            '未能自动完成远程电脑授权回传。若电脑端 dsh-gbridge 版本较旧，请更新插件，或点击下方「复制授权链接」在目标电脑浏览器打开。';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _relayingRemoteCallback = false);
+      }
+    }
   }
 
   Future<void> _pollFastAfterCallback() async {

@@ -16,16 +16,29 @@ class GbridgeHttpTransport {
     this.endpoint, {
     Duration? timeout,
     bool allowBadCertificates = false,
-    this.onCookieUpdated,
-  }) : timeout = timeout ?? const Duration(seconds: 25);
+    void Function(String cookieHeader)? onCookieUpdated,
+  })  : timeout = timeout ?? const Duration(seconds: 25),
+        _onCookieUpdated = onCookieUpdated,
+        _activePairCode = endpoint.pairCode;
 
   final HostEndpoint endpoint;
   final Duration timeout;
-  final void Function(String cookieHeader)? onCookieUpdated;
+  void Function(String cookieHeader)? _onCookieUpdated;
+  String? _activePairCode;
   Future<bool>? _authExchangeFuture;
   bool _closed = false;
 
   String? get cookieHeader => null;
+  String? get activePairCode => _activePairCode;
+  void Function(String cookieHeader)? get onCookieUpdated => _onCookieUpdated;
+  void setOnCookieUpdated(void Function(String cookieHeader)? callback) {
+    _onCookieUpdated = callback;
+  }
+
+  void clearPairCode() {
+    _activePairCode = null;
+  }
+
   void setCookieHeader(String? cookie) {}
   void evictDshAuthCookies() {}
   void resetConnectionPool() {}
@@ -207,7 +220,7 @@ class GbridgeHttpTransport {
     Future<bool> run() async {
       _lastAuthErrorCode = null;
       try {
-        final pairCode = endpoint.pairCode?.trim();
+        final pairCode = _activePairCode?.trim();
         final uri = endpoint.resolveHttpUri('/', {
           'token': token,
           if (pairCode != null && pairCode.isNotEmpty) 'p': pairCode,
@@ -514,6 +527,7 @@ class GbridgeHttpTransport {
     String method,
     String path, {
     Map<String, String>? query,
+    String? rawQuery,
     Uint8List? bodyBytes,
     String? contentType,
     bool retryAuth = true,
@@ -521,7 +535,7 @@ class GbridgeHttpTransport {
     if (_closed) {
       throw const GbridgeException(status: 0, code: 'gbridge/client_closed', message: 'transport is closed');
     }
-    final uri = endpoint.resolveHttpUri(path, query);
+    final uri = endpoint.resolveHttpUri(path, query, rawQuery);
     final headersObj = JSObject();
     for (final e in buildAuthHeaders().entries) {
       headersObj.setProperty(e.key.toJS, e.value.toJS);
@@ -545,6 +559,7 @@ class GbridgeHttpTransport {
           method,
           path,
           query: query,
+          rawQuery: rawQuery,
           bodyBytes: bodyBytes,
           contentType: contentType,
           retryAuth: false,
@@ -852,7 +867,7 @@ class GbridgeStreamClient {
         ((JSAny? _) {
           if (epoch != _connEpoch) return;
           _sentHelloChannels = Set<String>.of(_channels);
-          final pairCode = _transport.endpoint.pairCode?.trim();
+          final pairCode = _transport.activePairCode?.trim();
           _sendJson({
             'op': 'hello',
             'v': 1,

@@ -12,6 +12,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
+import '../common/preview_webview_pane.dart';
 import '../settings/dsh_settings_sheets.dart';
 import '../web/official_web_page.dart';
 import '../web/web_embed.dart';
@@ -121,6 +122,7 @@ List<DshSettingsNamespace> matchPluginNamespaces(
 ) {
   if (allNamespaces.isEmpty) return const [];
   final tokens = <String>{};
+  final collapsedTokens = <String>{};
   void addToken(String raw) {
     final clean = raw.trim().toLowerCase();
     if (clean.isEmpty) return;
@@ -128,9 +130,17 @@ List<DshSettingsNamespace> matchPluginNamespaces(
     final strippedScope = clean.replaceFirst(RegExp(r'^@[^/]+/'), '');
     tokens.add(strippedScope);
     final strippedDsh = strippedScope.replaceFirst(RegExp(r'^dsh-'), '');
-    if (strippedDsh.isNotEmpty) tokens.add(strippedDsh);
+    if (strippedDsh.isNotEmpty) {
+      tokens.add(strippedDsh);
+      final strippedSuffix = strippedDsh.replaceFirst(RegExp(r'-plugin$'), '');
+      if (strippedSuffix.isNotEmpty) tokens.add(strippedSuffix);
+    }
     final slashBase = strippedDsh.split('/').first;
     if (slashBase.isNotEmpty) tokens.add(slashBase);
+    for (final t in [strippedScope, strippedDsh, slashBase]) {
+      final collapsed = t.replaceAll(RegExp(r'[-_./]+'), '');
+      if (collapsed.length >= 5) collapsedTokens.add(collapsed);
+    }
   }
 
   addToken(plugin.id);
@@ -146,8 +156,18 @@ List<DshSettingsNamespace> matchPluginNamespaces(
       matched.add(ns);
       continue;
     }
+    final collapsedNs = n.replaceFirst(RegExp(r'^llm-'), '').replaceAll(RegExp(r'[-_./]+'), '');
+    if (collapsedNs.length >= 5 && collapsedTokens.contains(collapsedNs)) {
+      matched.add(ns);
+      continue;
+    }
     final hit = tokens.any(
-      (tok) => tok.length >= 4 && (n == tok || n.startsWith('$tok-') || tok.endsWith('-$n')),
+      (tok) =>
+          tok.length >= 4 &&
+          (n == tok ||
+              n == 'llm-$tok' ||
+              n.startsWith('$tok-') ||
+              tok.endsWith('-$n')),
     );
     if (hit) matched.add(ns);
   }
@@ -915,7 +935,11 @@ class _PluginDetailPageState extends ConsumerState<PluginDetailPage> {
               child: Center(child: GrassBagActivityIndicator(radius: 10, color: t.primary)),
             )
           else if (_readme != null && _readme!.hasMarkdown)
-            PluginReadmeMarkdownView(markdown: _readme!.markdown)
+            PluginReadmeMarkdownView(
+              markdown: _readme!.markdown,
+              bundleName: widget.pluginId,
+              documentPath: _readme!.path.isEmpty ? 'README.md' : _readme!.path,
+            )
           else
             Text(
               '该插件包未提供 README 详情文档。',
@@ -1079,9 +1103,16 @@ class _BadgeChip extends StatelessWidget {
 
 /// Crisp, dependency-free Markdown viewer tailored for Plugin README & Market Detail docs.
 class PluginReadmeMarkdownView extends StatefulWidget {
-  const PluginReadmeMarkdownView({super.key, required this.markdown});
+  const PluginReadmeMarkdownView({
+    super.key,
+    required this.markdown,
+    this.bundleName,
+    this.documentPath = 'README.md',
+  });
 
   final String markdown;
+  final String? bundleName;
+  final String documentPath;
 
   @override
   State<PluginReadmeMarkdownView> createState() => _PluginReadmeMarkdownViewState();
@@ -1238,6 +1269,26 @@ class _PluginReadmeMarkdownViewState extends State<PluginReadmeMarkdownView> {
         continue;
       }
 
+      // Standalone Markdown image `![alt](url_or_relative_path)`
+      final imgMatch = RegExp(r'^!\[([^\]]*)\]\(([^)\s]+)\)$').firstMatch(trimmed);
+      if (imgMatch != null) {
+        final alt = imgMatch.group(1)!.trim();
+        final target = imgMatch.group(2)!.trim();
+        blocks.add(
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: _PluginReadmeImageBlock(
+              target: target,
+              altText: alt,
+              bundleName: widget.bundleName,
+              documentPath: widget.documentPath,
+            ),
+          ),
+        );
+        i++;
+        continue;
+      }
+
       // Bullet / numbered list
       final listMatch = RegExp(r'^([-*+]|\d+\.)\s+(.+)$').firstMatch(trimmed);
       if (listMatch != null) {
@@ -1348,6 +1399,179 @@ class _PluginReadmeMarkdownViewState extends State<PluginReadmeMarkdownView> {
         children: spans,
       ),
       contextMenuBuilder: buildGrassBagEditableContextMenu,
+    );
+  }
+}
+
+class _PluginReadmeImageBlock extends StatefulWidget {
+  const _PluginReadmeImageBlock({
+    required this.target,
+    required this.altText,
+    required this.bundleName,
+    required this.documentPath,
+  });
+
+  final String target;
+  final String altText;
+  final String? bundleName;
+  final String documentPath;
+
+  @override
+  State<_PluginReadmeImageBlock> createState() => _PluginReadmeImageBlockState();
+}
+
+class _PluginReadmeImageBlockState extends State<_PluginReadmeImageBlock> {
+  Uint8List? _bytes;
+  bool _loading = false;
+
+  bool get _isHttp =>
+      widget.target.startsWith('http://') || widget.target.startsWith('https://');
+
+  @override
+  void initState() {
+    super.initState();
+    if (!_isHttp) {
+      unawaited(_loadAsset());
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _PluginReadmeImageBlock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.target != widget.target ||
+        oldWidget.bundleName != widget.bundleName ||
+        oldWidget.documentPath != widget.documentPath) {
+      _bytes = null;
+      if (!_isHttp) {
+        unawaited(_loadAsset());
+      }
+    }
+  }
+
+  Future<void> _loadAsset() async {
+    final raw = widget.target.trim();
+    if (raw.startsWith('data:image/')) {
+      final comma = raw.indexOf(',');
+      if (comma > 0) {
+        try {
+          final decoded = base64Decode(raw.substring(comma + 1).trim());
+          if (mounted && decoded.isNotEmpty) {
+            setState(() => _bytes = decoded);
+          }
+        } catch (_) {}
+      }
+      return;
+    }
+    final bundle = widget.bundleName?.trim() ?? '';
+    if (bundle.isEmpty) return;
+    final cleanRel = raw
+        .split('#')
+        .first
+        .split('?')
+        .first
+        .replaceFirst(RegExp(r'^\./+'), '');
+    if (cleanRel.isEmpty || cleanRel.startsWith('/')) return;
+    setState(() => _loading = true);
+    final loaded = await ProviderScope.containerOf(context, listen: false)
+        .read(appProvider.notifier)
+        .readPluginDetailAssetBytes(
+          bundle: bundle,
+          document: widget.documentPath,
+          path: cleanRel,
+        );
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      _bytes = (loaded != null && loaded.isNotEmpty) ? loaded : null;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    if (_isHttp) {
+      final hdrs = ProviderScope.containerOf(context, listen: false)
+          .read(appProvider.notifier)
+          .buildActiveHostImageHeaders(widget.target);
+      return GestureDetector(
+        onTap: () => showImagePreviewDialog(
+          context,
+          url: widget.target,
+          title: widget.altText.isEmpty ? '插件说明图片' : widget.altText,
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 220),
+            child: Image.network(
+              widget.target,
+              headers: hdrs,
+              fit: BoxFit.contain,
+              errorBuilder: (_, __, ___) => Container(
+                padding: const EdgeInsets.all(8),
+                color: t.fill2,
+                child: Text(
+                  widget.altText.isEmpty ? widget.target : widget.altText,
+                  style: TextStyle(fontSize: 12, color: t.text3),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    if (_loading) {
+      return Container(
+        height: 96,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: t.fill1,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: GrassBagActivityIndicator(radius: 8, color: t.text3),
+      );
+    }
+    final data = _bytes;
+    if (data == null) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: t.fill1,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text(
+          widget.altText.isEmpty ? widget.target : widget.altText,
+          style: TextStyle(fontSize: 12, color: t.text3),
+        ),
+      );
+    }
+    final cleanLower = widget.target.split('?').first.toLowerCase();
+    if (cleanLower.endsWith('.svg') || widget.target.startsWith('data:image/svg')) {
+      final svgText = utf8.decode(data, allowMalformed: true);
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: SizedBox(
+          height: 180,
+          child: SvgVectorPreviewPane(svgMarkup: svgText, isDark: t.isDark),
+        ),
+      );
+    }
+    return GestureDetector(
+      onTap: () => showImagePreviewDialog(
+        context,
+        bytes: data,
+        title: widget.altText.isEmpty ? '插件说明图片' : widget.altText,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 220),
+          child: Image.memory(
+            data,
+            fit: BoxFit.contain,
+          ),
+        ),
+      ),
     );
   }
 }

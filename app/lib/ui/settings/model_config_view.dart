@@ -105,6 +105,7 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
   int _tabIndex = 0; // 0 = 模型渠道, 1 = 全部模型
   int _prevTabIndex = 0;
   bool _refreshing = false;
+  bool _autoCompleting = false;
   bool _showAllBuiltin = false;
   bool _showRawSchemas = false;
   final TextEditingController _providerSearchCtrl = TextEditingController();
@@ -141,6 +142,16 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
       }
     } finally {
       if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  Future<void> _autoCompleteAllModels() async {
+    if (_autoCompleting) return;
+    setState(() => _autoCompleting = true);
+    try {
+      await ref.read(appProvider.notifier).autoCompleteAllProvidersFromHost();
+    } finally {
+      if (mounted) setState(() => _autoCompleting = false);
     }
   }
 
@@ -271,8 +282,14 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
 
     final configuredProviders = state.providerCredentials.where((p) => p.configured).toList(growable: false);
     final unconfiguredProviders = state.providerCredentials.where((p) => !p.configured).toList(growable: false);
+    final manifestModelNs = state.dshSettingsSections
+            .where((s) => s.id == 'models')
+            .firstOrNull
+            ?.namespaces
+            .toSet() ??
+        const <String>{};
     final llmNamespaces = state.effectiveDshNamespaces
-        .where((ns) => ns.ns.startsWith('llm-'))
+        .where((ns) => ns.ns.startsWith('llm-') || manifestModelNs.contains(ns.ns))
         .toList(growable: false);
     final isConnected = state.connectionPhase == ConnectionPhase.connected;
 
@@ -439,6 +456,28 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                       insideGlass: true,
                       accentForeground: true,
                       onTap: () => showModelSheet(context, ref),
+                    ),
+                  const SizedBox(width: 6),
+                  if (isConnected && !state.activeHost.directMode)
+                    Tooltip(
+                      message: '从 models.dev 一键补全自定义模型参数',
+                      child: GrassBagSpringTap(
+                        onTap: _autoCompleteAllModels,
+                        pressedScale: 0.88,
+                        enablePointerGlow: false,
+                        haptic: true,
+                        child: GrassBagFresnelGlassSurface(
+                          isCircle: true,
+                          innerWell: true,
+                          interactive: true,
+                          width: 34,
+                          height: 34,
+                          alignment: Alignment.center,
+                          child: _autoCompleting
+                              ? Center(child: GrassBagActivityIndicator(radius: 7, color: t.primary))
+                              : Icon(CupertinoIcons.wand_stars, size: 15, color: t.text2),
+                        ),
+                      ),
                     ),
                   const SizedBox(width: 6),
                   Tooltip(
@@ -694,22 +733,56 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                     overflow: TextOverflow.ellipsis,
                   ),
                   showChevron: true,
-                  onTap: () => showVisualProviderEditorSheet(
-                    context,
-                    providerId: p.id,
-                    settingsNs: p.settingsNs,
-                    initialDisplayName: p.name,
-                    initialBaseUrl: p.baseUrl,
-                    initialEnvRef: p.envRef,
-                    initialProtocol: resolveProviderApiProtocol(
-                      explicit: piAiProviders[p.id] is Map
-                          ? (piAiProviders[p.id] as Map)['api']?.toString()
-                          : p.description,
+                  onTap: () {
+                    if (p.isAccountManaged) {
+                      if (p.configured && p.modelsCount > 0) {
+                        setState(() {
+                          _prevTabIndex = _tabIndex;
+                          _tabIndex = 1;
+                          _modelGroupFilter = p.id;
+                        });
+                      } else {
+                        unawaited(launchDeepSeekSignInFlow(context, ref));
+                      }
+                      return;
+                    }
+                    if (p.isPluginManaged) {
+                      final pluginNs = state.effectiveDshNamespaces
+                          .where((n) => n.ns == p.settingsNs)
+                          .firstOrNull;
+                      if (pluginNs != null) {
+                        showDshNamespaceEditorSheet(context, ref, pluginNs);
+                      } else if (p.modelsCount > 0) {
+                        setState(() {
+                          _prevTabIndex = _tabIndex;
+                          _tabIndex = 1;
+                          _modelGroupFilter = p.id;
+                        });
+                      } else {
+                        ref.read(appProvider.notifier).showToast(
+                              '「${p.name}」由插件托管，可在插件中心管理账号与授权',
+                              tone: ToastTone.info,
+                            );
+                      }
+                      return;
+                    }
+                    showVisualProviderEditorSheet(
+                      context,
                       providerId: p.id,
-                      baseUrl: p.baseUrl,
-                    ),
-                    isCustomNew: false,
-                  ),
+                      settingsNs: p.settingsNs,
+                      initialDisplayName: p.name,
+                      initialBaseUrl: p.baseUrl,
+                      initialEnvRef: p.envRef,
+                      initialProtocol: resolveProviderApiProtocol(
+                        explicit: piAiProviders[p.id] is Map
+                            ? (piAiProviders[p.id] as Map)['api']?.toString()
+                            : p.description,
+                        providerId: p.id,
+                        baseUrl: p.baseUrl,
+                      ),
+                      isCustomNew: false,
+                    );
+                  },
                 ),
             ],
           ),
@@ -1009,6 +1082,19 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                               ),
                             ),
                             onTap: () {
+                              if (p.isAccountManaged) {
+                                unawaited(launchDeepSeekSignInFlow(context, ref));
+                                return;
+                              }
+                              if (p.isPluginManaged) {
+                                final pluginNs = state.effectiveDshNamespaces
+                                    .where((n) => n.ns == p.settingsNs)
+                                    .firstOrNull;
+                                if (pluginNs != null) {
+                                  showDshNamespaceEditorSheet(context, ref, pluginNs);
+                                }
+                                return;
+                              }
                               final inferredProto = resolveProviderApiProtocol(
                                 providerId: p.id,
                                 baseUrl: p.baseUrl,
@@ -1281,11 +1367,10 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                       final cred = credById[g.id];
                       final isRoutable =
                           routableIds.contains(g.id) || (cred?.configured ?? false);
-                      final canEditParams = cred != null
-                          ? cred.settingsNs == 'llm-pi-ai'
-                          : (g.id != 'deepseek-official' &&
-                              g.id != 'deepseek-account' &&
-                              g.id != 'commandcode');
+                      final canEditParams = cred != null &&
+                          cred.settingsNs == 'llm-pi-ai' &&
+                          !cred.isPluginManaged &&
+                          !cred.isAccountManaged;
                       final ctxTag = _formatCtxWindow(m.contextWindow);
                       return GrassBagListTile(
                         selected: selected,
@@ -1390,8 +1475,17 @@ class _DshModelConfigViewState extends ConsumerState<DshModelConfigView> {
                         ),
                         onTap: () {
                           if (!isRoutable) {
-                            if (g.id == 'deepseek-account') {
+                            if (g.id == 'deepseek-account' || cred?.isAccountManaged == true) {
                               unawaited(launchDeepSeekSignInFlow(context, ref));
+                            } else if (cred?.isPluginManaged == true) {
+                              final pluginNs = state.effectiveDshNamespaces
+                                  .where((n) => n.ns == cred!.settingsNs)
+                                  .firstOrNull;
+                              if (pluginNs != null) {
+                                showDshNamespaceEditorSheet(context, ref, pluginNs);
+                              } else {
+                                ctrl.showToast('该模型由插件提供，请先在插件中心完成登录或配置', tone: ToastTone.info);
+                              }
                             } else {
                               final targetCred = cred;
                               showVisualProviderEditorSheet(
@@ -2108,8 +2202,20 @@ class _VisualProviderEditorBodyState extends ConsumerState<_VisualProviderEditor
       ModelsDevCatalogService.instance.searchSuggestions(query, limit: 5),
     ]);
     if (!mounted || seq != _modelsDevReqSeq) return;
-    final matched = results[0] as ModelsDevSpec?;
-    final suggestions = results[1] as List<ModelsDevSpec>;
+    var matched = results[0] as ModelsDevSpec?;
+    var suggestions = results[1] as List<ModelsDevSpec>;
+    if (matched == null && suggestions.isEmpty) {
+      final hostRes = await ref.read(appProvider.notifier).lookupHostModelAutocomplete(
+            query,
+            providerId: _idCtrl.text.trim(),
+            baseUrl: _baseUrlCtrl.text.trim(),
+          );
+      if (!mounted || seq != _modelsDevReqSeq) return;
+      if (hostRes != null) {
+        matched = hostRes.matched;
+        suggestions = hostRes.suggestions;
+      }
+    }
     setState(() {
       _modelsDevLoading = false;
       _modelsDevSuggestions = suggestions;
@@ -3856,11 +3962,12 @@ class _ModelParamsEditorBodyState extends ConsumerState<_ModelParamsEditorBody> 
     _ctxCtrl = TextEditingController(text: '${e.contextWindow ?? 128000}');
     _maxTokCtrl = TextEditingController(text: '${e.maxTokens ?? 16384}');
     _reasoning = e.supportsReasoning;
-    // Load stored DSH `llm-pi-ai` wire spelling map if available so custom wire spellings stay intact!
+    // Load stored DSH `llm-pi-ai` wire spelling map (from `models` OR `modelOverrides`) if available!
     final piAiNs = ref.read(appProvider).effectiveDshNamespaces.where((n) => n.ns == 'llm-pi-ai').firstOrNull;
     final rawProviders = piAiNs?.value['providers'];
     final provCfg = rawProviders is Map ? rawProviders[widget.providerId] : null;
     final rawModels = provCfg is Map ? provCfg['models'] : null;
+    final rawOverrides = provCfg is Map ? provCfg['modelOverrides'] : null;
     Map<dynamic, dynamic>? storedModel;
     if (rawModels is List) {
       for (final item in rawModels) {
@@ -3869,6 +3976,9 @@ class _ModelParamsEditorBodyState extends ConsumerState<_ModelParamsEditorBody> 
           break;
         }
       }
+    }
+    if (storedModel == null && rawOverrides is Map && rawOverrides[e.id] is Map) {
+      storedModel = rawOverrides[e.id] as Map<dynamic, dynamic>;
     }
     if (storedModel != null && storedModel['reasoningEfforts'] is Map) {
       _effortMap = _parseEffortMapFromModelJson(storedModel['reasoningEfforts']);
@@ -3923,8 +4033,19 @@ class _ModelParamsEditorBodyState extends ConsumerState<_ModelParamsEditorBody> 
       ModelsDevCatalogService.instance.searchSuggestions(query, limit: 5),
     ]);
     if (!mounted || seq != _modelsDevReqSeq) return;
-    final matched = results[0] as ModelsDevSpec?;
-    final suggestions = results[1] as List<ModelsDevSpec>;
+    var matched = results[0] as ModelsDevSpec?;
+    var suggestions = results[1] as List<ModelsDevSpec>;
+    if (matched == null && suggestions.isEmpty) {
+      final hostRes = await ref.read(appProvider.notifier).lookupHostModelAutocomplete(
+            query,
+            providerId: widget.providerId,
+          );
+      if (!mounted || seq != _modelsDevReqSeq) return;
+      if (hostRes != null) {
+        matched = hostRes.matched;
+        suggestions = hostRes.suggestions;
+      }
+    }
     setState(() {
       _modelsDevLoading = false;
       _modelsDevSuggestions = suggestions;

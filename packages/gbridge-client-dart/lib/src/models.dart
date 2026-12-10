@@ -28,15 +28,22 @@ class HostEndpoint {
 
   bool get isUnixSocket => unixSocketPath != null;
 
-  Uri resolveHttpUri(String path, [Map<String, String>? queryParameters]) {
+  Uri resolveHttpUri(
+    String path, [
+    Map<String, String>? queryParameters,
+    String? rawQuery,
+  ]) {
     final normalizedPath = path.startsWith('/') ? path : '/$path';
+    final hasRawQuery = rawQuery != null && rawQuery.isNotEmpty;
     if (isUnixSocket) {
       return Uri(
         scheme: 'http',
         host: 'localhost',
         path: normalizedPath,
-        queryParameters:
-            (queryParameters == null || queryParameters.isEmpty) ? null : queryParameters,
+        query: hasRawQuery ? rawQuery : null,
+        queryParameters: hasRawQuery || queryParameters == null || queryParameters.isEmpty
+            ? null
+            : queryParameters,
       );
     }
     final base = baseUri!;
@@ -47,8 +54,10 @@ class HostEndpoint {
       host: base.host,
       port: base.hasPort ? base.port : null,
       path: mergedPath,
-      queryParameters:
-          (queryParameters == null || queryParameters.isEmpty) ? null : queryParameters,
+      query: hasRawQuery ? rawQuery : null,
+      queryParameters: hasRawQuery || queryParameters == null || queryParameters.isEmpty
+          ? null
+          : queryParameters,
     );
   }
 
@@ -139,15 +148,18 @@ class HostInfo {
     required this.arch,
     required this.isLocalAndroid,
     this.homeDir,
+    this.timeZone,
   });
 
   factory HostInfo.fromJson(Map<String, dynamic> json) {
+    final rawTz = json['timeZone']?.toString().trim();
     return HostInfo(
       name: json['name']?.toString() ?? 'unknown',
       platform: json['platform']?.toString() ?? 'unknown',
       arch: json['arch']?.toString() ?? 'unknown',
       isLocalAndroid: json['isLocalAndroid'] == true,
       homeDir: json['homeDir']?.toString(),
+      timeZone: (rawTz != null && rawTz.isNotEmpty) ? rawTz : null,
     );
   }
 
@@ -156,6 +168,7 @@ class HostInfo {
   final String arch;
   final bool isLocalAndroid;
   final String? homeDir;
+  final String? timeZone;
 }
 
 @immutable
@@ -190,27 +203,37 @@ class Capabilities {
     required this.transport,
     required this.domains,
     required this.endpointsCount,
+    this.bridgeMode,
   });
 
   factory Capabilities.fromJson(Map<String, dynamic> json) {
-    final rawDomains = (json['domains'] as Map<String, dynamic>?) ?? const {};
+    final rawDomains = json['domains'];
     final domains = <String, DomainCapability>{};
-    for (final entry in rawDomains.entries) {
-      if (entry.value is Map<String, dynamic>) {
-        domains[entry.key] = DomainCapability.fromJson(entry.value as Map<String, dynamic>);
+    if (rawDomains is Map) {
+      for (final entry in rawDomains.entries) {
+        if (entry.value is Map) {
+          domains[entry.key.toString()] =
+              DomainCapability.fromJson(Map<String, dynamic>.from(entry.value as Map));
+        }
       }
     }
+    final rawHost = json['host'];
+    final rawTransport = json['transport'];
+    final rawBridgeMode = json['bridgeMode']?.toString().trim();
     return Capabilities(
       v: (json['v'] as num?)?.toInt() ?? 1,
       bridgeVersion: json['bridgeVersion']?.toString() ?? '0.0.0',
       dshVersion: json['dshVersion']?.toString() ?? 'unknown',
       bootId: json['bootId']?.toString() ?? '',
-      host: HostInfo.fromJson((json['host'] as Map<String, dynamic>?) ?? const {}),
+      host: HostInfo.fromJson(
+        rawHost is Map ? Map<String, dynamic>.from(rawHost) : const {},
+      ),
       transport: TransportCapabilities.fromJson(
-        (json['transport'] as Map<String, dynamic>?) ?? const {},
+        rawTransport is Map ? Map<String, dynamic>.from(rawTransport) : const {},
       ),
       domains: Map.unmodifiable(domains),
       endpointsCount: (json['endpointsCount'] as num?)?.toInt() ?? 0,
+      bridgeMode: (rawBridgeMode != null && rawBridgeMode.isNotEmpty) ? rawBridgeMode : null,
     );
   }
 
@@ -222,6 +245,7 @@ class Capabilities {
   final TransportCapabilities transport;
   final Map<String, DomainCapability> domains;
   final int endpointsCount;
+  final String? bridgeMode;
 
   bool hasDomain(String domain) => domains[domain]?.ok == true;
   bool hasFeature(String domain, String feature) =>
@@ -391,7 +415,9 @@ class SessionSummary {
     ];
   }
 
-  static final RegExp _trailingSlashesRe = RegExp(r'/+$');
+  static final RegExp _trailingSlashesRe = RegExp(r'[\\/]+$');
+  static final RegExp _winDriveRootRe = RegExp(r'^[a-zA-Z]:$');
+  static final RegExp _pathSepSplitRe = RegExp(r'[\\/]+');
   static final RegExp _corruptObjRe = RegExp(r'\[object Object\]', caseSensitive: false);
   static final RegExp _leadingPunctRe = RegExp(r'^[\s,，:：\-·]+');
   static final RegExp _multiWhitespaceRe = RegExp(r'\s+');
@@ -402,8 +428,8 @@ class SessionSummary {
   static String? _basenameFromCwd(String? cwd) {
     if (cwd == null) return null;
     final trimmed = cwd.trim().replaceAll(_trailingSlashesRe, '');
-    if (trimmed.isEmpty || trimmed == '/') return null;
-    final parts = trimmed.split('/').where((p) => p.isNotEmpty).toList();
+    if (trimmed.isEmpty || trimmed == '/' || _winDriveRootRe.hasMatch(trimmed)) return null;
+    final parts = trimmed.split(_pathSepSplitRe).where((p) => p.isNotEmpty).toList();
     return parts.isEmpty ? null : parts.last;
   }
 

@@ -1074,10 +1074,19 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
         .trim()
         .replaceAll('\\', '/')
         .replaceFirst(RegExp(r'/+$'), '');
+    final isWinWsRoot = RegExp(r'^[a-zA-Z]:/').hasMatch(wsRootNorm);
     String normRelPath(String rawPath) {
       var p = rawPath.trim().replaceAll('\\', '/');
-      if (wsRootNorm.startsWith('/') && p.startsWith('$wsRootNorm/')) {
-        p = p.substring(wsRootNorm.length + 1);
+      if (wsRootNorm.isNotEmpty) {
+        if ((wsRootNorm.startsWith('/') || wsRootNorm.startsWith('//')) &&
+            p.startsWith('$wsRootNorm/')) {
+          p = p.substring(wsRootNorm.length + 1);
+        } else if (isWinWsRoot &&
+            p.length > wsRootNorm.length + 1 &&
+            p.substring(0, wsRootNorm.length + 1).toLowerCase() ==
+                '${wsRootNorm.toLowerCase()}/') {
+          p = p.substring(wsRootNorm.length + 1);
+        }
       }
       return p.replaceFirst(RegExp(r'^\./+'), '').replaceFirst(RegExp(r'^/+'), '');
     }

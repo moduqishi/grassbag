@@ -1222,6 +1222,8 @@ class ProviderCredentialItem {
     this.modelsCount = 0,
     this.description = '',
     this.isBuiltin = false,
+    this.isPluginManaged = false,
+    this.isAccountManaged = false,
   });
 
   final String id;
@@ -1234,6 +1236,8 @@ class ProviderCredentialItem {
   final int modelsCount;
   final String description;
   final bool isBuiltin;
+  final bool isPluginManaged;
+  final bool isAccountManaged;
 
   ProviderCredentialItem copyWith({
     String? baseUrl,
@@ -1241,6 +1245,8 @@ class ProviderCredentialItem {
     String? maskedKey,
     int? modelsCount,
     bool? isBuiltin,
+    bool? isPluginManaged,
+    bool? isAccountManaged,
   }) =>
       ProviderCredentialItem(
         id: id,
@@ -1253,6 +1259,8 @@ class ProviderCredentialItem {
         modelsCount: modelsCount ?? this.modelsCount,
         description: description,
         isBuiltin: isBuiltin ?? this.isBuiltin,
+        isPluginManaged: isPluginManaged ?? this.isPluginManaged,
+        isAccountManaged: isAccountManaged ?? this.isAccountManaged,
       );
 }
 
@@ -1266,6 +1274,7 @@ class McpServerItem {
     required this.endpoint,
     this.toolsCount = 0,
     this.lastLatencyMs,
+    this.error,
   });
 
   final String name;
@@ -1274,11 +1283,13 @@ class McpServerItem {
   final String endpoint;
   final int toolsCount;
   final int? lastLatencyMs;
+  final String? error;
 
   McpServerItem copyWith({
     String? status,
     int? toolsCount,
     int? lastLatencyMs,
+    String? error,
   }) =>
       McpServerItem(
         name: name,
@@ -1287,6 +1298,7 @@ class McpServerItem {
         endpoint: endpoint,
         toolsCount: toolsCount ?? this.toolsCount,
         lastLatencyMs: lastLatencyMs ?? this.lastLatencyMs,
+        error: error ?? this.error,
       );
 
   @override
@@ -1298,11 +1310,13 @@ class McpServerItem {
         other.status == status &&
         other.endpoint == endpoint &&
         other.toolsCount == toolsCount &&
-        other.lastLatencyMs == lastLatencyMs;
+        other.lastLatencyMs == lastLatencyMs &&
+        other.error == error;
   }
 
   @override
-  int get hashCode => Object.hash(name, transport, status, endpoint, toolsCount, lastLatencyMs);
+  int get hashCode =>
+      Object.hash(name, transport, status, endpoint, toolsCount, lastLatencyMs, error);
 }
 
 /// On-device Ubuntu Linux container extension toolkit package.

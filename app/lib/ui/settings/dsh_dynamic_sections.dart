@@ -739,6 +739,21 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
                         ],
                       ),
                     ),
+                  if (live.error != null && live.error!.trim().isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('异常诊断详情', style: TextStyle(fontSize: 12.5, color: t.err)),
+                          const SizedBox(height: 5),
+                          SelectableText(
+                            live.error!,
+                            style: TextStyle(fontFamily: 'monospace', fontSize: 12, height: 1.4, color: t.err),
+                          ),
+                        ],
+                      ),
+                    ),
                 ],
               ),
               const SizedBox(height: 12),
@@ -850,9 +865,14 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
                       style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
                     ),
                     subtitle: Text(
-                      '${mcp.transport} · ${mcp.toolsCount} 个工具${mcp.lastLatencyMs != null ? ' · ${mcp.lastLatencyMs}ms' : ''}',
+                      mcp.error != null && mcp.error!.isNotEmpty
+                          ? '${mcp.transport} · ${mcp.error}'
+                          : '${mcp.transport} · ${mcp.toolsCount} 个工具${mcp.lastLatencyMs != null ? ' · ${mcp.lastLatencyMs}ms' : ''}',
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
+                      style: mcp.error != null && mcp.error!.isNotEmpty
+                          ? TextStyle(color: t.err)
+                          : null,
                     ),
                     onTap: () => _showMcpServerDetailSheet(context, mcp),
                     trailing: Row(
@@ -925,7 +945,13 @@ class _DshMcpSettingsViewState extends ConsumerState<DshMcpSettingsView> {
                   ctrl.showToast('配置未发生变化', tone: ToastTone.info);
                   return null;
                 }
-                return ctrl.mutateDshNamespace(mcpNs.ns, ops);
+                final err = await ctrl.mutateDshNamespace(mcpNs.ns, ops);
+                if (err == null) {
+                  Future<void>.delayed(const Duration(milliseconds: 1500), () {
+                    unawaited(ctrl.refreshMcpServersOnly());
+                  });
+                }
+                return err;
               },
             )
           else

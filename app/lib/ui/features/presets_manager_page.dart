@@ -24,6 +24,36 @@ class PresetsManagerPage extends ConsumerStatefulWidget {
 class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
   final TextEditingController _searchCtrl = TextEditingController();
   String _query = '';
+  bool _exportingAll = false;
+
+  Future<void> _exportAllZip() async {
+    if (_exportingAll) return;
+    final ctrl = ref.read(appProvider.notifier);
+    setState(() => _exportingAll = true);
+    try {
+      final bytes = await ctrl.exportAllLocalPresetsZip();
+      if (!mounted || bytes == null || bytes.isEmpty) return;
+      const filename = 'grassbag-presets-export.zip';
+      if (GrassBagNativeBridge.instance.isAndroidNative) {
+        final shared = await GrassBagNativeBridge.instance.shareFileBytes(
+          bytes: bytes,
+          filename: filename,
+          mimeType: 'application/zip',
+        );
+        if (!mounted) return;
+        ctrl.showToast(shared ? '已调起系统分享 $filename' : '已导出 $filename (${bytes.length} B)');
+      } else {
+        final saved = downloadWebBytes(filename, bytes, mimeType: 'application/zip');
+        if (saved) {
+          ctrl.showToast('已下载 $filename');
+        } else {
+          ctrl.showToast('已生成预设归档包 (${bytes.length} B)');
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _exportingAll = false);
+    }
+  }
 
   @override
   void initState() {
@@ -129,7 +159,9 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                                   tone: GrassBagBannerTone.info,
                                   icon: CupertinoIcons.arrow_2_circlepath_circle_fill,
                                   title: '新导入或修改的预设待重启生效',
-                                  message: '本地预设包已写入 DSH 扩展目录，重启引擎后即可在对话中立即可用。',
+                                  message: slice.isLocalHost
+                                      ? '预设包已写入 DSH 扩展目录，重启本机引擎后即可在对话中立即可用。'
+                                      : '预设包已写入目标主机 DSH 扩展目录，在目标主机重启服务后即可在对话中使用。',
                                   borderRadius: 18,
                                   padding: const EdgeInsets.all(12),
                                   trailing: slice.isLocalHost
@@ -151,8 +183,11 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
                               _PresetHeroActionsCard(
                                 glassTier: slice.glassTier,
                                 enabled: slice.connectionPhase == ConnectionPhase.connected && !slice.isDirectMode,
+                                canExportAll: localPresets.isNotEmpty || bundledPresets.isNotEmpty,
+                                exportingAll: _exportingAll,
                                 onImport: () => showImportPresetSheet(context, ref),
                                 onCreate: () => showEditLocalPresetSheet(context, ref),
+                                onExportAll: _exportAllZip,
                               ),
                               const SizedBox(height: 12),
 
@@ -418,14 +453,20 @@ class _PresetHeroActionsCard extends StatelessWidget {
   const _PresetHeroActionsCard({
     required this.glassTier,
     required this.enabled,
+    this.canExportAll = false,
+    this.exportingAll = false,
     required this.onImport,
     required this.onCreate,
+    this.onExportAll,
   });
 
   final GrassBagGlassTier glassTier;
   final bool enabled;
+  final bool canExportAll;
+  final bool exportingAll;
   final VoidCallback onImport;
   final VoidCallback onCreate;
+  final VoidCallback? onExportAll;
 
   @override
   Widget build(BuildContext context) {
@@ -451,7 +492,7 @@ class _PresetHeroActionsCard extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      '本地智能体预设包',
+                      '智能体角色预设包',
                       style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700, color: t.text),
                     ),
                     const SizedBox(height: 2),
@@ -462,6 +503,19 @@ class _PresetHeroActionsCard extends StatelessWidget {
                   ],
                 ),
               ),
+              if (enabled && canExportAll && onExportAll != null) ...[
+                const SizedBox(width: 8),
+                GrassBagSecondaryGlassButton(
+                  label: exportingAll ? '导出中…' : '批量导出',
+                  icon: CupertinoIcons.square_arrow_up,
+                  height: 32,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  tier: glassTier,
+                  insideGlass: true,
+                  enabled: !exportingAll,
+                  onTap: exportingAll ? null : onExportAll,
+                ),
+              ],
             ],
           ),
           const SizedBox(height: 12),
@@ -694,7 +748,9 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
             tone: GrassBagBannerTone.info,
             icon: CupertinoIcons.arrow_2_circlepath_circle_fill,
             title: '预设待重启引擎后生效',
-            message: '重启本机引擎即可完成加载并用于对话。',
+            message: isLocalHost
+                ? '重启本机引擎即可完成加载并用于对话。'
+                : '在目标主机重启 DSH 服务即可完成加载并用于对话。',
             borderRadius: 14,
             padding: const EdgeInsets.all(10),
             trailing: isLocalHost

@@ -5,7 +5,7 @@ import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, isPlainObject, readJsonBody, sendBinary, sendJson } from '../http-util.js';
-import { detectDshVersion } from './meta.js';
+import { detectDshVersion, resolveLocalWebServerInfo } from './meta.js';
 import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 
 let _presetManagerPromise = null;
@@ -83,6 +83,13 @@ export function readCachedModelsPayload({ gateway = null, ctx = null, isLocalAnd
 
 export function writeCachedModelsPayload({ gateway = null, ctx = null, payload = null, isLocalAndroid = false } = {}) {
   if (!payload || !payload.catalog || typeof payload.catalog !== 'object') return;
+  const hasRealModels =
+    (Array.isArray(payload.catalog.groups) &&
+      payload.catalog.groups.some((g) => Array.isArray(g?.models) && g.models.length > 0)) ||
+    (Array.isArray(payload.catalog.models) && payload.catalog.models.length > 0);
+  // Never poison memory or disk SWR cache with an empty `groups: []` catalog captured while
+  // third-party provider plugins are still initializing on cold boot or hot-reload!
+  if (!hasRealModels) return;
   if (gateway) {
     MODELS_PAYLOAD_MEM_CACHE.set(gateway, { ...payload, cached: false });
   }
@@ -924,31 +931,88 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   }, { domain: 'settings' });
 
   router.post('/account/:action', async (req, res, { params, peer, mode }) => {
-    const allowed = new Set(['startSignIn', 'cancelSignIn', 'signOut', 'getBalance', 'getProfile']);
+    const allowed = new Set(['startSignIn', 'cancelSignIn', 'signOut', 'getBalance', 'getProfile', 'completeCallback']);
     if (!allowed.has(params.action)) {
       throw new GbridgeError(400, 'gbridge/validation_error', `unsupported account action "${params.action}"`);
     }
     const body = await readJsonBody(req);
+    const wsInfo = resolveLocalWebServerInfo(ctx);
+    if (params.action === 'completeCallback') {
+      const rawUrl = typeof body.callbackUrl === 'string' ? body.callbackUrl.trim() : '';
+      if (!rawUrl) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'callbackUrl is required');
+      }
+      let parsedCb;
+      try {
+        parsedCb = new URL(rawUrl);
+      } catch {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'callbackUrl must be a valid URL');
+      }
+      const cleanHost = parsedCb.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      const isLoopback = cleanHost === '127.0.0.1' || cleanHost === 'localhost' || cleanHost === '::1';
+      const cbPort = Number(parsedCb.port || 0);
+      if (parsedCb.protocol !== 'http:' || !isLoopback || !Number.isInteger(cbPort) || cbPort < 1024 || cbPort > 65535) {
+        throw new GbridgeError(400, 'gbridge/validation_error', 'callbackUrl must target an http loopback port');
+      }
+      if (wsInfo.port && cbPort !== wsInfo.port) {
+        throw new GbridgeError(403, 'gbridge/callback_port_mismatch', `callbackUrl port ${cbPort} does not match host webServer port ${wsInfo.port}`);
+      }
+      const targetPort = wsInfo.port || cbPort;
+      const relayUrl = `http://127.0.0.1:${targetPort}${parsedCb.pathname}${parsedCb.search}`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      let callbackStatus = 0;
+      try {
+        const cbResp = await fetch(relayUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+        callbackStatus = cbResp.status;
+      } catch (err) {
+        throw new GbridgeError(502, 'gbridge/callback_relay_failed', err?.message || 'failed to deliver OAuth callback to local webServer');
+      } finally {
+        clearTimeout(timer);
+      }
+      invalidateShortCache('settings/describe', 'session/modelCatalog');
+      if (gateway.has('account/getState')) {
+        const deadline = Date.now() + 2500;
+        while (Date.now() < deadline && !req.destroyed && !res.writableEnded) {
+          const st = await gateway.call('account/getState', {}, { peer }).catch(() => null);
+          const phase = String(st?.status ?? st?.phase ?? '').toLowerCase();
+          if (phase === 'signed-in' || phase === 'authenticated' || phase === 'ready') break;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+      invalidateShortCache('settings/describe', 'session/modelCatalog');
+      hub?.publish?.('host', 'models.changed', { reason: 'account_signin_callback' });
+      const account = await fetchAccountPayload({ gateway, peer, fast: false });
+      sendJson(res, 200, { v: 1, ok: true, callbackStatus, result: account, account });
+      return;
+    }
     const clientMeta = buildAccountClientMeta(body.client);
     let payload;
     if (params.action === 'cancelSignIn') {
       payload = { attemptId: body.attemptId };
     } else if (params.action === 'startSignIn') {
-      const webServer = ctx.get?.('webServer');
       const requestedOrigin = typeof body.callbackOrigin === 'string' ? body.callbackOrigin.trim() : '';
       // DSH `dsh-deepseek-account` strictly requires an HTTP loopback callbackOrigin (127.0.0.1 / localhost / [::1]).
-      let safeLoopbackOrigin = `http://127.0.0.1:${webServer?.port || 3080}`;
-      if (typeof webServer?.getOrigin === 'function') {
-        const wsOrig = String(webServer.getOrigin() || '').trim();
-        if (LOOPBACK_ORIGIN_RE.test(wsOrig)) safeLoopbackOrigin = wsOrig;
+      // Always resolve via `resolveLocalWebServerInfo(ctx)` so Desktop Electron's ephemeral loopback port is found!
+      let safeLoopbackOrigin = `http://127.0.0.1:${wsInfo.port || 3080}`;
+      if (wsInfo.origin && LOOPBACK_ORIGIN_RE.test(wsInfo.origin)) {
+        safeLoopbackOrigin = wsInfo.origin;
       }
       const callbackOrigin = LOOPBACK_ORIGIN_RE.test(requestedOrigin)
         ? requestedOrigin
         : safeLoopbackOrigin;
+      const isDesktopProfile = ctx?.get?.('profileContext')?.name === 'desktop';
+      const defaultLoginSource = isDesktopProfile || mode === 'lan' ? 'desktop' : 'web';
       payload = {
         client: clientMeta,
         callbackOrigin,
-        loginSource: body.loginSource === 'desktop' ? 'desktop' : 'web',
+        loginSource: body.loginSource === 'desktop' || body.loginSource === 'web'
+          ? body.loginSource
+          : defaultLoginSource,
       };
     } else {
       payload = { client: clientMeta };
@@ -1150,7 +1214,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     await handleListBundleVersions(params.name, searchParams, res, peer);
   }, { domain: 'plugins' });
 
-  router.get('/plugins/client-modules', async (_req, res, { peer }) => {
+  router.get('/plugins/client-modules', async (_req, res, { peer, mode } = {}) => {
     const rawBundles = gateway.has('pluginManager/listBundles')
       ? await callCoalesced('pluginManager/listBundles', () => gateway.call('pluginManager/listBundles', {}, { peer })).catch(() => [])
       : [];
@@ -1172,9 +1236,10 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
         clientModuleIds: b.clientModuleIds,
         sduiViewIds: b.sduiViewIds,
       }));
+    const wsInfo = resolveLocalWebServerInfo(ctx);
     sendJson(res, 200, {
       v: 1,
-      webUiMounted: Boolean(ctx?.get?.('webServer')),
+      webUiMounted: mode === 'lan' ? wsInfo.canProxyOnLan : wsInfo.available,
       isLocalAndroid: Boolean(isLocalAndroid),
       plugins: uiPlugins,
     });
@@ -1425,6 +1490,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     const body = await readJsonBody(req);
     const result = await gateway.call('pluginManager/installBundle', body, { peer });
     CLIENT_UI_INSPECT_CACHE.clear();
+    invalidateShortCache('pluginManager/listBundles', 'settings/describe', 'session/modelCatalog', 'agentPresets/list');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
@@ -1439,7 +1505,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       name: params.name,
       enabled: Boolean(body.enabled),
     }, { peer });
-    invalidateShortCache('pluginManager/listBundles', 'settings/describe');
+    invalidateShortCache('pluginManager/listBundles', 'settings/describe', 'session/modelCatalog', 'agentPresets/list');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
@@ -1460,7 +1526,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       ...(body.options ? { options: body.options } : {}),
     }, { peer });
     CLIENT_UI_INSPECT_CACHE.clear();
-    invalidateShortCache('pluginManager/listBundles', 'settings/describe');
+    invalidateShortCache('pluginManager/listBundles', 'settings/describe', 'session/modelCatalog', 'agentPresets/list');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
@@ -1470,14 +1536,14 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       id: params.id,
       enabled: Boolean(body.enabled),
     }, { peer });
-    invalidateShortCache('pluginManager/listBundles', 'settings/describe');
+    invalidateShortCache('pluginManager/listBundles', 'settings/describe', 'session/modelCatalog', 'agentPresets/list');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 
   router.delete('/plugins/bundles/:name', async (_req, res, { params, peer }) => {
     const result = await gateway.call('pluginManager/removeBundle', { name: params.name }, { peer });
     CLIENT_UI_INSPECT_CACHE.clear();
-    invalidateShortCache('pluginManager/listBundles', 'settings/describe');
+    invalidateShortCache('pluginManager/listBundles', 'settings/describe', 'session/modelCatalog', 'agentPresets/list');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'plugins' });
 

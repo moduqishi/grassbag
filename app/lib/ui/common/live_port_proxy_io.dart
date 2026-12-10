@@ -15,18 +15,18 @@ abstract class LivePortLoopbackProxy {
 class _IoLivePortLoopbackProxy implements LivePortLoopbackProxy {
   _IoLivePortLoopbackProxy({
     required this.server,
-    required this.secretPrefix,
+    required this.secretToken,
     required this.targetPort,
   });
 
   final HttpServer server;
-  final String secretPrefix;
+  final String secretToken;
 
   @override
   final int targetPort;
 
   @override
-  String get rootUrl => 'http://127.0.0.1:${server.port}/$secretPrefix/';
+  String get rootUrl => 'http://127.0.0.1:${server.port}/__gb_auth_$secretToken';
 
   @override
   Future<void> dispose() async {
@@ -36,10 +36,27 @@ class _IoLivePortLoopbackProxy implements LivePortLoopbackProxy {
   }
 }
 
+bool _hasValidLoopbackCookie(HttpRequest req, String secretToken) {
+  for (final c in req.cookies) {
+    if (c.name == '__gb_lp' && c.value == secretToken) return true;
+  }
+  final rawCookie = req.headers.value(HttpHeaders.cookieHeader) ?? '';
+  if (rawCookie.isEmpty) return false;
+  for (final part in rawCookie.split(';')) {
+    final trimmed = part.trim();
+    if (trimmed == '__gb_lp=$secretToken') return true;
+  }
+  return false;
+}
+
 /// Starts an ephemeral `127.0.0.1:0` loopback HTTP adapter inside the Flutter process that
 /// transparently tunnels WebView requests (HTML, ES modules, CSS, images, API calls) over
 /// `GbridgeClient.proxyPreviewHttp` (supporting both Android Local Unix Domain Socket and
 /// Remote LAN/Tailscale hosts!) and injects the Inspect-to-Prompt + `console.error` bridge.
+///
+/// Authenticates via an `HttpOnly; SameSite=Lax; Path=/` loopback session cookie minted on
+/// initial `/__gb_auth_<secret>` navigation (`302 Location: /`), so SPA routers see clean `/`
+/// paths and 2nd-hop ES module imports (`a.js -> b.js`) never fail Referer prefix checks!
 Future<LivePortLoopbackProxy?> startLivePortLoopbackProxy({
   required GbridgeClient client,
   required int targetPort,
@@ -47,23 +64,41 @@ Future<LivePortLoopbackProxy?> startLivePortLoopbackProxy({
 }) async {
   try {
     final rng = math.Random.secure();
-    final tokenBytes = List<int>.generate(12, (_) => rng.nextInt(256));
-    final secretPrefix = '__gb_${base64UrlEncode(tokenBytes).replaceAll('=', '')}';
+    final tokenBytes = List<int>.generate(16, (_) => rng.nextInt(256));
+    final secretToken = base64UrlEncode(tokenBytes).replaceAll('=', '');
+    final secretPrefix = '__gb_$secretToken';
+    final bootstrapPath = '/__gb_auth_$secretToken';
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((HttpRequest req) async {
       try {
         var reqPath = req.uri.path;
-        // Requests to root-relative `/assets/...` from inside the previewed page use Referer
-        // or direct fallback when the browser resolves relative to `http://127.0.0.1:<localPort>/`.
+        final cookieHeader = '__gb_lp=$secretToken; Path=/; HttpOnly; SameSite=Lax';
+        if (reqPath == bootstrapPath || reqPath.startsWith('$bootstrapPath/')) {
+          final rest = reqPath.length > bootstrapPath.length
+              ? reqPath.substring(bootstrapPath.length)
+              : '/';
+          final redirectTarget = req.uri.hasQuery ? '$rest?${req.uri.query}' : rest;
+          req.response.statusCode = HttpStatus.found;
+          req.response.headers.add(HttpHeaders.setCookieHeader, cookieHeader);
+          req.response.headers.set(HttpHeaders.locationHeader, redirectTarget);
+          req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+          await req.response.close();
+          return;
+        }
+
         final prefixWithSlash = '/$secretPrefix/';
         final prefixExact = '/$secretPrefix';
         if (reqPath.startsWith(prefixWithSlash)) {
           reqPath = '/${reqPath.substring(prefixWithSlash.length)}';
+          req.response.headers.add(HttpHeaders.setCookieHeader, cookieHeader);
         } else if (reqPath == prefixExact) {
           reqPath = '/';
-        } else {
+          req.response.headers.add(HttpHeaders.setCookieHeader, cookieHeader);
+        } else if (!_hasValidLoopbackCookie(req, secretToken)) {
           final referer = req.headers.value(HttpHeaders.refererHeader) ?? '';
-          if (!referer.contains(secretPrefix)) {
+          if (referer.contains(secretToken)) {
+            req.response.headers.add(HttpHeaders.setCookieHeader, cookieHeader);
+          } else {
             req.response.statusCode = HttpStatus.forbidden;
             await req.response.close();
             return;
@@ -84,7 +119,7 @@ Future<LivePortLoopbackProxy?> startLivePortLoopbackProxy({
           targetPort,
           reqPath,
           method: req.method,
-          query: req.uri.queryParameters.isEmpty ? null : req.uri.queryParameters,
+          rawQuery: req.uri.hasQuery ? req.uri.query : null,
           bodyBytes: bodyBytes,
           contentType: req.headers.contentType?.toString(),
         );
@@ -93,9 +128,7 @@ Future<LivePortLoopbackProxy?> startLivePortLoopbackProxy({
         final ctLower = proxied.contentType.toLowerCase();
         req.response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
         if (proxied.upstreamLocation != null && proxied.upstreamLocation!.isNotEmpty) {
-          final loc = proxied.upstreamLocation!;
-          final rewritten = loc.startsWith('/') ? '/$secretPrefix$loc' : loc;
-          req.response.headers.set(HttpHeaders.locationHeader, rewritten);
+          req.response.headers.set(HttpHeaders.locationHeader, proxied.upstreamLocation!);
         }
 
         if (ctLower.contains('text/html') && inspectorScript.isNotEmpty) {
@@ -132,7 +165,7 @@ Future<LivePortLoopbackProxy?> startLivePortLoopbackProxy({
     });
     return _IoLivePortLoopbackProxy(
       server: server,
-      secretPrefix: secretPrefix,
+      secretToken: secretToken,
       targetPort: targetPort,
     );
   } catch (_) {

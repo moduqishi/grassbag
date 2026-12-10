@@ -3494,6 +3494,9 @@ class _UserMessageContent extends StatelessWidget {
                                             )
                                           : Image.network(
                                               imgUrl!,
+                                              headers: ProviderScope.containerOf(context, listen: false)
+                                                  .read(appProvider.notifier)
+                                                  .buildActiveHostImageHeaders(imgUrl),
                                               fit: BoxFit.cover,
                                               gaplessPlayback: true,
                                               cacheWidth: thumbCachePx,
@@ -15911,7 +15914,19 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
   }
 
   Future<void> _loadLocalOrDataBytesIfNeeded() async {
-    if (_isHttp) return;
+    if (_isHttp) {
+      final ctrl = ProviderScope.containerOf(context, listen: false).read(appProvider.notifier);
+      if (!ctrl.isSameOriginAsActiveHost(widget.imageUrl)) return;
+      setState(() => _loadingLocal = true);
+      final bytes = await ctrl.fetchAuthenticatedHostBytes(widget.imageUrl);
+      if (!mounted) return;
+      setState(() {
+        _loadingLocal = false;
+        _localBytes = (bytes != null && bytes.isNotEmpty) ? bytes : null;
+        _hasError = _localBytes == null;
+      });
+      return;
+    }
     if (_isDataUri) {
       final comma = widget.imageUrl.indexOf(',');
       final b64 = comma >= 0 ? widget.imageUrl.substring(comma + 1) : '';
@@ -15957,20 +15972,24 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
 
   void _retry() {
     GrassBagHaptics.selection();
-    if (_isHttp) {
+    final ctrl = ProviderScope.containerOf(context, listen: false).read(appProvider.notifier);
+    if (_isHttp && !ctrl.isSameOriginAsActiveHost(widget.imageUrl)) {
       PaintingBinding.instance.imageCache.evict(NetworkImage(widget.imageUrl));
       setState(() {
         _hasError = false;
         _retryNonce++;
       });
     } else {
-      setState(() => _hasError = false);
+      setState(() {
+        _localBytes = null;
+        _hasError = false;
+      });
       _loadLocalOrDataBytesIfNeeded();
     }
   }
 
   void _openLightbox(BuildContext context) {
-    if (!_isHttp && _localBytes != null) {
+    if (_localBytes != null) {
       showImagePreviewDialog(
         context,
         bytes: _localBytes,
@@ -16042,7 +16061,7 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
             Flexible(
               child: Hero(
                 tag: _heroTag,
-                child: !_isHttp
+                child: (!_isHttp || _localBytes != null || _loadingLocal)
                     ? (_localBytes != null
                         ? Image.memory(
                             _localBytes!,
@@ -16062,6 +16081,9 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
                     : Image.network(
                         widget.imageUrl,
                         key: ValueKey('md-img-${widget.imageUrl}-$_retryNonce'),
+                        headers: ProviderScope.containerOf(context, listen: false)
+                            .read(appProvider.notifier)
+                            .buildActiveHostImageHeaders(widget.imageUrl),
                   cacheWidth: 900,
                   fit: BoxFit.contain,
                   gaplessPlayback: true,

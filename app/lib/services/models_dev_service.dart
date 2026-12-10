@@ -25,6 +25,42 @@ class ModelsDevSpec {
     this.cacheWriteCostPer1M,
   });
 
+  factory ModelsDevSpec.fromHostJson(Map<String, dynamic> m) {
+    final rawEfforts = m['reasoningEfforts'];
+    final efforts = <String>[];
+    if (rawEfforts is Map) {
+      for (final k in rawEfforts.keys) {
+        final clean = k.toString().trim().toLowerCase();
+        if (clean.isNotEmpty) efforts.add(clean);
+      }
+    } else if (rawEfforts is List) {
+      for (final item in rawEfforts) {
+        final clean = item.toString().trim().toLowerCase();
+        if (clean.isNotEmpty) efforts.add(clean);
+      }
+    }
+    final rawCost = m['cost'];
+    final costMap = rawCost is Map ? rawCost : null;
+    final rawModalities = m['inputModalities'] ?? m['input'];
+    final hasImageModality = rawModalities is List &&
+        rawModalities.any((x) => x.toString().toLowerCase() == 'image');
+    return ModelsDevSpec(
+      id: (m['id'] ?? '').toString(),
+      providerId: (m['providerId'] ?? '').toString(),
+      providerName: (m['providerName'] ?? m['providerId'] ?? '').toString(),
+      name: (m['name'] ?? m['id'] ?? '').toString(),
+      contextWindow: (m['contextWindow'] as num?)?.toInt(),
+      maxOutputTokens: ((m['maxTokens'] ?? m['maxOutputTokens']) as num?)?.toInt(),
+      reasoning: m['reasoning'] == true || efforts.isNotEmpty,
+      reasoningEfforts: efforts,
+      supportsImage: m['supportsImage'] == true || hasImageModality,
+      inputCostPer1M: (costMap?['input'] as num?)?.toDouble(),
+      outputCostPer1M: (costMap?['output'] as num?)?.toDouble(),
+      cacheReadCostPer1M: (costMap?['cacheRead'] as num?)?.toDouble(),
+      cacheWriteCostPer1M: (costMap?['cacheWrite'] as num?)?.toDouble(),
+    );
+  }
+
   final String id;
   final String providerId;
   final String providerName;

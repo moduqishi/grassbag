@@ -192,14 +192,22 @@ class VanillaDshAdapter {
       return DomainCapability(ok: true, features: features);
     }
 
+    final home = mux.hostHome ?? '';
+    final inferredPlatform = RegExp(r'^[a-zA-Z]:[\\/]').hasMatch(home)
+        ? 'win32'
+        : (home.startsWith('/Users/')
+            ? 'darwin'
+            : (home.startsWith('/') ? 'linux' : 'remote'));
+
     return Capabilities(
       v: 1,
       bridgeVersion: 'direct',
       dshVersion: dshVersion,
       bootId: 'vanilla-$hostLabel',
+      bridgeMode: 'direct',
       host: HostInfo(
         name: hostLabel,
-        platform: 'remote',
+        platform: inferredPlatform,
         arch: 'direct',
         isLocalAndroid: false,
         homeDir: mux.hostHome,
@@ -1696,7 +1704,8 @@ class VanillaDshAdapter {
             final path = (w['path'] ?? w['rootPath'] ?? w['cwd'] ?? '').toString();
             if (id.isEmpty && path.isEmpty) continue;
             final sids = _asList(w['sessionIds']).map((e) => e.toString()).toList(growable: false);
-            final leaf = path.replaceAll(RegExp(r'/+$'), '').split('/').last;
+            final trimmedPath = path.replaceAll(RegExp(r'[\\/]+$'), '');
+            final leaf = trimmedPath.isEmpty ? '' : trimmedPath.split(RegExp(r'[\\/]+')).last;
             final name = (w['title'] ?? w['name'] ?? (leaf.isNotEmpty ? leaf : id)).toString();
             workspaces.add({
               'id': id.isNotEmpty ? id : path,
@@ -1790,35 +1799,109 @@ class VanillaDshAdapter {
     return {'v': 1, ...m};
   }
 
+  static bool _isFilesystemPath(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return false;
+    return trimmed.startsWith('/') ||
+        trimmed.startsWith('~') ||
+        trimmed.startsWith(r'\\') ||
+        RegExp(r'^[a-zA-Z]:[\\/]').hasMatch(trimmed);
+  }
+
+  static String _normFsCompare(String value) {
+    final trimmed = value.trim().replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '');
+    if (RegExp(r'^[a-zA-Z]:').hasMatch(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+    return trimmed;
+  }
+
+  static String _joinFsPath(String base, String rel) {
+    final useBackslash = base.contains('\\') && !base.contains('/');
+    final sep = useBackslash ? '\\' : '/';
+    final cleanBase = base.replaceAll(RegExp(r'[\\/]+$'), '');
+    final cleanRel = rel.replaceAll(RegExp(r'^[\\/]+'), '').replaceAll(useBackslash ? '/' : '\\', sep);
+    return '$cleanBase$sep$cleanRel';
+  }
+
   Future<Map<String, dynamic>> mkdirFs({required String path, String? name}) async {
+    final child = name ?? 'new-folder';
     final res = await rpc('directoryPicker/createDirectory', {
       'path': path,
-      'name': name ?? 'new-folder',
+      'name': child,
     });
-    return {'v': 1, 'path': res?.toString() ?? path};
+    final resolved = res is Map
+        ? (_asMap(res)['path']?.toString() ?? _joinFsPath(path, child))
+        : (res is String && res.trim().isNotEmpty ? res.trim() : _joinFsPath(path, child));
+    return {'v': 1, 'path': resolved, 'result': res};
   }
 
   Future<String?> _resolveSessionIdForWorkspace(String workspaceId, String? sessionId) async {
-    if (sessionId != null && sessionId.isNotEmpty && !sessionId.startsWith('pending-session-')) {
-      return sessionId;
-    }
+    final cleanSid = (sessionId != null &&
+            sessionId.isNotEmpty &&
+            !sessionId.startsWith('pending-session-'))
+        ? sessionId
+        : null;
     if (workspaceId.startsWith('session-')) {
       return workspaceId;
     }
-    if (workspaceId.isNotEmpty) {
-      try {
-        final snap = await _readWorkspaceSnapshot();
-        for (final ws in snap.workspaces) {
-          final id = (ws['workspaceId'] ?? ws['id'] ?? '').toString();
-          final wsPath = (ws['path'] ?? ws['rootPath'] ?? '').toString();
-          if (id == workspaceId || (wsPath.isNotEmpty && wsPath == workspaceId)) {
-            final sids = _asList(ws['sessionIds'])
-                .map((e) => e.toString())
-                .where((s) => s.isNotEmpty && !s.startsWith('pending-session-'));
-            if (sids.isNotEmpty) return sids.first;
+    if (workspaceId.isEmpty) {
+      return cleanSid ?? await _resolveFallbackSessionId(null);
+    }
+    if (cleanSid != null && mux.phase != ConnectionPhase.connected) {
+      return cleanSid;
+    }
+    final normTarget = _normFsCompare(workspaceId);
+    String? matchedWsPath;
+    String? matchedWsId;
+    try {
+      final snap = await _readWorkspaceSnapshot();
+      for (final ws in snap.workspaces) {
+        final id = (ws['workspaceId'] ?? ws['id'] ?? '').toString();
+        final wsPath = (ws['path'] ?? ws['rootPath'] ?? '').toString();
+        if (id == workspaceId || (wsPath.isNotEmpty && _normFsCompare(wsPath) == normTarget)) {
+          matchedWsId = id;
+          matchedWsPath = wsPath;
+          final sids = _asList(ws['sessionIds'])
+              .map((e) => e.toString())
+              .where((s) => s.isNotEmpty && !s.startsWith('pending-session-'))
+              .toList(growable: false);
+          if (cleanSid != null && sids.contains(cleanSid)) return cleanSid;
+          if (sids.isNotEmpty) return sids.last;
+          break;
+        }
+      }
+    } catch (_) {}
+
+    try {
+      final sessions = await listSessions();
+      for (final s in sessions) {
+        if (matchedWsId != null && matchedWsId.isNotEmpty && s.workspaceId == matchedWsId) {
+          return s.id;
+        }
+        final sCwd = s.cwd;
+        if (sCwd != null && sCwd.isNotEmpty) {
+          final normCwd = _normFsCompare(sCwd);
+          if ((matchedWsPath != null &&
+                  matchedWsPath.isNotEmpty &&
+                  normCwd == _normFsCompare(matchedWsPath)) ||
+              (_isFilesystemPath(workspaceId) && normCwd == normTarget)) {
+            return s.id;
           }
         }
-      } catch (_) {}
+      }
+    } catch (_) {}
+
+    // If a known workspace in `snap.workspaces` has 0 sessions, or no explicit `sessionId` was
+    // supplied for a path/`ws-*` workspace, NEVER leak files from an unrelated workspace!
+    if (matchedWsId != null) {
+      return null;
+    }
+    if (cleanSid != null) {
+      return cleanSid;
+    }
+    if (_isFilesystemPath(workspaceId) || workspaceId.startsWith('ws-')) {
+      return null;
     }
     return _resolveFallbackSessionId(null);
   }
@@ -2022,12 +2105,13 @@ class VanillaDshAdapter {
         );
         final parsed = _parseTypertBinaryResponse(rawResp);
         if (parsed != null) return parsed;
+      } on GbridgeException catch (e) {
+        if (!e.isUnsupported) rethrow;
       } catch (_) {}
     }
     var resolvedPath = path;
-    if (!path.startsWith('/') && workspaceId.startsWith('/')) {
-      final base = workspaceId.endsWith('/') ? workspaceId.substring(0, workspaceId.length - 1) : workspaceId;
-      resolvedPath = '$base/$path';
+    if (!_isFilesystemPath(path) && _isFilesystemPath(workspaceId)) {
+      resolvedPath = _joinFsPath(workspaceId, path);
     }
     return transport.requestBytes('GET', '/api/file', query: {'path': resolvedPath});
   }
@@ -2138,7 +2222,20 @@ class VanillaDshAdapter {
     int? cols,
     int? rows,
   }) async {
-    final agentId = await _resolveFallbackSessionId(sessionId);
+    String? agentId;
+    if ((sessionId == null || sessionId.isEmpty || sessionId.startsWith('pending-session-')) &&
+        cwd != null &&
+        cwd.trim().isNotEmpty) {
+      final targetNorm = _normFsCompare(cwd);
+      final sessions = await listSessions().catchError((_) => const <SessionSummary>[]);
+      for (final s in sessions) {
+        if (s.cwd != null && _normFsCompare(s.cwd!) == targetNorm) {
+          agentId = s.id;
+          break;
+        }
+      }
+    }
+    agentId ??= await _resolveFallbackSessionId(sessionId);
     if (agentId == null || agentId.isEmpty) {
       throw const GbridgeException(
         status: 400,
@@ -2229,7 +2326,7 @@ class VanillaDshAdapter {
     ]);
     return {
       'v': 1,
-      'catalog': results[0],
+      'catalog': _asMap(results[0]),
       'providers': _asList(results[1]),
       'configurable': _asList(results[2]),
     };
@@ -2577,11 +2674,14 @@ class VanillaDshAdapter {
   Future<Map<String, dynamic>> getCredentials({List<String>? refs}) async {
     final refSet = <String>{
       'DEEPSEEK_API_KEY',
+      'DEEPSEEK_API_KEY',
       'OPENAI_API_KEY',
       'ANTHROPIC_API_KEY',
       'GEMINI_API_KEY',
       'OPENROUTER_API_KEY',
       'GOOGLE_API_KEY',
+      'TAVILY_API_KEY',
+      'EXA_API_KEY',
       if (refs != null) ...refs,
     };
     final validRe = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
@@ -2598,11 +2698,27 @@ class VanillaDshAdapter {
           final r = sec is String ? sec : (sec is Map ? (sec['ref'] ?? sec['name'])?.toString() : null);
           if (r != null && validRe.hasMatch(r.trim())) refSet.add(r.trim());
         }
-        final val = ns['value'];
-        if (ns['ns'] == 'llm-pi-ai' && val is Map && val['providers'] is Map) {
-          for (final cfg in (val['providers'] as Map).values) {
-            final r = cfg is Map ? cfg['apiKeyEnv']?.toString().trim() : null;
-            if (r != null && validRe.hasMatch(r)) refSet.add(r);
+        for (final rootObj in [ns['value'], ns['user']]) {
+          if (rootObj is! Map) continue;
+          final directEnv = rootObj['apiKeyEnv']?.toString().trim();
+          if (directEnv != null && validRe.hasMatch(directEnv)) refSet.add(directEnv);
+          if (rootObj['providers'] is Map) {
+            for (final cfg in (rootObj['providers'] as Map).values) {
+              final r = cfg is Map ? cfg['apiKeyEnv']?.toString().trim() : null;
+              if (r != null && validRe.hasMatch(r)) refSet.add(r);
+            }
+          }
+          final custom = rootObj['customProviders'];
+          if (custom is Map) {
+            for (final cfg in custom.values) {
+              final r = cfg is Map ? cfg['apiKeyEnv']?.toString().trim() : null;
+              if (r != null && validRe.hasMatch(r)) refSet.add(r);
+            }
+          } else if (custom is List) {
+            for (final cfg in custom) {
+              final r = cfg is Map ? cfg['apiKeyEnv']?.toString().trim() : null;
+              if (r != null && validRe.hasMatch(r)) refSet.add(r);
+            }
           }
         }
       }
@@ -2733,6 +2849,73 @@ class VanillaDshAdapter {
       return {'v': 1, 'result': resMap.isEmpty ? res : resMap};
     }
     return {'v': 1, 'result': res};
+  }
+
+  Future<Map<String, dynamic>> completeAccountSignInCallback(String callbackUrl) async {
+    final parsed = Uri.tryParse(callbackUrl.trim());
+    if (parsed == null || (parsed.scheme != 'http' && parsed.scheme != 'https')) {
+      throw const GbridgeException(
+        status: 400,
+        code: 'gbridge/validation_error',
+        message: 'Invalid DeepSeek sign-in callback URL',
+      );
+    }
+    final targetPath = parsed.path.isEmpty ? '/' : parsed.path;
+    final res = await transport.requestPreview(
+      'GET',
+      targetPath,
+      rawQuery: parsed.hasQuery ? parsed.query : null,
+    );
+    _readCache.clear();
+    var account = await getAccount();
+    for (var i = 0; i < 10; i++) {
+      final st = _asMap(account['state']);
+      final signedIn = st['status'] == 'signed-in' ||
+          st['status'] == 'signed_in' ||
+          st['signedIn'] == true ||
+          st['authenticated'] == true;
+      if (signedIn) break;
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+      account = await getAccount();
+    }
+    return {
+      'v': 1,
+      'ok': res.statusCode >= 200 && res.statusCode < 400,
+      'httpStatus': res.statusCode,
+      'account': account,
+    };
+  }
+
+  Future<Map<String, dynamic>> listSubscriptions() async {
+    final res = await rpc('appAuth/list', const {}).catchError((_) => const <dynamic>[]);
+    return {'v': 1, 'subscriptions': _asList(res)};
+  }
+
+  Future<Map<String, dynamic>> subscriptionAction(
+    String action,
+    Map<String, dynamic> body,
+  ) async {
+    const allowed = {'begin', 'answer', 'poll', 'cancel', 'signOut'};
+    if (!allowed.contains(action)) {
+      throw GbridgeException(
+        status: 400,
+        code: 'gbridge/validation_error',
+        message: 'Unsupported subscription action "$action"',
+      );
+    }
+    final res = await rpc('appAuth/$action', body);
+    return {'v': 1, 'result': res};
+  }
+
+  Future<Map<String, dynamic>> getAuthUsage() async {
+    try {
+      final usage = await rpc('appAuth/usage', const {});
+      return {'v': 1, 'usage': usage};
+    } catch (_) {
+      final balance = await rpc('account/getBalance', {'client': _accountClientMeta()})
+          .catchError((_) => null);
+      return {'v': 1, 'usage': balance};
+    }
   }
 
   // ---------------------------------------------------------------------------

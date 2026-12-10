@@ -1806,17 +1806,8 @@ export async function inspectProvidersAutoCompleteStatus({
     if (!nsView) continue;
 
     if (nsName === 'llm-pi-ai') {
-      const userProviders = nsView.user?.providers && typeof nsView.user.providers === 'object'
-        ? nsView.user.providers
-        : {};
-      const valProviders = nsView.value?.providers && typeof nsView.value.providers === 'object'
-        ? nsView.value.providers
-        : {};
-      const routeIds = [...new Set([...Object.keys(userProviders), ...Object.keys(valProviders)])];
-      for (const routeId of routeIds) {
-        if (provider && routeId !== provider) continue;
-        const userRoute = userProviders[routeId];
-        const valRoute = valProviders[routeId];
+      const inspectPiAiRoute = (routeId, userRoute, valRoute, settingsPath) => {
+        if (provider && routeId !== provider) return;
         const routeBaseUrl = String(userRoute?.baseURL || valRoute?.baseURL || '');
         const userOverrides =
           userRoute?.modelOverrides &&
@@ -1856,8 +1847,8 @@ export async function inspectProvidersAutoCompleteStatus({
           providersReport.push({
             settingsNs: 'llm-pi-ai',
             provider: routeId,
-            displayName: userRoute?.displayName || valRoute?.displayName || routeId,
-            settingsPath: ['providers', routeId],
+            displayName: userRoute?.displayName || valRoute?.displayName || userRoute?.name || valRoute?.name || routeId,
+            settingsPath,
             usesModelOverrides: true,
             inheritsBuiltinCatalog: false,
             totalModels: overrideKeys.length,
@@ -1865,10 +1856,11 @@ export async function inspectProvidersAutoCompleteStatus({
             enrichableCount,
             models: previews,
           });
-          continue;
+          return;
         }
 
-        const inheritsBuiltinCatalog = !Array.isArray(sourceModels) || sourceModels.length === 0;
+        const inheritsBuiltinCatalog =
+          settingsPath[0] === 'providers' && (!Array.isArray(sourceModels) || sourceModels.length === 0);
         const models = Array.isArray(sourceModels) ? sourceModels : [];
         let enrichableCount = 0;
         let matchedCount = 0;
@@ -1894,8 +1886,8 @@ export async function inspectProvidersAutoCompleteStatus({
         providersReport.push({
           settingsNs: 'llm-pi-ai',
           provider: routeId,
-          displayName: userRoute?.displayName || valRoute?.displayName || routeId,
-          settingsPath: ['providers', routeId],
+          displayName: userRoute?.displayName || valRoute?.displayName || userRoute?.name || valRoute?.name || routeId,
+          settingsPath,
           usesModelOverrides: false,
           inheritsBuiltinCatalog,
           totalModels: models.length,
@@ -1903,6 +1895,45 @@ export async function inspectProvidersAutoCompleteStatus({
           enrichableCount,
           models: previews,
         });
+      };
+
+      const userProviders = nsView.user?.providers && typeof nsView.user.providers === 'object' && !Array.isArray(nsView.user.providers)
+        ? nsView.user.providers
+        : {};
+      const valProviders = nsView.value?.providers && typeof nsView.value.providers === 'object' && !Array.isArray(nsView.value.providers)
+        ? nsView.value.providers
+        : {};
+      const seenRoutes = new Set();
+      const routeIds = [...new Set([...Object.keys(userProviders), ...Object.keys(valProviders)])];
+      for (const routeId of routeIds) {
+        seenRoutes.add(routeId);
+        inspectPiAiRoute(routeId, userProviders[routeId], valProviders[routeId], ['providers', routeId]);
+      }
+
+      const rawUserCustom = nsView.user?.customProviders;
+      const rawValCustom = nsView.value?.customProviders;
+      if (Array.isArray(rawUserCustom) || Array.isArray(rawValCustom)) {
+        const userArr = Array.isArray(rawUserCustom) ? rawUserCustom : [];
+        const valArr = Array.isArray(rawValCustom) ? rawValCustom : [];
+        const primaryArr = userArr.length > 0 ? userArr : valArr;
+        for (let idx = 0; idx < primaryArr.length; idx++) {
+          const item = primaryArr[idx];
+          const routeId = String(item?.id || item?.provider || item?.name || '').trim();
+          if (!routeId || seenRoutes.has(routeId)) continue;
+          seenRoutes.add(routeId);
+          const uItem = userArr.find((x) => String(x?.id || x?.provider || x?.name || '').trim() === routeId) ?? null;
+          const vItem = valArr.find((x) => String(x?.id || x?.provider || x?.name || '').trim() === routeId) ?? null;
+          inspectPiAiRoute(routeId, uItem, vItem, ['customProviders', String(idx)]);
+        }
+      } else {
+        const userCustom = rawUserCustom && typeof rawUserCustom === 'object' ? rawUserCustom : {};
+        const valCustom = rawValCustom && typeof rawValCustom === 'object' ? rawValCustom : {};
+        const customIds = [...new Set([...Object.keys(userCustom), ...Object.keys(valCustom)])];
+        for (const routeId of customIds) {
+          if (seenRoutes.has(routeId)) continue;
+          seenRoutes.add(routeId);
+          inspectPiAiRoute(routeId, userCustom[routeId], valCustom[routeId], ['customProviders', routeId]);
+        }
       }
     } else if (nsName === 'llm-deepseek') {
       if (provider && provider !== 'deepseek' && provider !== 'deepseek-official' && provider !== 'deepseek-account') {
@@ -1989,11 +2020,89 @@ export async function autoCompleteProviderModelsInSettings({
   const catalog = await ensureModelsDevCatalog({ maxWaitMs: 4500, dshHome, fetcher, logger });
   const { namespace } = await readSettingsNamespace({ gateway, peer, ns: cleanNs });
 
-  const basePath = Array.isArray(settingsPath)
-    ? settingsPath.map((s) => String(s))
-    : (cleanNs === 'llm-pi-ai' ? ['providers', cleanProvider] : []);
-  const modelsPath = [...basePath, 'models'];
-  const routeHint = cleanProvider || (cleanNs === 'llm-deepseek' ? 'deepseek' : basePath[1] || '');
+  let basePath;
+  let customProvidersArraySource = null;
+  let customProvidersArrayIndex = -1;
+  if (Array.isArray(settingsPath)) {
+    basePath = settingsPath.map((s) => String(s));
+  } else if (cleanNs === 'llm-pi-ai') {
+    const inProviders =
+      getPathValue(namespace.user, ['providers', cleanProvider]) !== undefined ||
+      getPathValue(namespace.value, ['providers', cleanProvider]) !== undefined;
+    if (inProviders) {
+      basePath = ['providers', cleanProvider];
+    } else {
+      const rawUserCustom = namespace.user?.customProviders;
+      const rawValCustom = namespace.value?.customProviders;
+      if (Array.isArray(rawUserCustom) || Array.isArray(rawValCustom)) {
+        const arr = Array.isArray(rawUserCustom) && rawUserCustom.length > 0 ? rawUserCustom : (Array.isArray(rawValCustom) ? rawValCustom : []);
+        const idx = arr.findIndex((x) => String(x?.id || x?.provider || x?.name || '').trim() === cleanProvider);
+        if (idx >= 0) {
+          basePath = ['customProviders', String(idx)];
+          customProvidersArraySource = arr;
+          customProvidersArrayIndex = idx;
+        } else {
+          basePath = ['providers', cleanProvider];
+        }
+      } else if (
+        (rawUserCustom && typeof rawUserCustom === 'object' && Object.hasOwn(rawUserCustom, cleanProvider)) ||
+        (rawValCustom && typeof rawValCustom === 'object' && Object.hasOwn(rawValCustom, cleanProvider))
+      ) {
+        basePath = ['customProviders', cleanProvider];
+      } else {
+        basePath = ['providers', cleanProvider];
+      }
+    }
+  } else {
+    basePath = [];
+  }
+  if (
+    !customProvidersArraySource &&
+    cleanNs === 'llm-pi-ai' &&
+    basePath[0] === 'customProviders' &&
+    /^\d+$/.test(String(basePath[1] ?? ''))
+  ) {
+    const rawUserCustom = namespace.user?.customProviders;
+    const rawValCustom = namespace.value?.customProviders;
+    if (Array.isArray(rawUserCustom) || Array.isArray(rawValCustom)) {
+      const arr = Array.isArray(rawUserCustom) && rawUserCustom.length > 0 ? rawUserCustom : (Array.isArray(rawValCustom) ? rawValCustom : []);
+      const idx = Number(basePath[1]);
+      if (idx >= 0 && idx < arr.length) {
+        customProvidersArraySource = arr;
+        customProvidersArrayIndex = idx;
+      }
+    }
+  }
+  const commitFieldForRoute = async (fieldKey, fieldValue) => {
+    if (customProvidersArraySource && customProvidersArrayIndex >= 0) {
+      const nextArr = customProvidersArraySource.map((item, idx) =>
+        idx === customProvidersArrayIndex ? { ...(item && typeof item === 'object' ? item : {}), [fieldKey]: fieldValue } : item,
+      );
+      return commitSettingsModelsAtPath({
+        gateway,
+        peer,
+        ns: cleanNs,
+        modelsPath: ['customProviders'],
+        models: nextArr,
+        expectedRevision: namespace.revision,
+      });
+    }
+    return commitSettingsModelsAtPath({
+      gateway,
+      peer,
+      ns: cleanNs,
+      modelsPath: [...basePath, fieldKey],
+      models: fieldValue,
+      expectedRevision: namespace.revision,
+    });
+  };
+  const routeHint =
+    cleanProvider ||
+    (cleanNs === 'llm-deepseek'
+      ? 'deepseek'
+      : (customProvidersArraySource && customProvidersArrayIndex >= 0
+          ? String(customProvidersArraySource[customProvidersArrayIndex]?.id || customProvidersArraySource[customProvidersArrayIndex]?.provider || customProvidersArraySource[customProvidersArrayIndex]?.name || '')
+          : basePath[1] || ''));
 
   // Prefer user-owned array so we never accidentally strip fields or clobber inherited pi-ai catalog routes
   const userBase = basePath.length === 0 ? namespace.user : getPathValue(namespace.user, basePath);
@@ -2061,14 +2170,7 @@ export async function autoCompleteProviderModelsInSettings({
       });
     }
     if (anyChanged) {
-      await commitSettingsModelsAtPath({
-        gateway,
-        peer,
-        ns: cleanNs,
-        modelsPath: [...basePath, 'modelOverrides'],
-        models: nextOverrides,
-        expectedRevision: namespace.revision,
-      });
+      await commitFieldForRoute('modelOverrides', nextOverrides);
       if (typeof invalidateCache === 'function') {
         invalidateCache('settings/describe', 'session/modelCatalog');
       } else if (typeof gateway?.invalidateCache === 'function') {
@@ -2093,7 +2195,8 @@ export async function autoCompleteProviderModelsInSettings({
   }
 
   const isHandDeclaredRoute = Boolean(
-    cleanNs === 'llm-pi-ai' && (userBase?.api || valBase?.api) && (userBase?.baseURL || valBase?.baseURL),
+    cleanNs === 'llm-pi-ai' &&
+    (basePath[0] === 'customProviders' || ((userBase?.api || valBase?.api) && (userBase?.baseURL || valBase?.baseURL))),
   );
 
   // Case B: Built-in catalog route with NO explicit `models` array — never silently wipe 30+ built-in models
@@ -2162,14 +2265,7 @@ export async function autoCompleteProviderModelsInSettings({
   });
 
   if (anyChanged) {
-    await commitSettingsModelsAtPath({
-      gateway,
-      peer,
-      ns: cleanNs,
-      modelsPath,
-      models: nextModels,
-      expectedRevision: namespace.revision,
-    });
+    await commitFieldForRoute('models', nextModels);
     if (typeof invalidateCache === 'function') {
       invalidateCache('settings/describe', 'session/modelCatalog');
     } else if (typeof gateway?.invalidateCache === 'function') {

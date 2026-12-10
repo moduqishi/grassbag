@@ -2539,8 +2539,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             runtimeProgressCanCancel: s.runtimeProgressCanCancel,
             showAppUpdateBanner: s.showAppUpdateBanner,
             appUpdateVersionName: s.appUpdateInfo?.versionName ?? '',
-            phoneLiveActive: s.phoneLiveActive,
-            emergencyStopped: s.emergencyStopped,
+            phoneLiveActive: s.activeHost.isLocal && s.phoneLiveActive,
+            emergencyStopped: s.activeHost.isLocal && s.emergencyStopped,
             hasActiveTakeover: s.pendingApprovalCommand != null ||
                 s.activeQuestion != null ||
                 s.activeCordisRequest != null,

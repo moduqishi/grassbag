@@ -208,6 +208,41 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
   final Map<String, StringBuffer> _ptyBuffers = <String, StringBuffer>{};
   Timer? _ptyFlushTimer;
   bool _bypassLatchTransform = false;
+  List<({String path, String label})> _availableShells = const [];
+  String _shellsFetchedForHostId = '';
+
+  Future<void> _refreshAvailableShells(GbridgeClient client, String hostId) async {
+    if (_shellsFetchedForHostId == hostId && _availableShells.isNotEmpty) return;
+    _shellsFetchedForHostId = hostId;
+    try {
+      final sid = ref.read(appProvider).activeSessionId;
+      final cleanSid = (sid != null && !sid.startsWith('pending-session-')) ? sid : null;
+      final resp = await client.listTerminalShells(sessionId: cleanSid);
+      if (!mounted || !identical(ref.read(appProvider.notifier).liveClient, client)) return;
+      final raw = resp['shells'];
+      final parsed = <({String path, String label})>[];
+      final seen = <String>{};
+      if (raw is List) {
+        for (final item in raw) {
+          if (item is String && item.trim().isNotEmpty) {
+            final p = item.trim();
+            if (seen.add(p)) {
+              final leaf = p.split(RegExp(r'[\\/]+')).last;
+              parsed.add((path: p, label: '$leaf ($p)'));
+            }
+          } else if (item is Map) {
+            final p = (item['path'] ?? item['shellPath'] ?? item['command'] ?? '').toString().trim();
+            if (p.isEmpty || !seen.add(p)) continue;
+            final name = (item['name'] ?? item['label'] ?? p.split(RegExp(r'[\\/]+')).last).toString().trim();
+            parsed.add((path: p, label: name == p ? p : '$name ($p)'));
+          }
+        }
+      }
+      if (parsed.isNotEmpty) {
+        setState(() => _availableShells = parsed);
+      }
+    } catch (_) {}
+  }
 
   void _focusTab(int index) {
     if (index < 0 || index >= _tabs.length) return;
@@ -1069,19 +1104,30 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     }
     _ensureWsSubscription(client);
     final appState = ref.read(appProvider);
+    unawaited(_refreshAvailableShells(client, appState.activeHostId));
     tab.terminal.write('\x1b[90m正在连接「${appState.activeHost.name}」实时 PTY…\x1b[0m\r\n');
     try {
+      final desiredCwd = tab.cwd.trim().isNotEmpty &&
+              !(!appState.activeHost.isLocal &&
+                  GrassBagController.isAndroidContainerOnlyPath(tab.cwd))
+          ? tab.cwd.trim()
+          : (appState.activeWorkspaceItem?.path ?? '');
       String? sid = appState.activeSessionId;
       if (sid != null && sid.startsWith('pending-session-')) sid = null;
+      final activeSessionCwd = appState.activeSession?.cwd?.trim() ?? '';
+      final activeMatchesDesiredCwd = desiredCwd.isEmpty ||
+          activeSessionCwd.isEmpty ||
+          activeSessionCwd == desiredCwd;
       final activePreset = appState.activeSession?.agentPreset;
       final presetAvailable = activePreset == null ||
           activePreset.isEmpty ||
           appState.presets.any((p) => p.id == activePreset);
       Map<String, dynamic>? res;
-      if (sid != null && sid.isNotEmpty && presetAvailable) {
+      if (sid != null && sid.isNotEmpty && presetAvailable && activeMatchesDesiredCwd) {
         try {
           res = await client.createTerminal(
             sessionId: sid,
+            cwd: desiredCwd.isEmpty ? null : desiredCwd,
             shell: tab.requestedShell,
             cols: tab.lastCols,
             rows: tab.lastRows,
@@ -1095,7 +1141,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         return;
       }
       if (res == null) {
-        final targetPath = appState.activeWorkspaceItem?.path ?? '';
+        final targetPath = desiredCwd;
         final candidate = appState.sessions
             .where((s) =>
                 !s.archived &&
@@ -1105,13 +1151,15 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                     appState.presets.any((p) => p.id == s.agentPreset)))
             .toList(growable: false);
         final preferred = targetPath.isNotEmpty
-            ? candidate.where((s) => s.cwd == targetPath).firstOrNull ?? candidate.firstOrNull
+            ? candidate.where((s) => s.cwd == targetPath).firstOrNull ??
+                (activeMatchesDesiredCwd ? candidate.firstOrNull : null)
             : candidate.firstOrNull;
         if (preferred != null) {
           try {
             sid = preferred.id;
             res = await client.createTerminal(
               sessionId: sid,
+              cwd: targetPath.isEmpty ? null : targetPath,
               shell: tab.requestedShell,
               cols: tab.lastCols,
               rows: tab.lastRows,
@@ -1126,10 +1174,17 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         return;
       }
       if (res == null) {
-        final cwd = appState.activeWorkspaceItem?.path;
+        final cwd = desiredCwd.isNotEmpty ? desiredCwd : appState.activeWorkspaceItem?.path;
+        final safeCwd = (cwd != null &&
+                cwd.isNotEmpty &&
+                !(!appState.activeHost.isLocal &&
+                    GrassBagController.isAndroidContainerOnlyPath(cwd)))
+            ? cwd
+            : null;
         final created = await client.createSession(
-          cwd: cwd != null && cwd.isNotEmpty ? cwd : null,
+          cwd: safeCwd,
           presetId: 'standard',
+          ephemeral: true,
         );
         if (!mounted || tab.closed || !identical(ref.read(appProvider.notifier).liveClient, client)) {
           unawaited(
@@ -1140,6 +1195,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         sid = created.id;
         res = await client.createTerminal(
           sessionId: sid,
+          cwd: safeCwd,
           shell: tab.requestedShell,
           cols: tab.lastCols,
           rows: tab.lastRows,
@@ -1580,6 +1636,20 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         onSave: (next) {
           if (next.isNotEmpty && mounted) {
             setState(() => target.title = next);
+            if (target.backend == _TermBackend.remoteWs &&
+                target.ownerClient != null &&
+                target.remoteTermId != null &&
+                target.remoteTermId!.isNotEmpty) {
+              unawaited(
+                target.ownerClient!
+                    .patchTerminal(
+                      target.remoteTermId!,
+                      sessionId: target.remoteSessionId,
+                      title: next,
+                    )
+                    .catchError((_) => const <String, dynamic>{}),
+              );
+            }
           }
           Navigator.of(sheetCtx).pop();
         },
@@ -2184,21 +2254,54 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                   icon: CupertinoIcons.chevron_left_slash_chevron_right,
                                   onTap: _addTab,
                                 ),
-                                GrassBagContextMenuItem(
-                                  label: 'zsh (/bin/zsh)',
-                                  icon: CupertinoIcons.chevron_right_2,
-                                  onTap: () => _addTabWithCwd(null, shellPath: '/bin/zsh', shellLabel: 'zsh'),
-                                ),
-                                GrassBagContextMenuItem(
-                                  label: 'bash (/bin/bash)',
-                                  icon: CupertinoIcons.chevron_right,
-                                  onTap: () => _addTabWithCwd(null, shellPath: '/bin/bash', shellLabel: 'bash'),
-                                ),
-                                GrassBagContextMenuItem(
-                                  label: 'sh (/bin/sh)',
-                                  icon: CupertinoIcons.command,
-                                  onTap: () => _addTabWithCwd(null, shellPath: '/bin/sh', shellLabel: 'sh'),
-                                ),
+                                if (_availableShells.isNotEmpty)
+                                  for (final sh in _availableShells)
+                                    GrassBagContextMenuItem(
+                                      label: sh.label,
+                                      icon: CupertinoIcons.chevron_right_2,
+                                      onTap: () => _addTabWithCwd(
+                                        null,
+                                        shellPath: sh.path,
+                                        shellLabel: sh.path.split(RegExp(r'[\\/]+')).last,
+                                      ),
+                                    )
+                                else if (ref.read(appProvider).liveCapabilities?.host.platform.toLowerCase() ==
+                                    'win32') ...[
+                                  GrassBagContextMenuItem(
+                                    label: 'PowerShell (powershell.exe)',
+                                    icon: CupertinoIcons.chevron_right_2,
+                                    onTap: () => _addTabWithCwd(
+                                      null,
+                                      shellPath: 'powershell.exe',
+                                      shellLabel: 'pwsh',
+                                    ),
+                                  ),
+                                  GrassBagContextMenuItem(
+                                    label: 'CMD (cmd.exe)',
+                                    icon: CupertinoIcons.command,
+                                    onTap: () => _addTabWithCwd(
+                                      null,
+                                      shellPath: 'cmd.exe',
+                                      shellLabel: 'cmd',
+                                    ),
+                                  ),
+                                ] else ...[
+                                  GrassBagContextMenuItem(
+                                    label: 'zsh (/bin/zsh)',
+                                    icon: CupertinoIcons.chevron_right_2,
+                                    onTap: () => _addTabWithCwd(null, shellPath: '/bin/zsh', shellLabel: 'zsh'),
+                                  ),
+                                  GrassBagContextMenuItem(
+                                    label: 'bash (/bin/bash)',
+                                    icon: CupertinoIcons.chevron_right,
+                                    onTap: () => _addTabWithCwd(null, shellPath: '/bin/bash', shellLabel: 'bash'),
+                                  ),
+                                  GrassBagContextMenuItem(
+                                    label: 'sh (/bin/sh)',
+                                    icon: CupertinoIcons.command,
+                                    onTap: () => _addTabWithCwd(null, shellPath: '/bin/sh', shellLabel: 'sh'),
+                                  ),
+                                ],
                               ],
                             ),
                             child: Tooltip(

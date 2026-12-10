@@ -1,4 +1,4 @@
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
@@ -25,7 +25,7 @@ import { StreamHub } from './stream-hub.js';
 import { SduiRegistry } from './sdui.js';
 import { mountPhoneTools } from './phone-tools.js';
 import { buildQrPathData, encodeQrMatrix } from './qr-svg.js';
-import { detectDshVersion, registerMetaDomain } from './domains/meta.js';
+import { detectDshVersion, registerMetaDomain, resolveLocalWebServerInfo } from './domains/meta.js';
 import {
   registerChatAndInteractionsDomain,
   repairAllBrokenAttachmentSymlinksAsync,
@@ -249,40 +249,259 @@ export function listReachableNetworkInterfaces({ refresh = false } = {}) {
 }
 
 function inspectWebServerBinding(ctx) {
-  const ws = ctx?.get?.('webServer');
-  const conn = ctx?.get?.('connection');
-  let host = ws?.host ?? null;
-  let port = Number(ws?.port || 0) || null;
-  if ((!host || !port) && ws?.url) {
-    try {
-      const u = new URL(ws.url);
-      if (!host) host = u.hostname;
-      if (!port && u.port) port = Number(u.port);
-    } catch (err) {
-      logSuppressed(ctx?.logger, 'webserver', err, { level: 'debug', detail: 'failed to parse webServer.url' });
-    }
-  }
-  if ((!host || !port) && typeof ws?.server?.address === 'function') {
-    try {
-      const addr = ws.server.address();
-      if (addr && typeof addr === 'object') {
-        if (!host) host = addr.address;
-        if (!port) port = addr.port;
-      }
-    } catch (err) {
-      logSuppressed(ctx?.logger, 'webserver', err, { level: 'debug', detail: 'webServer.server.address() probe failed' });
-    }
-  }
-  const loopback = isLoopbackHost(host);
+  const info = resolveLocalWebServerInfo(ctx);
+  const conn = ctx?.get?.('connection') ?? ctx?.connection;
+  const rawHost = info.rawHost || info.host || null;
+  const loopback = isLoopbackHost(rawHost);
   const allowsRemote = Boolean(conn?.allowsRemoteAuthorities);
   return {
-    available: Boolean(ws),
-    host: host || '127.0.0.1',
-    port,
+    available: info.available,
+    host: rawHost || '127.0.0.1',
+    port: info.port,
     isLoopback: loopback,
     allowsRemote,
-    isRemotelyReachable: Boolean(ws && port && (!loopback || allowsRemote)),
+    isRemotelyReachable: Boolean(info.available && info.port && (!loopback || allowsRemote)),
   };
+}
+
+function destroyLanProxiedSockets(curEntry) {
+  if (!curEntry?.proxiedSockets) return;
+  for (const sock of curEntry.proxiedSockets) {
+    try { sock.destroy(); } catch (err) { ignoreCleanupError(err); }
+  }
+  curEntry.proxiedSockets.clear();
+}
+
+async function ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefresh = false } = {}) {
+  if (!wsInfo?.port) return '';
+  const cache = curEntry.upstreamCookies ?? (curEntry.upstreamCookies = new Map());
+  const cached = cache.get(wsInfo.port);
+  if (!forceRefresh && cached && Date.now() - cached.fetchedAt < 10 * 60_000) {
+    return cached.cookieHeader;
+  }
+  const conn = ctx?.get?.('connection') ?? ctx?.connection;
+  if (typeof conn?.authenticatedUrl !== 'function') {
+    cache.set(wsInfo.port, { cookieHeader: '', fetchedAt: Date.now() });
+    return '';
+  }
+  let authedUrl;
+  try {
+    authedUrl = new URL(String(conn.authenticatedUrl(`http://127.0.0.1:${wsInfo.port}/`)));
+  } catch {
+    return '';
+  }
+  const cookieHeader = await new Promise((resolve) => {
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: wsInfo.port,
+        method: 'GET',
+        path: `${authedUrl.pathname}${authedUrl.search}`,
+        headers: {
+          host: `127.0.0.1:${wsInfo.port}`,
+          connection: 'close',
+        },
+        timeout: 2500,
+      },
+      (res) => {
+        const rawSet = res.headers['set-cookie'];
+        const list = Array.isArray(rawSet) ? rawSet : (typeof rawSet === 'string' ? [rawSet] : []);
+        const pairs = [];
+        for (const item of list) {
+          const pair = String(item || '').split(';')[0]?.trim();
+          if (pair && pair.includes('=')) pairs.push(pair);
+        }
+        res.resume();
+        resolve(pairs.join('; '));
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve('');
+    });
+    req.on('error', () => resolve(''));
+    req.end();
+  });
+  cache.set(wsInfo.port, { cookieHeader, fetchedAt: Date.now() });
+  return cookieHeader;
+}
+
+function buildUpstreamWebHeaders(req, wsInfo, upstreamCookie) {
+  const upstreamOrigin = `http://127.0.0.1:${wsInfo.port}`;
+  const out = {};
+  for (const [k, v] of Object.entries(req.headers || {})) {
+    if (v === undefined) continue;
+    const lower = k.toLowerCase();
+    if (lower === 'authorization' || lower === 'cookie' || lower === 'host') continue;
+    if (lower === 'origin') {
+      out[k] = upstreamOrigin;
+      continue;
+    }
+    if (lower === 'referer' && typeof v === 'string') {
+      try {
+        const ref = new URL(v);
+        out[k] = `${upstreamOrigin}${ref.pathname}${ref.search}${ref.hash}`;
+      } catch {
+        out[k] = `${upstreamOrigin}/`;
+      }
+      continue;
+    }
+    out[k] = v;
+  }
+  out.host = `127.0.0.1:${wsInfo.port}`;
+  const filteredCookies = String(req.headers?.cookie || '')
+    .split(';')
+    .map((c) => c.trim())
+    .filter((c) => c && !c.startsWith('gbridge-lan-auth'));
+  if (upstreamCookie) {
+    filteredCookies.push(upstreamCookie);
+  }
+  if (filteredCookies.length > 0) {
+    out.cookie = filteredCookies.join('; ');
+  }
+  return out;
+}
+
+async function proxyHttpToLocalWebServer(req, res, curEntry, ctx, wsInfo) {
+  const method = (req.method || 'GET').toUpperCase();
+  const isBodyless = method === 'GET' || method === 'HEAD';
+
+  const forwardAttempt = (upstreamCookie, canRetry401) => new Promise((resolve, reject) => {
+    const upstreamReq = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: wsInfo.port,
+        method,
+        path: req.url || '/',
+        headers: buildUpstreamWebHeaders(req, wsInfo, upstreamCookie),
+      },
+      (upstreamRes) => {
+        if ((upstreamRes.statusCode === 401 || upstreamRes.statusCode === 403) && canRetry401 && isBodyless) {
+          upstreamRes.resume();
+          resolve({ retry401: true });
+          return;
+        }
+        if (upstreamRes.statusCode === 401) {
+          curEntry.upstreamCookies?.delete?.(wsInfo.port);
+        }
+        const outHeaders = { ...upstreamRes.headers };
+        if (outHeaders['set-cookie']) {
+          const list = Array.isArray(outHeaders['set-cookie'])
+            ? outHeaders['set-cookie']
+            : [String(outHeaders['set-cookie'])];
+          const kept = list.filter((c) => !String(c).trim().toLowerCase().startsWith('dsh-auth'));
+          if (kept.length > 0) outHeaders['set-cookie'] = kept;
+          else delete outHeaders['set-cookie'];
+        }
+        if (typeof outHeaders.location === 'string') {
+          try {
+            const loc = new URL(outHeaders.location);
+            if ((loc.hostname === '127.0.0.1' || loc.hostname === 'localhost') && Number(loc.port) === Number(wsInfo.port)) {
+              outHeaders.location = `${loc.pathname}${loc.search}${loc.hash}` || '/';
+            }
+          } catch {
+            // Relative location header; leave unchanged.
+          }
+        }
+        if (!res.headersSent && !res.writableEnded) {
+          res.writeHead(upstreamRes.statusCode || 200, outHeaders);
+        }
+        upstreamRes.pipe(res);
+        upstreamRes.on('end', () => resolve({ retry401: false }));
+        upstreamRes.on('error', reject);
+      },
+    );
+    const onClientClose = () => {
+      if (!res.writableEnded) upstreamReq.destroy();
+    };
+    res.once('close', onClientClose);
+    upstreamReq.once('close', () => {
+      res.removeListener('close', onClientClose);
+    });
+    upstreamReq.on('error', reject);
+    if (isBodyless) {
+      upstreamReq.end();
+    } else {
+      req.pipe(upstreamReq);
+    }
+  });
+
+  try {
+    let cookie = await ensureUpstreamDshCookie(curEntry, ctx, wsInfo);
+    const first = await forwardAttempt(cookie, true);
+    if (first?.retry401) {
+      cookie = await ensureUpstreamDshCookie(curEntry, ctx, wsInfo, { forceRefresh: true });
+      await forwardAttempt(cookie, false);
+    }
+  } catch (err) {
+    if (!res.headersSent && !res.writableEnded) {
+      sendError(res, new GbridgeError(502, 'gbridge/upstream_web_unreachable', err?.message || 'local DSH webServer unreachable'));
+    } else {
+      try { res.destroy(); } catch (destroyErr) { ignoreCleanupError(destroyErr); }
+    }
+  }
+}
+
+async function proxyUpgradeToLocalWebServer(req, socket, head, curEntry, ctx, wsInfo) {
+  try {
+    if (typeof req.headers?.origin === 'string' && req.headers.origin) {
+      try {
+        const orig = new URL(req.headers.origin);
+        const reqHost = String(req.headers.host || '').trim().toLowerCase();
+        if (reqHost && orig.host.toLowerCase() !== reqHost) {
+          rejectUpgrade(socket, 403, 'Forbidden');
+          return;
+        }
+      } catch {
+        rejectUpgrade(socket, 403, 'Forbidden');
+        return;
+      }
+    }
+    const cookie = await ensureUpstreamDshCookie(curEntry, ctx, wsInfo);
+    if (socket.destroyed) return;
+    const headers = buildUpstreamWebHeaders(req, wsInfo, cookie);
+    const upstreamSocket = netConnect(wsInfo.port, '127.0.0.1');
+    curEntry.proxiedSockets?.add?.(socket);
+    curEntry.proxiedSockets?.add?.(upstreamSocket);
+    const cleanup = () => {
+      curEntry.proxiedSockets?.delete?.(socket);
+      curEntry.proxiedSockets?.delete?.(upstreamSocket);
+      try { if (!socket.destroyed) socket.destroy(); } catch (err) { ignoreCleanupError(err); }
+      try { if (!upstreamSocket.destroyed) upstreamSocket.destroy(); } catch (err) { ignoreCleanupError(err); }
+    };
+    socket.on('error', cleanup);
+    socket.on('close', cleanup);
+    upstreamSocket.on('error', () => {
+      if (!socket.destroyed && socket.writable) {
+        try { rejectUpgrade(socket, 502, 'Bad Gateway'); } catch (err) { ignoreCleanupError(err); }
+      }
+      cleanup();
+    });
+    upstreamSocket.on('close', cleanup);
+    upstreamSocket.once('connect', () => {
+      if (socket.destroyed) {
+        cleanup();
+        return;
+      }
+      const lines = [`${req.method || 'GET'} ${req.url || '/'} HTTP/${req.httpVersion || '1.1'}`];
+      for (const [k, v] of Object.entries(headers)) {
+        if (Array.isArray(v)) {
+          for (const item of v) lines.push(`${k}: ${item}`);
+        } else if (v !== undefined) {
+          lines.push(`${k}: ${v}`);
+        }
+      }
+      lines.push('', '');
+      upstreamSocket.write(lines.join('\r\n'));
+      if (head && head.length > 0) {
+        upstreamSocket.write(head);
+      }
+      upstreamSocket.pipe(socket);
+      socket.pipe(upstreamSocket);
+    });
+  } catch {
+    rejectUpgrade(socket, 502, 'Bad Gateway');
+  }
 }
 
 function scheduleLanTeardown(listenKey, expectedGen, { immediate = false } = {}) {
@@ -296,6 +515,7 @@ function scheduleLanTeardown(listenKey, expectedGen, { immediate = false } = {})
       return;
     }
     activeLanListeners.delete(listenKey);
+    destroyLanProxiedSockets(cur);
     const srv = cur.server;
     if (!srv) {
       resolve();
@@ -401,7 +621,10 @@ export function startLanBridgeListener(core, {
     onListening?.({ host, port: boundPort, preferredPort, conflictAvoided: boundPort !== preferredPort });
     return {
       get token() { return existing.bearerToken; },
-      setToken(nextToken) { existing.bearerToken = nextToken; },
+      setToken(nextToken) {
+        existing.bearerToken = nextToken;
+        destroyLanProxiedSockets(existing);
+      },
       address: () => existing.server?.address?.() ?? { address: host, port: boundPort },
       isListening: () => Boolean(existing.server?.listening),
       conflictAvoided: () => Boolean(existing.conflictAvoided),
@@ -419,6 +642,7 @@ export function startLanBridgeListener(core, {
     }
     try { existing.server?.closeAllConnections?.(); } catch (err) { ignoreCleanupError(err); }
     try { existing.server?.close?.(); } catch (err) { ignoreCleanupError(err); }
+    destroyLanProxiedSockets(existing);
     activeLanListeners.delete(listenKey);
   }
 
@@ -436,6 +660,8 @@ export function startLanBridgeListener(core, {
     conflictAvoided: false,
     lastError: null,
     closeTimer: null,
+    upstreamCookies: new Map(),
+    proxiedSockets: new Set(),
   };
 
   const server = createServer((req, res) => {
@@ -455,15 +681,31 @@ export function startLanBridgeListener(core, {
     const rawPath = parsedUrl.pathname;
     const currentPort = entry.boundPort;
 
-    // 1) Public unauthenticated LAN discovery probe (matching GrassBag LAN scanner).
+    // 1) Public unauthenticated LAN discovery probe (matching GrassBag LAN scanner),
+    //    or authenticated Official WebUI SSE stream when proxying DSH Desktop's loopback webServer.
     if (rawPath === '/plugins/events' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const lanCtx = entry.core.gateway?.ctx ?? {};
+      const wsInfo = resolveLocalWebServerInfo(lanCtx);
+      if (
+        wsInfo.canProxyOnLan &&
+        parsedUrl.searchParams.get('probe') !== '1' &&
+        admitRequest(req, {
+          mode: 'lan',
+          ctx: lanCtx,
+          bearerToken: entry.bearerToken,
+          lanPort: currentPort,
+        }).ok
+      ) {
+        void proxyHttpToLocalWebServer(req, res, entry, lanCtx, wsInfo);
+        return;
+      }
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-store',
         'connection': 'close',
       });
       if (req.method === 'GET') {
-        const dshVer = detectDshVersion(entry.core.gateway?.ctx ?? {});
+        const dshVer = detectDshVersion(lanCtx);
         const payload = JSON.stringify({
           graph: { release: { version: dshVer !== 'unknown' ? dshVer : 'desktop' } },
           surface: entry.surface,
@@ -572,6 +814,17 @@ export function startLanBridgeListener(core, {
             });
           return;
         }
+        if (rawPath === '/') {
+          const lanCtx = entry.core.gateway?.ctx ?? {};
+          const wsInfo = resolveLocalWebServerInfo(lanCtx);
+          const wantsHtml =
+            String(req.headers.accept || '').includes('text/html') ||
+            String(req.headers['sec-fetch-mode'] || '') === 'navigate';
+          if (wsInfo.canProxyOnLan && wantsHtml) {
+            void proxyHttpToLocalWebServer(req, res, entry, lanCtx, wsInfo);
+            return;
+          }
+        }
         sendJson(res, 200, {
           ok: true,
           surface: entry.surface,
@@ -599,6 +852,24 @@ export function startLanBridgeListener(core, {
       return;
     }
 
+    // 4) Authenticated reverse-proxy to DSH Desktop's loopback webServer for Official WebUI & plugin UIs.
+    const lanCtx = entry.core.gateway?.ctx ?? {};
+    const wsInfo = resolveLocalWebServerInfo(lanCtx);
+    if (wsInfo.canProxyOnLan) {
+      const auth = admitRequest(req, {
+        mode: 'lan',
+        ctx: lanCtx,
+        bearerToken: entry.bearerToken,
+        lanPort: currentPort,
+      });
+      if (!auth.ok) {
+        sendError(res, new GbridgeError(auth.status, auth.code, auth.message));
+        return;
+      }
+      void proxyHttpToLocalWebServer(req, res, entry, lanCtx, wsInfo);
+      return;
+    }
+
     sendError(res, new GbridgeError(404, 'gbridge/route_not_found', `unknown LAN route ${rawPath}`));
   });
 
@@ -620,6 +891,22 @@ export function startLanBridgeListener(core, {
       }
       const { pathname } = parseUrl(req, PREFIX);
       if (pathname !== '/stream') {
+        const lanCtx = entry.core.gateway?.ctx ?? {};
+        const wsInfo = resolveLocalWebServerInfo(lanCtx);
+        if (wsInfo.canProxyOnLan) {
+          const auth = admitRequest(req, {
+            mode: 'lan',
+            ctx: lanCtx,
+            bearerToken: entry.bearerToken,
+            lanPort: entry.boundPort,
+          });
+          if (!auth.ok) {
+            rejectUpgrade(socket, auth.status, auth.status === 401 ? 'Unauthorized' : 'Forbidden');
+            return;
+          }
+          void proxyUpgradeToLocalWebServer(req, socket, head, entry, lanCtx, wsInfo);
+          return;
+        }
         rejectUpgrade(socket, 404, 'Not Found');
         return;
       }
@@ -718,7 +1005,10 @@ export function startLanBridgeListener(core, {
 
   return {
     get token() { return entry.bearerToken; },
-    setToken(nextToken) { entry.bearerToken = nextToken; },
+    setToken(nextToken) {
+      entry.bearerToken = nextToken;
+      destroyLanProxiedSockets(entry);
+    },
     address: () => (server.listening ? server.address() : null),
     isListening: () => Boolean(server.listening),
     conflictAvoided: () => Boolean(entry.conflictAvoided),
@@ -974,6 +1264,7 @@ export function createGbridgeCore(ctx, options = {}) {
         peer: auth.peer,
         mode,
         lanPort,
+        bearerToken: bearerToken ?? capturedBridgeToken,
       });
     } catch (err) {
       sendError(res, err);
@@ -1186,6 +1477,22 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
       }
       const { pathname } = parseUrl(req, PREFIX);
       if (pathname !== '/stream') {
+        const lanCtx = entry.core.gateway?.ctx ?? {};
+        const wsInfo = resolveLocalWebServerInfo(lanCtx);
+        if (wsInfo.canProxyOnLan) {
+          const auth = admitRequest(req, {
+            mode: 'lan',
+            ctx: lanCtx,
+            bearerToken: entry.bearerToken,
+            lanPort: entry.boundPort,
+          });
+          if (!auth.ok) {
+            rejectUpgrade(socket, auth.status, auth.status === 401 ? 'Unauthorized' : 'Forbidden');
+            return;
+          }
+          void proxyUpgradeToLocalWebServer(req, socket, head, entry, lanCtx, wsInfo);
+          return;
+        }
         rejectUpgrade(socket, 404, 'Not Found');
         return;
       }

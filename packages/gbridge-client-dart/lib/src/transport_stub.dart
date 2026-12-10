@@ -11,14 +11,27 @@ class GbridgeHttpTransport {
     this.endpoint, {
     Duration? timeout,
     bool allowBadCertificates = false,
-    this.onCookieUpdated,
-  });
+    void Function(String cookieHeader)? onCookieUpdated,
+  }) : _onCookieUpdated = onCookieUpdated,
+       _activePairCode = endpoint.pairCode;
 
   final HostEndpoint endpoint;
-  final void Function(String cookieHeader)? onCookieUpdated;
+  void Function(String cookieHeader)? _onCookieUpdated;
+  String? _activePairCode;
 
   String? get cookieHeader => null;
+  String? get activePairCode => _activePairCode;
   String? get lastAuthErrorCode => null;
+  void Function(String cookieHeader)? get onCookieUpdated => _onCookieUpdated;
+  void setOnCookieUpdated(void Function(String cookieHeader)? callback) {
+    _onCookieUpdated = callback;
+  }
+
+  void clearPairCode() {
+    _activePairCode = null;
+  }
+
+  Map<String, String> buildAuthHeaders() => const <String, String>{};
   void setCookieHeader(String? cookie) {}
   void evictDshAuthCookies() {}
   void resetConnectionPool() {}
@@ -67,6 +80,7 @@ class GbridgeHttpTransport {
     String method,
     String path, {
     Map<String, String>? query,
+    String? rawQuery,
     Uint8List? bodyBytes,
     String? contentType,
     bool retryAuth = true,

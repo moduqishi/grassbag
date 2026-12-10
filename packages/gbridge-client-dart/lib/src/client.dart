@@ -183,8 +183,8 @@ class GbridgeClient {
     if (_vanilla != null) return const [];
     final json = await _transport.requestJson('GET', '$prefix/sdui/surfaces');
     return (json['surfaces'] as List<dynamic>?)
-            ?.whereType<Map<String, dynamic>>()
-            .map(SduiSurfaceMeta.fromJson)
+            ?.whereType<Map>()
+            .map((m) => SduiSurfaceMeta.fromJson(Map<String, dynamic>.from(m)))
             .toList(growable: false) ??
         const [];
   }
@@ -248,8 +248,8 @@ class GbridgeClient {
       },
     );
     return (json['sessions'] as List<dynamic>?)
-            ?.whereType<Map<String, dynamic>>()
-            .map(SessionSummary.fromJson)
+            ?.whereType<Map>()
+            .map((m) => SessionSummary.fromJson(Map<String, dynamic>.from(m)))
             .toList(growable: false) ??
         const [];
   }
@@ -313,7 +313,8 @@ class GbridgeClient {
       },
     );
     return (json['results'] as List<dynamic>?)
-            ?.whereType<Map<String, dynamic>>()
+            ?.whereType<Map>()
+            .map((m) => Map<String, dynamic>.from(m))
             .toList(growable: false) ??
         const [];
   }
@@ -1391,11 +1392,21 @@ class GbridgeClient {
     return _transport.requestJson('GET', '$prefix/ports');
   }
 
+  static String _encodePreviewSegment(String seg) {
+    if (seg.isEmpty) return '';
+    try {
+      return Uri.encodeComponent(Uri.decodeComponent(seg));
+    } catch (_) {
+      return Uri.encodeComponent(seg);
+    }
+  }
+
   Future<PreviewHttpResult> proxyPreviewHttp(
     int port,
     String subPath, {
     String method = 'GET',
     Map<String, String>? query,
+    String? rawQuery,
     Uint8List? bodyBytes,
     String? contentType,
   }) {
@@ -1409,11 +1420,12 @@ class GbridgeClient {
     final cleanSub = subPath.startsWith('/') ? subPath.substring(1) : subPath;
     final encodedSub = cleanSub.isEmpty
         ? ''
-        : '/${cleanSub.split('/').map(Uri.encodeComponent).join('/')}';
+        : '/${cleanSub.split('/').map(_encodePreviewSegment).join('/')}';
     return _transport.requestPreview(
       method,
       '$prefix/preview/$port$encodedSub',
       query: query,
+      rawQuery: rawQuery,
       bodyBytes: bodyBytes,
       contentType: contentType,
     );
@@ -1607,6 +1619,17 @@ class GbridgeClient {
     );
   }
 
+  Future<Uint8List> exportAllPresetsZip() {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: '批量导出预设压缩包需要在宿主机启用 dsh-gbridge 插件',
+      ));
+    }
+    return _transport.requestBytes('GET', '$prefix/presets/export-all');
+  }
+
   Future<Map<String, dynamic>> selectPreset(Map<String, dynamic> body) {
     final v = _vanilla;
     if (v != null) return v.selectPreset(body);
@@ -1758,6 +1781,52 @@ class GbridgeClient {
     return _transport.requestJson('POST', '$prefix/providers/discover', body: body);
   }
 
+  Future<Map<String, dynamic>> getModelsAutocomplete({
+    String? settingsNs,
+    String? provider,
+    String? query,
+    String? baseUrl,
+    bool overwrite = false,
+    bool refresh = false,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'models.dev host autocomplete requires dsh-gbridge',
+      ));
+    }
+    return _transport.requestJson(
+      'GET',
+      '$prefix/models/autocomplete',
+      query: {
+        if (settingsNs != null && settingsNs.isNotEmpty) 'settingsNs': settingsNs,
+        if (provider != null && provider.isNotEmpty) 'provider': provider,
+        if (query != null && query.isNotEmpty) 'q': query,
+        if (baseUrl != null && baseUrl.isNotEmpty) 'baseURL': baseUrl,
+        if (overwrite) 'overwrite': '1',
+        if (refresh) 'refresh': '1',
+      },
+    );
+  }
+
+  Future<Map<String, dynamic>> applyModelsAutocomplete(Map<String, dynamic> body) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'models.dev host autocomplete requires dsh-gbridge',
+      ));
+    }
+    return _transport.requestJson('POST', '$prefix/models/autocomplete', body: body);
+  }
+
+  Future<Map<String, dynamic>> completeAccountSignInCallback(String callbackUrl) {
+    final v = _vanilla;
+    if (v != null) return v.completeAccountSignInCallback(callbackUrl);
+    return accountAction('completeCallback', {'callbackUrl': callbackUrl});
+  }
+
   Future<Map<String, dynamic>> getAccount({bool fast = false}) {
     final v = _vanilla;
     if (v != null) return v.getAccount(fast: fast);
@@ -1848,6 +1917,29 @@ class GbridgeClient {
     );
   }
 
+  Future<Uint8List> readPluginDetailFile({
+    required String bundle,
+    String document = 'README.md',
+    required String path,
+  }) {
+    if (_vanilla != null) {
+      return Future.error(const GbridgeException(
+        status: 501,
+        code: 'gbridge/endpoint_unsupported',
+        message: 'Plugin detail asset reading requires dsh-gbridge',
+      ));
+    }
+    return _transport.requestBytes(
+      'GET',
+      '$prefix/plugins/detail-file',
+      query: {
+        'bundle': bundle,
+        'document': document,
+        'path': path,
+      },
+    );
+  }
+
   Future<Map<String, dynamic>> listPluginVersions(String name, {String? registry}) {
     final v = _vanilla;
     if (v != null) return v.listPluginVersions(name, registry: registry);
@@ -1924,18 +2016,14 @@ class GbridgeClient {
   }
 
   Future<Map<String, dynamic>> listSubscriptions() {
-    if (_vanilla != null) return Future.value(const {'v': 1, 'subscriptions': []});
+    final v = _vanilla;
+    if (v != null) return v.listSubscriptions();
     return _transport.requestJson('GET', '$prefix/auth/subscriptions');
   }
 
   Future<Map<String, dynamic>> subscriptionAction(String action, Map<String, dynamic> body) {
-    if (_vanilla != null) {
-      return Future.error(const GbridgeException(
-        status: 501,
-        code: 'gbridge/endpoint_unsupported',
-        message: 'Subscription auth requires dsh-gbridge',
-      ));
-    }
+    final v = _vanilla;
+    if (v != null) return v.subscriptionAction(action, body);
     return _transport.requestJson(
       'POST',
       '$prefix/auth/subscriptions/${Uri.encodeComponent(action)}',
@@ -1944,7 +2032,8 @@ class GbridgeClient {
   }
 
   Future<Map<String, dynamic>> getAuthUsage() {
-    if (_vanilla != null) return _vanilla!.getAccount();
+    final v = _vanilla;
+    if (v != null) return v.getAuthUsage();
     return _transport.requestJson('GET', '$prefix/auth/usage');
   }
 

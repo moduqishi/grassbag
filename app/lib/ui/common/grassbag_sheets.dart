@@ -2800,7 +2800,10 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
     super.initState();
     final app = ref.read(appProvider);
     final rawInitial = app.activeWorkspaceItem?.path ?? '';
-    final initialPath = rawInitial == '/root' && app.isActiveHostDesktop ? '' : rawInitial;
+    final initialPath =
+        (!app.activeHost.isLocal && GrassBagController.isAndroidContainerOnlyPath(rawInitial))
+            ? ''
+            : rawInitial;
     _currentPath = initialPath;
     _pathCtrl = TextEditingController(text: initialPath);
     unawaited(_loadDir(_currentPath.isEmpty ? null : _currentPath));
@@ -3032,7 +3035,7 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
                 children: [
                   if (!isWinPath && _currentPath.startsWith('/'))
                     GestureDetector(
-                      onTap: () => _loadDir('/'),
+                      onTap: () => _loadDir(_homePath != null && _homePath!.isNotEmpty ? _homePath : '~'),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
                         child: Text(
@@ -3044,8 +3047,8 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
                   for (var i = 0; i < segments.length; i++) ...[
                     if (i > 0)
                       Text(isWinPath ? ' \\ ' : ' / ', style: TextStyle(fontSize: 11, color: t.text3)),
-                    GestureDetector(
-                      onTap: () {
+                    Builder(
+                      builder: (_) {
                         final String sub;
                         if (isWinPath) {
                           final joined = segments.take(i + 1).join(winSep);
@@ -3055,20 +3058,34 @@ class _WorkspaceDirectoryBrowserBodyState extends ConsumerState<_WorkspaceDirect
                         } else {
                           sub = '/${segments.take(i + 1).join('/')}';
                         }
-                        _loadDir(sub);
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 2),
-                        child: Text(
-                          segments[i],
-                          style: TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 11.5,
-                            fontWeight: i == segments.length - 1 ? FontWeight.w600 : FontWeight.w400,
-                            color: i == segments.length - 1 ? t.text : t.primary,
+                        final homeClean = (_homePath ?? '').replaceAll(RegExp(r'[\\/]+$'), '');
+                        final isAboveHome = !isWinPath &&
+                            homeClean.startsWith('/') &&
+                            sub.length < homeClean.length &&
+                            homeClean.startsWith('$sub/') &&
+                            !sub.startsWith('/Volumes') &&
+                            !sub.startsWith('/mnt') &&
+                            !sub.startsWith('/media') &&
+                            !sub.startsWith('/sdcard') &&
+                            !sub.startsWith('/storage');
+                        return GestureDetector(
+                          onTap: isAboveHome ? null : () => _loadDir(sub),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 2),
+                            child: Text(
+                              segments[i],
+                              style: TextStyle(
+                                fontFamily: 'monospace',
+                                fontSize: 11.5,
+                                fontWeight: i == segments.length - 1 ? FontWeight.w600 : FontWeight.w400,
+                                color: i == segments.length - 1
+                                    ? t.text
+                                    : (isAboveHome ? t.text3 : t.primary),
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
+                        );
+                      },
                     ),
                   ],
                 ],
@@ -9777,6 +9794,9 @@ class _LightboxPhotoPageState extends State<_LightboxPhotoPage>
                     : Image.network(
                         widget.item.url!,
                         key: ValueKey('lightbox-net-${widget.item.url}-$_retryNonce'),
+                        headers: ProviderScope.containerOf(ctx, listen: false)
+                            .read(appProvider.notifier)
+                            .buildActiveHostImageHeaders(widget.item.url!),
                         fit: BoxFit.contain,
                         filterQuality: FilterQuality.medium,
                         loadingBuilder: (_, child, progress) {

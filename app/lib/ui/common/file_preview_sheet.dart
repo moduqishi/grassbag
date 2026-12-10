@@ -4320,39 +4320,49 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
         continue;
       }
 
-      // Standalone image `![alt](https://...)`
-      final imgMatch = RegExp(r'^!\[([^\]]*)\]\((https?://[^)\s]+)\)$').firstMatch(trimmed);
+      // Standalone image `![alt](https://... | ./relative/path.png)`
+      final imgMatch = RegExp(r'^!\[([^\]]*)\]\(([^)\s]+)\)$').firstMatch(trimmed);
       if (imgMatch != null) {
         final alt = imgMatch.group(1)!.trim();
         final url = imgMatch.group(2)!.trim();
+        final isHttp = url.startsWith('http://') || url.startsWith('https://');
         widgets.add(
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),
-            child: GestureDetector(
-              onTap: () => showImagePreviewDialog(
-                context,
-                url: url,
-                title: alt.isEmpty ? '图片预览' : alt,
-              ),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 220),
-                  child: Image.network(
-                    url,
-                    fit: BoxFit.contain,
-                    errorBuilder: (_, __, ___) => Container(
-                      padding: const EdgeInsets.all(10),
-                      color: t.fill2,
-                      child: Text(
-                        alt.isEmpty ? url : alt,
-                        style: TextStyle(fontSize: 12, color: t.text3),
+            child: isHttp
+                ? GestureDetector(
+                    onTap: () => showImagePreviewDialog(
+                      context,
+                      url: url,
+                      title: alt.isEmpty ? '图片预览' : alt,
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 220),
+                        child: Image.network(
+                          url,
+                          headers: ProviderScope.containerOf(context, listen: false)
+                              .read(appProvider.notifier)
+                              .buildActiveHostImageHeaders(url),
+                          fit: BoxFit.contain,
+                          errorBuilder: (_, __, ___) => Container(
+                            padding: const EdgeInsets.all(10),
+                            color: t.fill2,
+                            child: Text(
+                              alt.isEmpty ? url : alt,
+                              style: TextStyle(fontSize: 12, color: t.text3),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
+                  )
+                : _WorkspaceMarkdownRelativeImage(
+                    rawTargetPath: url,
+                    currentMarkdownPath: widget.currentWorkspacePath,
+                    altText: alt,
                   ),
-                ),
-              ),
-            ),
           ),
         );
         i++;
@@ -4894,6 +4904,153 @@ class _InlineDiffPreviewPaneState extends State<_InlineDiffPreviewPane> {
                 ),
         );
       },
+    );
+  }
+}
+
+class _WorkspaceMarkdownRelativeImage extends StatefulWidget {
+  const _WorkspaceMarkdownRelativeImage({
+    required this.rawTargetPath,
+    required this.currentMarkdownPath,
+    required this.altText,
+  });
+
+  final String rawTargetPath;
+  final String? currentMarkdownPath;
+  final String altText;
+
+  @override
+  State<_WorkspaceMarkdownRelativeImage> createState() =>
+      _WorkspaceMarkdownRelativeImageState();
+}
+
+class _WorkspaceMarkdownRelativeImageState
+    extends State<_WorkspaceMarkdownRelativeImage> {
+  Uint8List? _bytes;
+  bool _loading = true;
+
+  String _resolveWorkspacePath() {
+    var raw = widget.rawTargetPath.trim().split('#').first.split('?').first;
+    if (raw.startsWith('data:image/')) return raw;
+    raw = raw.replaceAll('\\', '/');
+    if (raw.startsWith('/')) return raw.substring(1);
+    final baseDoc = (widget.currentMarkdownPath ?? '').replaceAll('\\', '/');
+    final slashIdx = baseDoc.lastIndexOf('/');
+    final baseDir = slashIdx > 0 ? baseDoc.substring(0, slashIdx) : '';
+    final combined = baseDir.isEmpty ? raw : '$baseDir/$raw';
+    final out = <String>[];
+    for (final seg in combined.split('/')) {
+      if (seg.isEmpty || seg == '.') continue;
+      if (seg == '..') {
+        if (out.isNotEmpty) out.removeLast();
+      } else {
+        out.add(seg);
+      }
+    }
+    return out.join('/');
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void didUpdateWidget(covariant _WorkspaceMarkdownRelativeImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.rawTargetPath != widget.rawTargetPath ||
+        oldWidget.currentMarkdownPath != widget.currentMarkdownPath) {
+      unawaited(_load());
+    }
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    final target = _resolveWorkspacePath();
+    Uint8List? loaded;
+    if (target.startsWith('data:image/')) {
+      final comma = target.indexOf(',');
+      if (comma > 0) {
+        try {
+          loaded = base64Decode(target.substring(comma + 1).trim());
+        } catch (_) {}
+      }
+    } else if (target.isNotEmpty) {
+      loaded = await ProviderScope.containerOf(context, listen: false)
+          .read(appProvider.notifier)
+          .readWorkspaceFileBytes(target);
+    }
+    if (!mounted) return;
+    setState(() {
+      _bytes = (loaded != null && loaded.isNotEmpty) ? loaded : null;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    if (_loading) {
+      return Container(
+        height: 110,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: t.fill1,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: GrassBagActivityIndicator(radius: 9, color: t.text3),
+      );
+    }
+    final data = _bytes;
+    if (data == null) {
+      return Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: t.fill2,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Text(
+          widget.altText.isEmpty ? widget.rawTargetPath : widget.altText,
+          style: TextStyle(fontSize: 12, color: t.text3),
+        ),
+      );
+    }
+    final cleanLower = widget.rawTargetPath.split('?').first.toLowerCase();
+    if (cleanLower.endsWith('.svg')) {
+      final svgText = utf8.decode(data, allowMalformed: true);
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: SizedBox(
+          height: 200,
+          child: SvgVectorPreviewPane(svgMarkup: svgText, isDark: t.isDark),
+        ),
+      );
+    }
+    return GestureDetector(
+      onTap: () => showImagePreviewDialog(
+        context,
+        bytes: data,
+        title: widget.altText.isEmpty ? '图片预览' : widget.altText,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxHeight: 220),
+          child: Image.memory(
+            data,
+            fit: BoxFit.contain,
+            errorBuilder: (_, __, ___) => Container(
+              padding: const EdgeInsets.all(10),
+              color: t.fill2,
+              child: Text(
+                widget.altText.isEmpty ? widget.rawTargetPath : widget.altText,
+                style: TextStyle(fontSize: 12, color: t.text3),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

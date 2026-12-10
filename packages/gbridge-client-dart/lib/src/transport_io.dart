@@ -16,24 +16,39 @@ class GbridgeHttpTransport {
     this.endpoint, {
     Duration? timeout,
     bool allowBadCertificates = false,
-    this.onCookieUpdated,
+    void Function(String cookieHeader)? onCookieUpdated,
   })  : timeout = timeout ?? const Duration(seconds: 25),
         _allowBadCertificates = allowBadCertificates,
-        _cookieHeader = endpoint.cookie {
+        _onCookieUpdated = onCookieUpdated,
+        _cookieHeader = endpoint.cookie,
+        _activePairCode = endpoint.pairCode {
     _client = _createHttpClient(endpoint, allowBadCertificates: allowBadCertificates);
   }
 
   final HostEndpoint endpoint;
   final Duration timeout;
   final bool _allowBadCertificates;
-  final void Function(String cookieHeader)? onCookieUpdated;
+  void Function(String cookieHeader)? _onCookieUpdated;
   late HttpClient _client;
   String? _cookieHeader;
+  String? _activePairCode;
   Future<bool>? _authExchangeFuture;
   bool _authExchangeAttempted = false;
   bool _closed = false;
 
   String? get cookieHeader => _cookieHeader;
+  String? get activePairCode => _activePairCode;
+  void Function(String cookieHeader)? get onCookieUpdated => _onCookieUpdated;
+
+  void setOnCookieUpdated(void Function(String cookieHeader)? callback) {
+    _onCookieUpdated = callback;
+  }
+
+  /// Clear one-time QR pairing session code once paired so future cookie renewals or WS
+  /// reconnects never fail with `401 pairing_code_expired` after the QR code rotates.
+  void clearPairCode() {
+    _activePairCode = null;
+  }
 
   /// Reset pooled HTTP keep-alive sockets (e.g. after Android Wi-Fi <-> 5G switch)
   /// so subsequent RPCs never hang 25s on dead sockets from a vanished interface.
@@ -51,7 +66,7 @@ class GbridgeHttpTransport {
     _cookieHeader = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
     _authExchangeAttempted = false;
     if (_cookieHeader != null) {
-      onCookieUpdated?.call(_cookieHeader!);
+      _onCookieUpdated?.call(_cookieHeader!);
     }
   }
 
@@ -163,7 +178,7 @@ class GbridgeHttpTransport {
       if (tokenOverride == null) {
         _authExchangeAttempted = true;
       }
-      final pairCode = endpoint.pairCode?.trim();
+      final pairCode = _activePairCode?.trim();
       final rootQuery = <String, String>{
         'token': token,
         if (pairCode != null && pairCode.isNotEmpty) 'p': pairCode,
@@ -539,7 +554,7 @@ class GbridgeHttpTransport {
         : pairs.entries.map((e) => '${e.key}=${e.value}').join('; ');
     if (next != _cookieHeader) {
       _cookieHeader = next;
-      onCookieUpdated?.call(next ?? '');
+      _onCookieUpdated?.call(next ?? '');
     }
     return addedLiveCookie;
   }
@@ -700,6 +715,7 @@ class GbridgeHttpTransport {
     String method,
     String path, {
     Map<String, String>? query,
+    String? rawQuery,
     Uint8List? bodyBytes,
     String? contentType,
     bool retryAuth = true,
@@ -709,6 +725,7 @@ class GbridgeHttpTransport {
       method,
       path,
       query: query,
+      rawQuery: rawQuery,
       rawBody: bodyBytes,
       contentType: contentType,
     );
@@ -721,6 +738,7 @@ class GbridgeHttpTransport {
           method,
           path,
           query: query,
+          rawQuery: rawQuery,
           bodyBytes: bodyBytes,
           contentType: contentType,
           retryAuth: false,
@@ -732,6 +750,7 @@ class GbridgeHttpTransport {
           method,
           path,
           query: query,
+          rawQuery: rawQuery,
           bodyBytes: bodyBytes,
           contentType: contentType,
           retryAuth: false,
@@ -938,6 +957,7 @@ class GbridgeHttpTransport {
     String method,
     String path, {
     Map<String, String>? query,
+    String? rawQuery,
     Object? jsonBody,
     Uint8List? rawBody,
     String? contentType,
@@ -952,7 +972,7 @@ class GbridgeHttpTransport {
     }
     final upperMethod = method.toUpperCase();
     final isIdempotent = upperMethod == 'GET' || upperMethod == 'HEAD' || upperMethod == 'OPTIONS';
-    final uri = endpoint.resolveHttpUri(path, query);
+    final uri = endpoint.resolveHttpUri(path, query, rawQuery);
     final deadline = DateTime.now().add(timeout);
     final req = await _openUrlWithTimeout(method, uri, timeout);
     try {
@@ -1010,6 +1030,7 @@ class GbridgeHttpTransport {
           method,
           path,
           query: query,
+          rawQuery: rawQuery,
           jsonBody: jsonBody,
           rawBody: rawBody,
           contentType: contentType,
@@ -1363,7 +1384,7 @@ class GbridgeStreamClient {
       );
 
       _sentHelloChannels = Set<String>.of(_channels);
-      final pairCode = _transport.endpoint.pairCode?.trim();
+      final pairCode = _transport.activePairCode?.trim();
       _sendJson({
         'op': 'hello',
         'v': 1,
@@ -1376,6 +1397,7 @@ class GbridgeStreamClient {
       });
 
       final info = await welcomeCompleter.future.timeout(const Duration(seconds: 12));
+      _transport.clearPairCode();
       if (epoch != _connEpoch) return info;
       _reconnectAttempt = 0;
       _startHeartbeat(info.heartbeatMs);

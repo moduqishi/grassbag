@@ -850,8 +850,8 @@ class RemoteBootstrapClient {
     }
     final list = (res['items'] ?? res['sessions'] ?? res['value']) as List<dynamic>?;
     return list
-            ?.whereType<Map<String, dynamic>>()
-            .map(SessionSummary.fromJson)
+            ?.whereType<Map>()
+            .map((m) => SessionSummary.fromJson(Map<String, dynamic>.from(m)))
             .toList(growable: false) ??
         const [];
   }

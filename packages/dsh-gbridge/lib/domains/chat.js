@@ -405,11 +405,17 @@ function usesContentPromptEnvelope(gateway) {
   return Boolean(fields?.requestId && fields?.content);
 }
 
+function isFilesystemPath(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return /^(\/|~|[a-zA-Z]:[\\/]|\\\\)/.test(trimmed);
+}
+
 function basenameFromCwd(cwd) {
   if (typeof cwd !== 'string') return null;
-  const trimmed = cwd.trim().replace(/\/+$/, '');
-  if (!trimmed || trimmed === '/') return null;
-  const parts = trimmed.split('/').filter(Boolean);
+  const trimmed = cwd.trim().replace(/[\\/]+$/, '');
+  if (!trimmed || trimmed === '/' || /^[a-zA-Z]:$/.test(trimmed)) return null;
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean);
   return parts.length ? parts[parts.length - 1] : null;
 }
 
@@ -568,17 +574,20 @@ export function registerChatAndInteractionsDomain(router, {
       ephemeralAlloc = ephemeralSessions.allocateScratchDir();
       createArgs.cwd = ephemeralAlloc.workDir;
     } else {
-      if (typeof body.workspaceId === 'string' && body.workspaceId.trim() && !body.workspaceId.startsWith('/')) {
+      if (typeof body.workspaceId === 'string' && body.workspaceId.trim() && !isFilesystemPath(body.workspaceId)) {
         resolvedWorkspaceId = body.workspaceId.trim();
       } else {
         const targetDir = (typeof body.cwd === 'string' && body.cwd.trim())
           ? body.cwd.trim()
-          : (typeof body.workspaceId === 'string' && body.workspaceId.startsWith('/') ? body.workspaceId.trim() : '');
+          : (typeof body.workspaceId === 'string' && isFilesystemPath(body.workspaceId) ? body.workspaceId.trim() : '');
         if (targetDir && body.autoCreateWorkspace !== false) {
           const ws = await ensureExplicitWorkspaceForPath(ctx, gateway, targetDir, { peer }).catch(() => null);
           if (ws?.workspaceId) {
             resolvedWorkspaceId = ws.workspaceId;
           }
+        }
+        if (!resolvedWorkspaceId && targetDir && !(typeof body.cwd === 'string' && body.cwd.trim())) {
+          createArgs.cwd = targetDir;
         }
       }
 

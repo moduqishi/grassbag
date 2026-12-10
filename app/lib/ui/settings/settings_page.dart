@@ -4211,11 +4211,23 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                     GrassBagSecondaryGlassButton(
                       label: '重新检测',
                       height: 36,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      padding: const EdgeInsets.symmetric(horizontal: 11),
                       tier: tier,
                       insideGlass: true,
                       onTap: () => ctrl.probeAndRefreshHost(host.id),
                     ),
+                    if (!host.isLocal) ...[
+                      const SizedBox(width: 8),
+                      GrassBagSecondaryGlassButton(
+                        label: '切回本机',
+                        height: 36,
+                        padding: const EdgeInsets.symmetric(horizontal: 11),
+                        tier: tier,
+                        insideGlass: true,
+                        accentForeground: true,
+                        onTap: () => ctrl.switchHost('local'),
+                      ),
+                    ],
                   ],
                 ),
             ],
@@ -4383,7 +4395,11 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                 onChanged: (v) => ctrl.setHostAllowBadCertificates(host.id, v),
               ),
             ),
-            if (!host.isDesktopLanBridge)
+            if (!host.isDesktopLanBridge ||
+                (isCurrent &&
+                    ref.watch(appProvider.select(
+                          (s) => s.liveCapabilities?.domains['webTicket']?.ok == true,
+                        ))))
               GrassBagListTile(
                 title: const Text('在官方网页版中打开'),
                 showChevron: true,
@@ -4397,6 +4413,13 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   try {
                     final ticketUrl = await ctrl.createWebUiTicketUrl(host: host);
                     if (!context.mounted) return;
+                    if (ticketUrl == null && host.isDesktopLanBridge) {
+                      ctrl.showToast(
+                        '该桌面端桥接插件暂未挂载官方 Web 界面，请升级电脑端 dsh-gbridge 插件',
+                        tone: ToastTone.warn,
+                      );
+                      return;
+                    }
                     Navigator.of(context).push(
                       GrassBagPageRoute<void>(
                         builder: (_) => OfficialWebPage(

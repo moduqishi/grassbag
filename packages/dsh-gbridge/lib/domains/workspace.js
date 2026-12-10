@@ -105,6 +105,67 @@ function parseIntClamped(raw, fallback, min, max) {
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
+function isFilesystemPath(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return /^(\/|~|[a-zA-Z]:[\\/]|\\\\)/.test(trimmed);
+}
+
+function isBareFilesystemRoot(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed === '/' || /^[a-zA-Z]:[\\/]*$/.test(trimmed) || /^\\\\[^\\]+\\[^\\]+[\\/]*$/.test(trimmed);
+}
+
+function isWithinRoot(target, root) {
+  if (!target || !root) return false;
+  if (target === root) return true;
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return target.startsWith(prefix);
+}
+
+const POSIX_BLOCKED_SYSTEM_PREFIXES = [
+  '/etc',
+  '/private/etc',
+  '/private/var',
+  '/var',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/boot',
+  '/System',
+  '/Library',
+  '/cores',
+];
+
+function isBlockedSystemBrowsePath(realTarget, homeReal, isLocalAndroid) {
+  if (!realTarget) return true;
+  if (realTarget === '/') return true;
+  if (process.platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(realTarget)) {
+    const norm = realTarget.replace(/\//g, '\\').toLowerCase();
+    if (/^c:\\*$/.test(norm)) return true;
+    const winBlocked = [
+      'c:\\windows',
+      'c:\\program files',
+      'c:\\program files (x86)',
+      'c:\\programdata',
+      'c:\\recovery',
+      'c:\\$recycle.bin',
+      'c:\\system volume information',
+    ];
+    return winBlocked.some((prefix) => norm === prefix || norm.startsWith(`${prefix}\\`));
+  }
+  if (!isLocalAndroid && realTarget !== homeReal && (realTarget === '/root' || realTarget.startsWith('/root/'))) {
+    return true;
+  }
+  return POSIX_BLOCKED_SYSTEM_PREFIXES.some((prefix) => realTarget === prefix || realTarget.startsWith(`${prefix}/`));
+}
+
 function normalizeExplicitWorkspace(w) {
   if (!w || typeof w !== 'object') return null;
   const id = String(w.workspaceId ?? w.id ?? '');
@@ -805,11 +866,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'files' });
 
-  async function assertAllowedBrowsePath(targetPath, peer) {
-    const realTarget = safeRealpath(targetPath || homedir());
-    if (!realTarget) {
-      throw new GbridgeError(400, 'gbridge/validation_error', 'directory path could not be resolved');
-    }
+  async function collectAllowedBrowseRoots(peer) {
     const allowedRoots = [];
     const homeReal = safeRealpath(homedir());
     if (homeReal) allowedRoots.push(homeReal);
@@ -820,33 +877,81 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           if (r) allowedRoots.push(r);
         }
       }
+    } else if (process.platform === 'darwin') {
+      if (existsSync('/Volumes')) {
+        const r = safeRealpath('/Volumes');
+        if (r) allowedRoots.push(r);
+      }
+    } else if (process.platform === 'linux') {
+      for (const mountRoot of ['/mnt', '/media', '/run/media']) {
+        if (existsSync(mountRoot)) {
+          const r = safeRealpath(mountRoot);
+          if (r) allowedRoots.push(r);
+        }
+      }
     }
     const snap = await readWorkspaceRegistrySnapshot(ctx, gateway, peer).catch(() => ({ workspaces: [] }));
     for (const w of snap.workspaces) {
       const wReal = safeRealpath(w.path);
       if (wReal) allowedRoots.push(wReal);
     }
-    const isAllowed = allowedRoots.some((root) => realTarget === root || realTarget.startsWith(root + sep));
-    if (!isAllowed) {
+    return { allowedRoots, homeReal };
+  }
+
+  function isBrowseTargetPermitted(realTarget, allowedRoots, homeReal) {
+    if (!realTarget) return false;
+    // Explicit user home or registered workspace roots always take precedence (e.g. macOS tmpdir under /private/var/folders in tests).
+    if (allowedRoots.some((root) => isWithinRoot(realTarget, root))) {
+      // Guard against macOS `/Volumes/Macintosh HD` symlink resolving to `/` or system directories!
+      if (realTarget === '/') return false;
+      if (
+        !isWithinRoot(realTarget, homeReal) &&
+        POSIX_BLOCKED_SYSTEM_PREFIXES.some((prefix) =>
+          !allowedRoots.some((r) => r !== '/Volumes' && isWithinRoot(prefix, r) || isWithinRoot(r, prefix)) &&
+          (realTarget === prefix || realTarget.startsWith(`${prefix}/`)),
+        )
+      ) {
+        return false;
+      }
+      return true;
+    }
+    if (process.platform === 'win32' && /^[a-zA-Z]:[\\/]/.test(realTarget)) {
+      return !isBlockedSystemBrowsePath(realTarget, homeReal, isLocalAndroid);
+    }
+    return false;
+  }
+
+  async function assertAllowedBrowsePath(targetPath, peer) {
+    const realTarget = safeRealpath(targetPath || homedir());
+    if (!realTarget) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'directory path could not be resolved');
+    }
+    const { allowedRoots, homeReal } = await collectAllowedBrowseRoots(peer);
+    if (!isBrowseTargetPermitted(realTarget, allowedRoots, homeReal)) {
       throw new GbridgeError(403, 'gbridge/path_outside_workspace', 'requested directory is outside allowed roots');
     }
-    return realTarget;
+    return { realTarget, allowedRoots, homeReal };
   }
 
   router.get('/fs/browse', async (_req, res, { searchParams, peer }) => {
     const rawPath = searchParams.get('path') || undefined;
     const expandedPath = rawPath ? expandHomePath(rawPath) : homedir();
-    const safePath = await assertAllowedBrowsePath(expandedPath, peer);
+    const { realTarget: safePath, allowedRoots, homeReal } = await assertAllowedBrowsePath(expandedPath, peer);
+    const filterParent = (candidateParent, curDir) => {
+      if (!candidateParent || candidateParent === curDir) return null;
+      const parentReal = safeRealpath(candidateParent);
+      return isBrowseTargetPermitted(parentReal, allowedRoots, homeReal) ? candidateParent : null;
+    };
     if (gateway.has('directoryPicker/list')) {
       try {
         const resData = await gateway.call('directoryPicker/list', { path: safePath }, { peer });
         if (Array.isArray(resData)) {
           const curDir = safePath;
-          const parent = dirname(curDir);
+          const parent = filterParent(dirname(curDir), curDir);
           sendJson(res, 200, {
             v: 1,
             path: curDir,
-            parent: parent === curDir ? null : parent,
+            parent,
             home: homedir(),
             entries: resData,
           });
@@ -854,7 +959,8 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         }
         if (resData && typeof resData === 'object') {
           const curDir = String(resData.path || safePath);
-          const parent = resData.parent !== undefined ? resData.parent : (dirname(curDir) === curDir ? null : dirname(curDir));
+          const rawParent = resData.parent !== undefined ? resData.parent : dirname(curDir);
+          const parent = filterParent(rawParent, curDir);
           const list = Array.isArray(resData.entries)
             ? resData.entries
             : (Array.isArray(resData.items) ? resData.items : []);
@@ -873,13 +979,15 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         }
       }
     }
-    sendJson(res, 200, { v: 1, ...(await fallbackBrowseDir(safePath)) });
+    const fallback = await fallbackBrowseDir(safePath);
+    fallback.parent = filterParent(fallback.parent, fallback.path);
+    sendJson(res, 200, { v: 1, ...fallback });
   }, { domain: 'files' });
 
   router.post('/fs/mkdir', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
     const basePath = expandHomePath(String(body.path || homedir()));
-    const safeBasePath = await assertAllowedBrowsePath(basePath, peer);
+    const { realTarget: safeBasePath } = await assertAllowedBrowsePath(basePath, peer);
     const childName = typeof body.name === 'string' ? body.name.trim() : '';
     if (childName && (childName.includes('/') || childName.includes('\\') || childName === '..' || childName === '.')) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'directory name cannot contain path separators or traversal segments');
@@ -914,8 +1022,11 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       }
     }
     let sid = querySessionId || null;
-    const requestedPath = idParam.startsWith('/') || idParam.startsWith('~') ? expandHomePath(idParam) : null;
+    const requestedPath = isFilesystemPath(idParam) ? expandHomePath(idParam) : null;
     const requestedReal = requestedPath ? safeRealpath(requestedPath) : null;
+    if (requestedReal && isBareFilesystemRoot(requestedReal)) {
+      return { sid: null, dirPath: null };
+    }
     let dirPath = null;
     const snap = await readWorkspaceRegistrySnapshot(ctx, gateway, peer).catch(() => ({ workspaces: [] }));
     // Prioritize explicit workspace ID or explicit filesystem path over ambient querySessionId
@@ -935,13 +1046,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         sid = wsSessions.includes(idParam) ? idParam : wsSessions[wsSessions.length - 1];
       }
     } else if (requestedReal) {
-      // Security confinement: only permit explicit path-based scope if inside a registered workspace or user's $HOME (never `/` root!).
+      // Security confinement: only permit explicit path-based scope if inside a registered workspace or user's $HOME (never `/` or `C:\` root!).
       const homeReal = safeRealpath(homedir());
       const insideRegistered = snap.workspaces.some((w) => {
         const wReal = safeRealpath(w.path);
-        return wReal && (requestedReal === wReal || requestedReal.startsWith(wReal + sep));
+        return wReal && isWithinRoot(requestedReal, wReal);
       });
-      const insideHome = homeReal && (requestedReal === homeReal || requestedReal.startsWith(homeReal + sep));
+      const insideHome = homeReal && isWithinRoot(requestedReal, homeReal);
       if (insideRegistered || insideHome) {
         dirPath = requestedReal;
       }
@@ -953,8 +1064,8 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const rawRel = searchParams.get('path');
     const relPath = rawRel && rawRel.trim() ? rawRel.trim() : '.';
     const { sid, dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
-    // DSH 0.2.2-rc.5 `workspaceFileScopeId` ONLY resolves a SessionId (never `ws-...` WorkspaceId).
-    const scopeId = sid || (!params.id.startsWith('/') && !params.id.startsWith('ws-') ? params.id : null);
+    // DSH 0.2.2-rc.5 `workspaceFileScopeId` ONLY resolves a SessionId (never `ws-...` WorkspaceId or filesystem path).
+    const scopeId = sid || (!isFilesystemPath(params.id) && !params.id.startsWith('ws-') ? params.id : null);
     if (scopeId && gateway.has('workspaceFiles/list')) {
       try {
         const entries = await gateway.call('workspaceFiles/list', {
@@ -985,7 +1096,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const offset = parseIntClamped(searchParams.get('offset') ?? 1, 1, 1, 1000000);
     const limit = parseIntClamped(searchParams.get('limit') ?? 400, 400, 1, 5000);
     const { sid, dirPath } = await resolveWorkspaceScope(params.id, searchParams.get('sessionId'), peer);
-    const scopeId = sid || (!params.id.startsWith('/') && !params.id.startsWith('ws-') ? params.id : null);
+    const scopeId = sid || (!isFilesystemPath(params.id) && !params.id.startsWith('ws-') ? params.id : null);
     const ep = binary && gateway.has('workspaceFiles/readBytes') ? 'workspaceFiles/readBytes' : 'workspaceFiles/read';
     if (scopeId && gateway.has(ep)) {
       try {
@@ -1923,15 +2034,48 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       }
     }
     if (!readProc && process.platform === 'darwin') {
+      let stdout = '';
+      for (const lsofBin of ['lsof', '/usr/sbin/lsof']) {
+        try {
+          const res = await execFileAsync(lsofBin, ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn'], {
+            encoding: 'utf8',
+            timeout: 1800,
+            maxBuffer: 2 * 1024 * 1024,
+          });
+          stdout = String(res.stdout || '');
+          break;
+        } catch (_lsofErr) {
+          // Try next candidate path (/usr/sbin/lsof when Electron GUI PATH omits /usr/sbin).
+        }
+      }
+      for (const line of stdout.split('\n')) {
+        if (!line.startsWith('n')) continue;
+        const m = /:(\d+)$/.exec(line.trim());
+        if (!m) continue;
+        const port = Number(m[1]);
+        if (skipPort(port)) continue;
+        if (!found.has(port)) {
+          found.set(port, {
+            port,
+            address: '127.0.0.1',
+            frameworkHint: hintForDevPort(port),
+          });
+        }
+      }
+    } else if (!readProc && process.platform === 'win32') {
       try {
-        const { stdout } = await execFileAsync('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn'], {
+        const { stdout } = await execFileAsync('netstat', ['-ano', '-p', 'TCP'], {
           encoding: 'utf8',
-          timeout: 1800,
+          timeout: 2200,
           maxBuffer: 2 * 1024 * 1024,
         });
-        for (const line of String(stdout || '').split('\n')) {
-          if (!line.startsWith('n')) continue;
-          const m = /:(\d+)$/.exec(line.trim());
+        for (const line of String(stdout || '').split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed.toUpperCase().startsWith('TCP')) continue;
+          const cols = trimmed.split(/\s+/);
+          if (cols.length < 4 || cols[3].toUpperCase() !== 'LISTENING') continue;
+          const localAddr = cols[1];
+          const m = /:(\d+)$/.exec(localAddr);
           if (!m) continue;
           const port = Number(m[1]);
           if (skipPort(port)) continue;
@@ -1943,8 +2087,8 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
             });
           }
         }
-      } catch (_lsofErr) {
-        // Non-fatal: lsof may be absent or fail without open TCP listeners.
+      } catch (_winNetstatErr) {
+        // Non-fatal: netstat may be unavailable in constrained environments.
       }
     }
     // Prioritize well-known frontend dev ports first, then ascending port number
@@ -1978,14 +2122,24 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if ((Number.isInteger(Number(lanPort)) && port === Number(lanPort)) || (ownWebPort > 0 && port === ownWebPort)) {
       throw new GbridgeError(403, 'gbridge/preview_self_forbidden', 'cannot proxy preview requests back into the DSH/gbridge server port');
     }
-    const rawPathname = String(req.url || '').split('?')[0];
+    const rawUrlStr = String(req.url || '');
+    const qIdx = rawUrlStr.indexOf('?');
+    const rawPathname = qIdx >= 0 ? rawUrlStr.slice(0, qIdx) : rawUrlStr;
+    const rawQueryPart = qIdx >= 0 ? rawUrlStr.slice(qIdx + 1) : '';
     const hadTrailingSlash = rawPathname.length > 1 && rawPathname.endsWith('/');
     const restPath = params.rest
       ? `/${params.rest}${hadTrailingSlash && !params.rest.endsWith('/') ? '/' : ''}`
       : '/';
-    const fwdParams = new URLSearchParams(searchParams);
-    fwdParams.delete('__gb_token');
-    const qs = fwdParams.toString();
+    const qs = rawQueryPart
+      ? rawQueryPart
+          .split('&')
+          .filter((part) => part && part !== '__gb_token' && !part.startsWith('__gb_token='))
+          .join('&')
+      : (() => {
+          const fwdParams = new URLSearchParams(searchParams);
+          fwdParams.delete('__gb_token');
+          return fwdParams.toString();
+        })();
     const targetPath = `${restPath}${qs ? `?${qs}` : ''}`;
 
     const method = (req.method || 'GET').toUpperCase();
@@ -2184,8 +2338,19 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         logSuppressed(ctx?.logger, 'workspace', err, { level: 'debug', detail: 'terminal/shells RPC failed, falling back to local shell probe' });
       }
     }
-    const candidates = [process.env.SHELL, '/bin/zsh', '/bin/bash', '/bin/sh'].filter(Boolean);
-    const unique = [...new Set(candidates)].filter((p) => existsSync(p));
+    const candidates = process.platform === 'win32'
+      ? [
+          process.env.SHELL,
+          'pwsh.exe',
+          'powershell.exe',
+          process.env.COMSPEC,
+          'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+          'C:\\Windows\\System32\\cmd.exe',
+        ].filter(Boolean)
+      : [process.env.SHELL, '/bin/zsh', '/bin/bash', '/bin/sh'].filter(Boolean);
+    const unique = [...new Set(candidates)].filter((p) =>
+      process.platform === 'win32' ? (!isFilesystemPath(p) || existsSync(p)) : existsSync(p),
+    );
     const fallbackShells = unique.map((p, idx) => ({
       path: p,
       name: basename(p),
@@ -2197,6 +2362,23 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
   router.post('/terminals', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
     let agentId = body.agentId ?? body.sessionId;
+    if (!agentId && typeof body.cwd === 'string' && body.cwd.trim() && gateway.has('session/list')) {
+      const targetReal = safeRealpath(body.cwd.trim());
+      if (targetReal) {
+        const raw = await gateway.call('session/list', {}, { peer }).catch(() => null);
+        const list = Array.isArray(raw)
+          ? raw
+          : (Array.isArray(raw?.items) ? raw.items : (Array.isArray(raw?.sessions) ? raw.sessions : []));
+        const visible = ephemeralSessions ? ephemeralSessions.filterRawSessions(list) : list;
+        const matchedSession = visible.find((s) => {
+          const sCwd = s?.cwd ?? s?.projections?.values?.workingDirectory ?? s?.projections?.workingDirectory;
+          return typeof sCwd === 'string' && safeRealpath(sCwd) === targetReal;
+        });
+        if (matchedSession) {
+          agentId = matchedSession.sessionId ?? matchedSession.id;
+        }
+      }
+    }
     if (!agentId) {
       const recent = await listRecentSessionIds(gateway, peer, 1, ephemeralSessions);
       agentId = recent[0];

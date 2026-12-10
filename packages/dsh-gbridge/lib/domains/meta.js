@@ -13,6 +13,13 @@ let cachedDiscoveredDshVersion = null;
 let dshVersionLookupDone = false;
 
 export function detectDshVersion(ctx) {
+  const KNOWN_DSH_PKGS = new Set([
+    '@deepseek-ai/dsh',
+    'dsh',
+    '@deepseek-ai/dsh-desktop-host',
+    '@deepseek-ai/dsh-web',
+    '@deepseek-ai/dsh-api-remotes',
+  ]);
   try {
     const envVer = process.env.DSH_VERSION?.trim();
     if (envVer) return envVer;
@@ -20,13 +27,23 @@ export function detectDshVersion(ctx) {
     if (!dshVersionLookupDone) {
       dshVersionLookupDone = true;
       if (process.argv[1]) {
-        const realEntry = realpathSync(process.argv[1]);
-        for (const rel of ['../package.json', '../../package.json']) {
+        let baseDir = dirname(process.argv[1]);
+        try {
+          baseDir = dirname(realpathSync(process.argv[1]));
+        } catch {
+          // Electron app.asar virtual paths may throw on realpathSync; keep lexical dirname.
+        }
+        for (const rel of ['../package.json', '../../package.json', '../../../package.json', '../../../../package.json']) {
           try {
-            const pkg = JSON.parse(readFileSync(resolve(dirname(realEntry), rel), 'utf8'));
-            if (pkg?.name === '@deepseek-ai/dsh' && typeof pkg?.version === 'string') {
-              cachedDiscoveredDshVersion = pkg.version;
-              return pkg.version;
+            const pkg = JSON.parse(readFileSync(resolve(baseDir, rel), 'utf8'));
+            if (KNOWN_DSH_PKGS.has(pkg?.name) && typeof pkg?.version === 'string' && pkg.version.trim()) {
+              cachedDiscoveredDshVersion = pkg.version.trim();
+              return cachedDiscoveredDshVersion;
+            }
+            const depVer = pkg?.dependencies?.['@deepseek-ai/dsh'];
+            if (typeof depVer === 'string' && /^\d+\.\d+\.\d+/.test(depVer.trim())) {
+              cachedDiscoveredDshVersion = depVer.trim();
+              return cachedDiscoveredDshVersion;
             }
           } catch (_missingPkg) {
             // Candidate relative package.json path not present in this layout.
@@ -37,7 +54,7 @@ export function detectDshVersion(ctx) {
     const loader = ctx?.get?.('loader');
     for (const entry of loader?.entries?.() ?? []) {
       const pkg = entry?.options?.name;
-      if (pkg === '@deepseek-ai/dsh' && entry?.version) {
+      if (KNOWN_DSH_PKGS.has(pkg) && entry?.version) {
         const ver = String(entry.version);
         cachedDiscoveredDshVersion = ver;
         return ver;
@@ -47,6 +64,74 @@ export function detectDshVersion(ctx) {
     logSuppressed(ctx?.logger, 'meta', err, { level: 'debug', detail: 'detectDshVersion failed' });
   }
   return 'unknown';
+}
+
+export function resolveLocalWebServerInfo(ctx) {
+  const ws = ctx?.get?.('webServer') ?? ctx?.webServer ?? null;
+  if (!ws) {
+    return { available: false, host: '127.0.0.1', port: null, origin: null, canProxyOnLan: false };
+  }
+  let host = typeof ws.host === 'string' && ws.host.trim() ? ws.host.trim() : null;
+  let port = Number(ws.port || 0) || null;
+  if (typeof ws.getOrigin === 'function') {
+    try {
+      const orig = String(ws.getOrigin() || '').trim();
+      if (orig) {
+        const u = new URL(orig);
+        if (!host && u.hostname) host = u.hostname;
+        if (!port && u.port) port = Number(u.port);
+      }
+    } catch {
+      // Fall through to address probes.
+    }
+  }
+  if ((!host || !port) && typeof ws.url === 'string' && ws.url.trim()) {
+    try {
+      const u = new URL(ws.url.trim());
+      if (!host && u.hostname) host = u.hostname;
+      if (!port && u.port) port = Number(u.port);
+    } catch {
+      // Fall through to address probes.
+    }
+  }
+  for (const addrFn of [
+    typeof ws.address === 'function' ? () => ws.address() : null,
+    typeof ws.server?.address === 'function' ? () => ws.server.address() : null,
+    typeof ws.httpServer?.address === 'function' ? () => ws.httpServer.address() : null,
+  ]) {
+    if ((host && port) || !addrFn) continue;
+    try {
+      const addr = addrFn();
+      if (addr && typeof addr === 'object') {
+        if (!host && addr.address) host = String(addr.address);
+        if (!port && addr.port) port = Number(addr.port) || null;
+      }
+    } catch {
+      // Ignore probe error.
+    }
+  }
+  const cleanHost = !host || host === '0.0.0.0' || host === '::' || host === '::ffff:0.0.0.0'
+    ? '127.0.0.1'
+    : (host.includes(':') && !host.startsWith('[') ? `[${host}]` : host);
+  const origin = port ? `http://${cleanHost}:${port}` : null;
+  const conn = ctx?.get?.('connection') ?? ctx?.connection;
+  const hasFrontend = ctx?.get?.('clientModules') !== undefined || typeof conn?.authenticatedUrl === 'function';
+  return {
+    available: true,
+    host: cleanHost,
+    rawHost: host || '127.0.0.1',
+    port,
+    origin,
+    canProxyOnLan: Boolean(port && hasFrontend),
+  };
+}
+
+function detectHostTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+  } catch {
+    return null;
+  }
 }
 
 export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneState, isLocalAndroid, mode } = {}) {
@@ -109,9 +194,12 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
     ['speech', has('speech/catalog') || has('speech/transcribe')],
   ]);
 
+  const wsInfo = resolveLocalWebServerInfo(ctx);
+  const hostTz = detectHostTimeZone();
   return {
     v: 1,
     bridgeVersion,
+    bridgeMode: mode || 'webServer',
     dshVersion: detectDshVersion(ctx),
     bootId,
     host: {
@@ -120,6 +208,7 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
       arch: arch(),
       isLocalAndroid: Boolean(isLocalAndroid),
       homeDir: homedir(),
+      ...(hostTz ? { timeZone: hostTz } : {}),
     },
     transport: {
       wsPath: '/gbridge/v1/stream',
@@ -138,7 +227,7 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
       experimental: { ok: experimentalFeatures.length > 0, features: experimentalFeatures },
       sdui: { ok: true, version: 1 },
       webTicket: {
-        ok: mode !== 'lan' && ctx?.get?.('webServer') !== undefined,
+        ok: mode === 'lan' ? wsInfo.canProxyOnLan : wsInfo.available,
         clientModulesMounted: ctx?.get?.('clientModules') !== undefined,
       },
       phoneTools: { ok: Boolean(phoneState?.active), reason: phoneState?.reason ?? 'disabled' },
@@ -240,21 +329,26 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
     //   `modelsDeferred: true` and publishing `models.changed` on completion.
     const rawBudget = Number(process.env.GBRIDGE_BOOTSTRAP_MODELS_BUDGET_MS);
     const hasExplicitBudget = Number.isFinite(rawBudget) && rawBudget >= 20;
-    const defaultBudgetMs = hasExplicitBudget ? Math.min(rawBudget, 5000) : 180;
+    const defaultBudgetMs = hasExplicitBudget
+      ? Math.min(rawBudget, 5000)
+      : (isLocalAndroid ? 180 : 650);
     const MODELS_TIMEOUT = Symbol('models_timeout');
     const cachedModels = readCachedModelsPayload({ gateway, ctx, isLocalAndroid });
+    // CRITICAL: Only treat a cached payload as populated when `catalog.groups` (or `catalog.models`)
+    // actually contains at least 1 real model! `cachedModels.providers` can be non-empty (`deepseek-official`,
+    // `deepseek-account`) even when `catalog.groups` is empty `[]`; treating that as populated collapsed
+    // `modelsBudgetMs` to 20ms and returned `modelsOk: true` with 0 models!
     const hasPopulatedCache = Boolean(
       cachedModels?.catalog &&
       typeof cachedModels.catalog === 'object' &&
       (
-        (Array.isArray(cachedModels.catalog.groups) && cachedModels.catalog.groups.length > 0) ||
-        (Array.isArray(cachedModels.catalog.models) && cachedModels.catalog.models.length > 0) ||
-        (Array.isArray(cachedModels.catalog.providers) && cachedModels.catalog.providers.length > 0) ||
-        (Array.isArray(cachedModels.providers) && cachedModels.providers.length > 0)
+        (Array.isArray(cachedModels.catalog.groups) &&
+          cachedModels.catalog.groups.some((g) => Array.isArray(g?.models) && g.models.length > 0)) ||
+        (Array.isArray(cachedModels.catalog.models) && cachedModels.catalog.models.length > 0)
       ),
     );
     const modelsBudgetMs = hasPopulatedCache
-      ? (hasExplicitBudget ? Math.min(defaultBudgetMs, 40) : 20)
+      ? (hasExplicitBudget ? Math.min(defaultBudgetMs, 80) : 40)
       : defaultBudgetMs;
     const modelsPayloadFingerprint = (payload) => {
       if (!payload || typeof payload !== 'object') return '';
@@ -302,7 +396,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
         .catch((err) => {
           logSuppressed(ctx?.logger, 'meta', err, { level: 'debug', detail: 'background bootstrap models warmup failed' });
         });
-      return cachedModels ?? null;
+      return hasPopulatedCache ? cachedModels : null;
     };
 
     const [sessionsRes, wsSnapRes, modelsRes, accountRes] = await Promise.allSettled([
@@ -421,9 +515,12 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
   });
 
   // Official WebUI Escape Hatch ticket
-  router.post('/web-ticket', async (req, res, { mode } = {}) => {
+  router.post('/web-ticket', async (req, res, { mode, lanPort, bearerToken } = {}) => {
+    const wsInfo = resolveLocalWebServerInfo(ctx);
     if (mode === 'lan') {
-      throw new GbridgeError(501, 'gbridge/web_unavailable_on_lan_bridge', 'Desktop LAN Bridge (:3081) is an API-only bridge; launch `dsh web` for Official WebUI');
+      if (!wsInfo.canProxyOnLan || !bearerToken) {
+        throw new GbridgeError(501, 'gbridge/web_unavailable_on_lan_bridge', 'Desktop LAN Bridge (:3081) is an API-only bridge; launch `dsh web` for Official WebUI');
+      }
     }
     const body = await readJsonBody(req);
     const webServer = ctx?.get?.('webServer');
@@ -500,8 +597,12 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
       }
     }
     if (!baseUrl) {
-      if (typeof webServer.getOrigin === 'function') {
+      if (mode === 'lan') {
+        baseUrl = `http://127.0.0.1:${lanPort || 3081}`;
+      } else if (typeof webServer.getOrigin === 'function') {
         baseUrl = webServer.getOrigin();
+      } else if (wsInfo.origin) {
+        baseUrl = wsInfo.origin;
       } else {
         const rawHost = webServer.host || '127.0.0.1';
         const normalizedHost = rawHost === '0.0.0.0' || rawHost === '::'
@@ -510,9 +611,11 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
         baseUrl = `http://${normalizedHost}:${webServer.port}`;
       }
     }
-    let authenticatedUrl = typeof connection?.authenticatedUrl === 'function'
-      ? connection.authenticatedUrl(baseUrl)
-      : baseUrl;
+    let authenticatedUrl = mode === 'lan'
+      ? `${baseUrl}/?token=${encodeURIComponent(bearerToken)}`
+      : (typeof connection?.authenticatedUrl === 'function'
+          ? connection.authenticatedUrl(baseUrl)
+          : baseUrl);
     const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null;
     const rawNavKind = typeof body.navKind === 'string'
       ? body.navKind.trim()

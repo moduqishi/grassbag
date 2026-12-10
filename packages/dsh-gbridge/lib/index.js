@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { homedir, hostname, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -27,7 +28,8 @@ import { buildQrPathData, encodeQrMatrix } from './qr-svg.js';
 import { detectDshVersion, registerMetaDomain } from './domains/meta.js';
 import {
   registerChatAndInteractionsDomain,
-  repairAllBrokenAttachmentSymlinks,
+  repairAllBrokenAttachmentSymlinksAsync,
+  repairBrokenAttachmentSymlinksForDigestAsync,
 } from './domains/chat.js';
 import { registerWorkspaceDomain } from './domains/workspace.js';
 import { registerSystemDomain } from './domains/system.js';
@@ -67,12 +69,26 @@ function loadMdnsModule() {
   return mdnsModulePromise;
 }
 
+let modelsDevModulePromise = null;
+function loadModelsDevModule() {
+  if (!modelsDevModulePromise) {
+    modelsDevModulePromise = import('./models-dev.js').catch((err) => {
+      modelsDevModulePromise = null;
+      throw err;
+    });
+  }
+  return modelsDevModulePromise;
+}
+
+const DISCOVER_WRAPPED_SYM = Symbol.for('grassbag.gbridge.llmDiscoverWrapped');
+
 export const name = 'gbridge';
 export const PREFIX = '/gbridge/v1';
 export const STREAM_PATH = `${PREFIX}/stream`;
 export const UI_PATH = '/gbridge/ui';
 export const PAIRING_API_PATH = '/api/gbridge/pairing';
 export const PRESETS_API_PATH = '/api/gbridge/presets';
+export const MODELS_DEV_API_PATH = '/api/gbridge/models-dev';
 
 const PKG_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
@@ -156,7 +172,9 @@ function resolveOrCreateLanToken(explicitToken) {
     }
     mkdirSync(dshHome, { recursive: true, mode: 0o700 });
     const fresh = randomBytes(18).toString('base64url');
-    writeFileSync(tokenFile, `${fresh}\n`, { mode: 0o600 });
+    const tmp = `${tokenFile}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
+    writeFileSync(tmp, `${fresh}\n`, { mode: 0o600 });
+    renameSync(tmp, tokenFile);
     return fresh;
   } catch {
     return randomBytes(18).toString('base64url');
@@ -166,19 +184,34 @@ function resolveOrCreateLanToken(explicitToken) {
 function persistRotatedLanToken() {
   const fresh = randomBytes(18).toString('base64url');
   const { dshHome, tokenFile } = getLanTokenFilePath();
+  let tmp = '';
   try {
     mkdirSync(dshHome, { recursive: true, mode: 0o700 });
-    writeFileSync(tokenFile, `${fresh}\n`, { mode: 0o600 });
+    tmp = `${tokenFile}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
+    writeFileSync(tmp, `${fresh}\n`, { mode: 0o600 });
+    renameSync(tmp, tokenFile);
   } catch (err) {
+    if (tmp) {
+      try { unlinkSync(tmp); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
+    }
     logSuppressed(console, 'lan-auth', err, { detail: 'failed to persist rotated LAN token' });
   }
   return fresh;
 }
 
+const IFACE_CACHE_TTL_MS = 4000;
+let cachedReachableIfaces = null;
+let cachedReachableIfacesAt = 0;
+
 /**
  * Enumerate reachable LAN & Tailscale IPv4 addresses sorted by recommendation priority.
+ * Cached briefly (`4s`) so periodic pairing status polls never hammer `os.networkInterfaces()`.
  */
-export function listReachableNetworkInterfaces() {
+export function listReachableNetworkInterfaces({ refresh = false } = {}) {
+  const now = Date.now();
+  if (!refresh && cachedReachableIfaces && now - cachedReachableIfacesAt <= IFACE_CACHE_TTL_MS) {
+    return cachedReachableIfaces;
+  }
   const lan = [];
   const tailscale = [];
   const other = [];
@@ -209,7 +242,10 @@ export function listReachableNetworkInterfaces() {
     logSuppressed(console, 'network', err, { detail: 'networkInterfaces() enumeration failed' });
   }
   const combined = [...lan, ...tailscale, ...other];
-  return combined.map((item, idx) => ({ ...item, recommended: idx === 0 }));
+  const result = combined.map((item, idx) => ({ ...item, recommended: idx === 0 }));
+  cachedReachableIfaces = result;
+  cachedReachableIfacesAt = now;
+  return result;
 }
 
 function inspectWebServerBinding(ctx) {
@@ -528,6 +564,7 @@ export function startLanBridgeListener(core, {
               res.end(renderPairingDashboardHtml(entry.getPairingSnapshot(), {
                 apiPath: `${PREFIX}/pairing`,
                 presetsApiPath: `${PREFIX}/presets`,
+                modelsApiPath: `${PREFIX}/models/autocomplete`,
               }));
             })
             .catch((err) => {
@@ -778,6 +815,13 @@ export function createGbridgeCore(ctx, options = {}) {
       phoneState.notifyJobState(jobId, status);
     });
   }
+  if (typeof phoneState.notifyTurnEnd === 'function') {
+    ephemeralSessions.addSessionCleanupHook(async (targetSids) => {
+      for (const sid of targetSids) {
+        phoneState.notifyTurnEnd(sid, 'stopped');
+      }
+    });
+  }
 
   // Live pairing controller wired by `apply(ctx)` (and safely usable standalone in tests).
   let pairingController = options.pairingController ?? null;
@@ -991,6 +1035,10 @@ function scheduleUdsTeardown(socketPath, expectedGen) {
   if (!entry || entry.gen !== expectedGen) return;
   const closeNow = () => {
     entry.closeTimer = null;
+    if (entry.readyPoller) {
+      clearInterval(entry.readyPoller);
+      entry.readyPoller = null;
+    }
     if (entry.retryTimer) {
       clearTimeout(entry.retryTimer);
       entry.retryTimer = null;
@@ -1044,6 +1092,10 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
       clearTimeout(existing.closeTimer);
       existing.closeTimer = null;
     }
+    if (existing.readyPoller) {
+      clearInterval(existing.readyPoller);
+      existing.readyPoller = null;
+    }
     if (existing.retryTimer) {
       clearTimeout(existing.retryTimer);
       existing.retryTimer = null;
@@ -1061,6 +1113,7 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
     server: null,
     closeTimer: null,
     retryTimer: null,
+    readyPoller: null,
   };
 
   try {
@@ -1154,7 +1207,12 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
       // `connection` owner Peer (`BrowserAuth.create()`) are both ready so `RuntimeController.kt`
       // never declares `DSH READY` before `assertPeerLive(peer)` can succeed!
       let endpointsReadyEmitted = false;
-      let readyPoller = null;
+      const clearReadyPoller = () => {
+        if (entry.readyPoller) {
+          clearInterval(entry.readyPoller);
+          entry.readyPoller = null;
+        }
+      };
       const checkAndEmitEndpointsReady = () => {
         if (endpointsReadyEmitted) return true;
         const gw = entry.core?.gateway;
@@ -1166,10 +1224,7 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
         const modelsOk = gw.has('session/modelCatalog');
         if (peerOk && chatOk && (modelsOk || (typeof gw.countEndpoints === 'function' ? gw.countEndpoints() : gw.listEndpoints().length) >= 20)) {
           endpointsReadyEmitted = true;
-          if (readyPoller) {
-            clearInterval(readyPoller);
-            readyPoller = null;
-          }
+          clearReadyPoller();
           entry.logger?.info?.('[gbridge] UDS endpoints ready');
           return true;
         }
@@ -1178,15 +1233,12 @@ function startUdsListener(core, socketPath, bearerToken, logger) {
       entry.checkEndpointsReady = checkAndEmitEndpointsReady;
       if (!checkAndEmitEndpointsReady()) {
         const startedAt = Date.now();
-        readyPoller = setInterval(() => {
+        entry.readyPoller = setInterval(() => {
           if (checkAndEmitEndpointsReady() || Date.now() - startedAt > 8000 || activeUdsListeners.get(socketPath) !== entry) {
-            if (readyPoller) {
-              clearInterval(readyPoller);
-              readyPoller = null;
-            }
+            clearReadyPoller();
           }
         }, 25);
-        readyPoller.unref?.();
+        entry.readyPoller.unref?.();
       }
     });
   } catch (err) {
@@ -1713,6 +1765,15 @@ export function apply(ctx, config = {}) {
       getPairingSnapshot: () => pairing.getSnapshot(),
       registerSurface: (surface) => core.sdui.register(surface),
       publishEvent: (channel, type, data) => core.hub.publish(channel, type, data),
+      lookupModelSpec: async (query, opts = {}) => {
+        const { ensureModelsDevCatalog, formatPublicSpec, lookupModelSpecFromCatalog } = await loadModelsDevModule();
+        const catalog = await ensureModelsDevCatalog({ logger });
+        return formatPublicSpec(lookupModelSpecFromCatalog(catalog, query, opts));
+      },
+      autoCompleteModels: async (models, opts = {}) => {
+        const { handleModelsDevMutation } = await loadModelsDevModule();
+        return handleModelsDevMutation({ action: 'enrich', models, ...opts }, { gateway: core.gateway, logger });
+      },
     });
   }
 
@@ -1730,23 +1791,40 @@ export function apply(ctx, config = {}) {
       if (legacyImageRepairTriggered) return;
       legacyImageRepairTriggered = true;
       const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+      let sweepTimer = null;
+      let deferredRepairTimer = null;
+      let attDisposed = false;
+      attCtx.effect?.(() => () => {
+        attDisposed = true;
+        if (sweepTimer) {
+          clearTimeout(sweepTimer);
+          sweepTimer = null;
+        }
+        if (deferredRepairTimer) {
+          clearTimeout(deferredRepairTimer);
+          deferredRepairTimer = null;
+        }
+      }, 'gbridge: attachments background repair');
       // Defer one-time legacy attachment symlink sweep off the startup critical path;
       // individual uploads still self-heal on demand in `POST /uploads` if needed.
       const attSweepMarker = join(dshHome, 'attachments', 'v1', '.symlinks-repaired-v1');
       if (!existsSync(attSweepMarker)) {
-        const sweepTimer = setTimeout(() => {
-          try {
-            const repaired = repairAllBrokenAttachmentSymlinks(dshHome, logger);
-            if (repaired > 0) {
-              logger?.info?.(`[gbridge] repaired ${repaired} legacy broken attachment symlink(s)`);
+        sweepTimer = setTimeout(() => {
+          sweepTimer = null;
+          if (attDisposed) return;
+          void (async () => {
+            try {
+              const repaired = await repairAllBrokenAttachmentSymlinksAsync(dshHome, logger);
+              if (repaired > 0) {
+                logger?.info?.(`[gbridge] repaired ${repaired} legacy broken attachment symlink(s)`);
+              }
+              if (!attDisposed && existsSync(dirname(attSweepMarker))) {
+                await writeFile(attSweepMarker, '1\n', 'utf8');
+              }
+            } catch (err) {
+              logger?.warn?.('[gbridge] attachment symlink repair failed:', err?.message || err);
             }
-            const markerDir = dirname(attSweepMarker);
-            if (existsSync(markerDir)) {
-              writeFileSync(attSweepMarker, '1\n', 'utf8');
-            }
-          } catch (err) {
-            logger?.warn?.('[gbridge] attachment symlink repair failed:', err?.message || err);
-          }
+          })();
         }, 4000);
         sweepTimer.unref?.();
       }
@@ -1755,9 +1833,8 @@ export function apply(ctx, config = {}) {
       if (process.env.GBRIDGE_FORCE_LEGACY_IMAGE_SCAN !== '1' && existsSync(legacyRepairMarker)) return;
       const attachments = attCtx.attachments ?? attCtx.get?.('attachments');
       let repairStarted = false;
-      let deferredRepairTimer = null;
       const startLegacyRepair = () => {
-        if (repairStarted) return;
+        if (repairStarted || attDisposed) return;
         repairStarted = true;
         if (deferredRepairTimer) {
           clearTimeout(deferredRepairTimer);
@@ -1765,8 +1842,14 @@ export function apply(ctx, config = {}) {
         }
         const repairPromise = import('./session-image-repair.js')
           .then(({ hasLegacyInlineImageRepairCompleted, repairLegacyInlineImageSessions }) => {
-            if (hasLegacyInlineImageRepairCompleted(dshHome)) return null;
-            return repairLegacyInlineImageSessions({ dshHome, attachments, logger });
+            if (attDisposed || hasLegacyInlineImageRepairCompleted(dshHome)) return null;
+            return repairLegacyInlineImageSessions({
+              dshHome,
+              attachments,
+              logger,
+              onAttachmentWriteFailed: (digest) =>
+                repairBrokenAttachmentSymlinksForDigestAsync(dshHome, digest, logger),
+            });
           })
           .catch((err) => {
             logger?.warn?.('[gbridge] legacy inline image session scan failed:', err?.message || err);
@@ -1796,6 +1879,46 @@ export function apply(ctx, config = {}) {
       if (core.gateway.resolvePeer()) {
         core.hub.startHostEventPump();
       }
+    });
+
+    // Automatically enrich `llm.discoverModels` across DSH Desktop, `dsh web` ("获取可用模型"), and RPC
+    // callers so bare `/v1/models` listings receive `name`, `contextWindow`, `maxTokens`, and vision
+    // `inputModalities` from `models.dev` without manual lookup!
+    ctx.inject(['llm'], (llmCtx) => {
+      const llmSvc = llmCtx.llm ?? llmCtx.get?.('llm');
+      if (!llmSvc || typeof llmSvc.discoverModels !== 'function' || llmSvc.discoverModels[DISCOVER_WRAPPED_SYM]) {
+        return;
+      }
+      llmCtx.effect(() => {
+        const origDiscover = llmSvc.discoverModels;
+        if (typeof origDiscover !== 'function' || origDiscover[DISCOVER_WRAPPED_SYM]) {
+          return () => {};
+        }
+        const wrappedDiscover = async function gbridgeEnrichedDiscoverModels(settingsNs, request, signal) {
+          const rawModels = await origDiscover.call(this, settingsNs, request, signal);
+          if (!Array.isArray(rawModels) || rawModels.length === 0) return rawModels;
+          try {
+            const { enrichDiscoveredModels } = await loadModelsDevModule();
+            return await enrichDiscoveredModels(rawModels, {
+              providerHint: typeof request?.provider === 'string' ? request.provider : '',
+              baseURL: typeof request?.baseURL === 'string'
+                ? request.baseURL
+                : (typeof request?.baseUrl === 'string' ? request.baseUrl : ''),
+              logger,
+            });
+          } catch (err) {
+            logSuppressed(logger, 'models-dev', err, { level: 'debug', detail: 'llm.discoverModels enrichment fallback' });
+            return rawModels;
+          }
+        };
+        Object.defineProperty(wrappedDiscover, DISCOVER_WRAPPED_SYM, { value: true });
+        llmSvc.discoverModels = wrappedDiscover;
+        return () => {
+          if (llmSvc.discoverModels === wrappedDiscover) {
+            llmSvc.discoverModels = origDiscover;
+          }
+        };
+      }, 'gbridge: llm.discoverModels models.dev enrichment');
     });
 
     // Register `/api/gbridge/pairing` on DSH's `connection.fetch` so BOTH Electron Desktop (IPC)
@@ -1928,6 +2051,55 @@ export function apply(ctx, config = {}) {
             }
           },
         }), 'gbridge: /api/gbridge/presets');
+
+        // Register `/api/gbridge/models-dev` on DSH's `connection.fetch` so BOTH Desktop Electron (IPC)
+        // and `dsh web` can search `models.dev`, enrich draft model rows, and one-click auto-complete
+        // configured provider models inside DSH's Models Settings page!
+        connCtx.effect(() => connCtx.connection.fetch.register({
+          path: MODELS_DEV_API_PATH,
+          methods: ['GET', 'POST'],
+          requestBody: 'buffered',
+          fetch: async (request) => {
+            try {
+              const reqUrl = new URL(request.url, 'http://gbridge.local');
+              const { handleModelsDevMutation, handleModelsDevQuery } = await loadModelsDevModule();
+              if (request.method === 'POST') {
+                const text = await request.text();
+                let body = {};
+                if (text) {
+                  try { body = JSON.parse(text); } catch {
+                    throw new GbridgeError(400, 'gbridge/invalid_json', 'invalid JSON payload');
+                  }
+                }
+                const result = await handleModelsDevMutation(body, {
+                  gateway: core.gateway,
+                  peer: null,
+                  logger,
+                });
+                return new Response(JSON.stringify(result), {
+                  status: 200,
+                  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+                });
+              }
+              const result = await handleModelsDevQuery(reqUrl.searchParams, {
+                gateway: core.gateway,
+                peer: null,
+                logger,
+              });
+              return new Response(JSON.stringify(result), {
+                status: 200,
+                headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+              });
+            } catch (err) {
+              const status = err instanceof GbridgeError ? err.status : 500;
+              const code = err instanceof GbridgeError ? err.code : 'gbridge/internal_error';
+              return new Response(JSON.stringify({ error: { code, message: err?.message || String(err) } }), {
+                status,
+                headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+              });
+            }
+          },
+        }), 'gbridge: /api/gbridge/models-dev');
       }
     });
 
@@ -1967,6 +2139,7 @@ export function apply(ctx, config = {}) {
               res.end(renderPairingDashboardHtml(pairing.getSnapshot(), {
                 apiPath: PAIRING_API_PATH,
                 presetsApiPath: PRESETS_API_PATH,
+                modelsApiPath: MODELS_DEV_API_PATH,
               }));
             })
             .catch((err) => {

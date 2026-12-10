@@ -112,6 +112,10 @@ export function findMalformedContentBlocks(blocks) {
  * Returns `{ ok: true, normalized }` or `{ ok: false, reason, detail, shape }`.
  */
 export function validateToolContentBlock(block) {
+  // Zero-allocation fast path for valid text blocks on hot `tool/result` paths
+  if (block && typeof block === 'object' && !Array.isArray(block) && block.type === 'text' && typeof block.text === 'string') {
+    return { ok: true, normalized: { type: 'text', text: block.text } };
+  }
   const shape = describeContentBlockShape(block);
   if (!block || typeof block !== 'object' || Array.isArray(block)) {
     return {
@@ -232,6 +236,15 @@ export function validateToolContentBlock(block) {
   }
 
   if (block.type === 'file') {
+    const forbidden = FORBIDDEN_INLINE_IMAGE_KEYS.filter((k) => block[k] !== undefined);
+    if (forbidden.length > 0) {
+      return {
+        ok: false,
+        reason: 'inline_provider_file_block_forbidden',
+        detail: `file block carries forbidden top-level inline keys [${forbidden.join(',')}]`,
+        shape,
+      };
+    }
     const att = block.attachment;
     if (!att || typeof att !== 'object' || Array.isArray(att) || typeof att.attachmentId !== 'string' || !att.attachmentId.trim()) {
       return {
@@ -241,11 +254,11 @@ export function validateToolContentBlock(block) {
         shape,
       };
     }
-    if (typeof att.name !== 'string' || !isNonNegativeFiniteNumber(att.bytes)) {
+    if (typeof att.name !== 'string' || !(Number.isSafeInteger(att.bytes) && att.bytes >= 0)) {
       return {
         ok: false,
         reason: 'invalid_file_attachment',
-        detail: `file attachment requires string "name" and numeric "bytes"`,
+        detail: `file attachment requires string "name" and non-negative integer "bytes"`,
         shape,
       };
     }

@@ -19,6 +19,8 @@ window.__ModuleLoader__.load({
     Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' });
 
     var React = require('react');
+    var ReactDOM = null;
+    try { ReactDOM = require('react-dom'); } catch (_) { ReactDOM = null; }
     var h = React.createElement;
     var useState = React.useState;
     var useEffect = React.useEffect;
@@ -28,6 +30,70 @@ window.__ModuleLoader__.load({
     var BUNDLE_NAME = 'dsh-gbridge';
     var PAIRING_ROUTE = 'api/gbridge/pairing';
     var PRESETS_ROUTE = 'api/gbridge/presets';
+    var MODELS_DEV_ROUTE = 'api/gbridge/models-dev';
+    var useRefSafe = function (initialValue) {
+      return typeof React.useRef === 'function' ? React.useRef(initialValue) : { current: initialValue };
+    };
+
+    var GBRIDGE_SCOPED_CSS = [
+      ':root {',
+      '  --gb-accent-ink: #0f766e;',
+      '  --gb-accent-fill: #0f766e;',
+      '  --gb-accent-fg: #ffffff;',
+      '  --gb-accent-soft: rgba(15, 118, 110, 0.11);',
+      '  --gb-accent-border: rgba(15, 118, 110, 0.26);',
+      '  --gb-error-ink: var(--dsw-alias-state-error-primary, #dc2626);',
+      '  --gb-error-soft: rgba(239, 68, 68, 0.10);',
+      '  --gb-warn-ink: var(--dsw-alias-state-warn-primary, #d97706);',
+      '  --gb-warn-soft: rgba(217, 119, 6, 0.12);',
+      '  --gb-ok-ink: var(--dsw-alias-state-success-primary, #16a34a);',
+      '  --gb-ok-soft: rgba(22, 163, 74, 0.13);',
+      '  --gb-info-ink: var(--dsw-alias-state-business-primary, #2563eb);',
+      '  --gb-info-soft: rgba(59, 130, 246, 0.13);',
+      '  --gb-well-bg: var(--dsw-alias-bg-module-platform, rgba(127, 127, 127, 0.06));',
+      '}',
+      'body[data-ds-dark-theme] {',
+      '  --gb-accent-ink: #2dd4bf;',
+      '  --gb-accent-fill: #0d9488;',
+      '  --gb-accent-fg: #ffffff;',
+      '  --gb-accent-soft: rgba(45, 212, 191, 0.15);',
+      '  --gb-accent-border: rgba(45, 212, 191, 0.32);',
+      '  --gb-error-ink: var(--dsw-alias-state-error-primary, #f87171);',
+      '  --gb-error-soft: rgba(248, 113, 113, 0.14);',
+      '  --gb-warn-ink: var(--dsw-alias-state-warn-primary, #fbbf24);',
+      '  --gb-warn-soft: rgba(251, 191, 36, 0.14);',
+      '  --gb-ok-ink: var(--dsw-alias-state-success-primary, #4ade80);',
+      '  --gb-ok-soft: rgba(74, 222, 128, 0.14);',
+      '  --gb-info-ink: var(--dsw-alias-state-business-primary, #7aaaff);',
+      '  --gb-info-soft: rgba(122, 170, 255, 0.15);',
+      '}',
+      '.gb-btn:disabled { opacity: 0.5 !important; cursor: not-allowed !important; }',
+      '.gb-input:focus-visible { border-color: var(--dsw-alias-state-business-primary, #4176e6) !important; outline: none; }',
+    ].join('\n');
+
+    function detectDshDarkTheme() {
+      try {
+        if (typeof document !== 'undefined' && document.body && typeof document.body.hasAttribute === 'function') {
+          if (document.body.hasAttribute('data-ds-dark-theme')) return true;
+          // When DSH body exists without `data-ds-dark-theme`, DSH is explicitly in Light theme!
+          if (document.documentElement && document.documentElement.querySelector('[data-dsh-root], #root, #app')) {
+            return false;
+          }
+        }
+        var explicitTheme = typeof document !== 'undefined' && document.documentElement
+          ? (document.documentElement.getAttribute('data-theme') || '').toLowerCase()
+          : '';
+        if (explicitTheme === 'dark') return true;
+        if (explicitTheme === 'light') return false;
+        return Boolean(
+          typeof window !== 'undefined' &&
+          window.matchMedia &&
+          window.matchMedia('(prefers-color-scheme: dark)').matches
+        );
+      } catch (_) {
+        return false;
+      }
+    }
 
     function isZhLocale() {
       try {
@@ -247,6 +313,9 @@ window.__ModuleLoader__.load({
         }, 2800);
       }, []);
 
+      var dataRef = useRefSafe(null);
+      dataRef.current = data;
+
       var reload = useCallback(async function (silent) {
         if (silent && (busyRef.current || (typeof document !== 'undefined' && document.hidden))) {
           return;
@@ -269,7 +338,7 @@ window.__ModuleLoader__.load({
           if (!mountedRef.current || seq !== reqSeqRef.current) return;
           setErrorMsg(err && err.message ? err.message : String(err));
         } finally {
-          if (!silent && mountedRef.current) {
+          if (!silent && mountedRef.current && seq === reqSeqRef.current) {
             busyRef.current = false;
             setBusy(false);
           }
@@ -279,11 +348,38 @@ window.__ModuleLoader__.load({
       useEffect(function () {
         mountedRef.current = true;
         reload(false);
-        // Poll every 3s while visible so the computer confirms "已连接到你的手机" promptly.
-        var timer = setInterval(function () { reload(true); }, 3000);
+        var pollTimer = null;
+        var scheduleNextPoll = function () {
+          if (!mountedRef.current) return;
+          var cur = dataRef.current;
+          var curShared = cur && cur.mode === 'shared-webserver';
+          var curLanOn = cur && cur.lan && cur.lan.enabled;
+          var curPs = cur && cur.pairingSession;
+          var delay = 3000;
+          if (cur && !curShared && !curLanOn) {
+            delay = 20000;
+          } else if (curPs && curPs.status === 'connected') {
+            delay = 10000;
+          }
+          pollTimer = setTimeout(function () {
+            Promise.resolve(reload(true)).then(scheduleNextPoll, scheduleNextPoll);
+          }, delay);
+        };
+        scheduleNextPoll();
+        var onVisChange = function () {
+          if (typeof document !== 'undefined' && !document.hidden) {
+            reload(true);
+          }
+        };
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisChange);
+        }
         return function () {
           mountedRef.current = false;
-          clearInterval(timer);
+          if (pollTimer) clearTimeout(pollTimer);
+          if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVisChange);
+          }
           if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
         };
       }, [reload]);
@@ -306,25 +402,16 @@ window.__ModuleLoader__.load({
           if (!mountedRef.current || seq !== reqSeqRef.current) return;
           notify((zh ? '操作失败：' : 'Failed: ') + (err && err.message ? err.message : String(err)));
         } finally {
-          if (mountedRef.current) {
+          if (mountedRef.current && seq === reqSeqRef.current) {
             busyRef.current = false;
             setBusy(false);
           }
         }
       };
 
-      var explicitTheme = typeof document !== 'undefined' && document.documentElement
-        ? (document.documentElement.getAttribute('data-theme') || '').toLowerCase()
-        : '';
-      var isDarkUi = typeof window !== 'undefined' && (
-        explicitTheme === 'dark' ||
-        (explicitTheme !== 'light' && (
-          (document.documentElement && document.documentElement.classList.contains('dark')) ||
-          (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
-        ))
-      );
-      var accentInk = isDarkUi ? '#2dd4bf' : '#0f766e';
-      var accentSoft = isDarkUi ? 'rgba(45,212,191,0.16)' : 'rgba(15,118,110,0.14)';
+      var isDarkUi = detectDshDarkTheme();
+      var accentInk = 'var(--gb-accent-ink, ' + (isDarkUi ? '#2dd4bf' : '#0f766e') + ')';
+      var accentSoft = 'var(--gb-accent-soft, ' + (isDarkUi ? 'rgba(45,212,191,0.16)' : 'rgba(15,118,110,0.14)') + ')';
 
       var endpoints = (data && Array.isArray(data.endpoints)) ? data.endpoints : [];
       var safeIdx = selectedIdx < endpoints.length ? selectedIdx : 0;
@@ -365,7 +452,7 @@ window.__ModuleLoader__.load({
       };
 
       // Live per-pairing status banner
-      var statusBannerBg = 'rgba(15,118,110,0.10)';
+      var statusBannerBg = 'var(--gb-accent-soft, rgba(15,118,110,0.11))';
       var statusBannerFg = accentInk;
       var statusHeadline = zh ? '等待手机扫码连接' : 'Waiting for your phone to scan';
       var statusDetail = zh
@@ -375,25 +462,25 @@ window.__ModuleLoader__.load({
         statusHeadline = zh ? '正在准备配对…' : 'Preparing pairing…';
         statusDetail = zh ? '正在检查本机网络与连接服务。' : 'Checking local network and pairing service.';
       } else if (lanError) {
-        statusBannerBg = 'rgba(220,38,38,0.12)';
-        statusBannerFg = '#ef4444';
+        statusBannerBg = 'var(--gb-error-soft, rgba(239,68,68,0.12))';
+        statusBannerFg = 'var(--gb-error-ink, #ef4444)';
         statusHeadline = zh ? '局域网监听启动失败' : 'Failed to start LAN listener';
         statusDetail = lanError;
       } else if (!isReachable) {
-        statusBannerBg = 'rgba(217,119,6,0.12)';
-        statusBannerFg = '#d97706';
+        statusBannerBg = 'var(--gb-warn-soft, rgba(217,119,6,0.12))';
+        statusBannerFg = 'var(--gb-warn-ink, #d97706)';
         statusHeadline = zh ? '手机配对已暂停' : 'Mobile pairing paused';
         statusDetail = zh ? '重新开启后即可生成二维码供手机扫码。' : 'Enable pairing to show a scannable QR code.';
       } else if (pairStatus === 'connected') {
-        statusBannerBg = 'rgba(21,128,61,0.14)';
-        statusBannerFg = '#16a34a';
+        statusBannerBg = 'var(--gb-ok-soft, rgba(22,163,74,0.14))';
+        statusBannerFg = 'var(--gb-ok-ink, #16a34a)';
         statusHeadline = zh ? ('已连接到' + pairedLabel) : ('Connected to ' + pairedLabel);
         statusDetail = zh
           ? '手机已成功建立实时会话连接，现在可以直接在手机上对话。'
           : 'Your phone is connected and ready to open sessions.';
       } else if (pairStatus === 'connecting') {
-        statusBannerBg = 'rgba(14,165,233,0.14)';
-        statusBannerFg = isDarkUi ? '#38bdf8' : '#0284c7';
+        statusBannerBg = 'var(--gb-info-soft, rgba(59,130,246,0.14))';
+        statusBannerFg = 'var(--gb-info-ink, #2563eb)';
         statusHeadline = zh ? '正在连接你的手机…' : 'Connecting to your phone…';
         statusDetail = zh
           ? '已识别扫码请求，正在完成实时通道握手。'
@@ -872,7 +959,6 @@ window.__ModuleLoader__.load({
       var m = /filename="([^"]+)"/i.exec(disp);
       var filename = (m && m[1]) ? m[1] : fallbackFilename;
       if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-        var objUrl = URL.createObjectURL(blob);
         // Desktop DSH Electron exposes `window.dshDesktop.fileActions.save` for native Save As dialog.
         var desktopSave = typeof window !== 'undefined' &&
           window.dshDesktop &&
@@ -881,9 +967,10 @@ window.__ModuleLoader__.load({
           ? window.dshDesktop.fileActions.save
           : null;
         if (desktopSave) {
+          var desktopUrl = URL.createObjectURL(blob);
           try {
             var saveResult = await desktopSave({
-              url: objUrl,
+              url: desktopUrl,
               name: filename,
               mediaType: 'application/zip',
               mode: 'saveAs',
@@ -900,24 +987,24 @@ window.__ModuleLoader__.load({
           } catch (_desktopErr) {
             // Fall through to standard anchor download if Electron IPC save declines.
           } finally {
-            setTimeout(function () { URL.revokeObjectURL(objUrl); }, 2500);
+            setTimeout(function () { URL.revokeObjectURL(desktopUrl); }, 2500);
           }
-          objUrl = URL.createObjectURL(blob);
         }
+        var fallbackUrl = URL.createObjectURL(blob);
         if (typeof document !== 'undefined') {
           try {
             var a = document.createElement('a');
-            a.href = objUrl;
+            a.href = fallbackUrl;
             a.download = filename;
             a.style.display = 'none';
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
           } finally {
-            setTimeout(function () { URL.revokeObjectURL(objUrl); }, 2500);
+            setTimeout(function () { URL.revokeObjectURL(fallbackUrl); }, 2500);
           }
         } else {
-          URL.revokeObjectURL(objUrl);
+          URL.revokeObjectURL(fallbackUrl);
         }
       }
       return { filename: filename, size: blob.size, cancelled: false };
@@ -977,9 +1064,9 @@ window.__ModuleLoader__.load({
       var noteTuple = useState('');
       var noteMsg = noteTuple[0];
       var setNoteMsg = noteTuple[1];
-      var mountedRef = React.useRef(true);
-      var noteTimerRef = React.useRef(null);
-      var fileInputRef = React.useRef(null);
+      var mountedRef = useRefSafe(true);
+      var noteTimerRef = useRefSafe(null);
+      var fileInputRef = useRefSafe(null);
 
       var showNote = useCallback(function (msg) {
         if (!mountedRef.current) return;
@@ -1018,15 +1105,17 @@ window.__ModuleLoader__.load({
       }, [loadPresets]);
 
       var smallBtnStyle = function (primary) {
+        var isDisabled = Boolean(busyId) || loading;
         return {
           padding: '6px 11px',
           borderRadius: '9px',
           border: primary ? 'none' : '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.24))',
-          background: primary ? '#0f766e' : 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.06))',
+          background: primary ? 'var(--gb-accent-fill, #0f766e)' : 'var(--gb-well-bg, rgba(127,127,127,0.06))',
           color: primary ? '#ffffff' : 'var(--dsw-alias-label-primary, inherit)',
           fontSize: '12px',
           fontWeight: 600,
-          cursor: 'pointer',
+          cursor: isDisabled ? 'default' : 'pointer',
+          opacity: isDisabled ? 0.55 : 1,
           whiteSpace: 'nowrap',
         };
       };
@@ -1184,14 +1273,14 @@ window.__ModuleLoader__.load({
           ? h(
               'div',
               {
+                role: 'alert',
                 style: {
                   marginBottom: '10px',
                   padding: '8px 11px',
                   borderRadius: '10px',
                   fontSize: '12px',
-                  color: '#dc2626',
-                  background: 'rgba(239,68,68,0.08)',
-                  border: '1px solid rgba(239,68,68,0.22)',
+                  color: 'var(--gb-error-ink, #dc2626)',
+                  background: 'var(--gb-error-soft, rgba(239,68,68,0.10))',
                 },
               },
               errMsg
@@ -1201,15 +1290,16 @@ window.__ModuleLoader__.load({
           ? h(
               'div',
               {
+                role: 'status',
+                'aria-live': 'polite',
                 style: {
                   marginBottom: '10px',
                   padding: '8px 11px',
                   borderRadius: '10px',
                   fontSize: '12px',
                   fontWeight: 600,
-                  color: '#0f766e',
-                  background: 'rgba(15,118,110,0.09)',
-                  border: '1px solid rgba(15,118,110,0.22)',
+                  color: 'var(--gb-accent-ink, #0f766e)',
+                  background: 'var(--gb-accent-soft, rgba(15,118,110,0.11))',
                 },
               },
               noteMsg
@@ -1280,8 +1370,8 @@ window.__ModuleLoader__.load({
                                   fontWeight: 600,
                                   padding: '1px 6px',
                                   borderRadius: '6px',
-                                  background: 'rgba(15,118,110,0.14)',
-                                  color: '#0f766e',
+                                  background: 'var(--gb-accent-soft, rgba(15,118,110,0.14))',
+                                  color: 'var(--gb-accent-ink, #0f766e)',
                                 },
                               },
                               zh ? '默认' : 'Default'
@@ -1296,8 +1386,8 @@ window.__ModuleLoader__.load({
                                   fontWeight: 600,
                                   padding: '1px 6px',
                                   borderRadius: '6px',
-                                  background: 'rgba(59,130,246,0.14)',
-                                  color: '#2563eb',
+                                  background: 'var(--gb-info-soft, rgba(59,130,246,0.14))',
+                                  color: 'var(--gb-info-ink, #2563eb)',
                                 },
                               },
                               zh ? '本地' : 'Local'
@@ -1349,20 +1439,1647 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // ---------------- Models.dev Automatic Parameter Completion for DSH Models Settings ----------------
+
+    function formatCapacityToken(num) {
+      var n = Number(num);
+      if (!Number.isFinite(n) || n <= 0) return '';
+      var rounded = Math.round(n);
+      if (rounded >= 1000000 && rounded % 1000000 === 0) {
+        return String(rounded / 1000000) + 'M';
+      }
+      if (rounded >= 1000 && rounded % 1000 === 0) {
+        return String(rounded / 1000) + 'K';
+      }
+      return String(rounded);
+    }
+
+    function humanizeTokenBadge(num) {
+      var n = Number(num);
+      if (!Number.isFinite(n) || n <= 0) return '';
+      if (n >= 1000000) {
+        var m = Math.round((n / 1000000) * 10) / 10;
+        return String(m) + 'M';
+      }
+      if (n >= 1024 && n % 1024 === 0 && n % 1000 !== 0) {
+        return String(Math.round(n / 1024)) + 'K';
+      }
+      if (n >= 1000) {
+        return String(Math.round(n / 1000)) + 'K';
+      }
+      return String(Math.round(n));
+    }
+
+    async function queryModelsDevApi(paramsObj) {
+      var qs = new URLSearchParams();
+      Object.keys(paramsObj || {}).forEach(function (k) {
+        var v = paramsObj[k];
+        if (v !== undefined && v !== null && v !== '') {
+          qs.set(k, String(v));
+        }
+      });
+      var path = qs.toString() ? (MODELS_DEV_ROUTE + '?' + qs.toString()) : MODELS_DEV_ROUTE;
+      var res = await transportFetch(path, { method: 'GET' });
+      var data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+      }
+      return data || {};
+    }
+
+    async function mutateModelsDevApi(payload) {
+      var res = await transportFetch(MODELS_DEV_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload || {}),
+      });
+      var data = await parseJsonSafe(res);
+      if (!res.ok) {
+        throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+      }
+      return data || {};
+    }
+
+    function setNativeReactInputValue(inputEl, nextVal) {
+      if (!inputEl) return false;
+      var strVal = String(nextVal === undefined || nextVal === null ? '' : nextVal);
+      if (inputEl.value === strVal) return false;
+      try {
+        var proto = typeof window !== 'undefined' && window.HTMLInputElement
+          ? window.HTMLInputElement.prototype
+          : Object.getPrototypeOf(inputEl);
+        var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+        if (desc && typeof desc.set === 'function') {
+          desc.set.call(inputEl, strVal);
+        } else {
+          inputEl.value = strVal;
+        }
+        inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+        inputEl.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      } catch (_err) {
+        return false;
+      }
+    }
+
+    function isDomElementInActiveView(el) {
+      if (!el || typeof el.closest !== 'function') return true;
+      if (el.closest('[hidden], [aria-hidden="true"]')) return false;
+      return true;
+    }
+
+    function ensureParentDetailsOpen(el) {
+      if (!el || typeof el.closest !== 'function') return;
+      var det = el.closest('details');
+      if (det && !det.open) {
+        det.open = true;
+      }
+    }
+
+    function extractEditorContextHints(el) {
+      var info = { provider: '', baseURL: '' };
+      if (!el || typeof el.closest !== 'function') return info;
+      var card = el.closest('li, form, section, article, [role="tabpanel"]') || el.parentElement;
+      if (!card || typeof card.querySelectorAll !== 'function') return info;
+      var inputs = card.querySelectorAll('input, select');
+      for (var i = 0; i < inputs.length; i++) {
+        var inp = inputs[i];
+        if (!isDomElementInActiveView(inp)) continue;
+        var lbl = String(inp.getAttribute('aria-label') || inp.getAttribute('placeholder') || '').toLowerCase();
+        var val = String(inp.value || '').trim();
+        if (!val) continue;
+        if (!info.baseURL && (lbl.indexOf('api 地址') >= 0 || lbl.indexOf('base url') >= 0 || /^https?:\/\//i.test(val))) {
+          if (/^https?:\/\//i.test(val)) info.baseURL = val;
+        }
+        if (!info.provider && (inp.tagName === 'SELECT' || lbl.indexOf('provider id') >= 0)) {
+          if (!/\s/.test(val) && val.indexOf('openai-') !== 0 && val.indexOf('anthropic-') !== 0) {
+            info.provider = val;
+          }
+        }
+      }
+      return info;
+    }
+
+    function isModelIdInputEl(el) {
+      if (!el || el.tagName !== 'INPUT' || el.type !== 'text') return false;
+      var aria = String(el.getAttribute('aria-label') || '');
+      return /^(?:模型\s*ID|Model\s*ID)\s+\d+$/i.test(aria.trim());
+    }
+
+    function isAddModelButtonEl(btn) {
+      if (!btn || btn.tagName !== 'BUTTON') return false;
+      var txt = String(btn.textContent || '').trim();
+      return txt === '添加模型' || txt === 'Add model';
+    }
+
+    function findVisibleAddModelButton(scopeEl) {
+      var root = scopeEl || (typeof document !== 'undefined' ? document : null);
+      if (!root || typeof root.querySelectorAll !== 'function') return null;
+      var btns = root.querySelectorAll('button');
+      for (var i = 0; i < btns.length; i++) {
+        if (isAddModelButtonEl(btns[i]) && !btns[i].disabled && isDomElementInActiveView(btns[i])) {
+          return btns[i];
+        }
+      }
+      return null;
+    }
+
+    function findDomModelRows(scopeEl) {
+      var root = scopeEl || (typeof document !== 'undefined' ? document : null);
+      if (!root || typeof root.querySelectorAll !== 'function') return [];
+      var inputs = root.querySelectorAll('input[type="text"]');
+      var rows = [];
+      for (var i = 0; i < inputs.length; i++) {
+        var inp = inputs[i];
+        if (!isModelIdInputEl(inp) || !isDomElementInActiveView(inp)) continue;
+        var aria = String(inp.getAttribute('aria-label') || '').trim();
+        var posMatch = /(\d+)$/.exec(aria);
+        var pos = posMatch ? posMatch[1] : '';
+        var rowTop = inp.parentElement;
+        var entryBox = rowTop ? rowTop.parentElement : null;
+        if (!entryBox) continue;
+        rows.push({
+          position: pos,
+          entryEl: entryBox,
+          idInput: inp,
+        });
+      }
+      return rows;
+    }
+
+    function waitNextUiTick(ms) {
+      return new Promise(function (resolve) {
+        setTimeout(resolve, ms || 28);
+      });
+    }
+
+    async function applySpecToDomModelRow(rowInfo, spec, opts) {
+      if (!rowInfo || !rowInfo.entryEl || !spec) return { changed: false, fields: [] };
+      var overwrite = Boolean(opts && opts.overwrite);
+      var setIdToo = Boolean(opts && opts.setId);
+      var entryEl = rowInfo.entryEl;
+      var changedFields = [];
+      var prevActive = typeof document !== 'undefined' ? document.activeElement : null;
+
+      ensureParentDetailsOpen(entryEl);
+
+      if (setIdToo && rowInfo.idInput) {
+        if (setNativeReactInputValue(rowInfo.idInput, spec.id)) {
+          changedFields.push('id');
+        }
+      }
+
+      // 1. Display Name input (second text input in top row)
+      var topInputs = entryEl.querySelectorAll('input[type="text"]');
+      var nameInput = null;
+      for (var i = 0; i < topInputs.length; i++) {
+        var nmAria = String(topInputs[i].getAttribute('aria-label') || '');
+        if (/^(?:显示名称|Display\s*name)\s+\d+$/i.test(nmAria.trim())) {
+          nameInput = topInputs[i];
+          break;
+        }
+      }
+      if (nameInput && spec.name) {
+        var curName = String(nameInput.value || '').trim();
+        var curId = String((rowInfo.idInput && rowInfo.idInput.value) || spec.id || '').trim();
+        if (!curName || curName === curId || overwrite) {
+          if (setNativeReactInputValue(nameInput, spec.name)) {
+            changedFields.push('name');
+          }
+        }
+      }
+
+      // 2. Temporarily expand "模型选项 / Model options" disclosure if collapsed, then collapse back after fill
+      // so batch fill & blur autofill never create a 2,500px wall of open drawers or shift button click targets!
+      var toggleBtn = entryEl.querySelector('button[aria-expanded]');
+      var wasCollapsed = Boolean(toggleBtn && toggleBtn.getAttribute('aria-expanded') === 'false');
+      if (wasCollapsed) {
+        toggleBtn.click();
+        await waitNextUiTick(28);
+      }
+
+      // 3. Context window & Max output tokens inputs
+      var allInputs = entryEl.querySelectorAll('input[type="text"]');
+      var ctxInput = null;
+      var maxInput = null;
+      for (var j = 0; j < allInputs.length; j++) {
+        var lbl = String(allInputs[j].getAttribute('aria-label') || '').trim();
+        if (/^(?:上下文窗口|Context\s*window)\s+\d+$/i.test(lbl)) ctxInput = allInputs[j];
+        else if (/^(?:最大输出|Max\s*output)/i.test(lbl)) maxInput = allInputs[j];
+      }
+      if (ctxInput && spec.contextWindow) {
+        var curCtx = String(ctxInput.value || '').trim();
+        if (!curCtx || overwrite) {
+          if (setNativeReactInputValue(ctxInput, formatCapacityToken(spec.contextWindow))) {
+            changedFields.push('contextWindow');
+          }
+        }
+      }
+      if (maxInput && spec.maxTokens) {
+        var curMax = String(maxInput.value || '').trim();
+        if (!curMax || overwrite) {
+          if (setNativeReactInputValue(maxInput, formatCapacityToken(spec.maxTokens))) {
+            changedFields.push('maxTokens');
+          }
+        }
+      }
+
+      // 4. Image modality checkbox inside `<fieldset>` (with retry if `inputLoading` briefly disables it)
+      var wantImage = Boolean(spec.supportsImage || (Array.isArray(spec.inputModalities) && spec.inputModalities.indexOf('image') >= 0));
+      var syncImageModality = function () {
+        var fieldset = entryEl.querySelector('fieldset');
+        if (!fieldset) return 'missing';
+        var checkboxes = fieldset.querySelectorAll('input[type="checkbox"]');
+        var imgCheckbox = checkboxes.length >= 2 ? checkboxes[1] : null;
+        if (!imgCheckbox) return 'missing';
+        if (imgCheckbox.disabled) return 'disabled';
+        if (wantImage && !imgCheckbox.checked) {
+          imgCheckbox.click();
+          return 'changed';
+        }
+        if (!wantImage && overwrite && imgCheckbox.checked) {
+          imgCheckbox.click();
+          return 'changed';
+        }
+        return 'unchanged';
+      };
+      var imgStatus = syncImageModality();
+      if (imgStatus === 'disabled') {
+        await waitNextUiTick(140);
+        imgStatus = syncImageModality();
+      }
+      if (imgStatus === 'changed') {
+        changedFields.push('image');
+      }
+
+      if (wasCollapsed && toggleBtn && toggleBtn.getAttribute('aria-expanded') === 'true') {
+        await waitNextUiTick(12);
+        toggleBtn.click();
+      }
+      if (
+        prevActive &&
+        typeof document !== 'undefined' &&
+        document.activeElement !== prevActive &&
+        document.contains &&
+        document.contains(prevActive) &&
+        typeof prevActive.focus === 'function'
+      ) {
+        try { prevActive.focus({ preventScroll: true }); } catch (_) {}
+      }
+
+      return { changed: changedFields.length > 0, fields: changedFields };
+    }
+
+    async function autoCompleteDomRowsInScope(scopeEl, providerHint, overwrite) {
+      var rows = findDomModelRows(scopeEl);
+      if (rows.length === 0) return { hasOpenRows: false, totalRows: 0, updatedRows: 0 };
+      var hints = extractEditorContextHints(rows[0].idInput);
+      var ids = [];
+      for (var i = 0; i < rows.length; i++) {
+        var val = String(rows[i].idInput.value || '').trim();
+        if (val && ids.indexOf(val) === -1) ids.push(val);
+      }
+      if (ids.length === 0) return { hasOpenRows: true, totalRows: rows.length, updatedRows: 0 };
+      var lookupRes = await mutateModelsDevApi({
+        action: 'lookup',
+        ids: ids,
+        provider: providerHint || hints.provider || '',
+        baseURL: hints.baseURL || '',
+      });
+      var matches = (lookupRes && lookupRes.matches) || {};
+      var updatedRows = 0;
+      for (var r = 0; r < rows.length; r++) {
+        var rowId = String(rows[r].idInput.value || '').trim();
+        var spec = rowId ? matches[rowId] : null;
+        if (!spec) continue;
+        var applied = await applySpecToDomModelRow(rows[r], spec, { overwrite: overwrite, setId: false });
+        if (applied.changed) updatedRows += 1;
+      }
+      return { hasOpenRows: true, totalRows: rows.length, updatedRows: updatedRows };
+    }
+
+    async function insertOrFillModelInDomScope(scopeEl, spec, overwrite) {
+      if (!scopeEl || !spec) return false;
+      var rows = findDomModelRows(scopeEl);
+      var targetRow = null;
+      for (var i = 0; i < rows.length; i++) {
+        var v = String(rows[i].idInput.value || '').trim();
+        if (!v || v.toLowerCase() === String(spec.id).toLowerCase()) {
+          targetRow = rows[i];
+          break;
+        }
+      }
+      if (!targetRow) {
+        var addBtn = findVisibleAddModelButton(scopeEl);
+        if (!addBtn) return false;
+        ensureParentDetailsOpen(addBtn);
+        addBtn.click();
+        await waitNextUiTick(36);
+        var nextRows = findDomModelRows(scopeEl);
+        targetRow = nextRows.length > 0 ? nextRows[nextRows.length - 1] : null;
+      }
+      if (!targetRow) return false;
+      await applySpecToDomModelRow(targetRow, spec, { overwrite: overwrite !== false, setId: true });
+      return true;
+    }
+
+    function renderModelSpecBadges(spec, zh) {
+      var badges = [];
+      if (spec.contextWindow) {
+        badges.push((zh ? '上下文 ' : 'Ctx ') + humanizeTokenBadge(spec.contextWindow));
+      }
+      if (spec.maxTokens) {
+        badges.push((zh ? '输出 ' : 'Out ') + humanizeTokenBadge(spec.maxTokens));
+      }
+      if (spec.supportsImage) {
+        badges.push(zh ? '视觉' : 'Vision');
+      }
+      if (spec.reasoning) {
+        badges.push(zh ? '推理' : 'Reasoning');
+      }
+      return badges;
+    }
+
+    function ModelsSearchPicker(props) {
+      var zh = props.zh;
+      var providerHint = props.providerHint || '';
+      var placeholder = props.placeholder || (zh
+        ? '输入模型 ID 或名称搜索 models.dev（如 claude-sonnet-4-5、deepseek-r1、gemini-2.5-pro）…'
+        : 'Search models.dev by ID or name (e.g. claude-sonnet-4-5, gpt-5, gemini-2.5-pro)…');
+      var actionLabel = props.actionLabel || (zh ? '添加并补全' : 'Add & Fill');
+      var onPick = props.onPick;
+      var busy = Boolean(props.busy);
+
+      var qTuple = useState('');
+      var query = qTuple[0];
+      var setQuery = qTuple[1];
+      var listTuple = useState([]);
+      var items = listTuple[0];
+      var setItems = listTuple[1];
+      var loadingTuple = useState(false);
+      var loading = loadingTuple[0];
+      var setLoading = loadingTuple[1];
+      var errTuple = useState('');
+      var errText = errTuple[0];
+      var setErrText = errTuple[1];
+      var seqRef = useRefSafe(0);
+
+      useEffect(function () {
+        var cancelled = false;
+        var seq = ++seqRef.current;
+        var delay = query.trim() ? 170 : 10;
+        var timer = setTimeout(async function () {
+          setLoading(true);
+          setErrText('');
+          try {
+            var res = await queryModelsDevApi({
+              q: query.trim(),
+              provider: providerHint,
+              limit: 8,
+            });
+            if (cancelled || seq !== seqRef.current) return;
+            setItems(Array.isArray(res.suggestions) ? res.suggestions : []);
+          } catch (err) {
+            if (cancelled || seq !== seqRef.current) return;
+            setErrText(err && err.message ? err.message : String(err));
+          } finally {
+            if (!cancelled && seq === seqRef.current) setLoading(false);
+          }
+        }, delay);
+        return function () {
+          cancelled = true;
+          clearTimeout(timer);
+        };
+      }, [query, providerHint]);
+
+      return h(
+        'div',
+        {
+          style: {
+            marginTop: '8px',
+            padding: '10px',
+            borderRadius: '11px',
+            border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,0.22))',
+            background: 'var(--dsw-alias-bg-layer-1, rgba(127,127,127,0.03))',
+          },
+        },
+        h('input', {
+          className: 'gb-input',
+          type: 'text',
+          value: query,
+          placeholder: placeholder,
+          onChange: function (e) { setQuery(e.target.value); },
+          style: {
+            width: '100%',
+            boxSizing: 'border-box',
+            height: '32px',
+            padding: '0 10px',
+            borderRadius: '8px',
+            border: '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,0.25))',
+            background: 'var(--gb-well-bg, transparent)',
+            color: 'var(--dsw-alias-label-primary, inherit)',
+            fontSize: '12.5px',
+          },
+        }),
+        errText
+          ? h(
+              'div',
+              { role: 'alert', style: { marginTop: '6px', fontSize: '11.5px', color: 'var(--gb-error-ink, #dc2626)' } },
+              errText
+            )
+          : null,
+        loading && items.length === 0
+          ? h(
+              'div',
+              { style: { marginTop: '8px', fontSize: '11.5px', color: 'var(--dsw-alias-label-tertiary, #64748b)' } },
+              zh ? '正在检索 models.dev 参数库…' : 'Searching models.dev catalog…'
+            )
+          : items.length === 0
+            ? h(
+                'div',
+                { style: { marginTop: '8px', fontSize: '11.5px', color: 'var(--dsw-alias-label-tertiary, #64748b)' } },
+                zh ? '未找到匹配模型，请尝试输入核心模型名（如 sonnet、gpt-4o、qwen3）。' : 'No matching models found.'
+              )
+            : h(
+                'div',
+                {
+                  style: {
+                    marginTop: '8px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '5px',
+                    maxHeight: '236px',
+                    overflowY: 'auto',
+                  },
+                },
+                items.map(function (spec) {
+                  var badges = renderModelSpecBadges(spec, zh);
+                  return h(
+                    'div',
+                    {
+                      key: (spec.providerId || '') + '/' + spec.id,
+                      style: {
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        flexWrap: 'wrap',
+                        padding: '6px 8px',
+                        borderRadius: '8px',
+                        background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.05))',
+                        border: '1px solid var(--dsw-alias-border-l4, rgba(127,127,127,0.14))',
+                      },
+                    },
+                    h(
+                      'div',
+                      { style: { minWidth: '160px', flex: '1 1 200px' } },
+                      h(
+                        'div',
+                        { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                        h(
+                          'span',
+                          { style: { fontSize: '12.5px', fontWeight: 600, color: 'var(--dsw-alias-label-primary, inherit)' } },
+                          spec.name || spec.id
+                        ),
+                        h(
+                          'span',
+                          {
+                            style: {
+                              fontSize: '11px',
+                              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                              color: 'var(--dsw-alias-label-tertiary, #64748b)',
+                            },
+                          },
+                          spec.id
+                        )
+                      ),
+                      badges.length > 0
+                        ? h(
+                            'div',
+                            { style: { display: 'flex', gap: '5px', flexWrap: 'wrap', marginTop: '3px' } },
+                            badges.map(function (b) {
+                              return h(
+                                'span',
+                                {
+                                  key: b,
+                                  style: {
+                                    fontSize: '10.5px',
+                                    padding: '1px 5px',
+                                    borderRadius: '5px',
+                                    background: 'var(--gb-accent-soft, rgba(15,118,110,0.12))',
+                                    color: 'var(--gb-accent-ink, #0f766e)',
+                                    fontWeight: 600,
+                                  },
+                                },
+                                b
+                              );
+                            })
+                          )
+                        : null
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'gb-btn',
+                        disabled: busy,
+                        onClick: function () {
+                          if (typeof onPick === 'function') onPick(spec);
+                        },
+                        style: {
+                          padding: '4px 10px',
+                          borderRadius: '7px',
+                          border: 'none',
+                          background: 'var(--gb-accent-fill, #0f766e)',
+                          color: '#ffffff',
+                          fontSize: '11.5px',
+                          fontWeight: 600,
+                          cursor: busy ? 'default' : 'pointer',
+                          opacity: busy ? 0.6 : 1,
+                          flexShrink: 0,
+                        },
+                      },
+                      actionLabel
+                    )
+                  );
+                })
+              )
+      );
+    }
+
+    /**
+     * Slot component for `settings.models.provider-card` (registered for `llm-pi-ai` and `llm-deepseek`).
+     * Renders a sleek, non-intrusive 1-click parameter auto-complete & `models.dev` model picker bar
+     * directly inside configured or custom provider cards!
+     */
+    function ProviderCardModelAutoComplete(props) {
+      var zh = isZhLocale();
+      var entry = props && props.provider;
+      var configured = Boolean(props && props.configured);
+      var busyTuple = useState(false);
+      var busy = busyTuple[0];
+      var setBusy = busyTuple[1];
+      var pickerOpenTuple = useState(false);
+      var pickerOpen = pickerOpenTuple[0];
+      var setPickerOpen = pickerOpenTuple[1];
+      var overwriteTuple = useState(false);
+      var overwrite = overwriteTuple[0];
+      var setOverwrite = overwriteTuple[1];
+      var statusTuple = useState('');
+      var statusMsg = statusTuple[0];
+      var setStatusMsg = statusTuple[1];
+      var isErrTuple = useState(false);
+      var isError = isErrTuple[0];
+      var setIsError = isErrTuple[1];
+      var boxRef = useRefSafe(null);
+      var mountedRef = useRefSafe(true);
+      useEffect(function () {
+        mountedRef.current = true;
+        return function () { mountedRef.current = false; };
+      }, []);
+
+      // Keep dormant unconfigured catalog rows completely clean
+      if (!entry || (!configured && !entry.declared)) {
+        return null;
+      }
+      // `deepseek-account` has fixed account-managed models without a custom model array
+      if (entry.provider === 'deepseek-account') {
+        return null;
+      }
+
+      var providerId = String(entry.provider || '');
+      var settingsNs = String(entry.settingsNs || 'llm-pi-ai');
+      var settingsPath = Array.isArray(entry.settingsPath) ? entry.settingsPath : undefined;
+
+      var getOwningCardEl = function () {
+        var el = boxRef.current;
+        if (!el || typeof el.closest !== 'function') return null;
+        return el.closest('li') || el.parentElement;
+      };
+
+      var handleAutoCompleteCard = async function () {
+        setBusy(true);
+        setIsError(false);
+        setStatusMsg('');
+        try {
+          var cardEl = getOwningCardEl();
+          var isEditingCard = Boolean(cardEl && findVisibleAddModelButton(cardEl));
+          var domResult = await autoCompleteDomRowsInScope(cardEl, providerId, overwrite);
+          if (!mountedRef.current) return;
+          if (domResult.hasOpenRows || isEditingCard) {
+            if (domResult.updatedRows > 0) {
+              setStatusMsg(
+                zh
+                  ? ('已在当前表单自动补全 ' + domResult.updatedRows + ' 个模型的参数，请点击下方保存/应用生效。')
+                  : ('Auto-filled ' + domResult.updatedRows + ' model row(s) in the open editor. Click Apply to save.')
+              );
+            } else if (domResult.totalRows === 0) {
+              setStatusMsg(zh ? '当前展开的表单尚未添加模型行，请先添加模型或点右侧「搜索添加模型」填入。' : 'No model rows in open editor yet.');
+            } else {
+              setStatusMsg(
+                zh
+                  ? '当前表单中的模型参数已是完整状态（勾选「覆盖校准」可强制同步 models.dev）。'
+                  : 'All open model rows already have parameters filled.'
+              );
+            }
+            return;
+          }
+
+          var res = await mutateModelsDevApi({
+            action: 'applyProvider',
+            settingsNs: settingsNs,
+            provider: providerId,
+            settingsPath: settingsPath,
+            overwrite: overwrite,
+          });
+          if (!mountedRef.current) return;
+          if (res.inheritsBuiltinCatalog) {
+            setStatusMsg(
+              zh
+                ? '该渠道当前使用内置全量模型目录；如需自定义模型列表，请先点卡片右上角「编辑」展开后再添加。'
+                : 'Using built-in model catalog. Click Edit on this provider card to customize its model list.'
+            );
+          } else if (res.updatedCount > 0) {
+            setStatusMsg(
+              zh
+                ? ('已从 models.dev 自动补全 ' + res.updatedCount + '/' + res.totalModels + ' 个模型的上下文、输出上限、多模态与推理参数。')
+                : ('Auto-completed parameters for ' + res.updatedCount + '/' + res.totalModels + ' model(s).')
+            );
+          } else {
+            setStatusMsg(
+              zh
+                ? ('已检查 ' + res.totalModels + ' 个模型，参数均已完整（勾选「覆盖校准」可强制同步最新参数）。')
+                : ('Checked ' + res.totalModels + ' model(s); no missing parameters.')
+            );
+          }
+        } catch (err) {
+          if (!mountedRef.current) return;
+          setIsError(true);
+          setStatusMsg(err && err.message ? err.message : String(err));
+        } finally {
+          if (mountedRef.current) setBusy(false);
+        }
+      };
+
+      var handlePickSpec = async function (spec) {
+        setBusy(true);
+        setIsError(false);
+        setStatusMsg('');
+        try {
+          var cardEl = getOwningCardEl();
+          var openRows = findDomModelRows(cardEl);
+          var hasAddBtn = Boolean(findVisibleAddModelButton(cardEl));
+          if (openRows.length > 0 || hasAddBtn) {
+            var filledInDom = await insertOrFillModelInDomScope(cardEl, spec, true);
+            if (!mountedRef.current) return;
+            if (filledInDom) {
+              setStatusMsg(
+                zh
+                  ? ('已将「' + (spec.name || spec.id) + '」及完整参数填入当前表单，请点击保存/应用生效。')
+                  : ('Filled "' + (spec.name || spec.id) + '" into open form. Click Apply to save.')
+              );
+              return;
+            }
+          }
+
+          var res = await mutateModelsDevApi({
+            action: 'applyProvider',
+            settingsNs: settingsNs,
+            provider: providerId,
+            settingsPath: settingsPath,
+            addModelIds: [spec.id],
+            overwrite: overwrite,
+          });
+          if (!mountedRef.current) return;
+          if (res.inheritsBuiltinCatalog) {
+            await copyTextSafe(spec.id);
+            setStatusMsg(
+              zh
+                ? ('该渠道当前继承内置模型目录，为避免覆盖内置模型，已复制「' + spec.id + '」；请点右上角「编辑」展开后再添加。')
+                : ('Provider uses built-in catalog; copied "' + spec.id + '". Open Edit first to customize models.')
+            );
+            return;
+          }
+          setStatusMsg(
+            zh
+              ? ('已将「' + (spec.name || spec.id) + '」添加/更新至该渠道（共 ' + res.totalModels + ' 个模型，参数已补全）。')
+              : ('Added/updated "' + (spec.name || spec.id) + '" with full models.dev specs.')
+          );
+        } catch (err) {
+          if (!mountedRef.current) return;
+          setIsError(true);
+          setStatusMsg(err && err.message ? err.message : String(err));
+        } finally {
+          if (mountedRef.current) setBusy(false);
+        }
+      };
+
+      var chipBtnStyle = function (accent) {
+        return {
+          padding: '4px 10px',
+          borderRadius: '7px',
+          border: accent ? 'none' : '1px solid var(--dsw-alias-border-l3, rgba(127,127,127,0.24))',
+          background: accent ? 'var(--gb-accent-soft, rgba(15,118,110,0.13))' : 'transparent',
+          color: accent ? 'var(--gb-accent-ink, #0f766e)' : 'var(--dsw-alias-label-secondary, inherit)',
+          fontSize: '11.5px',
+          fontWeight: 600,
+          cursor: busy ? 'default' : 'pointer',
+          opacity: busy ? 0.6 : 1,
+        };
+      };
+
+      return h(
+        'div',
+        {
+          ref: boxRef,
+          style: {
+            marginTop: '8px',
+            padding: '7px 10px',
+            borderRadius: '10px',
+            background: 'var(--dsw-alias-bg-layer-2, rgba(127,127,127,0.04))',
+            border: '1px dashed var(--dsw-alias-border-l3, rgba(127,127,127,0.22))',
+            fontSize: '12px',
+          },
+        },
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+              flexWrap: 'wrap',
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            h(
+              'span',
+              { style: { fontSize: '11.5px', fontWeight: 600, color: 'var(--dsw-alias-label-secondary, #475569)' } },
+              zh ? 'models.dev 参数助手' : 'models.dev Auto-Complete'
+            ),
+            h(
+              'label',
+              {
+                style: {
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  fontSize: '11px',
+                  color: 'var(--dsw-alias-label-tertiary, #64748b)',
+                  cursor: 'pointer',
+                  userSelect: 'none',
+                },
+              },
+              h('input', {
+                type: 'checkbox',
+                checked: overwrite,
+                onChange: function (e) { setOverwrite(Boolean(e.target.checked)); },
+                style: { margin: 0 },
+              }),
+              zh ? '覆盖校准' : 'Overwrite'
+            )
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy,
+                style: chipBtnStyle(true),
+                onClick: handleAutoCompleteCard,
+              },
+              busy ? (zh ? '补全中…' : 'Completing…') : (zh ? '自动补全参数' : 'Auto-Complete Specs')
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy,
+                style: chipBtnStyle(false),
+                onClick: function () { setPickerOpen(function (v) { return !v; }); },
+              },
+              pickerOpen ? (zh ? '收起搜索' : 'Hide Search') : (zh ? '搜索添加模型' : 'Search & Add')
+            )
+          )
+        ),
+        statusMsg
+          ? h(
+              'div',
+              {
+                role: isError ? 'alert' : 'status',
+                'aria-live': 'polite',
+                style: {
+                  marginTop: '6px',
+                  fontSize: '11.5px',
+                  lineHeight: 1.4,
+                  color: isError ? 'var(--gb-error-ink, #dc2626)' : 'var(--gb-accent-ink, #0f766e)',
+                  fontWeight: 500,
+                },
+              },
+              statusMsg
+            )
+          : null,
+        pickerOpen
+          ? h(ModelsSearchPicker, {
+              zh: zh,
+              providerHint: providerId,
+              busy: busy,
+              actionLabel: zh ? '添加/填入' : 'Add / Fill',
+              onPick: handlePickSpec,
+            })
+          : null
+      );
+    }
+
+    /**
+     * Compact standalone calibration bar for GrassBag's own Settings/Plugin Config surfaces
+     * (where no `ModelRow` editor inputs exist in the DOM).
+     */
+    function StandaloneModelsCalibrateCard() {
+      var zh = isZhLocale();
+      var overwriteTuple = useState(false);
+      var overwrite = overwriteTuple[0];
+      var setOverwrite = overwriteTuple[1];
+      var busyTuple = useState(false);
+      var busy = busyTuple[0];
+      var setBusy = busyTuple[1];
+      var msgTuple = useState('');
+      var msg = msgTuple[0];
+      var setMsg = msgTuple[1];
+      var errTuple = useState(false);
+      var isErr = errTuple[0];
+      var setIsErr = errTuple[1];
+      var mountedRef = useRefSafe(true);
+
+      useEffect(function () {
+        mountedRef.current = true;
+        return function () { mountedRef.current = false; };
+      }, []);
+
+      var handleCalibrateAll = async function () {
+        setBusy(true);
+        setIsErr(false);
+        setMsg('');
+        try {
+          var apiRes = await mutateModelsDevApi({
+            action: 'applyAll',
+            overwrite: overwrite,
+          });
+          if (!mountedRef.current) return;
+          if (apiRes.modelsUpdated > 0) {
+            setMsg(
+              zh
+                ? ('已自动补全 ' + apiRes.providersUpdated + ' 个渠道共 ' + apiRes.modelsUpdated + ' 个模型的参数。')
+                : ('Updated ' + apiRes.modelsUpdated + ' model(s) across ' + apiRes.providersUpdated + ' provider(s).')
+            );
+          } else {
+            setMsg(
+              zh
+                ? '已检查全部自定义模型渠道，参数均已完整（勾选「覆盖校准」可强制同步最新 models.dev 参数）。'
+                : 'All configured custom models already have complete parameters.'
+            );
+          }
+        } catch (err) {
+          if (!mountedRef.current) return;
+          setIsErr(true);
+          setMsg(err && err.message ? err.message : String(err));
+        } finally {
+          if (mountedRef.current) setBusy(false);
+        }
+      };
+
+      return h(
+        'div',
+        {
+          style: {
+            marginTop: '14px',
+            padding: '13px 16px',
+            borderRadius: '14px',
+            border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.18))',
+            background: 'var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-layer-1, rgba(127,127,127,0.03)))',
+          },
+        },
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              flexWrap: 'wrap',
+            },
+          },
+          h(
+            'div',
+            { style: { minWidth: '200px', flex: '1 1 240px' } },
+            h(
+              'div',
+              { style: { fontSize: '13.5px', fontWeight: 700, color: 'var(--dsw-alias-label-primary, inherit)' } },
+              zh ? '模型参数自动校准（models.dev）' : 'Model Parameter Auto-Calibration (models.dev)'
+            ),
+            h(
+              'div',
+              { style: { fontSize: '11.5px', color: 'var(--dsw-alias-label-tertiary, #64748b)', marginTop: '2px' } },
+              zh
+                ? '在「设置 → 模型」页面输入模型 ID 时可实时下拉补全；也可在此一键批量补全已保存渠道。'
+                : 'Live autocomplete is active in Settings → Models; or batch-complete all saved providers here.'
+            )
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+            h(
+              'label',
+              { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', cursor: 'pointer' } },
+              h('input', {
+                type: 'checkbox',
+                checked: overwrite,
+                onChange: function (e) { setOverwrite(Boolean(e.target.checked)); },
+                style: { margin: 0 },
+              }),
+              zh ? '覆盖校准' : 'Overwrite'
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'gb-btn',
+                disabled: busy,
+                onClick: handleCalibrateAll,
+                style: {
+                  padding: '6px 12px',
+                  borderRadius: '9px',
+                  border: 'none',
+                  background: 'var(--gb-accent-fill, #0f766e)',
+                  color: '#ffffff',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: busy ? 'default' : 'pointer',
+                },
+              },
+              busy ? (zh ? '正在补全…' : 'Completing…') : (zh ? '一键补全已保存渠道' : 'Calibrate Saved Models')
+            )
+          )
+        ),
+        msg
+          ? h(
+              'div',
+              {
+                role: isErr ? 'alert' : 'status',
+                'aria-live': 'polite',
+                style: {
+                  marginTop: '8px',
+                  padding: '7px 10px',
+                  borderRadius: '8px',
+                  fontSize: '11.5px',
+                  fontWeight: 600,
+                  color: isErr ? 'var(--gb-error-ink, #dc2626)' : 'var(--gb-accent-ink, #0f766e)',
+                  background: isErr ? 'var(--gb-error-soft, rgba(239,68,68,0.10))' : 'var(--gb-accent-soft, rgba(15,118,110,0.11))',
+                },
+              },
+              msg
+            )
+          : null
+      );
+    }
+
+    /**
+     * Slot component for `settings.models.footer` on DSH's Models Settings page.
+     * - Remains visible even while creating a brand-new manual "自定义模型 API" (`CustomProviderCard`)!
+     * - Renders a live floating keyboard-navigable `models.dev` suggestion popover directly anchored
+     *   under any focused native `ModelRow` ID `<input>` while typing (with capture-phase `Escape`
+     *   guard so pressing Escape dismisses the dropdown without closing DSH's Settings modal!).
+     * - Automatically fills blank display name, contextWindow, maxTokens, and vision modality on blur.
+     */
+    function ModelsFooterAutoComplete() {
+      var zh = isZhLocale();
+      var autoBlurTuple = useState(true);
+      var autoBlurEnabled = autoBlurTuple[0];
+      var setAutoBlurEnabled = autoBlurTuple[1];
+      var overwriteTuple = useState(false);
+      var overwrite = overwriteTuple[0];
+      var setOverwrite = overwriteTuple[1];
+      var searchOpenTuple = useState(false);
+      var searchOpen = searchOpenTuple[0];
+      var setSearchOpen = searchOpenTuple[1];
+      var busyTuple = useState(false);
+      var busy = busyTuple[0];
+      var setBusy = busyTuple[1];
+      var msgTuple = useState('');
+      var msg = msgTuple[0];
+      var setMsg = msgTuple[1];
+      var errTuple = useState(false);
+      var isErr = errTuple[0];
+      var setIsErr = errTuple[1];
+
+      // Live floating autocomplete popover state for native DSH `ModelRow` ID inputs
+      var popTuple = useState(null); // { inputEl, rect, items, activeIdx }
+      var popState = popTuple[0];
+      var setPopState = popTuple[1];
+
+      var footerRef = useRefSafe(null);
+      var mountedRef = useRefSafe(true);
+      var autoBlurRef = useRefSafe(true);
+      var popStateRef = useRefSafe(null);
+      var suppressBlurInputRef = useRefSafe(null);
+      autoBlurRef.current = autoBlurEnabled;
+      popStateRef.current = popState;
+
+      var getModelsPageScope = function () {
+        var el = footerRef.current;
+        if (el && el.parentElement) return el.parentElement;
+        return typeof document !== 'undefined' ? document : null;
+      };
+
+      var commitPopoverSelection = useCallback(async function (targetInput, spec) {
+        if (!targetInput || !spec) return;
+        suppressBlurInputRef.current = targetInput;
+        setPopState(null);
+        var rowTop = targetInput.parentElement;
+        var entryEl = rowTop ? rowTop.parentElement : null;
+        if (!entryEl) return;
+        var applied = await applySpecToDomModelRow(
+          { entryEl: entryEl, idInput: targetInput },
+          spec,
+          { overwrite: true, setId: true }
+        );
+        setTimeout(function () {
+          if (suppressBlurInputRef.current === targetInput) suppressBlurInputRef.current = null;
+        }, 250);
+        if (mountedRef.current && applied.changed) {
+          var summaryBadges = renderModelSpecBadges(spec, isZhLocale()).join(' · ');
+          setIsErr(false);
+          setMsg(
+            isZhLocale()
+              ? ('已选定并补全「' + (spec.name || spec.id) + '」' + (summaryBadges ? ('（' + summaryBadges + '）') : ''))
+              : ('Selected & filled "' + (spec.name || spec.id) + '"' + (summaryBadges ? (' (' + summaryBadges + ')') : ''))
+          );
+        }
+      }, []);
+
+      useEffect(function () {
+        mountedRef.current = true;
+        var scope = getModelsPageScope();
+        if (!scope || typeof scope.addEventListener !== 'function') {
+          return function () { mountedRef.current = false; };
+        }
+        var inflightByInput = new WeakSet();
+        var suggestTimer = null;
+        var suggestSeq = 0;
+
+        var computeAnchorRect = function (inp) {
+          if (!inp || typeof inp.getBoundingClientRect !== 'function') return null;
+          var r = inp.getBoundingClientRect();
+          if (!r || (r.width === 0 && r.height === 0)) return null;
+          var winH = typeof window !== 'undefined' && window.innerHeight ? window.innerHeight : 800;
+          var flipUp = winH - r.bottom < 230 && r.top > 240;
+          return {
+            left: Math.max(8, r.left),
+            top: flipUp ? Math.max(8, r.top - 4) : (r.bottom + 4),
+            flipUp: flipUp,
+            width: Math.max(r.width, 336),
+          };
+        };
+
+        var onInput = function (ev) {
+          if (!autoBlurRef.current) return;
+          var target = ev && ev.target;
+          if (!isModelIdInputEl(target) || target.disabled || !isDomElementInActiveView(target)) return;
+          var q = String(target.value || '').trim();
+          if (suggestTimer) clearTimeout(suggestTimer);
+          if (q.length < 2) {
+            setPopState(null);
+            return;
+          }
+          var mySeq = ++suggestSeq;
+          suggestTimer = setTimeout(function () {
+            var hints = extractEditorContextHints(target);
+            queryModelsDevApi({
+              q: q,
+              provider: hints.provider,
+              baseURL: hints.baseURL,
+              limit: 6,
+            })
+              .then(function (res) {
+                if (!mountedRef.current || mySeq !== suggestSeq) return;
+                if (typeof document !== 'undefined' && document.activeElement !== target) return;
+                var list = Array.isArray(res && res.suggestions) ? res.suggestions : [];
+                if (list.length === 0 || (list.length === 1 && list[0].id === q)) {
+                  setPopState(null);
+                  return;
+                }
+                var rect = computeAnchorRect(target);
+                if (!rect) return;
+                setPopState({
+                  inputEl: target,
+                  rect: rect,
+                  items: list,
+                  activeIdx: 0,
+                });
+              })
+              .catch(function () {});
+          }, 130);
+        };
+
+        // Capture-phase keydown so Escape dismisses ONLY our autocomplete popover without bubbling
+        // to DSH's `useModalLayer` (which would close the entire Settings modal!).
+        var onKeyDownCapture = function (ev) {
+          var cur = popStateRef.current;
+          if (!cur || !cur.items || cur.items.length === 0) return;
+          if (ev.isComposing || ev.keyCode === 229) return;
+          if (ev.target !== cur.inputEl) return;
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            setPopState(null);
+            return;
+          }
+          if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            setPopState(function (prev) {
+              if (!prev) return null;
+              return Object.assign({}, prev, { activeIdx: (prev.activeIdx + 1) % prev.items.length });
+            });
+            return;
+          }
+          if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            setPopState(function (prev) {
+              if (!prev) return null;
+              return Object.assign({}, prev, { activeIdx: (prev.activeIdx - 1 + prev.items.length) % prev.items.length });
+            });
+            return;
+          }
+          if (ev.key === 'Enter') {
+            var chosen = cur.items[cur.activeIdx] || cur.items[0];
+            if (chosen) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              commitPopoverSelection(cur.inputEl, chosen);
+            }
+          }
+        };
+
+        var onFocusOut = function (ev) {
+          var target = ev && ev.target;
+          if (popStateRef.current && popStateRef.current.inputEl === target) {
+            setTimeout(function () {
+              setPopState(function (cur) {
+                return cur && cur.inputEl === target ? null : cur;
+              });
+            }, 120);
+          }
+          if (!autoBlurRef.current) return;
+          if (!isModelIdInputEl(target) || target.disabled || !isDomElementInActiveView(target)) return;
+          if (suppressBlurInputRef.current === target) return;
+          var typedId = String(target.value || '').trim();
+          if (typedId.length < 3 || inflightByInput.has(target)) return;
+          var rowTop = target.parentElement;
+          var entryEl = rowTop ? rowTop.parentElement : null;
+          if (!entryEl) return;
+
+          var hints = extractEditorContextHints(target);
+          inflightByInput.add(target);
+          queryModelsDevApi({ q: typedId, provider: hints.provider, baseURL: hints.baseURL, limit: 1 })
+            .then(async function (res) {
+              if (!mountedRef.current) return;
+              var spec = res && res.match;
+              if (!spec) return;
+              if (String(target.value || '').trim() !== typedId) return;
+              var applied = await applySpecToDomModelRow(
+                { entryEl: entryEl, idInput: target },
+                spec,
+                { overwrite: false, setId: false }
+              );
+              if (mountedRef.current && applied.changed) {
+                var summaryBadges = renderModelSpecBadges(spec, isZhLocale()).join(' · ');
+                setIsErr(false);
+                setMsg(
+                  isZhLocale()
+                    ? ('已自动补全「' + (spec.name || typedId) + '」参数' + (summaryBadges ? ('（' + summaryBadges + '）') : ''))
+                    : ('Auto-filled "' + (spec.name || typedId) + '"' + (summaryBadges ? (' (' + summaryBadges + ')') : ''))
+                );
+              }
+            })
+            .catch(function () {})
+            .then(function () {
+              inflightByInput.delete(target);
+            });
+        };
+
+        var onScrollOrResize = function () {
+          var cur = popStateRef.current;
+          if (!cur || !cur.inputEl) return;
+          var nextRect = computeAnchorRect(cur.inputEl);
+          if (!nextRect) {
+            setPopState(null);
+            return;
+          }
+          setPopState(function (prev) {
+            return prev ? Object.assign({}, prev, { rect: nextRect }) : null;
+          });
+        };
+
+        scope.addEventListener('input', onInput);
+        scope.addEventListener('keydown', onKeyDownCapture, true);
+        scope.addEventListener('focusout', onFocusOut);
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('scroll', onScrollOrResize, true);
+          window.addEventListener('resize', onScrollOrResize);
+        }
+        return function () {
+          mountedRef.current = false;
+          if (suggestTimer) clearTimeout(suggestTimer);
+          scope.removeEventListener('input', onInput);
+          scope.removeEventListener('keydown', onKeyDownCapture, true);
+          scope.removeEventListener('focusout', onFocusOut);
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('scroll', onScrollOrResize, true);
+            window.removeEventListener('resize', onScrollOrResize);
+          }
+        };
+      }, [commitPopoverSelection]);
+
+      var handleCompleteOpenOrAll = async function () {
+        setBusy(true);
+        setIsErr(false);
+        setMsg('');
+        try {
+          var scope = getModelsPageScope();
+          var domRes = await autoCompleteDomRowsInScope(scope, '', overwrite);
+          var apiRes = await mutateModelsDevApi({
+            action: 'applyAll',
+            overwrite: overwrite,
+          });
+          if (!mountedRef.current) return;
+          var parts = [];
+          if (domRes.hasOpenRows) {
+            parts.push(
+              zh
+                ? ('当前打开表单已补全 ' + domRes.updatedRows + '/' + domRes.totalRows + ' 行')
+                : ('Open form: ' + domRes.updatedRows + '/' + domRes.totalRows + ' row(s) filled')
+            );
+          }
+          if (apiRes.modelsUpdated > 0) {
+            parts.push(
+              zh
+                ? ('已保存渠道更新 ' + apiRes.providersUpdated + ' 个渠道共 ' + apiRes.modelsUpdated + ' 个模型')
+                : ('Saved providers: ' + apiRes.modelsUpdated + ' model(s) updated')
+            );
+          }
+          if (parts.length === 0) {
+            setMsg(
+              zh
+                ? '已扫描当前模型配置，所有可识别模型参数均已完整（勾选「覆盖校准」可强制同步最新参数）。'
+                : 'All recognizable models already have complete parameters.'
+            );
+          } else {
+            setMsg(parts.join(zh ? '；' : '; ') + (domRes.updatedRows > 0 ? (zh ? '（请点击表单保存生效）' : ' (click Apply on open form)') : ''));
+          }
+        } catch (err) {
+          if (!mountedRef.current) return;
+          setIsErr(true);
+          setMsg(err && err.message ? err.message : String(err));
+        } finally {
+          if (mountedRef.current) setBusy(false);
+        }
+      };
+
+      var handlePickIntoOpenForm = async function (spec) {
+        setBusy(true);
+        setIsErr(false);
+        setMsg('');
+        try {
+          var scope = getModelsPageScope();
+          var ok = await insertOrFillModelInDomScope(scope, spec, true);
+          if (!mountedRef.current) return;
+          if (ok) {
+            setMsg(
+              zh
+                ? ('已将「' + (spec.name || spec.id) + '」及完整参数填入当前打开的模型表单。')
+                : ('Filled "' + (spec.name || spec.id) + '" into the open model form.')
+            );
+          } else {
+            await copyTextSafe(spec.id);
+            if (!mountedRef.current) return;
+            setMsg(
+              zh
+                ? ('当前未展开模型编辑表单，已复制模型 ID「' + spec.id + '」；展开任意渠道或「添加模型提供商 → 自定义模型 API」即可一键填入。')
+                : ('No open model form detected; copied "' + spec.id + '" to clipboard.')
+            );
+          }
+        } catch (err) {
+          if (!mountedRef.current) return;
+          setIsErr(true);
+          setMsg(err && err.message ? err.message : String(err));
+        } finally {
+          if (mountedRef.current) setBusy(false);
+        }
+      };
+
+      var floatingPopoverNode = null;
+      if (
+        popState &&
+        popState.rect &&
+        Array.isArray(popState.items) &&
+        popState.items.length > 0 &&
+        ReactDOM &&
+        typeof ReactDOM.createPortal === 'function' &&
+        typeof document !== 'undefined' &&
+        document.body
+      ) {
+        floatingPopoverNode = ReactDOM.createPortal(
+          h(
+            'div',
+            {
+              role: 'listbox',
+              style: {
+                position: 'fixed',
+                zIndex: 1150,
+                left: popState.rect.left + 'px',
+                top: popState.rect.top + 'px',
+                transform: popState.rect.flipUp ? 'translateY(-100%)' : 'none',
+                width: Math.min(popState.rect.width, 440) + 'px',
+                maxHeight: '228px',
+                overflowY: 'auto',
+                padding: '5px',
+                borderRadius: '11px',
+                background: 'var(--dsw-specific-menu, var(--dsw-alias-bg-layer-2, #ffffff))',
+                backdropFilter: 'var(--dsw-menu-backdrop-filter, blur(20px))',
+                border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.25))',
+                boxShadow: 'var(--dsw-elevation-prominent, 0 10px 28px rgba(0,0,0,0.22))',
+                fontFamily: 'var(--dsw-font-family, -apple-system, BlinkMacSystemFont, sans-serif)',
+              },
+            },
+            popState.items.map(function (spec, idx) {
+              var active = idx === popState.activeIdx;
+              var badges = renderModelSpecBadges(spec, zh);
+              return h(
+                'div',
+                {
+                  key: (spec.providerId || '') + '/' + spec.id,
+                  role: 'option',
+                  'aria-selected': active,
+                  onMouseEnter: function () {
+                    setPopState(function (prev) {
+                      return prev ? Object.assign({}, prev, { activeIdx: idx }) : null;
+                    });
+                  },
+                  onMouseDown: function (ev) {
+                    ev.preventDefault();
+                    commitPopoverSelection(popState.inputEl, spec);
+                  },
+                  style: {
+                    padding: '6px 8px',
+                    borderRadius: '8px',
+                    cursor: 'pointer',
+                    background: active ? 'var(--gb-accent-soft, rgba(15,118,110,0.13))' : 'transparent',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '2px',
+                  },
+                },
+                h(
+                  'div',
+                  { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+                  h(
+                    'span',
+                    {
+                      style: {
+                        fontSize: '12.5px',
+                        fontWeight: 600,
+                        color: 'var(--dsw-alias-label-primary, inherit)',
+                        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                      },
+                    },
+                    spec.id
+                  ),
+                  h(
+                    'span',
+                    { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #64748b)' } },
+                    spec.name || ''
+                  )
+                ),
+                badges.length > 0
+                  ? h(
+                      'div',
+                      { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
+                      badges.map(function (b) {
+                        return h(
+                          'span',
+                          {
+                            key: b,
+                            style: {
+                              fontSize: '10px',
+                              padding: '0 5px',
+                              borderRadius: '4px',
+                              background: 'var(--gb-well-bg, rgba(127,127,127,0.08))',
+                              color: 'var(--gb-accent-ink, #0f766e)',
+                              fontWeight: 600,
+                            },
+                          },
+                          b
+                        );
+                      })
+                    )
+                  : null
+              );
+            })
+          ),
+          document.body
+        );
+      }
+
+      return h(
+        'div',
+        {
+          ref: footerRef,
+          style: {
+            marginTop: '14px',
+            padding: '13px 15px',
+            borderRadius: '14px',
+            border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.18))',
+            background: 'var(--dsw-alias-settings-card-fill, var(--dsw-alias-bg-layer-1, rgba(127,127,127,0.04)))',
+            fontFamily: 'var(--dsw-font-family, -apple-system, BlinkMacSystemFont, sans-serif)',
+          },
+        },
+        floatingPopoverNode,
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              flexWrap: 'wrap',
+            },
+          },
+          h(
+            'div',
+            { style: { minWidth: '210px', flex: '1 1 240px' } },
+            h(
+              'div',
+              { style: { fontSize: '13.5px', fontWeight: 700, color: 'var(--dsw-alias-label-primary, inherit)' } },
+              zh ? '自动补全模型参数（models.dev）' : 'Model Parameter Auto-Complete (models.dev)'
+            ),
+            h(
+              'div',
+              { style: { fontSize: '11.5px', color: 'var(--dsw-alias-label-tertiary, #64748b)', marginTop: '2px', lineHeight: 1.45 } },
+              zh
+                ? '在「获取可用模型」或输入模型 ID 时实时联想并自动补全显示名称、上下文窗口、最大输出 Token 与视觉多模态；已保存渠道同时补全推理挡位。'
+                : 'Live suggestions & auto-fill for display name, context window, max output tokens, vision modality, and saved reasoning efforts.'
+            )
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'gb-btn',
+                disabled: busy,
+                onClick: handleCompleteOpenOrAll,
+                style: {
+                  padding: '6px 12px',
+                  borderRadius: '9px',
+                  border: 'none',
+                  background: 'var(--gb-accent-fill, #0f766e)',
+                  color: '#ffffff',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: busy ? 'default' : 'pointer',
+                  opacity: busy ? 0.6 : 1,
+                },
+              },
+              busy ? (zh ? '正在补全…' : 'Completing…') : (zh ? '一键补全模型参数' : 'Auto-Complete All')
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'gb-btn',
+                'aria-expanded': searchOpen,
+                disabled: busy,
+                onClick: function () { setSearchOpen(function (v) { return !v; }); },
+                style: {
+                  padding: '6px 11px',
+                  borderRadius: '9px',
+                  border: '1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.24))',
+                  background: 'var(--gb-well-bg, transparent)',
+                  color: 'var(--dsw-alias-label-primary, inherit)',
+                  fontSize: '12px',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                },
+              },
+              searchOpen ? (zh ? '收起检索库' : 'Hide Catalog') : (zh ? '检索 models.dev 并填入' : 'Search models.dev')
+            )
+          )
+        ),
+        h(
+          'div',
+          {
+            style: {
+              marginTop: '8px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '16px',
+              flexWrap: 'wrap',
+              fontSize: '11.5px',
+              color: 'var(--dsw-alias-label-secondary, #475569)',
+            },
+          },
+          h(
+            'label',
+            { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer', userSelect: 'none' } },
+            h('input', {
+              type: 'checkbox',
+              checked: autoBlurEnabled,
+              onChange: function (e) {
+                var checked = Boolean(e.target.checked);
+                setAutoBlurEnabled(checked);
+                if (!checked) setPopState(null);
+              },
+              style: { margin: 0 },
+            }),
+            zh ? '输入模型 ID 时实时联想与失焦补全' : 'Live suggestions & auto-fill on Model ID input'
+          ),
+          h(
+            'label',
+            { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer', userSelect: 'none' } },
+            h('input', {
+              type: 'checkbox',
+              checked: overwrite,
+              onChange: function (e) { setOverwrite(Boolean(e.target.checked)); },
+              style: { margin: 0 },
+            }),
+            zh ? '覆盖校准已有参数' : 'Overwrite existing capacities'
+          )
+        ),
+        msg
+          ? h(
+              'div',
+              {
+                role: isErr ? 'alert' : 'status',
+                'aria-live': 'polite',
+                style: {
+                  marginTop: '8px',
+                  padding: '7px 10px',
+                  borderRadius: '8px',
+                  fontSize: '11.5px',
+                  fontWeight: 600,
+                  color: isErr ? 'var(--gb-error-ink, #dc2626)' : 'var(--gb-accent-ink, #0f766e)',
+                  background: isErr ? 'var(--gb-error-soft, rgba(239,68,68,0.10))' : 'var(--gb-accent-soft, rgba(15,118,110,0.11))',
+                },
+              },
+              msg
+            )
+          : null,
+        searchOpen
+          ? h(ModelsSearchPicker, {
+              zh: zh,
+              providerHint: '',
+              busy: busy,
+              actionLabel: zh ? '填入/复制' : 'Fill / Copy',
+              onPick: handlePickIntoOpenForm,
+            })
+          : null
+      );
+    }
+
     function MainPairingPage() {
       return h(
         'div',
         {
           style: {
-            maxWidth: '760px',
-            margin: '0 auto',
-            padding: '28px 24px 48px',
+            height: '100%',
+            minHeight: 0,
+            overflowY: 'auto',
             width: '100%',
             boxSizing: 'border-box',
+            padding: 'calc(24px + var(--dsh-frame-top-clearance, 0px)) 24px 48px',
           },
         },
-        h(PairingDashboard, { compact: false }),
-        h(PresetExportSection, null)
+        h(
+          'div',
+          {
+            style: {
+              maxWidth: '760px',
+              margin: '0 auto',
+              width: '100%',
+            },
+          },
+          h(PairingDashboard, { compact: false }),
+          h(PresetExportSection, null)
+        )
       );
     }
 
@@ -1428,6 +3145,7 @@ window.__ModuleLoader__.load({
         'div',
         { style: { marginTop: '8px' } },
         h(PairingDashboard, { compact: false }),
+        h(StandaloneModelsCalibrateCard, null),
         h(PresetExportSection, null)
       );
     }
@@ -1437,12 +3155,35 @@ window.__ModuleLoader__.load({
         'div',
         { style: { padding: '4px 0 16px' } },
         h(PairingDashboard, { compact: false }),
+        h(StandaloneModelsCalibrateCard, null),
         h(PresetExportSection, null)
       );
     }
 
     exports.inject = ['slots'];
     exports.apply = function apply(ctx) {
+      // Inject scoped Light/Dark CSS tokens (`body[data-ds-dark-theme]`) via Cordis `ctx.effect`
+      var mountScopedStyles = function () {
+        if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') {
+          return function () {};
+        }
+        var existing = document.head.querySelector && document.head.querySelector('style[data-gbridge-ui="1"]');
+        if (existing) return function () {};
+        var styleEl = document.createElement('style');
+        if (typeof styleEl.setAttribute === 'function') {
+          styleEl.setAttribute('data-gbridge-ui', '1');
+        }
+        styleEl.textContent = GBRIDGE_SCOPED_CSS;
+        document.head.appendChild(styleEl);
+        return function () {
+          if (styleEl.parentNode) styleEl.parentNode.removeChild(styleEl);
+        };
+      };
+      if (ctx && typeof ctx.effect === 'function') {
+        ctx.effect(mountScopedStyles);
+      } else {
+        mountScopedStyles();
+      }
       var safeInject = function (slotName, registerFn) {
         try {
           if (ctx && ctx.slots && typeof ctx.slots.inject === 'function') {
@@ -1497,6 +3238,28 @@ window.__ModuleLoader__.load({
         return ctx.slots.register(
           { name: 'settings.section.icon', id: PANEL_ID, order: 85 },
           GrassBagGlyph
+        );
+      });
+
+      // 3b. Official DSH Models Settings extensions (`@deepseek-ai/dsh-client-ui-settings-models`):
+      // Inject `models.dev` automatic parameter completion into both `llm-pi-ai` & `llm-deepseek`
+      // provider cards AND into the Models section footer (for unsaved custom provider drafts + batch completion).
+      safeInject('settings.models.provider-card', function () {
+        return ctx.slots.register(
+          { name: 'settings.models.provider-card', key: 'llm-pi-ai' },
+          ProviderCardModelAutoComplete
+        );
+      });
+      safeInject('settings.models.provider-card', function () {
+        return ctx.slots.register(
+          { name: 'settings.models.provider-card', key: 'llm-deepseek' },
+          ProviderCardModelAutoComplete
+        );
+      });
+      safeInject('settings.models.footer', function () {
+        return ctx.slots.register(
+          { name: 'settings.models.footer', id: 'gbridge-models-autocomplete', order: 40 },
+          ModelsFooterAutoComplete
         );
       });
 
@@ -1593,14 +3356,20 @@ window.__ModuleLoader__.load({
         return false;
       };
 
+      var activeNavTimer = null;
       var scheduleDeepNav = function (kind, target) {
         if (!kind) return false;
+        if (activeNavTimer) {
+          clearInterval(activeNavTimer);
+          activeNavTimer = null;
+        }
         if (executeDeepNav(kind, target)) return true;
         var attempts = 0;
-        var timer = setInterval(function () {
+        activeNavTimer = setInterval(function () {
           attempts += 1;
           if (executeDeepNav(kind, target) || attempts >= 25) {
-            clearInterval(timer);
+            clearInterval(activeNavTimer);
+            activeNavTimer = null;
           }
         }, 160);
         return true;
@@ -1619,21 +3388,32 @@ window.__ModuleLoader__.load({
       };
 
       if (typeof window !== 'undefined') {
-        window.__GB_NAVIGATE__ = function (kind, target) {
-          return scheduleDeepNav(String(kind || ''), String(target || ''));
-        };
-        if (typeof window.addEventListener === 'function') {
-          window.addEventListener('hashchange', parseAndRunHashNav);
-        }
-        if (typeof setTimeout === 'function') {
-          setTimeout(parseAndRunHashNav, 60);
-        }
-        if (ctx && typeof ctx.on === 'function') {
-          ctx.on('dispose', function () {
+        var setupWindowHooks = function () {
+          window.__GB_NAVIGATE__ = function (kind, target) {
+            return scheduleDeepNav(String(kind || ''), String(target || ''));
+          };
+          if (typeof window.addEventListener === 'function') {
+            window.addEventListener('hashchange', parseAndRunHashNav);
+          }
+          var initTimer = typeof setTimeout === 'function' ? setTimeout(parseAndRunHashNav, 60) : null;
+          return function () {
+            if (initTimer) clearTimeout(initTimer);
+            if (activeNavTimer) {
+              clearInterval(activeNavTimer);
+              activeNavTimer = null;
+            }
             if (typeof window.removeEventListener === 'function') {
               window.removeEventListener('hashchange', parseAndRunHashNav);
             }
-          });
+          };
+        };
+        if (ctx && typeof ctx.effect === 'function') {
+          ctx.effect(setupWindowHooks);
+        } else {
+          var cleanupHooks = setupWindowHooks();
+          if (ctx && typeof ctx.on === 'function') {
+            ctx.on('dispose', cleanupHooks);
+          }
         }
       }
     };

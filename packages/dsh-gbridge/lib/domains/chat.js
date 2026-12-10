@@ -8,6 +8,15 @@ import {
   symlinkSync,
   unlinkSync,
 } from 'node:fs';
+import {
+  lstat,
+  readdir,
+  readlink,
+  rename,
+  stat,
+  symlink,
+  unlink,
+} from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import {
@@ -30,7 +39,12 @@ import { logSuppressed } from '../diagnostics.js';
 
 let _presetManagerPromise = null;
 function loadPresetManager() {
-  if (!_presetManagerPromise) _presetManagerPromise = import('../preset-manager.js');
+  if (!_presetManagerPromise) {
+    _presetManagerPromise = import('../preset-manager.js').catch((err) => {
+      _presetManagerPromise = null;
+      throw err;
+    });
+  }
   return _presetManagerPromise;
 }
 
@@ -182,6 +196,137 @@ export function repairAllBrokenAttachmentSymlinks(dshHome, logger = null) {
   return repaired;
 }
 
+async function repairSingleAttachmentSymlinkAsync(entryPath, dshHome, attRootResolved, logger = null) {
+  let lst;
+  try {
+    lst = await lstat(entryPath);
+  } catch {
+    return false;
+  }
+  if (!lst.isSymbolicLink()) return false;
+  let rawTarget;
+  try {
+    rawTarget = await readlink(entryPath);
+  } catch {
+    return false;
+  }
+  let targetBroken = false;
+  try {
+    await stat(entryPath);
+  } catch {
+    targetBroken = true;
+  }
+  const isLegacyGuestRootLink = rawTarget.startsWith('/root/.dsh/attachments/v1/');
+  if (!targetBroken && !isLegacyGuestRootLink) return false;
+
+  if (isLegacyGuestRootLink) {
+    const suffix = rawTarget.slice('/root/.dsh/'.length);
+    const mapped = resolve(dshHome, suffix);
+    const insideAttRoot = mapped === attRootResolved || mapped.startsWith(`${attRootResolved}${sep}`);
+    if (insideAttRoot) {
+      let targetIsFile = false;
+      try {
+        targetIsFile = (await lstat(mapped)).isFile();
+      } catch (err) {
+        logSuppressed(logger, 'attachment-repair', err, { level: 'debug', detail: `stat mapped target ${mapped}` });
+      }
+      if (targetIsFile) {
+        const relTarget = relative(dirname(entryPath), mapped);
+        if (relTarget && !relTarget.startsWith(sep)) {
+          const tmpPath = join(dirname(entryPath), `.repair-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+          try {
+            await symlink(relTarget, tmpPath);
+            await rename(tmpPath, entryPath);
+            return true;
+          } catch (renameErr) {
+            logSuppressed(logger, 'attachment-repair', renameErr, { level: 'debug', detail: 'atomic symlink rename failed, trying unlink+symlink' });
+            await unlink(tmpPath).catch(() => {});
+            try {
+              await unlink(entryPath);
+              await symlink(relTarget, entryPath);
+              return true;
+            } catch (fallbackErr) {
+              logSuppressed(logger, 'attachment-repair', fallbackErr, { level: 'debug', detail: 'fallback symlink rewrite failed' });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (targetBroken) {
+    try {
+      await unlink(entryPath);
+      return true;
+    } catch (unlinkErr) {
+      logSuppressed(logger, 'attachment-repair', unlinkErr, { level: 'debug', detail: `unlink dangling attachment symlink ${entryPath}` });
+    }
+  }
+  return false;
+}
+
+export async function repairBrokenAttachmentSymlinksForDigestAsync(dshHome, sha256, logger = null) {
+  if (!dshHome || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(sha256)) return 0;
+  const hex = sha256.toLowerCase();
+  const attRoot = resolve(dshHome, 'attachments', 'v1');
+  let repaired = 0;
+
+  const objPath = join(attRoot, 'file-objects', hex.slice(0, 2), hex);
+  if (await repairSingleAttachmentSymlinkAsync(objPath, dshHome, attRoot, logger)) repaired++;
+
+  const filesDir = join(attRoot, 'files', hex.slice(0, 2), hex);
+  let names = [];
+  try {
+    names = await readdir(filesDir);
+  } catch (err) {
+    logSuppressed(logger, 'attachment-repair', err, { level: 'debug', detail: `readdir ${filesDir}` });
+  }
+  for (const name of names) {
+    if (await repairSingleAttachmentSymlinkAsync(join(filesDir, name), dshHome, attRoot, logger)) repaired++;
+  }
+  return repaired;
+}
+
+export async function repairAllBrokenAttachmentSymlinksAsync(dshHome, logger = null) {
+  if (!dshHome) return 0;
+  const attRoot = resolve(dshHome, 'attachments', 'v1');
+  let repaired = 0;
+  let inspected = 0;
+  const stack = [];
+  for (const sub of ['file-objects', 'files']) {
+    const dir = join(attRoot, sub);
+    try {
+      if ((await lstat(dir)).isDirectory()) stack.push({ dir, depth: 0 });
+    } catch (err) {
+      logSuppressed(logger, 'attachment-repair', err, { level: 'debug', detail: `lstat ${dir}` });
+    }
+  }
+  while (stack.length > 0) {
+    const { dir, depth } = stack.pop();
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      inspected++;
+      if ((inspected & 63) === 0) {
+        await new Promise((r) => setImmediate(r));
+      }
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (depth < 4) stack.push({ dir: full, depth: depth + 1 });
+        continue;
+      }
+      if (ent.isSymbolicLink() && await repairSingleAttachmentSymlinkAsync(full, dshHome, attRoot, logger)) {
+        repaired++;
+      }
+    }
+  }
+  return repaired;
+}
+
 async function callFileUploadWithRepair(gateway, { agentId, request, rawBytes, peer, logger }) {
   try {
     return await gateway.call('fileUploads/upload', { agentId, request }, { peer });
@@ -195,7 +340,7 @@ async function callFileUploadWithRepair(gateway, { agentId, request, rawBytes, p
     if (!buf) throw err;
     const sha256 = createHash('sha256').update(buf).digest('hex');
     const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
-    const repaired = repairBrokenAttachmentSymlinksForDigest(dshHome, sha256, logger);
+    const repaired = await repairBrokenAttachmentSymlinksForDigestAsync(dshHome, sha256, logger);
     if (repaired <= 0) throw err;
     logger?.warn?.(`[gbridge] repaired ${repaired} broken attachment symlink(s) for ${sha256.slice(0, 12)}, retrying upload`);
     return await gateway.call('fileUploads/upload', { agentId, request }, { peer });
@@ -374,7 +519,15 @@ async function drainPendingUserQueue(ctx, gateway, sessionId, peer) {
   return { removedCount, queue: remaining };
 }
 
-export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, normalizer, ephemeralSessions = null, waitForLegacyImageRepair }) {
+export function registerChatAndInteractionsDomain(router, {
+  ctx,
+  gateway,
+  hub,
+  normalizer,
+  ephemeralSessions = null,
+  phoneState = null,
+  waitForLegacyImageRepair,
+}) {
   // ---------------- Sessions ----------------
   router.get('/sessions', async (_req, res, { searchParams, peer }) => {
     // DSH 0.2.2-rc.5 `session/list` strictCodec accepts ONLY `{ cursor?: string }` — never pass
@@ -1267,8 +1420,18 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
   router.put('/sessions/:id/feedback', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req);
     const messageId = String(body.messageId ?? body.turnId ?? '').trim();
-    const rawRating = String(body.rating ?? '').toLowerCase();
-    const rating = (rawRating === 'up' || rawRating === 'positive') ? 'positive' : 'negative';
+    if (!messageId) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'messageId is required for feedback');
+    }
+    const rawRating = String(body.rating ?? '').trim().toLowerCase();
+    let rating;
+    if (rawRating === 'up' || rawRating === 'positive') {
+      rating = 'positive';
+    } else if (rawRating === 'down' || rawRating === 'negative') {
+      rating = 'negative';
+    } else {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'rating must be positive or negative');
+    }
     const note = typeof body.note === 'string'
       ? body.note
       : (typeof body.comment === 'string' ? body.comment : undefined);
@@ -1300,6 +1463,9 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
   router.delete('/sessions/:id/feedback', async (req, res, { params, peer }) => {
     const body = await readJsonBody(req);
     const messageId = String(body.messageId ?? body.turnId ?? '').trim();
+    if (!messageId) {
+      throw new GbridgeError(400, 'gbridge/validation_error', 'messageId is required to delete feedback');
+    }
     let ifVersion = body.ifVersion;
     if ((ifVersion === undefined || ifVersion === null || ifVersion === '') && gateway.has('messageFeedback/list')) {
       const list = await gateway.call('messageFeedback/list', { sessionId: params.id }, { peer });
@@ -1360,6 +1526,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
         peer,
         drainPendingUserQueue,
       });
+      phoneState?.notifyTurnEnd?.(params.id, 'stopped');
       sendJson(res, 200, { v: 1, deleted: true, ephemeral: true, purged });
       return;
     }
@@ -1375,6 +1542,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
         peer,
         drainPendingUserQueue,
       });
+      phoneState?.notifyTurnEnd?.(params.id, 'stopped');
       sendJson(res, 200, {
         v: 1,
         deleted: true,
@@ -1393,6 +1561,7 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       const result = await gateway.call('session/delete', { sessionId: params.id }, { peer });
       hub?.purgeSession?.(params.id);
       normalizer?.purgeSession?.(params.id);
+      phoneState?.notifyTurnEnd?.(params.id, 'stopped');
       sendJson(res, 200, { v: 1, deleted: true, result });
       return;
     }
@@ -1400,14 +1569,12 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       sessionId: params.id,
       stopActivity: true,
     }, { peer });
-    if (gateway.has('workspace/unarchiveSession')) {
-      await gateway.call('workspace/unarchiveSession', { sessionId: params.id }, { peer }).catch(() => {});
-    }
     if (gateway.has('workspace/unpinSession')) {
       await gateway.call('workspace/unpinSession', { sessionId: params.id }, { peer }).catch(() => {});
     }
     hub?.purgeSession?.(params.id);
     normalizer?.purgeSession?.(params.id);
+    phoneState?.notifyTurnEnd?.(params.id, 'stopped');
     sendJson(res, 200, { v: 1, deleted: true, archived: true, result });
   }, { domain: 'chat' });
 
@@ -1555,7 +1722,11 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
       ...(height > 0 ? { height } : {}),
     };
     let verifiedSessionFileRef = null;
+    let sessionRefLookedUp = false;
+    let cachedSessionRefResult = null;
     const lookupSessionRef = async () => {
+      if (sessionRefLookedUp) return cachedSessionRefResult;
+      sessionRefLookedUp = true;
       if (!sessionId || !gateway.has('session/page')) return null;
       try {
         const pageArgs = await resolveSessionPageArgs(ctx, gateway, sessionId, 240, { peer });
@@ -1580,7 +1751,8 @@ export function registerChatAndInteractionsDomain(router, { ctx, gateway, hub, n
                 if (p?.type === 'file' || !String(att.mediaType || normMedia).startsWith('image/')) {
                   verifiedSessionFileRef = att;
                 }
-                return { partType: p?.type || '', ref: att };
+                cachedSessionRefResult = { partType: p?.type || '', ref: att };
+                return cachedSessionRefResult;
               }
             }
           }

@@ -24,7 +24,7 @@ export function extractTopStackFrame(stack) {
   if (typeof stack !== 'string' || !stack) return '';
   const lines = stack.split('\n');
   for (let i = 1; i < lines.length; i++) {
-    const line = lines[i].trim();
+    const line = lines[i].trim().replace(/\\/g, '/');
     if (!line.startsWith('at ')) continue;
     if (line.includes('node:internal/') || line.includes('(node:')) continue;
     const match = /([A-Za-z0-9@._-]+\/[A-Za-z0-9@._/-]+:\d+)(?::\d+)?/.exec(line);

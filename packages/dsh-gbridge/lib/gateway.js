@@ -6,6 +6,7 @@ import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
  * (`ctx.typertGateway`, `ctx.typert`, `ctx.connection`).
  */
 const CODEC_META_CACHE = new WeakMap();
+const DESCRIPTOR_PLAN_CACHE = new WeakMap();
 
 /**
  * Introspects either a JSON-Schema-annotated parameter codec (`codec.jsonSchema`) or a
@@ -97,6 +98,7 @@ export class GatewayAdapter {
     this._lastGateway = null;
     this._disposed = false;
     this._rpcCache = new Map(); // key -> { ts, value, promise }
+    this._invalidateListeners = new Set();
     this._peerReadyPromise = null;
     this._peerReadyCancel = null;
   }
@@ -137,12 +139,21 @@ export class GatewayAdapter {
     return p;
   }
 
+  onInvalidateCache(fn) {
+    if (typeof fn !== 'function') return () => {};
+    this._invalidateListeners.add(fn);
+    return () => this._invalidateListeners.delete(fn);
+  }
+
   invalidateCache(...keys) {
     if (keys.length === 0) {
       this._rpcCache.clear();
-      return;
+    } else {
+      for (const k of keys) this._rpcCache.delete(k);
     }
-    for (const k of keys) this._rpcCache.delete(k);
+    for (const listener of this._invalidateListeners) {
+      try { listener(keys); } catch (err) { ignoreCleanupError(err); }
+    }
   }
 
   resolvePeer(peer) {
@@ -265,6 +276,7 @@ export class GatewayAdapter {
     this._peerReadyCancel = null;
     this._peerReadyPromise = null;
     this._rpcCache.clear();
+    this._invalidateListeners.clear();
     try { this._ownerPeerScope?.dispose?.(); } catch (err) { ignoreCleanupError(err); }
     this._ownerPeerScope = null;
     this._ownerPeerConnection = null;
@@ -358,11 +370,20 @@ export class GatewayAdapter {
     if (!descriptor || !Array.isArray(descriptor.parameters)) {
       return clean;
     }
-    const params = descriptor.parameters.map((p) => ({
-      wire: p.wire ?? p.name,
-      schema: p.codec?.jsonSchema,
-      meta: inspectCodecObjectMeta(p.codec),
-    }));
+    let plan = DESCRIPTOR_PLAN_CACHE.get(descriptor);
+    if (!plan) {
+      const params = descriptor.parameters.map((p) => ({
+        wire: p.wire ?? p.name,
+        schema: p.codec?.jsonSchema,
+        meta: inspectCodecObjectMeta(p.codec),
+      }));
+      plan = {
+        params,
+        wireSet: new Set(params.map((p) => p.wire)),
+      };
+      DESCRIPTOR_PLAN_CACHE.set(descriptor, plan);
+    }
+    const { params, wireSet } = plan;
     if (params.length === 0) return {};
     if (params.length === 1) {
       const only = params[0];
@@ -383,7 +404,6 @@ export class GatewayAdapter {
     }
     // Multiple parameters: keep explicitly matching wire keys; if one missing param is an object wrapper, pack remaining keys.
     const out = {};
-    const wireSet = new Set(params.map((p) => p.wire));
     const extras = {};
     for (const [k, v] of Object.entries(clean)) {
       if (wireSet.has(k)) out[k] = v;
@@ -433,7 +453,7 @@ export class GatewayAdapter {
         const msg = err?.message || `DSH call ${endpoint} interrupted`;
         const isTransient = err?.name === 'AbortError' || /abort|dispos|unavail|closed|reload/i.test(msg);
         throw new GbridgeError(isTransient ? 503 : 500, isTransient ? 'gbridge/gateway_unavailable' : 'gbridge/upstream_error', msg, {
-          retryable: true,
+          retryable: isTransient,
           details: { endpoint },
         });
       }
@@ -501,7 +521,7 @@ export class GatewayAdapter {
       const msg = err?.message || `DSH stream ${endpoint} failed`;
       const isTransient = err?.name === 'AbortError' || /abort|dispos|unavail|closed|reload/i.test(msg);
       throw new GbridgeError(isTransient ? 503 : 500, isTransient ? 'gbridge/gateway_unavailable' : 'gbridge/upstream_error', msg, {
-        retryable: true,
+        retryable: isTransient,
         details: { endpoint },
       });
     }
@@ -526,11 +546,15 @@ export class GatewayAdapter {
     if (!gw || typeof gw.dispatchRpc !== 'function') {
       throw new GbridgeError(503, 'gbridge/gateway_unavailable', 'DSH gateway unavailable for event response', { retryable: true });
     }
+    let effectivePeer = this.resolvePeer(peer);
+    if (!effectivePeer && this._requiresLivePeer()) {
+      effectivePeer = await this.ensurePeer(peer, { signal });
+    }
     let res;
     try {
       res = await gw.dispatchRpc('$events/result', {
         args: { clientId, eventId, outcome },
-      }, signal, this.resolvePeer(peer));
+      }, signal, effectivePeer);
     } catch (err) {
       if (err instanceof GbridgeError) throw err;
       throw new GbridgeError(503, 'gbridge/gateway_unavailable', err?.message || 'event response interrupted', { retryable: true });

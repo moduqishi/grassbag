@@ -528,6 +528,8 @@ export class SessionNormalizer {
             };
             argsLen = normalizedRecord.args.length;
           }
+        } else if (typeof record?._rawArgsLen === 'number' && record._rawArgsLen <= MAX_SINGLE_TOOL_OUTPUT_CHARS) {
+          argsLen = record._rawArgsLen;
         } else {
           try {
             const encodedArgs = JSON.stringify(normalizedRecord.args);
@@ -543,6 +545,10 @@ export class SessionNormalizer {
           } catch (_jsonErr) {
             // Non-JSON-serializable tool args: keep default size estimate.
           }
+        }
+        if (normalizedRecord._rawArgsLen !== undefined) {
+          const { _rawArgsLen: _dropRawLen, ...cleanRec } = normalizedRecord;
+          normalizedRecord = cleanRec;
         }
         argsBytes = argsLen * 2;
       }
@@ -676,6 +682,11 @@ export class SessionNormalizer {
       const type = ev.type || ev.kind || '';
       const seq = typeof ev.seq === 'number' ? ev.seq : i;
       const data = ev.data ?? ev.payload ?? ev;
+      const evTime = typeof ev.time === 'number'
+        ? ev.time
+        : (typeof ev.ts === 'number'
+            ? ev.ts
+            : (typeof ev.timestamp === 'number' ? ev.timestamp : undefined));
 
       if (type === 'agent/inbox/spliced') {
         if (inboxTracker) inboxTracker.applyEvent(ev);
@@ -760,7 +771,7 @@ export class SessionNormalizer {
           attachments: mergedAttachments,
           references: hydratedRefs,
           maskedRanges: detectSecretRanges(text),
-          createdAt: typeof ev.time === 'number' ? ev.time : Date.now(),
+          createdAt: typeof evTime === 'number' ? evTime : Date.now(),
         };
         if (!canReuseCurrent && !incremental) {
           turn.status = (midTurnSteer && wasOpenStreamingTurn) ? 'streaming' : 'completed';
@@ -785,7 +796,9 @@ export class SessionNormalizer {
         const turn = ensureTurn(ev.turnId, seq);
         promoteIntermediateProse(turn, seq);
         const callId = String(data?.callId || data?.id || `call-${seq}-${turn.steps.length}`);
-        let parsedArgs = data?.arguments ?? data?.input ?? {};
+        const rawArgsVal = data?.arguments ?? data?.input ?? {};
+        const rawArgsLen = typeof rawArgsVal === 'string' ? rawArgsVal.length : undefined;
+        let parsedArgs = rawArgsVal;
         if (typeof parsedArgs === 'string') {
           try { parsedArgs = JSON.parse(parsedArgs); } catch (_invalidJsonArgs) { /* keep raw string args */ }
         }
@@ -795,8 +808,8 @@ export class SessionNormalizer {
         const { title, summary } = summarizeTool(toolName, parsedArgs, undefined, undefined, data?.presentation);
         const subSid = extractSubagentSessionId(toolName, data, parsedArgs);
         const existing = toolIndex.get(callId);
-        if (typeof ev.time === 'number' && !toolStartTimes.has(callId)) {
-          toolStartTimes.set(callId, ev.time);
+        if (typeof evTime === 'number' && !toolStartTimes.has(callId)) {
+          toolStartTimes.set(callId, evTime);
         }
         if (!existing) {
           const step = {
@@ -818,8 +831,12 @@ export class SessionNormalizer {
           callId,
           name: toolName,
           args: parsedArgs,
+          _rawArgsLen: rawArgsLen,
           output: null,
           status: 'running',
+          ...(typeof evTime === 'number' ? { startedAt: evTime } : {}),
+          ...(subSid ? { subagentSessionId: subSid } : {}),
+          ...(title ? { title } : {}),
         });
         continue;
       }
@@ -858,8 +875,8 @@ export class SessionNormalizer {
               if (incremental && sessionId) this._ensureFailureContext(sessionId).lastToolName = bToolName;
               const { title, summary } = summarizeTool(bToolName, bArgs, undefined, undefined, b.presentation);
               const bSubSid = extractSubagentSessionId(bToolName, b, bArgs);
-              if (typeof ev.time === 'number' && !toolStartTimes.has(callId)) {
-                toolStartTimes.set(callId, ev.time);
+              if (typeof evTime === 'number' && !toolStartTimes.has(callId)) {
+                toolStartTimes.set(callId, evTime);
               }
               if (!toolIndex.has(callId)) {
                 const step = {
@@ -885,6 +902,11 @@ export class SessionNormalizer {
                   args: bArgs,
                   output: existingCached?.output ?? null,
                   status: existingCached?.status ?? 'running',
+                  ...(typeof evTime === 'number' ? { startedAt: existingCached?.startedAt ?? evTime } : {}),
+                  ...(bSubSid || existingCached?.subagentSessionId
+                    ? { subagentSessionId: bSubSid || existingCached?.subagentSessionId }
+                    : {}),
+                  ...(title ? { title } : {}),
                 });
               }
             } else if (b.type === 'text') {
@@ -982,7 +1004,13 @@ export class SessionNormalizer {
           data?.presentation ?? msg?.presentation,
         );
         const effectiveHasFull = hasFullOutput || (isError && String(output || '').trim().length > 0);
-        const resSubSid = extractSubagentSessionId(toolName, data, effectiveArgs, parsedOut);
+        const resSubSid = extractSubagentSessionId(toolName, data, effectiveArgs, parsedOut) || prev?.subagentSessionId || undefined;
+        const startedAt = toolStartTimes.get(callId) ?? prev?.startedAt;
+        const inferredDur = typeof data?.durationMs === 'number'
+          ? data.durationMs
+          : (typeof evTime === 'number' && typeof startedAt === 'number' && evTime >= startedAt
+              ? Math.round(evTime - startedAt)
+              : undefined);
         if (existing) {
           existing.status = isError ? 'error' : 'ok';
           const canUpgradeTitle = title &&
@@ -995,27 +1023,16 @@ export class SessionNormalizer {
           }
           if (summary) existing.summary = summary;
           existing.hasFullOutput = effectiveHasFull;
-          const startedAt = toolStartTimes.get(callId);
-          const inferredDur = typeof data?.durationMs === 'number'
-            ? data.durationMs
-            : (typeof ev.time === 'number' && typeof startedAt === 'number' && ev.time >= startedAt
-                ? Math.round(ev.time - startedAt)
-                : undefined);
           if (typeof inferredDur === 'number') existing.durationMs = inferredDur;
           if (resSubSid) existing.subagentSessionId = resSubSid;
           if (toolImages.length > 0) existing.images = toolImages;
         } else {
-          const startedAt = toolStartTimes.get(callId);
-          const inferredDur = typeof data?.durationMs === 'number'
-            ? data.durationMs
-            : (typeof ev.time === 'number' && typeof startedAt === 'number' && ev.time >= startedAt
-                ? Math.round(ev.time - startedAt)
-                : undefined);
+          const effectiveTitle = (title && title !== toolName) ? title : (prev?.title || title);
           const step = {
             kind: 'tool',
             callId,
             name: toolName,
-            title,
+            title: effectiveTitle,
             status: isError ? 'error' : 'ok',
             summary,
             hasFullOutput: effectiveHasFull,
@@ -1170,7 +1187,7 @@ export class SessionNormalizer {
   purgeSession(sessionId) {
     if (!sessionId) return;
     const prefix = `${sessionId}:`;
-    for (const [key, entry] of [...this.toolOutputs.entries()]) {
+    for (const [key, entry] of this.toolOutputs.entries()) {
       if (key.startsWith(prefix)) {
         this.toolOutputs.delete(key);
         this.toolOutputBytes = Math.max(0, this.toolOutputBytes - (entry?.bytes || 0));

@@ -19,6 +19,7 @@ export const REQUIRED_TARBALL_ENTRIES = [
   'package/lib/qr-svg.js',
   'package/lib/pairing-ui.js',
   'package/lib/preset-manager.js',
+  'package/lib/models-dev.js',
   'package/presets/xiaomajiang/package.json',
   'package/presets/xiaomajiang/cordis.patch.yml',
   'package/presets/xiaomajiang/preset.definition.json',

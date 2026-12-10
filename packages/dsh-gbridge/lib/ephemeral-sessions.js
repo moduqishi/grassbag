@@ -13,11 +13,91 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { lstat, readdir, readFile, rm, rmdir, stat } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { decodeConcatenatedZstd } from './session-image-repair.js';
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
+
+let zstdRepairModPromise = null;
+let syncZstdDecodeFn = null;
+let lazyZlibMod = null;
+
+function ensureZstdRepairMod() {
+  if (!zstdRepairModPromise) {
+    zstdRepairModPromise = import('./session-image-repair.js')
+      .then((mod) => {
+        syncZstdDecodeFn = mod.decodeConcatenatedZstd;
+        return mod;
+      })
+      .catch((err) => {
+        zstdRepairModPromise = null;
+        throw err;
+      });
+  }
+  return zstdRepairModPromise;
+}
+
+function decodeZstdSyncOnDemand(buffer) {
+  if (typeof syncZstdDecodeFn === 'function') {
+    return syncZstdDecodeFn(buffer);
+  }
+  if (!lazyZlibMod) {
+    const req = createRequire(import.meta.url);
+    lazyZlibMod = req('node:zlib');
+  }
+  const decompressSync = lazyZlibMod.zstdDecompressSync;
+  if (typeof decompressSync !== 'function') return '';
+  // Multi-frame RFC 8878 scan matching `scanZstdFrames` without eager cold-boot import.
+  const parts = [];
+  let offset = 0;
+  while (offset + 4 <= buffer.length) {
+    const magic = buffer.readUInt32LE(offset);
+    if ((magic & 0xFFFFFFF0) === 0x184D2A50) {
+      if (offset + 8 > buffer.length) break;
+      const skip = buffer.readUInt32LE(offset + 4);
+      if (offset + 8 + skip > buffer.length) break;
+      offset += 8 + skip;
+      continue;
+    }
+    if (magic !== 0xFD2FB528) break;
+    const start = offset;
+    offset += 4;
+    if (offset >= buffer.length) break;
+    const desc = buffer.readUInt8(offset++);
+    if ((desc & 0x18) !== 0) break;
+    const fcsFlag = desc >>> 6;
+    const singleSeg = (desc & 0x20) !== 0;
+    const hasCsum = (desc & 0x04) !== 0;
+    const dictFlag = desc & 0x03;
+    const dictBytes = dictFlag === 3 ? 4 : dictFlag;
+    const fcsBytes = fcsFlag === 0 ? (singleSeg ? 1 : 0) : (1 << fcsFlag);
+    const remHdr = (singleSeg ? 0 : 1) + dictBytes + fcsBytes;
+    if (offset + remHdr > buffer.length) break;
+    offset += remHdr;
+    let torn = false;
+    for (;;) {
+      if (offset + 3 > buffer.length) { torn = true; break; }
+      const bh = buffer.readUIntLE(offset, 3);
+      offset += 3;
+      const last = (bh & 1) !== 0;
+      const bType = (bh >>> 1) & 0x03;
+      const bSize = bh >>> 3;
+      if (bType === 0x03) { torn = true; break; }
+      const payload = bType === 0x01 ? 1 : bSize;
+      if (offset + payload > buffer.length) { torn = true; break; }
+      offset += payload;
+      if (last) break;
+    }
+    if (torn) break;
+    if (hasCsum) {
+      if (offset + 4 > buffer.length) break;
+      offset += 4;
+    }
+    parts.push(decompressSync(buffer.subarray(start, offset)));
+  }
+  return parts.length > 0 ? Buffer.concat(parts).toString('utf8') : '';
+}
 
 const DEFAULT_ORPHAN_TTL_MS = 5 * 60 * 1000;
 const MAX_PURGED_IDS = 512;
@@ -49,11 +129,27 @@ function isSafeSessionIdSegment(sid) {
   );
 }
 
+const REALPATH_CACHE = new Map();
+const MAX_REALPATH_CACHE = 1024;
+const REALPATH_CACHE_TTL_MS = 5000;
+const EPHEM_FAST_RE = /\/\.?grassbag-ephemeral\/ephem-[0-9a-f-]{8,}(?:\/|$)/i;
+
 function safeRealpathLocal(p) {
   if (typeof p !== 'string' || !p.trim()) return '';
   const abs = resolve(p.trim());
+  const now = Date.now();
+  const cached = REALPATH_CACHE.get(abs);
+  if (cached && now - cached.ts <= REALPATH_CACHE_TTL_MS) {
+    return cached.val;
+  }
   try {
-    return realpathSync(abs);
+    const val = realpathSync(abs);
+    if (REALPATH_CACHE.size >= MAX_REALPATH_CACHE) {
+      const oldest = REALPATH_CACHE.keys().next().value;
+      if (oldest !== undefined) REALPATH_CACHE.delete(oldest);
+    }
+    REALPATH_CACHE.set(abs, { val, ts: now });
+    return val;
   } catch {
     const parent = dirname(abs);
     if (parent !== abs) {
@@ -65,6 +161,189 @@ function safeRealpathLocal(p) {
     }
     return abs;
   }
+}
+
+function buildDigestScanRegex(digestSet) {
+  if (!digestSet || digestSet.size === 0) return null;
+  const parts = [];
+  for (const hex of digestSet) {
+    if (HEX_64_RE.test(hex)) parts.push(hex);
+  }
+  return parts.length > 0 ? new RegExp(parts.join('|'), 'gi') : null;
+}
+
+function deleteMatchedDigestsFromText(text, remaining) {
+  if (!text || remaining.size === 0) return;
+  const re = buildDigestScanRegex(remaining);
+  if (!re) return;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    remaining.delete(m[0].toLowerCase());
+    if (remaining.size === 0) break;
+  }
+}
+
+function isContainedScratchDirInRoots(dirPath, roots) {
+  if (typeof dirPath !== 'string' || !dirPath.trim() || !Array.isArray(roots) || roots.length === 0) {
+    return false;
+  }
+  const realTarget = safeRealpathLocal(dirPath);
+  if (!realTarget || !basename(realTarget).startsWith('ephem-')) return false;
+  const parent = dirname(realTarget);
+  return roots.some((root) => Boolean(root) && parent === root);
+}
+
+function removeRegistryMarkerInDirsSync(token, registryDirs) {
+  if (!token || !Array.isArray(registryDirs)) return;
+  for (const regDir of registryDirs) {
+    if (!regDir) continue;
+    try {
+      unlinkSync(join(regDir, `${token}.json`));
+    } catch (err) {
+      ignoreCleanupError(err);
+    }
+    try {
+      rmdirSync(regDir);
+    } catch (err) {
+      ignoreCleanupError(err);
+    }
+  }
+}
+
+function filterUnreferencedAttachmentDigestsStaticSync(candidateDigests, excludedSidsSet, home, activeRecords = []) {
+  const remaining = new Set();
+  for (const rawHex of candidateDigests ?? []) {
+    const hex = String(rawHex || '').toLowerCase();
+    if (HEX_64_RE.test(hex)) remaining.add(hex);
+  }
+  for (const rec of activeRecords) {
+    if (!rec || excludedSidsSet.has(rec.sessionId)) continue;
+    for (const activeHex of rec.createdDigests ?? []) {
+      remaining.delete(String(activeHex).toLowerCase());
+    }
+  }
+  if (remaining.size === 0 || !home) return remaining;
+
+  const sessionsRoot = join(home, 'sessions');
+  const walkSync = (dirPath, depth) => {
+    if (remaining.size === 0 || depth > 4) return;
+    let entries;
+    try {
+      entries = readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (remaining.size === 0) return;
+      if (ent.isSymbolicLink()) continue;
+      if (excludedSidsSet.has(ent.name)) continue;
+      const stem = ent.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
+      if (excludedSidsSet.has(stem)) continue;
+      const full = join(dirPath, ent.name);
+      if (ent.isDirectory()) {
+        walkSync(full, depth + 1);
+      } else if (ent.isFile() && ent.name.includes('.jsonl')) {
+        try {
+          const raw = readFileSync(full);
+          if (!raw || raw.length === 0) continue;
+          const text = ent.name.endsWith('.zstd') ? decodeZstdSyncOnDemand(raw) : raw.toString('utf8');
+          deleteMatchedDigestsFromText(text, remaining);
+        } catch (err) {
+          ignoreCleanupError(err);
+        }
+      }
+    }
+  };
+  if (existsSync(sessionsRoot)) {
+    walkSync(sessionsRoot, 0);
+  }
+  return remaining;
+}
+
+function shredEntryStaticSync({
+  dshHome,
+  sessionIds = [],
+  workDir = '',
+  token = '',
+  createdDigests = [],
+  scratchRoots = [],
+  activeRecords = [],
+}) {
+  if (!dshHome) return;
+  const sessionsRoot = join(dshHome, 'sessions');
+  const targetSidSet = new Set(sessionIds.filter(Boolean).map(String));
+  for (const sid of targetSidSet) {
+    if (isSafeSessionIdSegment(sid)) {
+      try {
+        rmSync(join(dshHome, 'storages', 'session_projcache', 'sessions', `${sid}.json`), { force: true });
+      } catch (err) {
+        ignoreCleanupError(err);
+      }
+    }
+  }
+  try {
+    if (existsSync(sessionsRoot)) {
+      for (const ent of readdirSync(sessionsRoot, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        const slugDir = join(sessionsRoot, ent.name);
+        if (token && ent.name.includes(token)) {
+          try { rmSync(slugDir, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
+          continue;
+        }
+        for (const sid of targetSidSet) {
+          const candidate = join(slugDir, sid);
+          if (existsSync(candidate)) {
+            try { rmSync(candidate, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
+          }
+        }
+        try { rmdirSync(slugDir); } catch (err) { ignoreCleanupError(err); }
+      }
+    }
+  } catch (err) {
+    ignoreCleanupError(err);
+  }
+
+  const exclusiveDigests = filterUnreferencedAttachmentDigestsStaticSync(
+    createdDigests,
+    targetSidSet,
+    dshHome,
+    activeRecords,
+  );
+  const attRoot = join(dshHome, 'attachments', 'v1');
+  for (const hex of exclusiveDigests) {
+    const prefix = hex.slice(0, 2);
+    for (const sub of ['objects', 'file-objects', 'blobs']) {
+      try { rmSync(join(attRoot, sub, prefix, hex), { force: true }); } catch (err) { ignoreCleanupError(err); }
+      try { rmdirSync(join(attRoot, sub, prefix)); } catch (err) { ignoreCleanupError(err); }
+    }
+    try { rmSync(join(attRoot, 'files', prefix, hex), { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
+    try { rmdirSync(join(attRoot, 'files', prefix)); } catch (err) { ignoreCleanupError(err); }
+  }
+
+  if (workDir && isContainedScratchDirInRoots(workDir, scratchRoots)) {
+    try { rmSync(workDir, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
+  }
+}
+
+function shredHotReloadStashOnProcessExit() {
+  const map = globalThis[HOT_RELOAD_STASH_KEY];
+  if (!(map instanceof Map)) return;
+  for (const [, items] of map.entries()) {
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      shredEntryStaticSync({
+        dshHome: item.dshHome,
+        sessionIds: [item.sessionId, ...(item.childSessionIds ?? [])],
+        workDir: item.workDir,
+        token: item.token,
+        createdDigests: item.createdDigests ?? [],
+        scratchRoots: item.scratchRoots ?? [],
+        activeRecords: [],
+      });
+      removeRegistryMarkerInDirsSync(item.token, item.registryDirs ?? []);
+    }
+  }
+  map.clear();
 }
 
 function isOtherPidAlive(pid) {
@@ -79,13 +358,19 @@ function isOtherPidAlive(pid) {
 }
 
 export function isEphemeralScratchPath(rawPath, canonicalRoot = '') {
-  if (typeof rawPath !== 'string' || !rawPath.trim()) return false;
-  const normalized = rawPath.replace(/\\/g, '/');
-  if (/\/\.?grassbag-ephemeral\/ephem-[0-9a-f-]{8,}(?:\/|$)/i.test(normalized)) {
+  if (typeof rawPath !== 'string') return false;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed.replace(/\\/g, '/');
+  if (EPHEM_FAST_RE.test(normalized)) {
     return true;
   }
   if (!canonicalRoot) return false;
-  const resolved = safeRealpathLocal(rawPath);
+  const abs = resolve(trimmed);
+  if (abs === canonicalRoot || abs.startsWith(`${canonicalRoot}${sep}`)) {
+    return true;
+  }
+  const resolved = safeRealpathLocal(abs);
   if (!resolved) return false;
   return resolved === canonicalRoot || resolved.startsWith(`${canonicalRoot}${sep}`);
 }
@@ -240,6 +525,9 @@ export class EphemeralSessionManager {
       this._writeRegistryMarkerSync(rec);
       this._syncOrphanTimer(rec);
     }
+    if (this.records.size > 0) {
+      void ensureZstdRepairMod().catch(ignoreCleanupError);
+    }
   }
 
   addSessionCleanupHook(fn) {
@@ -385,6 +673,38 @@ export class EphemeralSessionManager {
     }
     if (lastErr) {
       logSuppressed(this.logger, 'ephemeral', lastErr, { level: 'debug', detail: 'writeRegistryMarkerSync failed' });
+    }
+  }
+
+  async _writeRegistryMarkerAsync(meta) {
+    if (!meta?.token || this._disposed) return;
+    const payload = JSON.stringify({
+      v: 1,
+      pid: process.pid,
+      bootId: this.bootId,
+      sessionId: meta.sessionId ?? null,
+      childSessionIds: Array.from(meta.childSessionIds ?? []),
+      workDir: meta.workDir,
+      token: meta.token,
+      dshHome: this.dshHome,
+      createdAtMs: meta.createdAtMs,
+      createdDigests: Array.from(meta.createdDigests ?? []),
+    });
+    for (const regDir of this._candidateRegistryDirs()) {
+      let tmp = '';
+      try {
+        await mkdir(regDir, { recursive: true, mode: 0o700 });
+        const target = this._registryFilePath(meta.token, regDir);
+        tmp = `${target}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
+        await writeFile(tmp, payload, { mode: 0o600 });
+        await rename(tmp, target);
+        return;
+      } catch (err) {
+        if (tmp) {
+          await unlink(tmp).catch(ignoreCleanupError);
+        }
+        logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: 'writeRegistryMarkerAsync failed' });
+      }
     }
   }
 
@@ -560,13 +880,29 @@ export class EphemeralSessionManager {
     this.records.set(sid, record);
     this._writeRegistryMarkerSync(record);
     this._syncOrphanTimer(record);
+    void ensureZstdRepairMod().catch(ignoreCleanupError);
     return record;
   }
 
   isEphemeralWorkDir(cwd) {
-    return (
-      isEphemeralScratchPath(cwd, this.realEphemeralRootDir || this.ephemeralRootDir) ||
-      isEphemeralScratchPath(cwd, this.realFallbackRootDir || this.fallbackEphemeralRootDir)
+    if (typeof cwd !== 'string') return false;
+    const trimmed = cwd.trim();
+    if (!trimmed) return false;
+    if (EPHEM_FAST_RE.test(trimmed.replace(/\\/g, '/'))) return true;
+    const primaryRoot = this.realEphemeralRootDir || this.ephemeralRootDir;
+    const fbRoot = this.realFallbackRootDir || this.fallbackEphemeralRootDir;
+    const abs = resolve(trimmed);
+    if (
+      (primaryRoot && (abs === primaryRoot || abs.startsWith(`${primaryRoot}${sep}`))) ||
+      (fbRoot && (abs === fbRoot || abs.startsWith(`${fbRoot}${sep}`)))
+    ) {
+      return true;
+    }
+    const resolved = safeRealpathLocal(abs);
+    if (!resolved) return false;
+    return Boolean(
+      (primaryRoot && (resolved === primaryRoot || resolved.startsWith(`${primaryRoot}${sep}`))) ||
+      (fbRoot && (resolved === fbRoot || resolved.startsWith(`${fbRoot}${sep}`))),
     );
   }
 
@@ -595,16 +931,23 @@ export class EphemeralSessionManager {
   }
 
   _findRecordForSessionOrCwd(sessionId, cwd = '') {
+    if (this.records.size === 0) return null;
     const sid = sessionId ? String(sessionId) : '';
     if (sid && this.records.has(sid)) return this.records.get(sid);
+    const trimmedCwd = typeof cwd === 'string' ? cwd.trim() : '';
+    let realCwd = null;
     for (const rec of this.records.values()) {
       if (sid && rec.childSessionIds.has(sid)) return rec;
-      if (typeof cwd === 'string' && cwd.trim()) {
-        const realCwd = safeRealpathLocal(cwd);
-        if (realCwd === rec.workDir || realCwd.startsWith(`${rec.workDir}${sep}`) || cwd.includes(rec.token)) {
+      if (trimmedCwd) {
+        let matched = Boolean(rec.token && trimmedCwd.includes(rec.token));
+        if (!matched && rec.workDir) {
+          if (realCwd === null) realCwd = safeRealpathLocal(trimmedCwd);
+          matched = Boolean(realCwd && (realCwd === rec.workDir || realCwd.startsWith(`${rec.workDir}${sep}`)));
+        }
+        if (matched) {
           if (sid && sid !== rec.sessionId && !rec.childSessionIds.has(sid)) {
             rec.childSessionIds.add(sid);
-            this._writeRegistryMarkerSync(rec);
+            void this._writeRegistryMarkerAsync(rec);
           }
           return rec;
         }
@@ -807,6 +1150,7 @@ export class EphemeralSessionManager {
     nextChildIds.delete(newSid);
     nextChildIds.delete(oldSid);
 
+    const nextStream = hub?.upstreamStreams?.get?.(`session:${newSid}`);
     const nextRec = {
       sessionId: newSid,
       workDir: rec.workDir,
@@ -814,7 +1158,7 @@ export class EphemeralSessionManager {
       createdAtMs: rec.createdAtMs,
       createdDigests: new Set(rec.createdDigests),
       childSessionIds: nextChildIds,
-      hasSubscribers: false,
+      hasSubscribers: Boolean(nextStream?.subscribers?.size > 0),
       isTurnActive: false,
       orphanTimer: null,
     };
@@ -1097,7 +1441,9 @@ export class EphemeralSessionManager {
   async _decodeTranscriptFileText(filePath) {
     const raw = await readFile(filePath);
     if (!raw || raw.length === 0) return '';
-    return filePath.endsWith('.zstd') ? decodeConcatenatedZstd(raw) : raw.toString('utf8');
+    if (!filePath.endsWith('.zstd')) return raw.toString('utf8');
+    const { decodeConcatenatedZstdAsync } = await ensureZstdRepairMod();
+    return decodeConcatenatedZstdAsync(raw);
   }
 
   async _scanTranscriptTree(targetPath, { digestsOut = null, childSidsOut = null, depth = 0 } = {}) {
@@ -1183,14 +1529,12 @@ export class EphemeralSessionManager {
           if (lSid && excludedSids?.has?.(lSid)) continue;
           let serialized = '';
           try {
-            serialized = JSON.stringify(entry).toLowerCase();
+            serialized = JSON.stringify(entry);
           } catch {
             serialized = '';
           }
           if (!serialized) continue;
-          for (const cand of [...remaining]) {
-            if (serialized.includes(cand)) remaining.delete(cand);
-          }
+          deleteMatchedDigestsFromText(serialized, remaining);
         }
       }
     } catch (err) {
@@ -1218,13 +1562,8 @@ export class EphemeralSessionManager {
           await walkSurviving(full, depth + 1);
         } else if (ent.isFile() && ent.name.includes('.jsonl')) {
           try {
-            const lowerText = (await this._decodeTranscriptFileText(full)).toLowerCase();
-            if (!lowerText) continue;
-            for (const cand of [...remaining]) {
-              if (lowerText.includes(cand)) {
-                remaining.delete(cand);
-              }
-            }
+            const text = await this._decodeTranscriptFileText(full);
+            deleteMatchedDigestsFromText(text, remaining);
           } catch (err) {
             ignoreCleanupError(err);
           }
@@ -1517,108 +1856,24 @@ export class EphemeralSessionManager {
   }
 
   _filterUnreferencedAttachmentDigestsSync(candidateDigests, excludedSidsSet, home) {
-    const remaining = new Set();
-    for (const rawHex of candidateDigests) {
-      const hex = String(rawHex || '').toLowerCase();
-      if (HEX_64_RE.test(hex)) remaining.add(hex);
-    }
-    for (const rec of this.records.values()) {
-      if (excludedSidsSet.has(rec.sessionId)) continue;
-      for (const activeHex of rec.createdDigests) {
-        remaining.delete(String(activeHex).toLowerCase());
-      }
-    }
-    if (remaining.size === 0) return remaining;
-
-    const sessionsRoot = join(home, 'sessions');
-    const walkSync = (dirPath, depth) => {
-      if (remaining.size === 0 || depth > 4) return;
-      let entries;
-      try {
-        entries = readdirSync(dirPath, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const ent of entries) {
-        if (remaining.size === 0) return;
-        if (ent.isSymbolicLink()) continue;
-        if (excludedSidsSet.has(ent.name)) continue;
-        const stem = ent.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
-        if (excludedSidsSet.has(stem)) continue;
-        const full = join(dirPath, ent.name);
-        if (ent.isDirectory()) {
-          walkSync(full, depth + 1);
-        } else if (ent.isFile() && ent.name.includes('.jsonl')) {
-          try {
-            const raw = readFileSync(full);
-            if (!raw || raw.length === 0) continue;
-            const lowerText = (ent.name.endsWith('.zstd') ? decodeConcatenatedZstd(raw) : raw.toString('utf8')).toLowerCase();
-            if (!lowerText) continue;
-            for (const cand of [...remaining]) {
-              if (lowerText.includes(cand)) remaining.delete(cand);
-            }
-          } catch (err) {
-            ignoreCleanupError(err);
-          }
-        }
-      }
-    };
-    if (existsSync(sessionsRoot)) {
-      walkSync(sessionsRoot, 0);
-    }
-    return remaining;
+    return filterUnreferencedAttachmentDigestsStaticSync(
+      candidateDigests,
+      excludedSidsSet,
+      home,
+      this.records.values(),
+    );
   }
 
   _shredEntrySync({ dshHome, sessionIds = [], workDir = '', token = '', createdDigests = [] }) {
-    const home = dshHome || this.dshHome;
-    const sessionsRoot = join(home, 'sessions');
-    const targetSidSet = new Set(sessionIds.filter(Boolean).map(String));
-    for (const sid of targetSidSet) {
-      if (isSafeSessionIdSegment(sid)) {
-        try {
-          rmSync(join(home, 'storages', 'session_projcache', 'sessions', `${sid}.json`), { force: true });
-        } catch (err) {
-          ignoreCleanupError(err);
-        }
-      }
-    }
-    try {
-      if (existsSync(sessionsRoot)) {
-        for (const ent of readdirSync(sessionsRoot, { withFileTypes: true })) {
-          if (!ent.isDirectory()) continue;
-          const slugDir = join(sessionsRoot, ent.name);
-          if (token && ent.name.includes(token)) {
-            try { rmSync(slugDir, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
-            continue;
-          }
-          for (const sid of targetSidSet) {
-            const candidate = join(slugDir, sid);
-            if (existsSync(candidate)) {
-              try { rmSync(candidate, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
-            }
-          }
-          try { rmdirSync(slugDir); } catch (err) { ignoreCleanupError(err); }
-        }
-      }
-    } catch (err) {
-      ignoreCleanupError(err);
-    }
-
-    const exclusiveDigests = this._filterUnreferencedAttachmentDigestsSync(createdDigests, targetSidSet, home);
-    const attRoot = join(home, 'attachments', 'v1');
-    for (const hex of exclusiveDigests) {
-      const prefix = hex.slice(0, 2);
-      for (const sub of ['objects', 'file-objects', 'blobs']) {
-        try { rmSync(join(attRoot, sub, prefix, hex), { force: true }); } catch (err) { ignoreCleanupError(err); }
-        try { rmdirSync(join(attRoot, sub, prefix)); } catch (err) { ignoreCleanupError(err); }
-      }
-      try { rmSync(join(attRoot, 'files', prefix, hex), { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
-      try { rmdirSync(join(attRoot, 'files', prefix)); } catch (err) { ignoreCleanupError(err); }
-    }
-
-    if (workDir && this._isContainedScratchDir(workDir)) {
-      try { rmSync(workDir, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
-    }
+    shredEntryStaticSync({
+      dshHome: dshHome || this.dshHome,
+      sessionIds,
+      workDir,
+      token,
+      createdDigests,
+      scratchRoots: this._candidateScratchRoots(),
+      activeRecords: this.records.values(),
+    });
   }
 
   _shredAllActiveSync() {
@@ -1642,9 +1897,13 @@ export class EphemeralSessionManager {
   dispose({ preserveActive = false } = {}) {
     if (this._disposed) return;
     this._disposed = true;
+    this._runtimeDeps = null;
+    this.cleanupHooks.length = 0;
     process.removeListener('exit', this._exitHandler);
     if (preserveActive && this.records.size > 0) {
       const stashByHome = (globalThis[HOT_RELOAD_STASH_KEY] ??= new Map());
+      const scratchRoots = this._candidateScratchRoots();
+      const registryDirs = this._candidateRegistryDirs();
       const stashed = [];
       for (const rec of this.records.values()) {
         if (rec.orphanTimer) {
@@ -1660,30 +1919,15 @@ export class EphemeralSessionManager {
           createdDigests: [...rec.createdDigests],
           childSessionIds: [...rec.childSessionIds],
           isTurnActive: rec.isTurnActive,
+          scratchRoots,
+          registryDirs,
         });
       }
       stashByHome.set(this.dshHome, stashed);
       this.records.clear();
       if (!globalThis[HOT_RELOAD_EXIT_HOOK_KEY]) {
         globalThis[HOT_RELOAD_EXIT_HOOK_KEY] = true;
-        process.once('exit', () => {
-          const map = globalThis[HOT_RELOAD_STASH_KEY];
-          if (!(map instanceof Map)) return;
-          for (const [, items] of map.entries()) {
-            if (!Array.isArray(items)) continue;
-            for (const item of items) {
-              this._shredEntrySync({
-                dshHome: item.dshHome,
-                sessionIds: [item.sessionId, ...(item.childSessionIds ?? [])],
-                workDir: item.workDir,
-                token: item.token,
-                createdDigests: item.createdDigests ?? [],
-              });
-              this._removeRegistryMarkerSync(item.token);
-            }
-          }
-          map.clear();
-        });
+        process.once('exit', shredHotReloadStashOnProcessExit);
       }
       return;
     }

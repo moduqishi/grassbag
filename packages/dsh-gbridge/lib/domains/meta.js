@@ -1,4 +1,4 @@
-import { homedir, hostname, arch, platform } from 'node:os';
+import { homedir, hostname, arch, platform, networkInterfaces } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -138,8 +138,8 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
       experimental: { ok: experimentalFeatures.length > 0, features: experimentalFeatures },
       sdui: { ok: true, version: 1 },
       webTicket: {
-        ok: mode !== 'lan' && ctx.get?.('webServer') !== undefined,
-        clientModulesMounted: ctx.get?.('clientModules') !== undefined,
+        ok: mode !== 'lan' && ctx?.get?.('webServer') !== undefined,
+        clientModulesMounted: ctx?.get?.('clientModules') !== undefined,
       },
       phoneTools: { ok: Boolean(phoneState?.active), reason: phoneState?.reason ?? 'disabled' },
     },
@@ -336,7 +336,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
         }
       : rawWsSnap;
 
-    const sessions = buildSessionsListData({ rawSessions, wsSnap, includeArchived, ephemeralSessions });
+    const sessions = buildSessionsListData({ rawSessions, wsSnap, includeArchived, ephemeralSessions: null });
     const workspacesData = buildWorkspacesListData({ wsSnap, rawSessions, ephemeralSessions });
     const modelsOk = modelsRes.status === 'fulfilled' && modelsRes.value !== null;
     const account = accountRes.status === 'fulfilled' ? accountRes.value : null;
@@ -426,16 +426,47 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
       throw new GbridgeError(501, 'gbridge/web_unavailable_on_lan_bridge', 'Desktop LAN Bridge (:3081) is an API-only bridge; launch `dsh web` for Official WebUI');
     }
     const body = await readJsonBody(req);
-    const webServer = ctx.get?.('webServer');
+    const webServer = ctx?.get?.('webServer');
     if (!webServer) {
       throw new GbridgeError(503, 'gbridge/web_unavailable', 'DSH webServer is not mounted on this host');
     }
-    const connection = ctx.get?.('connection');
+    const connection = ctx?.get?.('connection');
     // On Android UDS (`mode === 'uds'`), Host header is synthetic `localhost` (port 80) — always use webServer origin!
     // Only trust X-Forwarded-* headers when DSH explicitly allows remote reverse-proxy authorities,
-    // and strictly validate host[:port] syntax to prevent host-header injection leaking DSH launch tokens.
+    // and when remote authorities are disabled, only accept Host headers matching loopback, this machine's
+    // own network interface IPs, or this machine's local hostname (preventing Host-header token exfiltration).
     const strictHostRe = /^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(:\d{1,5})?$/;
     const trustForwarded = Boolean(connection?.allowsRemoteAuthorities);
+    const isTrustedLocalHostName = (rawHostname) => {
+      const h = String(rawHostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+      if (!h) return false;
+      if (
+        h === 'localhost' ||
+        h === '::1' ||
+        h === '0:0:0:0:0:0:0:1' ||
+        h.startsWith('127.') ||
+        h.startsWith('::ffff:127.')
+      ) {
+        return true;
+      }
+      const selfHost = String(hostname() || '').trim().toLowerCase().replace(/\.local\.?$/, '');
+      if (selfHost && (h === selfHost || h === `${selfHost}.local`)) {
+        return true;
+      }
+      try {
+        const ifaces = networkInterfaces();
+        for (const list of Object.values(ifaces)) {
+          for (const item of list || []) {
+            if (item?.address && String(item.address).toLowerCase() === h) {
+              return true;
+            }
+          }
+        }
+      } catch {
+        // Ignore interface enumeration errors.
+      }
+      return false;
+    };
     const rawXfProto = trustForwarded ? String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() : '';
     const xfProto = rawXfProto === 'http' || rawXfProto === 'https' ? rawXfProto : '';
     const rawXfHost = trustForwarded ? String(req.headers['x-forwarded-host'] || '').split(',')[0].trim() : '';
@@ -455,7 +486,13 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
         const candWithDefault = /:\d+$/.test(candLower) && !candLower.endsWith(']')
           ? candLower
           : `${candLower}:${defaultPort}`;
-        if (!parsed.username && !parsed.password && parsed.pathname === '/' && effectiveParsedHost === candWithDefault) {
+        if (
+          !parsed.username &&
+          !parsed.password &&
+          parsed.pathname === '/' &&
+          effectiveParsedHost === candWithDefault &&
+          (trustForwarded || isTrustedLocalHostName(parsed.hostname))
+        ) {
           baseUrl = `${parsed.protocol}//${parsed.host}`;
         }
       } catch (err) {

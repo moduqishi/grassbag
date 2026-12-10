@@ -25,17 +25,21 @@ export const DNS_TYPE_ANY = 255;
 export const DNS_CLASS_IN = 1;
 const DNS_CLASS_IN_FLUSH = 0x8001;
 
-/** Sanitize a DNS label for safe single-label instance/host names (max 63 UTF-8 bytes). */
-export function sanitizeDnsLabel(raw, fallback = 'GrassBag') {
+/** Sanitize a DNS label for safe single-label instance/host names (max `maxBytes` UTF-8 bytes, codepoint-safe). */
+export function sanitizeDnsLabel(raw, fallback = 'GrassBag', maxBytes = 60) {
   const cleaned = String(raw || '')
+    .replace(/\.local\.?$/i, '')
     .replace(/[\r\n\t\x00-\x1f.]+/g, '-')
     .replace(/\s+/g, ' ')
     .trim();
   const base = cleaned || fallback;
-  let out = base;
-  while (Buffer.byteLength(out, 'utf8') > 60 && out.length > 1) {
-    out = out.slice(0, -1);
+  const limit = Math.max(4, Math.min(63, Number(maxBytes) || 60));
+  if (Buffer.byteLength(base, 'utf8') <= limit) return base;
+  const chars = Array.from(base);
+  while (chars.length > 1 && Buffer.byteLength(chars.join(''), 'utf8') > limit) {
+    chars.pop();
   }
+  const out = chars.join('').trim();
   return out || fallback;
 }
 
@@ -76,7 +80,10 @@ export function decodeDnsName(buf, startOffset = 0) {
       continue;
     }
     offset += 1;
-    if (offset + len > buf.length) break;
+    if (offset + len > buf.length) {
+      if (!jumped) nextOffset = buf.length;
+      break;
+    }
     labels.push(buf.subarray(offset, offset + len).toString('utf8'));
     offset += len;
     if (!jumped) nextOffset = offset;
@@ -182,7 +189,7 @@ export function buildMdnsAnnouncementPacket({
     records.push(encodeResourceRecord({
       name: hostFqdn,
       type: DNS_TYPE_A,
-      cls: DNS_CLASS_IN_FLUSH,
+      cls: DNS_CLASS_IN,
       ttl,
       rdata,
     }));
@@ -248,8 +255,9 @@ export function startMdnsAdvertiser({
   let ready = false;
 
   const instanceNameFor = () => {
-    const base = sanitizeDnsLabel(current.hostName, 'DSH');
-    return `${base} (${current.port})`;
+    const suffix = ` (${current.port})`;
+    const base = sanitizeDnsLabel(current.hostName, 'DSH', 60 - Buffer.byteLength(suffix, 'utf8'));
+    return `${base}${suffix}`;
   };
 
   const buildPacket = ({ ttl = 120, includeServiceEnum = false } = {}) => {
@@ -295,6 +303,14 @@ export function startMdnsAdvertiser({
       ready = false;
       logSuppressed(logger, 'mdns', err, { level: 'debug', detail: 'mDNS UDP socket unavailable (non-fatal)' });
     });
+    let lastQueryReplyAt = 0;
+    const ANSWERABLE_TYPES = new Set([
+      DNS_TYPE_PTR,
+      DNS_TYPE_SRV,
+      DNS_TYPE_TXT,
+      DNS_TYPE_A,
+      DNS_TYPE_ANY,
+    ]);
     socket.on('message', (msg) => {
       if (disposed || !ready) return;
       const questions = parseMdnsQueryQuestions(msg);
@@ -304,7 +320,8 @@ export function startMdnsAdvertiser({
       let matched = false;
       let wantEnum = false;
       for (const q of questions) {
-        if (q.name === DNS_SD_ENUM_TYPE) {
+        if (!ANSWERABLE_TYPES.has(q.type)) continue;
+        if (q.name === DNS_SD_ENUM_TYPE && (q.type === DNS_TYPE_PTR || q.type === DNS_TYPE_ANY)) {
           matched = true;
           wantEnum = true;
           break;
@@ -315,7 +332,11 @@ export function startMdnsAdvertiser({
         }
       }
       if (matched) {
-        announce(wantEnum);
+        const now = Date.now();
+        if (now - lastQueryReplyAt >= 400) {
+          lastQueryReplyAt = now;
+          announce(wantEnum);
+        }
       }
     });
     socket.bind(MDNS_PORT, () => {
@@ -326,7 +347,27 @@ export function startMdnsAdvertiser({
       try {
         socket.setMulticastTTL(255);
         socket.setMulticastLoopback(true);
-        socket.addMembership(MDNS_ADDR);
+        let joinedAny = false;
+        try {
+          socket.addMembership(MDNS_ADDR);
+          joinedAny = true;
+        } catch {
+          // Try explicit per-interface membership below.
+        }
+        const ips = typeof getIpv4List === 'function' ? getIpv4List() : [];
+        for (const ip of ips) {
+          if (typeof ip === 'string' && !ip.startsWith('127.') && ip !== '0.0.0.0') {
+            try {
+              socket.addMembership(MDNS_ADDR, ip);
+              joinedAny = true;
+            } catch {
+              // Ignore duplicate/unsupported interface membership.
+            }
+          }
+        }
+        if (!joinedAny) {
+          throw new Error('no multicast-capable IPv4 interface joined');
+        }
         ready = true;
         socket.unref?.();
         announce(true);

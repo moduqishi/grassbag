@@ -10,10 +10,15 @@
  * runtime notices never pollute the mobile composer queue tray.
  */
 
-export function isUserAuthoredInboxMessage(msg) {
+export function isUserAuthoredInboxMessage(msg, outerSource = undefined) {
   if (!msg || typeof msg !== 'object') return false;
-  const src = msg.source;
-  if (src == null || typeof src !== 'object') return true;
+  const src = msg.source ?? outerSource;
+  if (src == null) return true;
+  if (typeof src === 'string') {
+    const clean = src.trim().toLowerCase();
+    return clean === '' || clean === 'user';
+  }
+  if (typeof src !== 'object') return true;
   if (src.kind === undefined || src.kind === null || src.kind === '') return true;
   return String(src.kind).toLowerCase() === 'user';
 }
@@ -73,7 +78,7 @@ export function extractInboxMessageTextAndAttachments(rawItem) {
 export function normalizeInboxMessage(rawItem, mode) {
   if (!rawItem || typeof rawItem !== 'object') return null;
   const msg = rawItem.message && typeof rawItem.message === 'object' ? rawItem.message : rawItem;
-  if (!isUserAuthoredInboxMessage(msg)) return null;
+  if (!isUserAuthoredInboxMessage(msg, rawItem.source)) return null;
   const id = String(rawItem.id ?? msg.id ?? rawItem.itemId ?? '').trim();
   if (!id) return null;
 
@@ -225,16 +230,24 @@ export class InboxSpliceTracker {
 
     if (target === 'next-step') {
       if (removedCount > 0 && splice.outcome !== 'canceled') {
-        this.claimedNextStepIds.clear();
-        for (const msg of removed) {
-          if (msg && msg.id != null && isUserAuthoredInboxMessage(msg)) {
-            this.claimedNextStepIds.add(String(msg.id));
+        // Keep previously claimed user steer IDs intact when internal runtime/system notices
+        // traverse `next-step` before `user/message` consumes the claimed user steer ID!
+        for (const item of removed) {
+          const innerMsg = item?.message && typeof item.message === 'object' ? item.message : item;
+          const id = item?.id ?? innerMsg?.id;
+          if (id != null && isUserAuthoredInboxMessage(innerMsg, item?.source)) {
+            this.claimedNextStepIds.add(String(id));
+            if (this.claimedNextStepIds.size > 64) {
+              const oldest = this.claimedNextStepIds.values().next().value;
+              if (oldest !== undefined) this.claimedNextStepIds.delete(oldest);
+            }
           }
         }
       } else if (inserted.length > 0) {
-        for (const msg of inserted) {
-          if (msg && msg.id != null) {
-            this.claimedNextStepIds.delete(String(msg.id));
+        for (const item of inserted) {
+          const id = item?.id ?? item?.message?.id;
+          if (id != null) {
+            this.claimedNextStepIds.delete(String(id));
           }
         }
       }

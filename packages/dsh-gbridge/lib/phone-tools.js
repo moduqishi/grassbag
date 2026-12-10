@@ -293,8 +293,30 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
 
   let keepaliveRetryTimer = null;
   let phoneStateDisposed = false;
-  const syncKeepaliveState = (reason = '', { force = false, sessionId = null, turnId = null } = {}) => {
-    if (phoneStateDisposed) return false;
+  let keepaliveInFlight = false;
+  let keepaliveDirty = false;
+  let pendingKeepaliveMeta = { reason: '', force: false, sessionId: null, turnId: null };
+  const MAX_STALE_TURN_MS = 15 * 60 * 1000;
+
+  const pruneStaleActiveTurns = () => {
+    if (activeTurnBySession.size === 0) return;
+    const cutoff = Date.now() - MAX_STALE_TURN_MS;
+    for (const [sid, entry] of activeTurnBySession.entries()) {
+      const touchedAt = typeof entry === 'object' && entry ? entry.touchedAt : 0;
+      if (touchedAt > 0 && touchedAt < cutoff) {
+        activeTurnBySession.delete(sid);
+        phoneActiveSessions.delete(sid);
+      }
+    }
+  };
+
+  const flushKeepaliveLoop = () => {
+    if (phoneStateDisposed || keepaliveInFlight || !keepaliveDirty) return;
+    pruneStaleActiveTurns();
+    const meta = pendingKeepaliveMeta;
+    keepaliveDirty = false;
+    pendingKeepaliveMeta = { reason: '', force: false, sessionId: null, turnId: null };
+
     const activeTurns = activeTurnBySession.size;
     const activeJobs = countActiveJobs();
     const active = activeTurns > 0 || activeJobs > 0;
@@ -302,20 +324,21 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
       activeTurns !== lastReportedTurns ||
       activeJobs !== lastReportedJobs;
     ensureKeepaliveHeartbeat(activeTurns + activeJobs);
-    if (!force && !changed) return false;
-    // On heartbeat ticks when nothing is active anymore, still emit once if previously active to release locks.
-    if (!active && !lastReportedActive && !changed) return false;
+    if (!meta.force && !changed) return;
+    if (!active && !lastReportedActive && !changed) return;
     if (keepaliveRetryTimer) {
       clearTimeout(keepaliveRetryTimer);
       keepaliveRetryTimer = null;
     }
+
+    keepaliveInFlight = true;
     callDaemon('/v1/keepalive', {
       active,
       activeTurns,
       activeJobs,
-      ...(reason ? { reason } : {}),
-      ...(sessionId ? { sessionId } : {}),
-      ...(turnId ? { turnId } : {}),
+      ...(meta.reason ? { reason: meta.reason } : {}),
+      ...(meta.sessionId ? { sessionId: meta.sessionId } : {}),
+      ...(meta.turnId ? { turnId: meta.turnId } : {}),
     }, undefined, 8_000)
       .then(() => {
         // Commit reported state strictly AFTER Android PhoneControlDaemon acknowledges it!
@@ -324,7 +347,7 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
         lastReportedJobs = activeJobs;
       })
       .catch((err) => {
-        logSuppressed(logger, 'phone-tools', err, { level: 'debug', detail: `keepalive sync (${reason || 'state'}) failed, retrying` });
+        logSuppressed(logger, 'phone-tools', err, { level: 'debug', detail: `keepalive sync (${meta.reason || 'state'}) failed, retrying` });
         if (!phoneStateDisposed && !keepaliveRetryTimer) {
           keepaliveRetryTimer = setTimeout(() => {
             keepaliveRetryTimer = null;
@@ -332,7 +355,36 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
           }, 2_000);
           keepaliveRetryTimer.unref?.();
         }
+      })
+      .finally(() => {
+        keepaliveInFlight = false;
+        if (keepaliveDirty && !phoneStateDisposed) {
+          flushKeepaliveLoop();
+        }
       });
+  };
+
+  const syncKeepaliveState = (reason = '', { force = false, sessionId = null, turnId = null } = {}) => {
+    if (phoneStateDisposed) return false;
+    pruneStaleActiveTurns();
+    const activeTurns = activeTurnBySession.size;
+    const activeJobs = countActiveJobs();
+    const active = activeTurns > 0 || activeJobs > 0;
+    const changed = active !== lastReportedActive ||
+      activeTurns !== lastReportedTurns ||
+      activeJobs !== lastReportedJobs;
+    ensureKeepaliveHeartbeat(activeTurns + activeJobs);
+    if (!force && !changed && !keepaliveInFlight) return false;
+    if (!active && !lastReportedActive && !changed && !keepaliveInFlight) return false;
+
+    keepaliveDirty = true;
+    pendingKeepaliveMeta = {
+      reason: reason || pendingKeepaliveMeta.reason,
+      force: Boolean(force || pendingKeepaliveMeta.force),
+      sessionId: sessionId ?? pendingKeepaliveMeta.sessionId,
+      turnId: turnId ?? pendingKeepaliveMeta.turnId,
+    };
+    flushKeepaliveLoop();
     return true;
   };
 
@@ -478,9 +530,16 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
   const notifyTurnStart = (sessionId, turnId = null) => {
     const sid = sessionId ? String(sessionId) : null;
     if (!sid) return false;
-    const tid = String(turnId || `turn-${Date.now()}`);
-    activeTurnBySession.set(sid, tid);
-    syncKeepaliveState('turn_start', { force: true, sessionId: sid, turnId: tid });
+    const existing = activeTurnBySession.get(sid);
+    const existingTid = typeof existing === 'object' && existing ? existing.turnId : existing;
+    const tid = String(turnId || existingTid || `turn-${Date.now()}`);
+    const alreadyTracked = Boolean(existingTid);
+    activeTurnBySession.set(sid, { turnId: tid, touchedAt: Date.now() });
+    syncKeepaliveState('turn_start', {
+      force: !alreadyTracked || !lastReportedActive,
+      sessionId: sid,
+      turnId: tid,
+    });
     return true;
   };
 
@@ -600,10 +659,19 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
           async execute(args, execCtx) {
             const fallbackSid = activeTurnBySession.size === 1 ? [...activeTurnBySession.keys()][0] : null;
             const sessionId = execCtx?.agent?.session?.id ?? execCtx?.session?.id ?? fallbackSid;
-            hasUsedPhoneToolInWave = true;
-            if (sessionId) phoneActiveSessions.add(sessionId);
+            if (sessionId) {
+              phoneActiveSessions.add(sessionId);
+              const existing = activeTurnBySession.get(sessionId);
+              if (existing && typeof existing === 'object') {
+                existing.touchedAt = Date.now();
+              }
+            } else {
+              hasUsedPhoneToolInWave = true;
+            }
+            const trackedEntry = sessionId ? activeTurnBySession.get(sessionId) : null;
+            const trackedTurnId = typeof trackedEntry === 'object' && trackedEntry ? trackedEntry.turnId : trackedEntry;
             const turnId = execCtx?.turnId
-              ?? (sessionId ? activeTurnBySession.get(sessionId) : null)
+              ?? trackedTurnId
               ?? execCtx?.rootCallId
               ?? execCtx?.callId
               ?? null;
@@ -678,10 +746,12 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
   if (immediateTools && typeof immediateTools.register === 'function') {
     registerAllOn(immediateTools);
   } else if (typeof ctx.inject === 'function') {
-    ctx.inject(['tools'], (toolCtx) => {
+    const offInject = ctx.inject(['tools'], (toolCtx) => {
+      if (phoneStateDisposed) return;
       const targetTools = toolCtx.tools ?? toolCtx.get?.('tools');
       if (typeof toolCtx.effect === 'function') {
         toolCtx.effect(() => {
+          if (phoneStateDisposed) return () => {};
           const before = disposers.length;
           registerAllOn(targetTools);
           const added = disposers.splice(before);
@@ -696,6 +766,7 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
         registerAllOn(targetTools);
       }
     });
+    if (typeof offInject === 'function') disposers.push(offInject);
   }
 
   return {

@@ -23,8 +23,10 @@ export class SduiRegistry {
       title: String(surface.title || id),
       subtitle: typeof surface.subtitle === 'string' ? surface.subtitle : '',
       icon: typeof surface.icon === 'string' ? surface.icon : 'squares_four',
-      placement: surface.placement || 'tools', // 'tools' | 'settings' | 'session_tab'
-      order: typeof surface.order === 'number' ? surface.order : 100,
+      placement: typeof surface.placement === 'string' && surface.placement.trim()
+        ? surface.placement.trim()
+        : 'tools', // 'tools' | 'settings' | 'session_tab'
+      order: typeof surface.order === 'number' && Number.isFinite(surface.order) ? surface.order : 100,
       render: surface.render,
       onAction: typeof surface.onAction === 'function' ? surface.onAction : null,
     };

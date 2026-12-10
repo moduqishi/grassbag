@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
-import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { copyFile, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { createReadStream, existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -15,7 +15,10 @@ import { logSuppressed } from '../diagnostics.js';
 let archiveInspectorModulePromise = null;
 function loadArchiveInspector() {
   if (!archiveInspectorModulePromise) {
-    archiveInspectorModulePromise = import('../archive-inspector.js');
+    archiveInspectorModulePromise = import('../archive-inspector.js').catch((err) => {
+      archiveInspectorModulePromise = null;
+      throw err;
+    });
   }
   return archiveInspectorModulePromise;
 }
@@ -205,11 +208,11 @@ export async function ensureExplicitWorkspaceForPath(ctx, gateway, dirPath, { ti
   return null;
 }
 
-function fallbackBrowseDir(targetPath, { relativeTo = null, includeDotfiles = false } = {}) {
+async function fallbackBrowseDir(targetPath, { relativeTo = null, includeDotfiles = false } = {}) {
   const expanded = expandHomePath(targetPath);
   const dir = resolve(expanded || homedir());
   const relRoot = relativeTo ? safeRealpath(relativeTo) : null;
-  const dirents = readdirSync(dir, { withFileTypes: true });
+  const dirents = await readdir(dir, { withFileTypes: true });
   const entries = dirents
     .filter((d) => {
       if (d.name === '.git' || d.name === 'node_modules') return !includeDotfiles ? false : d.name !== '.git';
@@ -870,7 +873,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         }
       }
     }
-    sendJson(res, 200, { v: 1, ...fallbackBrowseDir(safePath) });
+    sendJson(res, 200, { v: 1, ...(await fallbackBrowseDir(safePath)) });
   }, { domain: 'files' });
 
   router.post('/fs/mkdir', async (req, res, { peer }) => {
@@ -897,7 +900,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         logSuppressed(ctx?.logger, 'workspace', err, { detail: `directoryPicker/createDirectory failed for ${fullTarget}, falling back to mkdirSync` });
       }
     }
-    mkdirSync(fullTarget, { recursive: true });
+    await mkdir(fullTarget, { recursive: true });
     sendJson(res, 201, { v: 1, path: fullTarget, created: true });
   }, { domain: 'files' });
 
@@ -971,7 +974,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const { realBase, fullPath: targetDir } = assertContainedWorkspacePath(dirPath, relPath);
     sendJson(res, 200, {
       v: 1,
-      entries: fallbackBrowseDir(targetDir, { relativeTo: realBase, includeDotfiles: true }),
+      entries: await fallbackBrowseDir(targetDir, { relativeTo: realBase, includeDotfiles: true }),
     });
   }, { domain: 'files' });
 
@@ -1155,8 +1158,9 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (isUtf16Le) {
       decodedText = rawBuf.subarray(2).toString('utf16le');
     } else if (isUtf16Be) {
-      const swapped = Buffer.from(rawBuf.subarray(2));
-      swapped.swap16();
+      const evenBodyLen = (rawBuf.length - 2) & ~1;
+      const swapped = Buffer.from(rawBuf.subarray(2, 2 + evenBodyLen));
+      if (swapped.length > 0) swapped.swap16();
       decodedText = swapped.toString('utf16le');
     } else {
       decodedText = rawBuf.toString('utf8').replace(/^\uFEFF/, '');
@@ -1662,6 +1666,17 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
 
   router.post('/workspaces/:id/git/push', async (req, res, { params, searchParams, peer }) => {
     const body = await readJsonBody(req).catch(() => ({}));
+    const remoteName = body.remote !== undefined && body.remote !== null && String(body.remote).trim() !== ''
+      ? String(body.remote).trim()
+      : 'origin';
+    if (
+      !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/.test(remoteName) ||
+      remoteName.includes('..') ||
+      remoteName.includes('://') ||
+      remoteName.includes(':')
+    ) {
+      throw new GbridgeError(400, 'gbridge/invalid_git_remote', `invalid Git remote name: ${remoteName}`);
+    }
     const { execOpts } = await resolveGitRepoDirOrThrow(params.id, body.sessionId || searchParams.get('sessionId'), peer);
     const pushOpts = { ...execOpts, timeout: 30_000 };
     try {
@@ -1669,11 +1684,11 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         .then(() => true)
         .catch(() => false);
       let out;
-      if (hasUpstream) {
+      if (hasUpstream && !body.remote) {
         out = await runGitAsync(['push'], pushOpts);
       } else {
         const branch = (await runGitAsync(['rev-parse', '--abbrev-ref', 'HEAD'], execOpts)).trim();
-        out = await runGitAsync(['push', '-u', body.remote ? String(body.remote) : 'origin', branch], pushOpts);
+        out = await runGitAsync(['push', '-u', '--', remoteName, branch], pushOpts);
       }
       sendJson(res, 200, { v: 1, pushed: true, output: String(out || '').trim() });
     } catch (err) {
@@ -1831,11 +1846,13 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
         await rm(fullPath, { recursive: true, force: true }).catch(() => {});
       }
     }
-    await runGitAsync(['read-tree', found.treeSha], rootOpts);
-    await runGitAsync(['checkout-index', '-a', '-f'], rootOpts);
-    const hasHead = await runGitAsync(['rev-parse', '--verify', 'HEAD'], rootOpts).then(() => true).catch(() => false);
-    if (hasHead) {
-      await runGitAsync(['read-tree', 'HEAD'], rootOpts).catch(() => {});
+    const tmpIdx = join(gitMetaDir, `gb-restore-idx-${randomUUID().slice(0, 8)}`);
+    const idxEnv = { ...process.env, GIT_INDEX_FILE: tmpIdx };
+    try {
+      await runGitAsync(['read-tree', found.treeSha], { ...rootOpts, env: idxEnv });
+      await runGitAsync(['checkout-index', '-a', '-f'], { ...rootOpts, env: idxEnv });
+    } finally {
+      await unlink(tmpIdx).catch(() => {});
     }
     SAFE_REALPATH_CACHE.clear();
     sendJson(res, 200, { v: 1, restored: true, checkpoint: found, autoBackup: backup });
@@ -1952,12 +1969,20 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     sendJson(res, 200, { v: 1, ports });
   }, { domain: 'files' });
 
-  const handlePortPreviewProxy = async (req, res, { params, searchParams }) => {
+  const handlePortPreviewProxy = async (req, res, { params, searchParams, lanPort }) => {
     const port = Number(params.port);
     if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 5037) {
       throw new GbridgeError(400, 'gbridge/invalid_preview_port', 'preview port must be an unprivileged user port (1024-65535)');
     }
-    const restPath = params.rest ? `/${params.rest}` : (req.url?.includes(`/preview/${port}/`) ? '/' : '/');
+    const ownWebPort = Number(ctx?.get?.('webServer')?.port ?? ctx?.webServer?.port ?? 0);
+    if ((Number.isInteger(Number(lanPort)) && port === Number(lanPort)) || (ownWebPort > 0 && port === ownWebPort)) {
+      throw new GbridgeError(403, 'gbridge/preview_self_forbidden', 'cannot proxy preview requests back into the DSH/gbridge server port');
+    }
+    const rawPathname = String(req.url || '').split('?')[0];
+    const hadTrailingSlash = rawPathname.length > 1 && rawPathname.endsWith('/');
+    const restPath = params.rest
+      ? `/${params.rest}${hadTrailingSlash && !params.rest.endsWith('/') ? '/' : ''}`
+      : '/';
     const fwdParams = new URLSearchParams(searchParams);
     fwdParams.delete('__gb_token');
     const qs = fwdParams.toString();
@@ -1968,7 +1993,7 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     const bodyBuf = hasBody ? await readRawBody(req, 16 * 1024 * 1024) : null;
 
     const fwdHeaders = {
-      host: `127.0.0.1:${port}`,
+      host: `localhost:${port}`,
       'accept-encoding': 'identity', // uncompressed so Flutter loopback proxy can inject inspector script cleanly
     };
     for (const hdr of ['accept', 'accept-language', 'content-type', 'user-agent', 'cache-control']) {
@@ -1980,10 +2005,10 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
       fwdHeaders['content-length'] = String(bodyBuf.length);
     }
 
-    await new Promise((resolveProxy, rejectProxy) => {
+    const proxyToHost = (hostname) => new Promise((resolveProxy, rejectProxy) => {
       const upstreamReq = httpRequest(
         {
-          hostname: '127.0.0.1',
+          hostname,
           port,
           method,
           path: targetPath,
@@ -2019,21 +2044,45 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
           });
         },
       );
+      const onClientClose = () => {
+        if (!res.writableEnded) {
+          upstreamReq.destroy();
+        }
+      };
+      res.once('close', onClientClose);
+      upstreamReq.once('close', () => {
+        res.removeListener('close', onClientClose);
+      });
       upstreamReq.on('timeout', () => {
-        upstreamReq.destroy(new GbridgeError(504, 'gbridge/preview_timeout', `local server 127.0.0.1:${port} timed out`));
+        upstreamReq.destroy(new GbridgeError(504, 'gbridge/preview_timeout', `local server ${hostname}:${port} timed out`));
       });
       upstreamReq.on('error', (err) => {
-        if (err instanceof GbridgeError) {
-          rejectProxy(err);
-        } else {
-          rejectProxy(new GbridgeError(502, 'gbridge/preview_unreachable', `cannot connect to 127.0.0.1:${port}: ${err?.code || err?.message || 'error'}`));
-        }
+        rejectProxy(err);
       });
       if (bodyBuf && bodyBuf.length > 0) {
         upstreamReq.write(bodyBuf);
       }
       upstreamReq.end();
     });
+
+    try {
+      await proxyToHost('127.0.0.1');
+    } catch (firstErr) {
+      if (firstErr?.code === 'ECONNREFUSED') {
+        try {
+          await proxyToHost('::1');
+          return;
+        } catch (_v6Err) {
+          // Report original 502 unreachable error below.
+        }
+      }
+      if (firstErr instanceof GbridgeError) throw firstErr;
+      throw new GbridgeError(
+        502,
+        'gbridge/preview_unreachable',
+        `cannot connect to localhost:${port}: ${firstErr?.code || firstErr?.message || 'error'}`,
+      );
+    }
   };
 
   router.get('/preview/:port/:rest*', handlePortPreviewProxy, { domain: 'files' });

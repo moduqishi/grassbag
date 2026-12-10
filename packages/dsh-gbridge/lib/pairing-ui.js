@@ -20,7 +20,11 @@ function escapeHtml(raw) {
 
 export function renderPairingDashboardHtml(
   snapshot,
-  { apiPath = '/api/gbridge/pairing', presetsApiPath = '/api/gbridge/presets' } = {},
+  {
+    apiPath = '/api/gbridge/pairing',
+    presetsApiPath = '/api/gbridge/presets',
+    modelsApiPath = '/api/gbridge/models-dev',
+  } = {},
 ) {
   const safeJson = JSON.stringify(snapshot).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   const title = `GrassBag 手机连接 · ${escapeHtml(snapshot.hostName || 'DSH')}`;
@@ -38,6 +42,7 @@ export function renderPairingDashboardHtml(
     --text: #0f172a;
     --text2: #475569;
     --text3: #64748b;
+    --muted: #64748b;
     --accent: #0f766e;
     --accent-fg: #ffffff;
     --accent-soft: rgba(15,118,110,0.11);
@@ -56,6 +61,7 @@ export function renderPairingDashboardHtml(
       --text: #f1f5f9;
       --text2: #cbd5e1;
       --text3: #94a3b8;
+      --muted: #94a3b8;
       --accent: #2dd4bf;
       --accent-fg: #042f2e;
       --accent-soft: rgba(45,212,191,0.14);
@@ -203,6 +209,23 @@ export function renderPairingDashboardHtml(
       <div class="meta" id="meta-bar"></div>
     </div>
 
+    <section id="models-autocomplete-card" style="margin-top:20px;padding-top:18px;border-top:1px solid var(--stroke)">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <div>
+          <div style="font-size:15px;font-weight:700">自动补全模型参数（models.dev）</div>
+          <div style="font-size:12px;color:var(--text3);margin-top:3px">自动为已配置渠道补全模型显示名称、上下文窗口、最大输出 Token、视觉多模态与推理挡位。</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text2);cursor:pointer">
+            <input type="checkbox" id="models-overwrite-cb" />
+            覆盖校准已有参数
+          </label>
+          <button class="btn primary" id="autocomplete-models-btn" style="padding:6px 12px;font-size:12px">一键补全模型参数</button>
+        </div>
+      </div>
+      <div id="models-autocomplete-status" style="margin-top:8px;font-size:12px;color:var(--accent);display:none"></div>
+    </section>
+
     <section class="preset-card" id="preset-card" style="margin-top:20px;padding-top:18px;border-top:1px solid var(--stroke)">
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
         <div>
@@ -222,6 +245,7 @@ export function renderPairingDashboardHtml(
 <script>
 const API_PATH = ${JSON.stringify(apiPath)};
 const PRESETS_API_PATH = ${JSON.stringify(presetsApiPath)};
+const MODELS_API_PATH = ${JSON.stringify(modelsApiPath)};
 let state = ${safeJson};
 let selectedIdx = 0;
 let moreOpen = false;
@@ -502,7 +526,7 @@ async function loadPresetsList() {
       info.style.cssText = 'flex:1 1 200px;min-width:160px';
       info.innerHTML = '<div style="font-size:13px;font-weight:700;color:var(--text)">' + escapeHtml(p.name || p.id) +
         ' <span style="font-family:monospace;font-size:11px;font-weight:400;color:var(--muted)">' + escapeHtml(p.id) + '</span>' +
-        (p.isDefault ? ' <span style="font-size:10.5px;padding:1px 6px;border-radius:6px;background:rgba(15,118,110,0.14);color:#0f766e">默认</span>' : '') +
+        (p.isDefault ? ' <span style="font-size:10.5px;padding:1px 6px;border-radius:6px;background:var(--accent-soft);color:var(--accent)">默认</span>' : '') +
         '</div>' + (p.description ? '<div style="font-size:11.5px;color:var(--muted);margin-top:2px">' + escapeHtml(p.description) + '</div>' : '');
       const btns = document.createElement('div');
       btns.style.cssText = 'display:flex;gap:6px;flex-shrink:0';
@@ -580,6 +604,36 @@ document.getElementById('export-all-presets-btn').onclick = async () => {
   } catch (e) { showToast('导出失败：' + (e && e.message ? e.message : String(e))); }
 };
 document.getElementById('refresh-presets-btn').onclick = () => { void loadPresetsList(); };
+document.getElementById('autocomplete-models-btn').onclick = async () => {
+  const btn = document.getElementById('autocomplete-models-btn');
+  const statusEl = document.getElementById('models-autocomplete-status');
+  const overwrite = Boolean(document.getElementById('models-overwrite-cb').checked);
+  btn.disabled = true;
+  statusEl.style.display = 'block';
+  statusEl.style.color = 'var(--text3)';
+  statusEl.textContent = '正在从 models.dev 检索并补全模型参数…';
+  try {
+    const res = await fetch(MODELS_API_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ action: 'applyAll', overwrite }),
+    });
+    const data = await parseSafeJson(res);
+    if (!res.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
+    statusEl.style.color = 'var(--accent)';
+    if (data && data.modelsUpdated > 0) {
+      statusEl.textContent = '已自动补全 ' + data.providersUpdated + ' 个渠道共 ' + data.modelsUpdated + ' 个模型的参数。';
+    } else {
+      statusEl.textContent = '已扫描全部渠道，当前可识别模型参数均已完整（勾选「覆盖校准」可强制同步最新参数）。';
+    }
+  } catch (e) {
+    statusEl.style.color = 'var(--err)';
+    statusEl.textContent = '补全失败：' + (e && e.message ? e.message : String(e));
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 render();
 void loadPresetsList();

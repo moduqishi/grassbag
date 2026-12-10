@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { ignoreCleanupError } from './diagnostics.js';
 
 export const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB for JSON bodies
@@ -21,10 +21,9 @@ export function isPlainObject(v) {
 
 export function safeEqualString(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
+  const hashA = createHash('sha256').update(a, 'utf8').digest();
+  const hashB = createHash('sha256').update(b, 'utf8').digest();
+  return timingSafeEqual(hashA, hashB) && a.length === b.length;
 }
 
 export function parseBearerToken(req) {
@@ -34,16 +33,22 @@ export function parseBearerToken(req) {
   return match ? match[1].trim() : undefined;
 }
 
-export function parseCookieValue(req, name) {
+export function parseCookieValues(req, name) {
   const raw = req.headers?.cookie;
-  if (typeof raw !== 'string' || !raw) return undefined;
+  if (typeof raw !== 'string' || !raw) return [];
+  const matches = [];
   for (const part of raw.split(';')) {
     const eq = part.indexOf('=');
     if (eq <= 0) continue;
     const k = part.slice(0, eq).trim();
-    if (k === name) return part.slice(eq + 1).trim();
+    if (k === name) matches.push(part.slice(eq + 1).trim());
   }
-  return undefined;
+  return matches;
+}
+
+export function parseCookieValue(req, name) {
+  const list = parseCookieValues(req, name);
+  return list.length > 0 ? list[0] : undefined;
 }
 
 export function signLanCookieValue(secret, ttlSec = 30 * 24 * 3600) {
@@ -220,7 +225,7 @@ export function readRawBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
     if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
       reject(new GbridgeError(413, 'gbridge/payload_too_large', `request body exceeds ${maxBytes} bytes`));
       req.on?.('error', ignoreCleanupError);
-      req.resume?.();
+      req.pause?.();
       return;
     }
     const chunks = [];
@@ -237,7 +242,7 @@ export function readRawBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
       total += chunk.length;
       if (total > maxBytes) {
         finishErr(new GbridgeError(413, 'gbridge/payload_too_large', `request body exceeds ${maxBytes} bytes`));
-        req.resume?.();
+        req.pause?.();
         return;
       }
       chunks.push(chunk);
@@ -245,7 +250,9 @@ export function readRawBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
     req.on('end', () => {
       if (settled) return;
       settled = true;
-      resolve(Buffer.concat(chunks));
+      if (chunks.length === 0) resolve(Buffer.alloc(0));
+      else if (chunks.length === 1) resolve(chunks[0]);
+      else resolve(Buffer.concat(chunks, total));
     });
     req.on('error', (err) => {
       finishErr(new GbridgeError(400, 'gbridge/body_read_error', err?.message || 'failed to read body'));
@@ -273,8 +280,23 @@ export async function readJsonBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
   }
 }
 
+const EMPTY_SEARCH_PARAMS = new URLSearchParams();
+
 export function parseUrl(req, prefix = '/gbridge/v1') {
   const raw = req.url || '/';
+  // Fast-path parameterless requests without allocating `new URL(...)`
+  if (raw.startsWith('/') && !raw.includes('?') && !raw.includes('#') && !raw.includes('%')) {
+    let pathname = raw;
+    if (pathname === prefix) {
+      pathname = '/';
+    } else if (pathname.startsWith(`${prefix}/`)) {
+      pathname = pathname.slice(prefix.length);
+    }
+    if (pathname.length > 1 && pathname.endsWith('/')) {
+      pathname = pathname.slice(0, -1);
+    }
+    return { pathname, searchParams: EMPTY_SEARCH_PARAMS, url: null };
+  }
   const parsed = new URL(raw, 'http://gbridge.local');
   let pathname = parsed.pathname;
   if (pathname === prefix) {
@@ -425,9 +447,9 @@ export function admitRequest(req, { mode, ctx, bearerToken, lanPort } = {}) {
     const tokenOk = Boolean(reqToken && safeEqualString(reqToken, bearerToken));
     const scopedCookieName = lanCookieNameForPort(lanPort);
     const cookieOk = mode === 'lan' && (
-      verifyLanCookieValue(parseCookieValue(req, scopedCookieName), bearerToken) ||
+      parseCookieValues(req, scopedCookieName).some((v) => verifyLanCookieValue(v, bearerToken)) ||
       (scopedCookieName !== 'gbridge-lan-auth' &&
-        verifyLanCookieValue(parseCookieValue(req, 'gbridge-lan-auth'), bearerToken))
+        parseCookieValues(req, 'gbridge-lan-auth').some((v) => verifyLanCookieValue(v, bearerToken)))
     );
     if (!tokenOk && !cookieOk) {
       return {
@@ -439,12 +461,19 @@ export function admitRequest(req, { mode, ctx, bearerToken, lanPort } = {}) {
     }
     if (mode === 'lan' && !tokenOk && cookieOk) {
       const secFetchSite = String(req.headers?.['sec-fetch-site'] || '').toLowerCase();
-      if (secFetchSite === 'cross-site') {
+      const secFetchMode = String(req.headers?.['sec-fetch-mode'] || '').toLowerCase();
+      const methodUpper = String(req.method || 'GET').toUpperCase();
+      const isSafeTopNav = (methodUpper === 'GET' || methodUpper === 'HEAD') && secFetchMode === 'navigate';
+      // Reject both `cross-site` AND cross-port `same-site` browser requests (except top-level navigation)
+      if (
+        secFetchSite === 'cross-site' ||
+        (secFetchSite === 'same-site' && !isSafeTopNav)
+      ) {
         return {
           ok: false,
           status: 403,
           code: 'gbridge/cross_site_rejected',
-          message: 'cross-site cookie request rejected',
+          message: 'cross-origin cookie request rejected',
         };
       }
       const originHeader = String(req.headers?.origin || '').trim();
@@ -470,15 +499,15 @@ export function admitRequest(req, { mode, ctx, bearerToken, lanPort } = {}) {
         }
       }
     }
-    const connection = ctx.get?.('connection');
+    const connection = ctx?.get?.('connection');
     return { ok: true, peer: resolveConnPeer(connection) };
   }
   const configuredToken = bearerToken || process.env.GBRIDGE_TOKEN || undefined;
   if (configuredToken && reqToken && safeEqualString(reqToken, configuredToken)) {
-    const connection = ctx.get?.('connection');
+    const connection = ctx?.get?.('connection');
     return { ok: true, peer: resolveConnPeer(connection) };
   }
-  const connection = ctx.get?.('connection');
+  const connection = ctx?.get?.('connection');
   if (!connection) {
     return { ok: false, status: 503, code: 'gbridge/host_unavailable', message: 'DSH connection guard not ready' };
   }

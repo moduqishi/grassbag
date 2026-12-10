@@ -349,6 +349,25 @@ function evaluatePenalty(size, modules) {
       }
     }
   }
+  // Rule 3: ISO/IEC 18004 finder-like 1:1:3:1:1 + 4-light patterns (`10111010000` / `00001011101`)
+  for (let r = 0; r < size; r++) {
+    let rowBits = 0;
+    for (let c = 0; c < size; c++) {
+      rowBits = ((rowBits << 1) | modules[r][c]) & 0x7ff;
+      if (c >= 10 && (rowBits === 0x5d0 || rowBits === 0x05d)) {
+        penalty += 40;
+      }
+    }
+  }
+  for (let c = 0; c < size; c++) {
+    let colBits = 0;
+    for (let r = 0; r < size; r++) {
+      colBits = ((colBits << 1) | modules[r][c]) & 0x7ff;
+      if (r >= 10 && (colBits === 0x5d0 || colBits === 0x05d)) {
+        penalty += 40;
+      }
+    }
+  }
   // Rule 4: dark ratio balance
   let dark = 0;
   for (let r = 0; r < size; r++) {
@@ -425,6 +444,15 @@ export function buildQrPathData(matrix, margin = 3) {
   };
 }
 
+function escapeXmlAttr(raw) {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 /**
  * Render a standalone high-contrast SVG QR code ready for web pages, DSH UI, or data URLs.
  */
@@ -434,7 +462,9 @@ export function renderQrSvg(text, {
   dark = '#0f172a',
   light = '#ffffff',
 } = {}) {
+  const safeSize = Number.isFinite(Number(size)) && Number(size) >= 16 ? Math.round(Number(size)) : 220;
+  const safeMargin = Number.isFinite(Number(margin)) && Number(margin) >= 0 ? Math.min(16, Math.round(Number(margin))) : 3;
   const matrix = encodeQrMatrix(text);
-  const { viewBoxSize, pathData } = buildQrPathData(matrix, margin);
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${viewBoxSize} ${viewBoxSize}" shape-rendering="crispEdges" role="img" aria-label="GrassBag QR Code"><rect width="${viewBoxSize}" height="${viewBoxSize}" fill="${light}" rx="2"/><path d="${pathData}" fill="${dark}"/></svg>`;
+  const { viewBoxSize, pathData } = buildQrPathData(matrix, safeMargin);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${safeSize}" height="${safeSize}" viewBox="0 0 ${viewBoxSize} ${viewBoxSize}" shape-rendering="crispEdges" role="img" aria-label="GrassBag QR Code"><rect width="${viewBoxSize}" height="${viewBoxSize}" fill="${escapeXmlAttr(light)}" rx="2"/><path d="${pathData}" fill="${escapeXmlAttr(dark)}"/></svg>`;
 }

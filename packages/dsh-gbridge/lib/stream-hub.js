@@ -139,6 +139,10 @@ export class StreamHub {
     this.sessionInboxTrackers = new Map(); // sessionId -> InboxSpliceTracker
     this.pendingTurnEndTimers = new Map(); // sessionId -> fallback timer handle
     this.tornDownChannels = new Set(); // channels whose upstream closed after idle grace (must force client resync)
+    this.channelGapSeq = new Map(); // channel -> seq watermark when upstream closed/dropped
+    this.channelGapSeqFloor = 0;
+    this.evictedSeqFloor = 0;
+    this.durableEvictedSeqFloor = 0;
     this.pendingInteractions = new Map(); // interactionId -> { id, kind, event, eventId, gatewayClientId, sessionId, payload, createdAt }
     this.sessionAlwaysAllowed = new Map(); // sessionId -> Set<toolKey> (honors 'always' approval within the session)
 
@@ -264,13 +268,11 @@ export class StreamHub {
           this._eventsAbort = null;
           this._eventsPeer = null;
         }
-        if (staleClientId) {
-          for (const [id, item] of [...this.pendingInteractions.entries()]) {
-            if (item.gatewayClientId === staleClientId) {
-              item._waitAbort?.abort?.();
-      this.pendingInteractions.delete(id);
-              this.publish('host', 'interaction.resolved', { id, kind: item.kind, reason: 'host_disconnected' });
-            }
+        for (const [id, item] of [...this.pendingInteractions.entries()]) {
+          if (item._pumpAbort === abort || (staleClientId && item.gatewayClientId === staleClientId)) {
+            item._waitAbort?.abort?.();
+            this.pendingInteractions.delete(id);
+            this.publish('host', 'interaction.resolved', { id, kind: item.kind, reason: 'host_disconnected' });
           }
         }
         if (!signal.aborted && !this._disposed) {
@@ -307,6 +309,7 @@ export class StreamHub {
           sessionId: req.agentId ?? req.sessionId ?? null,
           gatewayClientId: this._eventsClientId,
           gatewayPeer: this._eventsPeer,
+          _pumpAbort: this._eventsAbort,
           payload: req,
           createdAt: Date.now(),
         };
@@ -334,10 +337,10 @@ export class StreamHub {
       }
       const mapped = mapHostEmitEvent(ev, args);
       if (typeof this.gateway?.invalidateCache === 'function') {
-        if (mapped.type === 'settings.updated') {
-          this.gateway.invalidateCache('settings/describe', 'agentPresets/list', 'permissionPresets/catalog');
+        if (mapped.type === 'settings.updated' || mapped.type === 'models.updated' || mapped.type === 'credentials.updated') {
+          this.gateway.invalidateCache('settings/describe', 'session/modelCatalog', 'agentPresets/list', 'permissionPresets/catalog');
         } else if (mapped.type.startsWith('plugins.')) {
-          this.gateway.invalidateCache('pluginManager/listBundles', 'agentPresets/list', 'settings/describe');
+          this.gateway.invalidateCache('pluginManager/listBundles', 'agentPresets/list', 'settings/describe', 'session/modelCatalog');
         } else if (mapped.type === 'presets.changed') {
           this.gateway.invalidateCache('agentPresets/list', 'permissionPresets/catalog');
         }
@@ -432,6 +435,7 @@ export class StreamHub {
         eventId,
         gatewayClientId: this._eventsClientId,
         gatewayPeer: this._eventsPeer,
+        _pumpAbort: this._eventsAbort,
         sessionId: frame.agentId ?? frame.request?.sessionId ?? null,
         payload: frame.request ?? frame.payload ?? frame,
         createdAt: Date.now(),
@@ -714,7 +718,7 @@ export class StreamHub {
       return serialized;
     };
     const bytes = isDelta ? estimateDeltaBytes(data) : Buffer.byteLength(getSerialized());
-    this.ring.push({ seq, bytes, frame });
+    this.ring.push({ seq, bytes, frame, serialized: isDelta ? null : serialized });
     this.ringBytes += bytes;
     while (
       (this.ring.length - this.ringHead) > this.replayCapacity ||
@@ -723,8 +727,9 @@ export class StreamHub {
       const dropped = this.ring[this.ringHead];
       this.ring[this.ringHead] = undefined;
       this.ringHead += 1;
-      this.ringBytes -= dropped.bytes;
-      if (dropped && typeof dropped.seq === 'number') {
+      if (!dropped) continue;
+      this.ringBytes = Math.max(0, this.ringBytes - (dropped.bytes || 0));
+      if (typeof dropped.seq === 'number') {
         if (dropped.seq > this.ringEvictedSeq) {
           this.ringEvictedSeq = dropped.seq;
         }
@@ -736,11 +741,18 @@ export class StreamHub {
             this.evictedSeqByChannel.set(droppedCh, dropped.seq);
             if (this.evictedSeqByChannel.size > 512) {
               const oldestKey = this.evictedSeqByChannel.keys().next().value;
-              if (oldestKey !== undefined) this.evictedSeqByChannel.delete(oldestKey);
+              if (oldestKey !== undefined) {
+                const evictedVal = this.evictedSeqByChannel.get(oldestKey) ?? 0;
+                if (evictedVal > this.evictedSeqFloor) this.evictedSeqFloor = evictedVal;
+                this.evictedSeqByChannel.delete(oldestKey);
+              }
             }
           }
         }
       }
+    }
+    while (this.ringHead < this.ring.length && !this.ring[this.ringHead]) {
+      this.ringHead += 1;
     }
     if (this.ringHead >= 256 && this.ringHead * 2 >= this.ring.length) {
       this.ring = this.ring.slice(this.ringHead);
@@ -754,7 +766,7 @@ export class StreamHub {
           if (oldestCh !== undefined) this.latestSnapshots.delete(oldestCh);
         }
       } else {
-        this.durableRing.push({ seq, bytes, frame });
+        this.durableRing.push({ seq, bytes, frame, serialized });
         this.durableRingBytes += bytes;
         while (
           (this.durableRing.length - this.durableRingHead) > 250 ||
@@ -764,8 +776,9 @@ export class StreamHub {
           const dropped = this.durableRing[this.durableRingHead];
           this.durableRing[this.durableRingHead] = undefined;
           this.durableRingHead += 1;
-          this.durableRingBytes -= dropped.bytes;
-          const droppedCh = dropped?.frame?.channel;
+          if (!dropped) continue;
+          this.durableRingBytes = Math.max(0, this.durableRingBytes - (dropped.bytes || 0));
+          const droppedCh = dropped.frame?.channel;
           if (typeof droppedCh === 'string' && droppedCh && typeof dropped.seq === 'number') {
             const prevChSeq = this.durableEvictedSeqByChannel.get(droppedCh) ?? 0;
             if (dropped.seq > prevChSeq) {
@@ -773,10 +786,17 @@ export class StreamHub {
               this.durableEvictedSeqByChannel.set(droppedCh, dropped.seq);
               if (this.durableEvictedSeqByChannel.size > 512) {
                 const oldestKey = this.durableEvictedSeqByChannel.keys().next().value;
-                if (oldestKey !== undefined) this.durableEvictedSeqByChannel.delete(oldestKey);
+                if (oldestKey !== undefined) {
+                  const evictedVal = this.durableEvictedSeqByChannel.get(oldestKey) ?? 0;
+                  if (evictedVal > this.durableEvictedSeqFloor) this.durableEvictedSeqFloor = evictedVal;
+                  this.durableEvictedSeqByChannel.delete(oldestKey);
+                }
               }
             }
           }
+        }
+        while (this.durableRingHead < this.durableRing.length && !this.durableRing[this.durableRingHead]) {
+          this.durableRingHead += 1;
         }
         if (this.durableRingHead >= 64 && this.durableRingHead * 2 >= this.durableRing.length) {
           this.durableRing = this.durableRing.slice(this.durableRingHead);
@@ -792,15 +812,13 @@ export class StreamHub {
             type === 'queue.updated' ||
             type === 'projection.updated')
         ) {
-          // Invalidate cached initial turn.snapshot once newer durable session frames arrive
-          // so re-subscribing during the 8s grace window never rewinds the client to an old turn!
           this.latestSnapshots.delete(channel);
         }
       }
     }
 
-    const nowMs = Date.now();
-    for (const client of [...this.clients.values()]) {
+    const nowMs = frame.ts;
+    for (const client of this.clients.values()) {
       if (!client.welcomed || !client.channels.has(channel)) continue;
       const buffered = client.ws.socket?.writableLength ?? 0;
       const isUds = client.mode === 'uds';
@@ -808,8 +826,6 @@ export class StreamHub {
       const hardLimit = isUds ? 32 * 1024 * 1024 : 8 * 1024 * 1024;
       const graceMs = isUds ? 8_000 : 5_000;
       if (buffered > hardLimit) {
-        // Hard OOM ceiling: send 1013 close frame cleanly (without instant terminate() that destroys the 1013 frame!)
-        // so the peer sees 1013 and `ws-server.js`'s 1000ms killer handles wedged sockets.
         try { client.ws.close(1013, 'slow consumer'); } catch (err) { ignoreCleanupError(err); }
         this._detachClient(client);
         continue;
@@ -826,7 +842,7 @@ export class StreamHub {
         client.congestedSince = 0;
       }
       if (isDelta && client.coalesceMs > 0) {
-        this._enqueueDelta(client, frame);
+        this._enqueueDelta(client, frame, bytes);
       } else {
         this._flushClientDeltas(client);
         client.ws.sendText(getSerialized());
@@ -906,7 +922,16 @@ export class StreamHub {
         ws.sendJson({ op: 'error', code: 'gbridge/invalid_frame', message: 'frame requires string op' });
         return;
       }
-      this._onClientMessage(state, msg);
+      try {
+        this._onClientMessage(state, msg);
+      } catch (err) {
+        logSuppressed(this.logger, 'stream-hub', err, { detail: `unhandled error in client op "${msg.op}"` });
+        try {
+          ws.sendJson({ op: 'error', code: 'gbridge/internal_error', message: err?.message || 'internal frame error' });
+        } catch (sendErr) {
+          ignoreCleanupError(sendErr);
+        }
+      }
     });
 
     ws.on('close', () => this._detachClient(state));
@@ -962,46 +987,46 @@ export class StreamHub {
           }
         }
 
-        const oldestRingSeq = this.ringHead < this.ring.length ? this.ring[this.ringHead].seq : this.seq + 1;
-        const oldestDurableSeq = this.durableRingHead < this.durableRing.length
-          ? this.durableRing[this.durableRingHead].seq
-          : oldestRingSeq;
         let requiresContiguousRing = false;
-        let hasStreamChannel = false;
         let hasTornDownChannel = false;
+        let maxChannelGapSeq = 0;
         for (const ch of replayChannelSet) {
           if (this.tornDownChannels.has(ch)) {
             hasTornDownChannel = true;
           }
+          const gapSeq = this.channelGapSeq.get(ch) ?? this.channelGapSeqFloor;
+          if (gapSeq > maxChannelGapSeq) maxChannelGapSeq = gapSeq;
           if (ch.startsWith('session:')) {
-            hasStreamChannel = true;
             const sid = ch.slice('session:'.length);
             if (this.activeTurns.has(sid)) {
               requiresContiguousRing = true;
             }
           } else if (ch.startsWith('terminal:') || ch.startsWith('job:')) {
-            hasStreamChannel = true;
             requiresContiguousRing = true;
           }
         }
         let channelRingEvictedSeq = 0;
         let channelDurableEvictedSeq = 0;
         for (const ch of replayChannelSet) {
-          const rEv = this.evictedSeqByChannel.get(ch) ?? 0;
+          const rEv = this.evictedSeqByChannel.get(ch) ?? this.evictedSeqFloor;
           if (rEv > channelRingEvictedSeq) channelRingEvictedSeq = rEv;
-          const dEv = this.durableEvictedSeqByChannel.get(ch) ?? 0;
+          const dEv = this.durableEvictedSeqByChannel.get(ch) ?? this.durableEvictedSeqFloor;
           if (dEv > channelDurableEvictedSeq) channelDurableEvictedSeq = dEv;
         }
-        // Check per-channel eviction watermarks across `replayChannelSet` so noisy `terminal:*` /
-        // `job:*` log bursts evicting their own frames never poison `canResume` for `session:*`!
-        const minResumeSeq = (hasStreamChannel || requiresContiguousRing)
-          ? channelRingEvictedSeq
-          : Math.min(channelRingEvictedSeq, channelDurableEvictedSeq);
+        // Idle `session:*` channels without an active streaming turn can safely resume from `durableRing`
+        // even if noisy deltas evicted `this.ring`, whereas active streaming turns / terminals / jobs require `ring`.
+        const minResumeSeq = Math.max(
+          maxChannelGapSeq,
+          requiresContiguousRing
+            ? channelRingEvictedSeq
+            : Math.min(channelRingEvictedSeq, channelDurableEvictedSeq),
+        );
         const canResume = !hasTornDownChannel &&
           msg.lastBootId === this.bootId &&
           typeof msg.resumeFromSeq === 'number' &&
           Number.isInteger(msg.resumeFromSeq) &&
           msg.resumeFromSeq >= 0 &&
+          (maxChannelGapSeq === 0 || msg.resumeFromSeq > maxChannelGapSeq) &&
           msg.resumeFromSeq >= minResumeSeq &&
           msg.resumeFromSeq <= this.seq;
 
@@ -1035,7 +1060,11 @@ export class StreamHub {
         });
         let lastDeliveredSeq = canResume ? msg.resumeFromSeq : 0;
         for (const entry of replayFrames) {
-          client.ws.sendJson(entry.frame);
+          if (typeof entry.serialized === 'string') {
+            client.ws.sendText(entry.serialized);
+          } else {
+            client.ws.sendJson(entry.frame);
+          }
           if (typeof entry.seq === 'number' && entry.seq > lastDeliveredSeq) {
             lastDeliveredSeq = entry.seq;
           }
@@ -1157,6 +1186,24 @@ export class StreamHub {
     return null;
   }
 
+  _recordChannelGap(channel) {
+    this.tornDownChannels.add(channel);
+    if (this.tornDownChannels.size > 512) {
+      const oldest = this.tornDownChannels.values().next().value;
+      if (oldest !== undefined) this.tornDownChannels.delete(oldest);
+    }
+    this.channelGapSeq.delete(channel);
+    this.channelGapSeq.set(channel, this.seq);
+    if (this.channelGapSeq.size > 512) {
+      const oldestKey = this.channelGapSeq.keys().next().value;
+      if (oldestKey !== undefined) {
+        const gapVal = this.channelGapSeq.get(oldestKey) ?? 0;
+        if (gapVal > this.channelGapSeqFloor) this.channelGapSeqFloor = gapVal;
+        this.channelGapSeq.delete(oldestKey);
+      }
+    }
+  }
+
   _retainUpstreamStream(channel, clientId, peer, { minSnapshotSeq = 0 } = {}) {
     this.tornDownChannels.delete(channel);
     if (channel.startsWith('session:')) {
@@ -1274,7 +1321,7 @@ export class StreamHub {
             entry.retryAttempt < 5 &&
             this.gateway?.has(endpoint)
           ) {
-            this.tornDownChannels.add(channel);
+            this._recordChannelGap(channel);
             const backoffSteps = [200, 500, 1500, 3000, 5000];
             const delayMs = backoffSteps[Math.min(entry.retryAttempt, backoffSteps.length - 1)];
             entry.retryAttempt += 1;
@@ -1302,7 +1349,7 @@ export class StreamHub {
           this.upstreamStreams.delete(channel);
           this.latestSnapshots.delete(channel);
           if (endedUnexpectedly) {
-            this.tornDownChannels.add(channel);
+            this._recordChannelGap(channel);
           }
           if (channel.startsWith('session:')) {
             const sid = channel.slice(8);
@@ -1641,11 +1688,7 @@ export class StreamHub {
         }
         this.upstreamStreams.delete(channel);
         this.latestSnapshots.delete(channel);
-        this.tornDownChannels.add(channel);
-        if (this.tornDownChannels.size > 512) {
-          const oldest = this.tornDownChannels.values().next().value;
-          if (oldest !== undefined) this.tornDownChannels.delete(oldest);
-        }
+        this._recordChannelGap(channel);
         if (channel.startsWith('session:')) {
           const sid = channel.slice(8);
           this.activeTurns.delete(sid);
@@ -1671,16 +1714,13 @@ export class StreamHub {
     }
   }
 
-  _enqueueDelta(client, frame) {
+  _enqueueDelta(client, frame, precomputedBytes = undefined) {
     const key = `${frame.channel}:${frame.type}`;
-    // Only coalesce contiguous deltas belonging to the exact same (channel, type)!
-    // Flushing before switching keys guarantees strictly monotonic seq delivery on the wire so
-    // a client disconnecting after receiving seq N can NEVER miss an earlier seq < N on resume.
     if (client.pendingDeltas.size > 0 && !client.pendingDeltas.has(key)) {
       this._flushClientDeltas(client);
     }
     const existing = client.pendingDeltas.get(key);
-    const chunkBytes = estimateDeltaBytes(frame.data);
+    const chunkBytes = precomputedBytes !== undefined ? precomputedBytes : estimateDeltaBytes(frame.data);
     if (!existing) {
       client.pendingDeltas.set(key, { ...frame, batch: [frame.data] });
     } else {
@@ -1812,12 +1852,16 @@ export class StreamHub {
     this.evictedSeqByChannel.delete(channel);
     this.durableEvictedSeqByChannel.delete(channel);
     this.tornDownChannels.delete(channel);
+    this.channelGapSeq.delete(channel);
     for (let i = this.ringHead; i < this.ring.length; i++) {
       const slot = this.ring[i];
       if (slot && slot.frame?.channel === channel) {
         this.ringBytes = Math.max(0, this.ringBytes - (slot.bytes || 0));
         this.ring[i] = null;
       }
+    }
+    while (this.ringHead < this.ring.length && !this.ring[this.ringHead]) {
+      this.ringHead += 1;
     }
     for (let i = this.durableRingHead; i < this.durableRing.length; i++) {
       const slot = this.durableRing[i];
@@ -1826,11 +1870,21 @@ export class StreamHub {
         this.durableRing[i] = null;
       }
     }
+    while (this.durableRingHead < this.durableRing.length && !this.durableRing[this.durableRingHead]) {
+      this.durableRingHead += 1;
+    }
     for (const client of this.clients.values()) {
       client.channels.delete(channel);
       for (const [deltaKey, merged] of [...client.pendingDeltas.entries()]) {
         if (merged?.channel === channel || deltaKey.startsWith(`${channel}:`)) {
           client.pendingDeltas.delete(deltaKey);
+        }
+      }
+      if (client.pendingDeltas.size === 0) {
+        client.pendingDeltaBytes = 0;
+        if (client.coalesceTimer) {
+          clearTimeout(client.coalesceTimer);
+          client.coalesceTimer = null;
         }
       }
     }
@@ -1873,6 +1927,10 @@ export class StreamHub {
     this.activeTurnHasInput.clear();
     this.sessionInboxTrackers.clear();
     this.tornDownChannels.clear();
+    this.channelGapSeq.clear();
+    this.channelGapSeqFloor = 0;
+    this.evictedSeqFloor = 0;
+    this.durableEvictedSeqFloor = 0;
     this.ring.length = 0;
     this.ringHead = 0;
     this.evictedSeqByChannel.clear();

@@ -19,7 +19,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, extname, join, posix } from 'node:path';
+import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
@@ -27,7 +27,12 @@ import { GbridgeError } from './http-util.js';
 
 let _archiveInspectorPromise = null;
 function loadArchiveInspector() {
-  if (!_archiveInspectorPromise) _archiveInspectorPromise = import('./archive-inspector.js');
+  if (!_archiveInspectorPromise) {
+    _archiveInspectorPromise = import('./archive-inspector.js').catch((err) => {
+      _archiveInspectorPromise = null;
+      throw err;
+    });
+  }
   return _archiveInspectorPromise;
 }
 
@@ -43,7 +48,7 @@ const MAX_IMPORT_BYTES = 16 * 1024 * 1024;
 const MAX_ARCHIVE_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_ARCHIVE_EXTRACT_FILES = 64;
 
-const PROTECTED_PRESET_IDS = new Set(['standard', 'readonly']);
+const PROTECTED_PRESET_IDS = new Set(['standard', 'readonly', 'minimal']);
 
 // Module-level map of live hot-registered preset disposers (for non-HMR runtimes like Android slim mode)
 const livePresetDisposers = new Map();
@@ -393,7 +398,9 @@ export async function listBundledPresets(logger = null) {
         const seed = pkg?.grassbagPreset;
         if (!seed || seed.bundled !== true) return null;
         const patchRel = String(pkg?.dsh?.bundle?.patch || './cordis.patch.yml').replace(/^\.\//, '');
-        const patchPath = join(dir, patchRel);
+        const resolvedDir = resolve(dir);
+        const patchPath = resolve(resolvedDir, patchRel);
+        if (!patchPath.startsWith(`${resolvedDir}${sep}`)) return null;
         const patchYaml = await readFile(patchPath, 'utf8');
         const contentHash = sha256OfText(patchYaml);
         const meta = parsePresetYamlMeta(patchYaml);
@@ -1788,8 +1795,10 @@ async function scanLocalPresetBundles(rootDir, logger = null, { fresh = false } 
       const pkgPath = join(dir, 'package.json');
       try {
         const pkg = JSON.parse(await readFile(pkgPath, 'utf8'));
-        const patchRel = pkg?.dsh?.bundle?.patch || './cordis.patch.yml';
-        const patchPath = join(dir, patchRel.replace(/^\.\//, ''));
+        const patchRel = String(pkg?.dsh?.bundle?.patch || './cordis.patch.yml').replace(/^\.\//, '');
+        const resolvedDir = resolve(dir);
+        const patchPath = resolve(resolvedDir, patchRel);
+        if (!patchPath.startsWith(`${resolvedDir}${sep}`)) return null;
         let patchYaml = '';
         try {
           patchYaml = await readFile(patchPath, 'utf8');
@@ -1896,33 +1905,40 @@ async function materializeAndInstallPreset({
     await writeFile(join(stagingDir, 'package.json'), `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
     await writeFile(join(stagingDir, 'cordis.patch.yml'), patchYaml, 'utf8');
 
+    const resolvedStaging = resolve(stagingDir);
     for (const extra of extraFiles) {
       const cleanRel = String(extra.path || '')
         .replace(/\\/g, '/')
         .replace(/^\/+/, '');
       if (!cleanRel || cleanRel.includes('..') || cleanRel === 'package.json' || cleanRel === 'cordis.patch.yml') continue;
-      const dest = join(stagingDir, cleanRel);
-      await mkdir(join(dest, '..'), { recursive: true });
+      const dest = resolve(resolvedStaging, cleanRel);
+      if (!dest.startsWith(`${resolvedStaging}${sep}`)) continue;
+      await mkdir(dirname(dest), { recursive: true });
       await writeFile(dest, extra.content);
     }
 
-    // Swap into targetDir cleanly
-    await rm(targetDir, { recursive: true, force: true });
-    await mkdir(targetDir, { recursive: true });
-    const copyTree = async (src, dst) => {
-      const entries = await readdir(src, { withFileTypes: true });
-      for (const e of entries) {
-        const sp = join(src, e.name);
-        const dp = join(dst, e.name);
-        if (e.isDirectory()) {
-          await mkdir(dp, { recursive: true });
-          await copyTree(sp, dp);
-        } else {
-          await writeFile(dp, await readFile(sp));
-        }
+    // Swap stagingDir into targetDir atomically on the shared presets root filesystem.
+    const backupDir = `${targetDir}.bak-${process.pid}-${Date.now()}`;
+    let movedOldToBackup = false;
+    if (existsSync(targetDir)) {
+      try {
+        await rename(targetDir, backupDir);
+        movedOldToBackup = true;
+      } catch {
+        await rm(targetDir, { recursive: true, force: true });
       }
-    };
-    await copyTree(stagingDir, targetDir);
+    }
+    try {
+      await rename(stagingDir, targetDir);
+    } catch (swapErr) {
+      if (movedOldToBackup && !existsSync(targetDir)) {
+        await rename(backupDir, targetDir).catch(ignoreCleanupError);
+      }
+      throw swapErr;
+    }
+    if (movedOldToBackup) {
+      await rm(backupDir, { recursive: true, force: true }).catch(ignoreCleanupError);
+    }
   } finally {
     await rm(stagingDir, { recursive: true, force: true }).catch(ignoreCleanupError);
   }
@@ -2627,7 +2643,7 @@ export async function createLocalPreset({ ctx, gateway, hub, peer, body }) {
     });
   }
 
-  return materializeAndInstallPreset({
+  const created = await materializeAndInstallPreset({
     ctx,
     gateway,
     hub,
@@ -2641,9 +2657,18 @@ export async function createLocalPreset({ ctx, gateway, hub, peer, body }) {
       format: 'grassbag-created',
       basePreset,
       createdAt: new Date().toISOString(),
+      userModified: true,
     },
     setAsDefault: Boolean(body.setAsDefault),
   });
+
+  if (overwrite) {
+    await markBundledPresetUserModified({ ctx, presetId, patchYaml, logger: ctx?.logger }).catch((err) => {
+      logSuppressed(ctx?.logger, 'preset-manager', err, { level: 'debug', detail: 'markBundledPresetUserModified after create overwrite failed' });
+    });
+  }
+
+  return created;
 }
 
 export async function updateLocalPreset({ ctx, gateway, hub, peer, presetId, body }) {

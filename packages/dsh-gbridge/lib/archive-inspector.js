@@ -20,6 +20,7 @@ const DEFAULT_MAX_ENTRIES = 2500;
 const DEFAULT_MAX_EXTRACT_BYTES = 8 * 1024 * 1024;
 const MAX_ZIP_EOCD_SCAN = 65535 + 22;
 const MAX_TAR_SCAN_BYTES = 128 * 1024 * 1024;
+const MAX_TAR_META_BYTES = 64 * 1024;
 
 function normalizeArchiveEntryPath(rawPath) {
   if (typeof rawPath !== 'string') return '';
@@ -325,12 +326,20 @@ async function listTarArchive(filePath, isGzip, maxEntries) {
           padRemaining = padded - rawSize;
 
           if (typeFlag === 'L') {
+            if (rawSize > MAX_TAR_META_BYTES) {
+              finish(Object.assign(new Error('TAR GNU LongLink header exceeds 64KB limit'), { status: 413 }));
+              return;
+            }
             state = 'capture-longname';
             bytesRemaining = rawSize;
             captureChunks = [];
             continue;
           }
           if (typeFlag === 'x' || typeFlag === 'g') {
+            if (rawSize > MAX_TAR_META_BYTES) {
+              finish(Object.assign(new Error('TAR PAX extended header exceeds 64KB limit'), { status: 413 }));
+              return;
+            }
             state = 'capture-pax';
             bytesRemaining = rawSize;
             captureChunks = [];
@@ -417,6 +426,7 @@ async function extractTarEntry(filePath, isGzip, targetPath, maxBytes) {
     let pendingLongName = null;
     let pendingPax = null;
     let matchedName = '';
+    let scannedBytes = 0;
 
     const src = createReadStream(filePath);
     const stream = isGzip ? src.pipe(createGunzip()) : src;
@@ -435,6 +445,11 @@ async function extractTarEntry(filePath, isGzip, targetPath, maxBytes) {
     stream.on('end', () => finish(null, null));
     stream.on('data', (chunk) => {
       if (settled) return;
+      scannedBytes += chunk.length;
+      if (scannedBytes > MAX_TAR_SCAN_BYTES) {
+        finish(Object.assign(new Error('TAR archive exceeds 128MB streaming scan limit'), { status: 413 }));
+        return;
+      }
       buf = buf.length > 0 ? Buffer.concat([buf, chunk]) : chunk;
 
       while (!settled) {
@@ -454,12 +469,20 @@ async function extractTarEntry(filePath, isGzip, targetPath, maxBytes) {
           padRemaining = padded - rawSize;
 
           if (typeFlag === 'L') {
+            if (rawSize > MAX_TAR_META_BYTES) {
+              finish(Object.assign(new Error('TAR GNU LongLink header exceeds 64KB limit'), { status: 413 }));
+              return;
+            }
             state = 'capture-longname';
             bytesRemaining = rawSize;
             captureChunks = [];
             continue;
           }
           if (typeFlag === 'x' || typeFlag === 'g') {
+            if (rawSize > MAX_TAR_META_BYTES) {
+              finish(Object.assign(new Error('TAR PAX extended header exceeds 64KB limit'), { status: 413 }));
+              return;
+            }
             state = 'capture-pax';
             bytesRemaining = rawSize;
             captureChunks = [];
@@ -706,7 +729,8 @@ export async function readArchiveEntry(
     if (entry.encrypted) {
       throw Object.assign(new Error('Encrypted ZIP entry cannot be previewed'), { status: 422 });
     }
-    if (entry.size > maxBytes) {
+    const maxCompressedBytes = entry.method === 0 ? maxBytes : Math.max(maxBytes * 2, 32 * 1024 * 1024);
+    if (entry.size > maxBytes || entry.compressedSize > maxCompressedBytes) {
       throw Object.assign(new Error(`Archive entry exceeds ${Math.round(maxBytes / (1024 * 1024))}MB preview limit`), { status: 413 });
     }
     if (entry.method !== 0 && entry.method !== 8) {

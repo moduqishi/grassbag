@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import * as zlib from 'node:zlib';
 import {
   imageExtensionForMediaType,
@@ -21,8 +23,20 @@ function requireZstdFn(name) {
 }
 const zstdCompressSync = (...args) => requireZstdFn('zstdCompressSync')(...args);
 const zstdDecompressSync = (...args) => requireZstdFn('zstdDecompressSync')(...args);
+let _zstdCompressAsync = null;
+let _zstdDecompressAsync = null;
+function zstdCompressAsync(buf, opts) {
+  if (!_zstdCompressAsync) _zstdCompressAsync = promisify(requireZstdFn('zstdCompress'));
+  return opts !== undefined ? _zstdCompressAsync(buf, opts) : _zstdCompressAsync(buf);
+}
+function zstdDecompressAsync(buf) {
+  if (!_zstdDecompressAsync) _zstdDecompressAsync = promisify(requireZstdFn('zstdDecompress'));
+  return _zstdDecompressAsync(buf);
+}
 
 const ZSTD_MAGIC = 0xFD2FB528;
+const ZSTD_SKIPPABLE_MAGIC_MASK = 0xFFFFFFF0;
+const ZSTD_SKIPPABLE_MAGIC_BASE = 0x184D2A50;
 
 const ZSTD_CHECKSUM_OPTIONS = (zlibConstants && typeof zlibConstants.ZSTD_c_checksumFlag === 'number')
   ? { params: { [zlibConstants.ZSTD_c_checksumFlag]: 1 } }
@@ -38,7 +52,16 @@ export function scanZstdFrames(buffer) {
   while (offset < buffer.length) {
     const start = offset;
     if (buffer.length - offset < 4) return { frames, tornStart: start };
-    if (buffer.readUInt32LE(offset) !== ZSTD_MAGIC) {
+    const magic = buffer.readUInt32LE(offset);
+    // RFC 8878 §3.1.2 skippable metadata frames (`0x184D2A50`..`0x184D2A5F`).
+    if ((magic & ZSTD_SKIPPABLE_MAGIC_MASK) === ZSTD_SKIPPABLE_MAGIC_BASE) {
+      if (buffer.length - offset < 8) return { frames, tornStart: start };
+      const skipBytes = buffer.readUInt32LE(offset + 4);
+      if (buffer.length - offset < 8 + skipBytes) return { frames, tornStart: start };
+      offset += 8 + skipBytes;
+      continue;
+    }
+    if (magic !== ZSTD_MAGIC) {
       throw new Error(`invalid zstd frame magic at byte ${offset}`);
     }
     offset += 4;
@@ -94,6 +117,16 @@ export function decodeConcatenatedZstd(buffer) {
   return Buffer.concat(parts).toString('utf8');
 }
 
+export async function decodeConcatenatedZstdAsync(buffer) {
+  const { frames } = scanZstdFrames(buffer);
+  if (frames.length === 0) return '';
+  const parts = [];
+  for (const frame of frames) {
+    parts.push(await zstdDecompressAsync(buffer.subarray(frame.start, frame.end)));
+  }
+  return Buffer.concat(parts).toString('utf8');
+}
+
 function isLegacyInlineImageBlock(block) {
   if (!block || typeof block !== 'object') return false;
   if (block.type !== 'image') return false;
@@ -110,7 +143,7 @@ function collectContentArrays(record) {
   return arrays;
 }
 
-async function repairJsonlChunk(text, filePath, { attachments, logger }) {
+async function repairJsonlChunk(text, filePath, { attachments, logger, onAttachmentWriteFailed }) {
   // Fast O(N) substring bailout: frames without image blocks skip JSON parsing completely.
   if (!text.includes('"type":"image"') && !text.includes('"type": "image"')) {
     return { changed: false, text, repairedBlocks: 0, fallbackBlocks: 0 };
@@ -146,25 +179,47 @@ async function repairJsonlChunk(text, filePath, { attachments, logger }) {
           typeof block.data === 'string' &&
           block.data.trim().length > 0
         ) {
-          try {
-            const mediaType = normalizeImageMediaType(block.mimeType ?? block.mediaType);
-            const buf = Buffer.from(block.data.trim(), 'base64');
-            if (buf.length > 0) {
-              const ext = imageExtensionForMediaType(mediaType);
-              const ref = await attachments.saveImage({
-                data: buf,
-                mediaType,
-                name: typeof block.name === 'string' && block.name.trim()
-                  ? block.name.trim()
-                  : `migrated-screenshot-${parsed?.seq ?? i}-${j}.${ext}`,
-              });
+          const mediaType = normalizeImageMediaType(block.mimeType ?? block.mediaType);
+          const buf = Buffer.from(block.data.trim(), 'base64');
+          if (buf.length > 0) {
+            const ext = imageExtensionForMediaType(mediaType);
+            const saveInput = {
+              data: buf,
+              mediaType,
+              name: typeof block.name === 'string' && block.name.trim()
+                ? block.name.trim()
+                : `migrated-screenshot-${parsed?.seq ?? i}-${j}.${ext}`,
+            };
+            try {
+              const ref = await attachments.saveImage(saveInput);
               const canonical = toCanonicalImageAttachmentRef(ref);
               if (canonical) {
                 migrated = { type: 'image', attachment: canonical };
               }
+            } catch (err) {
+              if (err?.code === 'ENOSPC') {
+                throw err;
+              }
+              const errSig = `${err?.code ?? ''} ${err?.message ?? ''} ${JSON.stringify(err?.details ?? '')}`;
+              if (typeof onAttachmentWriteFailed === 'function' && errSig.includes('ATTACHMENT_WRITE_FAILED')) {
+                try {
+                  const digest = createHash('sha256').update(buf).digest('hex');
+                  const healed = await onAttachmentWriteFailed(digest);
+                  if (healed > 0) {
+                    const retryRef = await attachments.saveImage(saveInput);
+                    const canonical = toCanonicalImageAttachmentRef(retryRef);
+                    if (canonical) {
+                      migrated = { type: 'image', attachment: canonical };
+                    }
+                  }
+                } catch (retryErr) {
+                  if (retryErr?.code === 'ENOSPC') throw retryErr;
+                }
+              }
+              if (!migrated) {
+                logger?.warn?.(`[gbridge] failed to migrate inline image in ${filePath} seq=${parsed?.seq ?? i}:`, err?.message || err);
+              }
             }
-          } catch (err) {
-            logger?.warn?.(`[gbridge] failed to migrate inline image in ${filePath} seq=${parsed?.seq ?? i}:`, err?.message || err);
           }
         }
 
@@ -206,12 +261,14 @@ async function repairJsonlChunk(text, filePath, { attachments, logger }) {
  * `{ type: 'image', attachment: ImageAttachmentRef }` references via `attachments.saveImage()`.
  * Preserves multi-frame Zstandard boundaries and checksums bit-for-bit on unaffected frames.
  */
-export async function repairSessionFile(filePath, { attachments, logger } = {}) {
+export async function repairSessionFile(filePath, { attachments, logger, onAttachmentWriteFailed } = {}) {
   if (!filePath) {
     return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
   }
+  let initialStat;
   let rawBytes;
   try {
+    initialStat = await stat(filePath);
     rawBytes = await readFile(filePath);
   } catch (err) {
     if (err?.code === 'ENOENT') {
@@ -238,19 +295,25 @@ export async function repairSessionFile(filePath, { attachments, logger } = {}) 
       return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
     }
     const outputFrames = [];
+    let cursor = 0;
     for (const frame of scan.frames) {
+      if (frame.start > cursor) {
+        // Preserve any skippable metadata frames bit-for-bit.
+        outputFrames.push(rawBytes.subarray(cursor, frame.start));
+      }
+      cursor = frame.end;
       const slice = rawBytes.subarray(frame.start, frame.end);
       let frameText;
       try {
-        frameText = zstdDecompressSync(slice).toString('utf8');
+        frameText = (await zstdDecompressAsync(slice)).toString('utf8');
       } catch (err) {
         logger?.warn?.(`[gbridge] skipping corrupt zstd frame in ${filePath}:`, err?.message || err);
         return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
       }
-      const res = await repairJsonlChunk(frameText, filePath, { attachments, logger });
+      const res = await repairJsonlChunk(frameText, filePath, { attachments, logger, onAttachmentWriteFailed });
       if (res.changed) {
-        const compressed = zstdCompressSync(Buffer.from(res.text, 'utf8'), ZSTD_CHECKSUM_OPTIONS);
-        if (zstdDecompressSync(compressed).toString('utf8') !== res.text) {
+        const compressed = await zstdCompressAsync(Buffer.from(res.text, 'utf8'), ZSTD_CHECKSUM_OPTIONS);
+        if ((await zstdDecompressAsync(compressed)).toString('utf8') !== res.text) {
           throw new Error(`zstd frame verification mismatch while repairing ${filePath}`);
         }
         outputFrames.push(compressed);
@@ -264,13 +327,17 @@ export async function repairSessionFile(filePath, { attachments, logger } = {}) 
     if (!changed) {
       return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
     }
+    const tailLimit = scan.tornStart !== undefined ? scan.tornStart : rawBytes.length;
+    if (cursor < tailLimit) {
+      outputFrames.push(rawBytes.subarray(cursor, tailLimit));
+    }
     if (scan.tornStart !== undefined && scan.tornStart < rawBytes.length) {
       outputFrames.push(rawBytes.subarray(scan.tornStart));
     }
     outBytes = Buffer.concat(outputFrames);
   } else {
     const rawText = rawBytes.toString('utf8');
-    const res = await repairJsonlChunk(rawText, filePath, { attachments, logger });
+    const res = await repairJsonlChunk(rawText, filePath, { attachments, logger, onAttachmentWriteFailed });
     if (!res.changed) {
       return { changed: false, repairedBlocks: 0, fallbackBlocks: 0 };
     }
@@ -280,9 +347,14 @@ export async function repairSessionFile(filePath, { attachments, logger } = {}) 
     outBytes = Buffer.from(res.text, 'utf8');
   }
 
-  const tmpPath = `${filePath}.gbridge-repair.${process.pid}.tmp`;
+  const tmpPath = `${filePath}.gbridge-repair.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
   try {
     await writeFile(tmpPath, outBytes);
+    const currentStat = await stat(filePath);
+    if (currentStat.size !== initialStat.size || currentStat.mtimeMs !== initialStat.mtimeMs) {
+      await unlink(tmpPath).catch(ignoreCleanupError);
+      throw new Error(`session file ${filePath} was modified concurrently during repair; aborting atomic replace`);
+    }
     await rename(tmpPath, filePath);
   } catch (err) {
     await unlink(tmpPath).catch(ignoreCleanupError);
@@ -345,7 +417,13 @@ export function hasLegacyInlineImageRepairCompleted(dshHome) {
  * Persists a one-time completion marker in `<dshHome>` so subsequent DSH startups skip the
  * full multi-frame Zstd decompression sweep in O(1) (< 0.1ms).
  */
-export async function repairLegacyInlineImageSessions({ dshHome, attachments, logger, force = false } = {}) {
+export async function repairLegacyInlineImageSessions({
+  dshHome,
+  attachments,
+  logger,
+  force = false,
+  onAttachmentWriteFailed,
+} = {}) {
   if (!force && hasLegacyInlineImageRepairCompleted(dshHome)) {
     return { scannedFiles: 0, filesRepaired: 0, repairedBlocks: 0, fallbackBlocks: 0, skipped: true };
   }
@@ -362,7 +440,7 @@ export async function repairLegacyInlineImageSessions({ dshHome, attachments, lo
       await new Promise((resolve) => setImmediate(resolve));
     }
     try {
-      const res = await repairSessionFile(filePath, { attachments, logger });
+      const res = await repairSessionFile(filePath, { attachments, logger, onAttachmentWriteFailed });
       if (res.changed) {
         filesRepaired++;
         repairedBlocks += res.repairedBlocks;

@@ -54,6 +54,23 @@ function buildFrame(opcode, payloadBuf) {
   return frame;
 }
 
+function unmaskPayload(maskedData, maskKey) {
+  const len = maskedData.length;
+  const payload = Buffer.allocUnsafe(len);
+  const maskWord = maskKey.readInt32LE(0);
+  let i = 0;
+  const wordEnd = len - 3;
+  while (i < wordEnd) {
+    payload.writeInt32LE(maskedData.readInt32LE(i) ^ maskWord, i);
+    i += 4;
+  }
+  while (i < len) {
+    payload[i] = maskedData[i] ^ maskKey[i & 3];
+    i += 1;
+  }
+  return payload;
+}
+
 /**
  * Zero-dependency RFC 6455 WebSocket connection over a raw Node net.Socket.
  */
@@ -63,7 +80,9 @@ export class GbridgeWsConnection extends EventEmitter {
     this.socket = socket;
     this.meta = meta;
     this.closed = false;
-    this._buffer = Buffer.alloc(0);
+    this._closeFrameExchanged = false;
+    this._chunks = (head && head.length > 0) ? [Buffer.from(head)] : [];
+    this._bufferedBytes = (head && head.length > 0) ? head.length : 0;
     this._fragOpcode = null;
     this._fragChunks = [];
     this._fragBytes = 0;
@@ -82,10 +101,10 @@ export class GbridgeWsConnection extends EventEmitter {
       this._markClosed(1006, 'socket error');
     });
     socket.on('close', () => this._markClosed(1006, 'socket closed'));
-    socket.on('end', () => this._markClosed(1000, 'eof'));
+    socket.on('end', () => this._markClosed(this._closeFrameExchanged ? 1000 : 1006, 'eof'));
 
-    if (head && head.length > 0) {
-      queueMicrotask(() => this._onData(head));
+    if (this._bufferedBytes > 0) {
+      queueMicrotask(() => this._drainFrames());
     }
   }
 
@@ -119,16 +138,19 @@ export class GbridgeWsConnection extends EventEmitter {
 
   ping(payload = '') {
     if (this.closed || this.socket.destroyed) return false;
-    return this._safeWrite(buildFrame(OP_PING, Buffer.from(payload)));
+    const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8');
+    return this._safeWrite(buildFrame(OP_PING, buf.length > 125 ? buf.subarray(0, 125) : buf));
   }
 
   pong(payload = Buffer.alloc(0)) {
     if (this.closed || this.socket.destroyed) return false;
-    return this._safeWrite(buildFrame(OP_PONG, payload));
+    const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+    return this._safeWrite(buildFrame(OP_PONG, buf.length > 125 ? buf.subarray(0, 125) : buf));
   }
 
   close(code = 1000, reason = '') {
     if (this.closed) return;
+    this._closeFrameExchanged = true;
     const validCode = isValidWireCloseCode(code) ? code : 1000;
     let reasonBuf = Buffer.from(String(reason), 'utf8');
     if (reasonBuf.length > 123) {
@@ -152,6 +174,7 @@ export class GbridgeWsConnection extends EventEmitter {
           }
         }, 1000);
         killer.unref?.();
+        sock.once?.('close', () => clearTimeout(killer));
       }
     } catch (_closeWriteErr) {
       // Best-effort WS close frame write on closing socket.
@@ -167,18 +190,78 @@ export class GbridgeWsConnection extends EventEmitter {
   _markClosed(code, reason) {
     if (this.closed) return;
     this.closed = true;
-    this._buffer = Buffer.alloc(0);
+    this._chunks.length = 0;
+    this._bufferedBytes = 0;
     this._fragChunks = [];
     this.emit('close', code, reason);
   }
 
-  _onData(chunk) {
-    if (this.closed) return;
-    this._buffer = this._buffer.length === 0 ? chunk : Buffer.concat([this._buffer, chunk]);
+  _peekHeader(maxLen) {
+    if (this._chunks.length === 0) return Buffer.alloc(0);
+    const first = this._chunks[0];
+    if (first.length >= maxLen || this._chunks.length === 1) {
+      return first;
+    }
+    const want = Math.min(maxLen, this._bufferedBytes);
+    const out = Buffer.allocUnsafe(want);
+    let copied = 0;
+    for (let i = 0; i < this._chunks.length && copied < want; i++) {
+      const c = this._chunks[i];
+      const take = Math.min(c.length, want - copied);
+      c.copy(out, copied, 0, take);
+      copied += take;
+    }
+    return out;
+  }
 
-    while (this._buffer.length >= 2 && !this.closed) {
-      const b0 = this._buffer[0];
-      const b1 = this._buffer[1];
+  _consumeBytes(count) {
+    this._bufferedBytes -= count;
+    const first = this._chunks[0];
+    if (first.length === count) {
+      this._chunks.shift();
+      return first;
+    }
+    if (first.length > count) {
+      const slice = first.subarray(0, count);
+      const rem = first.subarray(count);
+      this._chunks[0] = (first.buffer.byteLength > 65536 && rem.length * 4 < first.buffer.byteLength)
+        ? Buffer.from(rem)
+        : rem;
+      return slice;
+    }
+    const out = Buffer.allocUnsafe(count);
+    let offset = 0;
+    while (offset < count && this._chunks.length > 0) {
+      const c = this._chunks[0];
+      const need = count - offset;
+      if (c.length <= need) {
+        c.copy(out, offset);
+        offset += c.length;
+        this._chunks.shift();
+      } else {
+        c.copy(out, offset, 0, need);
+        const rem = c.subarray(need);
+        this._chunks[0] = (c.buffer.byteLength > 65536 && rem.length * 4 < c.buffer.byteLength)
+          ? Buffer.from(rem)
+          : rem;
+        offset += need;
+      }
+    }
+    return out;
+  }
+
+  _onData(chunk) {
+    if (this.closed || !chunk || chunk.length === 0) return;
+    this._chunks.push(chunk);
+    this._bufferedBytes += chunk.length;
+    this._drainFrames();
+  }
+
+  _drainFrames() {
+    while (this._bufferedBytes >= 2 && !this.closed) {
+      const hdr = this._peekHeader(14);
+      const b0 = hdr[0];
+      const b1 = hdr[1];
       const fin = (b0 & 0x80) !== 0;
       const rsv = b0 & 0x70;
       const opcode = b0 & 0x0f;
@@ -195,12 +278,12 @@ export class GbridgeWsConnection extends EventEmitter {
         return;
       }
       if (payloadLen === 126) {
-        if (this._buffer.length < 4) return;
-        payloadLen = this._buffer.readUInt16BE(2);
+        if (hdr.length < 4) return;
+        payloadLen = hdr.readUInt16BE(2);
         offset = 4;
       } else if (payloadLen === 127) {
-        if (this._buffer.length < 10) return;
-        const big = this._buffer.readBigUInt64BE(2);
+        if (hdr.length < 10) return;
+        const big = hdr.readBigUInt64BE(2);
         if (big > BigInt(MAX_FRAME_BYTES)) {
           this.close(1009, 'frame too large');
           return;
@@ -213,23 +296,12 @@ export class GbridgeWsConnection extends EventEmitter {
         return;
       }
       const frameTotal = offset + 4 + payloadLen;
-      if (this._buffer.length < frameTotal) return;
+      if (this._bufferedBytes < frameTotal) return;
 
-      const maskKey = this._buffer.subarray(offset, offset + 4);
-      const maskedData = this._buffer.subarray(offset + 4, frameTotal);
-      const payload = Buffer.allocUnsafe(payloadLen);
-      for (let i = 0; i < payloadLen; i++) {
-        payload[i] = maskedData[i] ^ maskKey[i & 3];
-      }
-      if (frameTotal === this._buffer.length) {
-        this._buffer = Buffer.alloc(0);
-      } else {
-        const rem = this._buffer.subarray(frameTotal);
-        // Copy out small remainder when the backing slab is large so parsed buffers can be GC'd.
-        this._buffer = (this._buffer.buffer.byteLength > 65536 && rem.length * 4 < this._buffer.buffer.byteLength)
-          ? Buffer.from(rem)
-          : rem;
-      }
+      const frameBuf = this._consumeBytes(frameTotal);
+      const maskKey = frameBuf.subarray(offset, offset + 4);
+      const maskedData = frameBuf.subarray(offset + 4, frameTotal);
+      const payload = unmaskPayload(maskedData, maskKey);
 
       this._handleFrame(fin, opcode, payload);
     }
@@ -242,6 +314,7 @@ export class GbridgeWsConnection extends EventEmitter {
         return;
       }
       if (opcode === OP_CLOSE) {
+        this._closeFrameExchanged = true;
         if (payload.length === 1) {
           this.close(1002, 'invalid close payload');
           return;

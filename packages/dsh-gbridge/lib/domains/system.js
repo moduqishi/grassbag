@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, extname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { DEFAULT_MAX_UPLOAD_BYTES, GbridgeError, isPlainObject, readJsonBody, sendBinary, sendJson } from '../http-util.js';
@@ -10,8 +10,24 @@ import { ignoreCleanupError, logSuppressed } from '../diagnostics.js';
 
 let _presetManagerPromise = null;
 function loadPresetManager() {
-  if (!_presetManagerPromise) _presetManagerPromise = import('../preset-manager.js');
+  if (!_presetManagerPromise) {
+    _presetManagerPromise = import('../preset-manager.js').catch((err) => {
+      _presetManagerPromise = null;
+      throw err;
+    });
+  }
   return _presetManagerPromise;
+}
+
+let _modelsDevPromise = null;
+function loadModelsDev() {
+  if (!_modelsDevPromise) {
+    _modelsDevPromise = import('../models-dev.js').catch((err) => {
+      _modelsDevPromise = null;
+      throw err;
+    });
+  }
+  return _modelsDevPromise;
 }
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
@@ -22,6 +38,7 @@ const MODELS_PAYLOAD_MEM_CACHE = new WeakMap();
 const MODELS_INFLIGHT_MAP = new WeakMap(); // gateway -> Map<sessionKey, Promise>
 const NODE_MODULES_ROOTS_CACHE = new WeakMap(); // ctx -> { ts, roots }
 let fallbackRootsCache = null;
+let diskCacheTmpSeq = 0;
 
 function resolveModelsDiskCachePath({ isLocalAndroid = false, ctx = null } = {}) {
   const explicit = process.env.GBRIDGE_MODELS_CACHE_FILE?.trim();
@@ -78,7 +95,7 @@ export function writeCachedModelsPayload({ gateway = null, ctx = null, payload =
     providers: Array.isArray(payload.providers) ? payload.providers : [],
     configurable: Array.isArray(payload.configurable) ? payload.configurable : [],
   });
-  const tmpPath = `${cachePath}.tmp.${process.pid}`;
+  const tmpPath = `${cachePath}.tmp.${process.pid}.${++diskCacheTmpSeq}`;
   mkdir(dirname(cachePath), { recursive: true })
     .then(() => writeFile(tmpPath, serialized, 'utf8'))
     .then(() => rename(tmpPath, cachePath))
@@ -124,7 +141,7 @@ function schedulePersistClientUiDiskCache(cachePath) {
     try {
       const entries = Object.fromEntries(CLIENT_UI_INSPECT_CACHE.entries());
       const serialized = JSON.stringify({ v: 1, savedAt: Date.now(), entries });
-      const tmpPath = `${cachePath}.tmp.${process.pid}`;
+      const tmpPath = `${cachePath}.tmp.${process.pid}.${++diskCacheTmpSeq}`;
       mkdir(dirname(cachePath), { recursive: true })
         .then(() => writeFile(tmpPath, serialized, 'utf8'))
         .then(() => rename(tmpPath, cachePath))
@@ -234,11 +251,13 @@ async function scanClientEntrySlots(bundleDir, pkg) {
     return { clientSlots: [], clientPanelIds: [], clientSettingsSectionIds: [] };
   }
   const absClient = resolve(bundleDir, relClient);
-  if (!absClient.startsWith(bundleDir)) {
+  const realBundleDir = await realpath(bundleDir).catch(() => resolve(bundleDir));
+  const realClient = await realpath(absClient).catch(() => null);
+  if (!realClient || !realClient.startsWith(`${realBundleDir}${sep}`)) {
     return { clientSlots: [], clientPanelIds: [], clientSettingsSectionIds: [] };
   }
   try {
-    const text = (await readFile(absClient, 'utf8')).slice(0, 120_000);
+    const text = (await readFile(realClient, 'utf8')).slice(0, 256_000);
     const slotRe = /name\s*:\s*['"]([a-z0-9._-]+)['"]/g;
     let m;
     while ((m = slotRe.exec(text)) !== null) {
@@ -560,7 +579,16 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     localShortCache.set(key, { ts: now, value: undefined, promise: p });
     return p;
   };
+  gateway?.onInvalidateCache?.((keys) => {
+    if (!keys || keys.length === 0 || keys.includes('session/modelCatalog')) {
+      MODELS_PAYLOAD_MEM_CACHE.delete(gateway);
+    }
+  });
+
   const invalidateShortCache = (...keys) => {
+    if (gateway && (keys.length === 0 || keys.includes('session/modelCatalog'))) {
+      MODELS_PAYLOAD_MEM_CACHE.delete(gateway);
+    }
     if (typeof gateway?.invalidateCache === 'function') {
       gateway.invalidateCache(...keys);
     }
@@ -617,9 +645,11 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     let requestObj = body.request;
     if (!requestObj || typeof requestObj !== 'object') {
       requestObj = {};
-      for (const k of ['provider', 'baseURL', 'api', 'apiKey']) {
+      for (const k of ['provider', 'baseURL', 'baseUrl', 'apiBase', 'api', 'apiKey']) {
         if (body[k] !== undefined && body[k] !== '') requestObj[k] = body[k];
       }
+    } else {
+      requestObj = { ...requestObj };
     }
     const normalizeDiscoverUrl = (raw) => {
       if (typeof raw !== 'string' || !raw.trim()) return null;
@@ -631,9 +661,16 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
         return null;
       }
     };
-    const requestedNormUrl = requestObj.baseURL ? normalizeDiscoverUrl(requestObj.baseURL) : null;
-    if (requestObj.baseURL && !requestedNormUrl) {
+    const rawTargetUrl = requestObj.baseURL ?? requestObj.baseUrl ?? requestObj.apiBase;
+    delete requestObj.baseUrl;
+    delete requestObj.apiBase;
+    const hasTargetUrl = rawTargetUrl !== undefined && rawTargetUrl !== null && String(rawTargetUrl).trim() !== '';
+    const requestedNormUrl = hasTargetUrl ? normalizeDiscoverUrl(String(rawTargetUrl)) : null;
+    if (hasTargetUrl && !requestedNormUrl) {
       throw new GbridgeError(400, 'gbridge/invalid_base_url', 'baseURL must be a valid http(s) URL');
+    }
+    if (requestedNormUrl) {
+      requestObj.baseURL = requestedNormUrl;
     }
     // Resolve stored DSH credential ref server-side ONLY when the target baseURL strictly matches
     // an already-configured provider using that exact apiKeyEnv (prevents secret exfiltration to arbitrary URLs).
@@ -752,11 +789,46 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
         }
       }
     }
-    const result = await gateway.call('llm/discoverModels', {
+    const rawResult = await gateway.call('llm/discoverModels', {
       settingsNs,
       request: requestObj,
     }, { peer });
-    sendJson(res, 200, { v: 1, models: result });
+    let models = rawResult;
+    if (Array.isArray(rawResult) && body.autoComplete !== false && body.skipAutoComplete !== true) {
+      try {
+        const { enrichDiscoveredModels } = await loadModelsDev();
+        models = await enrichDiscoveredModels(rawResult, {
+          providerHint: typeof requestObj?.provider === 'string' ? requestObj.provider : '',
+          baseURL: requestedNormUrl || '',
+          logger: ctx?.logger,
+        });
+      } catch (err) {
+        logSuppressed(ctx?.logger, 'models-dev', err, { level: 'debug', detail: 'discoverModels enrichment skipped' });
+      }
+    }
+    sendJson(res, 200, { v: 1, models });
+  }, { domain: 'settings' });
+
+  router.get('/models/autocomplete', async (_req, res, { searchParams, peer }) => {
+    const { handleModelsDevQuery } = await loadModelsDev();
+    const payload = await handleModelsDevQuery(searchParams, {
+      gateway,
+      peer,
+      logger: ctx?.logger,
+    });
+    sendJson(res, 200, payload);
+  }, { domain: 'settings' });
+
+  router.post('/models/autocomplete', async (req, res, { peer }) => {
+    const body = await readJsonBody(req);
+    const { handleModelsDevMutation } = await loadModelsDev();
+    const payload = await handleModelsDevMutation(body, {
+      gateway,
+      peer,
+      invalidateCache: (...keys) => invalidateShortCache(...keys),
+      logger: ctx?.logger,
+    });
+    sendJson(res, 200, payload);
   }, { domain: 'settings' });
 
   router.get('/credentials', async (_req, res, { searchParams, peer }) => {
@@ -779,14 +851,21 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
               addValidRef(typeof sec === 'string' ? sec : (sec?.ref ?? sec?.name));
             }
           }
-          // Also collect custom apiKeyEnv refs from llm-pi-ai & llm-commandcode namespaces!
+          // Also collect custom apiKeyEnv refs from llm-pi-ai (providers + customProviders) & llm-commandcode namespaces!
           const val = ns?.value;
-          if (ns?.ns === 'llm-pi-ai' && val?.providers && typeof val.providers === 'object') {
-            for (const cfg of Object.values(val.providers)) {
+          if (val && typeof val === 'object') {
+            addValidRef(val.apiKeyEnv);
+            if (val.providers && typeof val.providers === 'object') {
+              for (const cfg of Object.values(val.providers)) {
+                addValidRef(cfg?.apiKeyEnv);
+              }
+            }
+            const customProvs = Array.isArray(val.customProviders)
+              ? val.customProviders
+              : (val.customProviders && typeof val.customProviders === 'object' ? Object.values(val.customProviders) : []);
+            for (const cfg of customProvs) {
               addValidRef(cfg?.apiKeyEnv);
             }
-          } else {
-            addValidRef(val?.apiKeyEnv);
           }
         }
       } catch (err) {
@@ -826,12 +905,14 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
   router.put('/credentials', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
     const result = await gateway.call('credentials/set', body, { peer });
+    invalidateShortCache('settings/describe', 'session/modelCatalog');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'settings' });
 
   router.delete('/credentials', async (req, res, { peer }) => {
     const body = await readJsonBody(req);
     const result = await gateway.call('credentials/unset', body, { peer });
+    invalidateShortCache('settings/describe', 'session/modelCatalog');
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'settings' });
 
@@ -883,8 +964,9 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       };
       if (isInit(result)) {
         const deadline = Date.now() + 8000;
-        while (Date.now() < deadline && isInit(result)) {
+        while (Date.now() < deadline && isInit(result) && !req.destroyed && !res.writableEnded && !res.destroyed) {
           await new Promise((r) => setTimeout(r, 200));
+          if (req.destroyed || res.writableEnded || res.destroyed) break;
           try {
             const nextState = await gateway.call('account/getState', {}, { peer });
             if (nextState && typeof nextState === 'object') {
@@ -895,6 +977,9 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
           }
         }
       }
+    }
+    if (params.action === 'signOut' || params.action === 'startSignIn') {
+      invalidateShortCache('settings/describe', 'session/modelCatalog');
     }
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'settings' });
@@ -1011,7 +1096,15 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     const bundleName = String(searchParams.get('bundle') || '').trim();
     const docPath = String(searchParams.get('document') || 'README.md').trim();
     const relPath = String(searchParams.get('path') || '').trim();
-    if (!bundleName || !relPath || relPath.includes('..') || relPath.startsWith('/')) {
+    if (
+      !bundleName ||
+      !relPath ||
+      relPath.includes('..') ||
+      relPath.includes('\\') ||
+      relPath.startsWith('/') ||
+      docPath.includes('..') ||
+      docPath.includes('\\')
+    ) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'valid bundle and relative path are required');
     }
     const roots = collectNodeModulesRoots(ctx);
@@ -1019,13 +1112,15 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     if (!dir) {
       throw new GbridgeError(404, 'gbridge/not_found', `bundle "${bundleName}" directory not found`);
     }
+    const realDir = await realpath(dir).catch(() => null);
     const baseDir = dirname(resolve(dir, docPath.replace(/^\/+/, '')));
     const targetFile = resolve(baseDir, relPath);
-    if (!targetFile.startsWith(dir) || !existsSync(targetFile)) {
+    const realTarget = realDir ? await realpath(targetFile).catch(() => null) : null;
+    if (!realDir || !realTarget || !realTarget.startsWith(`${realDir}${sep}`)) {
       throw new GbridgeError(404, 'gbridge/not_found', 'detail asset not found');
     }
-    const bytes = await readFile(targetFile);
-    sendBinary(res, 200, bytes, guessMimeForDetailFile(targetFile), {
+    const bytes = await readFile(realTarget);
+    sendBinary(res, 200, bytes, guessMimeForDetailFile(realTarget), {
       'content-disposition': 'inline',
       'cache-control': 'private, max-age=300',
     });
@@ -1744,7 +1839,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
     }
     try {
       const result = await gateway.call(ep, args, { peer });
-      invalidateShortCache('settings/describe', 'agentPresets/list', 'permissionPresets/catalog');
+      invalidateShortCache('settings/describe', 'session/modelCatalog', 'agentPresets/list', 'permissionPresets/catalog');
       sendJson(res, 200, { v: 1, result });
     } catch (err) {
       // Path-addressed `settings/mutate` and partial `settings/update` are applied by DSH
@@ -1766,7 +1861,7 @@ export function registerSystemDomain(router, { ctx, gateway, hub = null, sdui = 
       const retryArgs = { ...args };
       delete retryArgs.expectedRevision;
       const result = await gateway.call(ep, retryArgs, { peer });
-      invalidateShortCache('settings/describe', 'agentPresets/list', 'permissionPresets/catalog');
+      invalidateShortCache('settings/describe', 'session/modelCatalog', 'agentPresets/list', 'permissionPresets/catalog');
       sendJson(res, 200, { v: 1, result, conflictRecovered: true });
     }
   }, { domain: 'settings' });

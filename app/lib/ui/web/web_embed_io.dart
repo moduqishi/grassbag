@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 
+import '../../services/native_bridge.dart';
+
 /// Platform IO implementation (Android / iOS / macOS / Linux / Windows / VM).
 bool get supportsWebIframeEmbed => false;
 
@@ -30,11 +32,8 @@ bool openUrlInNewTab(String url) {
     return false;
   }
   try {
-    if (Platform.isMacOS) {
-      unawaited(
-        Process.start('open', [uri.toString()], mode: ProcessStartMode.detached)
-            .then<void>((_) {}, onError: (_) {}),
-      );
+    if (Platform.isIOS || Platform.isMacOS) {
+      unawaited(GrassBagNativeBridge.instance.openExternalUrl(uri.toString()));
       return true;
     }
     if (Platform.isLinux) {
@@ -111,7 +110,17 @@ bool downloadWebBytes(
   Uint8List bytes, {
   String mimeType = 'application/octet-stream',
 }) {
-  if (bytes.isEmpty || Platform.isAndroid || Platform.isIOS) return false;
+  if (bytes.isEmpty || Platform.isAndroid) return false;
+  if (Platform.isIOS || Platform.isMacOS) {
+    unawaited(
+      GrassBagNativeBridge.instance.shareFileBytes(
+        bytes: bytes,
+        filename: filename,
+        mimeType: mimeType,
+      ),
+    );
+    return true;
+  }
   try {
     final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
     if (home == null || home.isEmpty) return false;

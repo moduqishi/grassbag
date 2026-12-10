@@ -857,7 +857,7 @@ class GrassBagTokens extends ThemeExtension<GrassBagTokens> {
         builders: {
           TargetPlatform.android: CupertinoPageTransitionsBuilder(),
           TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
-          TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
+          TargetPlatform.macOS: _MacDesktopPageTransitionsBuilder(),
         },
       ),
       textTheme: baseTextTheme,
@@ -1091,4 +1091,30 @@ class _AtmosphericSilkPainter extends CustomPainter {
       old.bgBottom != bgBottom ||
       old.glowTopRight != glowTopRight ||
       old.glowBottomLeft != glowBottomLeft;
+}
+
+class _MacDesktopPageTransitionsBuilder extends PageTransitionsBuilder {
+  const _MacDesktopPageTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    return FadeTransition(
+      opacity: curved,
+      child: ScaleTransition(
+        scale: Tween<double>(begin: 0.988, end: 1.0).animate(curved),
+        child: child,
+      ),
+    );
+  }
 }

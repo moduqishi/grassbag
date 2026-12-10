@@ -20,6 +20,7 @@ class SessionsSidebar extends ConsumerStatefulWidget {
   const SessionsSidebar({
     super.key,
     required this.isTabletDocked,
+    this.dockedWidth = 280.0,
     this.onCloseDrawer,
     this.backHandlerNotifier,
     required this.onOpenTerminal,
@@ -29,6 +30,7 @@ class SessionsSidebar extends ConsumerStatefulWidget {
   });
 
   final bool isTabletDocked;
+  final double dockedWidth;
   final VoidCallback? onCloseDrawer;
   final ValueNotifier<bool Function()?>? backHandlerNotifier;
   final VoidCallback onOpenTerminal;
@@ -808,8 +810,10 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     }
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
-    final topInset = MediaQuery.viewPaddingOf(context).top;
-    final botInset = MediaQuery.viewPaddingOf(context).bottom;
+    final viewPad = MediaQuery.viewPaddingOf(context);
+    final topInset = viewPad.top;
+    final botInset = viewPad.bottom;
+    final leftInset = widget.isTabletDocked ? 0.0 : viewPad.left;
     final topPad = widget.isTabletDocked ? topInset : 4.0;
     final botPad = widget.isTabletDocked ? botInset : 4.0;
 
@@ -872,10 +876,17 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
 
     final content = Column(
       children: [
+        if (widget.isTabletDocked && GrassBagAppleNativeUi.isMacOs)
+          ValueListenableBuilder<bool>(
+            valueListenable: GrassBagAppleNativeUi.macWindowFullScreen,
+            builder: (_, isFull, __) => isFull
+                ? const SizedBox.shrink()
+                : const GrassBagMacWindowDragArea(height: 30),
+          ),
         // Brand Header: Cute GrassBag Mascot directly beside wordmark (non-destructive tap:
         // scrolls session list to top & dismisses search focus without wiping current chat!)
         Padding(
-          padding: EdgeInsets.fromLTRB(16, topPad + 8, 12, 8),
+          padding: EdgeInsets.fromLTRB(16 + leftInset, topPad + 8, 12, 8),
           child: SizedBox(
             height: 44,
             child: Row(
@@ -2328,7 +2339,9 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 children: [
                                   Flexible(
                                     child: Text(
-                                      host.name,
+                                      (host.isLocal && GrassBagAppleNativeUi.isIosOrIpad)
+                                          ? '连接电脑主机'
+                                          : host.name,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -2376,7 +2389,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                 icon: CupertinoIcons.gear_solid,
                 label: '设置',
                 tooltip: '设置',
-                showBadge: state.localHost.hasLocalUpdates || state.hasUnignoredAppUpdate,
+                showBadge: state.localHost.hasLocalUpdates ||
+                    (!GrassBagAppleNativeUi.isIosOrIpad && state.hasUnignoredAppUpdate),
                 isTabletDocked: widget.isTabletDocked,
                 onTap: () {
                   widget.onCloseDrawer?.call();
@@ -2391,7 +2405,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
 
     if (widget.isTabletDocked) {
       return Container(
-        width: 288,
+        width: widget.dockedWidth,
         decoration: BoxDecoration(
           gradient: LinearGradient(
             begin: Alignment.topCenter,

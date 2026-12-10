@@ -28,7 +28,8 @@ Future<void> launchDeepSeekSignInFlow(BuildContext context, [WidgetRef? ref]) as
     final ctrl = ProviderScope.containerOf(context, listen: false).read(appProvider.notifier);
     final useInAppWebView = !kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.android ||
-            defaultTargetPlatform == TargetPlatform.iOS);
+            defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.macOS);
     if (!useInAppWebView) {
       await ctrl.startDeepSeekSignIn(openExternally: true);
       return;

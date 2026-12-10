@@ -467,7 +467,11 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                           ? 'DeepSeek Harness (DSH) 液态玻璃网页端'
                           : (defaultTargetPlatform == TargetPlatform.android
                               ? 'Android 原生 DeepSeek Harness (DSH) 液态玻璃客户端'
-                              : '跨平台 DeepSeek Harness (DSH) 液态玻璃客户端'),
+                              : (GrassBagAppleNativeUi.isMacOs
+                                  ? 'macOS 原生 DeepSeek Harness (DSH) 客户端'
+                                  : (GrassBagAppleNativeUi.isIpad(context)
+                                      ? 'iPadOS 原生 DeepSeek Harness (DSH) 客户端'
+                                      : 'iOS 原生 DeepSeek Harness (DSH) 客户端'))),
                       style: TextStyle(fontSize: 12, color: t.text3),
                     ),
                   ],
@@ -501,6 +505,7 @@ class AppAboutAndUpdateView extends ConsumerWidget {
           ),
           const SizedBox(height: 12),
         ],
+        if (!GrassBagAppleNativeUi.isIosOrIpad) ...[
         GrassBagGroupedSection(
           header: '版本更新（GitHub Releases）',
           footer: statusText,
@@ -609,6 +614,7 @@ class AppAboutAndUpdateView extends ConsumerWidget {
           ],
         ),
         const SizedBox(height: 14),
+        ],
         GrassBagGroupedSection(
           header: '项目与发版渠道',
           dividerIndent: 56,
@@ -643,18 +649,23 @@ class AppAboutAndUpdateView extends ConsumerWidget {
               showChevron: true,
               onTap: () => unawaited(ctrl.openGitHubRepoPage()),
             ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.cube_box_fill,
-                color: t.primary,
-                size: 32,
-                iconSize: 15,
+            if (!GrassBagAppleNativeUi.isIosOrIpad)
+              GrassBagListTile(
+                leading: GrassBagSquircleIcon(
+                  icon: CupertinoIcons.cube_box_fill,
+                  color: t.primary,
+                  size: 32,
+                  iconSize: 15,
+                ),
+                title: Text(
+                  GrassBagNativeBridge.instance.isAndroidNative
+                      ? '全部历史版本与 APK 下载'
+                      : '全部历史版本与安装包下载',
+                ),
+                subtitle: const Text('GitHub Releases · 双分支自动递增发版'),
+                showChevron: true,
+                onTap: () => unawaited(ctrl.openAppReleasePage()),
               ),
-              title: const Text('全部历史版本与 APK 下载'),
-              subtitle: const Text('GitHub Releases · 双分支自动递增发版'),
-              showChevron: true,
-              onTap: () => unawaited(ctrl.openAppReleasePage()),
-            ),
           ],
         ),
       ],

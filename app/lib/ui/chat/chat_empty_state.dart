@@ -126,10 +126,14 @@ class ChatEmptyState extends ConsumerWidget {
     final showRemoteStatusBanner = !state.hostIsLocal &&
         !state.isDshConnected &&
         !isHostTransientConnecting;
+    final isIosOrIpad = GrassBagAppleNativeUi.isIosOrIpad;
     final showLocalDesktopErrorBanner = !isAndroidNative &&
         state.hostIsLocal &&
         !state.isDshConnected &&
-        state.connectionPhase == ConnectionPhase.error;
+        !isHostTransientConnecting &&
+        (isIosOrIpad ||
+            GrassBagAppleNativeUi.isMacOs ||
+            state.connectionPhase == ConnectionPhase.error);
     final showNoModelOnboarding = !showLocalContainerBanner &&
         !showRemoteStatusBanner &&
         !showLocalDesktopErrorBanner &&
@@ -615,8 +619,10 @@ class ChatEmptyState extends ConsumerWidget {
                 child: Row(
                   children: [
                     GrassBagSquircleIcon(
-                      icon: CupertinoIcons.wifi_exclamationmark,
-                      color: t.warn,
+                      icon: isIosOrIpad
+                          ? CupertinoIcons.desktopcomputer
+                          : CupertinoIcons.wifi_exclamationmark,
+                      color: isIosOrIpad ? t.primary : t.warn,
                       size: 34,
                       iconSize: 16,
                     ),
@@ -626,12 +632,22 @@ class ChatEmptyState extends ConsumerWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '未连接到本机 DSH 服务',
-                            style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: t.text),
+                            isIosOrIpad
+                                ? '尚未连接远程电脑主机'
+                                : (GrassBagAppleNativeUi.isMacOs
+                                    ? '未检测到本机 Mac DSH 服务'
+                                    : '未连接到本机 DSH 服务'),
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: t.text,
+                            ),
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            '请确认本机 DSH 已启动，或切换至其他远程主机',
+                            isIosOrIpad
+                                ? '扫码或粘贴电脑端连接链接，即可连接 Mac / Windows / Linux'
+                                : '请先启动 DSH Desktop 或 dsh web，或切换至其他远程主机',
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
@@ -641,12 +657,18 @@ class ChatEmptyState extends ConsumerWidget {
                     ),
                     const SizedBox(width: 8),
                     GrassBagPrimaryGlassButton(
-                      label: '重试连接',
+                      label: isIosOrIpad ? '连接电脑' : '探测连接',
                       height: 32,
                       padding: const EdgeInsets.symmetric(horizontal: 12),
                       tier: state.glassTier,
                       insideGlass: true,
-                      onTap: () => ctrl.probeAndRefreshHost(state.hostId),
+                      onTap: isIosOrIpad
+                          ? () => showHostQuickSheet(
+                                context,
+                                ref,
+                                onOpenHostSettings: onOpenHostSettings,
+                              )
+                          : () => ctrl.probeAndRefreshHost(state.hostId),
                     ),
                   ],
                 ),

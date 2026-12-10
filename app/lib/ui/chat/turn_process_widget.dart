@@ -9810,7 +9810,7 @@ class _AssistantBodyState extends State<_AssistantBody>
     return TapGestureRecognizer()
       ..onTap = () {
         if (!openUrlInNewTab(url)) {
-          if (GrassBagNativeBridge.instance.isAndroidNative) {
+          if (GrassBagNativeBridge.instance.hasNativeChannel) {
             GrassBagNativeBridge.instance.openExternalUrl(url);
           } else {
             Clipboard.setData(ClipboardData(text: url));
@@ -10324,7 +10324,7 @@ class _AssistantBodyState extends State<_AssistantBody>
                     }
                   } else if (isHttpImg &&
                       !openUrlInNewTab(imgUrl) &&
-                      GrassBagNativeBridge.instance.isAndroidNative) {
+                      GrassBagNativeBridge.instance.hasNativeChannel) {
                     GrassBagNativeBridge.instance.openExternalUrl(imgUrl);
                   }
                 };
@@ -16209,7 +16209,7 @@ class _MarkdownImageCardState extends State<_MarkdownImageCard> {
                                   container = ProviderScope.containerOf(context, listen: false);
                                 } catch (_) {}
                                 var opened = openUrlInNewTab(widget.imageUrl);
-                                if (!opened && GrassBagNativeBridge.instance.isAndroidNative) {
+                                if (!opened && GrassBagNativeBridge.instance.hasNativeChannel) {
                                   opened = await GrassBagNativeBridge.instance
                                       .openExternalUrl(widget.imageUrl);
                                 }
@@ -16393,7 +16393,7 @@ class _FullscreenCodeViewerState extends ConsumerState<_FullscreenCodeViewer> {
     };
     final filename = 'grassbag-snippet.$ext';
     final ctrl = ref.read(appProvider.notifier);
-    if (GrassBagNativeBridge.instance.isAndroidNative) {
+    if (GrassBagNativeBridge.instance.hasNativeChannel) {
       final ok = await GrassBagNativeBridge.instance.shareTextFile(
         text: widget.code,
         filename: filename,

@@ -64,6 +64,10 @@ function main() {
   const versionLabel = options.version ?? '';
   const apkName = options['apk-name'] ?? '';
   const apkSha = options['apk-sha256'] ?? '';
+  const macosName = options['macos-name'] ?? '';
+  const macosSha = options['macos-sha256'] ?? '';
+  const iosName = options['ios-name'] ?? '';
+  const iosSha = options['ios-sha256'] ?? '';
   const pluginName = options['plugin-name'] ?? '';
   const pluginSha = options['plugin-sha256'] ?? '';
   const manifestPath = options['runtime-manifest'] ?? '';
@@ -73,13 +77,17 @@ function main() {
   const commits = getCommitLines(previousTag);
   const runtime = readRuntimeInfo(manifestPath);
 
+  const targetArchList = ['Android arm64-v8a'];
+  if (macosName) targetArchList.push('macOS Universal');
+  if (iosName) targetArchList.push('iOS / iPadOS arm64');
+
   const heading = channel === 'stable' ? '正式版发布' : '测试版发布';
   const lines = [
     `## ${heading}`,
     '',
     `- 版本：\`${versionLabel}\``,
     `- 发布标签：\`${currentTag}\``,
-    '- 目标架构：`Android arm64-v8a`',
+    `- 目标架构：\`${targetArchList.join(' · ')}\``,
   ];
 
   if (previousTag) {
@@ -102,6 +110,18 @@ function main() {
   }
   if (apkSha) {
     lines.push(`- APK SHA-256：\`${apkSha}\``);
+  }
+  if (macosName) {
+    lines.push(`- macOS 桌面包：\`${macosName}\``);
+  }
+  if (macosSha) {
+    lines.push(`- macOS SHA-256：\`${macosSha}\``);
+  }
+  if (iosName) {
+    lines.push(`- iOS / iPadOS 安装包：\`${iosName}\``);
+  }
+  if (iosSha) {
+    lines.push(`- iOS / iPadOS SHA-256：\`${iosSha}\``);
   }
   if (pluginName) {
     lines.push(`- 官方电脑端连接插件：\`${pluginName}\`（零端口冲突 · 内置二维码配对面板）`);

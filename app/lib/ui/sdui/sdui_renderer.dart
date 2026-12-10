@@ -255,7 +255,7 @@ class SduiNodeRenderer extends StatelessWidget {
                   behavior: HitTestBehavior.opaque,
                   onTap: () async {
                     var opened = openUrlInNewTab(rawUrl);
-                    if (!opened && GrassBagNativeBridge.instance.isAndroidNative) {
+                    if (!opened && GrassBagNativeBridge.instance.hasNativeChannel) {
                       opened = await GrassBagNativeBridge.instance.openExternalUrl(rawUrl);
                     }
                     if (!opened) {

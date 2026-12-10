@@ -43,6 +43,7 @@ void _ensureLiquidGlassInitialized({
   // refraction shader warmup when the user is on the `frosted` tier!
   final warmUpMode =
       tier == GrassBagGlassTier.frosted ? GlassWarmUpMode.never : GlassWarmUpMode.auto;
+  unawaited(KyantLiquidGlassEngine.warmUp().catchError((_) => null));
   unawaited(
     LiquidGlassWidgets.initialize(
       warmUpMode: warmUpMode,
@@ -93,6 +94,9 @@ Future<void> main() async {
   final bool initialDark;
   GrassBagGlassTier initialGlassTier = GrassBagGlassTier.liquid;
   if (preloaded is Map<String, dynamic>) {
+    if (preloaded['useAppleNativeUi'] is bool) {
+      GrassBagAppleNativeUi.enabled.value = preloaded['useAppleNativeUi'] as bool;
+    }
     GrassBagController.preloadedInitialPrefs = preloaded;
     final hasExplicitDark = preloaded['isDark'] is bool;
     initialDark = hasExplicitDark ? preloaded['isDark'] as bool : platformDark;
@@ -178,6 +182,7 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    GrassBagAppleNativeUi.ensureMacWindowTracking();
   }
 
   @override

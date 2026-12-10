@@ -145,6 +145,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   bool _isTablet(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
+    if (GrassBagAppleNativeUi.isMacOs) {
+      return size.width >= 700 && size.height >= 440;
+    }
+    if (GrassBagAppleNativeUi.isIpad(context)) {
+      return size.width >= 700 && size.height >= 480;
+    }
     return (size.width >= 840 && size.height >= 480) ||
         (size.width >= 680 && size.height >= 640);
   }
@@ -822,7 +828,7 @@ class _SettingsNavList extends ConsumerWidget {
         (curHost.isLocal && local.hasLocalUpdates)
             ? (t.isDark ? const Color(0xFFF0B24C) : const Color(0xFFB86C11))
             : (t.isDark ? const Color(0xFF63B4E4) : const Color(0xFF236185)),
-        '本机与远程主机',
+        GrassBagAppleNativeUi.isIosOrIpad ? '远程主机' : '本机与远程主机',
         curHost.needsAuth
             ? '待授权'
             : (curHost.lastError != null
@@ -831,7 +837,11 @@ class _SettingsNavList extends ConsumerWidget {
                     ? '本机可更新 v${local.dshLatest}'
                     : (curHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative
                         ? state.hostStatusBadge(local)
-                        : '${curHost.name} · ${state.hosts.length} 台'))),
+                        : (GrassBagAppleNativeUi.isIosOrIpad && curHost.isLocal
+                            ? (state.hosts.where((h) => !h.isLocal).isEmpty
+                                ? '待添加电脑主机'
+                                : '已保存 ${state.hosts.where((h) => !h.isLocal).length} 台')
+                            : '${curHost.name} · ${state.hosts.length} 台')))),
         (!curHost.isConnectedUsable && !curHost.needsAuth) ||
             state.hostHasError(curHost) ||
             (curHost.isLocal && local.hasLocalUpdates) ||
@@ -895,13 +905,13 @@ class _SettingsNavList extends ConsumerWidget {
       ),
       (
         SettingsSection.about,
-        CupertinoIcons.arrow_down_circle_fill,
+        CupertinoIcons.info_circle_fill,
         t.primary,
-        '关于与更新',
-        state.hasAppUpdate && state.appUpdateInfo != null
+        GrassBagAppleNativeUi.isIosOrIpad ? '关于 GrassBag' : '关于与更新',
+        !GrassBagAppleNativeUi.isIosOrIpad && state.hasAppUpdate && state.appUpdateInfo != null
             ? '发现 v${state.appUpdateInfo!.versionName}'
             : 'v${state.appVersionLabel}',
-        state.hasUnignoredAppUpdate,
+        !GrassBagAppleNativeUi.isIosOrIpad && state.hasUnignoredAppUpdate,
       ),
       (
         SettingsSection.webui,
@@ -1641,7 +1651,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                         ctrl.showToast('平台地址格式无效', tone: ToastTone.warn);
                         return;
                       }
-                      if (GrassBagNativeBridge.instance.isAndroidNative) {
+                      if (GrassBagNativeBridge.instance.hasNativeChannel) {
                         final ok = await GrassBagNativeBridge.instance.openExternalUrl(parsed.toString());
                         if (!ok) ctrl.showToast('平台地址：$u', tone: ToastTone.info);
                       } else if (!openUrlInNewTab(parsed.toString())) {
@@ -2030,6 +2040,34 @@ class _SettingsDetailBody extends ConsumerWidget {
                 ],
               ),
             ),
+            if (GrassBagAppleNativeUi.isApplePlatform) ...[
+              const SizedBox(height: 16),
+              GrassBagGroupedSection(
+                header: 'Apple 原生组件引擎',
+                footer: '开启后在 iPhone、iPad 与 Mac 上优先使用系统原生 UIKit / AppKit 控件、菜单与弹窗；关闭后切换为与 Android 一致的自研 Kyant 液态玻璃复刻组件。',
+                children: [
+                  GrassBagListTile(
+                    leading: GrassBagSquircleIcon(
+                      icon: CupertinoIcons.sparkles,
+                      color: t.primary,
+                      size: 34,
+                      iconSize: 17,
+                    ),
+                    title: const Text('使用 Apple 系统原生组件'),
+                    subtitle: Text(
+                      GrassBagAppleNativeUi.isMacOs
+                          ? 'AppKit 原生开关、滑块、分段器、右键菜单与弹窗'
+                          : 'UIKit 原生开关、滑块、分段器、弹出菜单与系统弹窗',
+                    ),
+                    trailing: GrassBagGlassSwitch(
+                      value: state.useAppleNativeUi,
+                      tier: state.glassTier,
+                      onChanged: ctrl.setUseAppleNativeUi,
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ],
         );
 
@@ -2044,13 +2082,18 @@ class _SettingsDetailBody extends ConsumerWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (!GrassBagAppleNativeUi.isIosOrIpad) ...[
             GrassBagGroupedSection(
-              header: '本机环境（容器与 DSH 引擎）',
+              header: GrassBagAppleNativeUi.isMacOs
+                  ? '本机 Mac 引擎（Local DSH）'
+                  : '本机环境（容器与 DSH 引擎）',
               footer: isAndroidLocal
                   ? (rt.hasBundledRuntimePayloads
                       ? '本机内置 Ubuntu 容器初始化、启动器模式、A/B 更新、备份与运行日志已统一收敛到此处管理。'
                       : '本机 Ubuntu + Node 24 + DSH 运行环境支持按需在线下载、多镜像加速与断点续传，可在详情页切换下载源。')
-                  : null,
+                  : (GrassBagAppleNativeUi.isMacOs
+                      ? '自动发现并连接这台 Mac 上运行的 DSH Desktop（:3081）或 dsh web（:3080）。'
+                      : null),
               dividerIndent: 62,
               children: [
                 GrassBagListTile(
@@ -2093,7 +2136,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                     ],
                   ),
                   subtitle: Text(
-                    isAndroidLocal
+                    isAndroidLocal || GrassBagAppleNativeUi.isMacOs
                         ? state.hostStatusLabel(local)
                         : 'DSH v${local.dshVersion} · ${local.containerVersion}',
                   ),
@@ -2201,6 +2244,7 @@ class _SettingsDetailBody extends ConsumerWidget {
               ],
             ),
             const SizedBox(height: 18),
+            ],
             if (remotes.isNotEmpty) ...[
               GrassBagGroupedSection(
                 header: '远程主机（免插件直连或管理凭证）',
@@ -3935,7 +3979,10 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
     final isTlsError = errCode == 'tls_cert' || errLower.contains('handshake');
     final isBridgedReady = host.bridged && host.online;
     final isDirectReady = host.directMode && host.online;
-    final canWebViewLogin = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+    final canWebViewLogin = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS ||
+            defaultTargetPlatform == TargetPlatform.macOS);
     final parsedUri = Uri.tryParse(host.address);
     final hostLiteral = parsedUri?.host ?? host.address;
     final portFlag = (parsedUri != null && parsedUri.hasPort && parsedUri.port != 3080)
@@ -4216,7 +4263,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       insideGlass: true,
                       onTap: () => ctrl.probeAndRefreshHost(host.id),
                     ),
-                    if (!host.isLocal) ...[
+                    if (!host.isLocal && !GrassBagAppleNativeUi.isIosOrIpad) ...[
                       const SizedBox(width: 8),
                       GrassBagSecondaryGlassButton(
                         label: '切回本机',

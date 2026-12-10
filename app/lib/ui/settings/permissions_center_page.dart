@@ -829,6 +829,141 @@ class _PermissionsCenterViewState extends ConsumerState<PermissionsCenterView> {
     final native = GrassBagNativeBridge.instance;
 
     if (!native.isAndroidNative) {
+      if (native.isAppleNative) {
+        final appleItems = <({
+          String key,
+          IconData icon,
+          Color color,
+          String title,
+          String subtitle,
+          bool granted,
+        })>[
+          (
+            key: 'microphone',
+            icon: CupertinoIcons.mic_fill,
+            color: t.primary,
+            title: '麦克风访问',
+            subtitle: '用于对话语音输入与主机 Whisper 音频录制',
+            granted: perms.microphoneGranted,
+          ),
+          (
+            key: 'speech',
+            icon: CupertinoIcons.waveform,
+            color: t.dusk,
+            title: '系统语音识别',
+            subtitle: '用于 Apple 原生实时连续语音听写',
+            granted: perms.speechGranted,
+          ),
+          (
+            key: 'camera',
+            icon: CupertinoIcons.camera_fill,
+            color: t.ok,
+            title: '摄像头访问',
+            subtitle: GrassBagAppleNativeUi.isMacOs
+                ? '用于扫描配对二维码'
+                : '用于扫描电脑端配对二维码与拍摄对话图片附件',
+            granted: perms.cameraGranted,
+          ),
+          if (GrassBagAppleNativeUi.isIosOrIpad)
+            (
+              key: 'photos',
+              icon: CupertinoIcons.photo_fill,
+              color: t.warn,
+              title: '保存图片到相册',
+              subtitle: '仅写入权限（选图使用系统隐私 PHPicker，无需读取全相册权限）',
+              granted: perms.photosGranted,
+            ),
+          (
+            key: 'notifications',
+            icon: CupertinoIcons.bell_fill,
+            color: t.primaryHi,
+            title: '系统通知提醒',
+            subtitle: '长任务完成或需要审批确认时发送本地通知',
+            granted: perms.notificationsGranted,
+          ),
+        ];
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildAiToolPermissionsSection(
+              context: context,
+              ctrl: ctrl,
+              t: t,
+              tier: tier,
+              permTiers: permTiers,
+              activePermissionId: watched.activePermissionId,
+              allowedPrefixes: watched.allowedPrefixes,
+            ),
+            const SizedBox(height: 16),
+            GrassBagGroupedSection(
+              header: GrassBagAppleNativeUi.isMacOs
+                  ? 'macOS 系统隐私与硬件权限'
+                  : (GrassBagAppleNativeUi.isIpad(context)
+                      ? 'iPadOS 系统隐私与硬件权限'
+                      : 'iOS 系统隐私与硬件权限'),
+              footer: '本地网络（局域网发现电脑 DSH 服务）权限由系统在首次局域网扫描或连接时自动提示，也可在系统设置中随时调整。',
+              dividerIndent: 58,
+              children: [
+                for (final item in appleItems)
+                  GrassBagListTile(
+                    leading: GrassBagSquircleIcon(
+                      icon: item.icon,
+                      color: item.granted ? t.ok : item.color,
+                      size: 36,
+                      iconSize: 17,
+                      filled: item.granted,
+                    ),
+                    title: Text(item.title),
+                    subtitle: Text(item.subtitle),
+                    trailing: item.granted
+                        ? Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                            decoration: ShapeDecoration(
+                              color: t.okSoft,
+                              shape: const StadiumBorder(),
+                            ),
+                            child: Text(
+                              '已授权',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: t.ok,
+                              ),
+                            ),
+                          )
+                        : GrassBagSecondaryGlassButton(
+                            label: '授权',
+                            height: 30,
+                            padding: const EdgeInsets.symmetric(horizontal: 11),
+                            tier: tier,
+                            insideGlass: true,
+                            accentForeground: true,
+                            onTap: () async {
+                              final res = await native.requestRuntimePermission(item.key);
+                              await ctrl.refreshPermissionsOnly();
+                              if (res['granted'] != true && res['permanentlyDenied'] == true) {
+                                await native.openPermissionSettings(item.key);
+                              }
+                            },
+                          ),
+                    onTap: () async {
+                      if (item.granted) {
+                        await native.openPermissionSettings(item.key);
+                      } else {
+                        final res = await native.requestRuntimePermission(item.key);
+                        await ctrl.refreshPermissionsOnly();
+                        if (res['granted'] != true && res['permanentlyDenied'] == true) {
+                          await native.openPermissionSettings(item.key);
+                        }
+                      }
+                    },
+                  ),
+              ],
+            ),
+          ],
+        );
+      }
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [

@@ -156,7 +156,10 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
       _stage == PairingStage.openingSession;
 
   bool get _supportsInAppWebLogin =>
-      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS ||
+          defaultTargetPlatform == TargetPlatform.macOS);
 
   bool get _supportsQrScan =>
       !kIsWeb &&
@@ -166,9 +169,10 @@ class _RemoteHostConnectCardState extends ConsumerState<RemoteHostConnectCard> {
 
   bool get _supportsLanDiscovery {
     if (kIsWeb) return false;
-    final isLiveApp = WidgetsBinding.instance is WidgetsFlutterBinding;
+    final isLiveApp = WidgetsBinding.instance is WidgetsFlutterBinding &&
+        !GrassBagAppleNativeUi.isTestBinding;
     return GrassBagNativeBridge.instance.isPluginVerified ||
-        (GrassBagNativeBridge.instance.isAndroidNative && isLiveApp);
+        (GrassBagNativeBridge.instance.hasNativeChannel && isLiveApp);
   }
 
   void _emitDraftChanged() {

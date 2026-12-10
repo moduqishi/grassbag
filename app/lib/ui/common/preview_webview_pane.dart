@@ -123,7 +123,7 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
                 return NavigationDecision.navigate;
               }
               if (url.startsWith('http://') || url.startsWith('https://')) {
-                if (!openUrlInNewTab(url) && GrassBagNativeBridge.instance.isAndroidNative) {
+                if (!openUrlInNewTab(url) && GrassBagNativeBridge.instance.hasNativeChannel) {
                   GrassBagNativeBridge.instance.openExternalUrl(url);
                 }
                 return NavigationDecision.prevent;

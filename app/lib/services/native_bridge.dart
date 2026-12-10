@@ -346,6 +346,9 @@ class NativePermissionsStatus {
     this.engineServiceActive = false,
     this.notificationsGranted = true,
     this.microphoneGranted = false,
+    this.cameraGranted = false,
+    this.speechGranted = false,
+    this.photosGranted = false,
     this.shizukuInstalled = false,
     this.shizukuRunning = false,
     this.shizukuAuthorized = false,
@@ -377,8 +380,13 @@ class NativePermissionsStatus {
       batteryOptIgnored: m['batteryOptIgnored'] == true,
       backgroundRestricted: m['backgroundRestricted'] == true,
       engineServiceActive: m['engineServiceActive'] == true,
-      notificationsGranted: m['notificationsGranted'] != false,
-      microphoneGranted: m['microphoneGranted'] == true,
+      notificationsGranted: m.containsKey('notificationsGranted')
+          ? m['notificationsGranted'] != false
+          : m['notifications'] != false,
+      microphoneGranted: m['microphoneGranted'] == true || m['microphone'] == true,
+      cameraGranted: m['cameraGranted'] == true || m['camera'] == true,
+      speechGranted: m['speechGranted'] == true || m['speech'] == true,
+      photosGranted: m['photosGranted'] == true || m['storage'] == true || m['allFilesGranted'] == true,
       shizukuInstalled: m['shizukuInstalled'] == true,
       shizukuRunning: m['shizukuRunning'] == true || shizukuAuth,
       shizukuAuthorized: shizukuAuth,
@@ -401,6 +409,9 @@ class NativePermissionsStatus {
   final bool engineServiceActive;
   final bool notificationsGranted;
   final bool microphoneGranted;
+  final bool cameraGranted;
+  final bool speechGranted;
+  final bool photosGranted;
   final bool shizukuInstalled;
   final bool shizukuRunning;
   final bool shizukuAuthorized;
@@ -437,6 +448,9 @@ class NativePermissionsStatus {
         other.engineServiceActive == engineServiceActive &&
         other.notificationsGranted == notificationsGranted &&
         other.microphoneGranted == microphoneGranted &&
+        other.cameraGranted == cameraGranted &&
+        other.speechGranted == speechGranted &&
+        other.photosGranted == photosGranted &&
         other.shizukuInstalled == shizukuInstalled &&
         other.shizukuRunning == shizukuRunning &&
         other.shizukuAuthorized == shizukuAuthorized &&
@@ -449,7 +463,7 @@ class NativePermissionsStatus {
   }
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
         accessibilityEnabled,
         accessibilitySettingEnabled,
         accessibilitySystemBound,
@@ -460,6 +474,9 @@ class NativePermissionsStatus {
         engineServiceActive,
         notificationsGranted,
         microphoneGranted,
+        cameraGranted,
+        speechGranted,
+        photosGranted,
         shizukuInstalled,
         shizukuRunning,
         shizukuAuthorized,
@@ -469,7 +486,7 @@ class NativePermissionsStatus {
         adbPrivilegeReady,
         activePrivilegeChannel,
         sdkInt,
-      );
+      ]);
 }
 
 @immutable
@@ -799,8 +816,15 @@ class GrassBagNativeBridge {
   bool _pluginVerified = false;
 
   bool get isAndroidNative => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  bool get isIosNative => !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+  bool get isMacOsNative => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+  bool get isAppleNative => isIosNative || isMacOsNative;
+  bool get hasNativeChannel => isAndroidNative || isAppleNative;
+  bool get supportsAndroidContainer => isAndroidNative;
+  bool get supportsLocalDshHost => isAndroidNative || isMacOsNative || kIsWeb;
+  bool get supportsInAppSelfUpdate => isAndroidNative;
   bool get isPluginVerified => _pluginVerified;
-  bool get isPluginAvailable => isAndroidNative || _pluginVerified;
+  bool get isPluginAvailable => hasNativeChannel || _pluginVerified;
 
   Stream<NativeEvent>? _eventStream;
 
@@ -814,7 +838,7 @@ class GrassBagNativeBridge {
   }
 
   Stream<NativeEvent> get events {
-    if (!isAndroidNative || !_hasServicesBinding) return const Stream<NativeEvent>.empty();
+    if (!hasNativeChannel || !_hasServicesBinding) return const Stream<NativeEvent>.empty();
     return _eventStream ??= _event.receiveBroadcastStream().map((raw) {
       if (raw is Map) {
         final type = raw['type']?.toString() ?? '';
@@ -839,7 +863,7 @@ class GrassBagNativeBridge {
   }
 
   Future<T?> _safeInvoke<T>(String method, [Map<String, dynamic>? args]) async {
-    if (!isAndroidNative) return null;
+    if (!hasNativeChannel) return null;
     try {
       final res = await _method.invokeMethod<T>(method, args);
       if (res != null) _pluginVerified = true;
@@ -854,7 +878,7 @@ class GrassBagNativeBridge {
     Map<String, dynamic>? args,
     String? unavailableError,
   ]) async {
-    if (!isAndroidNative) {
+    if (!hasNativeChannel) {
       return {
         'ok': false,
         if (unavailableError != null) 'error': unavailableError,
@@ -1046,22 +1070,36 @@ class GrassBagNativeBridge {
   @visibleForTesting
   static bool useWebSecretFallbackForTest = false;
 
-  bool get _useWebSecretStorage => !isAndroidNative || useWebSecretFallbackForTest;
+  bool get _useWebSecretStorage => !hasNativeChannel || useWebSecretFallbackForTest;
 
-  // Hardware Keystore Vault (Android) with origin-scoped browser storage fallback on Web
+  // Hardware Keystore / Keychain Vault (Android + iOS/iPadOS + macOS) with safe headless-test & Web fallback
   Future<void> putSecret(String key, String value) async {
     if (_useWebSecretStorage) {
       await GrassBagStorage.instance.saveWebSecret(key, value);
       return;
     }
-    await _safeInvoke<bool>('vault.put', {'key': key, 'value': value});
+    final ok = await _safeInvoke<bool>('vault.put', {'key': key, 'value': value});
+    if (ok == true) {
+      unawaited(GrassBagStorage.instance.deleteWebSecret(key));
+      return;
+    }
+    await GrassBagStorage.instance.saveWebSecret(key, value);
   }
 
   Future<String?> getSecret(String key) async {
     if (_useWebSecretStorage) {
       return GrassBagStorage.instance.loadWebSecret(key);
     }
-    return _safeInvoke<String>('vault.get', {'key': key});
+    final nativeVal = await _safeInvoke<String>('vault.get', {'key': key});
+    if (nativeVal != null) return nativeVal;
+    final legacyVal = await GrassBagStorage.instance.loadWebSecret(key);
+    if (legacyVal != null && legacyVal.isNotEmpty) {
+      final migrated = await _safeInvoke<bool>('vault.put', {'key': key, 'value': legacyVal});
+      if (migrated == true) {
+        unawaited(GrassBagStorage.instance.deleteWebSecret(key));
+      }
+    }
+    return legacyVal;
   }
 
   /// Batch-reads multiple secrets in a single platform IPC round-trip.
@@ -1071,16 +1109,14 @@ class GrassBagNativeBridge {
     if (_useWebSecretStorage) {
       return GrassBagStorage.instance.loadWebSecretsBatch(cleanKeys);
     }
-    if (!isAndroidNative) {
-      return const {};
-    }
     final res = await _safeInvoke<Map<Object?, Object?>>('vault.getBatch', {'keys': cleanKeys});
     if (res != null) {
+      final legacy = await GrassBagStorage.instance.loadWebSecretsBatch(cleanKeys);
       return <String, String?>{
-        for (final k in cleanKeys) k: res[k]?.toString(),
+        for (final k in cleanKeys) k: res[k]?.toString() ?? legacy[k],
       };
     }
-    // Graceful fallback for older mocks that only implement `vault.get`.
+    // Graceful fallback for headless tests or older mocks that only implement `vault.get`.
     final values = await Future.wait<String?>(cleanKeys.map(getSecret));
     return <String, String?>{
       for (var i = 0; i < cleanKeys.length; i++) cleanKeys[i]: values[i],
@@ -1093,21 +1129,22 @@ class GrassBagNativeBridge {
       return;
     }
     await _safeInvoke<bool>('vault.delete', {'key': key});
+    await GrassBagStorage.instance.deleteWebSecret(key);
   }
 
-  // Dedicated off-SharedPreferences JSON file cache on Android so large blobs never bloat cold start.
+  // Dedicated off-SharedPreferences JSON file cache (Android + iOS/iPadOS + macOS) so large blobs never bloat cold start.
   Future<String?> readCacheJson(String name) async {
-    if (!isAndroidNative) return null;
+    if (!hasNativeChannel) return null;
     return _safeInvoke<String>('storage.readJson', {'name': name});
   }
 
   Future<bool> writeCacheJson(String name, String data) async {
-    if (!isAndroidNative) return false;
+    if (!hasNativeChannel) return false;
     return (await _safeInvoke<bool>('storage.writeJson', {'name': name, 'data': data})) == true;
   }
 
   Future<void> deleteCacheJson(String name) async {
-    if (!isAndroidNative) return;
+    if (!hasNativeChannel) return;
     await _safeInvoke<bool>('storage.deleteJson', {'name': name});
   }
 
@@ -1399,7 +1436,7 @@ class GrassBagNativeBridge {
   }
 
   Future<PickedAttachment?> pickAttachment({String mime = '*/*'}) async {
-    if (!isAndroidNative) {
+    if (!hasNativeChannel) {
       if (kIsWeb) {
         final webPicked = await pickWebFile(accept: mime);
         if (webPicked == null) return null;
@@ -1418,7 +1455,21 @@ class GrassBagNativeBridge {
         error: '当前桌面平台暂未挂载原生文件选择器，可直接粘贴文本内容或通过工作区 @ 引用文件',
       );
     }
-    final res = await _safeInvoke<Map<Object?, Object?>>('picker.pickFile', {'mime': mime});
+    Map<Object?, Object?>? res;
+    try {
+      res = await _method.invokeMethod<Map<Object?, Object?>>('picker.pickFile', {'mime': mime});
+      _pluginVerified = true;
+    } on MissingPluginException {
+      return PickedAttachment(
+        name: 'file',
+        mimeType: mime,
+        size: 0,
+        bytes: Uint8List(0),
+        error: '当前运行环境暂未挂载原生文件选择器，可直接粘贴文本内容或通过工作区 @ 引用文件',
+      );
+    } catch (_) {
+      return null;
+    }
     if (res == null) return null;
     final err = res['error']?.toString();
     if (err != null && err.isNotEmpty) {
@@ -1443,7 +1494,7 @@ class GrassBagNativeBridge {
   }
 
   Future<PickedAttachment?> takePhotoAttachment() async {
-    if (!isAndroidNative) {
+    if (!isAndroidNative && !isIosNative) {
       return PickedAttachment(
         name: 'photo.jpg',
         mimeType: 'image/jpeg',
@@ -1476,21 +1527,29 @@ class GrassBagNativeBridge {
     );
   }
 
-  Future<void> shareText(String text) async {
-    await _safeInvoke<bool>('device.shareText', {'text': text});
+  Future<void> shareText(String text, {Rect? originRect}) async {
+    await _safeInvoke<bool>('device.shareText', {
+      'text': text,
+      if (originRect != null) ...{
+        'originX': originRect.left,
+        'originY': originRect.top,
+        'originW': originRect.width,
+        'originH': originRect.height,
+      },
+    });
   }
 
-  /// Purges any local Android temporary camera/PDF-preview/share files cached in `activity.cacheDir`
+  /// Purges any local temporary camera/PDF-preview/share files cached in temp directories
   /// when closing an ephemeral/temporary chat session.
   Future<void> clearEphemeralTempFiles() async {
-    if (!isAndroidNative) return;
+    if (!hasNativeChannel) return;
     await _safeInvoke<bool>('ephemeral.clearTempFiles');
   }
 
-  /// Opens PDF bytes with Android's built-in `PdfRenderer` (zero external native libs).
+  /// Opens PDF bytes with Android `PdfRenderer` or Apple `PDFKit` (zero external native libs).
   Future<({bool ok, String? docId, int pageCount, List<({int width, int height})> pages, String? error})>
       openNativePdf(Uint8List bytes) async {
-    if (!isAndroidNative || bytes.isEmpty) {
+    if (!hasNativeChannel || bytes.isEmpty) {
       return (ok: false, docId: null, pageCount: 0, pages: const <({int width, int height})>[], error: '当前平台不支持原生 PDF 渲染');
     }
     final res = await _safeInvoke<Map<Object?, Object?>>('pdf.open', {'bytes': bytes});
@@ -1522,13 +1581,13 @@ class GrassBagNativeBridge {
     );
   }
 
-  /// Renders a single PDF page to crisp PNG bytes via Android `PdfRenderer`.
+  /// Renders a single PDF page to crisp PNG bytes via Android `PdfRenderer` or Apple `PDFKit`.
   Future<Uint8List?> renderNativePdfPage({
     required String docId,
     required int pageIndex,
     int widthPx = 1080,
   }) async {
-    if (!isAndroidNative || docId.isEmpty) return null;
+    if (!hasNativeChannel || docId.isEmpty) return null;
     final res = await _safeInvoke<Object?>('pdf.renderPage', {
       'docId': docId,
       'pageIndex': pageIndex,
@@ -1540,47 +1599,61 @@ class GrassBagNativeBridge {
   }
 
   Future<void> closeNativePdf(String docId) async {
-    if (!isAndroidNative || docId.isEmpty) return;
+    if (!hasNativeChannel || docId.isEmpty) return;
     await _safeInvoke<bool>('pdf.close', {'docId': docId});
   }
 
-  /// Shares arbitrary bytes as a real named file via Android FileProvider (`ACTION_SEND`).
+  /// Shares or saves arbitrary bytes as a real named file via system share/save panel.
   Future<bool> shareFileBytes({
     required Uint8List bytes,
     required String filename,
     String mimeType = 'application/octet-stream',
+    Rect? originRect,
   }) async {
-    if (!isAndroidNative || bytes.isEmpty) return false;
+    if (!hasNativeChannel || bytes.isEmpty) return false;
     return (await _safeInvoke<bool>('device.shareFile', {
           'bytes': bytes,
           'filename': filename,
           'mimeType': mimeType,
+          if (originRect != null) ...{
+            'originX': originRect.left,
+            'originY': originRect.top,
+            'originW': originRect.width,
+            'originH': originRect.height,
+          },
         })) ==
         true;
   }
 
-  /// Shares UTF-8 text as a named file via Android FileProvider (`ACTION_SEND`).
+  /// Shares or saves UTF-8 text as a named file via system share/save panel.
   Future<bool> shareTextFile({
     required String text,
     required String filename,
     String mimeType = 'text/plain',
+    Rect? originRect,
   }) async {
-    if (!isAndroidNative) return false;
+    if (!hasNativeChannel) return false;
     return (await _safeInvoke<bool>('device.shareFile', {
           'text': text,
           'filename': filename,
           'mimeType': mimeType,
+          if (originRect != null) ...{
+            'originX': originRect.left,
+            'originY': originRect.top,
+            'originW': originRect.width,
+            'originH': originRect.height,
+          },
         })) ==
         true;
   }
 
-  /// Saves image bytes directly into Android system gallery (`Pictures/GrassBag` via MediaStore).
+  /// Saves image bytes directly into system gallery (Android MediaStore / iOS Photos / macOS NSSavePanel).
   Future<({bool ok, String? location, String? error})> saveImageBytes({
     required Uint8List bytes,
     required String filename,
     String mimeType = 'image/png',
   }) async {
-    if (!isAndroidNative || bytes.isEmpty) {
+    if (!hasNativeChannel || bytes.isEmpty) {
       return (ok: false, location: null, error: '当前平台不支持原生相册保存');
     }
     final res = await _safeInvoke<Map<Object?, Object?>>('device.saveImage', {
@@ -1651,7 +1724,7 @@ class GrassBagNativeBridge {
   }
 
   Future<AppPackageVersion?> getAppVersion() async {
-    if (!isAndroidNative) return null;
+    if (!hasNativeChannel) return null;
     final res = await _safeInvoke<Map<Object?, Object?>>('app.getVersion');
     if (res == null) return null;
     final versionName = res['versionName']?.toString().trim() ?? '';
@@ -1752,7 +1825,7 @@ class GrassBagNativeBridge {
 
   Future<({bool powerSaveMode, int thermalStatus, bool shouldThrottleGlass})>
       getPowerThermalStatus() async {
-    if (!isAndroidNative) {
+    if (!hasNativeChannel) {
       return (powerSaveMode: false, thermalStatus: 0, shouldThrottleGlass: false);
     }
     final res = await _safeInvoke<Map<Object?, Object?>>('device.powerThermalStatus');
@@ -1770,12 +1843,12 @@ class GrassBagNativeBridge {
   }
 
   Future<bool> isNativeSpeechAvailable() async {
-    if (!isAndroidNative) return false;
+    if (!hasNativeChannel) return false;
     return (await _safeInvoke<bool>('speech.isAvailable')) == true;
   }
 
   Future<({bool ok, String? error})> startSpeechListening({String locale = ''}) async {
-    if (!isAndroidNative) return (ok: false, error: 'unsupported_platform');
+    if (!hasNativeChannel) return (ok: false, error: 'unsupported_platform');
     final res = await _safeInvoke<Map<Object?, Object?>>(
       'speech.startListening',
       {if (locale.isNotEmpty) 'locale': locale},
@@ -1785,24 +1858,24 @@ class GrassBagNativeBridge {
   }
 
   Future<void> stopSpeechListening() async {
-    if (!isAndroidNative) return;
+    if (!hasNativeChannel) return;
     await _safeInvoke<bool>('speech.stopListening');
   }
 
   Future<void> cancelSpeechListening() async {
-    if (!isAndroidNative) return;
+    if (!hasNativeChannel) return;
     await _safeInvoke<bool>('speech.cancelListening');
   }
 
   Future<({bool ok, String? error})> startWavRecording() async {
-    if (!isAndroidNative) return (ok: false, error: 'unsupported_platform');
+    if (!hasNativeChannel) return (ok: false, error: 'unsupported_platform');
     final res = await _safeInvoke<Map<Object?, Object?>>('speech.startWavRecording');
     if (res == null) return (ok: false, error: 'bridge_unavailable');
     return (ok: res['ok'] == true, error: res['error']?.toString());
   }
 
   Future<Uint8List?> stopWavRecording() async {
-    if (!isAndroidNative) return null;
+    if (!hasNativeChannel) return null;
     final res = await _safeInvoke<Object?>('speech.stopWavRecording');
     if (res is Uint8List) return res;
     if (res is List<int>) return Uint8List.fromList(res);
@@ -1810,7 +1883,7 @@ class GrassBagNativeBridge {
   }
 
   Future<bool> speakTts(String text, {String utteranceId = 'gb-tts'}) async {
-    if (!isAndroidNative || text.trim().isEmpty) return false;
+    if (!hasNativeChannel || text.trim().isEmpty) return false;
     return (await _safeInvoke<bool>('tts.speak', {
           'text': text.trim(),
           'utteranceId': utteranceId,
@@ -1819,13 +1892,13 @@ class GrassBagNativeBridge {
   }
 
   Future<void> stopTts() async {
-    if (!isAndroidNative) return;
+    if (!hasNativeChannel) return;
     await _safeInvoke<bool>('tts.stop');
   }
 
-  /// Reads an image or non-plain-text binary file URI currently on the Android system clipboard.
+  /// Reads an image or non-plain-text binary file URI currently on the system clipboard.
   Future<PickedAttachment?> readClipboardBinaryItem() async {
-    if (!isAndroidNative) return null;
+    if (!hasNativeChannel) return null;
     final raw = await _safeInvoke<Map<Object?, Object?>>('clipboard.readItem');
     if (raw == null) return null;
     final rawBytes = raw['bytes'];
@@ -1841,6 +1914,68 @@ class GrassBagNativeBridge {
       size: (raw['size'] as num?)?.toInt() ?? bytes.length,
       bytes: bytes,
     );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Apple Native UIKit / AppKit Menus, Alerts, Vision QR, Window Chrome & Mac DSH Discovery
+  // ---------------------------------------------------------------------------
+
+  Future<String?> showAppleNativeContextMenu(Map<String, dynamic> payload) async {
+    if (!isAppleNative) return null;
+    return _safeInvoke<String>('ui.showContextMenu', payload);
+  }
+
+  Future<bool?> showAppleNativeConfirmDialog({
+    required String title,
+    required String message,
+    required String cancelLabel,
+    required String confirmLabel,
+    required bool isDestructive,
+    String? sfSymbol,
+  }) async {
+    if (!isAppleNative) return null;
+    return _safeInvoke<bool>('ui.showConfirmDialog', {
+      'title': title,
+      'message': message,
+      'cancelLabel': cancelLabel,
+      'confirmLabel': confirmLabel,
+      'isDestructive': isDestructive,
+      if (sfSymbol != null && sfSymbol.isNotEmpty) 'sfSymbol': sfSymbol,
+    });
+  }
+
+  Future<void> startMacWindowDrag() async {
+    if (!isMacOsNative) return;
+    await _safeInvoke<bool>('window.startDrag');
+  }
+
+  Future<void> zoomMacWindow() async {
+    if (!isMacOsNative) return;
+    await _safeInvoke<bool>('window.zoom');
+  }
+
+  Future<({bool isFullScreen, double trafficLightsWidth})?> getMacWindowStatus() async {
+    if (!isMacOsNative) return null;
+    final res = await _safeInvoke<Map<Object?, Object?>>('window.status');
+    if (res == null) return null;
+    return (
+      isFullScreen: res['isFullScreen'] == true,
+      trafficLightsWidth: (res['trafficLightsWidth'] as num?)?.toDouble() ?? 76.0,
+    );
+  }
+
+  Future<String?> decodeQrImageBytes(Uint8List bytes) async {
+    if (!hasNativeChannel || bytes.isEmpty) return null;
+    final raw = await _safeInvoke<String>('qr.decodeImage', {'bytes': bytes});
+    final trimmed = raw?.trim() ?? '';
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  Future<Map<String, dynamic>?> discoverLocalMacDsh() async {
+    if (!isMacOsNative) return null;
+    final res = await _safeInvoke<Map<Object?, Object?>>('mac.discoverLocalDsh');
+    if (res == null) return null;
+    return res.map((k, v) => MapEntry(k.toString(), v));
   }
 }
 

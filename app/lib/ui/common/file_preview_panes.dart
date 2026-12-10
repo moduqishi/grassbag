@@ -584,7 +584,7 @@ class _NativePdfPreviewPaneState extends State<NativePdfPreviewPane> {
   void initState() {
     super.initState();
     _transformCtrl.addListener(_onTransformChanged);
-    if (GrassBagNativeBridge.instance.isAndroidNative && widget.pdfBytes.isNotEmpty) {
+    if (GrassBagNativeBridge.instance.hasNativeChannel && widget.pdfBytes.isNotEmpty) {
       unawaited(_openNative());
     } else {
       _nativeFailed = true;

@@ -444,7 +444,7 @@ class _OfficialWebPageState extends ConsumerState<OfficialWebPage> {
     }
     if (!mounted) return;
     var opened = openUrlInNewTab(urlToOpen);
-    if (!opened && GrassBagNativeBridge.instance.isAndroidNative) {
+    if (!opened && GrassBagNativeBridge.instance.hasNativeChannel) {
       opened = await GrassBagNativeBridge.instance.openExternalUrl(urlToOpen);
     }
     if (!mounted) return;

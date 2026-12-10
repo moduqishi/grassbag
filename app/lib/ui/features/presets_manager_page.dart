@@ -34,7 +34,7 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
       final bytes = await ctrl.exportAllLocalPresetsZip();
       if (!mounted || bytes == null || bytes.isEmpty) return;
       const filename = 'grassbag-presets-export.zip';
-      if (GrassBagNativeBridge.instance.isAndroidNative) {
+      if (GrassBagNativeBridge.instance.hasNativeChannel) {
         final shared = await GrassBagNativeBridge.instance.shareFileBytes(
           bytes: bytes,
           filename: filename,
@@ -633,7 +633,7 @@ class _PresetDetailSheetBodyState extends ConsumerState<_PresetDetailSheetBody> 
     setState(() => _busy = false);
     if (bytes == null || bytes.isEmpty) return;
     final filename = 'preset-${widget.preset.id}-export.zip';
-    if (GrassBagNativeBridge.instance.isAndroidNative) {
+    if (GrassBagNativeBridge.instance.hasNativeChannel) {
       final shared = await GrassBagNativeBridge.instance.shareFileBytes(
         bytes: bytes,
         filename: filename,

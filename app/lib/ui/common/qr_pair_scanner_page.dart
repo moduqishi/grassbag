@@ -70,7 +70,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
     _scannerCtrl = MobileScannerController(
       detectionSpeed: DetectionSpeed.noDuplicates,
       formats: const [BarcodeFormat.qrCode],
-      facing: CameraFacing.back,
+      facing: GrassBagAppleNativeUi.isMacOs ? CameraFacing.front : CameraFacing.back,
     )..addListener(_onScannerStateChanged);
     _beamCtrl = AnimationController(
       vsync: this,
@@ -173,6 +173,24 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
         _showInlineHint('所选图片为空或无法读取');
         return;
       }
+      if (GrassBagAppleNativeUi.isApplePlatform) {
+        final visionPayload =
+            await GrassBagNativeBridge.instance.decodeQrImageBytes(picked.bytes);
+        if (!mounted) return;
+        if (visionPayload != null && visionPayload.isNotEmpty) {
+          final parsed = parseRemoteHostInput(visionPayload, strictQr: true) ??
+              parseRemoteHostInput(visionPayload);
+          if (parsed != null) {
+            _handled = true;
+            _syncBeamTicker();
+            GrassBagHaptics.confirm();
+            Navigator.of(context).pop<String>(visionPayload);
+            return;
+          }
+          _showInlineHint('未识别到 GrassBag 配对链接，请选择电脑端「手机连接」二维码图片');
+          return;
+        }
+      }
       tempPath = await writeTempQrImageFile(picked.bytes, picked.name);
       if (tempPath == null) {
         _showInlineHint('无法读取所选图片');
@@ -206,17 +224,31 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       if (!mounted || _handled) return;
       final text = data?.text?.trim() ?? '';
+      if (text.isNotEmpty && parseRemoteHostInput(text) != null) {
+        _handled = true;
+        GrassBagHaptics.selection();
+        Navigator.of(context).pop<String>(text);
+        return;
+      }
+      // Also support pasting a copied QR code screenshot directly from clipboard!
+      final clipImg = await GrassBagNativeBridge.instance.readClipboardBinaryItem();
+      if (!mounted || _handled) return;
+      if (clipImg != null && clipImg.bytes.isNotEmpty) {
+        final qrFromClip =
+            await GrassBagNativeBridge.instance.decodeQrImageBytes(clipImg.bytes);
+        if (!mounted || _handled) return;
+        if (qrFromClip != null && parseRemoteHostInput(qrFromClip) != null) {
+          _handled = true;
+          GrassBagHaptics.confirm();
+          Navigator.of(context).pop<String>(qrFromClip);
+          return;
+        }
+      }
       if (text.isEmpty) {
-        _showInlineHint('剪贴板为空，请先在电脑端复制配对链接');
-        return;
-      }
-      if (parseRemoteHostInput(text) == null) {
+        _showInlineHint('剪贴板为空，请先在电脑端复制配对链接或二维码截图');
+      } else {
         _showInlineHint('剪贴板内容不是有效的配对链接');
-        return;
       }
-      _handled = true;
-      GrassBagHaptics.selection();
-      Navigator.of(context).pop<String>(text);
     } finally {
       _readingClipboard = false;
     }
@@ -239,7 +271,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
     final pad = MediaQuery.paddingOf(context);
     final availH = (screenSize.height - pad.vertical - 260.0).clamp(160.0, 290.0);
     final boxEdge = math.min(screenSize.width * 0.68, availH).clamp(160.0, 290.0);
-    final supportsGallery = !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative;
+    final supportsGallery = !kIsWeb && GrassBagNativeBridge.instance.hasNativeChannel;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: const SystemUiOverlayStyle(
@@ -334,7 +366,7 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                                           tier: tier,
                                           insideGlass: true,
                                           onTap: () => GrassBagNativeBridge.instance
-                                              .openPermissionSettings('app_details'),
+                                              .openPermissionSettings('camera'),
                                         ),
                                       ),
                                     SizedBox(
@@ -443,10 +475,17 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                       ),
                     ),
 
+                  if (GrassBagAppleNativeUi.isMacOs)
+                    const Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: GrassBagMacWindowDragArea(height: 30),
+                    ),
                   // Top floating Liquid Glass bar (harmonized dark translucent glass across all 3 HUD pills)
                   Positioned(
                     top: pad.top + 12,
-                    left: 16,
+                    left: 16 + GrassBagAppleNativeUi.macTrafficLightsInset(),
                     right: 16,
                     child: Row(
                       children: [

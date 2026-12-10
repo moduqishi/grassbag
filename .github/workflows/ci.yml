@@ -70,6 +70,7 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
+          flutter build web --release
 
   runtime_shims:
     name: Android Runtime Shims (node --test)
@@ -108,3 +109,25 @@ jobs:
         run: |
           flutter pub get
           flutter build apk --debug --target-platform android-arm64
+
+  apple_build:
+    name: Apple Swift & Universal Build (macOS + iOS/iPadOS)
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+          pub-cache-key: flutter-pub-:os:-:channel:-${{ env.FLUTTER_VERSION }}-:arch:-${{ hashFiles('app/pubspec.lock') }}
+      - name: Build macOS AppKit & Metal Release app
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build macos --release
+      - name: Build Universal iOS & iPadOS UIKit & Metal Release app (no codesign)
+        working-directory: app
+        run: |
+          flutter build ios --release --no-codesign

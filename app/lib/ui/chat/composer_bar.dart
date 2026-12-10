@@ -2384,9 +2384,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       }
     }
 
-    // Desktop power-user shortcut: press ArrowUp in an empty composer to quickly edit the last prompt!
-    if (_isDesktopPlatform &&
-        event is KeyDownEvent &&
+    // Power-user shortcut: press ArrowUp in an empty composer on any hardware keyboard to edit the last prompt!
+    if (event is KeyDownEvent &&
         event.logicalKey == LogicalKeyboardKey.arrowUp &&
         widget.controller.text.isEmpty &&
         widget.editingContextNotifier != null &&
@@ -2450,8 +2449,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           keys.contains(LogicalKeyboardKey.controlLeft) ||
           keys.contains(LogicalKeyboardKey.controlRight);
 
-      final enterToSend = ref.read(appProvider).enterToSend;
-      if (shiftPressed && cmdOrCtrlPressed && ref.read(appProvider).isStreaming) {
+      final snapForEnter = ref.read(appProvider);
+      final isIpadHardwareEnter =
+          GrassBagAppleNativeUi.isIpad(context) && snapForEnter.enterToSendOverride == null;
+      final enterToSend = snapForEnter.enterToSend || isIpadHardwareEnter;
+      if (shiftPressed && cmdOrCtrlPressed && snapForEnter.isStreaming) {
         if (event is KeyDownEvent) {
           unawaited(_submit(mode: 'steer'));
         }
@@ -3654,7 +3656,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           icon: CupertinoIcons.compass_fill,
           onTap: () => showPresetSheet(context, ref),
         ),
-        if (snap.speechConfigured || GrassBagNativeBridge.instance.isAndroidNative)
+        if (snap.speechConfigured || GrassBagNativeBridge.instance.hasNativeChannel)
           GrassBagContextMenuItem(
             label: '语音输入',
             icon: CupertinoIcons.mic_fill,
@@ -3850,7 +3852,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           icon: CupertinoIcons.doc_on_clipboard,
           onTap: () => unawaited(_pasteClipboardIntoComposer()),
         ),
-        if (snap.speechConfigured || GrassBagNativeBridge.instance.isAndroidNative)
+        if (snap.speechConfigured || GrassBagNativeBridge.instance.hasNativeChannel)
           GrassBagContextMenuItem(
             label: '语音输入',
             icon: CupertinoIcons.mic_fill,
@@ -5718,10 +5720,14 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       );
     }
 
+    final viewportW = MediaQuery.sizeOf(context).width;
+    final composerMaxW = viewportW >= 1360
+        ? 800.0
+        : (viewportW >= 1040 ? 740.0 : 680.0);
     return Center(
       heightFactor: 1.0,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680),
+        constraints: BoxConstraints(maxWidth: composerMaxW),
         child: LayoutBuilder(
           builder: (context, dockBox) {
             final maxDockH = dockBox.maxHeight.isFinite ? dockBox.maxHeight : 560.0;
@@ -6955,7 +6961,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       onOpenTerminal: widget.onOpenTerminal,
                                       onOpenExpandedEditor: _openExpandedComposerSheet,
                                       onOpenVoice: (state.speechConfigured ||
-                                              GrassBagNativeBridge.instance.isAndroidNative)
+                                              GrassBagNativeBridge.instance.hasNativeChannel)
                                           ? _openVoiceInput
                                           : null,
                                       onTriggerMention: () => _triggerQuickInsertToken('@'),
@@ -9514,7 +9520,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                               // Keep 1-tap Voice Dictation accessible even after typing a partial draft!
                               _AnimatedToolbarSlot(
                                 visible: (state.speechConfigured ||
-                                        GrassBagNativeBridge.instance.isAndroidNative) &&
+                                        GrassBagNativeBridge.instance.hasNativeChannel) &&
                                     hasText &&
                                     !state.isStreaming &&
                                     !state.isStopping &&
@@ -9557,7 +9563,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                               // Concentric Action Orb (Send / Steer / Queue / Stop / Mic when voice is available)
                               () {
                                 final voiceAvailable = state.speechConfigured ||
-                                    GrassBagNativeBridge.instance.isAndroidNative;
+                                    GrassBagNativeBridge.instance.hasNativeChannel;
                                 final isStopOrb = (state.isStreaming || state.isStopping) && !hasText;
                                 final isFollowUpSend = state.isStreaming && hasText;
                                 final isOfflineDraft = !state.isDshConnected && !state.isStreaming;

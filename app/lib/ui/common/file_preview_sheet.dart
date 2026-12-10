@@ -1723,7 +1723,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
             : null) ??
         widget.source.name;
     final pdfName = rawBase.toLowerCase().endsWith('.pdf') ? rawBase : '$rawBase.pdf';
-    if (GrassBagNativeBridge.instance.isAndroidNative) {
+    if (GrassBagNativeBridge.instance.hasNativeChannel) {
       final ok = await GrassBagNativeBridge.instance.shareFileBytes(
         bytes: pdfBytes,
         filename: pdfName,
@@ -1746,7 +1746,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
 
     if (_imageBytes != null && _imageBytes!.isNotEmpty) {
       final mime = widget.source.mimeType ?? _inferMimeFromFilename(baseName, fallback: 'image/png');
-      if (GrassBagNativeBridge.instance.isAndroidNative) {
+      if (GrassBagNativeBridge.instance.hasNativeChannel) {
         final ok = await GrassBagNativeBridge.instance.shareFileBytes(
           bytes: _imageBytes!,
           filename: baseName,
@@ -1776,7 +1776,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
               baseName,
               fallback: _isPdfDocument ? 'application/pdf' : 'application/octet-stream',
             );
-        if (GrassBagNativeBridge.instance.isAndroidNative) {
+        if (GrassBagNativeBridge.instance.hasNativeChannel) {
           final ok = await GrassBagNativeBridge.instance.shareFileBytes(
             bytes: binBytes,
             filename: baseName,
@@ -1802,7 +1802,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
       final rawBytes = await ctrl.readWorkspaceFileBytes(_resolvedPath);
       if (!mounted) return;
       if (rawBytes != null && rawBytes.isNotEmpty) {
-        if (GrassBagNativeBridge.instance.isAndroidNative) {
+        if (GrassBagNativeBridge.instance.hasNativeChannel) {
           final ok = await GrassBagNativeBridge.instance.shareFileBytes(
             bytes: rawBytes,
             filename: baseName,
@@ -1833,7 +1833,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
         tone: ToastTone.warn,
       );
     }
-    if (GrassBagNativeBridge.instance.isAndroidNative) {
+    if (GrassBagNativeBridge.instance.hasNativeChannel) {
       final ok = await GrassBagNativeBridge.instance.shareTextFile(
         text: text,
         filename: exportName,
@@ -1865,7 +1865,7 @@ class _UnifiedFilePreviewBodyState extends ConsumerState<_UnifiedFilePreviewBody
               : null) ??
           widget.source.name;
       final mime = widget.source.mimeType ?? _inferMimeFromFilename(baseName, fallback: 'image/png');
-      if (GrassBagNativeBridge.instance.isAndroidNative) {
+      if (GrassBagNativeBridge.instance.hasNativeChannel) {
         final res = await GrassBagNativeBridge.instance.saveImageBytes(
           bytes: bytes,
           filename: baseName,
@@ -3968,7 +3968,7 @@ class _RichMarkdownPreviewPaneState extends State<_RichMarkdownPreviewPane> {
     if (target.isEmpty) return;
     HapticFeedback.selectionClick();
     if (target.startsWith('http://') || target.startsWith('https://')) {
-      if (!openUrlInNewTab(target) && GrassBagNativeBridge.instance.isAndroidNative) {
+      if (!openUrlInNewTab(target) && GrassBagNativeBridge.instance.hasNativeChannel) {
         unawaited(GrassBagNativeBridge.instance.openExternalUrl(target));
       }
       return;

@@ -335,9 +335,16 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
           Positioned.fill(
             child: Column(
               children: [
+                if (GrassBagAppleNativeUi.isMacOs)
+                  const GrassBagMacWindowDragArea(height: 26),
                 // Top Floating Glass Header (Back + Morphing 3-Pill Stepper + Skip/Close)
                 Padding(
-                  padding: EdgeInsets.fromLTRB(16, topPad + 10, 16, 6),
+                  padding: EdgeInsets.fromLTRB(
+                    16 + GrassBagAppleNativeUi.macTrafficLightsInset(),
+                    topPad + 10,
+                    16,
+                    6,
+                  ),
                   child: Center(
                     child: ConstrainedBox(
                       constraints: BoxConstraints(maxWidth: isWide ? 620 : double.infinity),
@@ -732,47 +739,53 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
               Text(
                 _isAndroidDevice
                     ? '可在手机本机独立部署，也可随时免插件直连电脑上的 DeepSeek Harness'
-                    : '选择连接本机运行的 dsh web，或输入局域网 / 服务器上的远程主机地址',
+                    : (GrassBagAppleNativeUi.isIosOrIpad
+                        ? '扫码或粘贴链接，秒连 Mac / Windows / Linux 电脑上的 DeepSeek Harness'
+                        : '自动探测本机 Mac 上的 DSH Desktop / dsh web，或连接局域网与远程服务器'),
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, height: 1.42, color: t.text2),
               ),
               const SizedBox(height: 16),
 
-              // 2-Card Interactive Mode Selector
-              Row(
-                children: [
-                  Expanded(
-                    child: _ModeChoiceCard(
-                      icon: _isAndroidDevice
-                          ? CupertinoIcons.device_phone_portrait
-                          : CupertinoIcons.device_laptop,
-                      title: _isAndroidDevice ? '本机独立运行' : '连接本机服务',
-                      subtitle: _isAndroidDevice
-                          ? (localReady
-                              ? '已就绪 · 离线可用'
-                              : (isRemoteThin ? '按需下载 · 约 $downloadSizeLabel' : '内置 Ubuntu · 离线可用'))
-                          : '127.0.0.1:3080',
-                      badge: localReady ? '已就绪' : (_isAndroidDevice ? '推荐' : null),
-                      badgeOk: localReady,
-                      selected: _selectedMode == 0,
-                      onTap: () => setState(() => _selectedMode = 0),
+              // 2-Card Interactive Mode Selector (hidden on iOS/iPadOS where remote host pairing is the sole primary path)
+              if (!GrassBagAppleNativeUi.isIosOrIpad) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: _ModeChoiceCard(
+                        icon: _isAndroidDevice
+                            ? CupertinoIcons.device_phone_portrait
+                            : CupertinoIcons.device_laptop,
+                        title: _isAndroidDevice
+                            ? '本机独立运行'
+                            : (GrassBagAppleNativeUi.isMacOs ? '本机 Mac 服务' : '连接本机服务'),
+                        subtitle: _isAndroidDevice
+                            ? (localReady
+                                ? '已就绪 · 离线可用'
+                                : (isRemoteThin ? '按需下载 · 约 $downloadSizeLabel' : '内置 Ubuntu · 离线可用'))
+                            : (GrassBagAppleNativeUi.isMacOs ? 'DSH Desktop / 3080' : '127.0.0.1:3080'),
+                        badge: localReady ? '已就绪' : (_isAndroidDevice ? '推荐' : null),
+                        badgeOk: localReady,
+                        selected: _selectedMode == 0,
+                        onTap: () => setState(() => _selectedMode = 0),
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: _ModeChoiceCard(
-                      icon: CupertinoIcons.desktopcomputer,
-                      title: '连接远程电脑',
-                      subtitle: 'Mac / PC / 服务器',
-                      badge: remoteConnected ? '已接入' : '免装插件',
-                      badgeOk: remoteConnected,
-                      selected: _selectedMode == 1,
-                      onTap: () => setState(() => _selectedMode = 1),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _ModeChoiceCard(
+                        icon: CupertinoIcons.desktopcomputer,
+                        title: '连接远程电脑',
+                        subtitle: 'Mac / PC / 服务器',
+                        badge: remoteConnected ? '已接入' : '免装插件',
+                        badgeOk: remoteConnected,
+                        selected: _selectedMode == 1,
+                        onTap: () => setState(() => _selectedMode = 1),
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
+                  ],
+                ),
+                const SizedBox(height: 14),
+              ],
 
               AnimatedSize(
                 duration: GrassBagMotion.duration(
@@ -796,7 +809,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       if (currentChild != null) currentChild,
                     ],
                   ),
-                  child: _selectedMode == 0
+                  child: (!GrassBagAppleNativeUi.isIosOrIpad && _selectedMode == 0)
                     ? KeyedSubtree(
                         key: const ValueKey('mode-local'),
                         child: GrassBagCard(
@@ -1012,8 +1025,10 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                   GrassBagPrimaryGlassButton(
                                     label: connectionPhase == ConnectionPhase.connecting &&
                                             activeHost.isLocal
-                                        ? '正在连接本机服务…'
-                                        : '连接本机 127.0.0.1:3080',
+                                        ? '正在探测并连接本机服务…'
+                                        : (GrassBagAppleNativeUi.isMacOs
+                                            ? '自动探测并连接本机 Mac DSH'
+                                            : '连接本机 127.0.0.1:3080'),
                                     icon: CupertinoIcons.link,
                                     height: 44,
                                     tier: tier,
@@ -1024,7 +1039,13 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                             activeHost.isLocal)
                                         ? null
                                         : () => unawaited(
-                                              ref.read(appProvider.notifier).switchHost('local'),
+                                              GrassBagAppleNativeUi.isMacOs
+                                                  ? ref
+                                                      .read(appProvider.notifier)
+                                                      .probeAndRefreshHost('local')
+                                                  : ref
+                                                      .read(appProvider.notifier)
+                                                      .switchHost('local'),
                                             ),
                                   ),
                               ],

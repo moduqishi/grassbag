@@ -588,9 +588,16 @@ class _KyantLiquidGlassState extends State<KyantLiquidGlass> {
       );
     }
 
+    // Subscribe unconditionally to MediaQuery so live macOS window resizing, Retina-to-1x
+    // multi-monitor DPI switches, and iOS/iPadOS rotation / Split View / Stage Manager updates
+    // always refresh shader box bounds and pass size (View.maybeOf only notifies on view swap!).
+    final mqSize = MediaQuery.sizeOf(context);
+    final mqDpr = MediaQuery.devicePixelRatioOf(context);
     final view = View.maybeOf(context);
-    final dpr = view?.devicePixelRatio ?? MediaQuery.devicePixelRatioOf(context);
-    final rootPhysicalSize = view?.physicalSize ?? (MediaQuery.sizeOf(context) * dpr);
+    final dpr = mqDpr > 0 ? mqDpr : (view?.devicePixelRatio ?? 1.0);
+    final rootPhysicalSize = (mqSize.width > 0 && mqSize.height > 0)
+        ? (mqSize * dpr)
+        : (view?.physicalSize ?? (mqSize * dpr));
 
     return _KyantShaderBox(
       program: program,

@@ -13,6 +13,7 @@ import '../data/grassbag_storage.dart';
 import '../services/app_update_service.dart';
 import '../services/models_dev_service.dart';
 import '../services/native_bridge.dart';
+import '../theme/apple_native_widgets.dart';
 import '../theme/grassbag_glass.dart' show GrassBagGlassConfig, GrassBagHaptics;
 import '../theme/grassbag_theme.dart';
 import '../ui/chat/turn_process_widget.dart' show clearTurnProcessCaches;
@@ -1104,8 +1105,10 @@ class GrassBagAppState {
     this.glassTier = GrassBagGlassTier.liquid,
     this.glassOpticalStrength = 0.50,
     this.tabletSidebarOpen = true,
+    this.tabletSidebarWidth = 280.0,
     this.tabletWorkbenchOpen = false,
     this.tabletWorkbenchWidth = 368.0,
+    this.useAppleNativeUi = true,
     this.requestedWorkbenchTab,
     this.workbenchTabSignal = 0,
     this.activeHostId = 'local',
@@ -1300,8 +1303,10 @@ class GrassBagAppState {
   final GrassBagGlassTier glassTier;
   final double glassOpticalStrength;
   final bool tabletSidebarOpen;
+  final double tabletSidebarWidth;
   final bool tabletWorkbenchOpen;
   final double tabletWorkbenchWidth;
+  final bool useAppleNativeUi;
   final int? requestedWorkbenchTab;
   final int workbenchTabSignal;
   final String activeHostId;
@@ -1868,7 +1873,8 @@ class GrassBagAppState {
   bool get isActiveHostDesktop =>
       !activeHost.isLocal ||
       (liveCapabilities != null && !liveCapabilities!.host.isLocalAndroid) ||
-      kIsWeb;
+      kIsWeb ||
+      GrassBagNativeBridge.instance.isMacOsNative;
 
   bool hostIsHealthy(ManagedHost host) {
     if (host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative) {
@@ -1928,6 +1934,9 @@ class GrassBagAppState {
       return '容器已就绪 · 待启动';
     }
     if (host.isLocal) {
+      if (GrassBagNativeBridge.instance.isIosNative) {
+        return '未添加电脑主机 · 点击扫码或粘贴连接';
+      }
       if (host.bridged) return 'DSH ${host.dshVersion} · 运行中';
       if (host.id == activeHostId && connectionPhase == ConnectionPhase.reconnecting) {
         return '正在重连本机 DSH…';
@@ -2054,8 +2063,10 @@ class GrassBagAppState {
     GrassBagGlassTier? glassTier,
     double? glassOpticalStrength,
     bool? tabletSidebarOpen,
+    double? tabletSidebarWidth,
     bool? tabletWorkbenchOpen,
     double? tabletWorkbenchWidth,
+    bool? useAppleNativeUi,
     int? requestedWorkbenchTab,
     int? workbenchTabSignal,
     String? activeHostId,
@@ -2279,8 +2290,10 @@ class GrassBagAppState {
       glassTier: glassTier ?? this.glassTier,
       glassOpticalStrength: glassOpticalStrength ?? this.glassOpticalStrength,
       tabletSidebarOpen: tabletSidebarOpen ?? this.tabletSidebarOpen,
+      tabletSidebarWidth: tabletSidebarWidth ?? this.tabletSidebarWidth,
       tabletWorkbenchOpen: tabletWorkbenchOpen ?? this.tabletWorkbenchOpen,
       tabletWorkbenchWidth: tabletWorkbenchWidth ?? this.tabletWorkbenchWidth,
+      useAppleNativeUi: useAppleNativeUi ?? this.useAppleNativeUi,
       requestedWorkbenchTab: requestedWorkbenchTab ?? this.requestedWorkbenchTab,
       workbenchTabSignal: workbenchTabSignal ?? this.workbenchTabSignal,
       activeHostId: activeHostId ?? this.activeHostId,
@@ -2654,6 +2667,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final Map<String, Set<String>> _allowedCommandPrefixesByScope = {};
   String? _pendingTurnZeroBranchParentId;
   bool _userEditedTabletWorkbenchWidth = false;
+  bool _userEditedTabletSidebarWidth = false;
+  bool _userEditedUseAppleNativeUi = false;
   bool _userEditedHaptics = false;
   final Map<String, Set<String>> _unreadSessionIdsByHost = {};
   final Map<String, Uint8List> _attachmentDownloadCache = {};
@@ -3754,6 +3769,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _persistPrefs();
   }
 
+  void setTabletSidebarWidth(double width) {
+    final clamped = width.clamp(240.0, 360.0);
+    if ((clamped - state.tabletSidebarWidth).abs() < 0.5) return;
+    _userEditedTabletSidebarWidth = true;
+    state = state.copyWith(tabletSidebarWidth: clamped);
+    _persistPrefs();
+  }
+
+  void setUseAppleNativeUi(bool enabled) {
+    _userEditedUseAppleNativeUi = true;
+    GrassBagAppleNativeUi.enabled.value = enabled;
+    if (state.useAppleNativeUi == enabled) return;
+    state = state.copyWith(useAppleNativeUi: enabled);
+    GrassBagHaptics.selection();
+    _persistPrefs();
+  }
+
   void setHapticsEnabled(bool enabled) {
     _userEditedHaptics = true;
     GrassBagHaptics.enabled = enabled;
@@ -3878,8 +3910,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('当前回复没有可朗读的正文内容', tone: ToastTone.info);
       return;
     }
-    if (!native.isAndroidNative) {
-      showToast('语音朗读需在 Android 客户端使用系统 TTS 引擎', tone: ToastTone.info);
+    if (!native.hasNativeChannel) {
+      showToast('当前环境暂不支持原生系统语音朗读', tone: ToastTone.info);
       return;
     }
     state = state.copyWith(activeTtsTurnId: turnId, isTtsSpeaking: true);
@@ -3892,7 +3924,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> stopSpeakingTurn() async {
     state = state.copyWith(clearActiveTtsTurnId: true, isTtsSpeaking: false);
-    if (GrassBagNativeBridge.instance.isAndroidNative) {
+    if (GrassBagNativeBridge.instance.hasNativeChannel) {
       await GrassBagNativeBridge.instance.stopTts();
     }
   }
@@ -4879,7 +4911,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   GbridgeClient? get liveClient => _liveClient;
 
   Future<Set<String>> _refreshDeviceLocalIps() async {
-    if (!GrassBagNativeBridge.instance.isAndroidNative) return _deviceLocalIps;
+    if (!GrassBagNativeBridge.instance.hasNativeChannel) return _deviceLocalIps;
     final ips = await GrassBagNativeBridge.instance.getLocalDeviceIps();
     if (mounted) _deviceLocalIps = ips;
     return ips;
@@ -4895,19 +4927,25 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (allowLoopbackRemoteForTest && isLoopbackHost(uri.host)) {
       return null;
     }
-    final isAndroid = isAndroidOverride ?? GrassBagNativeBridge.instance.isAndroidNative;
+    final native = GrassBagNativeBridge.instance;
+    final isAndroid = isAndroidOverride ?? native.isAndroidNative;
+    final isIos = isAndroidOverride == null && native.isIosNative;
+    final isMobileClient = isAndroid || isIos;
     final ips = deviceIpsOverride ?? _deviceLocalIps;
-    final localUri = Uri.tryParse(state.localHost.address);
+    final localUri = native.isMacOsNative ? null : Uri.tryParse(state.localHost.address);
     if (!isSelfDeviceUri(
       uri,
       ips,
-      isAndroidNative: isAndroid,
+      isAndroidNative: isMobileClient,
       localHostUri: localUri,
     )) {
       return null;
     }
     final hostLower = uri.host.toLowerCase();
     final port = uri.hasPort ? uri.port : (uri.scheme == 'https' ? 443 : 80);
+    if (isIos && isLoopbackHost(hostLower)) {
+      return '$hostLower 指的是这台 iPhone/iPad 自己，不是你的电脑。请换成电脑上显示的局域网连接链接，或直接扫描电脑上的二维码。';
+    }
     if (isAndroid && isLoopbackHost(hostLower) && port != 13080) {
       return '$hostLower 指的是这台手机自己，不是你的电脑。请换成电脑上显示的局域网连接链接，或直接扫描电脑上的二维码。';
     }
@@ -5118,11 +5156,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   static GrassBagAppState _initialState() {
+    final isMacNative = !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+    final isIosNative = !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
     final defaultWebHostUrl = kIsWeb
         ? (readBrowserQueryParam('host')?.trim().isNotEmpty == true
             ? readBrowserQueryParam('host')!.trim()
             : 'http://127.0.0.1:3080')
-        : '本机内置运行环境';
+        : (isMacNative ? 'http://127.0.0.1:3080' : '本机内置运行环境');
     final defaultWebToken = kIsWeb
         ? (readBrowserQueryParam('token')?.trim().isNotEmpty == true
             ? readBrowserQueryParam('token')!.trim()
@@ -5160,6 +5200,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final initialWbWidth = rawWbWidth is num
         ? rawWbWidth.toDouble().clamp(320.0, 580.0)
         : 368.0;
+    final rawSbWidth = p?['tabletSidebarWidth'];
+    final initialSbWidth = rawSbWidth is num
+        ? rawSbWidth.toDouble().clamp(240.0, 360.0)
+        : 280.0;
+    final initialUseAppleNativeUi =
+        p?['useAppleNativeUi'] is bool ? p!['useAppleNativeUi'] as bool : true;
+    GrassBagAppleNativeUi.enabled.value = initialUseAppleNativeUi;
     final initialRecentModels = (p?['recentModelKeys'] is List)
         ? (p!['recentModelKeys'] as List)
             .map((e) => e.toString().trim())
@@ -5177,7 +5224,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       ManagedHost(
         id: 'local',
         isLocal: true,
-        name: kIsWeb ? '本机 DSH' : '本机',
+        name: kIsWeb ? '本机 DSH' : (isMacNative ? '本机 Mac' : '本机'),
         address: defaultWebHostUrl,
         latency: '本地',
         online: false,
@@ -5198,10 +5245,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     final savedActiveHostId = p?['activeHostId']?.toString();
+    final firstRemoteHost = initialHosts.where((h) => !h.isLocal).firstOrNull;
     final initialActiveHostId = (savedActiveHostId != null &&
+            !(isIosNative && savedActiveHostId == 'local' && firstRemoteHost != null) &&
             initialHosts.any((h) => h.id == savedActiveHostId))
         ? savedActiveHostId
-        : 'local';
+        : (isIosNative && firstRemoteHost != null ? firstRemoteHost.id : 'local');
 
     return GrassBagAppState(
       isDark: initialDark,
@@ -5212,7 +5261,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       enterToSendOverride: initialEnterToSend,
       codeBlockWrap: initialCodeBlockWrap,
       hapticsEnabled: initialHaptics,
+      tabletSidebarWidth: initialSbWidth,
       tabletWorkbenchWidth: initialWbWidth,
+      useAppleNativeUi: initialUseAppleNativeUi,
       recentModelKeys: initialRecentModels,
       sessionGroupMode: initialGroupMode,
       skippedAppUpdateVersion: initialSkippedVer,
@@ -5613,7 +5664,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   void _attachAndroidNativeEventStream() {
     if (_nativeSub != null) return;
     final native = GrassBagNativeBridge.instance;
-    if (!native.isAndroidNative) return;
+    if (!native.hasNativeChannel) return;
     // Skip attaching unmocked EventChannel in headless widget tests unless the native plugin
     // was explicitly verified; on real Android `WidgetsBinding.instance` is always `WidgetsFlutterBinding`.
     var isRealFlutterBinding = false;
@@ -5999,6 +6050,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       } else {
         earlyNativeStatusFuture = refreshNativeStatus(skipAutoConnect: true);
       }
+    } else if (native.isAppleNative) {
+      _attachAndroidNativeEventStream();
     }
 
     // 1b. If `main()` already preloaded a remote active host, enter `connecting` synchronously
@@ -6013,7 +6066,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // 2. Load pending outbox & launch intents off the critical connect path while keeping
     //    offline history synchronized with startup snapshot so active session stage never flips post-splash!
     unawaited(_hydratePendingOutboxAsync());
-    if (isAndroid) {
+    if (native.hasNativeChannel) {
       unawaited(() async {
         final launchPayload = await native.takePendingNotification();
         if (launchPayload != null && launchPayload.isNotEmpty && mounted) {
@@ -6139,16 +6192,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (!h.isLocal) {
           final hUri = Uri.tryParse(h.address);
           if (hUri != null &&
+              !(allowLoopbackRemoteForTest && isLoopbackHost(hUri.host)) &&
               isSelfDeviceUri(
                 hUri,
                 _deviceLocalIps,
-                isAndroidNative: isAndroid,
-                localHostUri: localUri,
+                isAndroidNative: isAndroid || native.isIosNative,
+                localHostUri: native.isMacOsNative ? null : localUri,
               )) {
             continue;
           }
         }
-        if (h.isLocal && kIsWeb && !h.address.startsWith('http')) {
+        if (h.isLocal && (kIsWeb || native.isMacOsNative) && !h.address.startsWith('http')) {
           candidates.add(state.localHost);
           continue;
         }
@@ -6194,7 +6248,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           parsed.add(h);
         }
       }
-      if (parsed.any((h) => h.isLocal)) {
+      if (parsed.isNotEmpty) {
+        if (!parsed.any((h) => h.isLocal)) {
+          parsed.insert(0, state.localHost);
+        }
         restoredHosts = parsed;
         if (savedActiveCandidateId != null && parsed.any((h) => h.id == savedActiveCandidateId)) {
           restoredActiveHostId = savedActiveCandidateId;
@@ -6251,9 +6308,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               for (final cur in state.hosts)
                 if (!restoredHosts.any((r) => r.id == cur.id)) cur,
             ];
-      final nextActiveHostId = userSwitchedDuringHydrate
+      final rawNextActiveHostId = userSwitchedDuringHydrate
           ? state.activeHostId
           : (restoredActiveHostId ?? state.activeHostId);
+      final fallbackIosRemote = native.isIosNative
+          ? mergedHosts.where((h) => !h.isLocal).firstOrNull
+          : null;
+      final nextActiveHostId = (!userSwitchedDuringHydrate &&
+              native.isIosNative &&
+              rawNextActiveHostId == 'local' &&
+              fallbackIosRemote != null)
+          ? fallbackIosRemote.id
+          : rawNextActiveHostId;
       final nextActiveIsRemote = mergedHosts.any((h) => h.id == nextActiveHostId && !h.isLocal);
       final markRemoteConnecting = !userSwitchedDuringHydrate &&
           nextActiveIsRemote &&
@@ -6296,10 +6362,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 return v;
               })()
             : state.hapticsEnabled,
+        tabletSidebarWidth: (!_userEditedTabletSidebarWidth &&
+                prefs?['tabletSidebarWidth'] is num)
+            ? (prefs!['tabletSidebarWidth'] as num).toDouble().clamp(240.0, 360.0)
+            : state.tabletSidebarWidth,
         tabletWorkbenchWidth: (!_userEditedTabletWorkbenchWidth &&
                 prefs?['tabletWorkbenchWidth'] is num)
             ? (prefs!['tabletWorkbenchWidth'] as num).toDouble().clamp(320.0, 580.0)
             : state.tabletWorkbenchWidth,
+        useAppleNativeUi: (!_userEditedUseAppleNativeUi &&
+                prefs?['useAppleNativeUi'] is bool)
+            ? (() {
+                final v = prefs!['useAppleNativeUi'] as bool;
+                GrassBagAppleNativeUi.enabled.value = v;
+                return v;
+              })()
+            : state.useAppleNativeUi,
         sessionBranches: _readSessionBranchesForHost(nextActiveHostId),
         recentModelKeys: (state.recentModelKeys.isEmpty && prefs?['recentModelKeys'] is List)
             ? (prefs!['recentModelKeys'] as List)
@@ -6450,6 +6528,30 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         unawaited(_refreshDeviceLocalIps());
         unawaited(_loadInstalledAppVersion());
       }
+    } else if (native.isAppleNative) {
+      if (preloadedInitialPrefs == null) {
+        _syncNativeThemePalette();
+      }
+      unawaited(_refreshDeviceLocalIps());
+      unawaited(_loadInstalledAppVersion());
+      if (userSwitchedDuringHydrate) return;
+      final bootGen = _hostConnectGen;
+      if (!state.activeHost.isLocal) {
+        state = state.copyWith(
+          connectionPhase: ConnectionPhase.connecting,
+          loadingSessions: state.sessions.isEmpty,
+        );
+        unawaited(_tryConnectLiveHost(state.activeHost, gen: bootGen));
+      } else if (native.isMacOsNative) {
+        unawaited(_probeAndConnectLocalMacDsh(gen: bootGen, silent: true));
+      } else {
+        // iOS / iPadOS with zero saved remote hosts: stay cleanly disconnected (zero 3.6s splash stall).
+        state = state.copyWith(
+          connectionPhase: ConnectionPhase.disconnected,
+          loadingSessions: false,
+          hydratingDomains: false,
+        );
+      }
     } else if (kIsWeb) {
       _scheduleSilentAppUpdateCheck();
       if (userSwitchedDuringHydrate) return;
@@ -6568,13 +6670,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// guaranteeing Accessibility / Overlay / Storage toggles reflect instantaneously on return!
   Future<bool> refreshPermissionsOnly({bool forceProbeAdb = false}) {
     final native = GrassBagNativeBridge.instance;
-    if (!native.isAndroidNative) {
+    if (!native.hasNativeChannel) {
       _lastPermissionsRefreshSucceeded = true;
       return Future<bool>.value(true);
     }
     final existing = _inFlightPermissionsRefresh;
     if (existing != null && !forceProbeAdb) return existing;
     final fut = () async {
+      if (native.isAppleNative) {
+        final perms = await native.getPermissionsStatus();
+        final ok = perms != null;
+        _lastPermissionsRefreshSucceeded = ok;
+        if (!mounted) return ok;
+        if (perms != null) {
+          state = state.copyWith(nativePermissions: perms);
+        }
+        return ok;
+      }
       final res = await Future.wait<Object?>([
         native.getPermissionsStatus(),
         native.getSafetyStatus(),
@@ -6798,7 +6910,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (state.enterToSendOverride != null) 'enterToSend': state.enterToSendOverride,
           'codeBlockWrap': state.codeBlockWrap,
           'hapticsEnabled': state.hapticsEnabled,
+          'tabletSidebarWidth': state.tabletSidebarWidth,
           'tabletWorkbenchWidth': state.tabletWorkbenchWidth,
+          'useAppleNativeUi': state.useAppleNativeUi,
           if (state.recentModelKeys.isNotEmpty) 'recentModelKeys': state.recentModelKeys,
           'useSystemProxy': state.useSystemProxy,
           'safetyPolicy': state.safetyPolicy,
@@ -10873,7 +10987,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final fileName = usedPartialFallback
         ? '${safeBase.isEmpty ? 'session' : safeBase}_recent_${boundTurns.length}turns.md'
         : '${safeBase.isEmpty ? 'session' : safeBase}.md';
-    if (GrassBagNativeBridge.instance.isAndroidNative) {
+    if (GrassBagNativeBridge.instance.hasNativeChannel) {
       final shared = await GrassBagNativeBridge.instance.shareTextFile(
         text: content,
         filename: fileName,
@@ -10885,7 +10999,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast(
         usedPartialFallback
             ? '已导出「$boundTitle」最近 ${boundTurns.length} 轮（服务端整包导出失败）'
-            : '已打开系统分享导出「$boundTitle」',
+            : (GrassBagNativeBridge.instance.isMacOsNative
+                ? '已保存「$boundTitle」Markdown 文件'
+                : '已打开系统分享导出「$boundTitle」'),
         tone: usedPartialFallback ? ToastTone.warn : ToastTone.ok,
       );
       return;
@@ -10944,15 +11060,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       final safeBase = boundTitle.replaceAll(RegExp(r'[^\w\u4e00-\u9fa5-]+'), '_');
       final fileName = '${safeBase.isEmpty ? 'session' : safeBase}.zip';
-      if (GrassBagNativeBridge.instance.isAndroidNative) {
+      if (GrassBagNativeBridge.instance.hasNativeChannel) {
         final ok = await GrassBagNativeBridge.instance.shareFileBytes(
           bytes: zipBytes,
           filename: fileName,
           mimeType: 'application/zip',
         );
         if (ok) {
-          showToast('已生成并分享完整会话归档 $fileName', tone: ToastTone.ok);
-        } else {
+          showToast(
+            GrassBagNativeBridge.instance.isMacOsNative
+                ? '已保存完整会话归档 $fileName'
+                : '已生成并分享完整会话归档 $fileName',
+            tone: ToastTone.ok,
+          );
+        } else if (!GrassBagNativeBridge.instance.isMacOsNative) {
           showToast('调用系统分享 ZIP 失败', tone: ToastTone.warn);
         }
         return ok;
@@ -11275,7 +11396,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // ---------------------------------------------------------------------------
   Future<void> pickComposerAttachment({required String source}) async {
     final native = GrassBagNativeBridge.instance;
-    if (native.isAndroidNative) {
+    if (native.hasNativeChannel) {
       final picked = source == 'camera'
           ? await native.takePhotoAttachment()
           : await native.pickAttachment(mime: source == 'gallery' ? 'image/*' : '*/*');
@@ -15837,6 +15958,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final target = state.hosts.firstWhere((h) => h.id == hostId, orElse: () => state.activeHost);
     final isActive = target.id == state.activeHostId;
     showToast('正在探测 ${target.name}…', tone: ToastTone.info);
+    if (target.isLocal && GrassBagNativeBridge.instance.isIosNative) {
+      showToast('iPhone / iPad 不运行本地引擎，请扫码或粘贴链接连接远程电脑 DSH 主机', tone: ToastTone.info);
+      return;
+    }
+    if (target.isLocal && GrassBagNativeBridge.instance.isMacOsNative) {
+      await _probeAndConnectLocalMacDsh(
+        gen: isActive ? ++_hostConnectGen : null,
+        silent: false,
+      );
+      return;
+    }
     if (target.isLocal && !target.address.startsWith('http') && !kIsWeb) {
       final native = GrassBagNativeBridge.instance;
       if (isActive && _liveClient != null) {
@@ -19957,12 +20089,73 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // ---------------------------------------------------------------------------
   // Live Host Connection (TCP HTTP/HTTPS + Local Android 0600 UDS + Bootstrap)
   // ---------------------------------------------------------------------------
+  Future<void> _probeAndConnectLocalMacDsh({int? gen, bool silent = false}) async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isMacOsNative) return;
+    final discovered = await native.discoverLocalMacDsh();
+    if (!mounted || (gen != null && gen != _hostConnectGen)) return;
+    if (discovered != null && discovered['found'] == true) {
+      final addr = discovered['address']?.toString().trim() ?? 'http://127.0.0.1:3080';
+      final hasGbridge = discovered['hasGbridge'] == true;
+      final surface = discovered['surface']?.toString() ?? '';
+      final updatedLocal = state.localHost.copyWith(
+        name: '本机 Mac',
+        address: addr,
+        bridged: hasGbridge,
+        bridgeMode: surface == 'lan-bridge' ? 'lan' : null,
+      );
+      state = state.copyWith(
+        hosts: [for (final h in state.hosts) h.isLocal ? updatedLocal : h],
+        connectionPhase: state.activeHost.isLocal
+            ? ConnectionPhase.connecting
+            : state.connectionPhase,
+        loadingSessions: state.activeHost.isLocal ? state.sessions.isEmpty : state.loadingSessions,
+      );
+      if (state.activeHost.isLocal) {
+        await _tryConnectLiveHost(updatedLocal, gen: gen);
+      } else if (!silent) {
+        showToast('已发现本机 Mac DSH 服务（$addr）', tone: ToastTone.info);
+      }
+      return;
+    }
+    // If localhost already had an explicit http URL with token/cookie, still attempt connecting directly.
+    final local = state.localHost;
+    if (local.address.startsWith('http') &&
+        ((local.token != null && local.token!.isNotEmpty) ||
+            (local.sessionCookie != null && local.sessionCookie!.isNotEmpty))) {
+      if (state.activeHost.isLocal) {
+        await _tryConnectLiveHost(local, gen: gen);
+      }
+      return;
+    }
+    if (state.activeHost.isLocal) {
+      state = state.copyWith(
+        connectionPhase: ConnectionPhase.disconnected,
+        loadingSessions: false,
+        hydratingDomains: false,
+        hosts: [
+          for (final h in state.hosts)
+            h.isLocal
+                ? h.copyWith(
+                    online: false,
+                    dshVersion: '未启动',
+                    lastError: '未检测到本机 DSH 服务（可在终端启动 dsh web 或打开 DSH Desktop）',
+                  )
+                : h,
+        ],
+      );
+    }
+    if (!silent) {
+      showToast('未检测到本机 Mac 上的 DSH 服务，请先启动 DSH Desktop 或 dsh web，或连接远程主机', tone: ToastTone.warn);
+    }
+  }
+
   String _normalizeHttpAddress(ManagedHost host) {
     final trimmed = host.address.trim();
     if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
       return trimmed;
     }
-    if (host.isLocal && kIsWeb) {
+    if (host.isLocal && (kIsWeb || GrassBagNativeBridge.instance.isMacOsNative)) {
       return 'http://127.0.0.1:3080';
     }
     if (!host.isLocal && trimmed.isNotEmpty && !trimmed.contains('://')) {
@@ -20284,6 +20477,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         unawaited(_tryConnectLiveHost(effectiveTarget, gen: gen));
       }
     } else if (effectiveTarget.isLocal) {
+      if (GrassBagNativeBridge.instance.isIosNative) {
+        state = state.copyWith(
+          loadingSessions: false,
+          hydratingDomains: false,
+          connectionPhase: ConnectionPhase.disconnected,
+        );
+        showToast('iPhone / iPad 请添加或选择远程电脑 DSH 主机', tone: ToastTone.info);
+        return;
+      }
       if (GrassBagNativeBridge.instance.isAndroidNative) {
         unawaited(refreshEngineLogs());
       }

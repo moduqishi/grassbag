@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/foundation.dart' show ValueListenable, kIsWeb;
+import 'package:flutter/foundation.dart' show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -13,7 +13,18 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 // ignore: implementation_imports
 import 'package:liquid_glass_widgets/src/renderer/liquid_glass_self_scale_scope.dart';
 
+import '../services/native_bridge.dart';
+import 'apple_native_widgets.dart';
 import 'grassbag_theme.dart';
+
+export 'apple_native_widgets.dart'
+    show
+        GrassBagAppleNativeGlassBackdrop,
+        GrassBagAppleNativeSegmentedControl,
+        GrassBagAppleNativeSlider,
+        GrassBagAppleNativeSwitch,
+        GrassBagAppleNativeUi,
+        GrassBagMacWindowDragArea;
 
 export 'kyant_liquid_glass.dart'
     show
@@ -2973,6 +2984,21 @@ class GrassBagGlassSwitch extends StatelessWidget {
       );
     }
 
+    if (GrassBagAppleNativeUi.shouldUseNativeControls(context)) {
+      return GrassBagAppleNativeSwitch(
+        value: value,
+        onChanged: onChanged,
+        isDark: t.isDark,
+        activeColor: resolvedActive,
+        fallback: _GrassBagSolidSpringSwitch(
+          value: value,
+          onChanged: null,
+          activeColor: resolvedActive,
+          inactiveColor: resolvedInactive,
+        ),
+      );
+    }
+
     final lensQuality = effectiveTier == GrassBagGlassTier.liquid && !kIsWeb
         ? GlassQuality.premium
         : GlassQuality.standard;
@@ -3410,6 +3436,26 @@ class GrassBagSegmentedControl extends StatelessWidget {
         indicatorColor: solidIndicator,
         selectedStyle: selectedStyle,
         unselectedStyle: unselectedStyle,
+      );
+    }
+
+    if (labels.length <= 5 && GrassBagAppleNativeUi.shouldUseNativeControls(context)) {
+      return GrassBagAppleNativeSegmentedControl(
+        labels: labels,
+        selectedIndex: safeIdx,
+        onSelected: handleSelect,
+        isDark: t.isDark,
+        height: height,
+        fallback: _GrassBagSolidSpringSegmentedControl(
+          labels: labels,
+          selectedIndex: safeIdx,
+          onSelected: handleSelect,
+          height: height,
+          bgColor: bg,
+          indicatorColor: solidIndicator,
+          selectedStyle: selectedStyle,
+          unselectedStyle: unselectedStyle,
+        ),
       );
     }
 
@@ -4167,6 +4213,19 @@ class GrassBagGlassSlider extends StatelessWidget {
       if (enabled) return solidSlider;
       return IgnorePointer(
         child: Opacity(opacity: 0.45, child: solidSlider),
+      );
+    }
+
+    if (GrassBagAppleNativeUi.shouldUseNativeControls(context)) {
+      return GrassBagAppleNativeSlider(
+        value: clampedVal,
+        min: min,
+        max: safeMax,
+        divisions: divisions,
+        isDark: t.isDark,
+        activeColor: resolvedActive,
+        onChanged: onChanged,
+        onChangeEnd: onChangeEnd,
       );
     }
 
@@ -5009,10 +5068,14 @@ class GrassBagPageRoute<T> extends CupertinoPageRoute<T> {
   });
 
   @override
-  Duration get transitionDuration => const Duration(milliseconds: 260);
+  Duration get transitionDuration => defaultTargetPlatform == TargetPlatform.macOS
+      ? const Duration(milliseconds: 165)
+      : const Duration(milliseconds: 260);
 
   @override
-  Duration get reverseTransitionDuration => const Duration(milliseconds: 220);
+  Duration get reverseTransitionDuration => defaultTargetPlatform == TargetPlatform.macOS
+      ? const Duration(milliseconds: 140)
+      : const Duration(milliseconds: 220);
 
   @override
   Widget buildTransitions(
@@ -5023,6 +5086,23 @@ class GrassBagPageRoute<T> extends CupertinoPageRoute<T> {
   ) {
     final bounded = RepaintBoundary(child: child);
     final reduceMotion = GrassBagMotion.reduceMotion(context);
+    if (defaultTargetPlatform == TargetPlatform.macOS) {
+      if (reduceMotion) {
+        return FadeTransition(opacity: animation, child: bounded);
+      }
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: Curves.easeOutCubic,
+        reverseCurve: Curves.easeInCubic,
+      );
+      return FadeTransition(
+        opacity: curved,
+        child: ScaleTransition(
+          scale: Tween<double>(begin: 0.988, end: 1.0).animate(curved),
+          child: bounded,
+        ),
+      );
+    }
     if (reduceMotion) {
       // Preserve `_CupertinoBackGestureDetector` so iOS interactive edge swipe-back
       // stays 100% functional even when Reduce Motion replaces slide pushes with cross-fade!
@@ -5323,6 +5403,11 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
         behavior: HitTestBehavior.translucent,
         onPointerDown: widget.enabled
             ? (e) {
+                // Never press-bounce buttons on right-click or middle-click on desktop/trackpad!
+                if (e.kind == PointerDeviceKind.mouse &&
+                    (e.buttons & kPrimaryMouseButton) == 0) {
+                  return;
+                }
                 // Ignore secondary multi-touch pointers so they never clobber the active press!
                 if (_activePointerId != null) return;
                 _scrollDeferTimer?.cancel();
@@ -6345,7 +6430,20 @@ class GrassBagUnifiedHeader extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
-    final topPad = MediaQuery.viewPaddingOf(context).top;
+    final viewPad = MediaQuery.viewPaddingOf(context);
+    final isIpad = GrassBagAppleNativeUi.isIpad(context);
+    final topPad = isIpad ? math.max(viewPad.top, 14.0) : viewPad.top;
+    final macTrafficInset = GrassBagAppleNativeUi.isMacOs
+        ? () {
+            final box = context.findRenderObject();
+            if (box is RenderBox && box.hasSize && box.attached) {
+              if (box.localToGlobal(Offset.zero).dx > 60.0) return 0.0;
+            }
+            return GrassBagAppleNativeUi.macTrafficLightsInset();
+          }()
+        : 0.0;
+    final leftPad = math.max(12.0 + viewPad.left, 12.0 + macTrafficInset);
+    final rightPad = 12.0 + viewPad.right;
     final rawTrailingCount = _trailingItemCount(trailing);
     final trailingCount = minTrailingSlots != null && minTrailingSlots! > rawTrailingCount
         ? minTrailingSlots!
@@ -6400,8 +6498,8 @@ class GrassBagUnifiedHeader extends StatelessWidget {
       ),
     );
 
-    final headerRow = Padding(
-      padding: EdgeInsets.fromLTRB(12, topPad + 12, 12, 10),
+    final rawHeaderRow = Padding(
+      padding: EdgeInsets.fromLTRB(leftPad, topPad + 12, rightPad, 10),
       child: SizedBox(
         height: 44,
         child: GrassBagGlassBarLayer(
@@ -6503,6 +6601,26 @@ class GrassBagUnifiedHeader extends StatelessWidget {
           ),
         ),
       ),
+    );
+
+    final headerRow = CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.bracketLeft, meta: true): onBack,
+      },
+      child: GrassBagAppleNativeUi.isMacOs
+          ? Stack(
+              clipBehavior: Clip.none,
+              children: [
+                const Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: GrassBagMacWindowDragArea(height: 28),
+                ),
+                rawHeaderRow,
+              ],
+            )
+          : rawHeaderRow,
     );
 
     if (platformViewBackdrop || !floating) return headerRow;
@@ -7967,7 +8085,7 @@ class _GrassBagGlassLongPressTriggerState
             GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
           () => TapGestureRecognizer(debugOwner: this),
           (instance) {
-            instance.onSecondaryTapUp = (details) {
+            instance.onSecondaryTapDown = (details) {
               _openMenu(
                 fingerGlobalPos: details.globalPosition,
                 interactiveScrub: false,
@@ -7981,6 +8099,18 @@ class _GrassBagGlassLongPressTriggerState
     return Listener(
       behavior: HitTestBehavior.translucent,
       onPointerDown: (e) {
+        // Support macOS system-wide Control + Primary Click as instant secondary-click menu!
+        if (widget.enableSecondaryClick &&
+            GrassBagAppleNativeUi.isMacOs &&
+            e.kind == PointerDeviceKind.mouse &&
+            (e.buttons & kPrimaryMouseButton) != 0 &&
+            HardwareKeyboard.instance.isControlPressed) {
+          _openMenu(
+            fingerGlobalPos: e.position,
+            interactiveScrub: false,
+          );
+          return;
+        }
         // Only track primary touch / primary mouse button for press-hold anticipation.
         if (e.kind == PointerDeviceKind.mouse &&
             (e.buttons & kPrimaryMouseButton) == 0) {
@@ -8091,6 +8221,77 @@ Future<void> _showGrassBagGlassContextMenuInternal(
   GlobalKey<_GrassBagGlassContextMenuViewState>? viewKey,
 }) async {
   if (items.isEmpty && quickActions.isEmpty) return;
+
+  // Dual-Track Apple Native Menus: on live iOS, iPadOS (`UIMenu`) and macOS (`NSMenu`),
+  // present genuine OS-native menus with SF Symbols, inline quick actions, checkmarks,
+  // and destructive styling while preserving our replicated Kyant Liquid Glass menu on Android!
+  if (GrassBagAppleNativeUi.shouldUseNativeControls(context)) {
+    _activeGlassContextMenuClose?.call();
+    GrassBagHaptics.boundary();
+    final actionCallbacks = <String, VoidCallback>{};
+    final serializedQuick = <Map<String, dynamic>>[];
+    for (var i = 0; i < quickActions.length; i++) {
+      final qa = quickActions[i];
+      if (!qa.enabled) continue;
+      final id = 'qa_$i';
+      actionCallbacks[id] = qa.onTap;
+      final sym = GrassBagAppleNativeUi.cupertinoIconToSfSymbol(qa.icon);
+      serializedQuick.add(<String, dynamic>{
+        'id': id,
+        'label': qa.label,
+        'isDestructive': qa.destructive,
+        if (sym != null) 'sfSymbol': sym,
+      });
+    }
+    final serializedItems = <Map<String, dynamic>>[];
+    for (var i = 0; i < items.length; i++) {
+      final it = items[i];
+      final id = 'item_$i';
+      if (it.enabled) {
+        actionCallbacks[id] = it.onTap;
+      }
+      final sym = GrassBagAppleNativeUi.cupertinoIconToSfSymbol(it.icon);
+      final badgeSuffix = (it.badge != null && it.badge!.trim().isNotEmpty)
+          ? ' (${it.badge!.trim()})'
+          : '';
+      serializedItems.add(<String, dynamic>{
+        'id': id,
+        'label': '${it.label}$badgeSuffix',
+        if (it.subtitle != null && it.subtitle!.trim().isNotEmpty)
+          'subtitle': it.subtitle!.trim(),
+        'isDestructive': it.destructive,
+        'isSelected': it.selected,
+        'enabled': it.enabled,
+        'showDividerBefore': it.dividerBefore,
+        if (sym != null) 'sfSymbol': sym,
+      });
+    }
+    final resolvedRect = targetRect ?? resolveTargetRect?.call();
+    final anchor = globalAnchor ?? initialFingerPosition ?? resolvedRect?.center;
+    final selectedId = await GrassBagNativeBridge.instance.showAppleNativeContextMenu(<String, dynamic>{
+      'items': serializedItems,
+      'quickActions': serializedQuick,
+      if (headerTitle != null && headerTitle.trim().isNotEmpty) 'headerTitle': headerTitle.trim(),
+      if (headerSubtitle != null && headerSubtitle.trim().isNotEmpty)
+        'headerSubtitle': headerSubtitle.trim(),
+      if (preferAbove != null) 'preferAbove': preferAbove,
+      if (anchor != null) ...{
+        'anchorX': anchor.dx,
+        'anchorY': anchor.dy,
+      },
+      if (resolvedRect != null) ...{
+        'targetX': resolvedRect.left,
+        'targetY': resolvedRect.top,
+        'targetW': resolvedRect.width,
+        'targetH': resolvedRect.height,
+      },
+    });
+    if (selectedId != null) {
+      actionCallbacks[selectedId]?.call();
+    }
+    return;
+  }
+
   final overlay = Overlay.maybeOf(context, rootOverlay: true);
   if (overlay == null) return;
   _activeGlassContextMenuClose?.call();

@@ -1607,7 +1607,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                                 ctrl.showToast('已复制路径', tone: ToastTone.ok);
                               },
                             ),
-                            if (!node.isDir && GrassBagNativeBridge.instance.isAndroidNative)
+                            if (!node.isDir && GrassBagNativeBridge.instance.hasNativeChannel)
                               GrassBagContextMenuItem(
                                 label: '导出 / 分享原文件',
                                 icon: CupertinoIcons.share,

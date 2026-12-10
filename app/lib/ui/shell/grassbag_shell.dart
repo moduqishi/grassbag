@@ -407,6 +407,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
   bool _isTablet(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
+    if (GrassBagAppleNativeUi.isMacOs) {
+      return size.width >= 680 && size.height >= 420;
+    }
     // Support standard tablets (`>= 840 x 480dp`) AND unfolded book-style foldables (`>= 680 x 640dp`)
     // while keeping landscape phones & 800x600 phone viewports in single-column phone layout!
     return (size.width >= 840 && size.height >= 480) ||
@@ -2055,17 +2058,25 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
     // Empty chat -> instant iOS Liquid Glass Host Switcher!
     if (appState.isEmptyChat) {
-      final hosts = appState.hosts;
+      final hosts = GrassBagNativeBridge.instance.isIosNative
+          ? appState.hosts.where((h) => !h.isLocal).toList(growable: false)
+          : appState.hosts;
       return GrassBagLongPressMenuSpec(
         headerTitle: '切换运行主机',
-        headerSubtitle: host.isLocal ? '当前：本机运行环境' : '当前：${host.address}',
+        headerSubtitle: host.isLocal
+            ? (GrassBagNativeBridge.instance.isMacOsNative
+                ? '当前：本机 Mac 环境'
+                : (GrassBagNativeBridge.instance.isIosNative
+                    ? '当前：未连接电脑主机'
+                    : '当前：本机运行环境'))
+            : '当前：${host.address}',
         menuWidth: 248.0,
         preferAbove: false,
         items: [
           for (final h in hosts.take(6))
             GrassBagContextMenuItem(
               label: h.name,
-              icon: h.isLocal
+              icon: (h.isLocal && !GrassBagNativeBridge.instance.isMacOsNative)
                   ? CupertinoIcons.device_phone_portrait
                   : CupertinoIcons.desktopcomputer,
               selected: h.id == appState.activeHostId,
@@ -2525,6 +2536,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             connectionPhase: s.connectionPhase,
             glassTier: s.glassTier,
             tabletSidebarOpen: s.tabletSidebarOpen,
+            tabletSidebarWidth: s.tabletSidebarWidth,
             tabletWorkbenchOpen: s.tabletWorkbenchOpen,
             tabletWorkbenchWidth: s.tabletWorkbenchWidth,
             nativeInitialized: s.nativeRuntimeStatus.initialized,
@@ -2537,7 +2549,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             runtimeProgressPct: s.runtimeProgressPct,
             runtimeProgressMsg: s.runtimeProgressMsg,
             runtimeProgressCanCancel: s.runtimeProgressCanCancel,
-            showAppUpdateBanner: s.showAppUpdateBanner,
+            showAppUpdateBanner: !GrassBagAppleNativeUi.isIosOrIpad && s.showAppUpdateBanner,
             appUpdateVersionName: s.appUpdateInfo?.versionName ?? '',
             phoneLiveActive: s.activeHost.isLocal && s.phoneLiveActive,
             emergencyStopped: s.activeHost.isLocal && s.emergencyStopped,
@@ -2557,14 +2569,18 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final screenSize = MediaQuery.sizeOf(context);
     final screenH = screenSize.height;
     final viewPad = MediaQuery.viewPaddingOf(context);
-    final topPad = viewPad.top;
+    final isIpad = GrassBagAppleNativeUi.isIpad(context);
+    final topPad = isIpad ? math.max(viewPad.top, 12.0) : viewPad.top;
     final botPad = viewPad.bottom;
+    final leftSafePad = viewPad.left;
+    final rightSafePad = viewPad.right;
     final baseComposerBottom = botPad > 0 ? botPad + 8.0 : 14.0;
 
-    // On tablet with left sidebar expanded: hide center title pill ONLY on empty New Chat;
+    // On tablet & macOS with left sidebar expanded: hide center title pill ONLY on empty New Chat;
     // on active conversations, show the clean floating conversation title pill so desktop
     // chats stay clearly anchored like Claude Desktop & Cursor!
-    final canDualPane = screenSize.width >= 1080;
+    // 980pt accommodates 10.9"/11" iPad Air/Pro landscape (1024-1194pt) with simultaneous 3 columns!
+    final canDualPane = screenSize.width >= 980;
     final effectiveTabWorkbenchOpen =
         shellSlice.tabletWorkbenchOpen && (canDualPane || !shellSlice.tabletSidebarOpen);
     if (isTab && !canDualPane && shellSlice.tabletSidebarOpen && shellSlice.tabletWorkbenchOpen) {
@@ -2728,7 +2744,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         // Left-edge swipe gesture zone on Phone placed BELOW floating Liquid Glass chrome:
         // uses a narrow `24dp` Apple HIG bezel capture strip so tapping/panning chat prose,
         // code blocks, and process headers at `x >= 24dp` is never stolen!
-        if (!isTab && !shellSlice.hasActiveTakeover)
+        if (!isTab && !GrassBagAppleNativeUi.isMacOs && !shellSlice.hasActiveTakeover)
           ValueListenableBuilder<double>(
             valueListenable: _composerHeightNotifier,
             builder: (_, compH, edgeChild) => Positioned(
@@ -2867,13 +2883,28 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       );
                     },
                   ),
+                  if (GrassBagAppleNativeUi.isMacOs)
+                    const Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: GrassBagMacWindowDragArea(height: 30),
+                    ),
                   // Symmetrical Floating Liquid Glass Top Chrome
                   // Batched into ONE AdaptiveLiquidGlassLayer (useOwnLayer: false -> 1 GPU pass!)
                   // with ZERO FadeTransition wrappers so GlassBackdropGroup sharing stays 100% active!
-                  Positioned(
+                  ValueListenableBuilder<bool>(
+                    valueListenable: GrassBagAppleNativeUi.macWindowFullScreen,
+                    builder: (_, isMacFull, __) {
+                      final macTrafficOffset = (GrassBagAppleNativeUi.isMacOs &&
+                              !isMacFull &&
+                              (!isTab || !shellSlice.tabletSidebarOpen))
+                          ? 76.0
+                          : 0.0;
+                      return Positioned(
                     top: topPad + 12,
-                    left: 12,
-                    right: 12,
+                    left: 12 + leftSafePad + macTrafficOffset,
+                    right: 12 + rightSafePad,
                     child: SizedBox(
                       height: 44,
                       child: GrassBagGlassBarLayer(
@@ -3144,7 +3175,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                 onWillOpen: _closePopoversKeepKeyboard,
                                                 menuBuilder: _buildDrawerLongPressMenu,
                                                 liftedBuilder: (_) => GrassBagGlassCircleButton(
-                                                  icon: isTab
+                                                  icon: (isTab || GrassBagAppleNativeUi.isMacOs)
                                                       ? CupertinoIcons.sidebar_left
                                                       : CupertinoIcons.line_horizontal_3,
                                                   iconSize: 20.5,
@@ -3154,7 +3185,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                 ),
                                                 child: GrassBagGlassCircleButton(
                                                   key: ValueKey('top-left-$isTab'),
-                                                  icon: isTab
+                                                  icon: (isTab || GrassBagAppleNativeUi.isMacOs)
                                                       ? CupertinoIcons.sidebar_left
                                                       : CupertinoIcons.line_horizontal_3,
                                                   iconSize: 20.5,
@@ -3321,6 +3352,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                         ),
                       ),
                     ),
+                  );
+                    },
                   ),
 
                 // Unified measured top banner stack: guarantees zero banner-on-banner overlap
@@ -3328,8 +3361,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 // scrim, chat ListView top padding, and composer max-height clearance!
                 Positioned(
                   top: topPad + 64,
-                  left: 12,
-                  right: 12,
+                  left: 12 + leftSafePad,
+                  right: 12 + rightSafePad,
                   child: _ReportedHeightBox(
                     onHeightChanged: (h) {
                       if (mounted && (_topBannerStackHeight.value - h).abs() > 0.5) {
@@ -3931,7 +3964,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 shellSlice.connectionPhase == ConnectionPhase.needsAuth;
                             final isTls = errCode == 'tls_cert';
                             final canWebLogin = !kIsWeb &&
-                                defaultTargetPlatform == TargetPlatform.android;
+                                (defaultTargetPlatform == TargetPlatform.android ||
+                                    defaultTargetPlatform == TargetPlatform.iOS ||
+                                    defaultTargetPlatform == TargetPlatform.macOS);
                             final title = isAuth
                                 ? '${shellSlice.hostName} · 请完成一次授权'
                                 : (isTls
@@ -4178,7 +4213,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
                 // Subtle right-edge Turn Scrubber rail for fast navigation across long (>=6 turns) conversations!
                 Positioned(
-                  right: 0,
+                  right: (GrassBagAppleNativeUi.isMacOs || isIpad) ? 8 : 0,
                   top: topPad + 124,
                   bottom: baseComposerBottom + 96,
                   child: _ChatTurnScrubberRail(
@@ -4194,8 +4229,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 // Isolated 120fps IME-Synced Floating Composer Anchor (pure GPU Transform.translate:
                 // ZERO layout passes and ZERO top-bar/ListView rebuilds as keyboard slides up/down!)
                 Positioned(
-                  left: 12,
-                  right: 12,
+                  left: 12 + leftSafePad,
+                  right: 12 + rightSafePad,
                   bottom: baseComposerBottom,
                   child: _KeyboardBottomInsetLift(
                     baseBottom: baseComposerBottom,
@@ -4244,14 +4279,21 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final mainBody = isTab
         ? Row(
             children: [
-              // Smoothly animated docked Tablet Left Sidebar (isolated in RepaintBoundary!)
+              // Smoothly animated docked Tablet/Desktop Left Sidebar (isolated in RepaintBoundary!)
               _AnimatedTabletPane(
                 open: shellSlice.tabletSidebarOpen,
-                width: 288,
+                width: shellSlice.tabletSidebarWidth.clamp(
+                  240.0,
+                  canDualPane ? 340.0 : 300.0,
+                ),
                 alignment: Alignment.centerRight,
                 child: RepaintBoundary(
                   child: SessionsSidebar(
                     isTabletDocked: true,
+                    dockedWidth: shellSlice.tabletSidebarWidth.clamp(
+                      240.0,
+                      canDualPane ? 340.0 : 300.0,
+                    ),
                     backHandlerNotifier: _drawerBackHandler,
                     onOpenTerminal: _openTerminal,
                     onOpenFeatures: _openAllFeatures,
@@ -4261,6 +4303,24 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                   ),
                 ),
               ),
+              if (shellSlice.tabletSidebarOpen)
+                MouseRegion(
+                  cursor: SystemMouseCursors.resizeColumn,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onDoubleTap: () => ctrl.setTabletSidebarWidth(280.0),
+                    onHorizontalDragUpdate: (d) {
+                      final curW = ref.read(appProvider).tabletSidebarWidth;
+                      ctrl.setTabletSidebarWidth(curW + d.delta.dx);
+                    },
+                    child: SizedBox(
+                      width: 5,
+                      child: Center(
+                        child: Container(width: 0.5, color: t.sep),
+                      ),
+                    ),
+                  ),
+                ),
               Expanded(child: chatStage),
               if (effectiveTabWorkbenchOpen)
                 MouseRegion(
@@ -4460,7 +4520,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             },
           );
 
-    return ListenableBuilder(
+    final shellTree = ListenableBuilder(
       listenable: _backScopeListenable,
       builder: (context, child) {
         final drawerVisible =
@@ -4568,23 +4628,26 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
           _requestStartNewChat();
         },
-        const SingleActivator(LogicalKeyboardKey.keyN, control: true): () {
-          if (_inChatSearchOpen) _closeInChatSearch();
-          if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
-          _requestStartNewChat();
-        },
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.keyN, control: true): () {
+            if (_inChatSearchOpen) _closeInChatSearch();
+            if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
+            _requestStartNewChat();
+          },
         const SingleActivator(LogicalKeyboardKey.keyN, meta: true, shift: true): () {
           if (_inChatSearchOpen) _closeInChatSearch();
           if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
           ctrl.toggleTemporaryChatMode();
         },
-        const SingleActivator(LogicalKeyboardKey.keyN, control: true, shift: true): () {
-          if (_inChatSearchOpen) _closeInChatSearch();
-          if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
-          ctrl.toggleTemporaryChatMode();
-        },
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.keyN, control: true, shift: true): () {
+            if (_inChatSearchOpen) _closeInChatSearch();
+            if (!isTab && _drawerCtrl.value > 0.05) _closePhoneDrawer();
+            ctrl.toggleTemporaryChatMode();
+          },
         const SingleActivator(LogicalKeyboardKey.keyF, meta: true): _openInChatSearch,
-        const SingleActivator(LogicalKeyboardKey.keyF, control: true): _openInChatSearch,
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.keyF, control: true): _openInChatSearch,
         const SingleActivator(LogicalKeyboardKey.keyB, meta: true): () {
           if (isTab) {
             ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
@@ -4594,17 +4657,33 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _openPhoneDrawer();
           }
         },
-        const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
+            if (isTab) {
+              ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
+            } else if (_drawerCtrl.value > 0.5) {
+              _closePhoneDrawer();
+            } else {
+              _openPhoneDrawer();
+            }
+          },
+        const SingleActivator(LogicalKeyboardKey.keyB, meta: true, alt: true): () {
           if (isTab) {
-            ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
-          } else if (_drawerCtrl.value > 0.5) {
-            _closePhoneDrawer();
-          } else {
-            _openPhoneDrawer();
+            ctrl.setTabletWorkbenchOpen(!shellSlice.tabletWorkbenchOpen);
+          }
+        },
+        const SingleActivator(LogicalKeyboardKey.keyJ, meta: true): _openTerminal,
+        const SingleActivator(LogicalKeyboardKey.keyO, meta: true, shift: true):
+            _showTurnOutlineSheet,
+        const SingleActivator(LogicalKeyboardKey.period, meta: true): () {
+          final cur = ref.read(appProvider);
+          if (cur.isStreaming && !cur.isStopping) {
+            ctrl.cancelStreaming();
           }
         },
         const SingleActivator(LogicalKeyboardKey.comma, meta: true): () => _openSettings(),
-        const SingleActivator(LogicalKeyboardKey.comma, control: true): () => _openSettings(),
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.comma, control: true): () => _openSettings(),
         const SingleActivator(LogicalKeyboardKey.keyL, meta: true): () {
           if (!isTab && _drawerCtrl.value > 0.05) {
             _closePhoneDrawer();
@@ -4615,16 +4694,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _composerFocus.requestFocus();
           }
         },
-        const SingleActivator(LogicalKeyboardKey.keyL, control: true): () {
-          if (!isTab && _drawerCtrl.value > 0.05) {
-            _closePhoneDrawer();
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted) _composerFocus.requestFocus();
-            });
-          } else {
-            _composerFocus.requestFocus();
-          }
-        },
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.keyL, control: true): () {
+            if (!isTab && _drawerCtrl.value > 0.05) {
+              _closePhoneDrawer();
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) _composerFocus.requestFocus();
+              });
+            } else {
+              _composerFocus.requestFocus();
+            }
+          },
         const SingleActivator(LogicalKeyboardKey.keyM, meta: true, shift: true): () {
           _dismissKeyboardAndPopovers();
           showModelSheet(
@@ -4633,14 +4713,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             onOpenModelSettings: () => _openSettings(initialSection: SettingsSection.model),
           );
         },
-        const SingleActivator(LogicalKeyboardKey.keyM, control: true, shift: true): () {
-          _dismissKeyboardAndPopovers();
-          showModelSheet(
-            context,
-            ref,
-            onOpenModelSettings: () => _openSettings(initialSection: SettingsSection.model),
-          );
-        },
+        if (!GrassBagAppleNativeUi.isApplePlatform)
+          const SingleActivator(LogicalKeyboardKey.keyM, control: true, shift: true): () {
+            _dismissKeyboardAndPopovers();
+            showModelSheet(
+              context,
+              ref,
+              onOpenModelSettings: () => _openSettings(initialSection: SettingsSection.model),
+            );
+          },
         const SingleActivator(LogicalKeyboardKey.arrowUp, alt: true): () {
           final primaryCtx = FocusManager.instance.primaryFocus?.context;
           final activeEditable = primaryCtx?.findAncestorStateOfType<EditableTextState>();
@@ -4730,6 +4811,219 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       ),
       ),
       ),
+    );
+
+    if (!GrassBagAppleNativeUi.isMacOs || GrassBagAppleNativeUi.isTestBinding) {
+      return shellTree;
+    }
+
+    return PlatformMenuBar(
+      menus: <PlatformMenuItem>[
+        PlatformMenu(
+          label: 'GrassBag',
+          menus: <PlatformMenuItem>[
+            if (PlatformProvidedMenuItem.hasMenu(PlatformProvidedMenuItemType.about))
+              const PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.about),
+            PlatformMenuItemGroup(
+              members: <PlatformMenuItem>[
+                PlatformMenuItem(
+                  label: '设置…',
+                  shortcut: const SingleActivator(LogicalKeyboardKey.comma, meta: true),
+                  onSelected: () => _openSettings(),
+                ),
+              ],
+            ),
+            if (PlatformProvidedMenuItem.hasMenu(PlatformProvidedMenuItemType.servicesSubmenu))
+              const PlatformMenuItemGroup(
+                members: <PlatformMenuItem>[
+                  PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.servicesSubmenu),
+                ],
+              ),
+            PlatformMenuItemGroup(
+              members: <PlatformMenuItem>[
+                if (PlatformProvidedMenuItem.hasMenu(PlatformProvidedMenuItemType.hide))
+                  const PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.hide),
+                if (PlatformProvidedMenuItem.hasMenu(
+                  PlatformProvidedMenuItemType.hideOtherApplications,
+                ))
+                  const PlatformProvidedMenuItem(
+                    type: PlatformProvidedMenuItemType.hideOtherApplications,
+                  ),
+                if (PlatformProvidedMenuItem.hasMenu(
+                  PlatformProvidedMenuItemType.showAllApplications,
+                ))
+                  const PlatformProvidedMenuItem(
+                    type: PlatformProvidedMenuItemType.showAllApplications,
+                  ),
+              ],
+            ),
+            if (PlatformProvidedMenuItem.hasMenu(PlatformProvidedMenuItemType.quit))
+              const PlatformMenuItemGroup(
+                members: <PlatformMenuItem>[
+                  PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.quit),
+                ],
+              ),
+          ],
+        ),
+        PlatformMenu(
+          label: '文件',
+          menus: <PlatformMenuItem>[
+            PlatformMenuItemGroup(
+              members: <PlatformMenuItem>[
+                PlatformMenuItem(
+                  label: '新建对话',
+                  shortcut: const SingleActivator(LogicalKeyboardKey.keyN, meta: true),
+                  onSelected: _requestStartNewChat,
+                ),
+                PlatformMenuItem(
+                  label: shellSlice.isTemporaryChat ? '退出临时聊天' : '新建临时聊天',
+                  shortcut: const SingleActivator(
+                    LogicalKeyboardKey.keyN,
+                    meta: true,
+                    shift: true,
+                  ),
+                  onSelected: ctrl.toggleTemporaryChatMode,
+                ),
+              ],
+            ),
+            PlatformMenuItemGroup(
+              members: <PlatformMenuItem>[
+                PlatformMenuItem(
+                  label: '添加附件文件…',
+                  shortcut: const SingleActivator(LogicalKeyboardKey.keyU, meta: true),
+                  onSelected: () => ctrl.pickComposerAttachment(source: 'file'),
+                ),
+              ],
+            ),
+          ],
+        ),
+        PlatformMenu(
+          label: '视图',
+          menus: <PlatformMenuItem>[
+            PlatformMenuItemGroup(
+              members: <PlatformMenuItem>[
+                PlatformMenuItem(
+                  label: shellSlice.tabletSidebarOpen ? '收起侧边栏' : '显示侧边栏',
+                  shortcut: const SingleActivator(LogicalKeyboardKey.keyB, meta: true),
+                  onSelected: () {
+                    if (isTab) {
+                      ctrl.setTabletSidebarOpen(!shellSlice.tabletSidebarOpen);
+                    } else if (_drawerCtrl.value > 0.5) {
+                      _closePhoneDrawer();
+                    } else {
+                      _openPhoneDrawer();
+                    }
+                  },
+                ),
+                if (isTab)
+                  PlatformMenuItem(
+                    label: shellSlice.tabletWorkbenchOpen ? '收起右侧工作台' : '显示右侧工作台',
+                    shortcut: const SingleActivator(
+                      LogicalKeyboardKey.keyB,
+                      meta: true,
+                      alt: true,
+                    ),
+                    onSelected: () =>
+                        ctrl.setTabletWorkbenchOpen(!shellSlice.tabletWorkbenchOpen),
+                  ),
+              ],
+            ),
+            PlatformMenuItemGroup(
+              members: <PlatformMenuItem>[
+                PlatformMenuItem(
+                  label: '对话内查找…',
+                  shortcut: const SingleActivator(LogicalKeyboardKey.keyF, meta: true),
+                  onSelected: _openInChatSearch,
+                ),
+                PlatformMenuItem(
+                  label: '打开终端',
+                  shortcut: const SingleActivator(LogicalKeyboardKey.keyJ, meta: true),
+                  onSelected: _openTerminal,
+                ),
+                PlatformMenuItem(
+                  label: '对话大纲',
+                  shortcut: const SingleActivator(
+                    LogicalKeyboardKey.keyO,
+                    meta: true,
+                    shift: true,
+                  ),
+                  onSelected: _showTurnOutlineSheet,
+                ),
+              ],
+            ),
+            if (PlatformProvidedMenuItem.hasMenu(PlatformProvidedMenuItemType.toggleFullScreen))
+              const PlatformMenuItemGroup(
+                members: <PlatformMenuItem>[
+                  PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.toggleFullScreen),
+                ],
+              ),
+          ],
+        ),
+        PlatformMenu(
+          label: '对话',
+          menus: <PlatformMenuItem>[
+            PlatformMenuItemGroup(
+              members: <PlatformMenuItem>[
+                PlatformMenuItem(
+                  label: '切换模型…',
+                  shortcut: const SingleActivator(
+                    LogicalKeyboardKey.keyM,
+                    meta: true,
+                    shift: true,
+                  ),
+                  onSelected: () {
+                    _dismissKeyboardAndPopovers();
+                    showModelSheet(
+                      context,
+                      ref,
+                      onOpenModelSettings: () =>
+                          _openSettings(initialSection: SettingsSection.model),
+                    );
+                  },
+                ),
+                PlatformMenuItem(
+                  label: '切换或管理主机…',
+                  shortcut: const SingleActivator(
+                    LogicalKeyboardKey.keyH,
+                    meta: true,
+                    shift: true,
+                  ),
+                  onSelected: () => _openSettings(initialSection: SettingsSection.hosts),
+                ),
+              ],
+            ),
+            PlatformMenuItemGroup(
+              members: <PlatformMenuItem>[
+                PlatformMenuItem(
+                  label: '停止生成',
+                  shortcut: const SingleActivator(LogicalKeyboardKey.period, meta: true),
+                  onSelected: ref.read(appProvider).isStreaming ? ctrl.cancelStreaming : null,
+                ),
+              ],
+            ),
+          ],
+        ),
+        PlatformMenu(
+          label: '窗口',
+          menus: <PlatformMenuItem>[
+            if (PlatformProvidedMenuItem.hasMenu(PlatformProvidedMenuItemType.minimizeWindow))
+              const PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.minimizeWindow),
+            if (PlatformProvidedMenuItem.hasMenu(PlatformProvidedMenuItemType.zoomWindow))
+              const PlatformProvidedMenuItem(type: PlatformProvidedMenuItemType.zoomWindow),
+            if (PlatformProvidedMenuItem.hasMenu(
+              PlatformProvidedMenuItemType.arrangeWindowsInFront,
+            ))
+              const PlatformMenuItemGroup(
+                members: <PlatformMenuItem>[
+                  PlatformProvidedMenuItem(
+                    type: PlatformProvidedMenuItemType.arrangeWindowsInFront,
+                  ),
+                ],
+              ),
+          ],
+        ),
+      ],
+      child: shellTree,
     );
   }
 }
@@ -6148,9 +6442,13 @@ class _TurnListItem extends ConsumerWidget {
           );
 
     Widget wrapHighlight(bool isHighlighted) {
+      final viewportW = MediaQuery.sizeOf(context).width;
+      final turnMaxW = viewportW >= 1360
+          ? 810.0
+          : (viewportW >= 1040 ? 748.0 : 688.0);
       return Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 688),
+          constraints: BoxConstraints(maxWidth: turnMaxW),
           child: AnimatedContainer(
             key: anchorKey,
             duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),

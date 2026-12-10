@@ -752,6 +752,12 @@ class _ToastPositionedHostState extends State<_ToastPositionedHost>
 ///   `14.5pt` secondary message) with native `24pt` horizontal & `22pt` top breathing room
 /// - Native `48pt` flat borderless iOS 27 filled capsule buttons (`_UIAlertControllerFilledBackgroundView`),
 ///   automatically stacking vertically when labels exceed a single side-by-side line.
+bool isCenteredFormSheetOrDesktopDialog(Size sz) {
+  if (GrassBagAppleNativeUi.isMacOs) return true;
+  if (sz.shortestSide >= 600 && sz.height >= 480) return true;
+  return sz.width >= 840 && sz.height >= 520;
+}
+
 Future<bool> showGrassBagConfirmDialog(
   BuildContext context, {
   required String title,
@@ -772,6 +778,23 @@ Future<bool> showGrassBagConfirmDialog(
       (isDestructive
           ? CupertinoIcons.exclamationmark_shield_fill
           : CupertinoIcons.shield_lefthalf_fill);
+  final transitionDuration = GrassBagMotion.duration(
+    context,
+    const Duration(milliseconds: 220),
+    reduced: const Duration(milliseconds: 80),
+  );
+  if (GrassBagAppleNativeUi.shouldUseNativeControls(context)) {
+    final nativeChoice = await GrassBagNativeBridge.instance.showAppleNativeConfirmDialog(
+      title: title,
+      message: message,
+      cancelLabel: cancelLabel,
+      confirmLabel: confirmLabel,
+      isDestructive: isDestructive,
+      sfSymbol: GrassBagAppleNativeUi.cupertinoIconToSfSymbol(badgeIcon),
+    );
+    if (nativeChoice != null) return nativeChoice;
+    if (!context.mounted) return false;
+  }
   HapticFeedback.mediumImpact();
   _grassBagOpenSheetDepth.value++;
   try {
@@ -781,11 +804,7 @@ Future<bool> showGrassBagConfirmDialog(
       barrierLabel: cancelLabel,
       // Measured iOS 26 / iOS 27 native UIAlertController barrier dimming
       barrierColor: t.isDark ? const Color(0x77000000) : const Color(0x35000000),
-      transitionDuration: GrassBagMotion.duration(
-        context,
-        const Duration(milliseconds: 220),
-        reduced: const Duration(milliseconds: 80),
-      ),
+      transitionDuration: transitionDuration,
       pageBuilder: (dialogCtx, animation, secondaryAnimation) {
         final dt = GrassBagTokens.of(dialogCtx);
         final effectiveTier = resolveEffectiveGlassTier(dialogCtx, tier);
@@ -1058,7 +1077,7 @@ Future<T?> showGrassBagSheet<T>(
           reduceMotion ? const Duration(milliseconds: 110) : const Duration(milliseconds: 260),
       transitionBuilder: (ctx, anim, _, child) {
         final sz = MediaQuery.sizeOf(ctx);
-        final isDesktopDialog = sz.width >= 840 && sz.height >= 520;
+        final isDesktopDialog = isCenteredFormSheetOrDesktopDialog(sz);
         final Alignment? morphAlignment = morphFromRect != null && sz.width > 0 && sz.height > 0
             ? Alignment(
                 ((morphFromRect.center.dx / sz.width) * 2.0 - 1.0).clamp(-0.85, 0.85),
@@ -1437,7 +1456,7 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
     final t = GrassBagTokens.of(context);
     final size = MediaQuery.sizeOf(context);
     final viewPad = MediaQuery.viewPaddingOf(context);
-    final isDesktopDialog = size.width >= 840 && size.height >= 520;
+    final isDesktopDialog = isCenteredFormSheetOrDesktopDialog(size);
 
     // Hoist heavy bodyBuilder OUTSIDE MediaQuery.viewInsetsOf so 120Hz keyboard frames
     // NEVER rebuild SchemasteryForm, ModelConfig, or long option lists inside the sheet!
@@ -1770,27 +1789,44 @@ class _IntrinsicLiquidGlassSheetState extends State<_IntrinsicLiquidGlassSheet>
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) unawaited(_requestDismiss());
       },
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          Positioned.fill(
-            child: Builder(
-              builder: (scrimCtx) => GestureDetector(
-                behavior: HitTestBehavior.translucent,
-                onTap: () {
-                  // Stage 1: If an on-screen software keyboard is open, tapping outside the sheet
-                  // unfocuses the keyboard first instead of destroying typed input!
-                  if (MediaQuery.viewInsetsOf(scrimCtx).bottom > 16.0) {
-                    FocusManager.instance.primaryFocus?.unfocus();
-                    return;
-                  }
-                  unawaited(_requestDismiss());
-                },
+      child: Focus(
+        autofocus: GrassBagAppleNativeUi.isMacOs,
+        onKeyEvent: (_, event) {
+          if (event is KeyDownEvent) {
+            if (event.logicalKey == LogicalKeyboardKey.escape) {
+              unawaited(_requestDismiss());
+              return KeyEventResult.handled;
+            }
+            if (event.logicalKey == LogicalKeyboardKey.keyW &&
+                HardwareKeyboard.instance.isMetaPressed) {
+              unawaited(_requestDismiss());
+              return KeyEventResult.handled;
+            }
+          }
+          return KeyEventResult.ignored;
+        },
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Positioned.fill(
+              child: Builder(
+                builder: (scrimCtx) => GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onTap: () {
+                    // Stage 1: If an on-screen software keyboard is open, tapping outside the sheet
+                    // unfocuses the keyboard first instead of destroying typed input!
+                    if (MediaQuery.viewInsetsOf(scrimCtx).bottom > 16.0) {
+                      FocusManager.instance.primaryFocus?.unfocus();
+                      return;
+                    }
+                    unawaited(_requestDismiss());
+                  },
+                ),
               ),
             ),
-          ),
-          framed,
-        ],
+            framed,
+          ],
+        ),
       ),
     );
   }
@@ -7558,15 +7594,15 @@ void showVoiceInputSheet(
   String? existingDraftPreview,
 }) {
   final state = ref.read(appProvider);
-  final isAndroid = GrassBagNativeBridge.instance.isAndroidNative;
+  final hasNativeVoice = GrassBagNativeBridge.instance.hasNativeChannel;
   var hasUnsavedVoiceContent = false;
   showGrassBagSheet<void>(
     context,
-    title: isAndroid ? '实时语音听写' : '语音听写输入',
-    subtitle: isAndroid
+    title: hasNativeVoice ? '实时语音听写' : '语音听写输入',
+    subtitle: hasNativeVoice
         ? (state.speechConfigured
-            ? '支持安卓连续流式听写与主机 Whisper 高精转写，可中英混说、边说边改'
-            : '安卓原生连续流式听写，可边说边微调并一键发送')
+            ? '支持系统连续流式听写与主机 Whisper 高精转写，可中英混说、边说边改'
+            : '系统原生连续流式听写，可边说边微调并一键发送')
         : '支持系统语音听写快捷键（Fn Fn / Win+H）或键盘麦克风实时输入',
     onWillDismiss: () async {
       if (!hasUnsavedVoiceContent || !context.mounted) return true;
@@ -7647,10 +7683,10 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
   String _committedSuffix = '';
   String? _errorText;
 
-  bool get _isAndroid => GrassBagNativeBridge.instance.isAndroidNative;
+  bool get _hasNativeVoice => GrassBagNativeBridge.instance.hasNativeChannel;
 
   String get _nativeSpeechLocale => switch (_localeMode) {
-        _VoiceLocaleMode.auto => 'auto',
+        _VoiceLocaleMode.auto => GrassBagNativeBridge.instance.isAndroidNative ? 'auto' : '',
         _VoiceLocaleMode.zh => 'zh-CN',
         _VoiceLocaleMode.en => 'en-US',
       };
@@ -7700,7 +7736,7 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
   void initState() {
     super.initState();
     _ctrl.addListener(_onTextChanged);
-    if (_isAndroid) {
+    if (_hasNativeVoice) {
       _nativeSub = GrassBagNativeBridge.instance.events.listen(_onNativeEvent);
       unawaited(_probeAndAutoStartAndroidVoice());
     }
@@ -7844,7 +7880,7 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
   }
 
   Future<void> _startCapture() async {
-    if (_isRecording || _isTranscribingHost || !_isAndroid) return;
+    if (_isRecording || _isTranscribingHost || !_hasNativeVoice) return;
     setState(() => _errorText = null);
     final granted = await _ensureMicPermission();
     if (!mounted || !granted) return;
@@ -8017,8 +8053,8 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final showEngineToggle = _isAndroid && widget.speechConfigured;
-    final canRecordAndroid = _isAndroid && (_nativeRecognizerAvailable || widget.speechConfigured);
+    final showEngineToggle = _hasNativeVoice && widget.speechConfigured;
+    final canRecordAndroid = _hasNativeVoice && (_nativeRecognizerAvailable || widget.speechConfigured);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -8188,7 +8224,7 @@ class _VoiceInputSheetBodyState extends ConsumerState<_VoiceInputSheetBody> {
           GrassBagStatusBanner(
             tone: widget.speechConfigured ? GrassBagBannerTone.ok : GrassBagBannerTone.info,
             icon: CupertinoIcons.mic_fill,
-            message: _isAndroid
+            message: _hasNativeVoice
                 ? (_errorText ?? '当前设备未检测到原生语音引擎，请使用下方输入框调用输入法麦克风听写。')
                 : '请点按下方输入框，使用系统听写快捷键（macOS 连按两下 Fn / Windows 按 Win+H）或输入法麦克风实时输入。',
           ),
@@ -8727,7 +8763,7 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
         }
         return;
       }
-      if (GrassBagNativeBridge.instance.isAndroidNative) {
+      if (GrassBagNativeBridge.instance.hasNativeChannel) {
         final res = await GrassBagNativeBridge.instance.saveImageBytes(
           bytes: data,
           filename: filename,
@@ -8736,9 +8772,13 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
         if (!mounted) return;
         if (res.ok) {
           _triggerSavedFlash();
-          _showToast('已保存至相册 · ${res.location ?? filename}');
-        } else {
-          _showToast(res.error ?? '保存相册失败', tone: ToastTone.error);
+          _showToast(
+            GrassBagAppleNativeUi.isMacOs
+                ? '已保存图片 · ${res.location ?? filename}'
+                : '已保存至相册 · ${res.location ?? filename}',
+          );
+        } else if (res.error != 'cancelled') {
+          _showToast(res.error ?? '保存失败', tone: ToastTone.error);
         }
         return;
       }
@@ -8772,13 +8812,15 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
       final data = await _resolveActiveBytes();
       if (!mounted) return;
       if (data != null && data.isNotEmpty) {
-        if (GrassBagNativeBridge.instance.isAndroidNative) {
+        if (GrassBagNativeBridge.instance.hasNativeChannel) {
           final ok = await GrassBagNativeBridge.instance.shareFileBytes(
             bytes: data,
             filename: filename,
             mimeType: mime,
           );
-          if (!ok) _showToast('调用系统分享失败', tone: ToastTone.warn);
+          if (!ok && !GrassBagAppleNativeUi.isMacOs) {
+            _showToast('调用系统分享失败', tone: ToastTone.warn);
+          }
           return;
         }
         if (downloadWebBytes(filename, data, mimeType: mime)) {
@@ -9172,7 +9214,12 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                         ),
                       ),
                       Padding(
-                        padding: EdgeInsets.fromLTRB(16, topPad + 10, 16, 18),
+                        padding: EdgeInsets.fromLTRB(
+                          16 + GrassBagAppleNativeUi.macTrafficLightsInset(),
+                          topPad + 10,
+                          16,
+                          18,
+                        ),
                         child: GrassBagMaterializeTransition(
                           animation: _hudCtrl,
                           tier: ambientGlassTier,
@@ -9889,7 +9936,7 @@ class _LightboxPhotoPageState extends State<_LightboxPhotoPage>
                     onTap: () {
                       final u = widget.item.url!;
                       if (!openUrlInNewTab(u) &&
-                          GrassBagNativeBridge.instance.isAndroidNative) {
+                          GrassBagNativeBridge.instance.hasNativeChannel) {
                         GrassBagNativeBridge.instance.openExternalUrl(u);
                       }
                     },

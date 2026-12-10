@@ -12,7 +12,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/moduqishi/grassbag?style=for-the-badge&color=296E96&labelColor=132236&label=Release)](https://github.com/moduqishi/grassbag/releases/latest)
 [![Android Release](https://img.shields.io/github/actions/workflow/status/moduqishi/grassbag/android-release.yml?style=for-the-badge&color=259B69&labelColor=132236&label=APK%20Build)](https://github.com/moduqishi/grassbag/actions/workflows/android-release.yml)
 [![CI](https://img.shields.io/github/actions/workflow/status/moduqishi/grassbag/ci.yml?style=for-the-badge&color=4A7CA8&labelColor=132236&label=CI%20Tests)](https://github.com/moduqishi/grassbag/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/Android-arm64--v8a%20%7C%20Web-2D746D?style=for-the-badge&labelColor=132236)](https://github.com/moduqishi/grassbag/releases)
+[![Platform](https://img.shields.io/badge/Platforms-Android%20%7C%20iOS%20%7C%20iPadOS%20%7C%20macOS%20%7C%20Web-2D746D?style=for-the-badge&labelColor=132236)](https://github.com/moduqishi/grassbag/releases)
 [![Flutter](https://img.shields.io/badge/Flutter-3.41.4-3B8EC2?style=for-the-badge&labelColor=132236)](app/pubspec.yaml)
 [![License](https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge&labelColor=132236)](LICENSE)
 
@@ -65,8 +65,8 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>Liquid Glass 原生液态玻璃</h3>
-      基于 <code>liquid_glass_widgets</code> 深度调校光学折射、高光边缘与微磨砂层次；滚动列表采用零动态读回的纯色与静态缓存策略，兼顾精致通透质感与 <b>120fps 零抽动</b> 对话跟底体验。提供 <b>液态 / 磨砂 / 纯色</b> 三档玻璃质感与 6 套护眼主题色。
+      <h3>双轨制 Liquid Glass（Apple 系统原生 + Android 光学复刻）</h3>
+      Apple 设备（iPhone / iPad / Mac）直接挂载真实 <code>UIKit</code> / <code>AppKit</code> 原生组件（iOS 26 <code>UIGlassEffect</code>、macOS 26 <code>NSGlassEffectView</code>、<code>UISwitch</code>/<code>NSSwitch</code>、<code>UIMenu</code>/<code>NSMenu</code>、<code>UIAlertController</code>/<code>NSAlert</code>）；Android 采用基于 <code>liquid_glass_widgets</code> 深度调校的光学折射复刻组件库，兼顾原生手感与 <b>120fps 零抽动</b> 对话体验。
     </td>
     <td width="50%" valign="top">
       <h3>免 Root 离线 ARM64 容器</h3>
@@ -182,9 +182,10 @@ flowchart LR
 
 | 平台 / 组件 | 交付状态 | 要求与部署说明 |
 | :--- | :--- | :--- |
-| **Android (ARM64)** | **正式主平台** | Android 10+；支持本机 Ubuntu + Node 24 + DSH 容器、硬件 Keystore 凭据加密、加密备份校验恢复、通知直达与无障碍操控 |
+| **Android (ARM64)** | **正式主平台** | Android 10+；采用 Kyant 光学折射复刻 Liquid Glass 组件库，支持本机 Ubuntu + Node 24 + DSH 容器、硬件 Keystore 凭据加密、Shizuku/无线 ADB 与无障碍操控 |
+| **iOS & iPadOS** | **正式支持（Universal）** | iOS / iPadOS 15.0+（适配 iOS 26 `UIGlassEffect`、120Hz ProMotion 与 iPad Split View / Stage Manager 多窗口三栏分屏）；搭载真实 `UIKit` 原生控件、Keychain 凭据保险库、Vision 扫码、PDFKit 渲染、原生语音听写/TTS 与局域网主机发现 |
+| **macOS 桌面端** | **正式支持** | macOS 12.0+（开启 Impeller Metal 渲染与沉浸式红绿灯标题栏，适配 macOS 26 `NSGlassEffectView`）；搭载真实 `AppKit` 原生控件与系统顶栏菜单、Keychain 保险库、本机 Mac `:3081/:3080` DSH 自动发现及本机 POSIX `openpty` 终端 |
 | **Web 客户端** | **预览可用（需同源反代）** | 跨源请求默认仅对回环或 `GB_ALLOWED_ORIGINS` 白名单开放；生产部署请将 Flutter Web 静态资源与 `/gbridge/v1`、`/api/` 置于同一 HTTPS 反向代理域名下；浏览器凭据存放在同源浏览器存储中（请勿在公共设备上勾选记住） |
-| **macOS 桌面端** | **实验预览** | 已补齐沙盒出站网络权限 `com.apple.security.network.client`；尚未内置原生 Keychain 凭据保管，推荐搭配远端 DSH 主机调试使用 |
 | **`dsh-gbridge` 桥插件** | **正式发布** | 需要 **Node.js `>= 22.15.0`**（依赖内置 `node:zlib` Zstd 编解码修复历史坏块） |
 
 ### 2. 运行全套自动化测试
@@ -222,6 +223,12 @@ bash runtime/scripts/build-runtime-bundle.sh --thin
 
 # 构建 ARM64 Release APK（本地无 keystore 时回退 Debug 签名；CI 正式发版强制要求 Release 签名）
 cd app && flutter build apk --release --target-platform android-arm64
+
+# 构建 macOS Release 桌面客户端（需 macOS + Xcode + CocoaPods）
+cd app && flutter build macos --release
+
+# 构建 Universal iOS & iPadOS 客户端包（无签名归档验证）
+cd app && flutter build ios --release --no-codesign
 ```
 
 如需在 GitHub Actions 中启用固定 Release 签名密钥，在仓库 `Settings → Secrets and variables → Actions` 配置以下 4 个 Secrets：

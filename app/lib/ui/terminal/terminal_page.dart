@@ -485,7 +485,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     final wsPath = appState.activeWorkspaceItem?.path.trim() ?? '';
     if (wsPath.startsWith('/')) return wsPath;
     if (appState.activeWorkspace.startsWith('/')) return appState.activeWorkspace;
-    return '/root/workspace';
+    return GrassBagNativeBridge.instance.isAndroidNative ? '/root/workspace' : '~';
   }
 
   String _resolveRemoteCwd(GrassBagAppState appState) {
@@ -679,7 +679,7 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
     } else {
       final notice = host.isLocal
           ? '当前尚未连接到运行中的本机 DSH 主机。'
-          : '远程主机「${host.name}」尚未连接，连接后将自动接入实时远程 PTY（绝不回退到手机本机终端）。';
+          : '远程主机「${host.name}」尚未连接，连接后将自动接入实时远程 PTY。';
       _tabs.add(
         _createTab(
           id: _nextTabId(host.id),
@@ -2623,9 +2623,12 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                                       alwaysShowCursor: true,
                                                       textStyle: TerminalStyle(
                                                         fontSize: _fontSize,
-                                                        fontFamily: kIsWeb ? 'Menlo' : 'monospace',
+                                                        fontFamily: GrassBagAppleNativeUi.isApplePlatform
+                                                            ? 'SF Mono'
+                                                            : (kIsWeb ? 'Menlo' : 'monospace'),
                                                         fontFamilyFallback: const [
                                                           'SF Mono',
+                                                          'Menlo',
                                                           'Monaco',
                                                           'Consolas',
                                                           'Liberation Mono',
@@ -2919,10 +2922,11 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
                                   ),
                                 ),
                               ),
-                              if ((!kIsWeb &&
-                                      (defaultTargetPlatform == TargetPlatform.android ||
-                                          defaultTargetPlatform == TargetPlatform.iOS)) ||
-                                  MediaQuery.sizeOf(context).width < 840)
+                              if (!GrassBagAppleNativeUi.isMacOs &&
+                                  ((!kIsWeb &&
+                                          (defaultTargetPlatform == TargetPlatform.android ||
+                                              defaultTargetPlatform == TargetPlatform.iOS)) ||
+                                      MediaQuery.sizeOf(context).width < 840))
                                 ListenableBuilder(
                                   listenable: tab.terminalController,
                                   builder: (dockCtx, __) {

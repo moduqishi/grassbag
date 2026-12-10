@@ -10,4 +10,11 @@ class AppDelegate: FlutterAppDelegate {
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
     return true
   }
+
+  override func application(_ application: NSApplication, open urls: [URL]) {
+    for url in urls {
+      GrassBagMacBridge.shared.handleIncomingURL(url)
+    }
+    super.application(application, open: urls)
+  }
 }

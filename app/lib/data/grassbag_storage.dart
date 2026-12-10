@@ -313,7 +313,7 @@ class GrassBagStorage {
       await _offlineHistoryLock;
     }
     final native = GrassBagNativeBridge.instance;
-    if (native.isAndroidNative) {
+    if (native.hasNativeChannel) {
       final fileRaw = await native.readCacheJson(_kOfflineHistoryFile);
       if (fileRaw != null && fileRaw.isNotEmpty) {
         try {
@@ -371,7 +371,7 @@ class GrassBagStorage {
       final encoded = await _encodeJsonOffUiIfLarge(snapshotCopy);
       if (myEpoch != _resetEpoch) return;
       final native = GrassBagNativeBridge.instance;
-      if (native.isAndroidNative) {
+      if (native.hasNativeChannel) {
         final ok = await native.writeCacheJson(_kOfflineHistoryFile, encoded);
         if (ok) {
           final p = await _prefs();
@@ -394,7 +394,7 @@ class GrassBagStorage {
       await _startupSnapshotLock;
     }
     final native = GrassBagNativeBridge.instance;
-    if (native.isAndroidNative) {
+    if (native.hasNativeChannel) {
       final raw = await native.readCacheJson(_kStartupSnapshotFile);
       if (raw != null && raw.isNotEmpty) {
         try {
@@ -418,7 +418,7 @@ class GrassBagStorage {
     try {
       final decoded = await _decodeJsonOffUiIfLarge(raw);
       if (decoded is Map<String, dynamic>) {
-        if (native.isAndroidNative) {
+        if (native.hasNativeChannel) {
           final myEpoch = _resetEpoch;
           unawaited(
             _serializeStartupSnapshotWrite(() async {
@@ -451,7 +451,7 @@ class GrassBagStorage {
       final encoded = await _encodeJsonOffUiIfLarge(snapshotCopy);
       if (myEpoch != _resetEpoch) return;
       final native = GrassBagNativeBridge.instance;
-      if (native.isAndroidNative) {
+      if (native.hasNativeChannel) {
         final ok = await native.writeCacheJson(_kStartupSnapshotFile, encoded);
         if (ok) {
           final p = await _prefs();

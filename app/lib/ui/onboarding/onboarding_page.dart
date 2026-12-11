@@ -11,6 +11,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/remote_host_connect_card.dart';
 import '../settings/dsh_settings_sheets.dart';
@@ -336,12 +337,12 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
             child: Column(
               children: [
                 if (GrassBagAppleNativeUi.isMacOs)
-                  const GrassBagMacWindowDragArea(height: 26),
+                  const GbMacTitlebarStrip(height: 28),
                 // Top Floating Glass Header (Back + Morphing 3-Pill Stepper + Skip/Close)
                 Padding(
                   padding: EdgeInsets.fromLTRB(
-                    16 + GrassBagAppleNativeUi.macTrafficLightsInset(),
-                    topPad + 10,
+                    16,
+                    GrassBagAppleNativeUi.isMacOs ? 6.0 : topPad + 10,
                     16,
                     6,
                   ),

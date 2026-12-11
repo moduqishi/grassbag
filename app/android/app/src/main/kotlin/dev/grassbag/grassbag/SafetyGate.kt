@@ -716,6 +716,39 @@ object SafetyGate {
         record(tool, target, allowed, reason)
     }
 
+    /**
+     * Scrubs in-memory session grants, turn mappings, and audit log entries referencing any
+     * destroyed ephemeral/temporary chat session IDs so zero trace survives in phone-control status.
+     */
+    fun scrubSessionTraces(sessionIds: Collection<String>) {
+        val cleanIds = sessionIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (cleanIds.isEmpty()) return
+        synchronized(turnPolicyLock) {
+            for (sid in cleanIds) {
+                activeTurnsBySession.remove(sid)
+                activeSessionIds.remove(sid)
+                sessionTurnGrants.remove(sid)
+                stoppedTurnKeys.remove(sid)
+            }
+            val turnsToRemove = turnToSessionMap.entries
+                .filter { (_, v) -> cleanIds.contains(v) }
+                .map { it.key }
+            for (tid in turnsToRemove) {
+                turnToSessionMap.remove(tid)
+                activeTurnsBySession.remove(tid)
+                sessionTurnGrants.remove(tid)
+                stoppedTurnKeys.remove(tid)
+            }
+        }
+        synchronized(auditLock) {
+            auditLog.removeAll { rec ->
+                cleanIds.any { sid ->
+                    rec.target.contains(sid) || rec.reason.contains(sid)
+                }
+            }
+        }
+    }
+
     private fun record(tool: String, target: String, allowed: Boolean, reason: String) {
         synchronized(auditLock) {
             auditLog.add(AuditRecord(System.currentTimeMillis(), tool, target, allowed, reason))

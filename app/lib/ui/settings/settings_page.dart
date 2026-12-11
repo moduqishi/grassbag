@@ -13,6 +13,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/remote_host_connect_card.dart';
 import '../features/sdui_extensions_page.dart';
@@ -144,15 +145,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   }
 
   bool _isTablet(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
-    if (GrassBagAppleNativeUi.isMacOs) {
-      return size.width >= 700 && size.height >= 440;
-    }
-    if (GrassBagAppleNativeUi.isIpad(context)) {
-      return size.width >= 700 && size.height >= 480;
-    }
-    return (size.width >= 840 && size.height >= 480) ||
-        (size.width >= 680 && size.height >= 640);
+    return GbViewportMetrics.of(context).showSettingsSplitView;
   }
 
   void _selectSection(SettingsSection section) {
@@ -196,7 +189,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
     final state = ref.read(appProvider);
     final t = GrassBagTokens.of(context);
-    final isTab = _isTablet(context);
+    final metrics = GbViewportMetrics.of(context);
+    final isTab = metrics.showSettingsSplitView;
 
     // On Phone, render deep-linked subpages directly on Frame 0 instead of pushing a second
     // route in a post-frame callback (eliminates the jarring root-Settings list flash!).
@@ -244,7 +238,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 children: [
                   // Left Settings Navigation Column — floating scroll-under Liquid Glass header
                   Container(
-                    width: 324,
+                    width: metrics.settingsNavWidth,
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
                         begin: Alignment.topCenter,
@@ -258,7 +252,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                     ),
                     child: GrassBagScrollProgressHost(
                       builder: (context, leftScroll) {
-                        final leftTopPad = MediaQuery.viewPaddingOf(context).top;
+                        final leftMetrics = GbViewportMetrics.of(context);
                         return Stack(
                           children: [
                             Positioned.fill(
@@ -269,7 +263,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                   selected: _selected,
                                   query: query,
                                   searchCtrl: _searchCtrl,
-                                  topInsetPadding: leftTopPad + 74,
+                                  topInsetPadding: leftMetrics.contentTopClearance + 4.0,
                                   scrollProgressListenable: leftScroll,
                                   onQueryChanged: (q) => _queryNotifier.value = q,
                                   onSelect: _selectSection,
@@ -297,8 +291,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   Expanded(
                     child: GrassBagScrollProgressHost(
                       builder: (context, rightScroll) {
-                        final rightTopPad = MediaQuery.viewPaddingOf(context).top;
-                        final rightBotPad = MediaQuery.viewPaddingOf(context).bottom;
+                        final rightMetrics = GbViewportMetrics.of(context);
+                        final rightTopPad = rightMetrics.effectiveTopInset;
+                        final rightBotPad = rightMetrics.bottomSafeInset;
                         return Stack(
                           children: [
                             Positioned.fill(
@@ -312,7 +307,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                   keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                                   padding: EdgeInsets.fromLTRB(
                                     24,
-                                    rightTopPad + 76,
+                                    rightMetrics.contentTopClearance + 6.0,
                                     24,
                                     40 + rightBotPad,
                                   ),
@@ -352,78 +347,102 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 scrollProgressListenable: rightScroll,
                               ),
                             ),
+                            if (rightMetrics.isMacOs)
+                              const Positioned(
+                                top: 0,
+                                left: 0,
+                                right: 0,
+                                child: GbMacTitlebarStrip(height: 28),
+                              ),
                             Positioned(
-                              top: rightTopPad + 12,
+                              top: rightMetrics.headerTopOffset,
                               left: 24,
                               right: 24,
                               child: SizedBox(
                                 height: 44,
                                 child: GrassBagGlassBarLayer(
                                   tier: state.glassTier,
-                                  child: Row(
-                                    children: [
-                                      if (detailHost != null && _selected == SettingsSection.hosts) ...[
-                                        GrassBagGlassCircleButton(
-                                          icon: CupertinoIcons.chevron_back,
-                                          size: 40,
-                                          iconSize: 18,
-                                          tier: state.glassTier,
-                                          useOwnLayer: false,
-                                          onTap: () {
-                                            setState(() {
-                                              _paneDirection = -1;
-                                              _hostDetailId = null;
-                                            });
-                                          },
-                                        ),
-                                        const SizedBox(width: 8),
-                                      ],
-                                      Flexible(
-                                        child: GrassBagGlass(
-                                          tier: state.glassTier,
-                                          useOwnLayer: false,
-                                          borderRadius: 999,
-                                          height: 40,
-                                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Flexible(
-                                                child: GrassBagDirectionalTabSwitcher(
-                                                  direction: _paneDirection,
-                                                  duration: const Duration(milliseconds: 160),
-                                                  alignment: Alignment.centerLeft,
-                                                  child: Text(
-                                                    rightTitle,
-                                                    key: ValueKey('settings-title-$rightTitle'),
-                                                    maxLines: 1,
-                                                    overflow: TextOverflow.ellipsis,
-                                                    style: TextStyle(
-                                                      fontSize: 16,
-                                                      fontWeight: FontWeight.w600,
-                                                      letterSpacing: -0.3,
-                                                      color: t.text,
+                                  child: () {
+                                    final hasBack =
+                                        detailHost != null && _selected == SettingsSection.hosts;
+                                    final hasTrailing =
+                                        _selected == SettingsSection.permissions;
+                                    final sideClearance = (hasBack || hasTrailing) ? 52.0 : 0.0;
+                                    return Stack(
+                                      alignment: Alignment.center,
+                                      children: [
+                                        if (hasBack)
+                                          Align(
+                                            alignment: Alignment.centerLeft,
+                                            child: GrassBagGlassCircleButton(
+                                              icon: CupertinoIcons.chevron_back,
+                                              size: 40,
+                                              iconSize: 18,
+                                              tier: state.glassTier,
+                                              useOwnLayer: false,
+                                              onTap: () {
+                                                setState(() {
+                                                  _paneDirection = -1;
+                                                  _hostDetailId = null;
+                                                });
+                                              },
+                                            ),
+                                          ),
+                                        Padding(
+                                          padding: EdgeInsets.symmetric(horizontal: sideClearance),
+                                          child: Align(
+                                            alignment: Alignment.center,
+                                            child: GrassBagGlass(
+                                              key: const ValueKey('settings-detail-title-pill'),
+                                              tier: state.glassTier,
+                                              useOwnLayer: false,
+                                              borderRadius: 999,
+                                              height: 40,
+                                              padding: const EdgeInsets.symmetric(horizontal: 16),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Flexible(
+                                                    child: GrassBagDirectionalTabSwitcher(
+                                                      direction: _paneDirection,
+                                                      duration: const Duration(milliseconds: 160),
+                                                      alignment: Alignment.center,
+                                                      child: Text(
+                                                        rightTitle,
+                                                        key: ValueKey('settings-title-$rightTitle'),
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow.ellipsis,
+                                                        textAlign: TextAlign.center,
+                                                        style: TextStyle(
+                                                          fontSize: 16,
+                                                          fontWeight: FontWeight.w600,
+                                                          letterSpacing: -0.3,
+                                                          color: t.text,
+                                                        ),
+                                                      ),
                                                     ),
                                                   ),
-                                                ),
+                                                ],
                                               ),
-                                            ],
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                      const Spacer(),
-                                      if (_selected == SettingsSection.permissions)
-                                        GrassBagGlassCircleButton(
-                                          icon: CupertinoIcons.refresh,
-                                          tooltip: '重新检测所有权限',
-                                          tier: state.glassTier,
-                                          useOwnLayer: false,
-                                          onTap: () => unawaited(
-                                            ref.read(appProvider.notifier).refreshPermissionsOnly(),
+                                        if (hasTrailing)
+                                          Align(
+                                            alignment: Alignment.centerRight,
+                                            child: GrassBagGlassCircleButton(
+                                              icon: CupertinoIcons.refresh,
+                                              tooltip: '重新检测所有权限',
+                                              tier: state.glassTier,
+                                              useOwnLayer: false,
+                                              onTap: () => unawaited(
+                                                ref.read(appProvider.notifier).refreshPermissionsOnly(),
+                                              ),
+                                            ),
                                           ),
-                                        ),
-                                    ],
-                                  ),
+                                      ],
+                                    );
+                                  }(),
                                 ),
                               ),
                             ),
@@ -444,10 +463,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
       );
     }
 
-    // Phone Single-Column Settings: scrolled content passes directly beneath the floating
-    // Liquid Glass header pills for live refraction, while GrassBagUnifiedHeader reveals its
-    // compact title smoothly as the large Apple Settings title scrolls up.
-    final topPad = MediaQuery.viewPaddingOf(context).top;
+    // Phone / Compact Single-Column Settings: scrolled content passes directly beneath the
+    // floating Liquid Glass header pills for live refraction, while GrassBagUnifiedHeader reveals
+    // its compact title smoothly as the large Apple Settings title scrolls up.
     return ValueListenableBuilder<String>(
       valueListenable: _queryNotifier,
       builder: (_, activeQuery, __) => PopScope(
@@ -471,7 +489,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       selected: _selected,
                       query: activeQuery,
                       searchCtrl: _searchCtrl,
-                      topInsetPadding: topPad + 68,
+                      topInsetPadding: metrics.contentTopClearance - 2.0,
                       scrollProgressListenable: scrollProgress,
                       onQueryChanged: (q) => _queryNotifier.value = q,
                       onSelect: _selectSection,
@@ -544,8 +562,8 @@ class _PhoneSettingsSubpageState extends ConsumerState<_PhoneSettingsSubpage> {
       ),
     );
     final state = ref.read(appProvider);
-    final topPad = MediaQuery.viewPaddingOf(context).top;
-    final botPad = MediaQuery.viewPaddingOf(context).bottom;
+    final metrics = GbViewportMetrics.of(context);
+    final botPad = metrics.bottomSafeInset;
     final host = _hostDetailId != null
         ? state.hosts.where((h) => h.id == _hostDetailId).firstOrNull
         : null;
@@ -577,7 +595,12 @@ class _PhoneSettingsSubpageState extends ConsumerState<_PhoneSettingsSubpage> {
                       physics: const BouncingScrollPhysics(
                         parent: AlwaysScrollableScrollPhysics(),
                       ),
-                      padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 44 + botPad),
+                      padding: EdgeInsets.fromLTRB(
+                        16,
+                        metrics.contentTopClearance + 6.0,
+                        16,
+                        44 + botPad,
+                      ),
                       child: _SettingsDetailBody(
                         section: widget.section,
                         hostDetailId: _hostDetailId,
@@ -2043,8 +2066,8 @@ class _SettingsDetailBody extends ConsumerWidget {
             if (GrassBagAppleNativeUi.isApplePlatform) ...[
               const SizedBox(height: 16),
               GrassBagGroupedSection(
-                header: 'Apple 原生组件引擎',
-                footer: '开启后在 iPhone、iPad 与 Mac 上优先使用系统原生 UIKit / AppKit 控件、菜单与弹窗；关闭后切换为与 Android 一致的自研 Kyant 液态玻璃复刻组件。',
+                header: 'Apple HIG 视觉与原生弹窗引擎（UI 转接层）',
+                footer: '开启后由 GrassBag 自研 UI 转接层在 Impeller 管线上渲染 Apple HIG 控件，并保留系统菜单栏、右键菜单与原生弹窗；关闭后切换为 Kyant 液态玻璃控件。',
                 children: [
                   GrassBagListTile(
                     leading: GrassBagSquircleIcon(
@@ -2056,8 +2079,8 @@ class _SettingsDetailBody extends ConsumerWidget {
                     title: const Text('使用 Apple 系统原生组件'),
                     subtitle: Text(
                       GrassBagAppleNativeUi.isMacOs
-                          ? 'AppKit 原生开关、滑块、分段器、右键菜单与弹窗'
-                          : 'UIKit 原生开关、滑块、分段器、弹出菜单与系统弹窗',
+                          ? 'UI 转接层 Impeller Apple HIG 控件 + AppKit 菜单与系统弹窗'
+                          : 'UI 转接层 Impeller Apple HIG 控件 + UIKit 弹出菜单与系统弹窗',
                     ),
                     trailing: GrassBagGlassSwitch(
                       value: state.useAppleNativeUi,
@@ -3311,11 +3334,12 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       final appState = ref.read(appProvider);
       final rt = appState.nativeRuntimeStatus;
       final isAndroidLocal = !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative;
-      final dshHasNew = host.dshVersion.isNotEmpty &&
-          host.dshVersion != '检测中' &&
-          host.dshLatest.isNotEmpty &&
-          host.dshLatest != '检测中' &&
-          host.dshVersion != host.dshLatest;
+      final isMacLocal = !kIsWeb && GrassBagNativeBridge.instance.isMacOsNative;
+      final cleanDshVer = ManagedHost.sanitizeDshVersion(host.dshVersion);
+      final cleanDshLatest = ManagedHost.sanitizeDshVersion(host.dshLatest);
+      final dshHasNew = cleanDshVer != null &&
+          cleanDshLatest != null &&
+          cleanDshVer != cleanDshLatest;
       final updateCheck = isCurrent ? appState.updateCheck : null;
       final isConnected = isCurrent && appState.connectionPhase == ConnectionPhase.connected;
       final engineLabel = isAndroidLocal
@@ -3335,11 +3359,15 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
           : (rt.engineError != null && rt.engineError!.isNotEmpty
               ? rt.engineError!
               : (isConnected || rt.engineRunning
-                  ? 'DSH v${host.dshVersion} · ${appState.effectiveDshNamespaces.length} 组配置已同步'
+                  ? '${cleanDshVer != null ? 'DSH v$cleanDshVer' : 'DSH'} · ${appState.effectiveDshNamespaces.length} 组配置已同步'
                   : host.address));
-      final containerDisplay = host.containerVersion.contains('Node') || !isAndroidLocal
-          ? host.containerVersion
-          : '${host.containerVersion} · ${host.containerNode}';
+      final safeContainerRaw = (!isAndroidLocal &&
+              host.containerVersion.trim() == 'Ubuntu 24.04.5 · Node 24.22.3')
+          ? ManagedHost.defaultLocalContainerEnv()
+          : host.containerVersion;
+      final containerDisplay = safeContainerRaw.contains('Node') || !isAndroidLocal
+          ? safeContainerRaw
+          : '$safeContainerRaw · ${host.containerNode}';
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -3401,7 +3429,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                             : (rt.engineRunning
                                 ? '重启'
                                 : (rt.engineState == 'starting' ? '启动中…' : '启动')))
-                        : '重连',
+                        : (isConnected ? '重连' : '扫描连接'),
                     height: 34,
                     padding: const EdgeInsets.symmetric(horizontal: 14),
                     tier: tier,
@@ -3415,6 +3443,24 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                                 : ctrl.restartLocalEngine())
                             : ctrl.probeAndRefreshHost(host.id),
                   );
+                  if (!isAndroidLocal && !isConnected && host.lastErrorCode == 'needs_auth') {
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        GrassBagSecondaryGlassButton(
+                          label: '填写令牌',
+                          height: 34,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          tier: tier,
+                          insideGlass: true,
+                          accentForeground: true,
+                          onTap: () => showRemoteHostAuthSheet(context, ref, host),
+                        ),
+                        const SizedBox(width: 6),
+                        primaryBtn,
+                      ],
+                    );
+                  }
                   if (isAndroidLocal && rt.engineRunning && !isBusy) {
                     return Row(
                       mainAxisSize: MainAxisSize.min,
@@ -3515,11 +3561,15 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                 ),
                 title: Text('DSH 引擎版本', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
                 subtitle: Text(
-                  dshHasNew
-                      ? '当前 v${host.dshVersion} → 可更新至 v${host.dshLatest}'
-                      : (host.helperVersion?.isNotEmpty == true
-                          ? '当前 v${host.dshVersion} · 连接助手 v${host.helperVersion}'
-                          : '当前 v${host.dshVersion}'),
+                  cleanDshVer == null
+                      ? (host.dshVersion == '未启动'
+                          ? '本机 DSH 未运行（启动 DSH Desktop 或 dsh web 后可自动连接）'
+                          : '等待连接后自动识别')
+                      : (dshHasNew
+                          ? '当前 v$cleanDshVer → 可更新至 v$cleanDshLatest'
+                          : (host.helperVersion?.isNotEmpty == true
+                              ? '当前 v$cleanDshVer · 连接助手 v${host.helperVersion}'
+                              : '当前 v$cleanDshVer')),
                 ),
                 trailing: dshHasNew
                     ? GrassBagPrimaryGlassButton(
@@ -3601,24 +3651,32 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       (rt.engineState == 'starting' ||
                           (appState.runtimeProgressPct > 0 && appState.runtimeProgressPct < 100));
                   final isOk = isAndroidLocal ? rt.engineRunning : isConnected;
-                  final isErr =
-                      (isAndroidLocal && rt.engineState == 'error') || host.lastError != null;
+                  final macHostDetected = isMacLocal &&
+                      containerDisplay.startsWith('macOS ') &&
+                      !containerDisplay.contains('检测中');
+                  final isErr = isAndroidLocal
+                      ? (rt.engineState == 'error' || host.lastError != null)
+                      : (!macHostDetected && host.lastError != null);
                   final label = isBusy
                       ? '初始化中'
                       : isOk
                           ? '运行中'
-                          : isErr
-                              ? '异常'
-                              : (isAndroidLocal
-                                  ? (rt.initialized ? '已就绪' : '未部署')
-                                  : '未连接');
+                          : macHostDetected
+                              ? '本机就绪'
+                              : isErr
+                                  ? '异常'
+                                  : (isAndroidLocal
+                                      ? (rt.initialized ? '已就绪' : '未部署')
+                                      : (containerDisplay.contains('检测中') ? '检测中' : '未连接'));
                   final color = isBusy
                       ? t.primary
                       : isOk
                           ? t.ok
-                          : isErr
-                              ? t.err
-                              : t.warn;
+                          : macHostDetected
+                              ? t.primary
+                              : isErr
+                                  ? t.err
+                                  : (containerDisplay.contains('检测中') ? t.text3 : t.warn);
                   return Text(label, style: TextStyle(fontSize: 12, color: color));
                 }(),
               ),

@@ -2,34 +2,37 @@ import 'dart:async';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 
 import '../services/native_bridge.dart';
+import '../ui_adapter/flutter_impeller_backend.dart';
 
-/// Runtime coordinator for GrassBag's dual-track UI architecture:
-/// - **Apple devices (`iOS`, `iPadOS`, `macOS`)**: Real OS-native `UIKit` & `AppKit` controls
-///   (`UISwitch`/`NSSwitch`, `UISlider`/`NSSlider`, `UISegmentedControl`/`NSSegmentedControl`,
-///   `UIMenu`/`NSMenu`, `UIAlertController`/`NSAlert`, and iOS 26 `UIGlassEffect` / macOS 26
-///   `NSGlassEffectView` floating backdrops).
-/// - **Android & Web**: GrassBag's custom replicated Kyant0 / `liquid_glass_widgets` GPU shader
-///   Liquid Glass component suite.
+/// Runtime coordinator for GrassBag's decoupled UI Adapter Layer & Apple OS bridges:
+/// - **UI Adapter Layer (all platforms)**: Pure-Flutter Impeller GPU rendering (`FlutterImpellerUiBackend`)
+///   eliminates broken inline `AppKitView` / `UiKitView` PlatformViews so scrolling, clipping,
+///   sheets, and Liquid Glass surfaces never glitch or squish on macOS, iOS, or iPadOS.
+/// - **Apple OS Non-Embedded Bridges**: Keeps genuine OS-level modals, menus, file pickers,
+///   Keychain, Vision QR, PDFKit, Bonjour/mDNS, `PlatformMenuBar`, and window drag/zoom.
+/// - **Android & Web**: GrassBag's custom Kyant0 / `liquid_glass_widgets` GPU shader Liquid Glass suite.
 abstract final class GrassBagAppleNativeUi {
   /// User-toggleable preference (default `true` on iOS, iPadOS, and macOS).
+  /// When `true` on Apple devices, the UI Adapter renders Apple HIG Impeller controls +
+  /// OS-native menus/alerts; when `false`, it switches to Kyant Liquid Glass controls.
   static final ValueNotifier<bool> enabled = ValueNotifier<bool>(true);
 
-  /// Live fullscreen state of the macOS `NSWindow`, used to collapse the `78pt`
-  /// traffic-light left titlebar inset automatically in Full Screen mode.
+  /// Live fullscreen state of the macOS `NSWindow`, used to collapse the top titlebar
+  /// strip (`28pt`) and traffic-light inset automatically in Full Screen mode.
   static final ValueNotifier<bool> macWindowFullScreen = ValueNotifier<bool>(false);
 
   static bool _macWindowListenersInitialized = false;
 
-  /// Active native `UIGlassEffect` / `NSGlassEffectView` PlatformView count cap
-  /// so persistent top-level bars get authentic OS WindowServer glass without splitting
-  /// the Flutter compositor into dozens of `IOSurface` slices.
+  /// Legacy counter kept at 0 — inline native glass `PlatformView` backdrops are retired
+  /// in favor of Impeller Metal surfaces via the UI Adapter Layer.
   static int activeNativeGlassBackdrops = 0;
-  static const int maxConcurrentNativeGlassBackdrops = 6;
+  static const int maxConcurrentNativeGlassBackdrops = 0;
+
+  /// Architectural invariant: GrassBag NEVER mounts inline `AppKitView` / `UiKitView`
+  /// controls inside scrollable or floating Flutter widget trees.
+  static bool get shouldUseInlinePlatformViews => false;
 
   static bool get isMacOs => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
   static bool get isIosOrIpad => !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
@@ -41,7 +44,7 @@ abstract final class GrassBagAppleNativeUi {
   }
 
   /// Detects headless `flutter test` bindings (`TestWidgetsFlutterBinding`, etc.) so
-  /// all existing widget & geometry tests exercise the deterministic Dart widget tree.
+  /// OS-native modal dialogs/menus stay deterministic in headless widget tests.
   static bool get isTestBinding {
     try {
       final name = WidgetsBinding.instance.runtimeType.toString();
@@ -51,7 +54,8 @@ abstract final class GrassBagAppleNativeUi {
     }
   }
 
-  /// True when live Apple `UIKit` / `AppKit` native components should be rendered.
+  /// True when non-embedded Apple OS modals (`NSMenu`/`UIMenu`, `NSAlert`/`UIAlertController`)
+  /// should be invoked via the platform method channel.
   static bool shouldUseNativeControls([BuildContext? context]) {
     if (!isApplePlatform || isTestBinding || !enabled.value) return false;
     if (context != null) {
@@ -63,10 +67,28 @@ abstract final class GrassBagAppleNativeUi {
     return true;
   }
 
-  /// Width reserved at top-left on macOS for native Close / Minimize / Zoom traffic lights.
+  /// Semantic alias clarifying that live OS bridges are reserved for non-embedded modals/menus.
+  static bool shouldUseNativeModals([BuildContext? context]) =>
+      shouldUseNativeControls(context);
+
+  /// True when the UI Adapter Layer should render pure-Flutter Impeller Apple HIG
+  /// switches, sliders, and segmented controls (safe in both production and widget tests).
+  static bool shouldUseAppleHigControls([BuildContext? context]) {
+    return isApplePlatform && enabled.value;
+  }
+
+  /// Horizontal width occupied by macOS Close / Minimize / Zoom traffic lights.
+  /// Prefer [macTitlebarHeight] (`28pt` dedicated top bar) in headers to keep rows symmetric.
   static double macTrafficLightsInset() {
     if (!isMacOs || macWindowFullScreen.value) return 0.0;
     return 78.0;
+  }
+
+  /// Unified vertical height reserved at the top of macOS windows for the native titlebar
+  /// traffic lights & window drag strip (`28pt` windowed, `0pt` fullscreen).
+  static double macTitlebarHeight() {
+    if (!isMacOs || macWindowFullScreen.value) return 0.0;
+    return 28.0;
   }
 
   static void ensureMacWindowTracking() {
@@ -216,7 +238,7 @@ abstract final class GrassBagAppleNativeUi {
 class GrassBagMacWindowDragArea extends StatelessWidget {
   const GrassBagMacWindowDragArea({
     super.key,
-    this.height = 32.0,
+    this.height = 28.0,
     this.child,
   });
 
@@ -245,8 +267,9 @@ class GrassBagMacWindowDragArea extends StatelessWidget {
   }
 }
 
-/// Real OS-native `UISwitch` (iOS/iPadOS) / `NSSwitch` (macOS) control.
-class GrassBagAppleNativeSwitch extends StatefulWidget {
+/// Backward-compatible wrapper delegating to the UI Adapter Layer's pure-Flutter Impeller
+/// [GbAppleHigSwitch] (ZERO inline `AppKitView` / `UiKitView` PlatformViews).
+class GrassBagAppleNativeSwitch extends StatelessWidget {
   const GrassBagAppleNativeSwitch({
     super.key,
     required this.value,
@@ -263,92 +286,24 @@ class GrassBagAppleNativeSwitch extends StatefulWidget {
   final Widget? fallback;
 
   @override
-  State<GrassBagAppleNativeSwitch> createState() => _GrassBagAppleNativeSwitchState();
-}
-
-class _GrassBagAppleNativeSwitchState extends State<GrassBagAppleNativeSwitch> {
-  MethodChannel? _channel;
-  bool _ready = false;
-
-  Map<String, dynamic> _params() => <String, dynamic>{
-        'value': widget.value,
-        'enabled': widget.onChanged != null,
-        'isDark': widget.isDark,
-        if (widget.activeColor != null) 'activeArgb': widget.activeColor!.toARGB32(),
-      };
-
-  @override
-  void didUpdateWidget(covariant GrassBagAppleNativeSwitch oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.value != widget.value ||
-        (oldWidget.onChanged == null) != (widget.onChanged == null) ||
-        oldWidget.isDark != widget.isDark ||
-        oldWidget.activeColor != widget.activeColor) {
-      _channel?.invokeMethod<void>('update', _params());
-    }
-  }
-
-  void _onCreated(int viewId) {
-    final ch = MethodChannel('dev.grassbag/native_switch_$viewId');
-    ch.setMethodCallHandler((call) async {
-      if (call.method == 'changed' && mounted) {
-        final map = call.arguments;
-        if (map is Map && map['value'] is bool) {
-          widget.onChanged?.call(map['value'] as bool);
-        }
-      }
-    });
-    _channel = ch;
-    if (mounted && !_ready) {
-      setState(() => _ready = true);
-    }
-  }
-
-  @override
-  void dispose() {
-    _channel?.setMethodCallHandler(null);
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final isMac = GrassBagAppleNativeUi.isMacOs;
-    final width = isMac ? 46.0 : 56.0;
-    final height = isMac ? 26.0 : 32.0;
-    final creationParams = _params();
-
-    final Widget platformView = isMac
-        ? AppKitView(
-            viewType: 'dev.grassbag/native_switch',
-            creationParams: creationParams,
-            creationParamsCodec: const StandardMessageCodec(),
-            onPlatformViewCreated: _onCreated,
-          )
-        : UiKitView(
-            viewType: 'dev.grassbag/native_switch',
-            creationParams: creationParams,
-            creationParamsCodec: const StandardMessageCodec(),
-            gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
-            onPlatformViewCreated: _onCreated,
-          );
-
-    return SizedBox(
-      width: width,
-      height: height,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (!_ready && widget.fallback != null)
-            IgnorePointer(child: Center(child: widget.fallback)),
-          platformView,
-        ],
-      ),
+    final resolvedActive = activeColor ??
+        (isDark ? const Color(0xFF30D158) : const Color(0xFF34C759));
+    final resolvedInactive =
+        isDark ? const Color(0x4DEBEBF5) : const Color(0x363C3C43);
+    return GbAppleHigSwitch(
+      value: value,
+      onChanged: onChanged,
+      activeColor: resolvedActive,
+      inactiveColor: resolvedInactive,
+      compactDesktop: GrassBagAppleNativeUi.isMacOs,
     );
   }
 }
 
-/// Real OS-native `UISlider` (iOS/iPadOS) / `NSSlider` (macOS) control.
-class GrassBagAppleNativeSlider extends StatefulWidget {
+/// Backward-compatible wrapper delegating to the UI Adapter Layer's pure-Flutter Impeller
+/// [GbAppleHigSlider] (ZERO inline `AppKitView` / `UiKitView` PlatformViews).
+class GrassBagAppleNativeSlider extends StatelessWidget {
   const GrassBagAppleNativeSlider({
     super.key,
     required this.value,
@@ -373,99 +328,28 @@ class GrassBagAppleNativeSlider extends StatefulWidget {
   final Widget? fallback;
 
   @override
-  State<GrassBagAppleNativeSlider> createState() => _GrassBagAppleNativeSliderState();
-}
-
-class _GrassBagAppleNativeSliderState extends State<GrassBagAppleNativeSlider> {
-  MethodChannel? _channel;
-  bool _ready = false;
-
-  Map<String, dynamic> _params() => <String, dynamic>{
-        'value': widget.value,
-        'min': widget.min,
-        'max': widget.max,
-        if (widget.divisions != null) 'divisions': widget.divisions,
-        'enabled': widget.onChanged != null,
-        'isDark': widget.isDark,
-        if (widget.activeColor != null) 'activeArgb': widget.activeColor!.toARGB32(),
-      };
-
-  @override
-  void didUpdateWidget(covariant GrassBagAppleNativeSlider oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if ((oldWidget.value - widget.value).abs() > 0.0001 ||
-        oldWidget.min != widget.min ||
-        oldWidget.max != widget.max ||
-        oldWidget.divisions != widget.divisions ||
-        (oldWidget.onChanged == null) != (widget.onChanged == null) ||
-        oldWidget.isDark != widget.isDark ||
-        oldWidget.activeColor != widget.activeColor) {
-      _channel?.invokeMethod<void>('update', _params());
-    }
-  }
-
-  void _onCreated(int viewId) {
-    final ch = MethodChannel('dev.grassbag/native_slider_$viewId');
-    ch.setMethodCallHandler((call) async {
-      if (!mounted) return;
-      final map = call.arguments;
-      final numVal = map is Map ? map['value'] : null;
-      if (numVal is! num) return;
-      if (call.method == 'changed') {
-        widget.onChanged?.call(numVal.toDouble());
-      } else if (call.method == 'changeEnd') {
-        widget.onChangeEnd?.call(numVal.toDouble());
-      }
-    });
-    _channel = ch;
-    if (mounted && !_ready) {
-      setState(() => _ready = true);
-    }
-  }
-
-  @override
-  void dispose() {
-    _channel?.setMethodCallHandler(null);
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final isMac = GrassBagAppleNativeUi.isMacOs;
-    final creationParams = _params();
-    final Widget platformView = isMac
-        ? AppKitView(
-            viewType: 'dev.grassbag/native_slider',
-            creationParams: creationParams,
-            creationParamsCodec: const StandardMessageCodec(),
-            onPlatformViewCreated: _onCreated,
-          )
-        : UiKitView(
-            viewType: 'dev.grassbag/native_slider',
-            creationParams: creationParams,
-            creationParamsCodec: const StandardMessageCodec(),
-            gestureRecognizers: <Factory<OneSequenceGestureRecognizer>>{
-              Factory<HorizontalDragGestureRecognizer>(HorizontalDragGestureRecognizer.new),
-            },
-            onPlatformViewCreated: _onCreated,
-          );
-
-    return SizedBox(
-      height: isMac ? 32.0 : 40.0,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (!_ready && widget.fallback != null)
-            IgnorePointer(child: widget.fallback),
-          platformView,
-        ],
-      ),
+    final resolvedActive = activeColor ??
+        (isDark ? const Color(0xFF38BDF8) : const Color(0xFF0A84FF));
+    final resolvedInactive =
+        isDark ? const Color(0x38FFFFFF) : const Color(0x200F172A);
+    return GbAppleHigSlider(
+      value: value,
+      min: min,
+      max: max,
+      divisions: divisions,
+      activeColor: resolvedActive,
+      inactiveColor: resolvedInactive,
+      onChanged: onChanged,
+      onChangeEnd: onChangeEnd,
+      compactDesktop: GrassBagAppleNativeUi.isMacOs,
     );
   }
 }
 
-/// Real OS-native `UISegmentedControl` (iOS/iPadOS) / `NSSegmentedControl` (macOS).
-class GrassBagAppleNativeSegmentedControl extends StatefulWidget {
+/// Backward-compatible wrapper delegating to the UI Adapter Layer's pure-Flutter Impeller
+/// [GbAppleHigSegmentedControl] (ZERO inline `AppKitView` / `UiKitView` PlatformViews).
+class GrassBagAppleNativeSegmentedControl extends StatelessWidget {
   const GrassBagAppleNativeSegmentedControl({
     super.key,
     required this.labels,
@@ -484,94 +368,20 @@ class GrassBagAppleNativeSegmentedControl extends StatefulWidget {
   final Widget? fallback;
 
   @override
-  State<GrassBagAppleNativeSegmentedControl> createState() =>
-      _GrassBagAppleNativeSegmentedControlState();
-}
-
-class _GrassBagAppleNativeSegmentedControlState
-    extends State<GrassBagAppleNativeSegmentedControl> {
-  MethodChannel? _channel;
-  bool _ready = false;
-
-  Map<String, dynamic> _params() => <String, dynamic>{
-        'labels': widget.labels,
-        'selectedIndex': widget.selectedIndex,
-        'isDark': widget.isDark,
-        'height': widget.height,
-      };
-
-  @override
-  void didUpdateWidget(covariant GrassBagAppleNativeSegmentedControl oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!listEquals(oldWidget.labels, widget.labels) ||
-        oldWidget.selectedIndex != widget.selectedIndex ||
-        oldWidget.isDark != widget.isDark) {
-      _channel?.invokeMethod<void>('update', _params());
-    }
-  }
-
-  void _onCreated(int viewId) {
-    final ch = MethodChannel('dev.grassbag/native_segmented_$viewId');
-    ch.setMethodCallHandler((call) async {
-      if (call.method == 'selected' && mounted) {
-        final map = call.arguments;
-        final idx = map is Map ? map['index'] : null;
-        if (idx is num) {
-          widget.onSelected(idx.toInt());
-        }
-      }
-    });
-    _channel = ch;
-    if (mounted && !_ready) {
-      setState(() => _ready = true);
-    }
-  }
-
-  @override
-  void dispose() {
-    _channel?.setMethodCallHandler(null);
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final isMac = GrassBagAppleNativeUi.isMacOs;
-    final creationParams = _params();
-    final Widget platformView = isMac
-        ? AppKitView(
-            viewType: 'dev.grassbag/native_segmented',
-            creationParams: creationParams,
-            creationParamsCodec: const StandardMessageCodec(),
-            onPlatformViewCreated: _onCreated,
-          )
-        : UiKitView(
-            viewType: 'dev.grassbag/native_segmented',
-            creationParams: creationParams,
-            creationParamsCodec: const StandardMessageCodec(),
-            gestureRecognizers: <Factory<OneSequenceGestureRecognizer>>{
-              Factory<HorizontalDragGestureRecognizer>(HorizontalDragGestureRecognizer.new),
-              Factory<TapGestureRecognizer>(TapGestureRecognizer.new),
-            },
-            onPlatformViewCreated: _onCreated,
-          );
-
-    return SizedBox(
-      height: isMac ? widget.height.clamp(28.0, 36.0) : widget.height.clamp(32.0, 42.0),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (!_ready && widget.fallback != null)
-            IgnorePointer(child: widget.fallback),
-          platformView,
-        ],
-      ),
+    return GbAppleHigSegmentedControl(
+      labels: labels,
+      selectedIndex: selectedIndex,
+      onSelected: onSelected,
+      height: height,
+      compactDesktop: GrassBagAppleNativeUi.isMacOs,
     );
   }
 }
 
-/// Real OS-native `UIGlassEffect` (iOS/iPadOS 26+) / `NSGlassEffectView` (macOS 26+)
-/// backdrop surface for persistent top-level floating chrome bars.
-class GrassBagAppleNativeGlassBackdrop extends StatefulWidget {
+/// Retired inline PlatformView glass wrapper — passes child through cleanly so Impeller
+/// Metal glass layers remain unfragmented across iOS, iPadOS, and macOS.
+class GrassBagAppleNativeGlassBackdrop extends StatelessWidget {
   const GrassBagAppleNativeGlassBackdrop({
     super.key,
     required this.borderRadius,
@@ -592,92 +402,7 @@ class GrassBagAppleNativeGlassBackdrop extends StatefulWidget {
   final EdgeInsetsGeometry? padding;
 
   @override
-  State<GrassBagAppleNativeGlassBackdrop> createState() =>
-      _GrassBagAppleNativeGlassBackdropState();
-}
-
-class _GrassBagAppleNativeGlassBackdropState
-    extends State<GrassBagAppleNativeGlassBackdrop> {
-  MethodChannel? _channel;
-  bool _acquiredSlot = false;
-
-  @override
-  void initState() {
-    super.initState();
-    if (GrassBagAppleNativeUi.activeNativeGlassBackdrops <
-        GrassBagAppleNativeUi.maxConcurrentNativeGlassBackdrops) {
-      GrassBagAppleNativeUi.activeNativeGlassBackdrops++;
-      _acquiredSlot = true;
-    }
-  }
-
-  Map<String, dynamic> _params() => <String, dynamic>{
-        'borderRadius': widget.borderRadius,
-        'elevated': widget.elevated,
-        'isDark': widget.isDark,
-        'interactive': widget.interactive,
-        if (widget.tintColor != null) 'tintArgb': widget.tintColor!.toARGB32(),
-      };
-
-  @override
-  void didUpdateWidget(covariant GrassBagAppleNativeGlassBackdrop oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!_acquiredSlot) return;
-    if (oldWidget.borderRadius != widget.borderRadius ||
-        oldWidget.elevated != widget.elevated ||
-        oldWidget.isDark != widget.isDark ||
-        oldWidget.interactive != widget.interactive ||
-        oldWidget.tintColor != widget.tintColor) {
-      _channel?.invokeMethod<void>('update', _params());
-    }
-  }
-
-  void _onCreated(int viewId) {
-    _channel = MethodChannel('dev.grassbag/native_glass_$viewId');
-  }
-
-  @override
-  void dispose() {
-    if (_acquiredSlot) {
-      GrassBagAppleNativeUi.activeNativeGlassBackdrops =
-          (GrassBagAppleNativeUi.activeNativeGlassBackdrops - 1).clamp(0, 999);
-      _acquiredSlot = false;
-    }
-    _channel = null;
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    if (!_acquiredSlot) return widget.child;
-    final isMac = GrassBagAppleNativeUi.isMacOs;
-    final creationParams = _params();
-    final Widget backdrop = isMac
-        ? AppKitView(
-            viewType: 'dev.grassbag/native_glass',
-            hitTestBehavior: PlatformViewHitTestBehavior.transparent,
-            creationParams: creationParams,
-            creationParamsCodec: const StandardMessageCodec(),
-            onPlatformViewCreated: _onCreated,
-          )
-        : UiKitView(
-            viewType: 'dev.grassbag/native_glass',
-            hitTestBehavior: PlatformViewHitTestBehavior.transparent,
-            creationParams: creationParams,
-            creationParamsCodec: const StandardMessageCodec(),
-            onPlatformViewCreated: _onCreated,
-          );
-
-    final Widget content = widget.padding != null
-        ? Padding(padding: widget.padding!, child: widget.child)
-        : widget.child;
-
-    return Stack(
-      fit: StackFit.passthrough,
-      children: [
-        Positioned.fill(child: IgnorePointer(child: backdrop)),
-        content,
-      ],
-    );
+    return padding != null ? Padding(padding: padding!, child: child) : child;
   }
 }

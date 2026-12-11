@@ -13,6 +13,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import 'qr_temp_file_stub.dart' if (dart.library.io) 'qr_temp_file_io.dart';
 
 /// Full-screen Liquid Glass QR code scanner for instant 1-scan GrassBag pairing with
@@ -480,12 +481,12 @@ class _QrPairScannerPageState extends ConsumerState<QrPairScannerPage>
                       top: 0,
                       left: 0,
                       right: 0,
-                      child: GrassBagMacWindowDragArea(height: 30),
+                      child: GbMacTitlebarStrip(height: 28),
                     ),
                   // Top floating Liquid Glass bar (harmonized dark translucent glass across all 3 HUD pills)
                   Positioned(
-                    top: pad.top + 12,
-                    left: 16 + GrassBagAppleNativeUi.macTrafficLightsInset(),
+                    top: GbViewportMetrics.of(context).headerTopOffset,
+                    left: 16,
                     right: 16,
                     child: Row(
                       children: [

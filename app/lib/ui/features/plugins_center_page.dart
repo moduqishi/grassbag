@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import '../web/official_web_page.dart';
 import 'plugin_detail_page.dart';
@@ -217,8 +218,9 @@ class _PluginsCenterPageState extends ConsumerState<PluginsCenterPage> {
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
-    final topPad = MediaQuery.viewPaddingOf(context).top;
-    final botPad = MediaQuery.viewPaddingOf(context).bottom;
+    final metrics = GbViewportMetrics.of(context);
+    final topPad = metrics.effectiveTopInset;
+    final botPad = metrics.bottomSafeInset;
     final isWide = MediaQuery.sizeOf(context).width >= 760;
 
     final visiblePlugins = state.plugins.where((p) => !p.isHiddenCore).toList(growable: false);

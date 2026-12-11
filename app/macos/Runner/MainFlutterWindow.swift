@@ -9,7 +9,7 @@ class MainFlutterWindow: NSWindow {
     self.titlebarAppearsTransparent = true
     self.titleVisibility = .hidden
     self.isMovableByWindowBackground = false
-    self.minSize = NSSize(width: 520, height: 580)
+    self.minSize = NSSize(width: 600, height: 560)
     self.title = "GrassBag"
 
     let isDarkSystem = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua

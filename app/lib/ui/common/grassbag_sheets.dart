@@ -16,6 +16,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../features/presets_manager_page.dart';
 import '../web/deepseek_signin_page.dart';
 import '../web/remote_web_login_page.dart';
@@ -2136,13 +2137,14 @@ class _SheetKeyboardFrameState extends State<_SheetKeyboardFrame>
     final collapsedMaxH = math.min(hintedCapH, rawAvailableH).clamp(88.0, hintedCapH);
     final expandedMaxH = math.min(expandedCapH, rawAvailableH).clamp(88.0, expandedCapH);
     final isFoldableOrMediumTablet = !widget.isDesktopDialog && widget.size.width >= 600.0;
+    final maxSafeDialogW = math.max(300.0, widget.size.width - 32.0);
     final baseMaxW = widget.isDesktopDialog
-        ? (widget.wideLayout ? 860.0 : 500.0)
+        ? math.min(maxSafeDialogW, widget.wideLayout ? 860.0 : 520.0)
         : (isFoldableOrMediumTablet
             ? math.min(widget.size.width - 48.0, widget.wideLayout ? 720.0 : 560.0)
             : (widget.wideLayout ? 680.0 : 448.0));
     final expandedMaxW = widget.isDesktopDialog
-        ? (widget.wideLayout ? 1080.0 : 640.0)
+        ? math.min(maxSafeDialogW, widget.wideLayout ? 1080.0 : 660.0)
         : (isFoldableOrMediumTablet
             ? math.min(widget.size.width - 32.0, widget.wideLayout ? 780.0 : 640.0)
             : (widget.wideLayout ? 680.0 : 448.0));
@@ -2271,6 +2273,12 @@ void showWorkspaceSheet(
   GlassMorphAnchor? morphFrom,
   bool forSidebarFilter = false,
 }) {
+  if (!forSidebarFilter && ref.read(appProvider).isTemporaryChat) {
+    ref
+        .read(appProvider.notifier)
+        .showToast('临时聊天使用独立无痕沙箱，不支持切换工作区', tone: ToastTone.info);
+    return;
+  }
   showGrassBagSheet(
     context,
     title: forSidebarFilter ? '按工作区筛选对话' : '选择工作区',
@@ -2320,6 +2328,7 @@ class _WorkspacePickerSheetBodyState extends ConsumerState<_WorkspacePickerSheet
           sessions: s.sessions,
           sidebarWorkspaceFilter: s.sidebarWorkspaceFilter,
           activeWorkspace: s.activeWorkspace,
+          isTemporaryChat: s.isTemporaryChat,
           connectionPhase: s.connectionPhase,
           activeHost: s.activeHost,
           activeHostNeedsAuth: s.activeHost.needsAuth,
@@ -2619,7 +2628,9 @@ class _WorkspacePickerSheetBodyState extends ConsumerState<_WorkspacePickerSheet
                       ],
                     ),
         ),
-        if (ungroupedWithCwd > 0 && state.connectionPhase == ConnectionPhase.connected) ...[
+        if (!state.isTemporaryChat &&
+            ungroupedWithCwd > 0 &&
+            state.connectionPhase == ConnectionPhase.connected) ...[
           const SizedBox(height: 10),
           GrassBagSecondaryGlassButton(
             label: '将 $ungroupedWithCwd 条对话按文件夹归组为工作区',
@@ -2632,30 +2643,32 @@ class _WorkspacePickerSheetBodyState extends ConsumerState<_WorkspacePickerSheet
             },
           ),
         ],
-        const SizedBox(height: 10),
-        Builder(
-          builder: (_) {
-            final blockedByAuth = state.activeHostNeedsAuth;
-            return GrassBagSecondaryGlassButton(
-              label: blockedByAuth ? '请先完成主机授权后再浏览目录' : '浏览与挂载新工作区目录',
-              icon: CupertinoIcons.plus_circle,
-              tier: state.glassTier,
-              insideGlass: true,
-              accentForeground: !blockedByAuth,
-              enabled: !blockedByAuth,
-              onTap: blockedByAuth
-                  ? null
-                  : () {
-                      final hostCtx = widget.hostContext;
-                      Navigator.of(context).pop();
-                      // Defer chained sheet opening until the outgoing barrier fades cleanly.
-                      Future<void>.delayed(const Duration(milliseconds: 180), () {
-                        if (hostCtx.mounted) showWorkspaceDirectoryBrowserSheet(hostCtx);
-                      });
-                    },
-            );
-          },
-        ),
+        if (!state.isTemporaryChat) ...[
+          const SizedBox(height: 10),
+          Builder(
+            builder: (_) {
+              final blockedByAuth = state.activeHostNeedsAuth;
+              return GrassBagSecondaryGlassButton(
+                label: blockedByAuth ? '请先完成主机授权后再浏览目录' : '浏览与挂载新工作区目录',
+                icon: CupertinoIcons.plus_circle,
+                tier: state.glassTier,
+                insideGlass: true,
+                accentForeground: !blockedByAuth,
+                enabled: !blockedByAuth,
+                onTap: blockedByAuth
+                    ? null
+                    : () {
+                        final hostCtx = widget.hostContext;
+                        Navigator.of(context).pop();
+                        // Defer chained sheet opening until the outgoing barrier fades cleanly.
+                        Future<void>.delayed(const Duration(milliseconds: 180), () {
+                          if (hostCtx.mounted) showWorkspaceDirectoryBrowserSheet(hostCtx);
+                        });
+                      },
+              );
+            },
+          ),
+        ],
       ],
     );
   }
@@ -8919,7 +8932,6 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
   @override
   Widget build(BuildContext context) {
     final pad = MediaQuery.paddingOf(context);
-    final topPad = pad.top;
     final bottomPad = pad.bottom;
     final isWide = MediaQuery.sizeOf(context).width >= 760;
     final reduceMotion = GrassBagMotion.reduceMotion(context);
@@ -9213,10 +9225,17 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                           ),
                         ),
                       ),
+                      if (GrassBagAppleNativeUi.isMacOs)
+                        const Positioned(
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          child: GbMacTitlebarStrip(height: 28),
+                        ),
                       Padding(
                         padding: EdgeInsets.fromLTRB(
-                          16 + GrassBagAppleNativeUi.macTrafficLightsInset(),
-                          topPad + 10,
+                          16,
+                          GbViewportMetrics.of(context).headerTopOffset,
                           16,
                           18,
                         ),

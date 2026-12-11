@@ -23,6 +23,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../chat/chat_empty_state.dart';
 import '../chat/composer_bar.dart';
 import '../chat/turn_process_widget.dart';
@@ -406,14 +407,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   bool _isTablet(BuildContext context) {
-    final size = MediaQuery.sizeOf(context);
-    if (GrassBagAppleNativeUi.isMacOs) {
-      return size.width >= 680 && size.height >= 420;
-    }
-    // Support standard tablets (`>= 840 x 480dp`) AND unfolded book-style foldables (`>= 680 x 640dp`)
-    // while keeping landscape phones & 800x600 phone viewports in single-column phone layout!
-    return (size.width >= 840 && size.height >= 480) ||
-        (size.width >= 680 && size.height >= 640);
+    return GbViewportMetrics.of(context).showDockedSidebar;
   }
 
   void _onComposerFocusChanged() {
@@ -1970,18 +1964,22 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final wsName = appState.activeWorkspaceDisplayName;
     final activeWsId = appState.activeWorkspace;
 
-    final otherWorkspaces = appState.workspaces
-        .where((w) =>
-            w.id != activeWsId &&
-            w.name != activeWsId &&
-            w.path != activeWsId &&
-            w.name.trim().isNotEmpty)
-        .take(3)
-        .toList(growable: false);
+    final otherWorkspaces = appState.isTemporaryChat
+        ? const <WorkspaceItem>[]
+        : appState.workspaces
+            .where((w) =>
+                w.id != activeWsId &&
+                w.name != activeWsId &&
+                w.path != activeWsId &&
+                w.name.trim().isNotEmpty)
+            .take(3)
+            .toList(growable: false);
 
     return GrassBagLongPressMenuSpec(
       headerTitle: '新建对话',
-      headerSubtitle: wsName.isNotEmpty ? '当前工作区 · $wsName' : null,
+      headerSubtitle: appState.isTemporaryChat
+          ? '当前处于临时聊天（无痕沙箱）'
+          : (wsName.isNotEmpty ? '当前工作区 · $wsName' : null),
       menuWidth: 244.0,
       preferAbove: false,
       items: [
@@ -2562,15 +2560,16 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     );
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
-    final isTab = _isTablet(context);
+    final metrics = GbViewportMetrics.of(context);
+    final isTab = metrics.showDockedSidebar;
     // CRITICAL 120FPS OPTIMIZATION: Never subscribe GrassBagShell to viewInsets OR paddingOf!
     // `viewPaddingOf` stays constant while the soft keyboard animates, preventing full-screen
     // rebuilds AND eliminating the 14-32px downward dip on gesture-nav phones!
-    final screenSize = MediaQuery.sizeOf(context);
+    final screenSize = metrics.size;
     final screenH = screenSize.height;
-    final viewPad = MediaQuery.viewPaddingOf(context);
-    final isIpad = GrassBagAppleNativeUi.isIpad(context);
-    final topPad = isIpad ? math.max(viewPad.top, 12.0) : viewPad.top;
+    final viewPad = metrics.viewPadding;
+    final topPad = metrics.effectiveTopInset;
+    final headerTop = metrics.headerTopOffset;
     final botPad = viewPad.bottom;
     final leftSafePad = viewPad.left;
     final rightSafePad = viewPad.right;
@@ -2579,8 +2578,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     // On tablet & macOS with left sidebar expanded: hide center title pill ONLY on empty New Chat;
     // on active conversations, show the clean floating conversation title pill so desktop
     // chats stay clearly anchored like Claude Desktop & Cursor!
-    // 980pt accommodates 10.9"/11" iPad Air/Pro landscape (1024-1194pt) with simultaneous 3 columns!
-    final canDualPane = screenSize.width >= 980;
+    // Dual-pane (Sidebar + Chat + Workbench) requires `>= 1140pt` via `GbViewportMetrics` so the
+    // center chat stage and composer NEVER squish into a narrow strip!
+    final canDualPane = metrics.canShowDualPanes;
+    final effectiveSidebarWidth = metrics.resolveSidebarWidth(shellSlice.tabletSidebarWidth);
+    final effectiveWorkbenchWidth = metrics.resolveWorkbenchWidth(
+      shellSlice.tabletWorkbenchWidth,
+      sidebarOpen: shellSlice.tabletSidebarOpen,
+    );
     final effectiveTabWorkbenchOpen =
         shellSlice.tabletWorkbenchOpen && (canDualPane || !shellSlice.tabletSidebarOpen);
     if (isTab && !canDualPane && shellSlice.tabletSidebarOpen && shellSlice.tabletWorkbenchOpen) {
@@ -2652,7 +2657,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         !showRemoteBasicBanner &&
         !showLocalAndroidBanner &&
         !showLocalDesktopErrorBanner;
-    final baseListTopPad = topPad + 84.0;
+    final baseListTopPad = headerTop + 72.0;
     final currentBannerH = _topBannerStackHeight.value;
     _lastListTopPad = baseListTopPad + (currentBannerH > 0.5 ? currentBannerH + 12.0 : 0.0);
 
@@ -2888,7 +2893,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                       top: 0,
                       left: 0,
                       right: 0,
-                      child: GrassBagMacWindowDragArea(height: 30),
+                      child: GbMacTitlebarStrip(height: 28),
                     ),
                   // Symmetrical Floating Liquid Glass Top Chrome
                   // Batched into ONE AdaptiveLiquidGlassLayer (useOwnLayer: false -> 1 GPU pass!)
@@ -2896,14 +2901,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                   ValueListenableBuilder<bool>(
                     valueListenable: GrassBagAppleNativeUi.macWindowFullScreen,
                     builder: (_, isMacFull, __) {
-                      final macTrafficOffset = (GrassBagAppleNativeUi.isMacOs &&
-                              !isMacFull &&
-                              (!isTab || !shellSlice.tabletSidebarOpen))
-                          ? 76.0
-                          : 0.0;
+                      final barMetrics = GbViewportMetrics.of(
+                        context,
+                        isMacFullScreenOverride: isMacFull,
+                      );
                       return Positioned(
-                    top: topPad + 12,
-                    left: 12 + leftSafePad + macTrafficOffset,
+                    top: barMetrics.headerTopOffset,
+                    left: 12 + leftSafePad,
                     right: 12 + rightSafePad,
                     child: SizedBox(
                       height: 44,
@@ -3360,7 +3364,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 // across any font scale and feeds exact real pixel height to the top feather
                 // scrim, chat ListView top padding, and composer max-height clearance!
                 Positioned(
-                  top: topPad + 64,
+                  top: headerTop + 52.0,
                   left: 12 + leftSafePad,
                   right: 12 + rightSafePad,
                   child: _ReportedHeightBox(
@@ -4213,7 +4217,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
                 // Subtle right-edge Turn Scrubber rail for fast navigation across long (>=6 turns) conversations!
                 Positioned(
-                  right: (GrassBagAppleNativeUi.isMacOs || isIpad) ? 8 : 0,
+                  right: (GrassBagAppleNativeUi.isMacOs || metrics.isIpad) ? 8 : 0,
                   top: topPad + 124,
                   bottom: baseComposerBottom + 96,
                   child: _ChatTurnScrubberRail(
@@ -4282,18 +4286,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               // Smoothly animated docked Tablet/Desktop Left Sidebar (isolated in RepaintBoundary!)
               _AnimatedTabletPane(
                 open: shellSlice.tabletSidebarOpen,
-                width: shellSlice.tabletSidebarWidth.clamp(
-                  240.0,
-                  canDualPane ? 340.0 : 300.0,
-                ),
+                width: effectiveSidebarWidth,
                 alignment: Alignment.centerRight,
                 child: RepaintBoundary(
                   child: SessionsSidebar(
                     isTabletDocked: true,
-                    dockedWidth: shellSlice.tabletSidebarWidth.clamp(
-                      240.0,
-                      canDualPane ? 340.0 : 300.0,
-                    ),
+                    dockedWidth: effectiveSidebarWidth,
                     backHandlerNotifier: _drawerBackHandler,
                     onOpenTerminal: _openTerminal,
                     onOpenFeatures: _openAllFeatures,
@@ -4358,19 +4356,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               _AnimatedTabletPane(
                 open: effectiveTabWorkbenchOpen,
                 snapClose: false,
-                width: shellSlice.tabletWorkbenchWidth.clamp(
-                  280.0,
-                  (screenSize.width * 0.46).clamp(280.0, 520.0),
-                ),
+                width: effectiveWorkbenchWidth,
                 alignment: Alignment.centerLeft,
                 keepAlive: true,
                 child: RepaintBoundary(
                   child: SessionDetailContent(
                     isTabletPane: true,
-                    paneWidth: shellSlice.tabletWorkbenchWidth.clamp(
-                      280.0,
-                      (screenSize.width * 0.46).clamp(280.0, 520.0),
-                    ),
+                    paneWidth: effectiveWorkbenchWidth,
                     onClose: () => ctrl.setTabletWorkbenchOpen(false),
                     onOpenTerminal: _openTerminal,
                     onOpenWebUi: _openWebUi,
@@ -6442,35 +6434,39 @@ class _TurnListItem extends ConsumerWidget {
           );
 
     Widget wrapHighlight(bool isHighlighted) {
-      final viewportW = MediaQuery.sizeOf(context).width;
-      final turnMaxW = viewportW >= 1360
-          ? 810.0
-          : (viewportW >= 1040 ? 748.0 : 688.0);
-      return Center(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: turnMaxW),
-          child: AnimatedContainer(
-            key: anchorKey,
-            duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
-            curve: Curves.easeOutCubic,
-            padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
-            decoration: ShapeDecoration(
-              color: isHighlighted
-                  ? t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08)
-                  : t.primary.withValues(alpha: 0.0),
-              shape: RoundedSuperellipseBorder(
-                borderRadius: BorderRadius.circular(20),
-                side: BorderSide(
+      return LayoutBuilder(
+        builder: (_, paneBox) {
+          final availW = paneBox.maxWidth.isFinite
+              ? paneBox.maxWidth
+              : MediaQuery.sizeOf(context).width;
+          final turnMaxW = GbViewportMetrics.readableColumnWidth(availW, wide: true);
+          return Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: turnMaxW),
+              child: AnimatedContainer(
+                key: anchorKey,
+                duration: GrassBagMotion.duration(context, const Duration(milliseconds: 220)),
+                curve: Curves.easeOutCubic,
+                padding: const EdgeInsets.fromLTRB(6, 6, 6, 0),
+                decoration: ShapeDecoration(
                   color: isHighlighted
-                      ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
+                      ? t.primary.withValues(alpha: t.isDark ? 0.14 : 0.08)
                       : t.primary.withValues(alpha: 0.0),
-                  width: 0.65,
+                  shape: RoundedSuperellipseBorder(
+                    borderRadius: BorderRadius.circular(20),
+                    side: BorderSide(
+                      color: isHighlighted
+                          ? t.primary.withValues(alpha: t.isDark ? 0.28 : 0.18)
+                          : t.primary.withValues(alpha: 0.0),
+                      width: 0.65,
+                    ),
+                  ),
                 ),
+                child: turnView,
               ),
             ),
-            child: turnView,
-          ),
-        ),
+          );
+        },
       );
     }
 

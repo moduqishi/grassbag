@@ -19,6 +19,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -286,6 +287,22 @@ class GrassBagEngineService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // Sweep transient camera/PDF/share temp files whenever the app task is swiped away from Recents.
+        runCatching {
+            applicationContext
+                .getSharedPreferences("gb_camera_state", Context.MODE_PRIVATE)
+                .edit()
+                .remove("pending_path")
+                .apply()
+            val subDirs = listOf("camera", "pdf_preview", "share", "image_picker", "file_picker", "attachments")
+            for (root in listOfNotNull(applicationContext.cacheDir, applicationContext.externalCacheDir)) {
+                for (sub in subDirs) {
+                    File(root, sub).listFiles()?.forEach { f ->
+                        runCatching { f.deleteRecursively() }
+                    }
+                }
+            }
+        }
         // When the user swipes GrassBag away from Recents, stop the foreground service cleanly if
         // neither active native work nor a running local engine needs background survival; otherwise
         // keep the FGS alive so active turns/downloads/jobs finish cleanly.

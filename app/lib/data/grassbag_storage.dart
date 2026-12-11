@@ -66,6 +66,8 @@ class GrassBagStorage {
   static const _kOfflineHistoryKey = 'grassbag_offline_history_v1';
   static const _kStartupSnapshotKey = 'grassbag_startup_snapshot_v1';
   static const _kPendingOutboxKey = 'grassbag_pending_outbox_v1';
+  static const _kMiniAppsKey = 'grassbag_mini_apps_v1';
+  static const _kMiniAppStatesKey = 'grassbag_mini_app_states_v1';
 
   static const _kOfflineHistoryFile = 'offline_history_v1.json';
   static const _kStartupSnapshotFile = 'startup_snapshot_v1.json';
@@ -492,6 +494,86 @@ class GrassBagStorage {
         await p.remove(_kPendingOutboxKey);
       } else {
         await p.setString(_kPendingOutboxKey, jsonEncode(entries));
+      }
+    } catch (_) {}
+  }
+
+  Future<List<Map<String, dynamic>>> loadCustomMiniApps() async {
+    final p = await _prefs();
+    final raw = p?.getString(_kMiniAppsKey);
+    if (raw == null || raw.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        return decoded
+            .whereType<Map>()
+            .map((m) => Map<String, dynamic>.from(m))
+            .toList(growable: false);
+      }
+      return const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> saveCustomMiniApps(List<Map<String, dynamic>> apps) async {
+    final p = await _prefs();
+    if (p == null) return;
+    try {
+      if (apps.isEmpty) {
+        await p.remove(_kMiniAppsKey);
+      } else {
+        await p.setString(_kMiniAppsKey, jsonEncode(apps));
+      }
+    } catch (_) {}
+  }
+
+  Future<Map<String, dynamic>?> loadMiniAppState(String appId) async {
+    if (appId.trim().isEmpty) return null;
+    final p = await _prefs();
+    final raw = p?.getString(_kMiniAppStatesKey);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map && decoded[appId] is Map) {
+        return Map<String, dynamic>.from(decoded[appId] as Map);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveMiniAppState(String appId, Map<String, dynamic> state) async {
+    if (appId.trim().isEmpty) return;
+    final p = await _prefs();
+    if (p == null) return;
+    try {
+      final existing = <String, dynamic>{};
+      final raw = p.getString(_kMiniAppStatesKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          existing.addAll(Map<String, dynamic>.from(decoded));
+        }
+      }
+      existing[appId] = state;
+      await p.setString(_kMiniAppStatesKey, jsonEncode(existing));
+    } catch (_) {}
+  }
+
+  Future<void> clearMiniAppState(String appId) async {
+    if (appId.trim().isEmpty) return;
+    final p = await _prefs();
+    if (p == null) return;
+    try {
+      final raw = p.getString(_kMiniAppStatesKey);
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final existing = Map<String, dynamic>.from(decoded);
+      if (existing.remove(appId) != null) {
+        await p.setString(_kMiniAppStatesKey, jsonEncode(existing));
       }
     } catch (_) {}
   }

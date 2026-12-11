@@ -1417,6 +1417,10 @@ export function registerChatAndInteractionsDomain(router, {
   }, { domain: 'chat' });
 
   router.get('/sessions/:id/feedback', async (_req, res, { params, peer }) => {
+    if (ephemeralSessions?.isEphemeralSession(params.id)) {
+      sendJson(res, 200, { v: 1, items: [], ephemeral: true });
+      return;
+    }
     if (!gateway.has('messageFeedback/list')) {
       sendJson(res, 200, { v: 1, items: [] });
       return;
@@ -1427,6 +1431,10 @@ export function registerChatAndInteractionsDomain(router, {
   }, { domain: 'chat' });
 
   router.put('/sessions/:id/feedback', async (req, res, { params, peer }) => {
+    if (ephemeralSessions?.isEphemeralSession(params.id)) {
+      sendJson(res, 200, { v: 1, ephemeral: true, result: { ok: true, ephemeral: true } });
+      return;
+    }
     const body = await readJsonBody(req);
     const messageId = String(body.messageId ?? body.turnId ?? '').trim();
     if (!messageId) {
@@ -1470,6 +1478,10 @@ export function registerChatAndInteractionsDomain(router, {
   }, { domain: 'chat' });
 
   router.delete('/sessions/:id/feedback', async (req, res, { params, peer }) => {
+    if (ephemeralSessions?.isEphemeralSession(params.id)) {
+      sendJson(res, 200, { v: 1, absent: true, ephemeral: true });
+      return;
+    }
     const body = await readJsonBody(req);
     const messageId = String(body.messageId ?? body.turnId ?? '').trim();
     if (!messageId) {
@@ -1503,11 +1515,14 @@ export function registerChatAndInteractionsDomain(router, {
   // ---------------- Composer helpers ----------------
   router.get('/sessions/:id/references', async (_req, res, { params, searchParams, peer }) => {
     const query = searchParams.get('q') || '';
+    const isEphem = Boolean(ephemeralSessions?.isEphemeralSession(params.id));
     const [files, sessions] = await Promise.allSettled([
       gateway.has('fileReferences/list') ? gateway.call('fileReferences/list', { agentId: params.id, sessionId: params.id, query }, { peer }) : [],
-      gateway.has('sessionReferenceResolver/candidates') ? gateway.call('sessionReferenceResolver/candidates', { agentId: params.id, sessionId: params.id, query }, { peer }) : [],
+      (!isEphem && gateway.has('sessionReferenceResolver/candidates'))
+        ? gateway.call('sessionReferenceResolver/candidates', { agentId: params.id, sessionId: params.id, query }, { peer })
+        : [],
     ]);
-    const rawSessions = sessions.status === 'fulfilled' ? sessions.value : [];
+    const rawSessions = !isEphem && sessions.status === 'fulfilled' ? sessions.value : [];
     const filteredSessions = Array.isArray(rawSessions)
       ? rawSessions.filter((it) => {
           const sid = it?.sessionId ?? it?.id ?? '';
@@ -1655,6 +1670,9 @@ export function registerChatAndInteractionsDomain(router, {
         peer,
         logger: ctx?.logger,
       });
+      if (ephemeralSessions?.isEphemeralSession(agentId)) {
+        ephemeralSessions.trackAttachmentUploadResult(String(agentId), result);
+      }
       sendJson(res, 200, {
         v: 1,
         upload: result,
@@ -1681,6 +1699,9 @@ export function registerChatAndInteractionsDomain(router, {
       peer,
       logger: ctx?.logger,
     });
+    if (ephemeralSessions?.isEphemeralSession(sessionId)) {
+      ephemeralSessions.trackAttachmentUploadResult(String(sessionId), result);
+    }
     sendJson(res, 200, {
       v: 1,
       upload: result,

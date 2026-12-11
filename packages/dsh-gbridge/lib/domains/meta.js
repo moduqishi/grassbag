@@ -16,13 +16,28 @@ export function detectDshVersion(ctx) {
   const KNOWN_DSH_PKGS = new Set([
     '@deepseek-ai/dsh',
     'dsh',
+    '@deepseek-ai/dsh-desktop',
     '@deepseek-ai/dsh-desktop-host',
+    'deepseek-harness',
     '@deepseek-ai/dsh-web',
     '@deepseek-ai/dsh-api-remotes',
   ]);
+  const isRealVersion = (v) =>
+    typeof v === 'string' &&
+    v.trim().length > 0 &&
+    /\d/.test(v.trim()) &&
+    !['unknown', 'desktop', 'web', 'gbridge', 'lan-bridge'].includes(v.trim().toLowerCase());
   try {
     const envVer = process.env.DSH_VERSION?.trim();
-    if (envVer) return envVer;
+    if (isRealVersion(envVer)) return envVer;
+    const ctxReleaseVer =
+      ctx?.get?.('clientModules')?.release?.version ??
+      ctx?.get?.('release')?.version ??
+      ctx?.release?.version;
+    if (isRealVersion(ctxReleaseVer)) {
+      cachedDiscoveredDshVersion = ctxReleaseVer.trim();
+      return cachedDiscoveredDshVersion;
+    }
     if (cachedDiscoveredDshVersion) return cachedDiscoveredDshVersion;
     if (!dshVersionLookupDone) {
       dshVersionLookupDone = true;
@@ -36,7 +51,7 @@ export function detectDshVersion(ctx) {
         for (const rel of ['../package.json', '../../package.json', '../../../package.json', '../../../../package.json']) {
           try {
             const pkg = JSON.parse(readFileSync(resolve(baseDir, rel), 'utf8'));
-            if (KNOWN_DSH_PKGS.has(pkg?.name) && typeof pkg?.version === 'string' && pkg.version.trim()) {
+            if (KNOWN_DSH_PKGS.has(pkg?.name) && isRealVersion(pkg?.version)) {
               cachedDiscoveredDshVersion = pkg.version.trim();
               return cachedDiscoveredDshVersion;
             }
@@ -50,12 +65,25 @@ export function detectDshVersion(ctx) {
           }
         }
       }
+      if (process.platform === 'darwin' && process.execPath?.includes('.app/Contents/')) {
+        try {
+          const plistPath = process.execPath.replace(/\/Contents\/.*$/, '/Contents/Info.plist');
+          const plistXml = readFileSync(plistPath, 'utf8');
+          const m = /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/.exec(plistXml);
+          if (m && isRealVersion(m[1])) {
+            cachedDiscoveredDshVersion = m[1].trim();
+            return cachedDiscoveredDshVersion;
+          }
+        } catch (_plistErr) {
+          // Non-bundle binary or unreadable Info.plist.
+        }
+      }
     }
     const loader = ctx?.get?.('loader');
     for (const entry of loader?.entries?.() ?? []) {
       const pkg = entry?.options?.name;
-      if (KNOWN_DSH_PKGS.has(pkg) && entry?.version) {
-        const ver = String(entry.version);
+      if (KNOWN_DSH_PKGS.has(pkg) && isRealVersion(String(entry?.version ?? ''))) {
+        const ver = String(entry.version).trim();
         cachedDiscoveredDshVersion = ver;
         return ver;
       }
@@ -286,6 +314,23 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
         ],
       };
     },
+  });
+
+  router.get('/ping', async (_req, res, { mode } = {}) => {
+    const detected = detectDshVersion(ctx);
+    sendJson(res, 200, {
+      v: 1,
+      ok: true,
+      bootId,
+      bridgeVersion,
+      bridgeMode: mode || 'webServer',
+      dshVersion: detected !== 'unknown' ? detected : '',
+      host: {
+        name: hostname(),
+        platform: platform(),
+        arch: arch(),
+      },
+    });
   });
 
   router.get('/healthz', async (_req, res) => {

@@ -229,7 +229,7 @@ void main() {
             matching: find.byType(GlassButton),
           ),
         );
-        expect(restingBtn.interactionScale, closeTo(1.055, 0.001));
+        expect(restingBtn.interactionScale, closeTo(1.04, 0.001));
         expect(restingBtn.stretch, greaterThan(0.0));
 
         // Hold down past the long-press menu threshold: trigger opens context menu and locks

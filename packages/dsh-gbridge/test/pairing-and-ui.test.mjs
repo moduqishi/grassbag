@@ -1,10 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import vm from 'node:vm';
+
+function withIsolatedDshHome(fn) {
+  return async (...args) => {
+    const prev = process.env.DSH_HOME;
+    const tempHome = mkdtempSync(join(tmpdir(), 'gbridge-pairing-test-'));
+    process.env.DSH_HOME = tempHome;
+    try {
+      return await fn(...args);
+    } finally {
+      if (prev === undefined) delete process.env.DSH_HOME;
+      else process.env.DSH_HOME = prev;
+      try { rmSync(tempHome, { recursive: true, force: true }); } catch {}
+    }
+  };
+}
 
 import { buildQrPathData, encodeQrMatrix, renderQrSvg } from '../lib/qr-svg.js';
 import { renderPairingDashboardHtml } from '../lib/pairing-ui.js';
@@ -42,7 +58,7 @@ test('QR SVG encoder produces valid ISO finder patterns and crisp SVG for typica
   assert.ok(svg.includes(pathData));
 });
 
-test('zero-conflict port prober skips busy port and binds cleanly with port-scoped cookie + /gbridge/ui', async () => {
+test('zero-conflict port prober skips busy port and binds cleanly with port-scoped cookie + /gbridge/ui', withIsolatedDshHome(async () => {
   // Occupy a real TCP port on 127.0.0.1 first to simulate an existing conflicting service.
   const blocker = createServer((_req, res) => res.end('busy'));
   await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
@@ -102,9 +118,9 @@ test('zero-conflict port prober skips busy port and binds cleanly with port-scop
     core.dispose();
     await new Promise((resolve) => blocker.close(resolve));
   }
-});
+}));
 
-test('pairing controller opens ZERO extra ports when dsh web is already LAN-bound, and toggles live on Desktop', async () => {
+test('pairing controller opens ZERO extra ports when dsh web is already LAN-bound, and toggles live on Desktop', withIsolatedDshHome(async () => {
   const candidates = buildZeroConflictPortCandidates(3080, [3080, 3081]);
   assert.ok(!candidates.includes(3080));
   assert.ok(!candidates.includes(3081));
@@ -164,7 +180,7 @@ test('pairing controller opens ZERO extra ports when dsh web is already LAN-boun
     desktopPairing.dispose();
     desktopCore.dispose();
   }
-});
+}));
 
 test('lib/client.js registers all official DSH UI slots cleanly via __ModuleLoader__', () => {
   const src = readFileSync(join(PKG_DIR, 'lib/client.js'), 'utf8');
@@ -384,7 +400,7 @@ test('QR SVG encoder emits ISO/IEC 18004 valid BCH(15,5) format bits & mandatory
   }
 });
 
-test('security hardening: /fs/browse rejects /etc, /web-ticket ignores forged X-Forwarded-Host, rotateToken revokes LAN WS', async () => {
+test('security hardening: /fs/browse rejects /etc, /web-ticket ignores forged X-Forwarded-Host, rotateToken revokes LAN WS', withIsolatedDshHome(async () => {
   const mockConnection = {
     allowsRemoteAuthorities: false,
     authenticatedUrl(baseUrl) {
@@ -467,4 +483,4 @@ test('security hardening: /fs/browse rejects /etc, /web-ticket ignores forged X-
     pairing.dispose();
     core.dispose();
   }
-});
+}));

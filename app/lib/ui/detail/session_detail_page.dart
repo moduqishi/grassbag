@@ -13,6 +13,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../common/file_preview_sheet.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/live_port_preview_sheet.dart';
@@ -591,6 +592,7 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
             hasActiveSession: activeSess != null,
             activeSessionTitle: activeSess?.title,
             isTemporaryChat: s.isTemporaryChat,
+            temporaryChatCwd: s.temporaryChatCwd,
             isStreaming: s.isStreaming,
             planMode: s.planMode,
             activeWorkspace: s.activeWorkspaceDisplayName,
@@ -625,8 +627,10 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final host = state.activeHost;
-    final topPad = MediaQuery.viewPaddingOf(context).top;
-    final botPad = MediaQuery.viewPaddingOf(context).bottom;
+    final metrics = GbViewportMetrics.of(context);
+    final topPad = metrics.effectiveTopInset;
+    final headerTop = metrics.headerTopOffset;
+    final botPad = metrics.bottomSafeInset;
     final tabletImeBot = widget.isTabletPane ? MediaQuery.viewInsetsOf(context).bottom : 0.0;
     final body = ListView(
       controller: _scrollCtrl,
@@ -634,7 +638,9 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
       physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
       padding: EdgeInsets.fromLTRB(
         16,
-        widget.isTabletPane ? topPad + 72 : topPad + 76,
+        widget.isTabletPane
+            ? metrics.contentTopClearance + 2.0
+            : metrics.contentTopClearance + 6.0,
         16,
         36 + botPad + tabletImeBot,
       ),
@@ -838,12 +844,19 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   scrollProgressListenable: scrollProgress,
                 ),
               ),
+              if (metrics.isMacOs)
+                const Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: GbMacTitlebarStrip(height: 28),
+                ),
               Positioned(
                 top: 0,
                 left: 0,
                 right: 0,
                 child: Padding(
-                  padding: EdgeInsets.fromLTRB(14, topPad + 12, 12, 10),
+                  padding: EdgeInsets.fromLTRB(14, headerTop, 12, 10),
                   child: SizedBox(
                     height: 44,
                     child: GrassBagGlassBarLayer(
@@ -962,10 +975,12 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                   left: 0,
                   right: 0,
                   child: GrassBagUnifiedHeader(
-                    title: '对话详情',
-                    subtitle: state.activeWorkspaceDisplayName.isNotEmpty
-                        ? '${host.name} · ${state.activeWorkspaceDisplayName}'
-                        : host.name,
+                    title: state.isTemporaryChat ? '临时聊天详情' : '对话详情',
+                    subtitle: state.isTemporaryChat
+                        ? '${host.name} · 无痕沙箱'
+                        : (state.activeWorkspaceDisplayName.isNotEmpty
+                            ? '${host.name} · ${state.activeWorkspaceDisplayName}'
+                            : host.name),
                     tier: state.glassTier,
                     scrollProgressListenable: scrollProgress,
                     onBack: () => Navigator.of(context).pop(),
@@ -1014,9 +1029,15 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     GrassBagTokens t,
   ) {
     final currentNodes = _dirStack.isEmpty ? state.workspaceFiles : _dirStack.last.children;
-    final rawRoot = state.activeSession?.cwd ??
-        state.activeWorkspaceItem?.path ??
-        (state.activeWorkspaceDisplayName.isEmpty ? '当前工作区' : state.activeWorkspaceDisplayName);
+    final rawRoot = state.isTemporaryChat
+        ? (state.temporaryChatCwd?.trim().isNotEmpty == true
+            ? state.temporaryChatCwd!.trim()
+            : '无痕临时沙箱')
+        : (state.activeSession?.cwd ??
+            state.activeWorkspaceItem?.path ??
+            (state.activeWorkspaceDisplayName.isEmpty
+                ? '当前工作区'
+                : state.activeWorkspaceDisplayName));
     final shortRoot = rawRoot.replaceFirst(RegExp(r'^/(?:Users|home)/[^/]+/'), '~/');
     final relPath = state.workspaceCurrentPath;
 
@@ -1368,22 +1389,16 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
                         size: 34,
                         iconSize: 16,
                       ),
-                      title: const Text('当前目录为空或尚未加载'),
-                      subtitle: const Text('点按刷新从 DSH 工作区读取文件列表'),
+                      title: Text(
+                        state.isTemporaryChat ? '当前无痕沙箱目录为空' : '当前目录为空或尚未加载',
+                      ),
+                      subtitle: Text(
+                        state.isTemporaryChat
+                            ? '对话中生成的文件将显示在此，结束临时聊天后自动彻底清理'
+                            : '点按刷新从 DSH 工作区读取文件列表',
+                      ),
                       trailing: Text('刷新', style: TextStyle(fontSize: 12, color: t.primary)),
                       onTap: () => unawaited(_refreshFiles(path: relPath.isEmpty ? '.' : relPath)),
-                    ),
-                    GrassBagListTile(
-                      leading: GrassBagSquircleIcon(
-                        icon: CupertinoIcons.folder_badge_plus,
-                        color: t.primary,
-                        size: 34,
-                        iconSize: 16,
-                      ),
-                      title: const Text('切换或挂载其他工作区'),
-                      subtitle: const Text('选择任意本地或远程项目文件夹'),
-                      showChevron: true,
-                      onTap: () => showWorkspaceSheet(context, ref),
                     ),
                   ],
                 ]
@@ -2289,9 +2304,13 @@ class _SessionDetailContentState extends ConsumerState<SessionDetailContent> {
     GrassBagController ctrl,
     GrassBagTokens t,
   ) {
-    final rawCwd = state.activeSession?.cwd ??
-        state.activeWorkspaceItem?.path ??
-        (state.activeWorkspaceDisplayName.isEmpty ? '~' : state.activeWorkspaceDisplayName);
+    final rawCwd = state.isTemporaryChat
+        ? (state.temporaryChatCwd?.trim().isNotEmpty == true
+            ? state.temporaryChatCwd!.trim()
+            : '无痕临时沙箱')
+        : (state.activeSession?.cwd ??
+            state.activeWorkspaceItem?.path ??
+            (state.activeWorkspaceDisplayName.isEmpty ? '~' : state.activeWorkspaceDisplayName));
     final displayCwd = rawCwd.replaceFirst(RegExp(r'^/(?:Users|home)/[^/]+/'), '~/');
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,

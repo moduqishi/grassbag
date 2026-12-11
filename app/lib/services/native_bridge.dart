@@ -1540,10 +1540,14 @@ class GrassBagNativeBridge {
   }
 
   /// Purges any local temporary camera/PDF-preview/share files cached in temp directories
-  /// when closing an ephemeral/temporary chat session.
-  Future<void> clearEphemeralTempFiles() async {
+  /// and scrubs ephemeral session traces from native audit buffers when closing a Temporary Chat.
+  Future<void> clearEphemeralTempFiles({List<String> sessionIds = const []}) async {
     if (!hasNativeChannel) return;
-    await _safeInvoke<bool>('ephemeral.clearTempFiles');
+    final cleanIds = sessionIds.where((id) => id.trim().isNotEmpty).toList(growable: false);
+    await _safeInvoke<bool>(
+      'ephemeral.clearTempFiles',
+      cleanIds.isEmpty ? null : <String, Object?>{'sessionIds': cleanIds},
+    );
   }
 
   /// Opens PDF bytes with Android `PdfRenderer` or Apple `PDFKit` (zero external native libs).
@@ -1969,6 +1973,13 @@ class GrassBagNativeBridge {
     final raw = await _safeInvoke<String>('qr.decodeImage', {'bytes': bytes});
     final trimmed = raw?.trim() ?? '';
     return trimmed.isEmpty ? null : trimmed;
+  }
+
+  Future<Map<String, dynamic>?> getMacHostInfo() async {
+    if (!isMacOsNative) return null;
+    final res = await _safeInvoke<Map<Object?, Object?>>('mac.hostInfo');
+    if (res == null) return null;
+    return res.map((k, v) => MapEntry(k.toString(), v));
   }
 
   Future<Map<String, dynamic>?> discoverLocalMacDsh() async {

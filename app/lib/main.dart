@@ -16,6 +16,7 @@ import 'theme/grassbag_theme.dart';
 import 'ui/common/grassbag_sheets.dart';
 import 'ui/onboarding/launch_splash_overlay.dart';
 import 'ui/shell/grassbag_shell.dart';
+import 'ui_adapter/ui_adapter.dart';
 
 SystemUiOverlayStyle _systemOverlayStyleFor(bool isDark) {
   return SystemUiOverlayStyle(
@@ -244,77 +245,80 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
     final activeTheme = (isDark ? darkTokens : lightTokens).toMaterialTheme();
     final overlayStyle = _systemOverlayStyleFor(isDark);
 
-    return GrassBagGlassTierScope(
-      tier: effectiveGlassTier,
-      opticalStrength: glassOpticalStrength,
-      child: LiquidGlassWidgets.wrap(
-        brightnessResolver: Theme.maybeBrightnessOf,
-        theme: GrassBagGlassConfig.themeDataFor(
-          lightTokens,
-          darkTokens,
-          effectiveGlassTier,
-          opticalStrength: glassOpticalStrength,
-        ),
-        child: AnnotatedRegion<SystemUiOverlayStyle>(
-          value: overlayStyle,
-          child: MaterialApp(
-            navigatorKey: grassBagNavigatorKey,
-            title: 'GrassBag',
-            debugShowCheckedModeBanner: false,
-            scrollBehavior: const GrassBagScrollBehavior(),
-            theme: activeTheme,
-            darkTheme: activeTheme,
-            themeMode: isDark ? ThemeMode.dark : ThemeMode.light,
-            // Instant appearance/accent switching (matching native iOS/macOS) eliminates
-            // AnimatedTheme's mid-lerp `t = 0.5` `isDark` boolean flip flash across Liquid Glass shaders!
-            themeAnimationDuration: Duration.zero,
-            builder: (context, child) {
-              return GlassAccessibilityScope(
-                child: Builder(
-                  builder: (ctx) {
-                    final a11y = GlassAccessibilityData.of(ctx);
-                    final highContrast = MediaQuery.highContrastOf(ctx);
-                    final forceSolid = highContrast || a11y.reduceTransparency;
-                    final host = GrassBagGlobalToastHost(
-                      child: child ?? const SizedBox.shrink(),
-                    );
-                    if (!forceSolid) return host;
-                    // Route OS High Contrast / Reduce Transparency cleanly to `solid`
-                    // BEFORE `AdaptiveGlass` runs its white-washing fallback slab on Dark mode,
-                    // and elevate token border/text contrast when High Contrast is active.
-                    final hcLight = GrassBagTokens.resolve(
-                      accent,
-                      Brightness.light,
-                      highContrast: highContrast,
-                    );
-                    final hcDark = GrassBagTokens.resolve(
-                      accent,
-                      Brightness.dark,
-                      highContrast: highContrast,
-                    );
-                    Widget wrapped = GrassBagGlassTierScope(
-                      tier: GrassBagGlassTier.solid,
-                      child: GlassTheme(
-                        data: GrassBagGlassConfig.themeDataFor(
-                          hcLight,
-                          hcDark,
-                          GrassBagGlassTier.solid,
-                        ),
-                        child: host,
-                      ),
-                    );
-                    if (highContrast && !platformHighContrast) {
-                      wrapped = Theme(
-                        data: (isDark ? hcDark : hcLight).toMaterialTheme(),
-                        child: wrapped,
+    return GrassBagUiAdapterScope(
+      backend: FlutterImpellerUiBackend.instance,
+      child: GrassBagGlassTierScope(
+        tier: effectiveGlassTier,
+        opticalStrength: glassOpticalStrength,
+        child: LiquidGlassWidgets.wrap(
+          brightnessResolver: Theme.maybeBrightnessOf,
+          theme: GrassBagGlassConfig.themeDataFor(
+            lightTokens,
+            darkTokens,
+            effectiveGlassTier,
+            opticalStrength: glassOpticalStrength,
+          ),
+          child: AnnotatedRegion<SystemUiOverlayStyle>(
+            value: overlayStyle,
+            child: MaterialApp(
+              navigatorKey: grassBagNavigatorKey,
+              title: 'GrassBag',
+              debugShowCheckedModeBanner: false,
+              scrollBehavior: const GrassBagScrollBehavior(),
+              theme: activeTheme,
+              darkTheme: activeTheme,
+              themeMode: isDark ? ThemeMode.dark : ThemeMode.light,
+              // Instant appearance/accent switching (matching native iOS/macOS) eliminates
+              // AnimatedTheme's mid-lerp `t = 0.5` `isDark` boolean flip flash across Liquid Glass shaders!
+              themeAnimationDuration: Duration.zero,
+              builder: (context, child) {
+                return GlassAccessibilityScope(
+                  child: Builder(
+                    builder: (ctx) {
+                      final a11y = GlassAccessibilityData.of(ctx);
+                      final highContrast = MediaQuery.highContrastOf(ctx);
+                      final forceSolid = highContrast || a11y.reduceTransparency;
+                      final host = GrassBagGlobalToastHost(
+                        child: child ?? const SizedBox.shrink(),
                       );
-                    }
-                    return wrapped;
-                  },
-                ),
-              );
-            },
-            home: widget.skipLaunchGate ? const GrassBagShell() : const GrassBagAppGate(),
+                      if (!forceSolid) return host;
+                      // Route OS High Contrast / Reduce Transparency cleanly to `solid`
+                      // BEFORE `AdaptiveGlass` runs its white-washing fallback slab on Dark mode,
+                      // and elevate token border/text contrast when High Contrast is active.
+                      final hcLight = GrassBagTokens.resolve(
+                        accent,
+                        Brightness.light,
+                        highContrast: highContrast,
+                      );
+                      final hcDark = GrassBagTokens.resolve(
+                        accent,
+                        Brightness.dark,
+                        highContrast: highContrast,
+                      );
+                      Widget wrapped = GrassBagGlassTierScope(
+                        tier: GrassBagGlassTier.solid,
+                        child: GlassTheme(
+                          data: GrassBagGlassConfig.themeDataFor(
+                            hcLight,
+                            hcDark,
+                            GrassBagGlassTier.solid,
+                          ),
+                          child: host,
+                        ),
+                      );
+                      if (highContrast && !platformHighContrast) {
+                        wrapped = Theme(
+                          data: (isDark ? hcDark : hcLight).toMaterialTheme(),
+                          child: wrapped,
+                        );
+                      }
+                      return wrapped;
+                    },
+                  ),
+                );
+              },
+              home: widget.skipLaunchGate ? const GrassBagShell() : const GrassBagAppGate(),
+            ),
           ),
         ),
       ),

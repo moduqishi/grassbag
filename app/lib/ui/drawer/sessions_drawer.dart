@@ -12,6 +12,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_mascot.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 
@@ -876,203 +877,240 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
 
     final content = Column(
       children: [
-        if (widget.isTabletDocked && GrassBagAppleNativeUi.isMacOs)
-          ValueListenableBuilder<bool>(
-            valueListenable: GrassBagAppleNativeUi.macWindowFullScreen,
-            builder: (_, isFull, __) => isFull
-                ? const SizedBox.shrink()
-                : const GrassBagMacWindowDragArea(height: 30),
-          ),
+        if (GrassBagAppleNativeUi.isMacOs)
+          const GbMacTitlebarStrip(height: 28),
         // Brand Header: Cute GrassBag Mascot directly beside wordmark (non-destructive tap:
         // scrolls session list to top & dismisses search focus without wiping current chat!)
         Padding(
-          padding: EdgeInsets.fromLTRB(16 + leftInset, topPad + 8, 12, 8),
+          padding: EdgeInsets.fromLTRB(
+            (widget.isTabletDocked ? 12 : 16) + leftInset,
+            GrassBagAppleNativeUi.isMacOs ? 6.0 : topPad + 8,
+            widget.isTabletDocked ? 10 : 12,
+            8,
+          ),
           child: SizedBox(
-            height: 44,
-            child: Row(
-              children: [
-                Expanded(
-                  child: GestureDetector(
-                    onTap: () {
-                      FocusScope.of(context).unfocus();
-                      if (_listScrollCtrl.hasClients && _listScrollCtrl.offset > 2.0) {
-                        GrassBagHaptics.selection();
-                        if (GrassBagMotion.reduceMotion(context)) {
-                          _listScrollCtrl.jumpTo(0.0);
-                        } else {
-                          unawaited(
-                            _listScrollCtrl.animateTo(
-                              0.0,
-                              duration: const Duration(milliseconds: 240),
-                              curve: Curves.easeOutCubic,
+            height: 40,
+            child: LayoutBuilder(
+              builder: (context, headerBox) {
+                final isDocked = widget.isTabletDocked;
+                // Keep full "GrassBag" wordmark unobstructed across every valid docked width (240..360pt).
+                // Above 248pt inner width (sidebar >= 270pt), both full "GrassBag" and "新对话" pill fit cleanly;
+                // if user drags sidebar very narrow (240..269pt), gracefully compact "新对话" to an icon capsule.
+                final compactNewChat = isDocked && headerBox.maxWidth < 248.0;
+                final iconBtnVisual = isDocked ? 30.0 : 36.0;
+                final iconBtnHitW = isDocked ? 32.0 : 40.0;
+                final iconBtnHitH = isDocked ? 36.0 : 40.0;
+                final actionGap = isDocked ? 6.0 : 10.0;
+
+                return Row(
+                  children: [
+                    Expanded(
+                      child: GestureDetector(
+                        onTap: () {
+                          FocusScope.of(context).unfocus();
+                          if (_listScrollCtrl.hasClients && _listScrollCtrl.offset > 2.0) {
+                            GrassBagHaptics.selection();
+                            if (GrassBagMotion.reduceMotion(context)) {
+                              _listScrollCtrl.jumpTo(0.0);
+                            } else {
+                              unawaited(
+                                _listScrollCtrl.animateTo(
+                                  0.0,
+                                  duration: const Duration(milliseconds: 240),
+                                  curve: Curves.easeOutCubic,
+                                ),
+                              );
+                            }
+                          }
+                        },
+                        behavior: HitTestBehavior.opaque,
+                        child: Row(
+                          children: [
+                            GrassBagMascot(size: isDocked ? 23 : 27),
+                            SizedBox(width: isDocked ? 6 : 8),
+                            Flexible(
+                              child: Text(
+                                'GrassBag',
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: isDocked ? 15.0 : 16.5,
+                                  fontWeight: FontWeight.w600,
+                                  letterSpacing: -0.35,
+                                  color: t.text,
+                                ),
+                              ),
                             ),
-                          );
-                        }
-                      }
-                    },
-                    behavior: HitTestBehavior.opaque,
-                    child: Row(
-                      children: [
-                        const GrassBagMascot(size: 27),
-                        const SizedBox(width: 8),
-                        Flexible(
-                          child: Text(
-                            'GrassBag',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 16.5,
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: -0.3,
-                              color: t.text,
+                          ],
+                        ),
+                      ),
+                    ),
+                    SizedBox(width: isDocked ? 6 : 8),
+                    Tooltip(
+                      message: state.isTemporaryChat ? '退出临时聊天并清理' : '开启临时聊天（无痕）',
+                      child: GrassBagSpringTap(
+                        key: const ValueKey('drawer-temp-chat-btn'),
+                        minHitWidth: iconBtnHitW,
+                        minHitHeight: iconBtnHitH,
+                        onTap: () async {
+                          if (state.isTemporaryChat) {
+                            if (!ref.read(appProvider).isEmptyChat) {
+                              final ok = await showGrassBagConfirmDialog(
+                                context,
+                                title: '结束临时聊天并清理？',
+                                message: '当前无痕对话记录与临时沙箱文件将立即彻底销毁且无法恢复。',
+                                confirmLabel: '结束并清理',
+                                isDestructive: true,
+                              );
+                              if (ok != true || !mounted) return;
+                            }
+                            ctrl.exitTemporaryChat();
+                          } else {
+                            ctrl.startTemporaryChat();
+                          }
+                          widget.onCloseDrawer?.call();
+                        },
+                        pressedScale: 0.92,
+                        isCircle: true,
+                        enablePointerGlow: false,
+                        haptic: true,
+                        child: Container(
+                          width: iconBtnVisual,
+                          height: iconBtnVisual,
+                          alignment: Alignment.center,
+                          decoration: ShapeDecoration(
+                            color: state.isTemporaryChat
+                                ? t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.14)
+                                : (t.isDark
+                                    ? Colors.white.withValues(alpha: 0.09)
+                                    : Colors.black.withValues(alpha: 0.055)),
+                            shape: CircleBorder(
+                              side: state.isTemporaryChat
+                                  ? BorderSide(
+                                      color: t.dusk.withValues(alpha: t.isDark ? 0.45 : 0.32),
+                                      width: 0.7,
+                                    )
+                                  : (state.glassTier == GrassBagGlassTier.solid
+                                      ? BorderSide(color: t.sep, width: 0.65)
+                                      : BorderSide.none),
                             ),
                           ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Tooltip(
-                  message: state.isTemporaryChat ? '退出临时聊天并清理' : '开启临时聊天（无痕）',
-                  child: GrassBagSpringTap(
-                    key: const ValueKey('drawer-temp-chat-btn'),
-                    minHitWidth: 40,
-                    minHitHeight: 40,
-                    onTap: () async {
-                      if (state.isTemporaryChat) {
-                        if (!ref.read(appProvider).isEmptyChat) {
-                          final ok = await showGrassBagConfirmDialog(
-                            context,
-                            title: '结束临时聊天并清理？',
-                            message: '当前无痕对话记录与临时沙箱文件将立即彻底销毁且无法恢复。',
-                            confirmLabel: '结束并清理',
-                            isDestructive: true,
-                          );
-                          if (ok != true || !mounted) return;
-                        }
-                        ctrl.exitTemporaryChat();
-                      } else {
-                        ctrl.startTemporaryChat();
-                      }
-                      widget.onCloseDrawer?.call();
-                    },
-                    pressedScale: 0.9,
-                    isCircle: true,
-                    enablePointerGlow: false,
-                    haptic: true,
-                    child: Container(
-                      width: 36,
-                      height: 36,
-                      alignment: Alignment.center,
-                      decoration: ShapeDecoration(
-                        color: state.isTemporaryChat
-                            ? t.dusk.withValues(alpha: t.isDark ? 0.22 : 0.14)
-                            : (t.isDark
-                                ? Colors.white.withValues(alpha: 0.10)
-                                : Colors.black.withValues(alpha: 0.055)),
-                        shape: CircleBorder(
-                          side: state.isTemporaryChat
-                              ? BorderSide(
-                                  color: t.dusk.withValues(alpha: t.isDark ? 0.45 : 0.32),
-                                  width: 0.7,
-                                )
-                              : (state.glassTier == GrassBagGlassTier.solid
-                                  ? BorderSide(color: t.sep, width: 0.65)
-                                  : BorderSide.none),
-                        ),
-                      ),
-                      child: Icon(
-                        state.isTemporaryChat
-                            ? CupertinoIcons.eye_slash_fill
-                            : CupertinoIcons.eye_slash,
-                        size: 15.5,
-                        color: state.isTemporaryChat ? t.dusk : t.text2,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                GrassBagSpringTap(
-                  key: const ValueKey('drawer-new-chat-btn'),
-                  pressedScale: 0.94,
-                  borderRadius: 999,
-                  haptic: true,
-                  minHitHeight: 40,
-                  onTap: () => unawaited(_startNewChatFromDrawer()),
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 34),
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    decoration: ShapeDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          Color.lerp(t.primaryHi, Colors.white, t.isDark ? 0.12 : 0.14)!,
-                          t.primary,
-                        ],
-                      ),
-                      shape: StadiumBorder(
-                        side: BorderSide(
-                          color: Colors.white.withValues(alpha: t.isDark ? 0.18 : 0.28),
-                          width: 0.55,
-                        ),
-                      ),
-                      shadows: [
-                        BoxShadow(
-                          color: t.primary.withValues(alpha: t.isDark ? 0.28 : 0.20),
-                          blurRadius: 10,
-                          offset: const Offset(0, 2.5),
-                        ),
-                      ],
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(CupertinoIcons.square_pencil, size: 14.5, color: t.onPrimary),
-                        const SizedBox(width: 5),
-                        Text(
-                          '新对话',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: t.onPrimary,
+                          child: Icon(
+                            state.isTemporaryChat
+                                ? CupertinoIcons.eye_slash_fill
+                                : CupertinoIcons.eye_slash,
+                            size: isDocked ? 14.5 : 15.5,
+                            color: state.isTemporaryChat ? t.dusk : t.text2,
                           ),
                         ),
-                      ],
-                    ),
-                  ),
-                ),
-                if (widget.isTabletDocked) ...[
-                  const SizedBox(width: 6),
-                  Tooltip(
-                    message: '收起侧边栏',
-                    child: GrassBagSpringTap(
-                      onTap: () => ctrl.setTabletSidebarOpen(false),
-                      pressedScale: 0.88,
-                      isCircle: true,
-                      enablePointerGlow: false,
-                      haptic: true,
-                      child: Container(
-                        width: 34,
-                        height: 34,
-                        alignment: Alignment.center,
-                        decoration: ShapeDecoration(
-                          color: t.isDark
-                              ? Colors.white.withValues(alpha: 0.10)
-                              : Colors.black.withValues(alpha: 0.055),
-                          shape: CircleBorder(
-                            side: state.glassTier == GrassBagGlassTier.solid
-                                ? BorderSide(color: t.sep, width: 0.65)
-                                : BorderSide.none,
-                          ),
-                        ),
-                        child: Icon(CupertinoIcons.sidebar_left, size: 15.5, color: t.text2),
                       ),
                     ),
-                  ),
-                ],
-              ],
+                    SizedBox(width: actionGap),
+                    Tooltip(
+                      message: '新对话',
+                      child: GrassBagSpringTap(
+                        key: const ValueKey('drawer-new-chat-btn'),
+                        pressedScale: 0.95,
+                        borderRadius: 999,
+                        haptic: true,
+                        minHitHeight: iconBtnHitH,
+                        onTap: () => unawaited(_startNewChatFromDrawer()),
+                        child: Container(
+                          constraints: BoxConstraints(
+                            minHeight: isDocked ? 30 : 34,
+                            minWidth: compactNewChat ? 32 : 0,
+                          ),
+                          padding: compactNewChat
+                              ? const EdgeInsets.symmetric(horizontal: 8, vertical: 5)
+                              : EdgeInsets.symmetric(
+                                  horizontal: isDocked ? 8.5 : 12,
+                                  vertical: isDocked ? 5 : 6,
+                                ),
+                          decoration: ShapeDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [
+                                Color.lerp(t.primaryHi, Colors.white, t.isDark ? 0.08 : 0.12)!,
+                                t.primary,
+                              ],
+                            ),
+                            shape: StadiumBorder(
+                              side: BorderSide(
+                                color: Colors.white.withValues(alpha: t.isDark ? 0.16 : 0.24),
+                                width: 0.55,
+                              ),
+                            ),
+                            shadows: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: t.isDark ? 0.22 : 0.10),
+                                blurRadius: 5,
+                                offset: const Offset(0, 1.5),
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                CupertinoIcons.square_pencil,
+                                size: isDocked ? 13.5 : 14.5,
+                                color: t.onPrimary,
+                              ),
+                              if (!compactNewChat) ...[
+                                SizedBox(width: isDocked ? 3.5 : 5),
+                                Text(
+                                  '新对话',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                    fontSize: isDocked ? 11.5 : 12,
+                                    fontWeight: FontWeight.w600,
+                                    color: t.onPrimary,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    if (isDocked) ...[
+                      SizedBox(width: actionGap),
+                      Tooltip(
+                        message: '收起侧边栏',
+                        child: GrassBagSpringTap(
+                          onTap: () => ctrl.setTabletSidebarOpen(false),
+                          pressedScale: 0.90,
+                          isCircle: true,
+                          minHitWidth: iconBtnHitW,
+                          minHitHeight: iconBtnHitH,
+                          enablePointerGlow: false,
+                          haptic: true,
+                          child: Container(
+                            width: iconBtnVisual,
+                            height: iconBtnVisual,
+                            alignment: Alignment.center,
+                            decoration: ShapeDecoration(
+                              color: t.isDark
+                                  ? Colors.white.withValues(alpha: 0.09)
+                                  : Colors.black.withValues(alpha: 0.055),
+                              shape: CircleBorder(
+                                side: state.glassTier == GrassBagGlassTier.solid
+                                    ? BorderSide(color: t.sep, width: 0.65)
+                                    : BorderSide.none,
+                              ),
+                            ),
+                            child: Icon(CupertinoIcons.sidebar_left, size: 14.5, color: t.text2),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                );
+              },
             ),
           ),
         ),

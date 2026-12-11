@@ -14,6 +14,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:liquid_glass_widgets/src/renderer/liquid_glass_self_scale_scope.dart';
 
 import '../services/native_bridge.dart';
+import '../ui_adapter/ui_adapter.dart';
 import 'apple_native_widgets.dart';
 import 'grassbag_theme.dart';
 
@@ -609,15 +610,16 @@ abstract final class GrassBagGlassConfig {
         ),
         indicatorSettings: indicatorTheme,
         glowColors: GlassGlowColors(
-          primary: lightTokens.primaryHi.withValues(alpha: 0.32),
-          secondary: lightTokens.dusk.withValues(alpha: 0.24),
-          success: lightTokens.ok.withValues(alpha: 0.26),
-          warning: lightTokens.warn.withValues(alpha: 0.26),
-          danger: lightTokens.err.withValues(alpha: 0.26),
-          info: lightTokens.primary.withValues(alpha: 0.26),
-          pressLight: Color.lerp(Colors.white, lightTokens.primaryHi, 0.22)!,
-          glowBlurRadius: 16.0,
-          glowSpreadRadius: 0.14,
+          primary: lightTokens.primaryHi.withValues(alpha: 0.14),
+          secondary: lightTokens.dusk.withValues(alpha: 0.12),
+          success: lightTokens.ok.withValues(alpha: 0.14),
+          warning: lightTokens.warn.withValues(alpha: 0.14),
+          danger: lightTokens.err.withValues(alpha: 0.14),
+          info: lightTokens.primary.withValues(alpha: 0.14),
+          pressLight: Colors.white.withValues(alpha: 0.82),
+          glowBlurRadius: 6.0,
+          glowSpreadRadius: 0.0,
+          glowOpacity: 0.55,
         ),
       ),
       dark: GlassThemeVariant.ios27Dark.copyWith(
@@ -646,15 +648,16 @@ abstract final class GrassBagGlassConfig {
         ),
         indicatorSettings: indicatorTheme,
         glowColors: GlassGlowColors(
-          primary: darkTokens.primary.withValues(alpha: 0.38),
-          secondary: darkTokens.dusk.withValues(alpha: 0.28),
-          success: darkTokens.ok.withValues(alpha: 0.30),
-          warning: darkTokens.warn.withValues(alpha: 0.30),
-          danger: darkTokens.err.withValues(alpha: 0.30),
-          info: darkTokens.primaryHi.withValues(alpha: 0.30),
-          pressLight: Color.lerp(Colors.white, darkTokens.primaryHi, 0.28)!,
-          glowBlurRadius: 16.0,
-          glowSpreadRadius: 0.14,
+          primary: darkTokens.primaryHi.withValues(alpha: 0.16),
+          secondary: darkTokens.dusk.withValues(alpha: 0.14),
+          success: darkTokens.ok.withValues(alpha: 0.15),
+          warning: darkTokens.warn.withValues(alpha: 0.15),
+          danger: darkTokens.err.withValues(alpha: 0.15),
+          info: darkTokens.primaryHi.withValues(alpha: 0.15),
+          pressLight: Colors.white.withValues(alpha: 0.66),
+          glowBlurRadius: 6.0,
+          glowSpreadRadius: 0.0,
+          glowOpacity: 0.48,
         ),
       ),
     );
@@ -2133,12 +2136,21 @@ class GrassBagGlass extends StatelessWidget {
     // Wrap `GlassGlow` INSIDE `GlassContainer` around `clippedChild` (matching `GlassButton`) so:
     // 1) `_RenderGlassGlowLayer._propagateToAncestorLiquidGlass()` finds `GlassContainer`'s layer,
     // 2) In grouped `useOwnLayer: false` bars, `GlassGlow` never paints on top of child text!
-    final Widget innerContent = interactiveGlow
+    // Keep glow strictly off on desktop pointer surfaces (where wide radial spotlights clip awkwardly)
+    // and ultra-restrained on touch surfaces.
+    final isDesktopPointer = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux);
+    final Widget innerContent = (interactiveGlow && !isDesktopPointer)
         ? GlassGlow(
             clipper: ShapeBorderClipper(shape: matchingFlutterShape),
-            glowColor: (tintColor ?? t.primaryHi).withValues(alpha: t.isDark ? 0.28 : 0.18),
-            glowRadius: 1.35,
-            glowBlurRadius: 12.0,
+            glowColor: Color.lerp(Colors.white, tintColor ?? t.primaryHi, 0.20)!
+                .withValues(alpha: t.isDark ? 0.11 : 0.14),
+            glowRadius: 0.72,
+            glowBlurRadius: 6.0,
+            glowOpacity: 0.60,
+            glowOnTapOnly: true,
             hitTestBehavior: HitTestBehavior.translucent,
             child: clippedChild,
           )
@@ -2409,6 +2421,10 @@ class GrassBagGlassCircleButton extends StatelessWidget {
       thickness: math.min(rawNavSettings.thickness, math.min(size * 0.43, 18.0)),
       shadow: const [],
     );
+    final isDesktopPointer = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux);
     Widget btn = Semantics(
       button: true,
       label: tooltip,
@@ -2426,16 +2442,23 @@ class GrassBagGlassCircleButton extends StatelessWidget {
         tintColor: tintColor,
         platformViewBackdrop: platformViewBackdrop,
         settings: clampedButtonSettings,
-        // Yield scale & drag stretch cleanly during long-press scrub AND inside Scrollables
-        // so scrolling over buttons never triggers 500ms jelly stretch bounce or press flash!
-        interactionScale: (longPressActive || inScrollable) ? 1.0 : 1.055,
-        stretch: (longPressActive || inScrollable) ? 0.0 : (effectiveOwnLayer ? 0.24 : 0.0),
+        // Yield scale & drag stretch cleanly on desktop pointers, during long-press scrub,
+        // and inside Scrollables so hover/click stays crisp and Apple-native (no rubbery bloat or fog!).
+        interactionScale: (isDesktopPointer || longPressActive || inScrollable) ? 1.0 : 1.04,
+        stretch: (isDesktopPointer || longPressActive || inScrollable)
+            ? 0.0
+            : (effectiveOwnLayer ? 0.18 : 0.0),
         persistPressOnDrag: !inScrollable,
         anchorStretch: true,
-        glowRadius: inScrollable ? 0.0 : null,
-        glowColor: inScrollable
+        ambientBaseLight: isDesktopPointer ? (t.isDark ? 0.08 : 0.12) : null,
+        pressLightColor: Colors.white.withValues(alpha: t.isDark ? 0.60 : 0.78),
+        glowRadius: (isDesktopPointer || inScrollable) ? 0.0 : 0.82,
+        glowBlurRadius: 6.0,
+        glowOpacity: 0.52,
+        glowColor: (isDesktopPointer || inScrollable)
             ? Colors.transparent
-            : (tintColor ?? t.primaryHi).withValues(alpha: t.isDark ? 0.34 : 0.22),
+            : Color.lerp(Colors.white, tintColor ?? t.primaryHi, 0.22)!
+                .withValues(alpha: t.isDark ? 0.16 : 0.14),
         child: iconWidget,
       ),
     );
@@ -2630,6 +2653,10 @@ class GrassBagGlassPillButton extends StatelessWidget {
             : LiquidRoundedSuperellipse(borderRadius: borderRadius));
 
     final inScrollable = Scrollable.maybeOf(context) != null;
+    final isDesktopPointer = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux);
     Widget pillBtn = Semantics(
       button: true,
       child: GlassButton.custom(
@@ -2646,14 +2673,21 @@ class GrassBagGlassPillButton extends StatelessWidget {
         style: GlassButtonStyle.filled,
         tintColor: prominent ? null : tintColor,
         settings: resolvedSettings,
-        interactionScale: (longPressActive || inScrollable) ? 1.0 : 1.035,
-        stretch: (longPressActive || inScrollable) ? 0.0 : (effectiveOwnLayer ? 0.18 : 0.0),
+        interactionScale: (isDesktopPointer || longPressActive || inScrollable) ? 1.0 : 1.028,
+        stretch: (isDesktopPointer || longPressActive || inScrollable)
+            ? 0.0
+            : (effectiveOwnLayer ? 0.14 : 0.0),
         persistPressOnDrag: !inScrollable,
         anchorStretch: true,
-        glowRadius: inScrollable ? 0.0 : null,
-        glowColor: inScrollable
+        ambientBaseLight: isDesktopPointer ? (t.isDark ? 0.075 : 0.11) : null,
+        pressLightColor: Colors.white.withValues(alpha: t.isDark ? 0.58 : 0.76),
+        glowRadius: (isDesktopPointer || inScrollable) ? 0.0 : 0.82,
+        glowBlurRadius: 6.0,
+        glowOpacity: 0.50,
+        glowColor: (isDesktopPointer || inScrollable)
             ? Colors.transparent
-            : (tintColor ?? t.primaryHi).withValues(alpha: t.isDark ? 0.26 : 0.18),
+            : Color.lerp(Colors.white, tintColor ?? t.primaryHi, 0.22)!
+                .withValues(alpha: t.isDark ? 0.15 : 0.13),
         child: Padding(
           padding: padding,
           child: child,
@@ -2984,18 +3018,13 @@ class GrassBagGlassSwitch extends StatelessWidget {
       );
     }
 
-    if (GrassBagAppleNativeUi.shouldUseNativeControls(context)) {
-      return GrassBagAppleNativeSwitch(
+    if (GrassBagAppleNativeUi.shouldUseAppleHigControls(context)) {
+      return GrassBagUiAdapter.of(context).buildSwitch(
+        context,
         value: value,
         onChanged: onChanged,
-        isDark: t.isDark,
+        tier: effectiveTier,
         activeColor: resolvedActive,
-        fallback: _GrassBagSolidSpringSwitch(
-          value: value,
-          onChanged: null,
-          activeColor: resolvedActive,
-          inactiveColor: resolvedInactive,
-        ),
       );
     }
 
@@ -3439,23 +3468,14 @@ class GrassBagSegmentedControl extends StatelessWidget {
       );
     }
 
-    if (labels.length <= 5 && GrassBagAppleNativeUi.shouldUseNativeControls(context)) {
-      return GrassBagAppleNativeSegmentedControl(
+    if (GrassBagAppleNativeUi.shouldUseAppleHigControls(context)) {
+      return GrassBagUiAdapter.of(context).buildSegmentedControl(
+        context,
         labels: labels,
         selectedIndex: safeIdx,
         onSelected: handleSelect,
-        isDark: t.isDark,
+        tier: effectiveTier,
         height: height,
-        fallback: _GrassBagSolidSpringSegmentedControl(
-          labels: labels,
-          selectedIndex: safeIdx,
-          onSelected: handleSelect,
-          height: height,
-          bgColor: bg,
-          indicatorColor: solidIndicator,
-          selectedStyle: selectedStyle,
-          unselectedStyle: unselectedStyle,
-        ),
       );
     }
 
@@ -4216,14 +4236,15 @@ class GrassBagGlassSlider extends StatelessWidget {
       );
     }
 
-    if (GrassBagAppleNativeUi.shouldUseNativeControls(context)) {
-      return GrassBagAppleNativeSlider(
+    if (GrassBagAppleNativeUi.shouldUseAppleHigControls(context)) {
+      return GrassBagUiAdapter.of(context).buildSlider(
+        context,
         value: clampedVal,
         min: min,
         max: safeMax,
         divisions: divisions,
-        isDark: t.isDark,
         activeColor: resolvedActive,
+        tier: resolvedTier,
         onChanged: onChanged,
         onChangeEnd: onChangeEnd,
       );
@@ -5191,8 +5212,11 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
     with TickerProviderStateMixin {
   final _SpringTickProxy _tickProxy = _SpringTickProxy();
   final ValueNotifier<Offset> _pointerPosNotifier = ValueNotifier<Offset>(Offset.zero);
+  final ValueNotifier<bool> _hoveredNotifier = ValueNotifier<bool>(false);
   late final Listenable _glowRepaintListenable =
-      Listenable.merge([_tickProxy, _pointerPosNotifier]);
+      Listenable.merge([_tickProxy, _pointerPosNotifier, _hoveredNotifier]);
+  late final Listenable _visualListenable =
+      Listenable.merge([_tickProxy, _hoveredNotifier]);
   SingleSpringController? _pressSpring;
   SingleSpringController? _dragXSpring;
   SingleSpringController? _dragYSpring;
@@ -5270,6 +5294,7 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
     _dragXSpring?.dispose();
     _dragYSpring?.dispose();
     _pointerPosNotifier.dispose();
+    _hoveredNotifier.dispose();
     _tickProxy.dispose();
     super.dispose();
   }
@@ -5344,13 +5369,15 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
     // Omit unconditional per-button RepaintBoundary (saves 10-25+ offscreen GPU textures
     // per chat turn inside SliverList.builder, which already isolates each turn boundary!).
     final inner = ListenableBuilder(
-      listenable: _tickProxy,
+      listenable: _visualListenable,
       child: widget.child,
       builder: (context, child) {
         final p = _pressSpring?.value ?? 0.0;
+        final hovered = _hoveredNotifier.value && widget.enabled;
         final dx = _dragXSpring?.value ?? 0.0;
         final dy = _dragYSpring?.value ?? 0.0;
         final atRest = p.abs() < 0.0005 && dx.abs() < 0.01 && dy.abs() < 0.01;
+        final hasExplicitShape = widget.isCircle || widget.borderRadius != null;
 
         final double uniformScale;
         final Matrix4 mat;
@@ -5367,6 +5394,9 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
             ..scaleByDouble(uniformScale, uniformScale, 1.0, 1.0);
         }
 
+        final showSpecular = (widget.enablePointerGlow && p > 0.01) ||
+            (hasExplicitShape && (hovered || p > 0.01));
+
         return LiquidGlassSelfScaleScope(
           selfScaled: LiquidGlassSelfScaleScope.of(context) ||
               (!atRest && uniformScale < LiquidGlassSelfScaleScope.freezeScaleThreshold),
@@ -5374,11 +5404,13 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
             alignment: Alignment.center,
             transform: mat,
             child: CustomPaint(
-              foregroundPainter: (widget.enablePointerGlow && p > 0.01)
+              foregroundPainter: showSpecular
                   ? _KyantPointerGlowPainter(
                       repaint: _glowRepaintListenable,
                       centerNotifier: _pointerPosNotifier,
-                      progress: p.clamp(0.0, 1.0),
+                      progress: widget.enablePointerGlow ? p.clamp(0.0, 1.0) : 0.0,
+                      hoverStrength: hovered ? 1.0 : 0.0,
+                      pressVeil: hasExplicitShape ? p.clamp(0.0, 1.0) : 0.0,
                       isDark: t.isDark,
                       accent: t.primaryHi,
                       borderRadius: widget.borderRadius,
@@ -5399,6 +5431,14 @@ class _GrassBagSpringTapState extends State<GrassBagSpringTap>
 
     return MouseRegion(
       cursor: widget.enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      onEnter: widget.enabled
+          ? (_) {
+              if (!_hoveredNotifier.value) _hoveredNotifier.value = true;
+            }
+          : null,
+      onExit: (_) {
+        if (_hoveredNotifier.value) _hoveredNotifier.value = false;
+      },
       child: Listener(
         behavior: HitTestBehavior.translucent,
         onPointerDown: widget.enabled
@@ -5505,6 +5545,8 @@ class _KyantPointerGlowPainter extends CustomPainter {
     required super.repaint,
     required this.centerNotifier,
     required this.progress,
+    this.hoverStrength = 0.0,
+    this.pressVeil = 0.0,
     required this.isDark,
     required this.accent,
     this.borderRadius,
@@ -5518,6 +5560,8 @@ class _KyantPointerGlowPainter extends CustomPainter {
 
   final ValueNotifier<Offset> centerNotifier;
   final double progress;
+  final double hoverStrength;
+  final double pressVeil;
   final bool isDark;
   final Color accent;
   final double? borderRadius;
@@ -5530,61 +5574,28 @@ class _KyantPointerGlowPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (size.isEmpty || progress <= 0.005) return;
-    final radius = math.max(size.shortestSide * 1.15, 36.0);
+    if (size.isEmpty) return;
+    if (progress <= 0.005 && hoverStrength <= 0.005 && pressVeil <= 0.005) return;
     final rect = Offset.zero & size;
+    final hasExplicitShape = isCircle || borderRadius != null;
     final isCapsule = !isCircle && borderRadius != null && borderRadius! >= 900;
     final clipR = isCapsule
         ? size.shortestSide * 0.5
         : (borderRadius ?? math.min(size.shortestSide * 0.5, 18.0))
             .clamp(0.0, size.shortestSide * 0.5);
-    final padX = minHitWidth != null ? math.max(0.0, (minHitWidth! - size.width) * 0.5) : 0.0;
-    final padY = minHitHeight != null ? math.max(0.0, (minHitHeight! - size.height) * 0.5) : 0.0;
-    // Map outer-Listener pointer coordinates through the inverse of `Transform(center, translate + scale)`
-    // so the specular spotlight tracks the exact contact point to 0.00px!
-    final rawLocal = centerNotifier.value - Offset(padX, padY) - Offset(translateX, translateY);
-    final boxCenter = rect.center;
-    final invS = scale.abs() > 0.05 ? (1.0 / scale) : 1.0;
-    final center = boxCenter + (rawLocal - boxCenter) * invS;
 
-    final spotColor = Color.lerp(Colors.white, accent, isDark ? 0.22 : 0.36)!;
-    final blend = isDark ? BlendMode.plus : BlendMode.srcOver;
-    canvas.save();
-    if (isCircle) {
-      canvas.clipPath(Path()..addOval(rect));
-    } else if (isCapsule) {
-      canvas.clipRRect(RRect.fromRectAndRadius(rect, Radius.circular(clipR)));
-    } else {
-      canvas.clipRSuperellipse(RSuperellipse.fromRectAndRadius(rect, Radius.circular(clipR)));
+    void clipToShape() {
+      if (isCircle) {
+        canvas.clipPath(Path()..addOval(rect));
+      } else if (isCapsule) {
+        canvas.clipRRect(RRect.fromRectAndRadius(rect, Radius.circular(clipR)));
+      } else {
+        canvas.clipRSuperellipse(RSuperellipse.fromRectAndRadius(rect, Radius.circular(clipR)));
+      }
     }
-    final paint = Paint()
-      ..blendMode = blend
-      ..shader = RadialGradient(
-        colors: [
-          spotColor.withValues(alpha: (isDark ? 0.16 : 0.22) * progress),
-          spotColor.withValues(alpha: (isDark ? 0.04 : 0.08) * progress),
-          spotColor.withValues(alpha: 0.0),
-        ],
-        stops: const [0.0, 0.45, 1.0],
-      ).createShader(Rect.fromCircle(center: center, radius: radius));
-    canvas.drawRect(rect, paint);
-    canvas.restore();
 
-    // Only draw rim glint when explicit shape geometry (`isCircle` or `borderRadius`) was given
-    // — NEVER draw a stray guessed border over unclipped rows, icons, or margined children!
-    if (isCircle || borderRadius != null) {
-      final rimColor = isDark ? Colors.white : Color.lerp(Colors.white, accent, 0.30)!;
-      final rimPaint = Paint()
-        ..blendMode = blend
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 0.85
-        ..shader = RadialGradient(
-          colors: [
-            rimColor.withValues(alpha: (isDark ? 0.26 : 0.44) * progress),
-            rimColor.withValues(alpha: 0.0),
-          ],
-        ).createShader(Rect.fromCircle(center: center, radius: radius * 0.92));
-      final inset = rect.deflate(0.425);
+    void strokeInsetShape(Paint rimPaint) {
+      final inset = rect.deflate(0.35);
       if (isCircle) {
         canvas.drawOval(inset, rimPaint);
       } else if (isCapsule) {
@@ -5596,17 +5607,89 @@ class _KyantPointerGlowPainter extends CustomPainter {
         canvas.drawRSuperellipse(
           RSuperellipse.fromRectAndRadius(
             inset,
-            Radius.circular((clipR - 0.425).clamp(0.0, inset.shortestSide * 0.5)),
+            Radius.circular((clipR - 0.35).clamp(0.0, inset.shortestSide * 0.5)),
           ),
           rimPaint,
         );
       }
+    }
+
+    // 1. Crisp, uniform Apple-native hover/press surface veil & hairline specular rim
+    //    (strictly clipped to explicit shapes so zero blotches or rectangular seams ever appear).
+    if (hasExplicitShape && (hoverStrength > 0.005 || pressVeil > 0.005)) {
+      final veilAlpha = isDark
+          ? (hoverStrength * 0.045 + pressVeil * 0.065).clamp(0.0, 0.11)
+          : (hoverStrength * 0.032 + pressVeil * 0.055).clamp(0.0, 0.09);
+      final veilColor = isDark ? Colors.white : Colors.black;
+      canvas.save();
+      clipToShape();
+      canvas.drawRect(rect, Paint()..color = veilColor.withValues(alpha: veilAlpha));
+      canvas.restore();
+
+      if (hoverStrength > 0.005) {
+        final rimAlpha = isDark ? 0.11 * hoverStrength : 0.07 * hoverStrength;
+        final rimPaint = Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 0.65
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              (isDark ? Colors.white : Colors.black).withValues(alpha: rimAlpha),
+              (isDark ? Colors.white : Colors.black).withValues(alpha: rimAlpha * 0.25),
+            ],
+          ).createShader(rect);
+        strokeInsetShape(rimPaint);
+      }
+    }
+
+    // 2. Restrained micro-specular pointer sheen when `enablePointerGlow: true` is active.
+    if (progress <= 0.005) return;
+    final radius = math.max(size.shortestSide * 0.82, 28.0);
+    final padX = minHitWidth != null ? math.max(0.0, (minHitWidth! - size.width) * 0.5) : 0.0;
+    final padY = minHitHeight != null ? math.max(0.0, (minHitHeight! - size.height) * 0.5) : 0.0;
+    final rawLocal = centerNotifier.value - Offset(padX, padY) - Offset(translateX, translateY);
+    final boxCenter = rect.center;
+    final invS = scale.abs() > 0.05 ? (1.0 / scale) : 1.0;
+    final center = boxCenter + (rawLocal - boxCenter) * invS;
+
+    final spotColor = Color.lerp(Colors.white, accent, isDark ? 0.14 : 0.22)!;
+    canvas.save();
+    clipToShape();
+    final paint = Paint()
+      ..blendMode = BlendMode.srcOver
+      ..shader = RadialGradient(
+        colors: [
+          spotColor.withValues(alpha: (isDark ? 0.075 : 0.095) * progress),
+          spotColor.withValues(alpha: (isDark ? 0.030 : 0.040) * progress),
+          spotColor.withValues(alpha: 0.0),
+        ],
+        stops: const [0.0, 0.42, 1.0],
+      ).createShader(Rect.fromCircle(center: center, radius: radius));
+    canvas.drawRect(rect, paint);
+    canvas.restore();
+
+    if (hasExplicitShape) {
+      final rimColor = isDark ? Colors.white : Color.lerp(Colors.white, accent, 0.20)!;
+      final rimPaint = Paint()
+        ..blendMode = BlendMode.srcOver
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.65
+        ..shader = RadialGradient(
+          colors: [
+            rimColor.withValues(alpha: (isDark ? 0.14 : 0.20) * progress),
+            rimColor.withValues(alpha: 0.0),
+          ],
+        ).createShader(Rect.fromCircle(center: center, radius: radius * 0.88));
+      strokeInsetShape(rimPaint);
     }
   }
 
   @override
   bool shouldRepaint(covariant _KyantPointerGlowPainter old) =>
       old.progress != progress ||
+      old.hoverStrength != hoverStrength ||
+      old.pressVeil != pressVeil ||
       old.isDark != isDark ||
       old.accent != accent ||
       old.borderRadius != borderRadius ||
@@ -5804,16 +5887,20 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
             specularSharpness: GlassSpecularSharpness.medium,
             shadow: [
               BoxShadow(
-                color: bg.withValues(alpha: t.isDark ? 0.26 : 0.20),
-                blurRadius: 12,
+                color: Colors.black.withValues(alpha: t.isDark ? 0.24 : 0.12),
+                blurRadius: 8,
                 blurStyle: BlurStyle.outer,
-                offset: const Offset(0, 4),
+                offset: const Offset(0, 2.5),
               ),
             ],
           );
 
     final inScrollable = Scrollable.maybeOf(context) != null;
     final longPressActive = isGrassBagLongPressActive(context);
+    final isDesktopPointer = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux);
     return Semantics(
       button: true,
       enabled: active,
@@ -5833,12 +5920,18 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
         style: GlassButtonStyle.filled,
         color: renderAsSolidCapsule ? bg.withValues(alpha: insideGlass && !isSolid ? 0.92 : 1.0) : null,
         settings: glassSettings,
-        interactionScale: (inScrollable || longPressActive) ? 1.0 : 1.03,
-        stretch: (inScrollable || longPressActive || !useOwn) ? 0.0 : 0.18,
+        interactionScale: (isDesktopPointer || inScrollable || longPressActive) ? 1.0 : 1.025,
+        stretch: (isDesktopPointer || inScrollable || longPressActive || !useOwn) ? 0.0 : 0.14,
         persistPressOnDrag: !inScrollable,
         anchorStretch: true,
-        glowRadius: inScrollable ? 0.0 : 1.35,
-        glowColor: inScrollable ? Colors.transparent : Colors.white.withValues(alpha: 0.28),
+        ambientBaseLight: isDesktopPointer ? 0.09 : null,
+        pressLightColor: Colors.white.withValues(alpha: 0.68),
+        glowRadius: (isDesktopPointer || inScrollable) ? 0.0 : 0.85,
+        glowBlurRadius: 6.0,
+        glowOpacity: 0.52,
+        glowColor: (isDesktopPointer || inScrollable)
+            ? Colors.transparent
+            : Colors.white.withValues(alpha: 0.16),
         child: labelRow,
       ),
     );
@@ -5991,6 +6084,10 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
 
     final inScrollable = Scrollable.maybeOf(context) != null;
     final longPressActive = isGrassBagLongPressActive(context);
+    final isDesktopPointer = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux);
     return Semantics(
       button: true,
       enabled: active,
@@ -6014,14 +6111,19 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
         style: GlassButtonStyle.filled,
         color: renderAsSolidCapsule ? solidBg : null,
         settings: glassSettings,
-        interactionScale: (inScrollable || longPressActive) ? 1.0 : 1.03,
-        stretch: (inScrollable || longPressActive || !useOwn) ? 0.0 : 0.16,
+        interactionScale: (isDesktopPointer || inScrollable || longPressActive) ? 1.0 : 1.025,
+        stretch: (isDesktopPointer || inScrollable || longPressActive || !useOwn) ? 0.0 : 0.12,
         persistPressOnDrag: !inScrollable,
         anchorStretch: true,
-        glowRadius: inScrollable ? 0.0 : 1.35,
-        glowColor: inScrollable
+        ambientBaseLight: isDesktopPointer ? (t.isDark ? 0.075 : 0.10) : null,
+        pressLightColor: Colors.white.withValues(alpha: t.isDark ? 0.56 : 0.72),
+        glowRadius: (isDesktopPointer || inScrollable) ? 0.0 : 0.82,
+        glowBlurRadius: 6.0,
+        glowOpacity: 0.48,
+        glowColor: (isDesktopPointer || inScrollable)
             ? Colors.transparent
-            : (destructive ? t.err : t.primaryHi).withValues(alpha: 0.24),
+            : Color.lerp(Colors.white, destructive ? t.err : t.primaryHi, 0.22)!
+                .withValues(alpha: 0.15),
         child: labelRow,
       ),
     );
@@ -6428,21 +6530,30 @@ class GrassBagUnifiedHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (GrassBagAppleNativeUi.isMacOs) {
+      return ValueListenableBuilder<bool>(
+        valueListenable: GrassBagAppleNativeUi.macWindowFullScreen,
+        builder: (ctx, isFull, _) => _buildHeader(ctx, isMacFullScreen: isFull),
+      );
+    }
+    return _buildHeader(context, isMacFullScreen: false);
+  }
+
+  Widget _buildHeader(BuildContext context, {required bool isMacFullScreen}) {
     final t = GrassBagTokens.of(context);
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
-    final viewPad = MediaQuery.viewPaddingOf(context);
-    final isIpad = GrassBagAppleNativeUi.isIpad(context);
-    final topPad = isIpad ? math.max(viewPad.top, 14.0) : viewPad.top;
-    final macTrafficInset = GrassBagAppleNativeUi.isMacOs
-        ? () {
-            final box = context.findRenderObject();
-            if (box is RenderBox && box.hasSize && box.attached) {
-              if (box.localToGlobal(Offset.zero).dx > 60.0) return 0.0;
-            }
-            return GrassBagAppleNativeUi.macTrafficLightsInset();
-          }()
-        : 0.0;
-    final leftPad = math.max(12.0 + viewPad.left, 12.0 + macTrafficInset);
+    final metrics = GbViewportMetrics.of(
+      context,
+      isMacFullScreenOverride: isMacFullScreen,
+    );
+    final chromeScope = GbWindowChromeScope.maybeOf(context);
+    final reserveMacTitlebar = chromeScope?.reserveMacTitlebar ?? true;
+    final showDragStrip = chromeScope?.showWindowDragStrip ?? reserveMacTitlebar;
+    final viewPad = metrics.viewPadding;
+    final macTitlebarH = reserveMacTitlebar ? metrics.macTitlebarHeight : 0.0;
+    final topPad = metrics.isMacOs ? macTitlebarH : metrics.effectiveTopInset;
+    final topMargin = topPad + (metrics.isMacOs ? 6.0 : 12.0);
+    final leftPad = 12.0 + viewPad.left;
     final rightPad = 12.0 + viewPad.right;
     final rawTrailingCount = _trailingItemCount(trailing);
     final trailingCount = minTrailingSlots != null && minTrailingSlots! > rawTrailingCount
@@ -6499,7 +6610,7 @@ class GrassBagUnifiedHeader extends StatelessWidget {
     );
 
     final rawHeaderRow = Padding(
-      padding: EdgeInsets.fromLTRB(leftPad, topPad + 12, rightPad, 10),
+      padding: EdgeInsets.fromLTRB(leftPad, topMargin, rightPad, 10),
       child: SizedBox(
         height: 44,
         child: GrassBagGlassBarLayer(
@@ -6607,7 +6718,7 @@ class GrassBagUnifiedHeader extends StatelessWidget {
       bindings: <ShortcutActivator, VoidCallback>{
         const SingleActivator(LogicalKeyboardKey.bracketLeft, meta: true): onBack,
       },
-      child: GrassBagAppleNativeUi.isMacOs
+      child: (metrics.isMacOs && showDragStrip && !isMacFullScreen)
           ? Stack(
               clipBehavior: Clip.none,
               children: [
@@ -6615,7 +6726,7 @@ class GrassBagUnifiedHeader extends StatelessWidget {
                   top: 0,
                   left: 0,
                   right: 0,
-                  child: GrassBagMacWindowDragArea(height: 28),
+                  child: GbMacTitlebarStrip(height: 28),
                 ),
                 rawHeaderRow,
               ],

@@ -1285,7 +1285,88 @@ final class GrassBagIosBridge: NSObject,
     return FlutterStandardTypedData(bytes: png)
   }
 
-  // MARK: - LAN Discovery & Local IPs
+  // MARK: - LAN Discovery, Bonjour (_grassbag._tcp) & Local IPs
+
+  private func discoverBonjourServicesSync(timeoutSec: TimeInterval = 0.70) -> [(host: String, port: Int, name: String)] {
+    final class Collector: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+      let lock = NSLock()
+      var resolving: [NetService] = []
+      var results: [(host: String, port: Int, name: String)] = []
+
+      func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        lock.lock()
+        resolving.append(service)
+        lock.unlock()
+        service.delegate = self
+        service.resolve(withTimeout: 0.55)
+      }
+
+      func netServiceDidResolveAddress(_ sender: NetService) {
+        let port = sender.port
+        guard port > 0 else { return }
+        var resolvedIp: String?
+        if let addrs = sender.addresses {
+          for data in addrs {
+            data.withUnsafeBytes { rawBuf in
+              guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: sockaddr.self) else { return }
+              if base.pointee.sa_family == UInt8(AF_INET) {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(base, socklen_t(base.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                  let ip = String(cString: hostBuf)
+                  if !ip.hasPrefix("169.254.") && !ip.hasPrefix("127.") {
+                    resolvedIp = ip
+                  }
+                }
+              }
+            }
+            if resolvedIp != nil { break }
+          }
+        }
+        let targetHost = resolvedIp ?? sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        guard !targetHost.isEmpty else { return }
+        lock.lock()
+        if !results.contains(where: { $0.host == targetHost && $0.port == port }) {
+          results.append((host: targetHost, port: port, name: sender.name))
+        }
+        lock.unlock()
+      }
+    }
+
+    let collector = Collector()
+    let doneSem = DispatchSemaphore(value: 0)
+    DispatchQueue.main.async {
+      let browser = NetServiceBrowser()
+      browser.delegate = collector
+      browser.searchForServices(ofType: "_grassbag._tcp.", inDomain: "local.")
+      DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec) {
+        browser.stop()
+        collector.lock.lock()
+        for s in collector.resolving { s.stop() }
+        collector.resolving.removeAll()
+        collector.lock.unlock()
+        doneSem.signal()
+      }
+    }
+    _ = doneSem.wait(timeout: .now() + timeoutSec + 0.35)
+    collector.lock.lock()
+    let out = collector.results
+    collector.lock.unlock()
+    return out
+  }
+
+  private func parseSseProbeJson(_ data: Data?) -> [String: Any]? {
+    guard let data = data, let text = String(data: data, encoding: .utf8) else { return nil }
+    for rawLine in text.components(separatedBy: .newlines) {
+      let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard trimmed.hasPrefix("data:") else { continue }
+      let jsonStr = trimmed.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+      if let jsonData = jsonStr.data(using: .utf8),
+         let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+        return obj
+      }
+    }
+    return nil
+  }
 
   private func getLocalIPv4Addresses() -> [String] {
     var addresses: [String] = []
@@ -1313,11 +1394,62 @@ final class GrassBagIosBridge: NSObject,
   }
 
   private func probeEndpointSync(host: String, port: Int, session: URLSession) -> [String: Any]? {
+    var probeMeta: [String: Any]?
+    var latencyMs = 1
+
+    if let probeURL = URL(string: "http://\(host):\(port)/plugins/events?probe=1") {
+      let sem0 = DispatchSemaphore(value: 0)
+      let start0 = DispatchTime.now()
+      var pReq = URLRequest(url: probeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.45)
+      pReq.httpMethod = "GET"
+      session.dataTask(with: pReq) { data, resp, _ in
+        defer { sem0.signal() }
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+        if let parsed = self.parseSseProbeJson(data) {
+          probeMeta = parsed
+          latencyMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - start0.uptimeNanoseconds) / 1_000_000))
+        }
+      }.resume()
+      _ = sem0.wait(timeout: .now() + 0.55)
+    }
+
+    func sanitizeDshVer(_ raw: String?) -> String {
+      guard let v = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else { return "" }
+      let low = v.lowercased()
+      if low == "desktop" || low == "unknown" || low == "web" || low == "gbridge" || low == "lan-bridge" {
+        return ""
+      }
+      return v.rangeOfCharacter(from: .decimalDigits) != nil ? v : ""
+    }
+
+    if let meta = probeMeta {
+      let hasGbridge = (meta["hasGbridge"] as? Bool) ?? false
+      let surfaceRaw = (meta["surface"] as? String) ?? (hasGbridge ? "lan-bridge" : "vanilla")
+      let hostNameRaw = (meta["hostName"] as? String) ?? ""
+      let cleanHost = hostNameRaw.replacingOccurrences(of: ".local", with: "")
+      var dshVer = ""
+      if let graph = meta["graph"] as? [String: Any],
+         let release = graph["release"] as? [String: Any],
+         let ver = release["version"] as? String {
+        dshVer = sanitizeDshVer(ver)
+      }
+      return [
+        "name": cleanHost.isEmpty ? "DSH (\(host):\(port))" : "\(cleanHost) (:\(port))",
+        "address": "http://\(host):\(port)",
+        "latencyMs": latencyMs,
+        "isDsh": true,
+        "hasGbridge": hasGbridge,
+        "requiresAuth": (meta["requiresAuth"] as? Bool) ?? true,
+        "surface": surfaceRaw == "desktop" ? "lan-bridge" : surfaceRaw,
+        "dshVersion": dshVer,
+      ]
+    }
+
     let sem = DispatchSemaphore(value: 0)
     var found: [String: Any]?
     let start = DispatchTime.now()
 
-    guard let gbridgeURL = URL(string: "http://\(host):\(port)/gbridge/v1/ping") else { return nil }
+    guard let gbridgeURL = URL(string: "http://\(host):\(port)/gbridge/v1/capabilities") else { return nil }
     var req = URLRequest(url: gbridgeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.55)
     req.httpMethod = "GET"
     session.dataTask(with: req) { data, resp, _ in
@@ -1325,10 +1457,10 @@ final class GrassBagIosBridge: NSObject,
       guard let http = resp as? HTTPURLResponse else { return }
       let ms = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
       if http.statusCode == 200 || http.statusCode == 401 || http.statusCode == 403 {
-        var dshVer: String?
+        var dshVer = ""
         if let data = data,
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-          dshVer = json["dshVersion"] as? String
+          dshVer = sanitizeDshVer(json["dshVersion"] as? String)
         }
         found = [
           "name": "DSH (\(host):\(port))",
@@ -1338,7 +1470,7 @@ final class GrassBagIosBridge: NSObject,
           "hasGbridge": true,
           "requiresAuth": http.statusCode == 401 || http.statusCode == 403,
           "surface": port == 3081 ? "lan-bridge" : "gbridge",
-          "dshVersion": dshVer ?? "",
+          "dshVersion": dshVer,
         ]
       }
     }.resume()
@@ -1379,8 +1511,14 @@ final class GrassBagIosBridge: NSObject,
       let session = URLSession(configuration: cfg)
       defer { session.finishTasksAndInvalidate() }
 
+      let bonjourHits = self.discoverBonjourServicesSync(timeoutSec: 0.70)
       let ports = Array(Set([port, 3081, 3080])).sorted()
       var targets: [(String, Int)] = []
+      for b in bonjourHits {
+        if !targets.contains(where: { $0.0 == b.host && $0.1 == b.port }) {
+          targets.append((b.host, b.port))
+        }
+      }
       let localIps = self.getLocalIPv4Addresses()
       for ip in localIps.prefix(2) {
         let parts = ip.split(separator: ".")
@@ -1397,13 +1535,17 @@ final class GrassBagIosBridge: NSObject,
 
       let lock = NSLock()
       var discovered: [[String: Any]] = []
+      var seenAddresses = Set<String>()
       let queue = OperationQueue()
       queue.maxConcurrentOperationCount = 48
       for (h, p) in targets {
         queue.addOperation {
-          if let hit = self.probeEndpointSync(host: h, port: p, session: session) {
+          if let hit = self.probeEndpointSync(host: h, port: p, session: session),
+             let addr = hit["address"] as? String {
             lock.lock()
-            discovered.append(hit)
+            if seenAddresses.insert(addr).inserted {
+              discovered.append(hit)
+            }
             lock.unlock()
           }
         }

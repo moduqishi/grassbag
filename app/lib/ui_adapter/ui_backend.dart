@@ -1,0 +1,173 @@
+import 'package:flutter/widgets.dart';
+
+import '../theme/grassbag_theme.dart';
+
+/// Semantic button visual variant mapped cleanly by every [GbUiRenderBackend].
+enum GbButtonVariant {
+  primary,
+  secondary,
+  danger,
+  ghost,
+}
+
+/// Semantic tone for alerts, badges, and metrics.
+enum GbSemanticTone {
+  neutral,
+  accent,
+  ok,
+  warn,
+  error,
+  muted,
+}
+
+/// Decoupled Render Backend interface for the GrassBag UI Adapter Layer.
+///
+/// Every core control and declarative Mini-App / SDUI primitive renders through this
+/// contract. Today [FlutterImpellerUiBackend] powers Android, iOS, iPadOS, macOS, and
+/// Web with zero broken inline PlatformViews; in the future, a pure SwiftUI / AppKit /
+/// UIKit backend can implement the exact same contract without changing business screens
+/// or Mini-App schemas.
+abstract class GbUiRenderBackend {
+  const GbUiRenderBackend();
+
+  String get backendId;
+
+  /// False when controls are rendered cleanly on the GPU compositor without
+  /// embedding `AppKitView` / `UiKitView` PlatformViews inside scrollables or glass layers.
+  bool get usesInlinePlatformViews => false;
+
+  Widget buildSwitch(
+    BuildContext context, {
+    required bool value,
+    required ValueChanged<bool>? onChanged,
+    required GrassBagGlassTier tier,
+    Color? activeColor,
+  });
+
+  Widget buildSlider(
+    BuildContext context, {
+    required double value,
+    required double min,
+    required double max,
+    required ValueChanged<double>? onChanged,
+    ValueChanged<double>? onChangeEnd,
+    int? divisions,
+    Color? activeColor,
+    required GrassBagGlassTier tier,
+  });
+
+  Widget buildSegmentedControl(
+    BuildContext context, {
+    required List<String> labels,
+    required int selectedIndex,
+    required ValueChanged<int> onSelected,
+    required GrassBagGlassTier tier,
+    double height = 38.0,
+  });
+
+  Widget buildButton(
+    BuildContext context, {
+    required String label,
+    required VoidCallback? onTap,
+    required GrassBagGlassTier tier,
+    GbButtonVariant variant = GbButtonVariant.secondary,
+    IconData? icon,
+    double height = 40.0,
+    bool loading = false,
+    bool expanded = false,
+    bool insideGlass = true,
+  });
+
+  Widget buildTextField(
+    BuildContext context, {
+    required TextEditingController controller,
+    String? placeholder,
+    String? label,
+    int maxLines = 1,
+    bool obscureText = false,
+    ValueChanged<String>? onChanged,
+    ValueChanged<String>? onSubmitted,
+  });
+
+  Widget buildChipGroup(
+    BuildContext context, {
+    required List<String> options,
+    required String selected,
+    required ValueChanged<String> onSelected,
+  });
+
+  Widget buildCard(
+    BuildContext context, {
+    required Widget child,
+    double borderRadius = 20.0,
+    EdgeInsetsGeometry padding = const EdgeInsets.all(14),
+    bool elevated = false,
+  });
+
+  Widget buildBadge(
+    BuildContext context, {
+    required String label,
+    GbSemanticTone tone = GbSemanticTone.neutral,
+  });
+
+  Widget buildProgress(
+    BuildContext context, {
+    required double ratio,
+    String? label,
+    GbSemanticTone tone = GbSemanticTone.accent,
+  });
+
+  Widget buildAlert(
+    BuildContext context, {
+    String? title,
+    required String message,
+    GbSemanticTone tone = GbSemanticTone.warn,
+  });
+
+  Widget buildMetric(
+    BuildContext context, {
+    required String label,
+    required String value,
+    String? delta,
+    GbSemanticTone tone = GbSemanticTone.neutral,
+  });
+
+  Widget buildListTile(
+    BuildContext context, {
+    Widget? leading,
+    required String title,
+    String? subtitle,
+    Widget? trailing,
+    bool showChevron = false,
+    VoidCallback? onTap,
+  });
+
+  Widget buildEmptyState(
+    BuildContext context, {
+    required IconData icon,
+    required String title,
+    String? subtitle,
+    String? actionLabel,
+    VoidCallback? onAction,
+    required GrassBagGlassTier tier,
+  });
+}
+
+/// Global coordinator & InheritedWidget scope providing the active [GbUiRenderBackend].
+class GrassBagUiAdapterScope extends InheritedWidget {
+  const GrassBagUiAdapterScope({
+    super.key,
+    required this.backend,
+    required super.child,
+  });
+
+  final GbUiRenderBackend backend;
+
+  static GbUiRenderBackend? maybeOf(BuildContext context) {
+    return context.dependOnInheritedWidgetOfExactType<GrassBagUiAdapterScope>()?.backend;
+  }
+
+  @override
+  bool updateShouldNotify(GrassBagUiAdapterScope oldWidget) =>
+      oldWidget.backend != backend;
+}

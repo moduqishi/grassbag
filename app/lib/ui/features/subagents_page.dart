@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 
 class SubagentsPage extends ConsumerStatefulWidget {
@@ -97,8 +98,9 @@ class _SubagentsPageState extends ConsumerState<SubagentsPage> {
     final state = ref.read(appProvider);
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
-    final topPad = MediaQuery.viewPaddingOf(context).top;
-    final botPad = MediaQuery.viewPaddingOf(context).bottom;
+    final metrics = GbViewportMetrics.of(context);
+    final topPad = metrics.effectiveTopInset;
+    final botPad = metrics.bottomSafeInset;
     final isWide = MediaQuery.sizeOf(context).width >= 760;
 
     final runningCount = state.subagents

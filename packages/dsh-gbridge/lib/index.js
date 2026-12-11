@@ -157,7 +157,52 @@ function isLoopbackHost(rawHost) {
 
 function getLanTokenFilePath() {
   const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
-  return { dshHome, tokenFile: join(dshHome, 'gbridge-lan-token') };
+  return {
+    dshHome,
+    tokenFile: join(dshHome, 'gbridge-lan-token'),
+    runtimeFile: join(dshHome, 'gbridge-runtime.json'),
+  };
+}
+
+function writeLanRuntimeDescriptor({ host, port, surface, bridgeVersion, dshVersion }) {
+  if (!Number.isInteger(port) || port <= 0) return;
+  const { dshHome, runtimeFile } = getLanTokenFilePath();
+  let tmp = '';
+  try {
+    mkdirSync(dshHome, { recursive: true, mode: 0o700 });
+    const payload = JSON.stringify({
+      v: 1,
+      pid: process.pid,
+      host: host || '0.0.0.0',
+      port,
+      surface: surface || 'desktop',
+      bridgeVersion: bridgeVersion || '',
+      dshVersion: dshVersion || '',
+      hostName: hostname(),
+      updatedAt: Date.now(),
+    });
+    tmp = `${runtimeFile}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
+    writeFileSync(tmp, `${payload}\n`, { mode: 0o600 });
+    renameSync(tmp, runtimeFile);
+  } catch (err) {
+    if (tmp) {
+      try { unlinkSync(tmp); } catch (cleanupErr) { ignoreCleanupError(cleanupErr); }
+    }
+    logSuppressed(console, 'lan-runtime', err, { level: 'debug', detail: 'failed to write gbridge-runtime.json' });
+  }
+}
+
+function cleanupLanRuntimeDescriptor(expectedPort) {
+  const { runtimeFile } = getLanTokenFilePath();
+  try {
+    if (!existsSync(runtimeFile)) return;
+    const raw = JSON.parse(readFileSync(runtimeFile, 'utf8'));
+    if (raw && raw.pid === process.pid && (!expectedPort || raw.port === expectedPort)) {
+      unlinkSync(runtimeFile);
+    }
+  } catch (err) {
+    ignoreCleanupError(err);
+  }
 }
 
 function resolveOrCreateLanToken(explicitToken) {
@@ -515,6 +560,7 @@ function scheduleLanTeardown(listenKey, expectedGen, { immediate = false } = {})
       return;
     }
     activeLanListeners.delete(listenKey);
+    cleanupLanRuntimeDescriptor(cur.boundPort);
     destroyLanProxiedSockets(cur);
     const srv = cur.server;
     if (!srv) {
@@ -617,6 +663,13 @@ export function startLanBridgeListener(core, {
     existing.verifyPairCode = verifyPairCode;
     const bound = existing.server.address();
     const boundPort = typeof bound === 'object' && bound ? bound.port : existing.boundPort;
+    writeLanRuntimeDescriptor({
+      host,
+      port: boundPort,
+      surface,
+      bridgeVersion: core?.version,
+      dshVersion: detectDshVersion(core?.gateway?.ctx),
+    });
     logger?.info?.(`[gbridge] LAN bridge hot-swapped on ${host}:${boundPort}`);
     onListening?.({ host, port: boundPort, preferredPort, conflictAvoided: boundPort !== preferredPort });
     return {
@@ -707,7 +760,7 @@ export function startLanBridgeListener(core, {
       if (req.method === 'GET') {
         const dshVer = detectDshVersion(lanCtx);
         const payload = JSON.stringify({
-          graph: { release: { version: dshVer !== 'unknown' ? dshVer : 'desktop' } },
+          graph: { release: { version: dshVer !== 'unknown' ? dshVer : '' } },
           surface: entry.surface,
           hasGbridge: true,
           requiresAuth: true,
@@ -983,6 +1036,13 @@ export function startLanBridgeListener(core, {
       entry.boundPort = actualPort;
       entry.conflictAvoided = preferredPort > 0 && actualPort !== preferredPort;
       entry.lastError = null;
+      writeLanRuntimeDescriptor({
+        host,
+        port: actualPort,
+        surface: entry.surface,
+        bridgeVersion: entry.core?.version,
+        dshVersion: detectDshVersion(entry.core?.gateway?.ctx),
+      });
       const ifaces = listReachableNetworkInterfaces();
       const sampleIp = ifaces[0]?.ip || '127.0.0.1';
       entry.logger?.info?.(

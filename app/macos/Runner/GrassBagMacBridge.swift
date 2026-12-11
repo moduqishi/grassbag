@@ -534,6 +534,11 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   // Local PTY sessions
   private var ptySessions: [String: MacLocalPtySession] = [:]
 
+  // Cached local Mac host environment info
+  private let hostInfoLock = NSLock()
+  private var cachedNodeVersion: String?
+  private var nodeVersionProbed = false
+
   private override init() {
     super.init()
     ttsSynth.delegate = self
@@ -762,12 +767,17 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       }
       result(true)
 
-    // 6. LAN Discovery, Local Mac DSH Auto-Discovery & Local IPs
+    // 6. LAN Discovery, Local Mac DSH Auto-Discovery, Host Info & Local IPs
     case "device.localIps":
       result(getLocalIPv4Addresses())
     case "lan.scan":
       let port = (args["port"] as? NSNumber)?.intValue ?? 3080
       scanLanHosts(port: port, result: result)
+    case "mac.hostInfo":
+      DispatchQueue.global(qos: .userInitiated).async {
+        let info = self.collectMacHostInfo()
+        DispatchQueue.main.async { result(info) }
+      }
     case "mac.discoverLocalDsh":
       discoverLocalMacDsh(result: result)
 
@@ -1393,7 +1403,322 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     return FlutterStandardTypedData(bytes: png)
   }
 
-  // MARK: - LAN Scan & Local Mac DSH Discovery
+  // MARK: - LAN Scan, Bonjour (_grassbag._tcp), Mac Host Info & Local Mac DSH Discovery
+
+  private func resolveDshHomeDir() -> URL {
+    if let envHome = ProcessInfo.processInfo.environment["DSH_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !envHome.isEmpty {
+      return URL(fileURLWithPath: envHome, isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".dsh", isDirectory: true)
+  }
+
+  private func sanitizeDshVersion(_ raw: String?) -> String {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+      return ""
+    }
+    let lower = trimmed.lowercased()
+    if lower == "desktop" || lower == "unknown" || lower == "web" || lower == "gbridge" || lower == "lan-bridge" {
+      return ""
+    }
+    return trimmed.rangeOfCharacter(from: .decimalDigits) != nil ? trimmed : ""
+  }
+
+  private func readLocalDshLanToken() -> String? {
+    let tokenURL = resolveDshHomeDir().appendingPathComponent("gbridge-lan-token")
+    guard let raw = try? String(contentsOf: tokenURL, encoding: .utf8) else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.count >= 8 ? trimmed : nil
+  }
+
+  private func readLocalCandidateTokens() -> [String] {
+    var out: [String] = []
+    func add(_ raw: String?) {
+      guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), t.count >= 8 else { return }
+      if !out.contains(t) { out.append(t) }
+    }
+    add(readLocalDshLanToken())
+    let env = ProcessInfo.processInfo.environment
+    add(env["GBRIDGE_LAN_TOKEN"])
+    add(env["GBRIDGE_TOKEN"])
+    add(vaultGet(key: "host_token_local"))
+    // Also check profile-local gbridge-lan-token if present
+    let profileToken = resolveDshHomeDir()
+      .appendingPathComponent("profiles/desktop/gbridge-lan-token")
+    if let raw = try? String(contentsOf: profileToken, encoding: .utf8) {
+      add(raw)
+    }
+    return out
+  }
+
+  private func readLocalDshRuntimeInfo() -> [String: Any]? {
+    let runtimeURL = resolveDshHomeDir().appendingPathComponent("gbridge-runtime.json")
+    guard let data = try? Data(contentsOf: runtimeURL),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return nil
+    }
+    return json
+  }
+
+  private func runCommandSync(executable: String, arguments: [String], timeoutSec: TimeInterval = 0.75) -> String? {
+    guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: executable)
+    proc.arguments = arguments
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = FileHandle.nullDevice
+    do {
+      try proc.run()
+    } catch {
+      return nil
+    }
+    let sem = DispatchSemaphore(value: 0)
+    var data = Data()
+    DispatchQueue.global(qos: .utility).async {
+      data = pipe.fileHandleForReading.readDataToEndOfFile()
+      proc.waitUntilExit()
+      sem.signal()
+    }
+    if sem.wait(timeout: .now() + timeoutSec) == .timedOut {
+      if proc.isRunning { proc.terminate() }
+      return nil
+    }
+    return String(data: data, encoding: .utf8)
+  }
+
+  private func detectMacCpuArch() -> (arch: String, display: String) {
+    var sysinfo = utsname()
+    uname(&sysinfo)
+    let machine = withUnsafePointer(to: &sysinfo.machine) {
+      $0.withMemoryRebound(to: CChar.self, capacity: Int(_SYS_NAMELEN)) {
+        String(cString: $0)
+      }
+    }
+    if machine.contains("arm64") {
+      return ("arm64", "Apple Silicon")
+    }
+    return (machine.isEmpty ? "x86_64" : machine, machine.contains("x86_64") ? "Intel" : machine)
+  }
+
+  private func detectInstalledNodeVersion() -> String? {
+    hostInfoLock.lock()
+    if nodeVersionProbed {
+      let cached = cachedNodeVersion
+      hostInfoLock.unlock()
+      return cached
+    }
+    hostInfoLock.unlock()
+
+    var candidates = [
+      "/opt/homebrew/bin/node",
+      "/usr/local/bin/node",
+      "/usr/bin/node",
+    ]
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+      for dir in pathEnv.split(separator: ":") {
+        let p = "\(dir)/node"
+        if !candidates.contains(p) { candidates.append(p) }
+      }
+    }
+    let nvmDir = "\(home)/.nvm/versions/node"
+    if let entries = try? FileManager.default.contentsOfDirectory(atPath: nvmDir) {
+      for ver in entries.sorted().reversed() {
+        candidates.append("\(nvmDir)/\(ver)/bin/node")
+      }
+    }
+
+    var detected: String?
+    for path in candidates {
+      if let out = runCommandSync(executable: path, arguments: ["-v"], timeoutSec: 0.60) {
+        let clean = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.hasPrefix("v") && clean.count >= 2 {
+          detected = clean
+          break
+        }
+      }
+    }
+
+    hostInfoLock.lock()
+    cachedNodeVersion = detected
+    nodeVersionProbed = true
+    hostInfoLock.unlock()
+    return detected
+  }
+
+  private func detectInstalledDshDesktopVersion() -> String? {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let plistPaths = [
+      "/Applications/DeepSeek Harness.app/Contents/Info.plist",
+      "\(home)/Applications/DeepSeek Harness.app/Contents/Info.plist",
+      "/Applications/DeepSeek.app/Contents/Info.plist",
+    ]
+    for path in plistPaths {
+      guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+            let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+        continue
+      }
+      if let raw = plist["CFBundleShortVersionString"] as? String {
+        let clean = sanitizeDshVersion(raw)
+        if !clean.isEmpty { return clean }
+      }
+    }
+    return nil
+  }
+
+  private func discoverLocalListeningDshPorts() -> (lanPorts: [Int], internalPorts: [Int], dshProcessRunning: Bool) {
+    guard let out = runCommandSync(
+      executable: "/usr/sbin/lsof",
+      arguments: ["-nP", "-a", "-iTCP", "-sTCP:LISTEN"],
+      timeoutSec: 0.85
+    ) else {
+      return ([], [], false)
+    }
+    var lanPorts: [Int] = []
+    var internalPorts: [Int] = []
+    var dshRunning = false
+    for line in out.components(separatedBy: .newlines) {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      guard !trimmed.isEmpty, !trimmed.hasPrefix("COMMAND") else { continue }
+      let lower = trimmed.lowercased()
+      let isDeepSeek = lower.hasPrefix("deepseek") || lower.hasPrefix("dsh")
+      let isNode = lower.hasPrefix("node") || lower.hasPrefix("electron")
+      guard isDeepSeek || isNode else { continue }
+      if isDeepSeek { dshRunning = true }
+      // Parse last TCP endpoint token before "(LISTEN)", e.g. "*:3081" or "127.0.0.1:56885" or "[::1]:3080"
+      let parts = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" })
+      guard parts.count >= 9 else { continue }
+      var endpointToken = String(parts[parts.count - 1])
+      if endpointToken == "(LISTEN)" && parts.count >= 10 {
+        endpointToken = String(parts[parts.count - 2])
+      }
+      guard let colonIdx = endpointToken.lastIndex(of: ":") else { continue }
+      let portStr = String(endpointToken[endpointToken.index(after: colonIdx)...])
+      guard let port = Int(portStr), port > 0, port <= 65535 else { continue }
+      let hostPart = String(endpointToken[..<colonIdx])
+      let isWildcard = hostPart == "*" || hostPart == "0.0.0.0" || hostPart == "[::]"
+      let isLoopback = hostPart == "127.0.0.1" || hostPart == "[::1]" || hostPart == "localhost"
+      guard isWildcard || isLoopback else { continue }
+      if isDeepSeek {
+        if isWildcard || (port >= 3080 && port <= 3099) {
+          if !lanPorts.contains(port) { lanPorts.append(port) }
+        } else {
+          if !internalPorts.contains(port) { internalPorts.append(port) }
+        }
+      } else if isNode && (port >= 3080 && port <= 3099) {
+        if !lanPorts.contains(port) { lanPorts.append(port) }
+      }
+    }
+    return (lanPorts, internalPorts, dshRunning)
+  }
+
+  private func collectMacHostInfo(dshProcessRunningOverride: Bool? = nil) -> [String: Any] {
+    let osVer = ProcessInfo.processInfo.operatingSystemVersion
+    let osLabel = osVer.patchVersion > 0
+      ? "macOS \(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
+      : "macOS \(osVer.majorVersion).\(osVer.minorVersion)"
+    let (archRaw, archDisplay) = detectMacCpuArch()
+    let nodeVer = detectInstalledNodeVersion()
+    let dshAppVer = detectInstalledDshDesktopVersion() ?? ""
+    let hostEnv: String
+    if let nv = nodeVer, !nv.isEmpty {
+      let cleanNode = nv.hasPrefix("v") ? "Node \(nv.dropFirst())" : "Node \(nv)"
+      hostEnv = "\(osLabel) (\(archDisplay)) · \(cleanNode)"
+    } else {
+      hostEnv = "\(osLabel) (\(archDisplay) · \(archRaw))"
+    }
+    let hasDshProcess: Bool
+    if let explicit = dshProcessRunningOverride {
+      hasDshProcess = explicit
+    } else {
+      hasDshProcess = NSWorkspace.shared.runningApplications.contains { app in
+        let name = (app.localizedName ?? "").lowercased()
+        let bid = (app.bundleIdentifier ?? "").lowercased()
+        return name.contains("deepseek") || bid.contains("deepseek") || bid.contains("dsh")
+      }
+    }
+    return [
+      "platform": "darwin",
+      "osVersion": osLabel,
+      "arch": archRaw,
+      "archDisplay": archDisplay,
+      "nodeVersion": nodeVer ?? "",
+      "hostEnv": hostEnv,
+      "dshAppVersion": dshAppVer,
+      "dshInstalled": !dshAppVer.isEmpty,
+      "dshProcessRunning": hasDshProcess,
+      "tokenFilePresent": readLocalDshLanToken() != nil,
+      "hostName": Host.current().localizedName ?? ProcessInfo.processInfo.hostName,
+    ]
+  }
+
+  private func discoverBonjourServicesSync(timeoutSec: TimeInterval = 0.65) -> [(host: String, port: Int, name: String)] {
+    final class Collector: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+      let lock = NSLock()
+      var resolving: [NetService] = []
+      var results: [(host: String, port: Int, name: String)] = []
+
+      func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        lock.lock()
+        resolving.append(service)
+        lock.unlock()
+        service.delegate = self
+        service.resolve(withTimeout: 0.5)
+      }
+
+      func netServiceDidResolveAddress(_ sender: NetService) {
+        let port = sender.port
+        guard port > 0 else { return }
+        var resolvedIp: String?
+        if let addrs = sender.addresses {
+          for data in addrs {
+            data.withUnsafeBytes { rawBuf in
+              guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: sockaddr.self) else { return }
+              if base.pointee.sa_family == UInt8(AF_INET) {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(base, socklen_t(base.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                  let ip = String(cString: hostBuf)
+                  if !ip.hasPrefix("169.254.") {
+                    resolvedIp = ip
+                  }
+                }
+              }
+            }
+            if resolvedIp != nil { break }
+          }
+        }
+        let targetHost = resolvedIp ?? sender.hostName?.trimmingCharacters(in: CharacterSet(charactersIn: ".")) ?? ""
+        guard !targetHost.isEmpty else { return }
+        lock.lock()
+        if !results.contains(where: { $0.host == targetHost && $0.port == port }) {
+          results.append((host: targetHost, port: port, name: sender.name))
+        }
+        lock.unlock()
+      }
+    }
+
+    let collector = Collector()
+    let doneSem = DispatchSemaphore(value: 0)
+    DispatchQueue.main.async {
+      let browser = NetServiceBrowser()
+      browser.delegate = collector
+      browser.searchForServices(ofType: "_grassbag._tcp.", inDomain: "local.")
+      DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec) {
+        browser.stop()
+        collector.lock.lock()
+        for s in collector.resolving { s.stop() }
+        collector.resolving.removeAll()
+        collector.lock.unlock()
+        doneSem.signal()
+      }
+    }
+    _ = doneSem.wait(timeout: .now() + timeoutSec + 0.35)
+    collector.lock.lock()
+    let out = collector.results
+    collector.lock.unlock()
+    return out
+  }
 
   private func getLocalIPv4Addresses() -> [String] {
     var addresses: [String] = []
@@ -1420,62 +1745,219 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     return addresses
   }
 
-  private func probeEndpointSync(host: String, port: Int, session: URLSession) -> [String: Any]? {
-    let sem = DispatchSemaphore(value: 0)
-    var found: [String: Any]?
-    let start = DispatchTime.now()
-
-    guard let gbridgeURL = URL(string: "http://\(host):\(port)/gbridge/v1/ping") else { return nil }
-    var req = URLRequest(url: gbridgeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.55)
-    req.httpMethod = "GET"
-    session.dataTask(with: req) { data, resp, _ in
-      defer { sem.signal() }
-      guard let http = resp as? HTTPURLResponse else { return }
-      let ms = Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
-      if http.statusCode == 200 || http.statusCode == 401 || http.statusCode == 403 {
-        var dshVer: String?
-        if let data = data,
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-          dshVer = json["dshVersion"] as? String
-        }
-        found = [
-          "name": host == "127.0.0.1" ? "本机 Mac (DSH)" : "DSH (\(host):\(port))",
-          "address": "http://\(host):\(port)",
-          "latencyMs": max(1, ms),
-          "isDsh": true,
-          "hasGbridge": true,
-          "requiresAuth": http.statusCode == 401 || http.statusCode == 403,
-          "surface": port == 3081 ? "lan-bridge" : "gbridge",
-          "dshVersion": dshVer ?? "",
-        ]
+  private func parseSseProbeJson(_ data: Data?) -> [String: Any]? {
+    guard let data = data, let text = String(data: data, encoding: .utf8) else { return nil }
+    for rawLine in text.components(separatedBy: .newlines) {
+      let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard trimmed.hasPrefix("data:") else { continue }
+      let jsonStr = trimmed.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+      if let jsonData = jsonStr.data(using: .utf8),
+         let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
+        return obj
       }
-    }.resume()
-    _ = sem.wait(timeout: .now() + 0.65)
-    if found != nil { return found }
+    }
+    return nil
+  }
 
+  private func probeEndpointSync(
+    host: String,
+    port: Int,
+    session: URLSession,
+    candidateTokens: [String] = [],
+    candidateCookie: String? = nil
+  ) -> [String: Any]? {
+    let isLoopback = host == "127.0.0.1" || host == "localhost"
+    var probeMeta: [String: Any]?
+    var latencyMs = 1
+
+    // 1. Unauthenticated DSH / dsh-gbridge discovery probe (`/plugins/events?probe=1`)
+    if let probeURL = URL(string: "http://\(host):\(port)/plugins/events?probe=1") {
+      let sem0 = DispatchSemaphore(value: 0)
+      let start0 = DispatchTime.now()
+      var pReq = URLRequest(url: probeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.45)
+      pReq.httpMethod = "GET"
+      session.dataTask(with: pReq) { data, resp, _ in
+        defer { sem0.signal() }
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+        if let parsed = self.parseSseProbeJson(data) {
+          probeMeta = parsed
+          latencyMs = max(1, Int((DispatchTime.now().uptimeNanoseconds - start0.uptimeNanoseconds) / 1_000_000))
+        }
+      }.resume()
+      _ = sem0.wait(timeout: .now() + 0.55)
+    }
+
+    // 2. Verify `/gbridge/v1/capabilities` (testing each candidate token + saved cookie when available on local Mac)
+    if let capsURL = URL(string: "http://\(host):\(port)/gbridge/v1/capabilities") {
+      var authAttempts: [(token: String?, cookie: String?)] = []
+      for tok in candidateTokens where !tok.isEmpty {
+        authAttempts.append((token: tok, cookie: nil))
+      }
+      if let ck = candidateCookie?.trimmingCharacters(in: .whitespacesAndNewlines), !ck.isEmpty {
+        authAttempts.append((token: nil, cookie: ck))
+      }
+      if authAttempts.isEmpty {
+        authAttempts.append((token: nil, cookie: nil))
+      }
+
+      var lastUnauthorizedHit: [String: Any]?
+      for attempt in authAttempts {
+        let sem = DispatchSemaphore(value: 0)
+        var statusCode = 0
+        var respData: Data?
+        let start = DispatchTime.now()
+        var req = URLRequest(url: capsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.55)
+        req.httpMethod = "GET"
+        if let tok = attempt.token, !tok.isEmpty {
+          req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+        if let ck = attempt.cookie, !ck.isEmpty {
+          req.setValue(ck, forHTTPHeaderField: "Cookie")
+        }
+        session.dataTask(with: req) { data, resp, _ in
+          defer { sem.signal() }
+          guard let http = resp as? HTTPURLResponse else { return }
+          statusCode = http.statusCode
+          respData = data
+        }.resume()
+        _ = sem.wait(timeout: .now() + 0.65)
+
+        let ms = max(1, Int((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000))
+        if statusCode == 200 || statusCode == 401 || statusCode == 403 {
+          var dshVer = ""
+          var bridgeVer = (probeMeta?["bridgeVersion"] as? String) ?? ""
+          let surfaceRaw = (probeMeta?["surface"] as? String) ?? (port == 3081 ? "desktop" : "gbridge")
+          let hostNameRaw = (probeMeta?["hostName"] as? String) ?? ""
+          if let graph = probeMeta?["graph"] as? [String: Any],
+             let release = graph["release"] as? [String: Any],
+             let ver = release["version"] as? String {
+            dshVer = self.sanitizeDshVersion(ver)
+          }
+          if let data = respData,
+             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let v = self.sanitizeDshVersion(json["dshVersion"] as? String)
+            if !v.isEmpty { dshVer = v }
+            if let bv = json["bridgeVersion"] as? String, !bv.isEmpty { bridgeVer = bv }
+          }
+          let tokenAuthorized = statusCode == 200 && (attempt.token?.isEmpty == false)
+          let cookieAuthorized = statusCode == 200 && (attempt.cookie?.isEmpty == false)
+          let requiresAuth = statusCode == 401 || statusCode == 403
+          let defaultName: String
+          if isLoopback {
+            defaultName = surfaceRaw == "desktop" ? "本机 DSH Desktop" : "本机 Mac (DSH)"
+          } else if !hostNameRaw.isEmpty {
+            let cleanHost = hostNameRaw.replacingOccurrences(of: ".local", with: "")
+            defaultName = "\(cleanHost) (:\(port))"
+          } else {
+            defaultName = "DSH (\(host):\(port))"
+          }
+          var map: [String: Any] = [
+            "name": defaultName,
+            "address": "http://\(host):\(port)",
+            "port": port,
+            "latencyMs": min(ms, latencyMs > 0 ? ms : ms),
+            "isDsh": true,
+            "hasGbridge": true,
+            "requiresAuth": requiresAuth,
+            "tokenValid": tokenAuthorized,
+            "cookieValid": cookieAuthorized,
+            "surface": surfaceRaw == "desktop" ? "lan-bridge" : surfaceRaw,
+            "hostName": hostNameRaw,
+            "bridgeVersion": bridgeVer,
+            "dshVersion": dshVer,
+          ]
+          if tokenAuthorized, let tok = attempt.token {
+            map["token"] = tok
+          }
+          if cookieAuthorized, let ck = attempt.cookie {
+            map["cookie"] = ck
+          }
+          if statusCode == 200 {
+            return map
+          }
+          lastUnauthorizedHit = map
+        } else {
+          // Non-gbridge endpoint (e.g. 404 or refused); stop retrying additional tokens on this port
+          break
+        }
+      }
+      if let unauth = lastUnauthorizedHit {
+        return unauth
+      }
+    }
+
+    // 3. If `/plugins/events?probe=1` answered with valid DSH metadata, return it even if `/gbridge/v1/capabilities` missed
+    if let meta = probeMeta {
+      let hasGbridge = (meta["hasGbridge"] as? Bool) ?? false
+      let surfaceRaw = (meta["surface"] as? String) ?? (hasGbridge ? "lan-bridge" : "vanilla")
+      let hostNameRaw = (meta["hostName"] as? String) ?? ""
+      let bridgeVer = (meta["bridgeVersion"] as? String) ?? ""
+      var dshVer = ""
+      if let graph = meta["graph"] as? [String: Any],
+         let release = graph["release"] as? [String: Any],
+         let ver = release["version"] as? String {
+        dshVer = sanitizeDshVersion(ver)
+      }
+      return [
+        "name": isLoopback
+          ? (surfaceRaw == "desktop" ? "本机 DSH Desktop" : "本机 Mac (DSH)")
+          : (hostNameRaw.isEmpty ? "DSH (\(host):\(port))" : "\(hostNameRaw.replacingOccurrences(of: ".local", with: "")) (:\(port))"),
+        "address": "http://\(host):\(port)",
+        "port": port,
+        "latencyMs": latencyMs,
+        "isDsh": true,
+        "hasGbridge": hasGbridge,
+        "requiresAuth": (meta["requiresAuth"] as? Bool) ?? true,
+        "tokenValid": false,
+        "cookieValid": false,
+        "surface": surfaceRaw == "desktop" ? "lan-bridge" : surfaceRaw,
+        "hostName": hostNameRaw,
+        "bridgeVersion": bridgeVer,
+        "dshVersion": dshVer,
+      ]
+    }
+
+    // 4. Fallback: vanilla `dsh web` `/api/health`
     guard let healthURL = URL(string: "http://\(host):\(port)/api/health") else { return nil }
     var hReq = URLRequest(url: healthURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.50)
     hReq.httpMethod = "GET"
     let sem2 = DispatchSemaphore(value: 0)
     let start2 = DispatchTime.now()
+    var vanillaFound: [String: Any]?
     session.dataTask(with: hReq) { _, resp, _ in
       defer { sem2.signal() }
       guard let http = resp as? HTTPURLResponse else { return }
       if http.statusCode == 200 || http.statusCode == 401 || http.statusCode == 403 {
         let ms = Int((DispatchTime.now().uptimeNanoseconds - start2.uptimeNanoseconds) / 1_000_000)
-        found = [
-          "name": host == "127.0.0.1" ? "本机 Mac (dsh web)" : "dsh web (\(host):\(port))",
+        vanillaFound = [
+          "name": isLoopback ? "本机 Mac (dsh web)" : "dsh web (\(host):\(port))",
           "address": "http://\(host):\(port)",
+          "port": port,
           "latencyMs": max(1, ms),
           "isDsh": true,
           "hasGbridge": false,
           "requiresAuth": http.statusCode == 401 || http.statusCode == 403,
+          "tokenValid": false,
+          "cookieValid": false,
           "surface": "vanilla",
         ]
       }
     }.resume()
     _ = sem2.wait(timeout: .now() + 0.60)
-    return found
+    return vanillaFound
+  }
+
+  private func rankLocalDshHit(_ hit: [String: Any]) -> Int {
+    let hasGbridge = (hit["hasGbridge"] as? Bool) == true
+    let tokenValid = (hit["tokenValid"] as? Bool) == true
+    let cookieValid = (hit["cookieValid"] as? Bool) == true
+    let requiresAuth = (hit["requiresAuth"] as? Bool) ?? true
+    let surface = (hit["surface"] as? String) ?? ""
+    if hasGbridge && (tokenValid || cookieValid || !requiresAuth) { return 100 }
+    if !requiresAuth { return 80 }
+    if hasGbridge && surface == "lan-bridge" { return 60 }
+    if hasGbridge { return 50 }
+    return 20
   }
 
   private func scanLanHosts(port: Int, result: @escaping FlutterResult) {
@@ -1487,9 +1969,24 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       let session = URLSession(configuration: cfg)
       defer { session.finishTasksAndInvalidate() }
 
-      let ports = Array(Set([port, 3081, 3080])).sorted()
-      var targets: [(String, Int)] = ports.map { ("127.0.0.1", $0) }
+      let localTokens = self.readLocalCandidateTokens()
+      let localCookie = self.vaultGet(key: "host_cookie_local")
       let localIps = self.getLocalIPv4Addresses()
+      let bonjourHits = self.discoverBonjourServicesSync(timeoutSec: 0.60)
+      let liveLocal = self.discoverLocalListeningDshPorts()
+
+      let ports = Array(Set([port, 3081, 3080] + liveLocal.lanPorts)).sorted()
+      var targets: [(String, Int)] = ports.map { ("127.0.0.1", $0) }
+      if let rtPort = (self.readLocalDshRuntimeInfo()?["port"] as? NSNumber)?.intValue,
+         rtPort > 0,
+         !targets.contains(where: { $0.0 == "127.0.0.1" && $0.1 == rtPort }) {
+        targets.insert(("127.0.0.1", rtPort), at: 0)
+      }
+      for b in bonjourHits {
+        if !targets.contains(where: { $0.0 == b.host && $0.1 == b.port }) {
+          targets.insert((b.host, b.port), at: 0)
+        }
+      }
       for ip in localIps.prefix(2) {
         let parts = ip.split(separator: ".")
         guard parts.count == 4, parts[0] == "192" || parts[0] == "10" || parts[0] == "172" else { continue }
@@ -1497,7 +1994,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         for hostOctet in 1...254 {
           let candidate = "\(prefix).\(hostOctet)"
           if localIps.contains(candidate) { continue }
-          for p in ports {
+          for p in [port, 3081, 3080] {
             targets.append((candidate, p))
           }
         }
@@ -1505,13 +2002,24 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
       let lock = NSLock()
       var discovered: [[String: Any]] = []
+      var seenAddresses = Set<String>()
       let queue = OperationQueue()
       queue.maxConcurrentOperationCount = 48
       for (h, p) in targets {
         queue.addOperation {
-          if let hit = self.probeEndpointSync(host: h, port: p, session: session) {
+          let isSelf = (h == "127.0.0.1" || localIps.contains(h))
+          if let hit = self.probeEndpointSync(
+            host: h,
+            port: p,
+            session: session,
+            candidateTokens: isSelf ? localTokens : [],
+            candidateCookie: isSelf ? localCookie : nil
+          ),
+             let addr = hit["address"] as? String {
             lock.lock()
-            discovered.append(hit)
+            if seenAddresses.insert(addr).inserted {
+              discovered.append(hit)
+            }
             lock.unlock()
           }
         }
@@ -1525,27 +2033,152 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   private func discoverLocalMacDsh(result: @escaping FlutterResult) {
     DispatchQueue.global(qos: .userInitiated).async {
       let cfg = URLSessionConfiguration.ephemeral
-      cfg.timeoutIntervalForRequest = 0.50
+      cfg.timeoutIntervalForRequest = 0.55
       let session = URLSession(configuration: cfg)
       defer { session.finishTasksAndInvalidate() }
 
-      for port in [3081, 3080, 3082, 3083] {
-        if let hit = self.probeEndpointSync(host: "127.0.0.1", port: port, session: session) {
-          DispatchQueue.main.async {
-            result([
-              "found": true,
-              "address": hit["address"] ?? "http://127.0.0.1:\(port)",
-              "hasGbridge": hit["hasGbridge"] ?? false,
-              "requiresAuth": hit["requiresAuth"] ?? true,
-              "surface": hit["surface"] ?? "gbridge",
-              "dshVersion": hit["dshVersion"] ?? "",
-            ])
-          }
-          return
+      let runtimeInfo = self.readLocalDshRuntimeInfo()
+      let localTokens = self.readLocalCandidateTokens()
+      let localCookie = self.vaultGet(key: "host_cookie_local")
+      let livePorts = self.discoverLocalListeningDshPorts()
+      let hostInfo = self.collectMacHostInfo(dshProcessRunningOverride: livePorts.dshProcessRunning ? true : nil)
+
+      var candidatePorts: [Int] = []
+      func appendPort(_ p: Int) {
+        if p > 0 && p <= 65535 && !candidatePorts.contains(p) {
+          candidatePorts.append(p)
         }
       }
+      if let rtPort = (runtimeInfo?["port"] as? NSNumber)?.intValue {
+        appendPort(rtPort)
+      }
+      for p in livePorts.lanPorts { appendPort(p) }
+      for p in [3081, 3080, 3082, 3083, 3084, 3085, 3086, 3087, 3088, 3089] {
+        appendPort(p)
+      }
+
+      var bestHit: [String: Any]?
+      var bestRank = -1
+      func consider(_ hit: [String: Any]) {
+        let rank = self.rankLocalDshHit(hit)
+        if rank > bestRank {
+          bestRank = rank
+          bestHit = hit
+        }
+      }
+
+      for port in candidatePorts {
+        if let hit = self.probeEndpointSync(
+          host: "127.0.0.1",
+          port: port,
+          session: session,
+          candidateTokens: localTokens,
+          candidateCookie: localCookie
+        ) {
+          consider(hit)
+          if bestRank >= 100 { break }
+        }
+      }
+
+      // If no immediately-authorized endpoint was found yet, also check Bonjour `_grassbag._tcp.`
+      // AND any internal loopback ports owned by DSH Desktop.
+      if bestRank < 100 {
+        let localIps = Set(self.getLocalIPv4Addresses() + ["127.0.0.1"])
+        for svc in self.discoverBonjourServicesSync(timeoutSec: 0.55) {
+          if localIps.contains(svc.host) || svc.host.hasSuffix(".local") {
+            if !candidatePorts.contains(svc.port),
+               let hit = self.probeEndpointSync(
+                 host: "127.0.0.1",
+                 port: svc.port,
+                 session: session,
+                 candidateTokens: localTokens,
+                 candidateCookie: localCookie
+               ) {
+              consider(hit)
+              if bestRank >= 100 { break }
+            }
+          }
+        }
+      }
+
+      // Enrich real DSH version if the LAN bridge probe didn't return a semver string
+      var resolvedDshVer = self.sanitizeDshVersion(bestHit?["dshVersion"] as? String)
+      if resolvedDshVer.isEmpty {
+        resolvedDshVer = self.sanitizeDshVersion(runtimeInfo?["dshVersion"] as? String)
+      }
+      if resolvedDshVer.isEmpty {
+        for internalPort in livePorts.internalPorts {
+          if let probeURL = URL(string: "http://127.0.0.1:\(internalPort)/plugins/events?probe=1") {
+            let sem = DispatchSemaphore(value: 0)
+            var foundVer = ""
+            var pReq = URLRequest(url: probeURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.40)
+            pReq.httpMethod = "GET"
+            session.dataTask(with: pReq) { data, resp, _ in
+              defer { sem.signal() }
+              guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                    let meta = self.parseSseProbeJson(data),
+                    let graph = meta["graph"] as? [String: Any],
+                    let release = graph["release"] as? [String: Any],
+                    let ver = release["version"] as? String else { return }
+              foundVer = self.sanitizeDshVersion(ver)
+            }.resume()
+            _ = sem.wait(timeout: .now() + 0.50)
+            if !foundVer.isEmpty {
+              resolvedDshVer = foundVer
+              break
+            }
+          }
+        }
+      }
+      if resolvedDshVer.isEmpty, let appVer = hostInfo["dshAppVersion"] as? String {
+        resolvedDshVer = self.sanitizeDshVersion(appVer)
+      }
+
       DispatchQueue.main.async {
-        result(["found": false])
+        if let hit = bestHit {
+          var out: [String: Any] = [
+            "found": true,
+            "address": hit["address"] ?? "http://127.0.0.1:3081",
+            "port": hit["port"] ?? 3081,
+            "name": hit["name"] ?? "本机 DSH Desktop",
+            "hasGbridge": hit["hasGbridge"] ?? false,
+            "requiresAuth": hit["requiresAuth"] ?? true,
+            "tokenValid": hit["tokenValid"] ?? false,
+            "cookieValid": hit["cookieValid"] ?? false,
+            "surface": hit["surface"] ?? "gbridge",
+            "hostName": hit["hostName"] ?? (hostInfo["hostName"] ?? ""),
+            "bridgeVersion": hit["bridgeVersion"] ?? "",
+            "dshVersion": resolvedDshVer,
+            "hostEnv": hostInfo["hostEnv"] ?? "",
+            "osVersion": hostInfo["osVersion"] ?? "",
+            "arch": hostInfo["arch"] ?? "",
+            "nodeVersion": hostInfo["nodeVersion"] ?? "",
+            "dshAppVersion": hostInfo["dshAppVersion"] ?? "",
+            "dshInstalled": hostInfo["dshInstalled"] ?? false,
+            "dshProcessRunning": hostInfo["dshProcessRunning"] ?? false,
+            "tokenFilePresent": hostInfo["tokenFilePresent"] ?? false,
+          ]
+          if let tok = hit["token"] as? String, !tok.isEmpty {
+            out["token"] = tok
+          }
+          if let ck = hit["cookie"] as? String, !ck.isEmpty {
+            out["cookie"] = ck
+          }
+          result(out)
+        } else {
+          result([
+            "found": false,
+            "dshVersion": resolvedDshVer,
+            "hostEnv": hostInfo["hostEnv"] ?? "",
+            "osVersion": hostInfo["osVersion"] ?? "",
+            "arch": hostInfo["arch"] ?? "",
+            "nodeVersion": hostInfo["nodeVersion"] ?? "",
+            "dshAppVersion": hostInfo["dshAppVersion"] ?? "",
+            "dshInstalled": hostInfo["dshInstalled"] ?? false,
+            "dshProcessRunning": hostInfo["dshProcessRunning"] ?? false,
+            "tokenFilePresent": hostInfo["tokenFilePresent"] ?? false,
+          ])
+        }
       }
     }
   }

@@ -613,65 +613,85 @@ class ChatEmptyState extends ConsumerWidget {
               ),
             ] else if (showLocalDesktopErrorBanner) ...[
               const SizedBox(height: 14),
-              GrassBagCard(
-                borderRadius: 22,
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                child: Row(
-                  children: [
-                    GrassBagSquircleIcon(
-                      icon: isIosOrIpad
-                          ? CupertinoIcons.desktopcomputer
-                          : CupertinoIcons.wifi_exclamationmark,
-                      color: isIosOrIpad ? t.primary : t.warn,
-                      size: 34,
-                      iconSize: 16,
-                    ),
-                    const SizedBox(width: 11),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            isIosOrIpad
-                                ? '尚未连接远程电脑主机'
-                                : (GrassBagAppleNativeUi.isMacOs
-                                    ? '未检测到本机 Mac DSH 服务'
-                                    : '未连接到本机 DSH 服务'),
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w600,
-                              color: t.text,
-                            ),
+              Builder(
+                builder: (bannerCtx) {
+                  final localNeedsAuth = GrassBagAppleNativeUi.isMacOs &&
+                      (state.hostNeedsAuth || state.connectionPhase == ConnectionPhase.needsAuth);
+                  return GrassBagCard(
+                    borderRadius: 22,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    child: Row(
+                      children: [
+                        GrassBagSquircleIcon(
+                          icon: isIosOrIpad
+                              ? CupertinoIcons.desktopcomputer
+                              : (localNeedsAuth
+                                  ? CupertinoIcons.lock_shield_fill
+                                  : CupertinoIcons.wifi_exclamationmark),
+                          color: (isIosOrIpad || localNeedsAuth) ? t.primary : t.warn,
+                          size: 34,
+                          iconSize: 16,
+                        ),
+                        const SizedBox(width: 11),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                isIosOrIpad
+                                    ? '尚未连接远程电脑主机'
+                                    : (localNeedsAuth
+                                        ? '已发现本机 DSH Desktop · 待授权'
+                                        : (GrassBagAppleNativeUi.isMacOs
+                                            ? '未检测到本机 Mac DSH 服务'
+                                            : '未连接到本机 DSH 服务')),
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: t.text,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                isIosOrIpad
+                                    ? '扫码或粘贴电脑端连接链接，即可连接 Mac / Windows / Linux'
+                                    : (localNeedsAuth
+                                        ? '粘贴 DSH Desktop 连接令牌或网页授权一次后即可自动免密连接'
+                                        : '请先启动 DSH Desktop 或 dsh web，或切换至其他远程主机'),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
+                              ),
+                            ],
                           ),
-                          const SizedBox(height: 2),
-                          Text(
-                            isIosOrIpad
-                                ? '扫码或粘贴电脑端连接链接，即可连接 Mac / Windows / Linux'
-                                : '请先启动 DSH Desktop 或 dsh web，或切换至其他远程主机',
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
-                          ),
-                        ],
-                      ),
+                        ),
+                        const SizedBox(width: 8),
+                        GrassBagPrimaryGlassButton(
+                          label: isIosOrIpad
+                              ? '连接电脑'
+                              : (localNeedsAuth ? '授权连接' : '探测连接'),
+                          height: 32,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          tier: state.glassTier,
+                          insideGlass: true,
+                          onTap: isIosOrIpad
+                              ? () => showHostQuickSheet(
+                                    context,
+                                    ref,
+                                    onOpenHostSettings: onOpenHostSettings,
+                                  )
+                              : (localNeedsAuth
+                                  ? () => showRemoteHostAuthSheet(
+                                        context,
+                                        ref,
+                                        ref.read(appProvider).activeHost,
+                                      )
+                                  : () => ctrl.probeAndRefreshHost(state.hostId)),
+                        ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                    GrassBagPrimaryGlassButton(
-                      label: isIosOrIpad ? '连接电脑' : '探测连接',
-                      height: 32,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      tier: state.glassTier,
-                      insideGlass: true,
-                      onTap: isIosOrIpad
-                          ? () => showHostQuickSheet(
-                                context,
-                                ref,
-                                onOpenHostSettings: onOpenHostSettings,
-                              )
-                          : () => ctrl.probeAndRefreshHost(state.hostId),
-                    ),
-                  ],
-                ),
+                  );
+                },
               ),
             ] else if (showNoModelOnboarding) ...[
               const SizedBox(height: 14),

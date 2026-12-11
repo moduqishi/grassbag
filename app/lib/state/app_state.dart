@@ -4,7 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart' show WidgetsBinding, WidgetsFlutterBinding;
+import 'package:flutter/widgets.dart' show PaintingBinding, WidgetsBinding, WidgetsFlutterBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:gbridge_client/gbridge_client.dart';
 import 'package:xterm/xterm.dart';
@@ -441,18 +441,62 @@ class ManagedHost {
 
   static int _fallbackRemoteIdSeq = 0;
 
+  /// Returns a valid semver/numeric DSH version string, or null for bogus placeholders
+  /// such as `'desktop'`, `'unknown'`, `'web'`, `'gbridge'`, `'lan-bridge'`, `'检测中'`, `'未启动'`.
+  static String? sanitizeDshVersion(String? raw) {
+    final trimmed = raw?.trim() ?? '';
+    if (trimmed.isEmpty) return null;
+    final lower = trimmed.toLowerCase();
+    if (lower == 'desktop' ||
+        lower == 'unknown' ||
+        lower == 'web' ||
+        lower == 'gbridge' ||
+        lower == 'lan-bridge') {
+      return null;
+    }
+    return RegExp(r'\d').hasMatch(trimmed) ? trimmed : null;
+  }
+
+  static String defaultLocalContainerEnv() {
+    final native = GrassBagNativeBridge.instance;
+    if (native.isMacOsNative) return 'macOS（检测中）';
+    if (native.isIosNative) return '远程宿主机';
+    if (kIsWeb) return 'Web 浏览器';
+    return 'Ubuntu 24.04.5 · Node 24.22.3';
+  }
+
   factory ManagedHost.fromJson(Map<String, dynamic> m) {
     final isLocal = m['isLocal'] == true;
-    final ver = m['dshVersion']?.toString() ?? '0.2.2-rc.5';
+    final isMacLocal = isLocal && GrassBagNativeBridge.instance.isMacOsNative;
+    final rawVer = m['dshVersion']?.toString();
+    final ver = (rawVer == null ||
+            rawVer.trim().isEmpty ||
+            rawVer.trim().toLowerCase() == 'desktop' ||
+            rawVer.trim().toLowerCase() == 'unknown')
+        ? (isMacLocal ? '检测中' : '0.2.2-rc.5')
+        : rawVer.trim();
     final rawLatest = m['dshLatest']?.toString();
-    // Scrub legacy hardcoded fake '0.2.3' / 'Ubuntu 24.04 · r2' / '0.2.2-rc.1' cached values!
-    final safeLatest = (rawLatest == null || rawLatest == '0.2.3') ? ver : rawLatest;
+    // Scrub legacy hardcoded fake '0.2.3' / 'Ubuntu 24.04 · r2' / '0.2.2-rc.1' / 'desktop' cached values!
+    final safeLatest = (rawLatest == null ||
+            rawLatest == '0.2.3' ||
+            rawLatest.trim().toLowerCase() == 'desktop' ||
+            rawLatest.trim().toLowerCase() == 'unknown')
+        ? ver
+        : rawLatest;
     final rawPrev = m['dshPrevVersion']?.toString() ?? '';
     final safePrev = rawPrev == '0.2.2-rc.1' ? '' : rawPrev;
-    final cVer = m['containerVersion']?.toString() ?? 'Ubuntu 24.04.5 · Node 24.22.3';
+    final rawCVer = m['containerVersion']?.toString();
+    final cVer = (rawCVer == null ||
+            rawCVer.trim().isEmpty ||
+            (isMacLocal && rawCVer.trim() == 'Ubuntu 24.04.5 · Node 24.22.3'))
+        ? (isMacLocal ? 'macOS（检测中）' : 'Ubuntu 24.04.5 · Node 24.22.3')
+        : rawCVer;
     final rawCLatest = m['containerLatest']?.toString();
-    final safeCLatest =
-        (rawCLatest == null || rawCLatest == 'Ubuntu 24.04 · r2') ? cVer : rawCLatest;
+    final safeCLatest = (rawCLatest == null ||
+            rawCLatest == 'Ubuntu 24.04 · r2' ||
+            (isMacLocal && rawCLatest.trim() == 'Ubuntu 24.04.5 · Node 24.22.3'))
+        ? cVer
+        : rawCLatest;
     final rawId = m['id']?.toString().trim() ?? '';
     final resolvedId = rawId.isNotEmpty
         ? rawId
@@ -1937,7 +1981,9 @@ class GrassBagAppState {
       if (GrassBagNativeBridge.instance.isIosNative) {
         return '未添加电脑主机 · 点击扫码或粘贴连接';
       }
-      if (host.bridged) return 'DSH ${host.dshVersion} · 运行中';
+      if (host.needsAuth) return '已发现本机 DSH · 完成一次授权即可连接';
+      if (host.bridged && host.online) return 'DSH ${host.dshVersion} · 运行中';
+      if (host.directMode && host.online) return '本机直连 · 运行中';
       if (host.id == activeHostId && connectionPhase == ConnectionPhase.reconnecting) {
         return '正在重连本机 DSH…';
       }
@@ -2680,6 +2726,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final Map<String, Map<String, dynamic>> _startupSnapshotByHost = {};
   final List<Map<String, dynamic>> _pendingOutbox = [];
   final Set<String> _ephemeralSessionIds = <String>{};
+  final Set<String> _ephemeralQueuedEnvelopeIds = <String>{};
   final Map<String, GbridgeClient> _ephemeralClientBySessionId = <String, GbridgeClient>{};
   final Map<String, GbridgeClient> _ephemeralBootstrapBySessionId = <String, GbridgeClient>{};
   final Map<String, String> _ephemeralDraftByHost = <String, String>{};
@@ -2742,6 +2789,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
+  void _clearEphemeralFlutterImageCache() {
+    try {
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+    } catch (_) {
+      // Headless unit test without initialized WidgetsBinding/PaintingBinding.
+    }
+  }
+
   void _purgeEphemeralMemoryAndServer({
     String? sessionId,
     String? hostId,
@@ -2750,6 +2806,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }) {
     final effHostId = hostId ?? state.activeHostId;
     _ephemeralDraftByHost.remove(effHostId);
+    _removedQueuedUndoTimer?.cancel();
+    _removedQueuedUndoTimer = null;
+    _bootDeferredSends.removeWhere((item) => item.isTemporaryChat);
+    for (final qid in _ephemeralQueuedEnvelopeIds) {
+      _queuedEnvelopeCache.remove(qid);
+    }
+    _ephemeralQueuedEnvelopeIds.clear();
     final targets = <String>{
       if (sessionId != null && sessionId.isNotEmpty) sessionId,
     };
@@ -2768,6 +2831,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _sessionAttachmentsMemory.removeWhere((k, _) => k.endsWith('::$sid'));
       _sessionQueuedMemory.removeWhere((k, _) => k.endsWith('::$sid'));
       _toolDetailCache.removeWhere((k, _) => k.startsWith('$sid:') || k.contains(':$sid:'));
+      _pendingOutbox.removeWhere((e) => e['sessionId']?.toString() == sid);
       _ephemeralSessionIds.remove(sid);
       _destroyEphemeralSessionOnServer(
         sid,
@@ -2779,7 +2843,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _attachmentDownloadCacheBytes = 0;
     _inFlightAttachmentDownloads.clear();
     clearTurnProcessCaches(includeMarkdownCaches: true);
-    unawaited(GrassBagNativeBridge.instance.clearEphemeralTempFiles());
+    _clearEphemeralFlutterImageCache();
+    unawaited(
+      GrassBagNativeBridge.instance.clearEphemeralTempFiles(
+        sessionIds: targets.toList(growable: false),
+      ),
+    );
   }
 
   void _purgeAllEphemeralSessions({
@@ -2792,9 +2861,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (state.isTemporaryChat && state.activeSessionId != null) state.activeSessionId!,
     };
     _ephemeralDraftByHost.clear();
+    _bootDeferredSends.removeWhere((item) => item.isTemporaryChat);
+    for (final qid in _ephemeralQueuedEnvelopeIds) {
+      _queuedEnvelopeCache.remove(qid);
+    }
+    _ephemeralQueuedEnvelopeIds.clear();
     if (allSids.isEmpty && !state.isTemporaryChat) return;
     if (allSids.isEmpty) {
+      _attachmentDownloadCache.clear();
+      _attachmentDownloadCacheBytes = 0;
+      _inFlightAttachmentDownloads.clear();
       clearTurnProcessCaches(includeMarkdownCaches: true);
+      _clearEphemeralFlutterImageCache();
       unawaited(GrassBagNativeBridge.instance.clearEphemeralTempFiles());
       return;
     }
@@ -3331,6 +3409,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         clearPendingApproval: true,
         clearActiveQuestion: true,
         clearActiveCordisRequest: true,
+        pendingAttachments: const [],
         queuedMessages: const [],
         clearLastRemovedQueuedMessage: true,
         todos: const [],
@@ -3443,10 +3522,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _locallyCancelledTurnIds.clear();
       _cancelSuppressUntilMs = 0;
       _streamRunId++;
-      _cacheSessionTurns(newSid, copiedTurns);
+      if (wasTemp) {
+        _ephemeralSessionIds
+          ..remove(oldSid)
+          ..add(newSid);
+        _ephemeralClientBySessionId.remove(oldSid);
+        _ephemeralClientBySessionId[newSid] = client;
+      } else {
+        _cacheSessionTurns(newSid, copiedTurns);
+      }
       final preservedHasMore = state.hasMoreTurns;
       final preservedCursor = preservedHasMore ? state.turnsNextCursor : null;
-      if (preservedHasMore) {
+      if (preservedHasMore && !wasTemp) {
         _sessionPaginationMemory[newSid] = (hasMore: true, nextCursor: preservedCursor);
       }
       _turnReducer.replaceAll(copiedTurns);
@@ -3512,12 +3599,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   s,
             ];
 
-      if (wasTemp) {
-        _ephemeralSessionIds
-          ..remove(oldSid)
-          ..add(newSid);
-      }
-
       state = state.copyWith(
         sessions: nextSessions,
         sessionBranches: Map<String, SessionBranchNode>.unmodifiable(nextBranches),
@@ -3539,6 +3620,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         clearActiveQuestion: true,
         clearActiveCordisRequest: true,
         clearOfflineUnsentNotice: true,
+        pendingAttachments: const [],
         queuedMessages: const [],
         clearLastRemovedQueuedMessage: true,
         sessionRenderGen: state.sessionRenderGen + 1,
@@ -3954,6 +4036,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// Synchronous 0ms workspace file index cached from recent `@` mentions / file-tree loads
   /// so typing `@` in the composer opens instantaneously without waiting for a network round-trip.
   List<String> getCachedMentionFilePaths() {
+    if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
+      return const [];
+    }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final key = _currentMentionCacheKey();
     final entry = _mentionFilesIndexCache[key];
@@ -3968,6 +4053,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void _rememberMentionFilePaths(Iterable<String> paths) {
+    if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
+      return;
+    }
     final clean = <String>[];
     final seen = <String>{};
     for (final raw in paths) {
@@ -4928,11 +5016,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return null;
     }
     final native = GrassBagNativeBridge.instance;
+    // macOS desktop client is explicitly allowed to connect to DSH Desktop / `dsh web`
+    // running on the same Mac via `127.0.0.1`, `localhost`, or its own LAN IP!
+    if (isAndroidOverride == null && native.isMacOsNative) {
+      return null;
+    }
     final isAndroid = isAndroidOverride ?? native.isAndroidNative;
     final isIos = isAndroidOverride == null && native.isIosNative;
     final isMobileClient = isAndroid || isIos;
     final ips = deviceIpsOverride ?? _deviceLocalIps;
-    final localUri = native.isMacOsNative ? null : Uri.tryParse(state.localHost.address);
+    final localUri = Uri.tryParse(state.localHost.address);
     if (!isSelfDeviceUri(
       uri,
       ips,
@@ -5230,6 +5323,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         online: false,
         bridged: false,
         dshVersion: '检测中',
+        containerVersion: ManagedHost.defaultLocalContainerEnv(),
         token: defaultWebToken,
       ),
     ];
@@ -6216,37 +6310,42 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               candidates.any((h) => h.id == savedActiveCandidateId))
           ? savedActiveCandidateId
           : state.activeHostId;
-      final activeRemoteCandidate = candidates
-          .where((h) => !h.isLocal && h.id == effectiveActiveId && !identical(h, state.localHost))
+      final activeSecretCandidate = candidates
+          .where((h) =>
+              h.id == effectiveActiveId &&
+              ((!h.isLocal && !identical(h, state.localHost)) ||
+                  (h.isLocal && native.isMacOsNative)))
           .firstOrNull;
       Map<String, String?> activeSecrets = const {};
-      if (activeRemoteCandidate != null) {
-        if (earlyActiveSecretsFuture != null && activeRemoteCandidate.id == preloadedRemoteActiveId) {
+      if (activeSecretCandidate != null) {
+        if (earlyActiveSecretsFuture != null &&
+            activeSecretCandidate.id == preloadedRemoteActiveId &&
+            !activeSecretCandidate.isLocal) {
           activeSecrets = await earlyActiveSecretsFuture;
         } else {
           activeSecrets = await native.getSecretsBatch([
-            'host_token_${activeRemoteCandidate.id}',
-            'host_cookie_${activeRemoteCandidate.id}',
+            'host_token_${activeSecretCandidate.id}',
+            'host_cookie_${activeSecretCandidate.id}',
           ]);
         }
       }
       if (!mounted) return;
       final parsed = <ManagedHost>[];
       for (final h in candidates) {
-        if (identical(h, state.localHost) || h.isLocal) {
-          parsed.add(h);
-          continue;
-        }
-        if (activeRemoteCandidate != null && h.id == activeRemoteCandidate.id) {
+        if (activeSecretCandidate != null && h.id == activeSecretCandidate.id) {
           final tok = activeSecrets['host_token_${h.id}'];
           final ck = activeSecrets['host_cookie_${h.id}'];
           parsed.add(
             (tok != null || ck != null) ? h.copyWith(token: tok, sessionCookie: ck) : h,
           );
-        } else {
-          inactiveRemoteHostIdsToHydrate.add(h.id);
-          parsed.add(h);
+          continue;
         }
+        if (identical(h, state.localHost) || h.isLocal) {
+          parsed.add(h);
+          continue;
+        }
+        inactiveRemoteHostIdsToHydrate.add(h.id);
+        parsed.add(h);
       }
       if (parsed.isNotEmpty) {
         if (!parsed.any((h) => h.isLocal)) {
@@ -6542,6 +6641,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           loadingSessions: state.sessions.isEmpty,
         );
         unawaited(_tryConnectLiveHost(state.activeHost, gen: bootGen));
+        if (native.isMacOsNative) {
+          unawaited(_refreshMacHostInfoOnly());
+        }
       } else if (native.isMacOsNative) {
         unawaited(_probeAndConnectLocalMacDsh(gen: bootGen, silent: true));
       } else {
@@ -6771,6 +6873,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       unawaited(native.ensureAccessibilityAutoHeal());
       // refreshNativeStatus already fetches runtime + permissions + safety in a single parallel batch!
       unawaited(refreshNativeStatus(connectGen: _hostConnectGen, forceFresh: true));
+    } else if (native.isMacOsNative &&
+        state.activeHost.isLocal &&
+        state.connectionPhase != ConnectionPhase.connected &&
+        state.connectionPhase != ConnectionPhase.connecting) {
+      // Automatically rediscover & connect local DSH Desktop / dsh web when returning to GrassBag macOS.
+      unawaited(_probeAndConnectLocalMacDsh(gen: ++_hostConnectGen, silent: true));
     }
     final client = _liveClient;
     if (client != null) {
@@ -8249,7 +8357,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (state.isTemporaryChat &&
         prevSid == null &&
         state.turns.isEmpty &&
-        !state.isStreaming) {
+        !state.isStreaming &&
+        state.pendingAttachments.isEmpty &&
+        state.lastRemovedQueuedMessage == null &&
+        (_ephemeralDraftByHost[state.activeHostId]?.isEmpty ?? true)) {
       state = state.copyWith(focusComposerSignal: state.focusComposerSignal + 1);
       return;
     }
@@ -8309,6 +8420,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       clearOfflineUnsentNotice: true,
       pendingAttachments: const [],
       queuedMessages: const [],
+      clearLastRemovedQueuedMessage: true,
       workspaceFiles: const [],
       workspaceCurrentPath: '',
       workspaceDiffs: const [],
@@ -8461,8 +8573,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       clearActiveQuestion: true,
       clearActiveCordisRequest: true,
       clearOfflineUnsentNotice: true,
-      pendingAttachments: _restorePendingAttachmentsForScope(state.activeHostId, null),
+      pendingAttachments:
+          exitingTempChat ? const [] : _restorePendingAttachmentsForScope(state.activeHostId, null),
       queuedMessages: const [],
+      clearLastRemovedQueuedMessage: exitingTempChat,
       workspaceFiles: const [],
       workspaceCurrentPath: '',
       workspaceDiffs: const [],
@@ -8695,6 +8809,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       queuedMessages: isChangingSession
           ? _restoreQueuedMessagesForScope(state.activeHostId, sessionId)
           : state.queuedMessages,
+      clearLastRemovedQueuedMessage: exitingTempChat && !preserveParentStack,
       workspaceFiles: const [],
       workspaceCurrentPath: '',
       workspaceDiffs: const [],
@@ -11395,12 +11510,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // Composer Attachments & Slash Commands
   // ---------------------------------------------------------------------------
   Future<void> pickComposerAttachment({required String source}) async {
+    final startHostId = state.activeHostId;
+    final startWasTemp = state.isTemporaryChat;
+    final startRenderGen = state.sessionRenderGen;
+    bool scopeStillMatches() =>
+        mounted &&
+        state.activeHostId == startHostId &&
+        state.isTemporaryChat == startWasTemp &&
+        state.sessionRenderGen == startRenderGen;
     final native = GrassBagNativeBridge.instance;
     if (native.hasNativeChannel) {
       final picked = source == 'camera'
           ? await native.takePhotoAttachment()
           : await native.pickAttachment(mime: source == 'gallery' ? 'image/*' : '*/*');
       if (picked != null && mounted) {
+        if (!scopeStillMatches()) {
+          if (startWasTemp) {
+            unawaited(native.clearEphemeralTempFiles());
+          }
+          return;
+        }
         if (picked.error != null && picked.error!.isNotEmpty) {
           showToast(picked.error!, tone: ToastTone.warn);
           return;
@@ -11422,6 +11551,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         accept: source == 'gallery' || source == 'camera' ? 'image/*' : '*/*',
       );
       if (picked != null && mounted) {
+        if (!scopeStillMatches()) return;
         if (picked.bytes.length > 4 * 1024 * 1024) {
           showToast('文件超过 4 MB 大小上限', tone: ToastTone.warn);
           return;
@@ -11470,6 +11600,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // Workspaces, Presets, Permissions, Models, Goals, Todos
   // ---------------------------------------------------------------------------
   void setWorkspace(String name) {
+    if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
+      showToast('临时聊天使用独立无痕沙箱，不支持切换工作区', tone: ToastTone.info);
+      return;
+    }
     final client = _liveClient;
     final ws = state.workspaces.where((w) => w.id == name).firstOrNull ??
         state.workspaces.where((w) => w.path.isNotEmpty && w.path == name).firstOrNull ??
@@ -11491,6 +11625,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   Future<bool> addWorkspace(String name, String path) async {
+    if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
+      showToast('临时聊天使用独立无痕沙箱，不支持挂载或切换工作区', tone: ToastTone.info);
+      return false;
+    }
     final cleanPath = path.trim();
     if (cleanPath.isEmpty) return false;
     final cleanName = name.trim().isEmpty ? _basenamePath(cleanPath) : name.trim();
@@ -16723,9 +16861,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       quoteSourceLabel: quoteSourceLabel,
       quoteTurnId: quoteTurnId,
     );
+    final isEphemeralQueue = state.isTemporaryChat || isEphemeralSessionId(sid);
     _queuedEnvelopeCache[tempId] = item;
+    if (isEphemeralQueue) {
+      _ephemeralQueuedEnvelopeIds.add(tempId);
+    }
     if (_queuedEnvelopeCache.length > 96) {
-      _queuedEnvelopeCache.remove(_queuedEnvelopeCache.keys.first);
+      final oldestKey = _queuedEnvelopeCache.keys.first;
+      _queuedEnvelopeCache.remove(oldestKey);
+      _ephemeralQueuedEnvelopeIds.remove(oldestKey);
     }
     _inFlightEnqueueIds.add(tempId);
     final sentIds = attached.map((a) => a.id).toSet();
@@ -16783,6 +16927,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           rawServerId != null && rawServerId.isNotEmpty && rawServerId != tempId;
       if (hasRealServerId) {
         _queuedEnvelopeCache[rawServerId] = item.copyWith(id: rawServerId, serverAcked: true);
+        if (isEphemeralQueue) {
+          _ephemeralQueuedEnvelopeIds.add(rawServerId);
+        }
       }
 
       // Replay any user mutation (`remove`, `edit`, `promote`) tapped while `sendMessage` was in flight!
@@ -16877,7 +17024,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   ...state.pendingAttachments,
                 ],
         );
-      } else if (attached.isNotEmpty && !hasExplicit) {
+      } else if (attached.isNotEmpty && !hasExplicit && !isEphemeralQueue && !isEphemeralSessionId(sid)) {
         final scopeKey = _attachmentsScopeKey(state.activeHostId, sid);
         final prevStashed = _sessionAttachmentsMemory[scopeKey] ?? const <ComposerAttachment>[];
         final prevIds = prevStashed.map((a) => a.id).toSet();
@@ -18115,15 +18262,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // (zero duplicate user bubble / competing 5-button error card!), persist the unsent outbox
       // entry, and display a persistent "未发送" status strip whose primary CTA opens Host Connect!
       if (sendClient == null && sendBootstrap == null) {
-        _recordOutboxEntry(
-          id: turnId,
-          hostId: state.activeHostId,
-          sessionId: state.activeSessionId ?? '',
-          text: trimmed,
-          mode: mode,
-          status: 'unsent',
-          errorMessage: 'host_offline',
-        );
+        if (!state.isTemporaryChat && !isEphemeralSessionId(state.activeSessionId)) {
+          _recordOutboxEntry(
+            id: turnId,
+            hostId: state.activeHostId,
+            sessionId: state.activeSessionId ?? '',
+            text: trimmed,
+            mode: mode,
+            status: 'unsent',
+            errorMessage: 'host_offline',
+          );
+        }
         state = state.copyWith(
           offlineUnsentNotice: '未发送 · 尚未连接到运行中的 DSH 引擎，已保留草稿',
           clearSessionLoadError: true,
@@ -18219,7 +18368,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // so remote desktop chats never mutate or clear local phone-control safety state!
       final isLocalHostSend = state.activeHost.isLocal;
       if (isLocalHostSend && (state.emergencyStopped || GrassBagNativeBridge.instance.isAndroidNative)) {
-        unawaited(GrassBagNativeBridge.instance.notifyPhoneTurnStart(sessionId: sessionId));
+        unawaited(
+          GrassBagNativeBridge.instance.notifyPhoneTurnStart(
+            sessionId: isEphemeralSend ? null : sessionId,
+          ),
+        );
       }
       state = state.copyWith(
         sessions: optimisticSessions,
@@ -18311,7 +18464,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             final stillOnTemp = state.activeSessionId == prevTempId;
             if (created.id.isNotEmpty) {
               sessionId = created.id;
-              if (isLocalHostSend && GrassBagNativeBridge.instance.isAndroidNative) {
+              if (isLocalHostSend &&
+                  !isEphemeralSend &&
+                  GrassBagNativeBridge.instance.isAndroidNative) {
                 unawaited(GrassBagNativeBridge.instance.notifyPhoneTurnStart(sessionId: sessionId));
               }
             }
@@ -18596,7 +18751,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 ...state.pendingAttachments,
               ];
               state = state.copyWith(pendingAttachments: restored);
-            } else {
+            } else if (!isEphemeralSend && !isEphemeralSessionId(sessionId)) {
               final scopeKey = _attachmentsScopeKey(state.activeHostId, sessionId);
               final prevMem = _sessionAttachmentsMemory[scopeKey] ?? const <ComposerAttachment>[];
               final curIds = prevMem.map((a) => a.id).toSet();
@@ -18610,7 +18765,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (onTarget) {
             _turnReducer.replaceAll(prevTurnsSnapshot);
             _disarmStreamWatchdog();
-          } else {
+          } else if (!isEphemeralSend && !isEphemeralSessionId(sessionId)) {
             _cacheSessionTurns(sessionId, prevTurnsSnapshot);
           }
           state = state.copyWith(
@@ -18634,26 +18789,29 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (mounted &&
           sendGen == _hostConnectGen &&
           attached.isNotEmpty &&
-          !hasExplicitAttachments &&
           (sendClient != null || sendBootstrap != null)) {
         final sentIds = attached.map((a) => a.id).toSet();
-        state = state.copyWith(
-          pendingAttachments: state.pendingAttachments
-              .where((a) => !sentIds.contains(a.id))
-              .toList(growable: false),
-        );
+        if (state.pendingAttachments.any((a) => sentIds.contains(a.id))) {
+          state = state.copyWith(
+            pendingAttachments: state.pendingAttachments
+                .where((a) => !sentIds.contains(a.id))
+                .toList(growable: false),
+          );
+        }
         // Strip already-sent attachments from stashed scope memory so returning to the session
         // never resurrects stale attachment bytes!
-        for (final scopeKey in _sessionAttachmentsMemory.keys.toList(growable: false)) {
-          final existingList = _sessionAttachmentsMemory[scopeKey];
-          if (existingList == null) continue;
-          final remaining = existingList
-              .where((a) => !sentIds.contains(a.id))
-              .toList(growable: false);
-          if (remaining.isEmpty) {
-            _sessionAttachmentsMemory.remove(scopeKey);
-          } else if (remaining.length != existingList.length) {
-            _sessionAttachmentsMemory[scopeKey] = List<ComposerAttachment>.unmodifiable(remaining);
+        if (!hasExplicitAttachments) {
+          for (final scopeKey in _sessionAttachmentsMemory.keys.toList(growable: false)) {
+            final existingList = _sessionAttachmentsMemory[scopeKey];
+            if (existingList == null) continue;
+            final remaining = existingList
+                .where((a) => !sentIds.contains(a.id))
+                .toList(growable: false);
+            if (remaining.isEmpty) {
+              _sessionAttachmentsMemory.remove(scopeKey);
+            } else if (remaining.length != existingList.length) {
+              _sessionAttachmentsMemory[scopeKey] = List<ComposerAttachment>.unmodifiable(remaining);
+            }
           }
         }
       }
@@ -18767,7 +18925,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 ...state.pendingAttachments,
               ];
               state = state.copyWith(pendingAttachments: restored);
-            } else {
+            } else if (!isEphemeralSend && !isEphemeralSessionId(sessionId)) {
               final scopeKey = _attachmentsScopeKey(state.activeHostId, sessionId);
               final prevMem = _sessionAttachmentsMemory[scopeKey] ?? const <ComposerAttachment>[];
               final curIds = prevMem.map((a) => a.id).toSet();
@@ -18800,7 +18958,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               uploadTotalCount: 0,
               streamTick: state.streamTick + 1,
             );
-          } else {
+          } else if (!isEphemeralSend && !isEphemeralSessionId(sessionId)) {
             final cached = _sessionTurnsMemory[sessionId];
             if (cached != null) {
               _cacheSessionTurns(sessionId, [
@@ -18864,7 +19022,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 ...state.pendingAttachments,
               ];
               state = state.copyWith(pendingAttachments: restored);
-            } else {
+            } else if (!isEphemeralSend && !isEphemeralSessionId(sessionId)) {
               final scopeKey = _attachmentsScopeKey(state.activeHostId, sessionId);
               final prevMem = _sessionAttachmentsMemory[scopeKey] ?? const <ComposerAttachment>[];
               final curIds = prevMem.map((a) => a.id).toSet();
@@ -18897,15 +19055,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
       // Disconnected offline honest notice (never pretend an LLM replied when no DSH host is connected!)
       if (!mounted || sendGen != _hostConnectGen) return false;
-      _recordOutboxEntry(
-        id: turnId,
-        hostId: state.activeHostId,
-        sessionId: sessionId,
-        text: trimmed,
-        mode: mode,
-        status: 'failed',
-        errorMessage: 'host_offline',
-      );
+      if (!isEphemeralSend) {
+        _recordOutboxEntry(
+          id: turnId,
+          hostId: state.activeHostId,
+          sessionId: sessionId,
+          text: trimmed,
+          mode: mode,
+          status: 'failed',
+          errorMessage: 'host_offline',
+        );
+      }
       final offlineTurn = initialTurn.copyWith(
         status: 'error',
         errorCode: 'host_offline',
@@ -20089,21 +20249,96 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // ---------------------------------------------------------------------------
   // Live Host Connection (TCP HTTP/HTTPS + Local Android 0600 UDS + Bootstrap)
   // ---------------------------------------------------------------------------
+  Future<void> _refreshMacHostInfoOnly() async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isMacOsNative) return;
+    final info = await native.getMacHostInfo();
+    if (!mounted || info == null) return;
+    final hostEnv = info['hostEnv']?.toString().trim() ?? '';
+    final appVer = ManagedHost.sanitizeDshVersion(info['dshAppVersion']?.toString());
+    if (hostEnv.isEmpty && appVer == null) return;
+    state = state.copyWith(
+      hosts: [
+        for (final h in state.hosts)
+          h.isLocal
+              ? h.copyWith(
+                  containerVersion: hostEnv.isNotEmpty ? hostEnv : h.containerVersion,
+                  containerLatest: hostEnv.isNotEmpty ? hostEnv : h.containerLatest,
+                  dshVersion: ManagedHost.sanitizeDshVersion(h.dshVersion) ??
+                      appVer ??
+                      h.dshVersion,
+                )
+              : h,
+      ],
+    );
+  }
+
   Future<void> _probeAndConnectLocalMacDsh({int? gen, bool silent = false}) async {
     final native = GrassBagNativeBridge.instance;
     if (!native.isMacOsNative) return;
     final discovered = await native.discoverLocalMacDsh();
     if (!mounted || (gen != null && gen != _hostConnectGen)) return;
+    final hostEnv = discovered?['hostEnv']?.toString().trim() ?? '';
+    final cleanDiscoveredDshVer =
+        ManagedHost.sanitizeDshVersion(discovered?['dshVersion']?.toString()) ??
+            ManagedHost.sanitizeDshVersion(discovered?['dshAppVersion']?.toString());
+    final tokenFilePresent = discovered?['tokenFilePresent'] == true;
+
     if (discovered != null && discovered['found'] == true) {
-      final addr = discovered['address']?.toString().trim() ?? 'http://127.0.0.1:3080';
+      final addr = discovered['address']?.toString().trim() ?? 'http://127.0.0.1:3081';
       final hasGbridge = discovered['hasGbridge'] == true;
       final surface = discovered['surface']?.toString() ?? '';
-      final updatedLocal = state.localHost.copyWith(
-        name: '本机 Mac',
+      final discoveredName = discovered['name']?.toString().trim() ?? '';
+      final discoveredTokenRaw = discovered['token']?.toString().trim();
+      final discoveredCookieRaw = discovered['cookie']?.toString().trim();
+      final tokenValid = discovered['tokenValid'] == true &&
+          discoveredTokenRaw != null &&
+          discoveredTokenRaw.isNotEmpty;
+      final cookieValid = discovered['cookieValid'] == true &&
+          discoveredCookieRaw != null &&
+          discoveredCookieRaw.isNotEmpty;
+      final requiresAuth = discovered['requiresAuth'] == true;
+      final bridgeVer = discovered['bridgeVersion']?.toString().trim() ?? '';
+
+      final prevLocal = state.localHost;
+      final sameAddr = prevLocal.address.trim() == addr;
+      final savedToken =
+          sameAddr && prevLocal.token != null && prevLocal.token!.trim().isNotEmpty
+              ? prevLocal.token!.trim()
+              : null;
+      final savedCookie =
+          sameAddr && prevLocal.sessionCookie != null && prevLocal.sessionCookie!.trim().isNotEmpty
+              ? prevLocal.sessionCookie!.trim()
+              : null;
+      final effectiveToken = tokenValid ? discoveredTokenRaw : savedToken;
+      final effectiveCookie = cookieValid
+          ? discoveredCookieRaw
+          : (tokenValid ? null : savedCookie);
+      final prevSafeVer = ManagedHost.sanitizeDshVersion(prevLocal.dshVersion);
+      final resolvedDshVer = cleanDiscoveredDshVer ?? prevSafeVer ?? '检测中';
+      final resolvedContainerEnv =
+          hostEnv.isNotEmpty ? hostEnv : prevLocal.containerVersion;
+
+      final updatedLocal = prevLocal.copyWith(
+        name: discoveredName.isNotEmpty ? discoveredName : '本机 DSH Desktop',
         address: addr,
         bridged: hasGbridge,
         bridgeMode: surface == 'lan-bridge' ? 'lan' : null,
+        helperVersion: bridgeVer.isNotEmpty ? bridgeVer : prevLocal.helperVersion,
+        token: effectiveToken,
+        sessionCookie: effectiveCookie,
+        dshVersion: resolvedDshVer,
+        dshLatest: ManagedHost.sanitizeDshVersion(prevLocal.dshLatest) ?? resolvedDshVer,
+        containerVersion: resolvedContainerEnv,
+        containerLatest: resolvedContainerEnv,
+        clearLastError: tokenValid || cookieValid || !requiresAuth,
       );
+      if (tokenValid && effectiveToken != null) {
+        unawaited(native.putSecret('host_token_${updatedLocal.id}', effectiveToken));
+      }
+      if (cookieValid && effectiveCookie != null) {
+        unawaited(native.putSecret('host_cookie_${updatedLocal.id}', effectiveCookie));
+      }
       state = state.copyWith(
         hosts: [for (final h in state.hosts) h.isLocal ? updatedLocal : h],
         connectionPhase: state.activeHost.isLocal
@@ -20111,12 +20346,52 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             : state.connectionPhase,
         loadingSessions: state.activeHost.isLocal ? state.sessions.isEmpty : state.loadingSessions,
       );
+      _persistHosts();
       if (state.activeHost.isLocal) {
+        if (requiresAuth &&
+            !tokenValid &&
+            !cookieValid &&
+            (effectiveToken == null || effectiveToken.isEmpty) &&
+            (effectiveCookie == null || effectiveCookie.isEmpty)) {
+          final authMsg = tokenFilePresent
+              ? '已发现本机 DSH Desktop（$addr），运行中实例令牌与本机 ~/.dsh/gbridge-lan-token 未同步，请重启 DSH Desktop 后点「扫描连接」，或粘贴配对令牌'
+              : '已发现本机 DSH Desktop（$addr），请粘贴配对链接或令牌完成一次授权';
+          final authPending = updatedLocal.copyWith(
+            online: false,
+            lastError: authMsg,
+            lastErrorCode: 'needs_auth',
+          );
+          state = state.copyWith(
+            hosts: [for (final h in state.hosts) h.isLocal ? authPending : h],
+            connectionPhase: ConnectionPhase.needsAuth,
+            loadingSessions: false,
+            hydratingDomains: false,
+          );
+          if (!silent) {
+            showToast('已发现本机 DSH Desktop（$addr），请重启 DSH Desktop 同步令牌或手动授权', tone: ToastTone.info);
+          }
+          return;
+        }
         await _tryConnectLiveHost(updatedLocal, gen: gen);
       } else if (!silent) {
         showToast('已发现本机 Mac DSH 服务（$addr）', tone: ToastTone.info);
       }
       return;
+    }
+    // Always apply detected Mac host environment even when DSH isn't running yet!
+    if (hostEnv.isNotEmpty || cleanDiscoveredDshVer != null) {
+      state = state.copyWith(
+        hosts: [
+          for (final h in state.hosts)
+            h.isLocal
+                ? h.copyWith(
+                    containerVersion: hostEnv.isNotEmpty ? hostEnv : h.containerVersion,
+                    containerLatest: hostEnv.isNotEmpty ? hostEnv : h.containerLatest,
+                    dshVersion: cleanDiscoveredDshVer ?? h.dshVersion,
+                  )
+                : h,
+        ],
+      );
     }
     // If localhost already had an explicit http URL with token/cookie, still attempt connecting directly.
     final local = state.localHost;
@@ -20129,6 +20404,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     if (state.activeHost.isLocal) {
+      final dshInstalled = discovered?['dshInstalled'] == true;
       state = state.copyWith(
         connectionPhase: ConnectionPhase.disconnected,
         loadingSessions: false,
@@ -20138,8 +20414,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             h.isLocal
                 ? h.copyWith(
                     online: false,
-                    dshVersion: '未启动',
-                    lastError: '未检测到本机 DSH 服务（可在终端启动 dsh web 或打开 DSH Desktop）',
+                    dshVersion: cleanDiscoveredDshVer ?? '未启动',
+                    containerVersion: hostEnv.isNotEmpty ? hostEnv : h.containerVersion,
+                    containerLatest: hostEnv.isNotEmpty ? hostEnv : h.containerLatest,
+                    lastError: dshInstalled
+                        ? '已检测到本机安装的 DSH Desktop，请先打开 DeepSeek Harness 或运行 dsh web'
+                        : '未检测到本机 DSH 服务（可在终端启动 dsh web 或打开 DSH Desktop）',
                   )
                 : h,
         ],
@@ -20284,7 +20564,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final isSameHostReconnect = state.activeHostId == hostId;
     final prevActiveSessionId = state.activeSessionId;
     final outgoingWasTemp = state.isTemporaryChat || isEphemeralSessionId(prevActiveSessionId);
-    if (!isSameHostReconnect && (outgoingWasTemp || _ephemeralSessionIds.isNotEmpty)) {
+    if ((!isSameHostReconnect && (outgoingWasTemp || _ephemeralSessionIds.isNotEmpty)) ||
+        (isSameHostReconnect && outgoingWasTemp && prevActiveSessionId != null)) {
       _purgeAllEphemeralSessions(
         clientOverride: _liveClient,
         bootstrapOverride: _bootstrapClient,
@@ -20413,10 +20694,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       expandedTurnProcessIds: const {},
       collapsedTurnProcessIds: const {},
       expandedStepIds: const {},
-      pendingAttachments: _restorePendingAttachmentsForScope(
-        hostId,
-        (isSameHostReconnect && preserveActiveDrafts) ? prevActiveSessionId : null,
-      ),
+      pendingAttachments: outgoingWasTemp
+          ? const []
+          : _restorePendingAttachmentsForScope(
+              hostId,
+              (isSameHostReconnect && preserveActiveDrafts) ? prevActiveSessionId : null,
+            ),
       workspaceFiles: const [],
       workspaceCurrentPath: '',
       workspaceDiffs: const [],
@@ -21470,7 +21753,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final isSameHostReconnect = state.activeHostId == hostId;
     final prevActiveSessionId = state.activeSessionId;
     final outgoingWasTemp = state.isTemporaryChat || isEphemeralSessionId(prevActiveSessionId);
-    if (!isSameHostReconnect && (outgoingWasTemp || _ephemeralSessionIds.isNotEmpty)) {
+    if ((!isSameHostReconnect && (outgoingWasTemp || _ephemeralSessionIds.isNotEmpty)) ||
+        (isSameHostReconnect && outgoingWasTemp && prevActiveSessionId != null)) {
       _purgeAllEphemeralSessions(
         clientOverride: _liveClient,
         bootstrapOverride: _bootstrapClient,
@@ -21552,10 +21836,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       expandedTurnProcessIds: const {},
       collapsedTurnProcessIds: const {},
       expandedStepIds: const {},
-      pendingAttachments: _restorePendingAttachmentsForScope(
-        hostId,
-        isSameHostReconnect ? prevActiveSessionId : null,
-      ),
+      pendingAttachments: outgoingWasTemp
+          ? const []
+          : _restorePendingAttachmentsForScope(
+              hostId,
+              isSameHostReconnect ? prevActiveSessionId : null,
+            ),
       workspaceFiles: const [],
       workspaceCurrentPath: '',
       workspaceDiffs: const [],
@@ -21670,6 +21956,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (isStaleProbe()) return;
       if (probe is HostProbeFull) {
         final caps = probe.capabilities;
+        final safeCapsDshVer = ManagedHost.sanitizeDshVersion(caps.dshVersion);
         final hostEnvLabel = caps.host.isLocalAndroid
             ? null
             : switch (caps.host.platform.toLowerCase()) {
@@ -21688,10 +21975,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                       online: true,
                       latency: latLabel,
                       clearLastError: true,
-                      dshVersion: caps.dshVersion,
+                      dshVersion: safeCapsDshVer ??
+                          ManagedHost.sanitizeDshVersion(h.dshVersion) ??
+                          h.dshVersion,
                       helperVersion: caps.bridgeVersion,
-                      containerVersion: hostEnvLabel ?? h.containerVersion,
-                      containerLatest: hostEnvLabel ?? h.containerVersion,
+                      containerVersion: (h.isLocal &&
+                              GrassBagNativeBridge.instance.isMacOsNative &&
+                              h.containerVersion.startsWith('macOS '))
+                          ? h.containerVersion
+                          : (hostEnvLabel ?? h.containerVersion),
+                      containerLatest: (h.isLocal &&
+                              GrassBagNativeBridge.instance.isMacOsNative &&
+                              h.containerVersion.startsWith('macOS '))
+                          ? h.containerVersion
+                          : (hostEnvLabel ?? h.containerVersion),
                     )
                   : h,
           ],
@@ -22023,6 +22320,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         ..addEntries(syncedWelcome.pendingInteractions.map((item) => MapEntry(item.id, item)));
       _recomputeVisibleInteractions();
     }
+    final safeCapsDshVer = ManagedHost.sanitizeDshVersion(caps.dshVersion);
     final hostEnvLabel = caps.host.isLocalAndroid
         ? null
         : (isDirect
@@ -22045,21 +22343,32 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       hosts: [
         for (final h in state.hosts)
           h.id == hostId
-              ? h.copyWith(
-                  bridged: !isDirect,
-                  directMode: isDirect,
-                  online: true,
-                  latency: latencyLabel ?? h.latency,
-                  clearLastError: true,
-                  dshVersion: caps.dshVersion,
-                  dshLatest: state.updateCheck?.hasUpdate == true
-                      ? state.updateCheck!.recommendedVersion
-                      : caps.dshVersion,
-                  helperVersion: isDirect ? null : caps.bridgeVersion,
-                  bridgeMode: caps.bridgeMode ?? (isDirect ? 'direct' : h.bridgeMode),
-                  containerVersion: hostEnvLabel ?? h.containerVersion,
-                  containerLatest: hostEnvLabel ?? h.containerVersion,
-                )
+              ? () {
+                  final nextVer = safeCapsDshVer ??
+                      ManagedHost.sanitizeDshVersion(h.dshVersion) ??
+                      h.dshVersion;
+                  final preserveRichMacEnv = h.isLocal &&
+                      GrassBagNativeBridge.instance.isMacOsNative &&
+                      h.containerVersion.startsWith('macOS ');
+                  final nextEnv = preserveRichMacEnv
+                      ? h.containerVersion
+                      : (hostEnvLabel ?? h.containerVersion);
+                  return h.copyWith(
+                    bridged: !isDirect,
+                    directMode: isDirect,
+                    online: true,
+                    latency: latencyLabel ?? h.latency,
+                    clearLastError: true,
+                    dshVersion: nextVer,
+                    dshLatest: state.updateCheck?.hasUpdate == true
+                        ? state.updateCheck!.recommendedVersion
+                        : nextVer,
+                    helperVersion: isDirect ? null : caps.bridgeVersion,
+                    bridgeMode: caps.bridgeMode ?? (isDirect ? 'direct' : h.bridgeMode),
+                    containerVersion: nextEnv,
+                    containerLatest: nextEnv,
+                  );
+                }()
               : h,
       ],
     );
@@ -25797,9 +26106,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // If user pasted a full `http://192.168.x.x:3080/?token=...` link after a DHCP IP change,
     // seamlessly update the host address too (as long as it's not a loopback/self address)!
     var nextAddr = target.address;
-    if (!target.isLocal && parsedFromLine != null) {
+    if (parsedFromLine != null) {
       final parsedUri = Uri.tryParse(parsedFromLine.address);
-      if (parsedUri != null && selfDeviceGuidanceForUri(parsedUri) == null) {
+      if (target.isLocal && GrassBagNativeBridge.instance.isMacOsNative && parsedUri != null) {
+        final effectivePort = parsedUri.hasPort
+            ? parsedUri.port
+            : (parsedUri.scheme == 'https' ? 443 : 80);
+        if (isLoopbackHost(parsedUri.host) || _deviceLocalIps.contains(parsedUri.host)) {
+          nextAddr = '${parsedUri.scheme}://127.0.0.1:$effectivePort';
+        }
+      } else if (!target.isLocal &&
+          parsedUri != null &&
+          selfDeviceGuidanceForUri(parsedUri) == null) {
         nextAddr = parsedFromLine.address;
       }
     }

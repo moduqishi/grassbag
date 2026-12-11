@@ -8,6 +8,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 
 /// Standalone pushable Permissions Center page (can be opened from Phone Control,
@@ -18,8 +19,9 @@ class PermissionsCenterPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
-    final topPad = MediaQuery.viewPaddingOf(context).top;
-    final botPad = MediaQuery.viewPaddingOf(context).bottom;
+    final metrics = GbViewportMetrics.of(context);
+    final topPad = metrics.effectiveTopInset;
+    final botPad = metrics.bottomSafeInset;
     final isWide = MediaQuery.sizeOf(context).width >= 760;
 
     return GrassBagGlassPage(

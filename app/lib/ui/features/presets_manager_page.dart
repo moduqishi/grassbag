@@ -9,6 +9,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../common/archive_preview_utils.dart';
 import '../common/grassbag_sheets.dart';
 import '../web/web_embed.dart';
@@ -87,8 +88,9 @@ class _PresetsManagerPageState extends ConsumerState<PresetsManagerPage> {
     );
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
-    final topPad = MediaQuery.viewPaddingOf(context).top;
-    final botPad = MediaQuery.viewPaddingOf(context).bottom;
+    final metrics = GbViewportMetrics.of(context);
+    final topPad = metrics.effectiveTopInset;
+    final botPad = metrics.bottomSafeInset;
     final isWide = MediaQuery.sizeOf(context).width >= 760;
 
     final q = _query.trim().toLowerCase();

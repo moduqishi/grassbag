@@ -260,6 +260,55 @@ function filterUnreferencedAttachmentDigestsStaticSync(candidateDigests, exclude
   return remaining;
 }
 
+function harvestDigestsFromPathSync(targetPath, digestsOut, depth = 0) {
+  if (!targetPath || !digestsOut || depth > 4) return;
+  let lst;
+  try {
+    lst = lstatSync(targetPath);
+  } catch {
+    return;
+  }
+  if (lst.isSymbolicLink()) return;
+  if (lst.isFile()) {
+    const name = basename(targetPath);
+    if (!name.includes('.jsonl')) return;
+    try {
+      const raw = readFileSync(targetPath);
+      if (!raw || raw.length === 0) return;
+      const text = name.endsWith('.zstd') ? decodeZstdSyncOnDemand(raw) : raw.toString('utf8');
+      if (!text) return;
+      ATTACHMENT_ID_SCAN_RE.lastIndex = 0;
+      let m;
+      while ((m = ATTACHMENT_ID_SCAN_RE.exec(text)) !== null) {
+        const hex = m[1].toLowerCase();
+        if (HEX_64_RE.test(hex)) digestsOut.add(hex);
+      }
+      ATTACHMENT_PATH_SCAN_RE.lastIndex = 0;
+      while ((m = ATTACHMENT_PATH_SCAN_RE.exec(text)) !== null) {
+        const hex = m[1].toLowerCase();
+        if (HEX_64_RE.test(hex)) digestsOut.add(hex);
+      }
+    } catch (err) {
+      ignoreCleanupError(err);
+    }
+    return;
+  }
+  if (!lst.isDirectory()) return;
+  let entries;
+  try {
+    entries = readdirSync(targetPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const ent of entries) {
+    if (ent.isSymbolicLink()) continue;
+    const full = join(targetPath, ent.name);
+    if (ent.isDirectory() || (ent.isFile() && ent.name.includes('.jsonl'))) {
+      harvestDigestsFromPathSync(full, digestsOut, depth + 1);
+    }
+  }
+}
+
 function shredEntryStaticSync({
   dshHome,
   sessionIds = [],
@@ -272,10 +321,20 @@ function shredEntryStaticSync({
   if (!dshHome) return;
   const sessionsRoot = join(dshHome, 'sessions');
   const targetSidSet = new Set(sessionIds.filter(Boolean).map(String));
+  const allCandidateDigests = new Set();
+  for (const rawHex of createdDigests ?? []) {
+    const hex = String(rawHex || '').toLowerCase();
+    if (HEX_64_RE.test(hex)) allCandidateDigests.add(hex);
+  }
   for (const sid of targetSidSet) {
     if (isSafeSessionIdSegment(sid)) {
       try {
         rmSync(join(dshHome, 'storages', 'session_projcache', 'sessions', `${sid}.json`), { force: true });
+      } catch (err) {
+        ignoreCleanupError(err);
+      }
+      try {
+        rmSync(join(dshHome, 'storages', 'message_feedback', `${sid}.json`), { force: true });
       } catch (err) {
         ignoreCleanupError(err);
       }
@@ -284,17 +343,39 @@ function shredEntryStaticSync({
   try {
     if (existsSync(sessionsRoot)) {
       for (const ent of readdirSync(sessionsRoot, { withFileTypes: true })) {
+        const full = join(sessionsRoot, ent.name);
+        if (ent.isFile()) {
+          const stem = ent.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
+          if (targetSidSet.has(ent.name) || targetSidSet.has(stem)) {
+            harvestDigestsFromPathSync(full, allCandidateDigests);
+            try { rmSync(full, { force: true }); } catch (err) { ignoreCleanupError(err); }
+          }
+          continue;
+        }
         if (!ent.isDirectory()) continue;
-        const slugDir = join(sessionsRoot, ent.name);
+        const slugDir = full;
         if (token && ent.name.includes(token)) {
+          harvestDigestsFromPathSync(slugDir, allCandidateDigests);
           try { rmSync(slugDir, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
           continue;
         }
-        for (const sid of targetSidSet) {
-          const candidate = join(slugDir, sid);
-          if (existsSync(candidate)) {
-            try { rmSync(candidate, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
-          }
+        if (targetSidSet.has(ent.name)) {
+          harvestDigestsFromPathSync(slugDir, allCandidateDigests);
+          try { rmSync(slugDir, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
+          continue;
+        }
+        let innerEntries = [];
+        try {
+          innerEntries = readdirSync(slugDir, { withFileTypes: true });
+        } catch {
+          innerEntries = [];
+        }
+        for (const inner of innerEntries) {
+          const stem = inner.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
+          if (!targetSidSet.has(inner.name) && !targetSidSet.has(stem)) continue;
+          const candidate = join(slugDir, inner.name);
+          harvestDigestsFromPathSync(candidate, allCandidateDigests);
+          try { rmSync(candidate, { recursive: true, force: true }); } catch (err) { ignoreCleanupError(err); }
         }
         try { rmdirSync(slugDir); } catch (err) { ignoreCleanupError(err); }
       }
@@ -304,7 +385,7 @@ function shredEntryStaticSync({
   }
 
   const exclusiveDigests = filterUnreferencedAttachmentDigestsStaticSync(
-    createdDigests,
+    allCandidateDigests,
     targetSidSet,
     dshHome,
     activeRecords,
@@ -999,13 +1080,106 @@ export class EphemeralSessionManager {
     ];
     for (const p of candidates) {
       try {
-        lstatSync(p);
+        // Use statSync (following symlinks) so dangling/broken symlinks never masquerade as
+        // valid pre-existing attachments and skip ephemeral cleanup!
+        statSync(p);
         return true;
       } catch {
-        // Not present.
+        // Not present or broken symlink.
       }
     }
     return false;
+  }
+
+  _wasAttachmentCreatedSinceSync(hex, createdAtMs) {
+    if (!createdAtMs || createdAtMs <= 0) return true;
+    const attRoot = join(this.dshHome, 'attachments', 'v1');
+    const prefix = hex.slice(0, 2);
+    const candidates = [
+      join(attRoot, 'objects', prefix, hex),
+      join(attRoot, 'file-objects', prefix, hex),
+      join(attRoot, 'blobs', prefix, hex),
+      join(attRoot, 'files', prefix, hex),
+    ];
+    let foundAny = false;
+    for (const p of candidates) {
+      try {
+        const st = statSync(p);
+        foundAny = true;
+        if (st.mtimeMs >= createdAtMs - 2000 || st.birthtimeMs >= createdAtMs - 2000) {
+          return true;
+        }
+      } catch {
+        // Ignore missing candidate.
+      }
+    }
+    return !foundAny;
+  }
+
+  trackAttachmentDigest(sessionId, rawDigest) {
+    if (!sessionId || typeof rawDigest !== 'string') return null;
+    const hex = rawDigest.trim().toLowerCase();
+    if (!HEX_64_RE.test(hex)) return null;
+    const rec = this._findRecordForSessionOrCwd(sessionId);
+    if (!rec) return null;
+    if (!this._wasAttachmentCreatedSinceSync(hex, rec.createdAtMs)) return null;
+    if (!rec.createdDigests.has(hex)) {
+      rec.createdDigests.add(hex);
+      this._writeRegistryMarkerSync(rec);
+    }
+    return hex;
+  }
+
+  trackAttachmentUploadResult(sessionId, uploadResult) {
+    if (!sessionId || !uploadResult || typeof uploadResult !== 'object') return [];
+    const rec = this._findRecordForSessionOrCwd(sessionId);
+    if (!rec) return [];
+    const found = new Set();
+    const visit = (val, depth) => {
+      if (depth > 4 || val == null) return;
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (HEX_64_RE.test(trimmed)) {
+          found.add(trimmed.toLowerCase());
+          return;
+        }
+        ATTACHMENT_PATH_SCAN_RE.lastIndex = 0;
+        let m;
+        while ((m = ATTACHMENT_PATH_SCAN_RE.exec(trimmed)) !== null) {
+          const hex = m[1].toLowerCase();
+          if (HEX_64_RE.test(hex)) found.add(hex);
+        }
+        return;
+      }
+      if (Array.isArray(val)) {
+        for (const item of val) visit(item, depth + 1);
+        return;
+      }
+      if (typeof val === 'object') {
+        for (const [k, v] of Object.entries(val)) {
+          if (typeof v === 'string') {
+            if (/^(?:sha256|digest|hash|attachmentId|fileId|receiptId|blobId|objectId|path|filePath)$/i.test(k)) {
+              visit(v, depth + 1);
+            }
+          } else if (v && typeof v === 'object') {
+            visit(v, depth + 1);
+          }
+        }
+      }
+    };
+    visit(uploadResult, 0);
+    let added = false;
+    for (const hex of found) {
+      if (!this._wasAttachmentCreatedSinceSync(hex, rec.createdAtMs)) continue;
+      if (!rec.createdDigests.has(hex)) {
+        rec.createdDigests.add(hex);
+        added = true;
+      }
+    }
+    if (added) {
+      this._writeRegistryMarkerSync(rec);
+    }
+    return Array.from(found);
   }
 
   trackAttachmentBuffer(sessionId, buf) {
@@ -1064,9 +1238,9 @@ export class EphemeralSessionManager {
     rec.orphanTimer.unref?.();
   }
 
-  async _harvestTranscriptDigestsFromDir(dirPath, createdAtMs, outSet) {
+  async _harvestTranscriptDigestsFromDir(dirPath, createdAtMs, outSet, childSidsOut = null) {
     const harvested = new Set();
-    await this._scanTranscriptTree(dirPath, { digestsOut: harvested });
+    await this._scanTranscriptTree(dirPath, { digestsOut: harvested, childSidsOut });
     for (const hex of harvested) {
       if (!HEX_64_RE.test(hex) || outSet.has(hex)) continue;
       if (!createdAtMs || await this._wasAttachmentCreatedSince(hex, createdAtMs)) {
@@ -1082,6 +1256,8 @@ export class EphemeralSessionManager {
     const candidates = [
       join(attRoot, 'objects', prefix, hex),
       join(attRoot, 'file-objects', prefix, hex),
+      join(attRoot, 'blobs', prefix, hex),
+      join(attRoot, 'files', prefix, hex),
     ];
     for (const p of candidates) {
       try {
@@ -1168,14 +1344,39 @@ export class EphemeralSessionManager {
     this.records.set(newSid, nextRec);
     this._rememberPurged(oldSid);
 
-    // Harvest any attachment digests referenced by `oldSid` before deleting ONLY `oldSid`'s
-    // session directory (preserving `newSid`, the shared scratch `workDir`, and attachment blobs).
+    // Harvest any attachment digests referenced by `oldSid` BEFORE calling `session/delete`
+    // (which physically deletes `oldSid`'s transcript directory before post-delete scans run!).
     const sessionsRoot = join(this.dshHome, 'sessions');
     let slugEntries = [];
     try {
       slugEntries = await readdir(sessionsRoot, { withFileTypes: true });
     } catch {
       slugEntries = [];
+    }
+    if (isSafeSessionIdSegment(oldSid)) {
+      for (const slugEnt of slugEntries) {
+        if (slugEnt.isSymbolicLink()) continue;
+        const fullSlug = join(sessionsRoot, slugEnt.name);
+        if (slugEnt.isFile()) {
+          const stem = slugEnt.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
+          if (slugEnt.name === oldSid || stem === oldSid) {
+            await this._harvestTranscriptDigestsFromDir(fullSlug, nextRec.createdAtMs, nextRec.createdDigests);
+          }
+          continue;
+        }
+        if (!slugEnt.isDirectory()) continue;
+        const candidateSessionDir = join(fullSlug, oldSid);
+        let exists = false;
+        try {
+          lstatSync(candidateSessionDir);
+          exists = true;
+        } catch {
+          exists = false;
+        }
+        if (exists) {
+          await this._harvestTranscriptDigestsFromDir(candidateSessionDir, nextRec.createdAtMs, nextRec.createdDigests);
+        }
+      }
     }
     if (typeof drainPendingUserQueue === 'function') {
       await drainPendingUserQueue(ctx, gateway, oldSid, peer).catch(ignoreCleanupError);
@@ -1307,6 +1508,63 @@ export class EphemeralSessionManager {
       }
     }
 
+    const digestsToPurge = new Set(rec ? rec.createdDigests : []);
+    const sessionsRoot = join(this.dshHome, 'sessions');
+    const preScanEphemeralTranscripts = async () => {
+      let initialSlugEntries = [];
+      try {
+        initialSlugEntries = await readdir(sessionsRoot, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      const discoveredChildSids = new Set();
+      for (const slugEnt of initialSlugEntries) {
+        if (slugEnt.isSymbolicLink()) continue;
+        const slugPath = join(sessionsRoot, slugEnt.name);
+        if (slugEnt.isFile()) {
+          const stem = slugEnt.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
+          if (targetSids.has(slugEnt.name) || targetSids.has(stem)) {
+            await this._harvestTranscriptDigestsFromDir(slugPath, createdAtMs, digestsToPurge, discoveredChildSids);
+          }
+          continue;
+        }
+        if (!slugEnt.isDirectory()) continue;
+        if ((discoveredToken && slugEnt.name.includes(discoveredToken)) || targetSids.has(slugEnt.name)) {
+          await this._harvestTranscriptDigestsFromDir(slugPath, createdAtMs, digestsToPurge, discoveredChildSids);
+          continue;
+        }
+        let innerEntries = [];
+        try {
+          innerEntries = await readdir(slugPath, { withFileTypes: true });
+        } catch {
+          innerEntries = [];
+        }
+        for (const inner of innerEntries) {
+          if (inner.isSymbolicLink()) continue;
+          const stem = inner.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
+          const isChildSubagent = [...targetSids].some((tsid) => inner.name.startsWith(`${tsid}-subagent-`));
+          if (targetSids.has(inner.name) || targetSids.has(stem) || isChildSubagent) {
+            if (isChildSubagent && isSafeSessionIdSegment(stem)) {
+              discoveredChildSids.add(stem);
+            }
+            await this._harvestTranscriptDigestsFromDir(
+              join(slugPath, inner.name),
+              createdAtMs,
+              digestsToPurge,
+              discoveredChildSids,
+            );
+          }
+        }
+      }
+      for (const cSid of discoveredChildSids) {
+        if (isSafeSessionIdSegment(cSid)) targetSids.add(cSid);
+      }
+    };
+    // CRITICAL: Pre-harvest ALL attachment digests & spawned child subagent IDs from disk
+    // BEFORE `session/delete` removes `<dshHome>/sessions/**`, so transcoded images, phone
+    // screenshots, and tool-generated attachments are NEVER orphaned in `<dshHome>/attachments/v1/`!
+    await preScanEphemeralTranscripts();
+
     for (const targetSid of targetSids) {
       this._rememberPurged(targetSid);
     }
@@ -1350,6 +1608,7 @@ export class EphemeralSessionManager {
       await Promise.resolve(ctx?.get?.('sessionProjectionCache')?.table?.delete?.(targetSid)).catch(ignoreCleanupError);
       if (isSafeSessionIdSegment(targetSid)) {
         await rm(join(this.dshHome, 'storages', 'session_projcache', 'sessions', `${targetSid}.json`), { force: true }).catch(ignoreCleanupError);
+        await rm(join(this.dshHome, 'storages', 'message_feedback', `${targetSid}.json`), { force: true }).catch(ignoreCleanupError);
       }
       hub?.purgeSession?.(targetSid);
       normalizer?.purgeSession?.(targetSid);
@@ -1372,11 +1631,8 @@ export class EphemeralSessionManager {
       }
     }
 
-    const digestsToPurge = new Set(rec ? rec.createdDigests : []);
-
-    // Physically shred `<dshHome>/sessions/**` directories for all target sessions & scratch slug.
+    // Physically shred `<dshHome>/sessions/**` directories & flat transcript files for all target sessions & scratch slug.
     let deletedSessionDirs = 0;
-    const sessionsRoot = join(this.dshHome, 'sessions');
     let slugEntries = [];
     try {
       slugEntries = await readdir(sessionsRoot, { withFileTypes: true });
@@ -1384,26 +1640,35 @@ export class EphemeralSessionManager {
       slugEntries = [];
     }
     for (const slugEnt of slugEntries) {
-      if (!slugEnt.isDirectory()) continue;
       const slugDir = join(sessionsRoot, slugEnt.name);
-      if (discoveredToken && slugEnt.name.includes(discoveredToken)) {
+      if (slugEnt.isFile()) {
+        const stem = slugEnt.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
+        if (targetSids.has(slugEnt.name) || targetSids.has(stem)) {
+          await this._harvestTranscriptDigestsFromDir(slugDir, createdAtMs, digestsToPurge);
+          await rm(slugDir, { force: true }).catch(ignoreCleanupError);
+          deletedSessionDirs += 1;
+        }
+        continue;
+      }
+      if (!slugEnt.isDirectory()) continue;
+      if ((discoveredToken && slugEnt.name.includes(discoveredToken)) || targetSids.has(slugEnt.name)) {
         await this._harvestTranscriptDigestsFromDir(slugDir, createdAtMs, digestsToPurge);
         await rm(slugDir, { recursive: true, force: true }).catch(ignoreCleanupError);
         deletedSessionDirs += 1;
         continue;
       }
-      for (const targetSid of targetSids) {
-        const candidateSessionDir = join(slugDir, targetSid);
-        let exists = false;
-        try {
-          lstatSync(candidateSessionDir);
-          exists = true;
-        } catch {
-          exists = false;
-        }
-        if (!exists) continue;
-        await this._harvestTranscriptDigestsFromDir(candidateSessionDir, createdAtMs, digestsToPurge);
-        await rm(candidateSessionDir, { recursive: true, force: true }).catch(ignoreCleanupError);
+      let innerEntries = [];
+      try {
+        innerEntries = await readdir(slugDir, { withFileTypes: true });
+      } catch {
+        innerEntries = [];
+      }
+      for (const inner of innerEntries) {
+        const stem = inner.name.replace(/\.jsonl(?:\.zstd)?$|\.meta\.json$|\.json$/i, '');
+        if (!targetSids.has(inner.name) && !targetSids.has(stem)) continue;
+        const candidatePath = join(slugDir, inner.name);
+        await this._harvestTranscriptDigestsFromDir(candidatePath, createdAtMs, digestsToPurge);
+        await rm(candidatePath, { recursive: true, force: true }).catch(ignoreCleanupError);
         deletedSessionDirs += 1;
       }
       await rmdir(slugDir).catch(ignoreCleanupError);

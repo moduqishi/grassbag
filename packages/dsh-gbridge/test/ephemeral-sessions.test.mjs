@@ -1233,3 +1233,202 @@ test('POST /sessions/:id/fork with replaceEphemeral=true rolls back Temporary Ch
   assert.equal(existsSync(scratchCwd), false);
   assert.equal(existsSync(trackedAtt.objFile), false);
 });
+
+test('ephemeral purge pre-harvests transcript digests before session/delete, tracks upload response digests, recovers broken symlinks, and isolates references & feedback', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gbridge-ephem-att-zero-trace-'));
+  const dshHome = join(root, 'dsh');
+  const ephemRoot = join(root, 'ephem');
+  mkdirSync(dshHome, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const transcodedBytes = Buffer.from('transcoded-camera-photo-from-transcript');
+  const uploadResultBytes = Buffer.from('dsh-stored-upload-distinct-digest');
+  const brokenLinkUploadBytes = Buffer.from('upload-that-had-dangling-symlink');
+  const sharedBytes = Buffer.from('shared-with-normal-session-must-keep');
+
+  const sharedAtt = writeFakeAttachment(dshHome, sharedBytes, 'shared.png');
+  // Create a dangling/broken symlink under `file-objects` for `brokenLinkUploadBytes` BEFORE creating the session!
+  const brokenHex = createHash('sha256').update(brokenLinkUploadBytes).digest('hex');
+  const brokenObjDir = join(dshHome, 'attachments', 'v1', 'file-objects', brokenHex.slice(0, 2));
+  mkdirSync(brokenObjDir, { recursive: true });
+  symlinkSync('/nonexistent/target/broken-blob', join(brokenObjDir, brokenHex));
+
+  // Surviving normal session references `sharedAtt.hex`
+  const normalDir = join(dshHome, 'sessions', 'normal-ws', 'sess-keep-1');
+  mkdirSync(normalDir, { recursive: true });
+  writeFileSync(
+    join(normalDir, '0.jsonl'),
+    JSON.stringify({ seq: 1, attachmentId: sharedAtt.hex }) + '\n',
+  );
+
+  const feedbackWrites = [];
+  let ephemDirToDeleteOnRpc = '';
+  let uploadResultAtt = null;
+  let repairedUploadedAtt = null;
+
+  const gateway = {
+    has: (ep) => [
+      'session/create',
+      'session/delete',
+      'session/cancel',
+      'session/list',
+      'fileUploads/upload',
+      'fileReferences/list',
+      'sessionReferenceResolver/candidates',
+      'messageFeedback/list',
+      'messageFeedback/put',
+      'messageFeedback/delete',
+    ].includes(ep),
+    call: async (ep, args) => {
+      if (ep === 'session/create') return { sessionId: 'ephem-att-1' };
+      if (ep === 'fileUploads/upload') {
+        // Simulate DSH writing the repaired upload AND returning a distinct stored digest (`uploadResultAtt.hex`)
+        rmSync(join(brokenObjDir, brokenHex), { force: true });
+        repairedUploadedAtt = writeFakeAttachment(dshHome, brokenLinkUploadBytes, 'reattached.bin');
+        uploadResultAtt = writeFakeAttachment(dshHome, uploadResultBytes, 'doc.pdf');
+        return {
+          receiptId: 'rcpt-ephem-1',
+          attachmentId: uploadResultAtt.hex,
+        };
+      }
+      if (ep === 'session/delete') {
+        // Simulate real DSH `session/delete` immediately removing the session dir BEFORE post-delete scan!
+        if (ephemDirToDeleteOnRpc && existsSync(ephemDirToDeleteOnRpc)) {
+          rmSync(ephemDirToDeleteOnRpc, { recursive: true, force: true });
+        }
+        return { ok: true };
+      }
+      if (ep === 'session/list') return { items: [{ sessionId: 'sess-keep-1', title: 'Normal' }] };
+      if (ep === 'fileReferences/list') return [{ path: 'scratch.txt', kind: 'file' }];
+      if (ep === 'sessionReferenceResolver/candidates') {
+        return [{ sessionId: 'sess-keep-1', title: 'Secret Normal Chat' }];
+      }
+      if (ep === 'messageFeedback/put' || ep === 'messageFeedback/delete') {
+        feedbackWrites.push({ ep, args });
+        return { ok: true };
+      }
+      return { ok: true };
+    },
+  };
+  const ctx = {
+    get: (k) => (k === 'connection' ? { operator: { id: 'peer-1' }, admit: () => ({ peer: { id: 'peer-1' } }) } : undefined),
+  };
+  const core = createGbridgeCore(ctx, {
+    gateway,
+    dshHome,
+    ephemeralRootDir: ephemRoot,
+    ephemeralOrphanTtlMs: 60_000,
+  });
+  t.after(() => core.dispose());
+
+  // 1. Create ephemeral session
+  const createRes = createHttpRes();
+  await core.handleHttp(createHttpReq('POST', '/gbridge/v1/sessions', { body: { ephemeral: true } }), createRes);
+  assert.equal(createRes.statusCode, 201);
+  const sid = createRes.json.session.sessionId;
+  const scratchCwd = createRes.json.session.cwd;
+
+  // 2. Upload file whose previous entry was a dangling symlink (must still be tracked!) and whose response returns a distinct digest
+  const upRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', `/gbridge/v1/uploads?sessionId=${sid}&filename=reattached.bin`, {
+      rawBody: brokenLinkUploadBytes,
+      headers: { 'content-type': 'application/octet-stream' },
+    }),
+    upRes,
+  );
+  assert.equal(upRes.statusCode, 200);
+
+  // Also track `sharedBytes` in the ephemeral session (must be protected on purge!)
+  core.ephemeralSessions.trackAttachmentBuffer(sid, sharedBytes);
+
+  // Write newly-created transcoded attachment & transcript referencing it (never pre-tracked via upload!)
+  const transcodedAtt = writeFakeAttachment(dshHome, transcodedBytes, 'camera.jpg');
+  ephemDirToDeleteOnRpc = join(dshHome, 'sessions', 'ephem-slug', sid);
+  mkdirSync(ephemDirToDeleteOnRpc, { recursive: true });
+  writeFileSync(
+    join(ephemDirToDeleteOnRpc, '0.jsonl'),
+    JSON.stringify({ seq: 1, attachmentId: transcodedAtt.hex }) + '\n',
+  );
+
+  // 3. `/references` on ephemeral session must NEVER leak normal historical sessions!
+  const refRes = createHttpRes();
+  await core.handleHttp(createHttpReq('GET', `/gbridge/v1/sessions/${sid}/references`), refRes);
+  assert.equal(refRes.statusCode, 200);
+  assert.deepEqual(refRes.json.sessions, []);
+  assert.equal(refRes.json.files.length, 1);
+
+  // 4. `/feedback` on ephemeral session must NEVER persist to DSH `messageFeedback/put`!
+  const fbRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('PUT', `/gbridge/v1/sessions/${sid}/feedback`, {
+      body: { messageId: 'm-1', rating: 'positive' },
+    }),
+    fbRes,
+  );
+  assert.equal(fbRes.statusCode, 200);
+  assert.equal(fbRes.json.ephemeral, true);
+  assert.deepEqual(feedbackWrites, []);
+
+  // 5. Purge ephemeral session: `session/delete` wipes `ephemDirToDeleteOnRpc` during RPC,
+  //    yet pre-scan MUST have harvested `transcodedAtt.hex` AND shredded all 3 exclusive blobs!
+  const delRes = createHttpRes();
+  await core.handleHttp(createHttpReq('DELETE', `/gbridge/v1/sessions/${sid}?ephemeral=true`), delRes);
+  assert.equal(delRes.statusCode, 200);
+  assert.equal(existsSync(scratchCwd), false);
+  assert.equal(existsSync(transcodedAtt.objFile), false, 'transcript-only transcoded image must be shredded despite eager session/delete');
+  assert.equal(existsSync(uploadResultAtt.objFile), false, 'upload response attachmentId must be shredded');
+  assert.equal(existsSync(repairedUploadedAtt.objFile), false, 'repaired dangling-symlink upload must be shredded');
+  assert.equal(existsSync(sharedAtt.objFile), true, 'attachment shared with surviving persistent session must be preserved');
+});
+
+test('crash-recovery sweepOrphanedOnBoot harvests transcript attachment digests before shredding orphaned session dirs', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gbridge-ephem-crash-att-'));
+  const dshHome = join(root, 'dsh');
+  const ephemRoot = join(root, 'ephem');
+  mkdirSync(join(ephemRoot, '.registry'), { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const orphanAttBytes = Buffer.from('crash-orphaned-temp-attachment-bytes');
+  const orphanAtt = writeFakeAttachment(dshHome, orphanAttBytes, 'crash.png');
+  const token = 'ephem-crash-12345678';
+  const workDir = join(ephemRoot, token);
+  mkdirSync(workDir, { recursive: true });
+
+  // Orphaned session transcript on disk referencing `orphanAtt.hex` (NOT listed in `.registry` `createdDigests`)
+  const orphanSessDir = join(dshHome, 'sessions', `slug-${token}`, 'ephem-dead-1');
+  mkdirSync(orphanSessDir, { recursive: true });
+  writeFileSync(
+    join(orphanSessDir, '0.jsonl'),
+    JSON.stringify({ seq: 1, attachmentId: orphanAtt.hex }) + '\n',
+  );
+  writeFileSync(
+    join(ephemRoot, '.registry', `${token}.json`),
+    JSON.stringify({
+      v: 1,
+      pid: 999999,
+      bootId: 'dead-boot',
+      sessionId: 'ephem-dead-1',
+      workDir,
+      token,
+      dshHome,
+      createdAtMs: Date.now() - 10_000,
+      createdDigests: [],
+    }),
+  );
+
+  const core = createGbridgeCore(
+    { get: () => undefined },
+    {
+      gateway: { has: () => false, call: async () => null },
+      dshHome,
+      ephemeralRootDir: ephemRoot,
+      ephemeralOrphanTtlMs: 60_000,
+    },
+  );
+  t.after(() => core.dispose());
+
+  assert.equal(existsSync(workDir), false, 'orphaned workDir must be swept on boot');
+  assert.equal(existsSync(orphanSessDir), false, 'orphaned transcript dir must be swept on boot');
+  assert.equal(existsSync(orphanAtt.objFile), false, 'orphaned transcript attachment blob must be harvested & shredded on boot');
+});

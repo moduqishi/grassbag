@@ -1289,21 +1289,43 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 }
             }
             "ephemeral.clearTempFiles" -> {
+                val rawSessionIds = (call.argument<List<*>>("sessionIds") ?: emptyList<Any?>())
+                    .mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
                 runBg(result) {
                     runCatching {
                         closeAllPdfDocs()
+                        if (rawSessionIds.isNotEmpty()) {
+                            SafetyGate.scrubSessionTraces(rawSessionIds)
+                        }
+                        synchronized(lifecycleLock) {
+                            pendingSharedPayloads.clear()
+                        }
+                        pendingCameraFile?.let { runCatching { it.delete() } }
+                        pendingCameraFile = null
                         activity.applicationContext
                             .getSharedPreferences(PREFS_CAMERA_STATE, Context.MODE_PRIVATE)
                             .edit()
                             .remove("pending_path")
                             .apply()
-                        listOf(
-                            File(activity.cacheDir, "camera"),
-                            File(activity.cacheDir, "pdf_preview"),
-                            File(activity.cacheDir, "share"),
-                        ).forEach { dir ->
-                            dir.listFiles()?.forEach { f ->
-                                runCatching { f.deleteRecursively() }
+                        val subDirs = listOf(
+                            "camera",
+                            "pdf_preview",
+                            "share",
+                            "image_picker",
+                            "file_picker",
+                            "attachments",
+                        )
+                        val roots = listOfNotNull(activity.cacheDir, activity.externalCacheDir)
+                        for (root in roots) {
+                            for (sub in subDirs) {
+                                File(root, sub).listFiles()?.forEach { f ->
+                                    runCatching { f.deleteRecursively() }
+                                }
+                            }
+                            root.listFiles()?.forEach { f ->
+                                if (f.isFile && (f.name.startsWith("gb_photo_") || f.name.startsWith("grassbag-export-"))) {
+                                    runCatching { f.delete() }
+                                }
                             }
                         }
                     }

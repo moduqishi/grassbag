@@ -14,6 +14,7 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../common/file_preview_sheet.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/preview_highlight_utils.dart';
@@ -3328,7 +3329,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       }
     }
 
-    if (quickFiles.length < 5) {
+    if (quickFiles.length < 5 && !snap.isTemporaryChat) {
       for (final p in ctrl.getCachedMentionFilePaths()) {
         if (seen.add(p)) {
           quickFiles.add((path: p, badge: ''));
@@ -3347,8 +3348,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 
     final referenced = _currentlyReferencedCleanPaths();
     return GrassBagLongPressMenuSpec(
-      headerTitle: '快捷引用工作区文件',
-      headerSubtitle: quickFiles.isEmpty ? '松开可搜索全部文件与会话' : '滑动松手直接插入原子文件块',
+      headerTitle: snap.isTemporaryChat ? '快捷引用沙箱文件' : '快捷引用工作区文件',
+      headerSubtitle: quickFiles.isEmpty
+          ? (snap.isTemporaryChat ? '当前无痕沙箱暂无可引用文件' : '松开可搜索全部文件与会话')
+          : '滑动松手直接插入原子文件块',
       menuWidth: 262.0,
       preferAbove: true,
       items: [
@@ -4856,9 +4859,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   void _resetTransientComposerUi() {
     _refDebounceTimer?.cancel();
     _refReqSeq++;
+    _clearedUndoTimer?.cancel();
+    _clearedUndoTimer = null;
+    _clearedDraftUndo = null;
     _pickedReferences.clear();
     _stashedPickedReferences = const [];
     _activeQuote = null;
+    _stashedQuote = null;
     _hadEditingContext = false;
     _cachedWorkspaceFilesRef = null;
     _cachedFlatFilePaths = const [];
@@ -4871,6 +4878,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     _loadingRefs = false;
     _compactNudgeDismissed = false;
     _takeoverCollapsed = false;
+    _undoCtrl.value = UndoHistoryValue.empty;
     if (widget.editingContextNotifier?.value != null) {
       widget.editingContextNotifier!.value = null;
     }
@@ -5050,6 +5058,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
 
     final startHostId = appSnapshot.activeHostId;
     final startSessionId = appSnapshot.activeSessionId;
+    final startedInTempChat =
+        appSnapshot.isTemporaryChat || ctrl.isEphemeralSessionId(startSessionId);
     var expectedRenderGen = appSnapshot.sessionRenderGen;
     final editCtx = widget.editingContextNotifier?.value;
     final resolvedEditTurnIdx = editCtx == null
@@ -5177,6 +5187,11 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     setState(() => _submitting = false);
     if (!sameScope) {
       // User switched hosts or sessions while sending; never overwrite the new composer.
+      if (startedInTempChat) {
+        // Temporary chat already exited or reset: never restore or persist ephemeral prompt
+        // into normal chat drafts on disk!
+        return;
+      }
       if (sent) {
         // Confirmed by server: clear only if the persisted draft still holds our exact sent prompt.
         if (editCtx == null &&
@@ -5720,15 +5735,17 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       );
     }
 
-    final viewportW = MediaQuery.sizeOf(context).width;
-    final composerMaxW = viewportW >= 1360
-        ? 800.0
-        : (viewportW >= 1040 ? 740.0 : 680.0);
-    return Center(
-      heightFactor: 1.0,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxWidth: composerMaxW),
-        child: LayoutBuilder(
+    return LayoutBuilder(
+      builder: (context, outerBox) {
+        final availW = outerBox.maxWidth.isFinite
+            ? outerBox.maxWidth
+            : MediaQuery.sizeOf(context).width;
+        final composerMaxW = GbViewportMetrics.readableColumnWidth(availW, wide: false);
+        return Center(
+          heightFactor: 1.0,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: composerMaxW),
+            child: LayoutBuilder(
           builder: (context, dockBox) {
             final maxDockH = dockBox.maxHeight.isFinite ? dockBox.maxHeight : 560.0;
             final hasComposerAccessories = state.pendingAttachments.isNotEmpty ||
@@ -5931,7 +5948,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       final lbl = r['label'] ?? '';
                                       if (p.isEmpty) continue;
                                       final isSess = r['kind'] == 'session';
-                                      if (isSess && p == 'session:$leafActiveSessionId') continue;
+                                      if (isSess &&
+                                          (state.isTemporaryChat || p == 'session:$leafActiveSessionId')) {
+                                        continue;
+                                      }
                                       final rank = rankFor(p, lbl);
                                       if (rank >= 0 && seen.add(p)) {
                                         candidates.add((
@@ -5945,7 +5965,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                       }
                                     }
                                     // 3. 0ms cached workspace file index + mounted workspace tree
-                                    for (final p in ctrl.getCachedMentionFilePaths()) {
+                                    final cachedPaths = state.isTemporaryChat
+                                        ? const <String>[]
+                                        : ctrl.getCachedMentionFilePaths();
+                                    for (final p in cachedPaths) {
                                       final rank = rankFor(p, '');
                                       if (rank >= 0 && seen.add(p)) {
                                         candidates.add((
@@ -5968,7 +5991,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     // 3b. 0ms workspace directories (`kind: 'folder'`)
                                     for (final dirPath in _getWorkspaceFolderPaths(
                                       leafWorkspaceFiles,
-                                      ctrl.getCachedMentionFilePaths(),
+                                      cachedPaths,
                                     )) {
                                       final rank = rankFor(dirPath, '');
                                       if (rank >= 0 && seen.add(dirPath)) {
@@ -5983,28 +6006,30 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         ));
                                       }
                                     }
-                                    // 4. 0ms local recent sessions (so `@` always surfaces conversations!)
+                                    // 4. 0ms local recent sessions (omitted in Temporary Chat for strict isolation)
                                     var localSessAdded = 0;
                                     final cleanMentionQ =
                                         ChatComposerDock.splitMentionQueryAndLineAnchor(
                                           _mentionQuery,
                                         ).query;
-                                    for (final s in leafSessions) {
-                                      if (s.archived || s.id == leafActiveSessionId) continue;
-                                      final p = 'session:${s.id}';
-                                      final rank = rankFor(p, s.title);
-                                      if (rank >= 0 && seen.add(p)) {
-                                        candidates.add((
-                                          item: {
-                                            'path': p,
-                                            'label': s.title,
-                                            'kind': 'session',
-                                            'section': 'session',
-                                          },
-                                          rank: rank,
-                                          sectionOrder: 3,
-                                        ));
-                                        if (++localSessAdded >= 6 && cleanMentionQ.isEmpty) break;
+                                    if (!state.isTemporaryChat) {
+                                      for (final s in leafSessions) {
+                                        if (s.archived || s.id == leafActiveSessionId) continue;
+                                        final p = 'session:${s.id}';
+                                        final rank = rankFor(p, s.title);
+                                        if (rank >= 0 && seen.add(p)) {
+                                          candidates.add((
+                                            item: {
+                                              'path': p,
+                                              'label': s.title,
+                                              'kind': 'session',
+                                              'section': 'session',
+                                            },
+                                            rank: rank,
+                                            sectionOrder: 3,
+                                          ));
+                                          if (++localSessAdded >= 6 && cleanMentionQ.isEmpty) break;
+                                        }
                                       }
                                     }
                                     if (_mentionCategory != 'all') {
@@ -6189,12 +6214,13 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             physics: const BouncingScrollPhysics(),
                                             child: Row(
                                               children: [
-                                                for (final cat in const [
+                                                for (final cat in [
                                                   ('all', '全部', CupertinoIcons.square_grid_2x2),
                                                   ('recent', '改动/近期', CupertinoIcons.sparkles),
                                                   ('file', '文件', CupertinoIcons.doc_text),
                                                   ('folder', '目录', CupertinoIcons.folder),
-                                                  ('session', '会话', CupertinoIcons.chat_bubble_text),
+                                                  if (!state.isTemporaryChat)
+                                                    ('session', '会话', CupertinoIcons.chat_bubble_text),
                                                 ])
                                                   Padding(
                                                     padding: const EdgeInsets.only(right: 6),
@@ -6447,10 +6473,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                               Expanded(
                                                                 child: Text(
                                                                   !isHostConnected
-                                                                      ? '当前未连接到主机，连接后可用 @ 引用工作区文件'
-                                                                      : (state.activeWorkspace.isEmpty
-                                                                          ? '暂未选择工作区，选择后可用 @ 引用文件'
-                                                                          : '未找到匹配文件，可继续输入路径关键词'),
+                                                                      ? '当前未连接到主机，连接后可用 @ 引用文件'
+                                                                      : (state.isTemporaryChat
+                                                                          ? '临时聊天仅支持引用当前无痕沙箱内的文件'
+                                                                          : (state.activeWorkspace.isEmpty
+                                                                              ? '暂未选择工作区，选择后可用 @ 引用文件'
+                                                                              : '未找到匹配文件，可继续输入路径关键词')),
                                                                   style: TextStyle(fontSize: 12, color: t.text3),
                                                                 ),
                                                               ),
@@ -6483,7 +6511,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                                     ),
                                                                   ),
                                                                 ),
-                                                              ] else if (state.activeWorkspace.isEmpty) ...[
+                                                              ] else if (!state.isTemporaryChat &&
+                                                                  state.activeWorkspace.isEmpty) ...[
                                                                 const SizedBox(width: 8),
                                                                 GrassBagSpringTap(
                                                                   onTap: () {
@@ -7558,7 +7587,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         state.pendingApprovalCommand,
                         state.pendingApprovalToolName,
                       ),
-                      workspaceName: state.activeWorkspace,
+                      workspaceName: state.isTemporaryChat ? '无痕临时沙箱' : state.activeWorkspace,
                       isDirectMode: state.hostDirectMode,
                       pendingCount: state.activePendingInteractionCount,
                       pendingIndex: state.activePendingInteractionIndex,
@@ -7717,7 +7746,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     // True Kyant/iOS 27 premium refractive Liquid Glass on the hero
                                     // composer capsule (shares the shell's single Impeller backdrop read!):
                                     useCardQuality: false,
-                                    interactiveGlow: true,
+                                    interactiveGlow: false,
                                     padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
                                     child: Column(
                                   mainAxisSize: MainAxisSize.min,
@@ -9804,12 +9833,20 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                 ),
                 ],
               );
-                if (isTightDock && !showExpandedTakeover) {
+                // CRITICAL: Keep the widget tree structure 100% invariant whenever `dockBox.maxHeight`
+                // is bounded! Conditionally wrapping/unwrapping `dockBody` in `SingleChildScrollView`
+                // when `isTightDock` flips across the 430dp/290dp threshold unmounts `TextField` and
+                // destroys Android/iOS `TextInputConnection` (making it impossible to type text while
+                // attachments are present and the soft keyboard opens!). Only toggle scroll physics.
+                if (dockBox.maxHeight.isFinite) {
+                  final allowDockScroll = isTightDock && !showExpandedTakeover;
                   return ConstrainedBox(
                     constraints: BoxConstraints(maxHeight: math.max(80.0, maxDockH)),
                     child: SingleChildScrollView(
                       clipBehavior: Clip.none,
-                      physics: const ClampingScrollPhysics(),
+                      physics: allowDockScroll
+                          ? const ClampingScrollPhysics()
+                          : const NeverScrollableScrollPhysics(),
                       child: dockBody,
                     ),
                   );
@@ -9822,6 +9859,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           },
         ),
       ),
+        );
+      },
     );
   }
 }
@@ -10057,6 +10096,7 @@ class _PlusDeckContent extends ConsumerWidget {
           activePermission: s.activePermission,
           planMode: s.planMode,
           teamMode: s.teamMode,
+          isTemporaryChat: s.isTemporaryChat,
           hostIsLocal: s.activeHost.isLocal,
           glassTier: s.glassTier,
         ),
@@ -10152,7 +10192,7 @@ class _PlusDeckContent extends ConsumerWidget {
                             Icon(CupertinoIcons.at, size: 14, color: t.primary),
                             const SizedBox(width: 5),
                             Text(
-                              '引用文件 / 会话',
+                              slice.isTemporaryChat ? '引用沙箱文件' : '引用文件 / 会话',
                               style: TextStyle(
                                 fontSize: 12.5,
                                 fontWeight: FontWeight.w600,
@@ -10258,7 +10298,6 @@ class _PlusDeckContent extends ConsumerWidget {
                   },
                 ),
               ],
-              Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
               Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
               _PopoverActionRow(
                 icon: CupertinoIcons.person_2_fill,
@@ -12432,7 +12471,7 @@ class _LiveGoalTodoStrip extends ConsumerWidget {
         borderRadius: 18,
         elevated: true,
         useCardQuality: false,
-        interactiveGlow: true,
+        interactiveGlow: false,
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         child: Row(
           children: [
@@ -14083,6 +14122,7 @@ class _FullscreenQuickReferenceSheetBodyState
           files: s.workspaceFiles,
           sessions: s.sessions,
           activeSessionId: s.activeSessionId,
+          isTemporaryChat: s.isTemporaryChat,
           tier: s.glassTier,
         ),
       ),
@@ -14101,10 +14141,12 @@ class _FullscreenQuickReferenceSheetBodyState
         ));
       }
     }
-    for (final p in ctrl.getCachedMentionFilePaths()) {
-      final r = ChatComposerDock.scoreMentionCandidate(_query, p, '');
-      if (r >= 0 && seen.add(p)) {
-        items.add((item: {'path': p, 'kind': 'file'}, rank: r));
+    if (!snap.isTemporaryChat) {
+      for (final p in ctrl.getCachedMentionFilePaths()) {
+        final r = ChatComposerDock.scoreMentionCandidate(_query, p, '');
+        if (r >= 0 && seen.add(p)) {
+          items.add((item: {'path': p, 'kind': 'file'}, rank: r));
+        }
       }
     }
     void walkNodes(List<WorkspaceFileNode> nodes) {
@@ -14119,15 +14161,17 @@ class _FullscreenQuickReferenceSheetBodyState
       }
     }
     walkNodes(snap.files);
-    for (final s in snap.sessions) {
-      if (s.archived || s.id == snap.activeSessionId) continue;
-      final p = 'session:${s.id}';
-      final r = ChatComposerDock.scoreMentionCandidate(_query, p, s.title);
-      if (r >= 0 && seen.add(p)) {
-        items.add((
-          item: {'path': p, 'label': s.title, 'kind': 'session'},
-          rank: r,
-        ));
+    if (!snap.isTemporaryChat) {
+      for (final s in snap.sessions) {
+        if (s.archived || s.id == snap.activeSessionId) continue;
+        final p = 'session:${s.id}';
+        final r = ChatComposerDock.scoreMentionCandidate(_query, p, s.title);
+        if (r >= 0 && seen.add(p)) {
+          items.add((
+            item: {'path': p, 'label': s.title, 'kind': 'session'},
+            rank: r,
+          ));
+        }
       }
     }
     if (_query.trim().isNotEmpty) {
@@ -14142,7 +14186,7 @@ class _FullscreenQuickReferenceSheetBodyState
           controller: _queryCtrl,
           autofocus: true,
           insideGlass: true,
-          placeholder: '搜索工作区文件或历史会话…',
+          placeholder: snap.isTemporaryChat ? '搜索当前无痕沙箱文件…' : '搜索工作区文件或历史会话…',
           prefix: Padding(
             padding: const EdgeInsets.only(left: 2, right: 6),
             child: Icon(CupertinoIcons.search, size: 14, color: t.text3),
@@ -14154,7 +14198,7 @@ class _FullscreenQuickReferenceSheetBodyState
           child: display.isEmpty
               ? Center(
                   child: Text(
-                    '未找到匹配的文件或历史会话',
+                    snap.isTemporaryChat ? '当前无痕沙箱暂无可引用文件' : '未找到匹配的文件或历史会话',
                     style: TextStyle(fontSize: 13, color: t.text3),
                   ),
                 )

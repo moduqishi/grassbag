@@ -6,9 +6,11 @@ import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 import 'jobs_page.dart';
+import 'mini_apps_page.dart';
 import 'plugins_center_page.dart';
 import 'presets_manager_page.dart';
 import 'schedules_page.dart';
@@ -227,6 +229,19 @@ class AllFeaturesPage extends ConsumerWidget {
         title: '自动化与扩展',
         tiles: [
           _FeatureTileSpec(
+            icon: CupertinoIcons.cube_box_fill,
+            color: t.primary,
+            title: '小程序与应用工坊',
+            subtitle: '基于 UI 转接层定制与运行原生小程序',
+            badgeText: '原生定制',
+            badgeColor: t.primary,
+            badgeBg: t.primarySoft,
+            onTap: () => pushOrCall(
+              null,
+              (_) => MiniAppsCenterPage(onOpenHostSettings: onOpenHosts),
+            ),
+          ),
+          _FeatureTileSpec(
             icon: CupertinoIcons.square_stack_3d_up_fill,
             color: t.ok,
             title: '插件与市场',
@@ -348,8 +363,9 @@ class AllFeaturesPage extends ConsumerWidget {
       ),
     ];
 
-    final topPad = MediaQuery.viewPaddingOf(context).top;
-    final botPad = MediaQuery.viewPaddingOf(context).bottom;
+    final metrics = GbViewportMetrics.of(context);
+    final topPad = metrics.effectiveTopInset;
+    final botPad = metrics.bottomSafeInset;
     final textScaleFactor =
         MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.6);
     final cardExtent =

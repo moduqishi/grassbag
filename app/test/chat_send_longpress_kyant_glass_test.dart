@@ -427,7 +427,7 @@ void main() {
       expect(theme.tooltipTheme.triggerMode, TooltipTriggerMode.manual);
     });
 
-    testWidgets('Hero composer-pill uses GlassQuality.premium (useCardQuality: false) & interactiveGlow: true', (tester) async {
+    testWidgets('Hero composer-pill uses GlassQuality.premium (useCardQuality: false) without blotchy interactiveGlow', (tester) async {
       SharedPreferences.setMockInitialValues({});
       final ctrl = TextEditingController();
       addTearDown(ctrl.dispose);
@@ -452,7 +452,7 @@ void main() {
         find.byKey(const ValueKey('composer-pill')),
       );
       expect(composerGlass.useCardQuality, isFalse);
-      expect(composerGlass.interactiveGlow, isTrue);
+      expect(composerGlass.interactiveGlow, isFalse);
     });
   });
 }

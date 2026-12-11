@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
 import '../data/grassbag_storage.dart';
+import 'mini_app_permissions.dart';
+import 'scripting_package_importer.dart';
 import 'ui_protocol.dart';
 
 /// Persistent registry managing GrassBag's built-in showcase Mini-Apps and user-authored
@@ -46,7 +49,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
     for (final map in rawList) {
       try {
         final pkg = GbMiniAppPackage.fromJson(map);
-        if (pkg.id.isNotEmpty && pkg.pages.isNotEmpty) {
+        if (pkg.id.isNotEmpty && (pkg.pages.isNotEmpty || pkg.isScripting)) {
           parsed.add(pkg);
         }
       } catch (_) {}
@@ -83,6 +86,8 @@ class GbMiniAppRegistry extends ChangeNotifier {
       [for (final a in next) a.toJson()],
     );
     await GrassBagStorage.instance.clearMiniAppState(id);
+    await GrassBagStorage.instance.clearMiniAppKv(id);
+    await GbMiniAppPermissionManager.instance.revokeAll(id);
     notifyListeners();
   }
 
@@ -91,6 +96,62 @@ class GbMiniAppRegistry extends ChangeNotifier {
     if (!result.ok || result.package == null) return result;
     await upsertCustomApp(result.package!);
     return result;
+  }
+
+  /// Universal smart importer: auto-detects GrassBag JSON, Scripting TSX/TS/JS code,
+  /// `script.json` multi-file bundles, or `scripting://` / `https://scripting.fun/import_scripts?...` URLs!
+  Future<ScriptingImportResult> importSmartText(
+    String rawText, {
+    String? suggestedName,
+  }) async {
+    final trimmed = rawText.trim();
+    if (trimmed.startsWith('scripting://') ||
+        trimmed.startsWith('http://') ||
+        trimmed.startsWith('https://')) {
+      return importFromUrl(trimmed);
+    }
+    final res = ScriptingPackageImporter.importFromText(
+      trimmed,
+      suggestedName: suggestedName,
+    );
+    if (res.ok && res.package != null) {
+      await upsertCustomApp(res.package!);
+    }
+    return res;
+  }
+
+  /// Imports a real iOS `.scripting` / `.zip` archive or `.tsx`/`.ts`/`.js`/`.json` file bytes!
+  Future<ScriptingImportResult> importArchiveBytes(
+    Uint8List bytes, {
+    String? fileName,
+  }) async {
+    final lower = (fileName ?? '').trim().toLowerCase();
+    final isZipMagic = bytes.length >= 4 &&
+        bytes[0] == 0x50 &&
+        bytes[1] == 0x4B &&
+        bytes[2] == 0x03 &&
+        bytes[3] == 0x04;
+    final ScriptingImportResult res;
+    if (isZipMagic || lower.endsWith('.scripting') || lower.endsWith('.zip')) {
+      res = ScriptingPackageImporter.importFromArchiveBytes(bytes, fileName: fileName);
+    } else {
+      res = ScriptingPackageImporter.importFromText(
+        utf8.decode(bytes, allowMalformed: true),
+        suggestedName: fileName,
+      );
+    }
+    if (res.ok && res.package != null) {
+      await upsertCustomApp(res.package!);
+    }
+    return res;
+  }
+
+  Future<ScriptingImportResult> importFromUrl(String rawUrl) async {
+    final res = await ScriptingPackageImporter.importFromUrl(rawUrl);
+    if (res.ok && res.package != null) {
+      await upsertCustomApp(res.package!);
+    }
+    return res;
   }
 
   Future<GbMiniAppPackage> duplicateApp(GbMiniAppPackage source) async {
@@ -120,16 +181,45 @@ class GbMiniAppRegistry extends ChangeNotifier {
   }
 
   /// Generates a concise, protocol-accurate prompt so users can ask GrassBag AI
-  /// to author a brand-new native Mini-App JSON ready for 1-tap import.
-  static String buildAiMiniAppGeneratorPrompt(String userIdea) {
+  /// to author a brand-new native Mini-App (either iOS Scripting TSX or GbUiProtocol JSON)
+  /// ready for 1-tap import.
+  static String buildAiMiniAppGeneratorPrompt(
+    String userIdea, {
+    bool preferScripting = true,
+  }) {
     final idea = userIdea.trim().isEmpty ? '一个番茄钟与每日习惯追踪小程序' : userIdea.trim();
-    return '''请为我设计一个可直接导入 GrassBag 原生小程序引擎（GbUiProtocol v1）的 JSON 配置，只输出一个 ```grassbag-miniapp 代码块，不要夹杂多余解释。
+    if (preferScripting) {
+      return '''请为我编写一个可直接导入 GrassBag 原生小程序引擎（兼容 iOS Scripting TSX 语法 + GrassBag 超级能力）的 TypeScript JSX 小程序，只输出一个 ```tsx 代码块，不要夹杂多余解释。
+
+需求：$idea
+
+规范与可用能力（全部原生支持）：
+1. 顶部注释元信息（自动解析名称与图标）：
+   // @name 中文小程序名称
+   // @description 一句话简介
+   // @icon sparkles
+   // @color indigo
+2. 入口与 Hooks：
+   - import { Navigation, NavigationStack, List, Section, VStack, HStack, Text, Button, Toggle, Slider, Stepper, Picker, DatePicker, ColorPicker, TextField, Gauge, Chart, BarMark, LineMark, Sparkline, Timeline, QrCode, CodeBlock, HeroCard, MetricCard, Badge, DisclosureGroup, TabView, Tab, Storage, Dialog, Crypto, FileManager, Pasteboard, Speech, Notification, Device, HapticFeedback, fetch, useState, useEffect, useMemo, GrassBag } from "scripting"
+   - 使用 `Navigation.present(<App />)` 或 `export default function App()` 均可。
+3. 标准 Scripting API：
+   - Storage.get/set/remove、FileManager.readAsString/writeAsString/listContents、fetch(url, opts)、Pasteboard.getString/setString、HapticFeedback.lightImpact/selection、Notification.schedule、Dialog.alert/confirm/prompt/actionSheet、Crypto.sha256/md5/randomUUID/base64Encode、Speech.speak、ShareSheet.presentText、Safari.openURL、Device。
+4. GrassBag 专属扩展能力（超越 iOS Scripting）：
+   - GrassBag.ai.sendToChat(prompt) / activeModel() / listSessions()
+   - GrassBag.workspace.current() / listFiles() / getDiffs()
+   - GrassBag.host.active() / list()
+   - GrassBag.phone.getPermissions() / getAdbStatus()
+   - GrassBag.ui.toast(msg, "ok"|"info"|"warn"|"error")
+   - GrassBag.permissions.list() / openManager()
+5. 设计要求：界面使用 HeroCard / Section / MetricCard / Chart / Gauge / Toggle / Stepper 等原生 Liquid Glass 组件分组美观，状态持久化到 Storage，并保证在 iPhone / iPad / macOS / Android 上零挤压、不溢出。''';
+    }
+    return '''请为我设计一个可直接导入 GrassBag 原生小程序引擎（GbUiProtocol v2）的 JSON 配置，只输出一个 ```grassbag-miniapp 代码块，不要夹杂多余解释。
 
 需求：$idea
 
 协议规范（严格遵守）：
 1. 顶层字段：
-   - "schemaVersion": 1
+   - "schemaVersion": 2
    - "id": 唯一英文 kebab-case 标识（如 "habit-tracker"）
    - "name": 中文名称
    - "subtitle": 一句话简介
@@ -138,15 +228,154 @@ class GbMiniAppRegistry extends ChangeNotifier {
    - "initialState": 初始状态 JSON 对象
    - "pages": { "<pageId>": { "title": "...", "subtitle": "...", "body": { ... } } }
 2. 可用节点 type：
-   - 布局：column / row / wrap / grid / spacer / divider / if（when + then + else）/ for_each（items + itemTemplate + emptyText）
-   - 展示：hero / card / section / tabs / list_tile / text / markdown / metric / kv_list / progress / badge / alert / empty_state
-   - 交互：button / actions / switch / slider / segmented / text_field / chips
+   - 布局：column / row / wrap / grid / zstack / scroll_view / disclosure / spacer / divider / if / for_each
+   - 展示：hero / card / section / tabs / list_tile / text / markdown / metric / kv_list / progress / gauge / sparkline / chart / timeline / avatar / qr_code / code_block / mermaid / svg / tts_bar / webview / badge / alert / empty_state
+   - 交互：button / actions / switch / slider / stepper / picker / date_picker / color_picker / segmented / text_field / secure_field / text_editor / search_bar / chips
 3. 表达式绑定：支持 {{state.xxx}}、{{host.name}}、{{host.connected}}、{{host.model}}、{{host.workspace}}、{{item.xxx}}、{{index}}、三元运算、加减乘除与比较、list.length。
 4. 可用 action.type：
    - set_state / toggle_state / increment / append_item（payload.clearKey 可清空输入框）/ toggle_item（payload.field 默认 "done"）/ remove_item / reset_state
    - navigate / pop / toast / copy / open_url / dsh_prompt（发送指令到 GrassBag 对话）/ batch（steps 数组）
 5. 设计要求：结构清晰、卡片分组美观、至少包含可交互的本地状态更新与有实用价值的按钮或工作流，保证在 iPhone / iPad / macOS / Android 上不挤压、不溢出。''';
   }
+}
+
+/// Starter multi-file Scripting TSX template (100% compatible with iOS Scripting + GrassBag SDK).
+GbMiniAppPackage createBlankScriptingTemplate() {
+  final ts = DateTime.now().millisecondsSinceEpoch % 10000;
+  const indexTsx = '''// @name 我的 Scripting TSX 小程序
+// @description 支持 React Hooks、SwiftUI 组件与 GrassBag 原生超级能力
+// @icon sparkles
+// @color indigo
+import {
+  Navigation,
+  NavigationStack,
+  List,
+  Section,
+  VStack,
+  HStack,
+  Text,
+  Button,
+  Toggle,
+  Stepper,
+  HeroCard,
+  MetricCard,
+  MetricGrid,
+  Storage,
+  Dialog,
+  HapticFeedback,
+  Device,
+  GrassBag,
+  useState,
+} from "scripting";
+import { formatScore } from "./utils";
+
+function App() {
+  const [count, setCount] = useState<number>(() => Storage.get("demo_count") ?? 3);
+  const [focusMode, setFocusMode] = useState<boolean>(true);
+  const host = GrassBag.host.active();
+
+  const updateCount = (next: number) => {
+    setCount(next);
+    Storage.set("demo_count", next);
+    HapticFeedback.selection();
+  };
+
+  return (
+    <NavigationStack>
+      <HeroCard
+        icon="sparkles"
+        title="你好，Scripting TSX"
+        subtitle={`平台：\${Device.systemName} · 主机：\${host.name}（\${host.status}）`}
+        badge={formatScore(count)}
+        tone="accent"
+      />
+      <MetricGrid columns={2}>
+        <MetricCard label="当前计数" value={String(count)} delta="自动持久化到 Storage" tone="accent" />
+        <MetricCard label="运行模式" value={focusMode ? "高性能" : "节能"} delta={Device.colorScheme} tone="ok" />
+      </MetricGrid>
+      <List>
+        <Section header="交互控制">
+          <Stepper
+            title="计数器（Storage 持久化）"
+            value={count}
+            min={0}
+            max={99}
+            onChanged={updateCount}
+          />
+          <Toggle
+            title="高性能渲染模式"
+            subtitle="实时驱动 GrassBag Impeller 原生组件"
+            value={focusMode}
+            onChanged={(v: boolean) => setFocusMode(v)}
+          />
+        </Section>
+        <Section header="快捷能力演示">
+          <HStack spacing={8}>
+            <Button
+              title="弹窗问候"
+              systemImage="bell"
+              buttonStyle="borderedProminent"
+              flex={1}
+              action={async () => {
+                const name = await Dialog.prompt({
+                  title: "输入你的名字",
+                  placeholder: "例如：GrassBag 开发者",
+                });
+                if (name) {
+                  GrassBag.ui.toast(`你好，\${name}！当前计数 \${count}`, "ok");
+                }
+              }}
+            />
+            <Button
+              title="发送到 AI"
+              systemImage="paperplane.fill"
+              flex={1}
+              action={async () => {
+                await GrassBag.ai.sendToChat(`请基于 Scripting TSX 帮我继续扩展这个小程序（当前计数 \${count}）。`);
+              }}
+            />
+          </HStack>
+        </Section>
+      </List>
+    </NavigationStack>
+  );
+}
+
+Navigation.present(<App />);
+''';
+
+  const utilsTs = '''export function formatScore(n: number): string {
+  return n >= 10 ? `满分达人 · \${n}` : `进度 \${n}/10`;
+}
+''';
+
+  final pkg = GbMiniAppPackage(
+    id: 'my-scripting-$ts',
+    name: '我的 Scripting TSX 小程序',
+    subtitle: '支持 React Hooks、SwiftUI 组件与 GrassBag 超级能力',
+    icon: 'sparkles',
+    accent: 'indigo',
+    version: '1.0.0',
+    author: '我',
+    initialPage: 'home',
+    pages: const <String, GbMiniAppPageSpec>{},
+    runtimeKind: GbMiniAppRuntimeKind.scripting,
+    entryFile: 'index.tsx',
+    files: const <String, String>{
+      'index.tsx': indexTsx,
+      'utils.ts': utilsTs,
+    },
+    permissions: const <String>['storage', 'haptics', 'device', 'ai', 'host_rpc'],
+  );
+  final scriptJson = const JsonEncoder.withIndent('  ')
+      .convert(ScriptingPackageImporter.buildScriptJson(pkg));
+  return pkg.copyWith(
+    files: <String, String>{
+      'index.tsx': indexTsx,
+      'utils.ts': utilsTs,
+      'script.json': scriptJson,
+    },
+  );
 }
 
 /// Starter template used when creating a blank Mini-App in the Studio Editor.
@@ -247,6 +476,285 @@ GbMiniAppPackage createBlankMiniAppTemplate() {
 /// Built-in showcase native Mini-Apps proving GrassBag's UI Adapter across offline state,
 /// multi-page navigation, forms, sliders, switches, segmented filters, and DSH AI dispatch.
 final List<GbMiniAppPackage> kBuiltInMiniApps = <GbMiniAppPackage>[
+  // 0A. Flagship Scripting TSX Showcase: Full SwiftUI/Scripting + GrassBag Rich Components Gallery!
+  GbMiniAppPackage(
+    id: 'scripting-showcase-studio',
+    name: 'Scripting TSX 全组件体验馆',
+    subtitle: '完整适配 iOS Scripting TSX 语法、React Hooks、仪表盘、图表与原生交互控件',
+    icon: 'sparkles',
+    accent: 'indigo',
+    version: '2.0.0',
+    author: 'GrassBag 官方示例',
+    builtIn: true,
+    initialPage: 'home',
+    pages: const <String, GbMiniAppPageSpec>{},
+    runtimeKind: GbMiniAppRuntimeKind.scripting,
+    entryFile: 'index.tsx',
+    permissions: const <String>['storage', 'haptics', 'device'],
+    files: const <String, String>{
+      'metrics.ts': '''export interface SprintDay {
+  day: string;
+  score: number;
+}
+
+export const WEEKLY_DATA: SprintDay[] = [
+  { day: "周一", score: 62 },
+  { day: "周二", score: 78 },
+  { day: "周三", score: 71 },
+  { day: "周四", score: 92 },
+  { day: "周五", score: 86 },
+  { day: "周六", score: 95 },
+];
+
+export function computeAvg(items: SprintDay[]): number {
+  if (items.length === 0) return 0;
+  let total = 0;
+  for (const item of items) {
+    total += item.score;
+  }
+  return Math.round(total / items.length);
+}
+''',
+      'index.tsx': '''import {
+  Navigation,
+  NavigationStack,
+  NavigationLink,
+  TabView,
+  Tab,
+  List,
+  Section,
+  VStack,
+  HStack,
+  Text,
+  Button,
+  Toggle,
+  Slider,
+  Stepper,
+  Picker,
+  DatePicker,
+  ColorPicker,
+  Gauge,
+  Chart,
+  BarMark,
+  Sparkline,
+  Timeline,
+  DisclosureGroup,
+  HeroCard,
+  MetricCard,
+  MetricGrid,
+  Badge,
+  Storage,
+  Dialog,
+  Device,
+  HapticFeedback,
+  GrassBag,
+  useState,
+  useMemo,
+} from "scripting";
+import { WEEKLY_DATA, computeAvg } from "./metrics";
+
+function DetailInspector({ level, color }: { level: number; color: string }) {
+  return (
+    <VStack spacing={12}>
+      <HeroCard
+        icon="gauge"
+        title="二级页面导航（NavigationLink）"
+        subtitle={`从主界面实时传递的状态参数：能量 \${level}% · 主题色 \${color}`}
+        badge="TSX 子视图"
+        tone="ok"
+      />
+      <Section header="进度与趋势">
+        <Gauge value={level} min={0} max={100} label="能量指数" currentValueLabel={`\${level}%`} color={color} />
+        <Sparkline values={[42, 58, 51, 74, 68, level]} color={color} />
+      </Section>
+    </VStack>
+  );
+}
+
+function ShowcaseApp() {
+  const [energy, setEnergy] = useState<number>(() => Storage.get("sc_energy") ?? 82);
+  const [steps, setSteps] = useState<number>(6);
+  const [turbo, setTurbo] = useState<boolean>(true);
+  const [chartKind, setChartKind] = useState<string>("bar");
+  const [accentHex, setAccentHex] = useState<string>("#5856D6");
+  const [deadline, setDeadline] = useState<string>("2026-12-31T09:00:00.000Z");
+
+  const avgScore = useMemo(() => computeAvg(WEEKLY_DATA), []);
+
+  const onEnergyChange = (v: number) => {
+    const rounded = Math.round(v);
+    setEnergy(rounded);
+    Storage.set("sc_energy", rounded);
+  };
+
+  return (
+    <NavigationStack>
+      <HeroCard
+        icon="sparkles"
+        title="Scripting TSX 原生引擎"
+        subtitle={`纯 Dart AST 解释器 · 多文件模块 import · \${Device.systemName} Impeller 渲染`}
+        badge={`均值 \${avgScore}`}
+        tone="accent"
+      />
+
+      <TabView>
+        <Tab title="控件全览">
+          <VStack spacing={12}>
+            <MetricGrid columns={2}>
+              <MetricCard label="当前能量" value={`\${energy}%`} delta="已持久化到 Storage" tone="accent" />
+              <MetricCard label="冲刺组数" value={`\${steps} 组`} delta={turbo ? "Turbo 已开启" : "标准节能"} tone="ok" />
+            </MetricGrid>
+
+            <Section header="原生 Apple HIG 交互组件">
+              <Toggle
+                title="Turbo 极速引擎"
+                subtitle="支持 useState / useMemo / useEffect"
+                value={turbo}
+                tint={accentHex}
+                onChanged={(v: boolean) => {
+                  setTurbo(v);
+                  HapticFeedback.selection();
+                }}
+              />
+              <Slider
+                label="能量阈值滑块"
+                value={energy}
+                min={10}
+                max={100}
+                step={2}
+                unit="%"
+                tint={accentHex}
+                onChanged={onEnergyChange}
+              />
+              <Stepper
+                title="每日冲刺步进器"
+                value={steps}
+                min={1}
+                max={20}
+                unit=" 组"
+                onChanged={(n: number) => {
+                  setSteps(n);
+                  HapticFeedback.lightImpact();
+                }}
+              />
+              <Picker
+                title="图表视图风格"
+                selection={chartKind}
+                pickerStyle="segmented"
+                onChanged={(v: string) => setChartKind(String(v))}
+              >
+                <Text tag="bar">柱状图</Text>
+                <Text tag="line">折线图</Text>
+                <Text tag="area">面积图</Text>
+                <Text tag="donut">环形图</Text>
+              </Picker>
+              <ColorPicker
+                title="动态组件主题色"
+                value={accentHex}
+                onChanged={(hex: string) => setAccentHex(hex)}
+              />
+              <DatePicker
+                title="目标里程碑日期"
+                value={deadline}
+                displayedComponents="date"
+                onChanged={(iso: string) => setDeadline(iso)}
+              />
+            </Section>
+
+            <Section header="导航与弹窗演示">
+              <NavigationLink
+                title="打开子页面（NavigationLink）"
+                subtitle="携带实时状态进入二级 TSX 视图"
+                systemImage="arrow.right.circle.fill"
+                destination={<DetailInspector level={energy} color={accentHex} />}
+              />
+              <HStack spacing={8}>
+                <Button
+                  title="Dialog.prompt"
+                  systemImage="pencil"
+                  buttonStyle="borderedProminent"
+                  flex={1}
+                  action={async () => {
+                    const note = await Dialog.prompt({
+                      title: "写一条今日备注",
+                      placeholder: "输入内容后会立即弹 Toast 反馈…",
+                    });
+                    if (note) {
+                      GrassBag.ui.toast(`已记录：\${note}`, "ok");
+                    }
+                  }}
+                />
+                <Button
+                  title="确认弹窗"
+                  systemImage="checkmark.seal"
+                  flex={1}
+                  action={async () => {
+                    const ok = await Dialog.confirm({
+                      title: "重置能量滑块？",
+                      message: "将把能量值恢复为默认 82%。",
+                    });
+                    if (ok) {
+                      onEnergyChange(82);
+                      GrassBag.ui.toast("已恢复 82%", "info");
+                    }
+                  }}
+                />
+              </HStack>
+            </Section>
+          </VStack>
+        </Tab>
+
+        <Tab title="图表与时间线">
+          <VStack spacing={12}>
+            <Section header="SwiftUI Charts / Mark 原生渲染">
+              <Chart title="本周专注效率趋势" kind={chartKind} tint={accentHex}>
+                {WEEKLY_DATA.map((d) => (
+                  <BarMark x={d.day} y={d.score} />
+                ))}
+              </Chart>
+            </Section>
+
+            <Section header="仪表盘与迷你趋势图">
+              <HStack spacing={14}>
+                <Gauge
+                  value={energy}
+                  min={0}
+                  max={100}
+                  label="实时能量"
+                  currentValueLabel={`\${energy}%`}
+                  color={accentHex}
+                />
+                <VStack spacing={6} flex={1}>
+                  <Text font="headline">Impeller 原生矢量绘制</Text>
+                  <Text font="caption" foregroundStyle="secondary">
+                    零 WebView 开销，120Hz 顺滑跟手
+                  </Text>
+                  <Sparkline values={[48, 66, 61, 84, 79, energy]} color={accentHex} />
+                </VStack>
+              </HStack>
+            </Section>
+
+            <DisclosureGroup title="里程碑时间线（点击展开）" systemImage="clock.fill" isExpanded={true}>
+              <Timeline
+                entries={[
+                  { title: "完成 TSX / TypeScript 语法解析器", subtitle: "支持泛型、解构、JSX、Hooks", timestamp: "阶段 1", completed: true },
+                  { title: "接入全量 Scripting API 与权限管理", subtitle: "Storage / FileManager / Crypto / fetch", timestamp: "阶段 2", completed: true },
+                  { title: "融合 GrassBag AI 与本机设备超级能力", subtitle: "GrassBag.ai / workspace / host / phone", timestamp: "阶段 3", completed: true },
+                ]}
+              />
+            </DisclosureGroup>
+          </VStack>
+        </Tab>
+      </TabView>
+    </NavigationStack>
+  );
+}
+
+Navigation.present(<ShowcaseApp />);
+''',
+    },
+  ),
+
   // 1. Standalone offline native app: Focus & Todo Studio (multi-page + persistent local state!)
   GbMiniAppPackage(
     id: 'focus-todo-studio',
@@ -458,6 +966,302 @@ final List<GbMiniAppPackage> kBuiltInMiniApps = <GbMiniAppPackage>[
           ],
         },
       ),
+    },
+  ),
+
+  // 1B. Flagship Scripting Utility App: Crypto + QR + FileManager + Speech + Notification Toolkit!
+  GbMiniAppPackage(
+    id: 'scripting-toolkit-pro',
+    name: 'Scripting 加密·二维码·沙盒百宝箱',
+    subtitle: '纯原生 SHA-256 / HMAC / UUID、实时二维码生成、沙盒文件读写、语音朗读与系统通知',
+    icon: 'qrcode',
+    accent: 'emerald',
+    version: '2.0.0',
+    author: 'GrassBag 官方示例',
+    builtIn: true,
+    initialPage: 'home',
+    pages: const <String, GbMiniAppPageSpec>{},
+    runtimeKind: GbMiniAppRuntimeKind.scripting,
+    entryFile: 'index.tsx',
+    permissions: const <String>['storage', 'clipboard', 'files', 'speech', 'notifications', 'haptics'],
+    files: const <String, String>{
+      'index.tsx': '''import {
+  Navigation,
+  NavigationStack,
+  Section,
+  VStack,
+  HStack,
+  Text,
+  TextField,
+  Button,
+  HeroCard,
+  QrCode,
+  CodeBlock,
+  KvList,
+  TtsBar,
+  Crypto,
+  FileManager,
+  Pasteboard,
+  Notification,
+  Speech,
+  HapticFeedback,
+  GrassBag,
+  useState,
+  useMemo,
+} from "scripting";
+
+function ToolkitPro() {
+  const [input, setInput] = useState<string>("https://grassbag.dev/scripting");
+  const [uuid, setUuid] = useState<string>(() => Crypto.randomUUID());
+  const [sandboxLog, setSandboxLog] = useState<string>("尚未读写沙盒文件");
+
+  const digests = useMemo(() => {
+    const src = input || "";
+    return {
+      sha256: Crypto.sha256(src),
+      md5: Crypto.md5(src),
+      b64: Crypto.base64Encode(src),
+    };
+  }, [input]);
+
+  return (
+    <NavigationStack>
+      <HeroCard
+        icon="qrcode"
+        title="原生安全与工具百宝箱"
+        subtitle="离线零依赖计算 SHA-256 / MD5 / Base64，生成原生矢量二维码并体验沙盒文件系统"
+        badge="全权限演示"
+        tone="ok"
+      />
+
+      <Section header="输入文本或链接">
+        <TextField
+          label="待编码 / 哈希内容"
+          placeholder="输入任意文本、URL 或 JSON…"
+          value={input}
+          onChanged={(v: string) => setInput(v)}
+        />
+        <HStack spacing={8}>
+          <Button
+            title="复制 SHA-256"
+            systemImage="doc.on.doc"
+            buttonStyle="borderedProminent"
+            flex={1}
+            action={async () => {
+              await Pasteboard.setString(digests.sha256);
+              HapticFeedback.notificationSuccess();
+              GrassBag.ui.toast("SHA-256 已写入剪贴板", "ok");
+            }}
+          />
+          <Button
+            title="生成新 UUID"
+            systemImage="sparkles"
+            flex={1}
+            action={() => {
+              setUuid(Crypto.randomUUID());
+              HapticFeedback.lightImpact();
+            }}
+          />
+        </HStack>
+      </Section>
+
+      <Section header="实时 ISO 二维码（纯 Impeller 矢量渲染）">
+        <VStack alignment="center" spacing={8}>
+          <QrCode data={input || "GrassBag"} size={172} caption={input || "GrassBag"} />
+        </VStack>
+      </Section>
+
+      <Section header="实时摘要与编码">
+        <KvList
+          items={[
+            { key: "UUID v4", value: uuid },
+            { key: "MD5", value: digests.md5 },
+            { key: "Base64", value: digests.b64 },
+          ]}
+        />
+        <CodeBlock language="sha256" code={digests.sha256} />
+      </Section>
+
+      <Section header="沙盒文件 · 语音朗读 · 系统通知">
+        <Text font="caption" foregroundStyle="secondary">{sandboxLog}</Text>
+        <HStack spacing={8}>
+          <Button
+            title="写入并回读沙盒文件"
+            systemImage="folder.fill"
+            flex={1}
+            action={async () => {
+              const target = FileManager.joinPath(FileManager.documentsDirectory, "note.txt");
+              await FileManager.writeAsString(target, `Saved: \${input} | \${uuid}`);
+              const content = await FileManager.readAsString(target);
+              const list = await FileManager.listContents(FileManager.documentsDirectory);
+              setSandboxLog(`读取成功：\${content}（目录共 \${list.length} 项）`);
+              GrassBag.ui.toast("沙盒文件读写成功", "ok");
+            }}
+          />
+          <Button
+            title="发送本地通知"
+            systemImage="bell.fill"
+            flex={1}
+            action={async () => {
+              await Notification.schedule({
+                title: "GrassBag Scripting 提醒",
+                body: `当前内容 SHA-256 前 12 位：\${digests.sha256.slice(0, 12)}`,
+              });
+              GrassBag.ui.toast("通知已触发", "info");
+            }}
+          />
+        </HStack>
+        <TtsBar title="原生语音朗读当前内容" text={input || "欢迎使用 GrassBag 原生小程序"} />
+      </Section>
+    </NavigationStack>
+  );
+}
+
+Navigation.present(<ToolkitPro />);
+''',
+    },
+  ),
+
+  // 1C. GrassBag Exclusive Superpowers Hub (Beyond iOS Scripting!)
+  GbMiniAppPackage(
+    id: 'grassbag-super-agent-hub',
+    name: 'GrassBag AI & 全权限超级控制台',
+    subtitle: '超越 iOS Scripting：直连 DSH AI、工作区文件与 Diff、主机遥测、系统权限与架构图渲染',
+    icon: 'cpu',
+    accent: 'amber',
+    version: '2.0.0',
+    author: 'GrassBag 官方示例',
+    builtIn: true,
+    initialPage: 'home',
+    pages: const <String, GbMiniAppPageSpec>{},
+    runtimeKind: GbMiniAppRuntimeKind.scripting,
+    entryFile: 'index.tsx',
+    permissions: const <String>['ai', 'workspace', 'host_rpc', 'automation', 'phone_control'],
+    files: const <String, String>{
+      'index.tsx': '''import {
+  Navigation,
+  NavigationStack,
+  Section,
+  VStack,
+  HStack,
+  Text,
+  TextField,
+  Button,
+  HeroCard,
+  MetricCard,
+  MetricGrid,
+  KvList,
+  Avatar,
+  Badge,
+  AlertBanner,
+  CodeBlock,
+  Mermaid,
+  GrassBag,
+  useState,
+} from "scripting";
+
+function SuperAgentHub() {
+  const host = GrassBag.host.active();
+  const model = GrassBag.ai.activeModel();
+  const ws = GrassBag.workspace.current();
+  const perms = GrassBag.permissions.list();
+
+  const [prompt, setPrompt] = useState<string>("请审查当前工作区最近修改的文件，并总结潜在性能与边界风险。");
+  const [inspectOutput, setInspectOutput] = useState<string>("点击下方按钮读取实时工作区变更、会话清单或设备权限状态。");
+
+  const grantedCount = Object.values(perms).filter((v) => v === "granted").length;
+
+  return (
+    <NavigationStack>
+      <HeroCard
+        icon="cpu"
+        title="GrassBag 超级能力控制台"
+        subtitle={`当前主机：\${host.name}（\${host.status}）· 模型：\${model.name}`}
+        badge={`\${grantedCount} 项已授权`}
+        tone={host.connected ? "ok" : "warn"}
+      />
+
+      <MetricGrid columns={2}>
+        <MetricCard label="当前工作区" value={ws.name || "默认工作区"} delta={`\${ws.fileCount} 文件 · \${ws.diffCount} 变更`} tone="accent" />
+        <MetricCard label="连接协议" value={host.bridgeMode} delta={host.address || "本机直连"} tone="ok" />
+      </MetricGrid>
+
+      <Section header="1. 一键调度 GrassBag AI">
+        <TextField
+          label="AI 工程指令"
+          value={prompt}
+          maxLines={3}
+          onChanged={(v: string) => setPrompt(v)}
+        />
+        <HStack spacing={8}>
+          <Button
+            title="发送至 AI 对话"
+            systemImage="paperplane.fill"
+            buttonStyle="borderedProminent"
+            flex={1}
+            action={async () => {
+              await GrassBag.ai.sendToChat(prompt);
+            }}
+          />
+          <Button
+            title="权限中心"
+            systemImage="lock.shield"
+            flex={1}
+            action={async () => {
+              await GrassBag.permissions.openManager();
+            }}
+          />
+        </HStack>
+      </Section>
+
+      <Section header="2. 实时系统与工作区探针">
+        <HStack spacing={8}>
+          <Button
+            title="读取会话"
+            systemImage="bubble.left.and.bubble.right"
+            flex={1}
+            action={async () => {
+              const list = await GrassBag.ai.listSessions();
+              setInspectOutput(`共 \${list.length} 个会话：\\n` + list.slice(0, 5).map((s: any, i: number) => `\${i + 1}. \${s.title}`).join("\\n"));
+            }}
+          />
+          <Button
+            title="查看 Diff"
+            systemImage="doc.text.magnifyingglass"
+            flex={1}
+            action={async () => {
+              const diffs = await GrassBag.workspace.getDiffs();
+              setInspectOutput(diffs.length === 0 ? "当前工作区暂无未提交 Git 变更。" : diffs.slice(0, 8).map((d: any) => `+\${d.added} -\${d.removed} \${d.path}`).join("\\n"));
+            }}
+          />
+          <Button
+            title="设备权限"
+            systemImage="shield"
+            flex={1}
+            action={async () => {
+              const st = await GrassBag.phone.getPermissions();
+              setInspectOutput(JSON.stringify(st, null, 2));
+            }}
+          />
+        </HStack>
+        <CodeBlock language="json" code={inspectOutput} />
+      </Section>
+
+      <Section header="3. 原生架构图渲染（Mermaid）">
+        <Mermaid
+          height={210}
+          source={`flowchart LR
+  TSX["Scripting TSX / .scripting"] --> AST["GrassBag AST & Hooks 引擎"]
+  AST --> UI["Impeller Liquid Glass 转接层"]
+  AST --> SDK["GrassBag AI / 工作区 / 全权限桥"]`}
+        />
+      </Section>
+    </NavigationStack>
+  );
+}
+
+Navigation.present(<SuperAgentHub />);
+''',
     },
   ),
 

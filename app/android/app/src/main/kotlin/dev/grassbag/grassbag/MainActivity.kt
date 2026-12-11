@@ -1,5 +1,6 @@
 package dev.grassbag.grassbag
 
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -190,14 +191,49 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
+    internal fun refreshDisplayRefreshRateForThermal() {
+        if (isFinishing || isDestroyed) return
+        applyBestDisplayRefreshRate()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE ||
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND
+        ) {
+            val severe = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+            bridgePlugin?.notifyMemoryPressure(level, severe)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        bridgePlugin?.notifyMemoryPressure(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL, true)
+    }
+
     private fun applyBestDisplayRefreshRate() {
         val win = window ?: return
         runCatching {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             val powerSave = pm?.isPowerSaveMode == true
-            val overheated = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                (pm?.currentThermalStatus ?: 0) >= PowerManager.THERMAL_STATUS_SEVERE
-            if (powerSave || overheated) {
+            val thermalStatus = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE
+            } else {
+                0
+            }
+            val severeThermal = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+            val moderateThermal = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+            val lightThermal = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                thermalStatus >= PowerManager.THERMAL_STATUS_LIGHT
+
+            if (powerSave || severeThermal) {
+                // Release high-Hz window lock completely so the OS/LTPO compositor can drop to 60Hz or lower.
                 val attrs = win.attributes
                 if (attrs.preferredDisplayModeId != 0 || attrs.preferredRefreshRate != 0f) {
                     win.attributes = attrs.apply {
@@ -225,6 +261,37 @@ class MainActivity : FlutterActivity() {
                 it.physicalWidth == activeMode.physicalWidth &&
                     it.physicalHeight == activeMode.physicalHeight
             }.ifEmpty { modes.toList() }
+
+            if (moderateThermal || lightThermal) {
+                // Step down from 120Hz/144Hz -> 60Hz the moment the SoC starts warming up
+                // (LIGHT or MODERATE), cutting Impeller compositor + display power roughly in half!
+                val cap60Mode = sameResModes
+                    .filter { it.refreshRate <= 61.0f }
+                    .maxByOrNull { it.refreshRate }
+                val attrs = win.attributes
+                if (cap60Mode != null) {
+                    if (attrs.preferredDisplayModeId != cap60Mode.modeId ||
+                        abs(attrs.preferredRefreshRate - cap60Mode.refreshRate) > 0.1f
+                    ) {
+                        win.attributes = attrs.apply {
+                            preferredDisplayModeId = cap60Mode.modeId
+                            preferredRefreshRate = cap60Mode.refreshRate
+                        }
+                    }
+                } else if (attrs.preferredDisplayModeId != 0 || attrs.preferredRefreshRate != 0f) {
+                    win.attributes = attrs.apply {
+                        preferredDisplayModeId = 0
+                        preferredRefreshRate = 0f
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val targetHz = if (moderateThermal) 60f else (cap60Mode?.refreshRate ?: 60f)
+                    findFlutterSurfaceView(win.decorView)?.holder?.surface
+                        ?.takeIf { it.isValid }
+                        ?.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)
+                }
+                return
+            }
 
             var bestMode = activeMode
             for (candidate in sameResModes) {

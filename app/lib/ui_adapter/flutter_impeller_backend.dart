@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
@@ -6,6 +7,8 @@ import 'package:flutter/services.dart';
 
 import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_theme.dart';
+import '../ui/common/preview_webview_pane.dart';
+import 'gb_rich_components.dart';
 import 'ui_backend.dart';
 
 /// Resolves the active [GbUiRenderBackend] for any widget or Mini-App subtree.
@@ -14,45 +17,219 @@ abstract final class GrassBagUiAdapter {
     return GrassBagUiAdapterScope.maybeOf(context) ?? FlutterImpellerUiBackend.instance;
   }
 
-  /// Resolves a semantic icon name string (used in Mini-App / SDUI JSON schemas)
-  /// to a crisp Cupertino / SF-aligned [IconData].
+  /// Resolves a semantic icon name or iOS SF Symbol name string (used in Scripting TSX,
+  /// `script.json`, and Mini-App / SDUI JSON schemas) to a crisp Cupertino / SF-aligned [IconData].
   static IconData resolveIcon(String? name, {IconData fallback = CupertinoIcons.sparkles}) {
-    final key = (name ?? '').trim().toLowerCase();
-    return switch (key) {
-      'sparkles' || 'ai' => CupertinoIcons.sparkles,
-      'bolt' || 'zap' || 'flash' => CupertinoIcons.bolt_fill,
-      'clock' || 'timer' || 'schedule' => CupertinoIcons.clock_fill,
-      'check' || 'checkmark' || 'todo' || 'tasks' => CupertinoIcons.checkmark_circle_fill,
-      'list' || 'checklist' => CupertinoIcons.list_bullet,
-      'folder' || 'files' => CupertinoIcons.folder_fill,
-      'doc' || 'note' || 'notes' => CupertinoIcons.doc_text_fill,
-      'terminal' || 'code' => CupertinoIcons.chevron_left_slash_chevron_right,
-      'chart' || 'stats' || 'analytics' => CupertinoIcons.chart_bar_alt_fill,
-      'gauge' || 'dashboard' || 'meter' => CupertinoIcons.gauge,
-      'desktop' || 'mac' || 'computer' || 'host' => CupertinoIcons.desktopcomputer,
-      'globe' || 'web' || 'link' => CupertinoIcons.globe,
-      'gear' || 'settings' => CupertinoIcons.gear_solid,
-      'search' => CupertinoIcons.search,
-      'plus' || 'add' => CupertinoIcons.plus_circle_fill,
-      'play' || 'run' => CupertinoIcons.play_fill,
-      'pause' => CupertinoIcons.pause_fill,
-      'stop' => CupertinoIcons.stop_fill,
-      'refresh' || 'sync' => CupertinoIcons.refresh,
-      'shield' || 'security' => CupertinoIcons.checkmark_shield_fill,
-      'bell' || 'notify' => CupertinoIcons.bell_fill,
-      'heart' => CupertinoIcons.heart_fill,
-      'star' => CupertinoIcons.star_fill,
-      'bookmark' => CupertinoIcons.bookmark_fill,
-      'flame' => CupertinoIcons.flame_fill,
-      'wrench' || 'tool' || 'tools' => CupertinoIcons.wrench_fill,
-      'cube' || 'app' || 'miniapp' => CupertinoIcons.cube_box_fill,
-      'grid' || 'apps' => CupertinoIcons.square_grid_2x2_fill,
-      'chat' || 'message' => CupertinoIcons.chat_bubble_2_fill,
-      'arrow_up_right' || 'send' => CupertinoIcons.paperplane_fill,
-      'trash' || 'delete' => CupertinoIcons.trash,
-      'copy' => CupertinoIcons.doc_on_doc,
-      _ => fallback,
+    final raw = (name ?? '').trim().toLowerCase();
+    if (raw.isEmpty) return fallback;
+    final key = raw.replaceAll('-', '.').replaceAll('_', '.');
+    final direct = switch (key) {
+      'sparkles' || 'ai' || 'wand.and.stars' || 'wand.and.stars.inverse' => CupertinoIcons.sparkles,
+      'bolt' || 'bolt.fill' || 'zap' || 'flash' => CupertinoIcons.bolt_fill,
+      'clock' || 'clock.fill' || 'timer' || 'schedule' => CupertinoIcons.clock_fill,
+      'check' ||
+      'checkmark' ||
+      'checkmark.circle' ||
+      'checkmark.circle.fill' ||
+      'todo' ||
+      'tasks' =>
+        CupertinoIcons.checkmark_circle_fill,
+      'circle' => CupertinoIcons.circle,
+      'list' || 'list.bullet' || 'list.dash' || 'checklist' => CupertinoIcons.list_bullet,
+      'folder' || 'folder.fill' || 'files' || 'doc.on.doc.fill' => CupertinoIcons.folder_fill,
+      'doc' || 'doc.text' || 'doc.text.fill' || 'note' || 'notes' => CupertinoIcons.doc_text_fill,
+      'terminal' ||
+      'terminal.fill' ||
+      'code' ||
+      'chevron.left.forwardslash.chevron.right' =>
+        CupertinoIcons.chevron_left_slash_chevron_right,
+      'chart' ||
+      'chart.bar' ||
+      'chart.bar.fill' ||
+      'chart.line.uptrend.xyaxis' ||
+      'stats' ||
+      'analytics' =>
+        CupertinoIcons.chart_bar_alt_fill,
+      'gauge' || 'gauge.medium' || 'gauge.high' || 'dashboard' || 'meter' => CupertinoIcons.gauge,
+      'desktop' || 'desktopcomputer' || 'mac' || 'macbook' || 'computer' || 'host' =>
+        CupertinoIcons.desktopcomputer,
+      'iphone' || 'phone' || 'device.iphone' || 'smartphone' => CupertinoIcons.device_phone_portrait,
+      'ipad' => CupertinoIcons.device_laptop,
+      'globe' || 'globe.asia.australia' || 'web' || 'safari' || 'network' => CupertinoIcons.globe,
+      'link' || 'link.circle' || 'link.circle.fill' => CupertinoIcons.link,
+      'gear' || 'gearshape' || 'gearshape.fill' || 'settings' => CupertinoIcons.gear_solid,
+      'search' || 'magnifyingglass' => CupertinoIcons.search,
+      'plus' || 'plus.circle' || 'plus.circle.fill' || 'add' => CupertinoIcons.plus_circle_fill,
+      'minus' || 'minus.circle' || 'minus.circle.fill' => CupertinoIcons.minus_circle_fill,
+      'xmark' || 'xmark.circle' || 'xmark.circle.fill' || 'close' => CupertinoIcons.xmark_circle_fill,
+      'play' || 'play.fill' || 'play.circle' || 'play.circle.fill' || 'run' => CupertinoIcons.play_fill,
+      'pause' || 'pause.fill' || 'pause.circle' => CupertinoIcons.pause_fill,
+      'stop' || 'stop.fill' || 'stop.circle' => CupertinoIcons.stop_fill,
+      'refresh' || 'arrow.clockwise' || 'arrow.triangle.2.circlepath' || 'sync' => CupertinoIcons.refresh,
+      'shield' || 'shield.fill' || 'checkmark.shield' || 'checkmark.shield.fill' || 'security' =>
+        CupertinoIcons.checkmark_shield_fill,
+      'lock' || 'lock.fill' || 'lock.shield' => CupertinoIcons.lock_fill,
+      'key' || 'key.fill' => CupertinoIcons.lock_rotation,
+      'bell' || 'bell.fill' || 'bell.badge' || 'notify' || 'notification' => CupertinoIcons.bell_fill,
+      'heart' || 'heart.fill' => CupertinoIcons.heart_fill,
+      'star' || 'star.fill' => CupertinoIcons.star_fill,
+      'bookmark' || 'bookmark.fill' => CupertinoIcons.bookmark_fill,
+      'flame' || 'flame.fill' => CupertinoIcons.flame_fill,
+      'wrench' || 'wrench.fill' || 'wrench.and.screwdriver' || 'wrench.and.screwdriver.fill' || 'tool' || 'tools' =>
+        CupertinoIcons.wrench_fill,
+      'cube' || 'cube.fill' || 'cube.box' || 'cube.box.fill' || 'app' || 'miniapp' || 'shippingbox' =>
+        CupertinoIcons.cube_box_fill,
+      'grid' || 'square.grid.2x2' || 'square.grid.2x2.fill' || 'apps' =>
+        CupertinoIcons.square_grid_2x2_fill,
+      'chat' || 'message' || 'message.fill' || 'bubble.left.and.bubble.right' =>
+        CupertinoIcons.chat_bubble_2_fill,
+      'arrow.up.right' || 'paperplane' || 'paperplane.fill' || 'send' => CupertinoIcons.paperplane_fill,
+      'trash' || 'trash.fill' || 'delete' => CupertinoIcons.trash,
+      'copy' || 'doc.on.doc' || 'doc.on.clipboard' => CupertinoIcons.doc_on_doc,
+      'square.and.arrow.up' || 'share' => CupertinoIcons.share,
+      'square.and.arrow.down' || 'arrow.down.circle' || 'download' || 'import' =>
+        CupertinoIcons.arrow_down_circle_fill,
+      'pencil' || 'square.and.pencil' || 'edit' => CupertinoIcons.pencil,
+      'camera' || 'camera.fill' => CupertinoIcons.camera_fill,
+      'photo' || 'photo.fill' || 'photo.on.rectangle' => CupertinoIcons.photo_fill,
+      'mic' || 'mic.fill' || 'microphone' => CupertinoIcons.mic_fill,
+      'speaker' || 'speaker.wave.2' || 'speaker.wave.2.fill' || 'waveform' || 'audio' =>
+        CupertinoIcons.speaker_2_fill,
+      'calendar' || 'calendar.badge.clock' => CupertinoIcons.calendar,
+      'location' || 'location.fill' || 'map' || 'map.fill' || 'mappin' => CupertinoIcons.location_fill,
+      'person' || 'person.fill' || 'person.circle' || 'person.circle.fill' =>
+        CupertinoIcons.person_fill,
+      'person.2' || 'person.2.fill' || 'contacts' => CupertinoIcons.person_2_fill,
+      'qrcode' || 'qrcode.viewfinder' || 'qr' => CupertinoIcons.qrcode,
+      'wifi' => CupertinoIcons.wifi,
+      'battery' || 'battery.100' || 'battery.75' || 'battery.50' => CupertinoIcons.battery_full,
+      'cpu' || 'memorychip' || 'hammer' || 'hammer.fill' => CupertinoIcons.hammer_fill,
+      'cloud' || 'cloud.fill' || 'icloud' => CupertinoIcons.cloud_fill,
+      'sun' || 'sun.max' || 'sun.max.fill' => CupertinoIcons.sun_max_fill,
+      'moon' || 'moon.fill' || 'moon.stars' || 'moon.stars.fill' => CupertinoIcons.moon_stars_fill,
+      'paintbrush' || 'paintbrush.fill' || 'paintpalette' || 'color' => CupertinoIcons.paintbrush_fill,
+      'slider.horizontal.3' || 'sliders' => CupertinoIcons.slider_horizontal_3,
+      'chevron.right' => CupertinoIcons.chevron_right,
+      'chevron.left' => CupertinoIcons.chevron_left,
+      'chevron.down' => CupertinoIcons.chevron_down,
+      'chevron.up' => CupertinoIcons.chevron_up,
+      'info' || 'info.circle' || 'info.circle.fill' => CupertinoIcons.info_circle_fill,
+      'exclamationmark.triangle' || 'exclamationmark.triangle.fill' || 'warning' =>
+        CupertinoIcons.exclamationmark_triangle_fill,
+      'eye' || 'eye.fill' => CupertinoIcons.eye_fill,
+      'eye.slash' || 'eye.slash.fill' => CupertinoIcons.eye_slash_fill,
+      'tray' || 'tray.full' || 'tray.full.fill' || 'inbox' => CupertinoIcons.tray_full_fill,
+      'tag' || 'tag.fill' => CupertinoIcons.tag_fill,
+      'house' || 'house.fill' || 'home' => CupertinoIcons.house_fill,
+      'music.note' || 'headphones' => CupertinoIcons.music_note_2,
+      'book' || 'book.fill' || 'books.vertical' => CupertinoIcons.book_fill,
+      'cart' || 'cart.fill' || 'bag' || 'bag.fill' => CupertinoIcons.bag_fill,
+      'creditcard' || 'creditcard.fill' => CupertinoIcons.creditcard_fill,
+      'compass' || 'safari.fill' => CupertinoIcons.compass_fill,
+      _ => null,
     };
+    if (direct != null) return direct;
+    // Fuzzy prefix fallback for unseen SF Symbols (e.g. `arrow.up.circle.fill`, `doc.badge.plus`)
+    if (key.contains('arrow.up') || key.contains('send')) return CupertinoIcons.arrow_up_circle_fill;
+    if (key.contains('arrow.down')) return CupertinoIcons.arrow_down_circle_fill;
+    if (key.contains('check')) return CupertinoIcons.checkmark_circle_fill;
+    if (key.contains('trash')) return CupertinoIcons.trash;
+    if (key.contains('plus')) return CupertinoIcons.plus_circle_fill;
+    if (key.contains('chart') || key.contains('graph')) return CupertinoIcons.chart_bar_alt_fill;
+    if (key.contains('doc') || key.contains('text')) return CupertinoIcons.doc_text_fill;
+    if (key.contains('folder')) return CupertinoIcons.folder_fill;
+    if (key.contains('bell')) return CupertinoIcons.bell_fill;
+    if (key.contains('person')) return CupertinoIcons.person_fill;
+    if (key.contains('gear')) return CupertinoIcons.gear_solid;
+    if (key.contains('photo') || key.contains('image')) return CupertinoIcons.photo_fill;
+    if (key.contains('camera')) return CupertinoIcons.camera_fill;
+    if (key.contains('mic')) return CupertinoIcons.mic_fill;
+    if (key.contains('speaker') || key.contains('audio')) return CupertinoIcons.speaker_2_fill;
+    if (key.contains('lock') || key.contains('shield')) return CupertinoIcons.lock_shield_fill;
+    if (key.contains('calendar')) return CupertinoIcons.calendar;
+    if (key.contains('clock') || key.contains('timer')) return CupertinoIcons.clock_fill;
+    if (key.contains('globe') || key.contains('network')) return CupertinoIcons.globe;
+    if (key.contains('terminal') || key.contains('code')) return CupertinoIcons.chevron_left_slash_chevron_right;
+    return fallback;
+  }
+
+  /// Resolves SwiftUI / Scripting color strings (`blue`, `secondary`, `systemRed`, `#RRGGBB`,
+  /// `rgba(...)`) or `{ light, dark }` maps cleanly to a theme-adaptive Flutter [Color].
+  static Color? resolveColor(Object? raw, GrassBagTokens t) {
+    if (raw == null) return null;
+    if (raw is Color) return raw;
+    if (raw is Map) {
+      final pick = t.isDark ? (raw['dark'] ?? raw['light']) : (raw['light'] ?? raw['dark']);
+      return resolveColor(pick, t);
+    }
+    final s = raw.toString().trim();
+    if (s.isEmpty) return null;
+    final lower = s.toLowerCase().replaceFirst('system', '');
+    switch (lower) {
+      case 'primary' || 'label':
+        return t.text;
+      case 'secondary' || 'secondarylabel':
+        return t.text2;
+      case 'tertiary' || 'tertiarylabel' || 'muted':
+        return t.text3;
+      case 'accent' || 'accentcolor' || 'tint':
+        return t.primary;
+      case 'ok' || 'good' || 'success' || 'green':
+        return const Color(0xFF34C759);
+      case 'warn' || 'warning' || 'orange':
+        return const Color(0xFFFF9500);
+      case 'bad' || 'error' || 'danger' || 'destructive' || 'red':
+        return const Color(0xFFFF3B30);
+      case 'blue':
+        return const Color(0xFF007AFF);
+      case 'indigo':
+        return const Color(0xFF5856D6);
+      case 'purple':
+        return const Color(0xFFAF52DE);
+      case 'pink' || 'rose':
+        return const Color(0xFFFF2D55);
+      case 'teal':
+        return const Color(0xFF14B8A6);
+      case 'mint':
+        return const Color(0xFF00C7BE);
+      case 'cyan':
+        return const Color(0xFF32ADE6);
+      case 'yellow':
+        return const Color(0xFFFFCC00);
+      case 'brown':
+        return const Color(0xFFA2845E);
+      case 'gray' || 'grey':
+        return const Color(0xFF8E8E93);
+      case 'white':
+        return Colors.white;
+      case 'black':
+        return Colors.black;
+      case 'clear' || 'transparent':
+        return Colors.transparent;
+      case 'background' || 'systembackground':
+        return t.bgSolid;
+      case 'secondarysystembackground' || 'card' || 'surface':
+        return t.cardSolid;
+      case 'fill' || 'systemfill':
+        return t.fill1;
+      case 'separator':
+        return t.sep;
+    }
+    if (s.startsWith('#')) {
+      return GbColorPickerControl.parseHex(s, fallback: t.primary);
+    }
+    final rgbaMatch = RegExp(
+      r'^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$',
+      caseSensitive: false,
+    ).firstMatch(s);
+    if (rgbaMatch != null) {
+      final r = int.tryParse(rgbaMatch.group(1)!)?.clamp(0, 255) ?? 0;
+      final g = int.tryParse(rgbaMatch.group(2)!)?.clamp(0, 255) ?? 0;
+      final b = int.tryParse(rgbaMatch.group(3)!)?.clamp(0, 255) ?? 0;
+      final a = double.tryParse(rgbaMatch.group(4) ?? '1.0')?.clamp(0.0, 1.0) ?? 1.0;
+      return Color.fromRGBO(r, g, b, a);
+    }
+    return null;
   }
 }
 
@@ -483,6 +660,328 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
       actionLabel: actionLabel,
       onAction: onAction,
       tier: tier,
+    );
+  }
+
+  @override
+  Widget buildStepper(
+    BuildContext context, {
+    required num value,
+    num min = 0,
+    num max = 100,
+    num step = 1,
+    String? label,
+    String unit = '',
+    required ValueChanged<num>? onChanged,
+  }) {
+    return GbAppleHigStepper(
+      value: value,
+      min: min,
+      max: max,
+      step: step,
+      label: label,
+      unit: unit,
+      onChanged: onChanged,
+    );
+  }
+
+  @override
+  Widget buildGauge(
+    BuildContext context, {
+    required double value,
+    double min = 0.0,
+    double max = 100.0,
+    String? label,
+    String? currentValueLabel,
+    String? minLabel,
+    String? maxLabel,
+    Color? color,
+    double size = 76.0,
+    bool linear = false,
+  }) {
+    return GbCircularGauge(
+      value: value,
+      min: min,
+      max: max,
+      label: label,
+      currentValueLabel: currentValueLabel,
+      minLabel: minLabel,
+      maxLabel: maxLabel,
+      color: color,
+      size: size,
+      linear: linear,
+    );
+  }
+
+  @override
+  Widget buildPicker(
+    BuildContext context, {
+    String? title,
+    required List<GbPickerOption> options,
+    required String selectedValue,
+    required ValueChanged<String>? onChanged,
+    String style = 'menu',
+    required GrassBagGlassTier tier,
+  }) {
+    if (style == 'segmented' && options.isNotEmpty) {
+      final idx = options.indexWhere((o) => o.value == selectedValue);
+      return buildSegmentedControl(
+        context,
+        labels: [for (final o in options) o.label],
+        selectedIndex: idx >= 0 ? idx : 0,
+        tier: tier,
+        onSelected: (nextIdx) => onChanged?.call(options[nextIdx].value),
+      );
+    }
+    return GbPickerControl(
+      title: title,
+      options: options,
+      selectedValue: selectedValue,
+      onChanged: onChanged,
+      style: style,
+      tier: tier,
+    );
+  }
+
+  @override
+  Widget buildDatePicker(
+    BuildContext context, {
+    String? title,
+    required DateTime value,
+    required ValueChanged<DateTime>? onChanged,
+    String mode = 'date',
+    required GrassBagGlassTier tier,
+  }) {
+    return GbDatePickerControl(
+      title: title,
+      value: value,
+      onChanged: onChanged,
+      mode: mode,
+      tier: tier,
+    );
+  }
+
+  @override
+  Widget buildColorPicker(
+    BuildContext context, {
+    String? title,
+    required String hexColor,
+    required ValueChanged<String>? onChanged,
+  }) {
+    return GbColorPickerControl(
+      title: title,
+      hexColor: hexColor,
+      onChanged: onChanged,
+    );
+  }
+
+  @override
+  Widget buildDisclosure(
+    BuildContext context, {
+    required String title,
+    String? subtitle,
+    IconData? icon,
+    bool initiallyExpanded = false,
+    required Widget child,
+  }) {
+    return GbDisclosureGroup(
+      title: title,
+      subtitle: subtitle,
+      icon: icon,
+      initiallyExpanded: initiallyExpanded,
+      child: child,
+    );
+  }
+
+  @override
+  Widget buildSearchBar(
+    BuildContext context, {
+    required String value,
+    String placeholder = '搜索…',
+    required ValueChanged<String> onChanged,
+    ValueChanged<String>? onSubmitted,
+  }) {
+    return GbSearchBar(
+      value: value,
+      placeholder: placeholder,
+      onChanged: onChanged,
+      onSubmitted: onSubmitted,
+    );
+  }
+
+  @override
+  Widget buildSparkline(
+    BuildContext context, {
+    required List<double> values,
+    Color? color,
+    double height = 48.0,
+    bool filled = true,
+  }) {
+    return GbSparklineChart(
+      values: values,
+      color: color,
+      height: height,
+      filled: filled,
+    );
+  }
+
+  @override
+  Widget buildChart(
+    BuildContext context, {
+    required List<GbChartDatum> data,
+    String kind = 'bar',
+    String? title,
+    double height = 170.0,
+    Color? accent,
+  }) {
+    return GbMiniChartView(
+      data: data,
+      kind: kind,
+      title: title,
+      height: height,
+      accent: accent,
+    );
+  }
+
+  @override
+  Widget buildTimeline(
+    BuildContext context, {
+    required List<GbTimelineEntry> entries,
+  }) {
+    return GbTimelineView(entries: entries);
+  }
+
+  @override
+  Widget buildAvatar(
+    BuildContext context, {
+    String label = 'GB',
+    String? imageUrl,
+    double size = 40.0,
+    Color? color,
+    bool online = false,
+  }) {
+    return GbAvatarBadge(
+      label: label,
+      imageUrl: imageUrl,
+      size: size,
+      color: color,
+      online: online,
+    );
+  }
+
+  @override
+  Widget buildQrCode(
+    BuildContext context, {
+    required String data,
+    double size = 168.0,
+    Color? foregroundColor,
+    Color? backgroundColor,
+    String? caption,
+  }) {
+    return GbQrCodeView(
+      data: data,
+      size: size,
+      foregroundColor: foregroundColor ?? const Color(0xFF0F172A),
+      backgroundColor: backgroundColor ?? Colors.white,
+      caption: caption,
+    );
+  }
+
+  @override
+  Widget buildCodeBlock(
+    BuildContext context, {
+    required String code,
+    String language = '',
+    VoidCallback? onCopied,
+  }) {
+    return GbCodeBlockView(
+      code: code,
+      language: language,
+      onCopied: onCopied,
+    );
+  }
+
+  @override
+  Widget buildShape(
+    BuildContext context, {
+    required String kind,
+    double? width,
+    double? height,
+    double cornerRadius = 12.0,
+    Color? fillColor,
+    Color? strokeColor,
+    double strokeWidth = 0.0,
+    Widget? child,
+  }) {
+    return GbVectorShape(
+      kind: kind,
+      width: width,
+      height: height,
+      cornerRadius: cornerRadius,
+      fillColor: fillColor,
+      strokeColor: strokeColor,
+      strokeWidth: strokeWidth,
+      child: child,
+    );
+  }
+
+  @override
+  Widget buildTtsBar(
+    BuildContext context, {
+    required String text,
+    String title = '语音朗读',
+  }) {
+    return GbTtsAudioBar(text: text, title: title);
+  }
+
+  @override
+  Widget buildWebView(
+    BuildContext context, {
+    required String htmlOrUrl,
+    double height = 280.0,
+    bool isUrl = false,
+  }) {
+    final t = GrassBagTokens.of(context);
+    final html = isUrl
+        ? '<!doctype html><html><body style="margin:0;padding:0;height:100vh"><iframe src="${const HtmlEscape().convert(htmlOrUrl)}" style="border:0;width:100%;height:100%"></iframe></body></html>'
+        : htmlOrUrl;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: SizedBox(
+        height: height.clamp(120.0, 640.0),
+        child: HtmlWebPreviewPane(html: html, isDark: t.isDark),
+      ),
+    );
+  }
+
+  @override
+  Widget buildMermaid(
+    BuildContext context, {
+    required String source,
+    double height = 240.0,
+  }) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: SizedBox(
+        height: height.clamp(120.0, 520.0),
+        child: MermaidDiagramPreviewPane(source: source, interactive: true),
+      ),
+    );
+  }
+
+  @override
+  Widget buildSvg(
+    BuildContext context, {
+    required String svgMarkup,
+    double height = 180.0,
+  }) {
+    final t = GrassBagTokens.of(context);
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: SizedBox(
+        height: height.clamp(80.0, 480.0),
+        child: SvgVectorPreviewPane(svgMarkup: svgMarkup, isDark: t.isDark),
+      ),
     );
   }
 }

@@ -79,6 +79,10 @@ Future<void> main() async {
           defaultTargetPlatform == TargetPlatform.iOS)) {
     // Smoothly align touch input sampling (240Hz/300Hz) with 120Hz/144Hz display VSYNC frames.
     GestureBinding.instance.resamplingEnabled = true;
+    // Cap decoded image bitmap memory on mobile (default is 1000 images / 100 MiB) so long
+    // chats with pasted photos/deliverables never accumulate VRAM/RAM pressure or GC stalls.
+    PaintingBinding.instance.imageCache.maximumSize = 80;
+    PaintingBinding.instance.imageCache.maximumSizeBytes = 48 * 1024 * 1024;
   }
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   // Preload ONLY tiny SharedPreferences (~1-3ms) before Frame 0 so the OS splash lifts
@@ -206,6 +210,12 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
     }
   }
 
+  @override
+  void didHaveMemoryPressure() {
+    super.didHaveMemoryPressure();
+    ref.read(appProvider.notifier).handleMemoryPressure(severe: true);
+  }
+
   void _syncSystemOverlay(bool isDark) {
     if (_lastOverlayDark == isDark) return;
     _lastOverlayDark = isDark;
@@ -217,12 +227,13 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
     final accent = ref.watch(appProvider.select((s) => s.accent));
     final isDark = ref.watch(appProvider.select((s) => s.isDark));
     final glassTier = ref.watch(appProvider.select((s) => s.glassTier));
-    final thermalThrottled =
-        ref.watch(appProvider.select((s) => s.thermalGlassThrottled));
-    final effectiveGlassTier =
-        (glassTier == GrassBagGlassTier.liquid && thermalThrottled)
-            ? GrassBagGlassTier.frosted
-            : glassTier;
+    final thermalLevel = ref.watch(
+      appProvider.select((s) => s.effectiveThermalReliefLevel),
+    );
+    final effectiveGlassTier = GrassBagGlassConfig.applyThermalRelief(
+      glassTier,
+      levelOverride: thermalLevel,
+    );
     final glassOpticalStrength =
         ref.watch(appProvider.select((s) => s.glassOpticalStrength));
     _syncSystemOverlay(isDark);

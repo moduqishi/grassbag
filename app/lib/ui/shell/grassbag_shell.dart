@@ -344,7 +344,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final pos = _scrollCtrl.position;
     final gap = pos.maxScrollExtent - pos.pixels;
     if (gap <= 0.6) return;
-    if (GrassBagMotion.reduceMotion(context)) {
+    if (GrassBagMotion.reduceMotion(context) ||
+        GrassBagGlassConfig.thermalReliefLevel >= 2) {
       _scrollCtrl.chaseTo(pos.maxScrollExtent);
       return;
     }
@@ -376,6 +377,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final pos = _scrollCtrl.position;
     final maxExt = pos.maxScrollExtent;
     final gap = maxExt - pos.pixels;
+    if (GrassBagGlassConfig.thermalReliefLevel >= 2) {
+      if (gap > 0.01) {
+        _scrollCtrl.chaseTo(maxExt);
+      }
+      _stopStreamChase();
+      return;
+    }
     if (gap <= 0.6) {
       if (gap > 0.01) {
         _scrollCtrl.chaseTo(maxExt);
@@ -2365,6 +2373,18 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     });
 
+    // Reset turn anchor maps & prepended offset whenever sessionRenderGen bumps
+    // (including severe memory-pressure history trimming).
+    ref.listen<int>(appProvider.select((s) => s.sessionRenderGen), (prev, next) {
+      if (prev != null && next != prev) {
+        _turnItemKeys.clear();
+        _animatedTurnIds.clear();
+        if (_prependedOlderCountNotifier.value != 0) {
+          _prependedOlderCountNotifier.value = 0;
+        }
+      }
+    });
+
     // React to active host switch -> purge cross-host turn/image caches & reset scroll state!
     ref.listen<String>(appProvider.select((s) => s.activeHostId), (prev, next) {
       if (prev != null && prev != next) {
@@ -2532,7 +2552,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             hostInstalling: host.installing,
             hostsCount: s.hosts.length,
             connectionPhase: s.connectionPhase,
-            glassTier: s.glassTier,
+            glassTier: GrassBagGlassConfig.applyThermalRelief(
+              s.glassTier,
+              levelOverride: s.effectiveThermalReliefLevel,
+            ),
             tabletSidebarOpen: s.tabletSidebarOpen,
             tabletSidebarWidth: s.tabletSidebarWidth,
             tabletWorkbenchOpen: s.tabletWorkbenchOpen,
@@ -2954,7 +2977,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                                   .clamp(maxScaleFactor: 1.15);
                                           final pillContent = AnimatedSize(
                                             duration: widget.isSplashCovered
-                                                ? Duration.zero
+                                                ? const Duration(milliseconds: 1)
                                                 : GrassBagMotion.duration(
                                                     context,
                                                     const Duration(milliseconds: 220),
@@ -5951,6 +5974,17 @@ class _ChatCanvasArea extends ConsumerWidget {
                   final forwardCount = slice.turnsCount - prepended;
                   final liveTurns = ref.read(appProvider).turns;
                   final scopePrefix = '${slice.activeHostId}:${slice.sessionRenderGen}:';
+                  if (turnItemKeys.length > liveTurns.length + 16 ||
+                      animatedTurnIds.length > liveTurns.length + 32) {
+                    final liveStableKeys = <String>{
+                      for (final lt in liveTurns) lt.stableKey,
+                    };
+                    final liveScopedKeys = <String>{
+                      for (final lt in liveTurns) '$scopePrefix${lt.stableKey}',
+                    };
+                    turnItemKeys.removeWhere((k, _) => !liveStableKeys.contains(k));
+                    animatedTurnIds.removeWhere((k) => !liveScopedKeys.contains(k));
+                  }
                   final olderIndexByKey = prepended > 0
                       ? <String, int>{
                           for (var i = 0; i < prepended && i < liveTurns.length; i++)

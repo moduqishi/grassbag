@@ -1088,7 +1088,7 @@ Future<T?> showGrassBagSheet<T>(
         return Consumer(
           builder: (cCtx, ref, _) {
             final glassSlice = ref.watch(
-              appProvider.select((s) => (s.glassTier, s.thermalGlassThrottled)),
+              appProvider.select((s) => (s.glassTier, s.effectiveThermalReliefLevel)),
             );
             final liveTier = resolveEffectiveGlassTier(cCtx, glassSlice.$1);
             return _GrassBagSheetRouteTransition(
@@ -1106,7 +1106,7 @@ Future<T?> showGrassBagSheet<T>(
         return Consumer(
           builder: (cCtx, ref, _) {
             final glassSlice = ref.watch(
-              appProvider.select((s) => (s.glassTier, s.thermalGlassThrottled)),
+              appProvider.select((s) => (s.glassTier, s.effectiveThermalReliefLevel)),
             );
             final liveTier = resolveEffectiveGlassTier(cCtx, glassSlice.$1);
             return _IntrinsicLiquidGlassSheet(

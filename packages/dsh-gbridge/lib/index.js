@@ -1094,7 +1094,12 @@ export function createGbridgeCore(ctx, options = {}) {
   const bootId = options.bootId || randomUUID();
   const logger = options.logger ?? ctx.logger ?? console;
   const gateway = options.gateway ?? new GatewayAdapter(ctx);
-  const normalizer = new SessionNormalizer();
+  const isLocalAndroid = Boolean(options.isLocalAndroid ?? process.env.GBRIDGE_LOCAL_ANDROID === '1');
+  const normalizer = new SessionNormalizer(
+    isLocalAndroid
+      ? { maxCachedToolOutputs: 250, maxCacheBytes: 8 * 1024 * 1024 }
+      : undefined,
+  );
   const ephemeralSessions = options.ephemeralSessions ?? new EphemeralSessionManager({
     bootId,
     dshHome: options.dshHome,
@@ -1102,7 +1107,21 @@ export function createGbridgeCore(ctx, options = {}) {
     orphanTtlMs: options.ephemeralOrphanTtlMs,
     logger,
   });
-  const hub = new StreamHub({ bootId, gateway, normalizer, ephemeralSessions, logger, ctx });
+  const hub = new StreamHub({
+    bootId,
+    gateway,
+    normalizer,
+    ephemeralSessions,
+    logger,
+    ctx,
+    ...(isLocalAndroid
+      ? {
+          replayCapacity: 800,
+          replayMaxBytes: 2 * 1024 * 1024,
+          durableReplayMaxBytes: 1024 * 1024,
+        }
+      : {}),
+  });
   const sdui = new SduiRegistry();
   let legacyRepairPromise = null;
   let triggerLegacyRepairNow = null;
@@ -1128,7 +1147,6 @@ export function createGbridgeCore(ctx, options = {}) {
   if (process.env.GBRIDGE_TOKEN) latchedAndroidEnv.token = process.env.GBRIDGE_TOKEN;
   if (process.env.GBRIDGE_PHONE_TOKEN) latchedAndroidEnv.phoneToken = process.env.GBRIDGE_PHONE_TOKEN;
 
-  const isLocalAndroid = Boolean(options.isLocalAndroid ?? process.env.GBRIDGE_LOCAL_ANDROID === '1');
   const capturedUnixSocket = options.unixSocket ?? process.env.GBRIDGE_UNIX_SOCKET ?? undefined;
   const capturedPhoneSocket = options.phoneSocket ?? process.env.GBRIDGE_PHONE_SOCKET ?? undefined;
   const capturedPidFile = options.pidFile ?? process.env.GBRIDGE_PID_FILE ?? undefined;

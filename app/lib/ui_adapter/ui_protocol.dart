@@ -1,7 +1,16 @@
 import 'dart:convert';
 
 /// Current schema version of the GrassBag UI Adapter & Mini-App declarative protocol.
-const int kGbUiProtocolVersion = 1;
+const int kGbUiProtocolVersion = 2;
+
+/// Execution runtime mode of a GrassBag Mini-App package.
+enum GbMiniAppRuntimeKind {
+  /// Pure declarative `GbUiProtocol` JSON pages & state expressions.
+  declarative,
+
+  /// iOS Scripting-compatible TSX / JSX / TS / JS reactive component & API runtime.
+  scripting,
+}
 
 /// Declarative action descriptor executed by the UI Adapter / Mini-App runtime.
 class GbUiAction {
@@ -112,6 +121,10 @@ class GbMiniAppPageSpec {
 }
 
 /// Complete portable native Mini-App / custom native app package powered by GrassBag's UI Adapter.
+///
+/// Supports BOTH:
+/// - `declarative` (`GbUiProtocol v1/v2` JSON pages)
+/// - `scripting` (full iOS Scripting-compatible TSX/JSX/TS/JS multi-file packages & `.scripting` archives)
 class GbMiniAppPackage {
   const GbMiniAppPackage({
     this.schemaVersion = kGbUiProtocolVersion,
@@ -123,9 +136,15 @@ class GbMiniAppPackage {
     this.version = '1.0.0',
     this.author = 'GrassBag',
     this.builtIn = false,
+    this.runtimeKind = GbMiniAppRuntimeKind.declarative,
     required this.initialPage,
     this.initialState = const <String, dynamic>{},
     required this.pages,
+    this.entryFile = 'index.tsx',
+    this.widgetFile,
+    this.files = const <String, String>{},
+    this.permissions = const <String>[],
+    this.scriptingMeta = const <String, dynamic>{},
     this.updatedAtMs = 0,
   });
 
@@ -138,10 +157,36 @@ class GbMiniAppPackage {
   final String version;
   final String author;
   final bool builtIn;
+  final GbMiniAppRuntimeKind runtimeKind;
   final String initialPage;
   final Map<String, dynamic> initialState;
   final Map<String, GbMiniAppPageSpec> pages;
+
+  /// Primary TSX/TS/JSX/JS entrypoint for `scripting` packages (default `'index.tsx'`).
+  final String entryFile;
+
+  /// Optional widget entrypoint (e.g. `'widget.tsx'`) for Scripting Widget Preview mode.
+  final String? widgetFile;
+
+  /// Multi-file source tree (`relativePath -> utf8Source`) imported from `.scripting` / `.zip` or authored in Studio.
+  final Map<String, String> files;
+
+  /// Declared & auto-detected capability permissions (e.g. `['storage', 'network', 'ai', 'phone_control']`).
+  final List<String> permissions;
+
+  /// Original iOS Scripting `script.json` metadata fields (`color`, `localizedNames`, `intentInputTypes`, etc.).
+  final Map<String, dynamic> scriptingMeta;
   final int updatedAtMs;
+
+  bool get isScripting => runtimeKind == GbMiniAppRuntimeKind.scripting;
+
+  String get entrySource =>
+      files[entryFile] ??
+      files['index.tsx'] ??
+      files['index.ts'] ??
+      files['index.jsx'] ??
+      files['index.js'] ??
+      (files.isNotEmpty ? files.values.first : '');
 
   GbMiniAppPageSpec? pageById(String pageId) => pages[pageId] ?? pages[initialPage] ?? pages.values.firstOrNull;
 
@@ -154,9 +199,15 @@ class GbMiniAppPackage {
     String? version,
     String? author,
     bool? builtIn,
+    GbMiniAppRuntimeKind? runtimeKind,
     String? initialPage,
     Map<String, dynamic>? initialState,
     Map<String, GbMiniAppPageSpec>? pages,
+    String? entryFile,
+    String? widgetFile,
+    Map<String, String>? files,
+    List<String>? permissions,
+    Map<String, dynamic>? scriptingMeta,
     int? updatedAtMs,
   }) {
     return GbMiniAppPackage(
@@ -169,9 +220,15 @@ class GbMiniAppPackage {
       version: version ?? this.version,
       author: author ?? this.author,
       builtIn: builtIn ?? this.builtIn,
+      runtimeKind: runtimeKind ?? this.runtimeKind,
       initialPage: initialPage ?? this.initialPage,
       initialState: initialState ?? this.initialState,
       pages: pages ?? this.pages,
+      entryFile: entryFile ?? this.entryFile,
+      widgetFile: widgetFile ?? this.widgetFile,
+      files: files ?? this.files,
+      permissions: permissions ?? this.permissions,
+      scriptingMeta: scriptingMeta ?? this.scriptingMeta,
       updatedAtMs: updatedAtMs ?? this.updatedAtMs,
     );
   }
@@ -199,11 +256,43 @@ class GbMiniAppPackage {
         body: Map<String, dynamic>.from(raw['body'] as Map),
       );
     }
+    final rawFiles = raw['files'];
+    final files = <String, String>{};
+    if (rawFiles is Map) {
+      for (final e in rawFiles.entries) {
+        final k = e.key.toString().trim();
+        if (k.isNotEmpty && e.value != null) {
+          files[k] = e.value.toString();
+        }
+      }
+    }
+    if (files.isEmpty && raw['source'] is String && (raw['source'] as String).trim().isNotEmpty) {
+      final entry = raw['entryFile']?.toString().trim().isNotEmpty == true
+          ? raw['entryFile'].toString().trim()
+          : 'index.tsx';
+      files[entry] = raw['source'] as String;
+    }
+    final rawKind = raw['runtimeKind']?.toString().trim().toLowerCase() ?? '';
+    final isScripting = rawKind == 'scripting' ||
+        rawKind == 'tsx' ||
+        (files.isNotEmpty && pages.isEmpty);
+    final rawPerms = raw['permissions'];
+    final permissions = <String>[
+      if (rawPerms is List)
+        for (final p in rawPerms)
+          if (p.toString().trim().isNotEmpty) p.toString().trim(),
+    ];
+    final rawMeta = raw['scriptingMeta'];
     final initialPageRaw = raw['initialPage']?.toString().trim() ?? '';
     final initialPage = pages.containsKey(initialPageRaw)
         ? initialPageRaw
         : (pages.isNotEmpty ? pages.keys.first : 'home');
     final rawInitState = raw['initialState'];
+    final entryFile = raw['entryFile']?.toString().trim().isNotEmpty == true
+        ? raw['entryFile'].toString().trim()
+        : (files.containsKey('index.tsx')
+            ? 'index.tsx'
+            : (files.isNotEmpty ? files.keys.first : 'index.tsx'));
     return GbMiniAppPackage(
       schemaVersion: (raw['schemaVersion'] as num?)?.toInt() ?? kGbUiProtocolVersion,
       id: id,
@@ -222,11 +311,19 @@ class GbMiniAppPackage {
           ? raw['author'].toString().trim()
           : 'Custom',
       builtIn: builtInOverride || raw['builtIn'] == true,
+      runtimeKind: isScripting ? GbMiniAppRuntimeKind.scripting : GbMiniAppRuntimeKind.declarative,
       initialPage: initialPage,
       initialState: rawInitState is Map
           ? Map<String, dynamic>.from(rawInitState)
           : const <String, dynamic>{},
       pages: pages,
+      entryFile: entryFile,
+      widgetFile: raw['widgetFile']?.toString().trim().isNotEmpty == true
+          ? raw['widgetFile'].toString().trim()
+          : null,
+      files: files,
+      permissions: permissions,
+      scriptingMeta: rawMeta is Map ? Map<String, dynamic>.from(rawMeta) : const <String, dynamic>{},
       updatedAtMs: (raw['updatedAtMs'] as num?)?.toInt() ?? 0,
     );
   }
@@ -240,11 +337,18 @@ class GbMiniAppPackage {
         'accent': accent,
         'version': version,
         'author': author,
+        'runtimeKind': runtimeKind.name,
+        if (isScripting) 'entryFile': entryFile,
+        if (widgetFile != null && widgetFile!.isNotEmpty) 'widgetFile': widgetFile,
+        if (files.isNotEmpty) 'files': files,
+        if (permissions.isNotEmpty) 'permissions': permissions,
+        if (scriptingMeta.isNotEmpty) 'scriptingMeta': scriptingMeta,
         'initialPage': initialPage,
-        'initialState': initialState,
-        'pages': {
-          for (final e in pages.entries) e.key: e.value.toJson(),
-        },
+        if (initialState.isNotEmpty) 'initialState': initialState,
+        if (pages.isNotEmpty)
+          'pages': {
+            for (final e in pages.entries) e.key: e.value.toJson(),
+          },
         if (updatedAtMs > 0) 'updatedAtMs': updatedAtMs,
       };
 
@@ -292,8 +396,11 @@ class GbMiniAppValidationResult {
       errors.add('缺少必填字段 "name"（小程序显示名称）');
     }
     final pkg = GbMiniAppPackage.fromJson(map);
-    if (pkg.pages.isEmpty) {
-      errors.add('至少需要定义一个页面（"pages" 对象或单页 "body" 节点）');
+    if (!pkg.isScripting && pkg.pages.isEmpty) {
+      errors.add('至少需要定义一个页面（"pages" 对象或单页 "body" 节点），或提供 Scripting 源码（"files" / "source"）');
+    }
+    if (pkg.isScripting && pkg.entrySource.trim().isEmpty) {
+      errors.add('Scripting 小程序必须包含非空入口源码（如 files["index.tsx"]）');
     }
     if (errors.isNotEmpty) {
       return GbMiniAppValidationResult(ok: false, errors: errors);

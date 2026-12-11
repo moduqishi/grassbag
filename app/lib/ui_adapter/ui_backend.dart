@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart';
 
 import '../theme/grassbag_theme.dart';
+import 'gb_rich_components.dart';
 
 /// Semantic button visual variant mapped cleanly by every [GbUiRenderBackend].
 enum GbButtonVariant {
@@ -150,6 +151,158 @@ abstract class GbUiRenderBackend {
     String? actionLabel,
     VoidCallback? onAction,
     required GrassBagGlassTier tier,
+  });
+
+  Widget buildStepper(
+    BuildContext context, {
+    required num value,
+    num min = 0,
+    num max = 100,
+    num step = 1,
+    String? label,
+    String unit = '',
+    required ValueChanged<num>? onChanged,
+  });
+
+  Widget buildGauge(
+    BuildContext context, {
+    required double value,
+    double min = 0.0,
+    double max = 100.0,
+    String? label,
+    String? currentValueLabel,
+    String? minLabel,
+    String? maxLabel,
+    Color? color,
+    double size = 76.0,
+    bool linear = false,
+  });
+
+  Widget buildPicker(
+    BuildContext context, {
+    String? title,
+    required List<GbPickerOption> options,
+    required String selectedValue,
+    required ValueChanged<String>? onChanged,
+    String style = 'menu',
+    required GrassBagGlassTier tier,
+  });
+
+  Widget buildDatePicker(
+    BuildContext context, {
+    String? title,
+    required DateTime value,
+    required ValueChanged<DateTime>? onChanged,
+    String mode = 'date',
+    required GrassBagGlassTier tier,
+  });
+
+  Widget buildColorPicker(
+    BuildContext context, {
+    String? title,
+    required String hexColor,
+    required ValueChanged<String>? onChanged,
+  });
+
+  Widget buildDisclosure(
+    BuildContext context, {
+    required String title,
+    String? subtitle,
+    IconData? icon,
+    bool initiallyExpanded = false,
+    required Widget child,
+  });
+
+  Widget buildSearchBar(
+    BuildContext context, {
+    required String value,
+    String placeholder = '搜索…',
+    required ValueChanged<String> onChanged,
+    ValueChanged<String>? onSubmitted,
+  });
+
+  Widget buildSparkline(
+    BuildContext context, {
+    required List<double> values,
+    Color? color,
+    double height = 48.0,
+    bool filled = true,
+  });
+
+  Widget buildChart(
+    BuildContext context, {
+    required List<GbChartDatum> data,
+    String kind = 'bar',
+    String? title,
+    double height = 170.0,
+    Color? accent,
+  });
+
+  Widget buildTimeline(
+    BuildContext context, {
+    required List<GbTimelineEntry> entries,
+  });
+
+  Widget buildAvatar(
+    BuildContext context, {
+    String label = 'GB',
+    String? imageUrl,
+    double size = 40.0,
+    Color? color,
+    bool online = false,
+  });
+
+  Widget buildQrCode(
+    BuildContext context, {
+    required String data,
+    double size = 168.0,
+    Color? foregroundColor,
+    Color? backgroundColor,
+    String? caption,
+  });
+
+  Widget buildCodeBlock(
+    BuildContext context, {
+    required String code,
+    String language = '',
+    VoidCallback? onCopied,
+  });
+
+  Widget buildShape(
+    BuildContext context, {
+    required String kind,
+    double? width,
+    double? height,
+    double cornerRadius = 12.0,
+    Color? fillColor,
+    Color? strokeColor,
+    double strokeWidth = 0.0,
+    Widget? child,
+  });
+
+  Widget buildTtsBar(
+    BuildContext context, {
+    required String text,
+    String title = '语音朗读',
+  });
+
+  Widget buildWebView(
+    BuildContext context, {
+    required String htmlOrUrl,
+    double height = 280.0,
+    bool isUrl = false,
+  });
+
+  Widget buildMermaid(
+    BuildContext context, {
+    required String source,
+    double height = 240.0,
+  });
+
+  Widget buildSvg(
+    BuildContext context, {
+    required String svgMarkup,
+    double height = 180.0,
   });
 }
 

@@ -1349,6 +1349,7 @@ class _SettingsDetailBody extends ConsumerWidget {
                 s.glassOpticalStrength,
                 s.hapticsEnabled,
                 s.thermalGlassThrottled,
+                s.thermalReliefLevel,
                 s.chatFontSize,
                 s.codeFontSize,
               ),
@@ -1755,9 +1756,11 @@ class _SettingsDetailBody extends ConsumerWidget {
             const SizedBox(height: 18),
             GrassBagGroupedSection(
               header: '色彩与触感',
-              footer: state.thermalGlassThrottled
-                  ? '系统检测到高负载发热或省电模式已激活，已自动将液态折射降级为磨砂玻璃以降低 GPU 功耗。'
-                  : null,
+              footer: state.effectiveThermalReliefLevel >= 2
+                  ? '系统检测到持续发热，已自动切换为纯色轻量表面并暂停非必要动效，待温度回落后自动恢复。'
+                  : (state.thermalGlassThrottled
+                      ? '系统检测到轻度发热或省电模式已激活，已自动将液态折射降级为磨砂玻璃并限制刷新率以降低功耗。'
+                      : null),
               children: [
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(
@@ -3305,6 +3308,91 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
   bool _openingWebUi = false;
 
   @override
+  void initState() {
+    super.initState();
+    if (widget.host.isLocal && !kIsWeb && GrassBagNativeBridge.instance.isMacOsNative) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(ref.read(appProvider.notifier).refreshMacDshCatalog());
+        }
+      });
+    }
+  }
+
+  Future<void> _showMacEngineLogsSheet(GrassBagGlassTier tier) async {
+    final ctrl = ref.read(appProvider.notifier);
+    await ctrl.refreshEngineLogs(forceLocal: true);
+    if (!mounted) return;
+    await showGrassBagSheet<void>(
+      context,
+      title: '本机 DSH 核心日志',
+      subtitle: 'GrassBag 托管的本机 DSH Desktop / CLI 标准输出与诊断信息',
+      icon: CupertinoIcons.doc_text_search,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        final logs = ref.read(appProvider).engineLogs;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: '复制全部日志',
+                    icon: CupertinoIcons.doc_on_doc,
+                    height: 36,
+                    tier: tier,
+                    onTap: () async {
+                      await Clipboard.setData(ClipboardData(text: logs.join('\n')));
+                      if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
+                      ctrl.showToast('已复制本机引擎日志', tone: ToastTone.ok);
+                    },
+                  ),
+                ),
+                const SizedBox(width: 8),
+                GrassBagSecondaryGlassButton(
+                  label: '刷新',
+                  icon: CupertinoIcons.refresh,
+                  height: 36,
+                  tier: tier,
+                  onTap: () async {
+                    await ctrl.refreshEngineLogs(forceLocal: true);
+                    if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
+                    if (mounted) unawaited(_showMacEngineLogsSheet(tier));
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            GrassBagSheetSection(
+              padding: const EdgeInsets.all(12),
+              children: [
+                if (logs.isEmpty)
+                  Text(
+                    '暂无日志输出。启动本机 DSH 核心后将实时记录在此处。',
+                    style: TextStyle(fontSize: 12.5, color: t.text3),
+                  )
+                else
+                  SelectableText(
+                    logs.reversed.take(120).toList().reversed.join('\n'),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.45,
+                      fontFamily: 'SF Mono',
+                      fontFamilyFallback: const ['Menlo', 'monospace'],
+                      color: t.text,
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final host = widget.host;
     final isCurrent = widget.isCurrent;
@@ -3319,6 +3407,7 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
         appProvider.select(
           (s) => (
             nativeRuntimeStatus: s.nativeRuntimeStatus,
+            macDshCatalog: s.macDshCatalog,
             updateCheck: s.updateCheck,
             checkingUpdate: s.checkingUpdate,
             connectionPhase: s.connectionPhase,
@@ -3333,15 +3422,41 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
       );
       final appState = ref.read(appProvider);
       final rt = appState.nativeRuntimeStatus;
+      final macCatalog = appState.macDshCatalog;
       final isAndroidLocal = !kIsWeb && GrassBagNativeBridge.instance.isAndroidNative;
       final isMacLocal = !kIsWeb && GrassBagNativeBridge.instance.isMacOsNative;
+      final macConfiguredMode = (macCatalog['configuredMode']?.toString().trim().isNotEmpty == true)
+          ? macCatalog['configuredMode'].toString().trim().toLowerCase()
+          : (rt.configuredExecutorMode.isNotEmpty &&
+                  const {'auto', 'desktop', 'cli', 'external'}.contains(rt.configuredExecutorMode)
+              ? rt.configuredExecutorMode
+              : 'auto');
+      final macActiveCore = macCatalog['activeCore']?.toString().trim().isNotEmpty == true
+          ? macCatalog['activeCore'].toString().trim()
+          : (rt.executorMode == 'desktop' || rt.executorMode == 'cli' ? rt.executorMode : '');
+      final macDesktopInfo = macCatalog['desktop'] is Map
+          ? Map<String, dynamic>.from(macCatalog['desktop'] as Map)
+          : const <String, dynamic>{};
+      final macCliInfo = macCatalog['cli'] is Map
+          ? Map<String, dynamic>.from(macCatalog['cli'] as Map)
+          : const <String, dynamic>{};
+      final macAnyHealthy = macCatalog['anyHealthy'] == true ||
+          macDesktopInfo['healthy'] == true ||
+          macCliInfo['healthy'] == true ||
+          rt.initialized;
+      final macCanInstallCli = macCatalog['canInstallCli'] == true;
+      final macInstallingCli = macCatalog['installingCli'] == true;
+      final isConnected = isCurrent && appState.connectionPhase == ConnectionPhase.connected;
+      final macManagedRunning = isMacLocal &&
+          (rt.engineRunning || (host.bridgeMode == 'managed' && isConnected));
+      final macStarting = isMacLocal && rt.engineState == 'starting';
+
       final cleanDshVer = ManagedHost.sanitizeDshVersion(host.dshVersion);
       final cleanDshLatest = ManagedHost.sanitizeDshVersion(host.dshLatest);
       final dshHasNew = cleanDshVer != null &&
           cleanDshLatest != null &&
           cleanDshVer != cleanDshLatest;
       final updateCheck = isCurrent ? appState.updateCheck : null;
-      final isConnected = isCurrent && appState.connectionPhase == ConnectionPhase.connected;
       final engineLabel = isAndroidLocal
           ? switch (rt.engineState) {
               'running' => '本机 DSH 引擎运行中',
@@ -3353,14 +3468,28 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       ? (rt.hasPartialDownload ? '本机运行环境待续传' : '本机运行环境尚未下载')
                       : '本机引擎未初始化'),
             }
-          : (isConnected ? '已连接到本机 DSH 主机' : '等待连接本机 DSH');
+          : (isMacLocal
+              ? (macStarting
+                  ? '本机 DSH 核心启动中…'
+                  : (macManagedRunning
+                      ? (macActiveCore == 'cli' ? '本机 DSH 命令行核心运行中' : '本机 DSH Desktop 核心运行中')
+                      : (isConnected
+                          ? '已连接到本机 DSH 主机'
+                          : (macConfiguredMode == 'external'
+                              ? '等待连接外部本机 DSH'
+                              : (macAnyHealthy ? '本机 DSH 核心已就绪' : '未安装本机 DSH 核心')))))
+              : (isConnected ? '已连接到本机 DSH 主机' : '等待连接本机 DSH'));
       final engineSub = host.lastError != null && host.lastError!.isNotEmpty
           ? host.lastError!
           : (rt.engineError != null && rt.engineError!.isNotEmpty
               ? rt.engineError!
-              : (isConnected || rt.engineRunning
-                  ? '${cleanDshVer != null ? 'DSH v$cleanDshVer' : 'DSH'} · ${appState.effectiveDshNamespaces.length} 组配置已同步'
-                  : host.address));
+              : (macManagedRunning
+                  ? '${cleanDshVer != null ? 'DSH v$cleanDshVer' : 'DSH'} · GrassBag 零配置托管 · 无需单独启动 DSH'
+                  : (isConnected || rt.engineRunning
+                      ? '${cleanDshVer != null ? 'DSH v$cleanDshVer' : 'DSH'} · ${appState.effectiveDshNamespaces.length} 组配置已同步'
+                      : (isMacLocal && macAnyHealthy
+                          ? '已就绪，点击右侧按钮由 GrassBag 直接拉起并直连'
+                          : host.address))));
       final safeContainerRaw = (!isAndroidLocal &&
               host.containerVersion.trim() == 'Ubuntu 24.04.5 · Node 24.22.3')
           ? ManagedHost.defaultLocalContainerEnv()
@@ -3406,8 +3535,10 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                   final isDeployingNow = isAndroidLocal &&
                       appState.runtimeProgressPct > 0 &&
                       appState.runtimeProgressPct < 100;
-                  final isBusy = isAndroidLocal &&
-                      (rt.engineState == 'starting' || isDeployingNow);
+                  final isBusy = (isAndroidLocal &&
+                          (rt.engineState == 'starting' || isDeployingNow)) ||
+                      macStarting ||
+                      macInstallingCli;
                   if (isDeployingNow && appState.runtimeProgressCanCancel) {
                     return GrassBagSecondaryGlassButton(
                       label: '暂停',
@@ -3417,6 +3548,68 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                       insideGlass: true,
                       onTap: () => unawaited(ctrl.cancelLocalRuntimeBootstrap()),
                     );
+                  }
+                  if (isMacLocal) {
+                    if (macManagedRunning && !isBusy) {
+                      return Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          GrassBagSecondaryGlassButton(
+                            label: '停止',
+                            height: 34,
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            tier: tier,
+                            insideGlass: true,
+                            destructive: true,
+                            onTap: () async {
+                              final ok = await showGrassBagConfirmDialog(
+                                context,
+                                title: '停止本机 DSH 核心？',
+                                message: '停止后本机对话与后台任务将中断，需要时可一键重新启动。',
+                                confirmLabel: '停止核心',
+                                isDestructive: true,
+                              );
+                              if (ok) unawaited(ctrl.stopLocalEngine());
+                            },
+                          ),
+                          const SizedBox(width: 6),
+                          GrassBagSecondaryGlassButton(
+                            label: '重启',
+                            height: 34,
+                            padding: const EdgeInsets.symmetric(horizontal: 14),
+                            tier: tier,
+                            insideGlass: true,
+                            onTap: () => unawaited(ctrl.restartLocalEngine()),
+                          ),
+                        ],
+                      );
+                    }
+                    if (macConfiguredMode != 'external' && !macAnyHealthy && macCanInstallCli) {
+                      return GrassBagPrimaryGlassButton(
+                        label: macInstallingCli ? '安装中…' : '一键安装 CLI',
+                        height: 34,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        tier: tier,
+                        insideGlass: true,
+                        enabled: !isBusy,
+                        onTap: isBusy ? null : () => unawaited(ctrl.installMacDshCliCore()),
+                      );
+                    }
+                    if (macConfiguredMode != 'external' &&
+                        host.lastErrorCode != 'needs_auth') {
+                      return GrassBagSecondaryGlassButton(
+                        label: macStarting
+                            ? '启动中…'
+                            : (isConnected ? '重连' : '启动核心'),
+                        height: 34,
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        tier: tier,
+                        insideGlass: true,
+                        enabled: !isBusy,
+                        accentForeground: !isConnected && !macStarting,
+                        onTap: isBusy ? null : () => unawaited(ctrl.startLocalMacDshEngine()),
+                      );
+                    }
                   }
                   final primaryBtn = GrassBagSecondaryGlassButton(
                     label: isAndroidLocal
@@ -3563,7 +3756,9 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
                 subtitle: Text(
                   cleanDshVer == null
                       ? (host.dshVersion == '未启动'
-                          ? '本机 DSH 未运行（启动 DSH Desktop 或 dsh web 后可自动连接）'
+                          ? (isMacLocal
+                              ? '本机 DSH 核心未启动（点击上方「启动核心」即可零配置直连）'
+                              : '本机 DSH 未运行（启动 DSH Desktop 或 dsh web 后可自动连接）')
                           : '等待连接后自动识别')
                       : (dshHasNew
                           ? '当前 v$cleanDshVer → 可更新至 v$cleanDshLatest'
@@ -3682,6 +3877,139 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
               ),
             ],
           ),
+          if (isMacLocal) ...[
+            const SizedBox(height: 16),
+            GrassBagGroupedSection(
+              header: '本机 DSH 核心管理（零配置托管）',
+              footer: 'GrassBag 会直接静默托管本机 DSH Desktop 或命令行核心并注入内置连接桥，完全无需单独打开 DSH 或手动填写令牌。',
+              dividerIndent: 62,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        '核心启动策略',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: t.text),
+                      ),
+                      const SizedBox(height: 8),
+                      GrassBagSegmentedControl(
+                        labels: const ['自动托管', 'Desktop 核心', '命令行核心', '外部实例'],
+                        selectedIndex: switch (macConfiguredMode) {
+                          'desktop' => 1,
+                          'cli' => 2,
+                          'external' => 3,
+                          _ => 0,
+                        },
+                        tier: tier,
+                        onSelected: (idx) {
+                          final nextMode = switch (idx) {
+                            1 => 'desktop',
+                            2 => 'cli',
+                            3 => 'external',
+                            _ => 'auto',
+                          };
+                          unawaited(ctrl.setMacDshEngineMode(nextMode));
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+                GrassBagListTile(
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.desktopcomputer,
+                    color: macDesktopInfo['healthy'] == true ? t.ok : t.text3,
+                    size: 34,
+                    iconSize: 16,
+                  ),
+                  title: Text('DSH Desktop 核心', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                  subtitle: Text(
+                    macDesktopInfo['healthy'] == true
+                        ? 'v${macDesktopInfo['version'] ?? '已安装'} · ${macDesktopInfo['profileReady'] == true ? '复用 ~/.dsh/profiles/desktop 全量配置与插件' : '首次运行自动初始化配置'}'
+                        : (macDesktopInfo['installed'] == true
+                            ? (macDesktopInfo['error']?.toString() ?? '应用包不完整')
+                            : '未检测到 DeepSeek Harness.app'),
+                  ),
+                  trailing: Text(
+                    macManagedRunning && macActiveCore == 'desktop'
+                        ? '运行中'
+                        : (macDesktopInfo['healthy'] == true ? '就绪' : '未安装'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: macManagedRunning && macActiveCore == 'desktop'
+                          ? t.ok
+                          : (macDesktopInfo['healthy'] == true ? t.primary : t.text3),
+                    ),
+                  ),
+                ),
+                GrassBagListTile(
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                    color: macCliInfo['healthy'] == true
+                        ? t.ok
+                        : (macCliInfo['installed'] == true ? t.warn : t.text3),
+                    size: 34,
+                    iconSize: 16,
+                  ),
+                  title: Text('DSH 命令行核心（CLI）', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+                  subtitle: Text(
+                    macCliInfo['healthy'] == true
+                        ? 'v${macCliInfo['version'] ?? '已安装'} · ${macCliInfo['binPath'] ?? 'dsh'}'
+                        : (macCliInfo['installed'] == true
+                            ? (macCliInfo['error']?.toString().isNotEmpty == true
+                                ? macCliInfo['error'].toString()
+                                : '已安装但状态异常')
+                            : (macCanInstallCli
+                                ? '未安装 @deepseek-ai/dsh，点击右侧可一键安装'
+                                : '未检测到 dsh 命令（需 Node.js / npm）')),
+                  ),
+                  trailing: (macCliInfo['healthy'] != true && macCanInstallCli)
+                      ? GrassBagSecondaryGlassButton(
+                          label: macInstallingCli
+                              ? '安装中…'
+                              : (macCliInfo['installed'] == true ? '修复安装' : '一键安装'),
+                          height: 30,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          tier: tier,
+                          insideGlass: true,
+                          enabled: !macInstallingCli,
+                          accentForeground: true,
+                          onTap: macInstallingCli ? null : () => unawaited(ctrl.installMacDshCliCore()),
+                        )
+                      : Text(
+                          macManagedRunning && macActiveCore == 'cli'
+                              ? '运行中'
+                              : (macCliInfo['healthy'] == true ? '就绪' : '未安装'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: macManagedRunning && macActiveCore == 'cli'
+                                ? t.ok
+                                : (macCliInfo['healthy'] == true ? t.primary : t.text3),
+                          ),
+                        ),
+                ),
+                GrassBagListTile(
+                  leading: GrassBagSquircleIcon(
+                    icon: CupertinoIcons.doc_text,
+                    color: t.primary,
+                    size: 34,
+                    iconSize: 16,
+                  ),
+                  title: const Text('查看本机核心运行日志'),
+                  subtitle: Text(
+                    appState.engineLogs.isEmpty
+                        ? '查看 GrassBag 托管启动过程与诊断信息'
+                        : '已记录 ${appState.engineLogs.length} 行运行日志',
+                  ),
+                  showChevron: true,
+                  onTap: () => unawaited(_showMacEngineLogsSheet(tier)),
+                ),
+              ],
+            ),
+          ],
           if (isAndroidLocal) ...[
             const SizedBox(height: 16),
             GrassBagGroupedSection(

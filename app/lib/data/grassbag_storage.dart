@@ -68,6 +68,8 @@ class GrassBagStorage {
   static const _kPendingOutboxKey = 'grassbag_pending_outbox_v1';
   static const _kMiniAppsKey = 'grassbag_mini_apps_v1';
   static const _kMiniAppStatesKey = 'grassbag_mini_app_states_v1';
+  static const _kMiniAppPermissionsKey = 'grassbag_mini_app_perms_v1';
+  static const _kMiniAppKvKey = 'grassbag_mini_app_kv_v1';
 
   static const _kOfflineHistoryFile = 'offline_history_v1.json';
   static const _kStartupSnapshotFile = 'startup_snapshot_v1.json';
@@ -576,6 +578,116 @@ class GrassBagStorage {
         await p.setString(_kMiniAppStatesKey, jsonEncode(existing));
       }
     } catch (_) {}
+  }
+
+  Future<Map<String, String>> loadMiniAppPermissions(String appId) async {
+    if (appId.trim().isEmpty) return const {};
+    final p = await _prefs();
+    final raw = p?.getString(_kMiniAppPermissionsKey);
+    if (raw == null || raw.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map && decoded[appId] is Map) {
+        return (decoded[appId] as Map).map(
+          (k, v) => MapEntry(k.toString(), v?.toString() ?? 'ask'),
+        );
+      }
+      return const {};
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  Future<Map<String, Map<String, String>>> loadAllMiniAppPermissions() async {
+    final p = await _prefs();
+    final raw = p?.getString(_kMiniAppPermissionsKey);
+    if (raw == null || raw.isEmpty) return const {};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return const {};
+      final out = <String, Map<String, String>>{};
+      for (final entry in decoded.entries) {
+        if (entry.value is Map) {
+          out[entry.key.toString()] = (entry.value as Map).map(
+            (k, v) => MapEntry(k.toString(), v?.toString() ?? 'ask'),
+          );
+        }
+      }
+      return out;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  Future<void> saveMiniAppPermissions(
+    String appId,
+    Map<String, String> grants,
+  ) async {
+    if (appId.trim().isEmpty) return;
+    final p = await _prefs();
+    if (p == null) return;
+    try {
+      final existing = <String, dynamic>{};
+      final raw = p.getString(_kMiniAppPermissionsKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          existing.addAll(Map<String, dynamic>.from(decoded));
+        }
+      }
+      if (grants.isEmpty) {
+        existing.remove(appId);
+      } else {
+        existing[appId] = grants;
+      }
+      await p.setString(_kMiniAppPermissionsKey, jsonEncode(existing));
+    } catch (_) {}
+  }
+
+  Future<void> clearMiniAppPermissions(String appId) async {
+    await saveMiniAppPermissions(appId, const {});
+  }
+
+  Future<Map<String, dynamic>> loadMiniAppKv(String appId) async {
+    if (appId.trim().isEmpty) return <String, dynamic>{};
+    final p = await _prefs();
+    final raw = p?.getString(_kMiniAppKvKey);
+    if (raw == null || raw.isEmpty) return <String, dynamic>{};
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map && decoded[appId] is Map) {
+        return Map<String, dynamic>.from(decoded[appId] as Map);
+      }
+      return <String, dynamic>{};
+    } catch (_) {
+      return <String, dynamic>{};
+    }
+  }
+
+  Future<void> saveMiniAppKv(String appId, Map<String, dynamic> kv) async {
+    if (appId.trim().isEmpty) return;
+    final p = await _prefs();
+    if (p == null) return;
+    try {
+      final existing = <String, dynamic>{};
+      final raw = p.getString(_kMiniAppKvKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          existing.addAll(Map<String, dynamic>.from(decoded));
+        }
+      }
+      if (kv.isEmpty) {
+        existing.remove(appId);
+      } else {
+        existing[appId] = kv;
+      }
+      await p.setString(_kMiniAppKvKey, jsonEncode(existing));
+    } catch (_) {}
+  }
+
+  Future<void> clearMiniAppKv(String appId) async {
+    await saveMiniAppKv(appId, const {});
   }
 
   void resetCacheForTest() {

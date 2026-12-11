@@ -821,6 +821,7 @@ class GrassBagNativeBridge {
   bool get isAppleNative => isIosNative || isMacOsNative;
   bool get hasNativeChannel => isAndroidNative || isAppleNative;
   bool get supportsAndroidContainer => isAndroidNative;
+  bool get supportsManagedLocalEngine => isAndroidNative || isMacOsNative;
   bool get supportsLocalDshHost => isAndroidNative || isMacOsNative || kIsWeb;
   bool get supportsInAppSelfUpdate => isAndroidNative;
   bool get isPluginVerified => _pluginVerified;
@@ -1827,21 +1828,43 @@ class GrassBagNativeBridge {
     return out;
   }
 
-  Future<({bool powerSaveMode, int thermalStatus, bool shouldThrottleGlass})>
-      getPowerThermalStatus() async {
+  Future<
+      ({
+        bool powerSaveMode,
+        int thermalStatus,
+        int thermalReliefLevel,
+        bool shouldThrottleGlass,
+      })> getPowerThermalStatus() async {
     if (!hasNativeChannel) {
-      return (powerSaveMode: false, thermalStatus: 0, shouldThrottleGlass: false);
+      return (
+        powerSaveMode: false,
+        thermalStatus: 0,
+        thermalReliefLevel: 0,
+        shouldThrottleGlass: false,
+      );
     }
     final res = await _safeInvoke<Map<Object?, Object?>>('device.powerThermalStatus');
     if (res == null) {
-      return (powerSaveMode: false, thermalStatus: 0, shouldThrottleGlass: false);
+      return (
+        powerSaveMode: false,
+        thermalStatus: 0,
+        thermalReliefLevel: 0,
+        shouldThrottleGlass: false,
+      );
     }
     final powerSave = res['powerSaveMode'] == true;
     final thermal = (res['thermalStatus'] as num?)?.toInt() ?? 0;
-    final throttle = res['shouldThrottleGlass'] == true || powerSave || thermal >= 2;
+    final rawLevel = (res['thermalReliefLevel'] as num?)?.toInt();
+    final reliefLevel = (rawLevel ??
+            (thermal >= 2
+                ? 2
+                : ((powerSave || thermal >= 1 || res['shouldThrottleGlass'] == true) ? 1 : 0)))
+        .clamp(0, 2);
+    final throttle = reliefLevel >= 1 || res['shouldThrottleGlass'] == true;
     return (
       powerSaveMode: powerSave,
       thermalStatus: thermal,
+      thermalReliefLevel: reliefLevel,
       shouldThrottleGlass: throttle,
     );
   }
@@ -1988,6 +2011,19 @@ class GrassBagNativeBridge {
     if (res == null) return null;
     return res.map((k, v) => MapEntry(k.toString(), v));
   }
+
+  Future<Map<String, dynamic>?> getMacDshEngineCatalog() async {
+    if (!isMacOsNative) return null;
+    final res = await _safeInvoke<Map<Object?, Object?>>('mac.engineCatalog');
+    if (res == null) return null;
+    return res.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  Future<Map<String, dynamic>> installMacDshCliCore() => _safeInvokeMap(
+        'mac.installCliCore',
+        null,
+        '仅 macOS 客户端支持本机一键安装 DSH 命令行核心',
+      );
 }
 
 class IncomingSharedPayload {

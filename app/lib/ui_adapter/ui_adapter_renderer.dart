@@ -9,6 +9,7 @@ import '../theme/grassbag_theme.dart';
 import '../ui/common/grassbag_sheets.dart';
 import '../ui/sdui/sdui_renderer.dart';
 import 'flutter_impeller_backend.dart';
+import 'gb_rich_components.dart';
 import 'ui_backend.dart';
 import 'ui_expression.dart';
 import 'ui_protocol.dart';
@@ -85,8 +86,11 @@ class GbUiNodeRenderer extends StatelessWidget {
     final backend = GrassBagUiAdapter.of(context);
 
     return switch (type) {
-      'column' => _buildColumn(context),
-      'row' => _buildRow(context),
+      'column' || 'vstack' => _buildColumn(context),
+      'row' || 'hstack' => _buildRow(context),
+      'zstack' || 'stack' => _buildZStack(context),
+      'scroll_view' || 'scrollview' => _buildScrollView(context),
+      'list' || 'form' => _buildListOrForm(context),
       'wrap' => _buildWrap(context),
       'grid' => _buildGrid(context),
       'spacer' => SizedBox(
@@ -106,7 +110,8 @@ class GbUiNodeRenderer extends StatelessWidget {
           onCopied: onCopied,
           depth: depth,
         ),
-      'tabs' => _GbTabsNode(
+      'disclosure' || 'disclosure_group' => _buildDisclosure(context, backend),
+      'tabs' || 'tab_view' => _GbTabsNode(
           node: node,
           tier: tier,
           exprContext: exprContext,
@@ -115,7 +120,7 @@ class GbUiNodeRenderer extends StatelessWidget {
           onCopied: onCopied,
           depth: depth,
         ),
-      'list_tile' => _buildListTile(context, backend),
+      'list_tile' || 'navigation_link' => _buildListTile(context, backend),
       'metric' => backend.buildMetric(
           context,
           label: exprContext.resolveString(node['label']),
@@ -125,22 +130,61 @@ class GbUiNodeRenderer extends StatelessWidget {
               : null,
           tone: _parseTone(exprContext.resolveString(node['tone'])),
         ),
-      'badge' => backend.buildBadge(
+      'badge' || 'tag' => backend.buildBadge(
           context,
           label: exprContext.resolveString(node['label'] ?? node['value']),
           tone: _parseTone(exprContext.resolveString(node['tone'])),
         ),
-      'progress' => backend.buildProgress(
+      'progress' || 'progress_view' => _buildProgress(context, backend),
+      'gauge' => _buildGauge(context, backend),
+      'stepper' => _buildStepper(context, backend),
+      'picker' => _buildPicker(context, backend),
+      'date_picker' => _buildDatePicker(context, backend),
+      'color_picker' => _buildColorPicker(context, backend),
+      'search_bar' => _buildSearchBar(context, backend),
+      'sparkline' => _buildSparkline(context, backend),
+      'chart' => _buildRichChart(context, backend),
+      'timeline' => _buildTimeline(context, backend),
+      'avatar' => _buildAvatar(context, backend),
+      'qr_code' || 'qrcode' => backend.buildQrCode(
           context,
-          ratio: () {
-            final v = exprContext.resolveDouble(node['value']);
-            final m = exprContext.resolveDouble(node['max'], fallback: 100.0);
-            return m <= 0 ? 0.0 : (v / m).clamp(0.0, 1.0);
-          }(),
-          label: node['label'] != null ? exprContext.resolveString(node['label']) : null,
-          tone: _parseTone(exprContext.resolveString(node['tone'])),
+          data: exprContext.resolveString(node['data'] ?? node['value']),
+          size: exprContext.resolveDouble(node['size'], fallback: 168.0).clamp(88.0, 300.0),
+          caption: node['caption'] != null ? exprContext.resolveString(node['caption']) : null,
         ),
-      'alert' => backend.buildAlert(
+      'code_block' || 'code' => backend.buildCodeBlock(
+          context,
+          code: exprContext.resolveString(node['code'] ?? node['value']),
+          language: exprContext.resolveString(node['language'] ?? node['lang']),
+          onCopied: () => onCopied?.call('代码'),
+        ),
+      'shape' => _buildShape(context, backend),
+      'image' || 'async_image' => _buildImage(context),
+      'icon' => _buildIcon(context),
+      'label' => _buildLabel(context),
+      'link' => _buildLink(context, backend),
+      'tts_bar' || 'audio_player' => backend.buildTtsBar(
+          context,
+          text: exprContext.resolveString(node['text'] ?? node['value']),
+          title: exprContext.resolveString(node['title'], fallback: '语音朗读'),
+        ),
+      'webview' => backend.buildWebView(
+          context,
+          htmlOrUrl: exprContext.resolveString(node['url'] ?? node['html'] ?? node['value']),
+          height: exprContext.resolveDouble(node['height'], fallback: 280.0),
+          isUrl: node['url'] != null,
+        ),
+      'mermaid' => backend.buildMermaid(
+          context,
+          source: exprContext.resolveString(node['source'] ?? node['code'] ?? node['value']),
+          height: exprContext.resolveDouble(node['height'], fallback: 240.0),
+        ),
+      'svg' => backend.buildSvg(
+          context,
+          svgMarkup: exprContext.resolveString(node['svg'] ?? node['markup'] ?? node['value']),
+          height: exprContext.resolveDouble(node['height'], fallback: 180.0),
+        ),
+      'alert' || 'status_banner' => backend.buildAlert(
           context,
           title: node['title'] != null ? exprContext.resolveString(node['title']) : null,
           message: exprContext.resolveString(node['message'] ?? node['value']),
@@ -161,11 +205,13 @@ class GbUiNodeRenderer extends StatelessWidget {
               : null,
           tier: tier,
         ),
-      'switch' => _buildSwitch(context, backend),
+      'switch' || 'toggle' => _buildSwitch(context, backend),
       'slider' => _buildSlider(context, backend),
       'segmented' => _buildSegmented(context, backend),
-      'text_field' => _GbTextFieldNode(
-          node: node,
+      'text_field' || 'secure_field' || 'text_editor' => _GbTextFieldNode(
+          node: type == 'secure_field'
+              ? {...node, 'obscure': true}
+              : (type == 'text_editor' ? {...node, 'maxLines': node['maxLines'] ?? 6} : node),
           exprContext: exprContext,
           onStateChange: onStateChange,
           onSubmitAction: (act) => _dispatchResolvedAction(context, act),
@@ -174,7 +220,7 @@ class GbUiNodeRenderer extends StatelessWidget {
       'button' => _buildButton(context, backend, node),
       'actions' => _buildActions(context, backend),
       'text' => _buildText(context),
-      'markdown' || 'code_diff' || 'kv_list' || 'table' || 'chart' || 'schema_form' =>
+      'markdown' || 'code_diff' || 'kv_list' || 'table' || 'schema_form' =>
         // Reuse battle-tested SDUI rich primitives with expression-resolved props!
         SduiNodeRenderer(
           node: _resolveLegacySduiNode(node),
@@ -738,6 +784,451 @@ class GbUiNodeRenderer extends StatelessWidget {
         height: 1.48,
         color: tone,
       ),
+    );
+  }
+
+  Widget _buildZStack(BuildContext context) {
+    final items = _mapList(node['children']);
+    if (items.isEmpty) return const SizedBox.shrink();
+    return Stack(
+      alignment: Alignment.center,
+      children: [for (final item in items) _childWidget(item)],
+    );
+  }
+
+  Widget _buildScrollView(BuildContext context) {
+    final horizontal = exprContext.resolveString(node['axes'] ?? node['axis']).toLowerCase() == 'horizontal';
+    final items = _mapList(node['children']);
+    final gap = exprContext.resolveDouble(node['gap'] ?? node['spacing'], fallback: 10.0).clamp(0.0, 48.0);
+    if (horizontal) {
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        physics: const BouncingScrollPhysics(),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var i = 0; i < items.length; i++) ...[
+              if (i > 0) SizedBox(width: gap),
+              _childWidget(items[i]),
+            ],
+          ],
+        ),
+      );
+    }
+    return _buildColumn(context);
+  }
+
+  Widget _buildListOrForm(BuildContext context) {
+    final items = _mapList(node['children']);
+    if (items.isEmpty) return const SizedBox.shrink();
+    return GrassBagGroupedSection(
+      header: node['header'] != null ? exprContext.resolveString(node['header']) : null,
+      footer: node['footer'] != null ? exprContext.resolveString(node['footer']) : null,
+      children: [for (final item in items) _childWidget(item)],
+    );
+  }
+
+  Widget _buildDisclosure(BuildContext context, GbUiRenderBackend backend) {
+    final title = exprContext.resolveString(node['title'] ?? node['label'], fallback: '展开详情');
+    final subtitle = exprContext.resolveString(node['subtitle']);
+    final iconName = exprContext.resolveString(node['icon']);
+    final items = _mapList(node['children']);
+    final singleChild = node['child'] is Map ? Map<String, dynamic>.from(node['child'] as Map) : null;
+    final inner = singleChild != null
+        ? _childWidget(singleChild)
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < items.length; i++) ...[
+                if (i > 0) const SizedBox(height: 8),
+                _childWidget(items[i]),
+              ],
+            ],
+          );
+    return backend.buildDisclosure(
+      context,
+      title: title,
+      subtitle: subtitle.isNotEmpty ? subtitle : null,
+      icon: iconName.isNotEmpty ? GrassBagUiAdapter.resolveIcon(iconName) : null,
+      initiallyExpanded: node['expanded'] == true,
+      child: inner,
+    );
+  }
+
+  Widget _buildProgress(BuildContext context, GbUiRenderBackend backend) {
+    final style = exprContext.resolveString(node['style']).toLowerCase();
+    if (style == 'circular' || (node['value'] == null && style != 'linear')) {
+      final t = GrassBagTokens.of(context);
+      final label = exprContext.resolveString(node['label']);
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GrassBagActivityIndicator(radius: 9, color: t.primary),
+          if (label.isNotEmpty) ...[
+            const SizedBox(width: 8),
+            Text(label, style: TextStyle(fontSize: 13, color: t.text2)),
+          ],
+        ],
+      );
+    }
+    final v = exprContext.resolveDouble(node['value']);
+    final m = exprContext.resolveDouble(node['max'], fallback: 100.0);
+    return backend.buildProgress(
+      context,
+      ratio: m <= 0 ? 0.0 : (v / m).clamp(0.0, 1.0),
+      label: node['label'] != null ? exprContext.resolveString(node['label']) : null,
+      tone: _parseTone(exprContext.resolveString(node['tone'])),
+    );
+  }
+
+  Widget _buildGauge(BuildContext context, GbUiRenderBackend backend) {
+    final t = GrassBagTokens.of(context);
+    final v = exprContext.resolveDouble(node['value']);
+    final minV = exprContext.resolveDouble(node['min'], fallback: 0.0);
+    final maxV = exprContext.resolveDouble(node['max'], fallback: 100.0);
+    final tone = _parseTone(exprContext.resolveString(node['tone'], fallback: 'accent'));
+    final color = GrassBagUiAdapter.resolveColor(node['color'], t) ??
+        FlutterImpellerUiBackend.toneColor(t, tone);
+    return backend.buildGauge(
+      context,
+      value: v,
+      min: minV,
+      max: maxV,
+      label: node['label'] != null ? exprContext.resolveString(node['label']) : null,
+      currentValueLabel: node['currentValueLabel'] != null
+          ? exprContext.resolveString(node['currentValueLabel'])
+          : null,
+      minLabel: node['minLabel'] != null ? exprContext.resolveString(node['minLabel']) : null,
+      maxLabel: node['maxLabel'] != null ? exprContext.resolveString(node['maxLabel']) : null,
+      color: color,
+      size: exprContext.resolveDouble(node['size'], fallback: 82.0).clamp(52.0, 140.0),
+      linear: exprContext.resolveString(node['style']).toLowerCase() == 'linear',
+    );
+  }
+
+  Widget _buildStepper(BuildContext context, GbUiRenderBackend backend) {
+    final bindKey = node['bind']?.toString().trim() ?? '';
+    final minV = exprContext.resolveDouble(node['min'], fallback: 0);
+    final maxV = exprContext.resolveDouble(node['max'], fallback: 100);
+    final stepV = exprContext.resolveDouble(node['step'], fallback: 1);
+    final cur = bindKey.isNotEmpty
+        ? exprContext.resolveDouble(exprContext.state[bindKey], fallback: minV)
+        : exprContext.resolveDouble(node['value'], fallback: minV);
+    return backend.buildStepper(
+      context,
+      value: cur == cur.roundToDouble() ? cur.round() : cur,
+      min: minV == minV.roundToDouble() ? minV.round() : minV,
+      max: maxV == maxV.roundToDouble() ? maxV.round() : maxV,
+      step: stepV == stepV.roundToDouble() ? stepV.round() : stepV,
+      label: node['label'] != null || node['title'] != null
+          ? exprContext.resolveString(node['label'] ?? node['title'])
+          : null,
+      unit: exprContext.resolveString(node['unit']),
+      onChanged: (next) {
+        if (bindKey.isNotEmpty) onStateChange?.call(bindKey, next);
+      },
+    );
+  }
+
+  Widget _buildPicker(BuildContext context, GbUiRenderBackend backend) {
+    final bindKey = node['bind']?.toString().trim() ?? '';
+    final rawOpts = node['options'];
+    final opts = <GbPickerOption>[];
+    if (rawOpts is List) {
+      for (final o in rawOpts) {
+        if (o is Map) {
+          final val = exprContext.resolveString(o['value'] ?? o['label']);
+          final lbl = exprContext.resolveString(o['label'] ?? o['value']);
+          if (lbl.isNotEmpty) {
+            opts.add(
+              GbPickerOption(
+                value: val,
+                label: lbl,
+                subtitle: o['subtitle'] != null ? exprContext.resolveString(o['subtitle']) : null,
+                icon: o['icon'] != null
+                    ? GrassBagUiAdapter.resolveIcon(exprContext.resolveString(o['icon']))
+                    : null,
+              ),
+            );
+          }
+        } else {
+          final s = exprContext.resolveString(o);
+          if (s.isNotEmpty) opts.add(GbPickerOption(value: s, label: s));
+        }
+      }
+    }
+    if (opts.isEmpty) return const SizedBox.shrink();
+    final cur = bindKey.isNotEmpty
+        ? (exprContext.state[bindKey]?.toString() ?? opts.first.value)
+        : exprContext.resolveString(node['value'], fallback: opts.first.value);
+    return backend.buildPicker(
+      context,
+      title: node['title'] != null || node['label'] != null
+          ? exprContext.resolveString(node['title'] ?? node['label'])
+          : null,
+      options: opts,
+      selectedValue: cur,
+      style: exprContext.resolveString(node['style'] ?? node['pickerStyle'], fallback: 'menu'),
+      tier: tier,
+      onChanged: (next) {
+        if (bindKey.isNotEmpty) onStateChange?.call(bindKey, next);
+      },
+    );
+  }
+
+  Widget _buildDatePicker(BuildContext context, GbUiRenderBackend backend) {
+    final bindKey = node['bind']?.toString().trim() ?? '';
+    final rawVal = bindKey.isNotEmpty ? exprContext.state[bindKey] : exprContext.resolve(node['value']);
+    final dt = DateTime.tryParse(rawVal?.toString() ?? '') ?? DateTime.now();
+    return backend.buildDatePicker(
+      context,
+      title: node['title'] != null || node['label'] != null
+          ? exprContext.resolveString(node['title'] ?? node['label'])
+          : null,
+      value: dt,
+      mode: exprContext.resolveString(node['mode'], fallback: 'date'),
+      tier: tier,
+      onChanged: (next) {
+        if (bindKey.isNotEmpty) onStateChange?.call(bindKey, next.toIso8601String());
+      },
+    );
+  }
+
+  Widget _buildColorPicker(BuildContext context, GbUiRenderBackend backend) {
+    final bindKey = node['bind']?.toString().trim() ?? '';
+    final cur = bindKey.isNotEmpty
+        ? (exprContext.state[bindKey]?.toString() ?? '#14B8A6')
+        : exprContext.resolveString(node['value'], fallback: '#14B8A6');
+    return backend.buildColorPicker(
+      context,
+      title: node['title'] != null || node['label'] != null
+          ? exprContext.resolveString(node['title'] ?? node['label'])
+          : null,
+      hexColor: cur,
+      onChanged: (hex) {
+        if (bindKey.isNotEmpty) onStateChange?.call(bindKey, hex);
+      },
+    );
+  }
+
+  Widget _buildSearchBar(BuildContext context, GbUiRenderBackend backend) {
+    final bindKey = node['bind']?.toString().trim() ?? '';
+    final cur = bindKey.isNotEmpty
+        ? (exprContext.state[bindKey]?.toString() ?? '')
+        : exprContext.resolveString(node['value']);
+    return backend.buildSearchBar(
+      context,
+      value: cur,
+      placeholder: exprContext.resolveString(node['placeholder'], fallback: '搜索…'),
+      onChanged: (v) {
+        if (bindKey.isNotEmpty) onStateChange?.call(bindKey, v);
+      },
+    );
+  }
+
+  Widget _buildSparkline(BuildContext context, GbUiRenderBackend backend) {
+    final t = GrassBagTokens.of(context);
+    final raw = exprContext.resolve(node['values'] ?? node['data']);
+    final vals = <double>[
+      if (raw is List)
+        for (final item in raw) exprContext.resolveDouble(item),
+    ];
+    return backend.buildSparkline(
+      context,
+      values: vals,
+      color: GrassBagUiAdapter.resolveColor(node['color'], t),
+      height: exprContext.resolveDouble(node['height'], fallback: 48.0).clamp(24.0, 140.0),
+      filled: node['filled'] != false,
+    );
+  }
+
+  Widget _buildRichChart(BuildContext context, GbUiRenderBackend backend) {
+    final t = GrassBagTokens.of(context);
+    final rawData = exprContext.resolve(node['data'] ?? node['series'] ?? node['points']);
+    final data = <GbChartDatum>[];
+    if (rawData is List) {
+      for (var i = 0; i < rawData.length; i++) {
+        final item = rawData[i];
+        if (item is Map) {
+          data.add(
+            GbChartDatum(
+              label: exprContext.resolveString(item['label'] ?? item['x'] ?? '${i + 1}'),
+              value: exprContext.resolveDouble(item['value'] ?? item['y']),
+              color: GrassBagUiAdapter.resolveColor(item['color'], t),
+            ),
+          );
+        } else if (item is num) {
+          data.add(GbChartDatum(label: '${i + 1}', value: item.toDouble()));
+        }
+      }
+    }
+    if (data.isEmpty) {
+      return SduiNodeRenderer(
+        node: _resolveLegacySduiNode(node),
+        tier: tier,
+        onAction: (actionId, payload) => onAction(
+          GbUiAction(type: 'sdui_action', target: actionId, payload: payload),
+        ),
+        onCopied: onCopied,
+        depth: depth,
+      );
+    }
+    return backend.buildChart(
+      context,
+      data: data,
+      kind: exprContext.resolveString(node['kind'] ?? node['chartType'], fallback: 'bar'),
+      title: node['title'] != null ? exprContext.resolveString(node['title']) : null,
+      height: exprContext.resolveDouble(node['height'], fallback: 170.0).clamp(110.0, 340.0),
+      accent: GrassBagUiAdapter.resolveColor(node['color'], t),
+    );
+  }
+
+  Widget _buildTimeline(BuildContext context, GbUiRenderBackend backend) {
+    final t = GrassBagTokens.of(context);
+    final raw = exprContext.resolve(node['items'] ?? node['entries']);
+    final entries = <GbTimelineEntry>[];
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is Map) {
+          entries.add(
+            GbTimelineEntry(
+              title: exprContext.resolveString(item['title']),
+              subtitle: item['subtitle'] != null ? exprContext.resolveString(item['subtitle']) : null,
+              timestamp: item['timestamp'] != null || item['time'] != null
+                  ? exprContext.resolveString(item['timestamp'] ?? item['time'])
+                  : null,
+              color: GrassBagUiAdapter.resolveColor(item['color'], t),
+              completed: exprContext.resolveBool(item['completed'] ?? item['done']),
+            ),
+          );
+        }
+      }
+    }
+    return backend.buildTimeline(context, entries: entries);
+  }
+
+  Widget _buildAvatar(BuildContext context, GbUiRenderBackend backend) {
+    final t = GrassBagTokens.of(context);
+    return backend.buildAvatar(
+      context,
+      label: exprContext.resolveString(node['label'] ?? node['name'], fallback: 'GB'),
+      imageUrl: node['url'] != null || node['imageUrl'] != null
+          ? exprContext.resolveString(node['url'] ?? node['imageUrl'])
+          : null,
+      size: exprContext.resolveDouble(node['size'], fallback: 40.0).clamp(24.0, 96.0),
+      color: GrassBagUiAdapter.resolveColor(node['color'], t),
+      online: exprContext.resolveBool(node['online']),
+    );
+  }
+
+  Widget _buildShape(BuildContext context, GbUiRenderBackend backend) {
+    final t = GrassBagTokens.of(context);
+    return backend.buildShape(
+      context,
+      kind: exprContext.resolveString(node['shape'] ?? node['kind'], fallback: 'rounded_rectangle'),
+      width: node['width'] != null ? exprContext.resolveDouble(node['width']) : null,
+      height: node['height'] != null ? exprContext.resolveDouble(node['height']) : null,
+      cornerRadius: exprContext.resolveDouble(node['cornerRadius'], fallback: 12.0),
+      fillColor: GrassBagUiAdapter.resolveColor(node['fill'] ?? node['color'], t),
+      strokeColor: GrassBagUiAdapter.resolveColor(node['stroke'], t),
+      strokeWidth: exprContext.resolveDouble(node['strokeWidth'], fallback: 0.0),
+      child: node['child'] is Map
+          ? _childWidget(Map<String, dynamic>.from(node['child'] as Map))
+          : null,
+    );
+  }
+
+  Widget _buildImage(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final sysName = exprContext.resolveString(node['systemName'] ?? node['icon']);
+    if (sysName.isNotEmpty) {
+      final sz = exprContext.resolveDouble(node['size'] ?? node['width'], fallback: 22.0);
+      final color = GrassBagUiAdapter.resolveColor(node['color'] ?? node['foregroundStyle'], t) ?? t.primary;
+      return Icon(GrassBagUiAdapter.resolveIcon(sysName), size: sz, color: color);
+    }
+    final url = exprContext.resolveString(node['url'] ?? node['src']);
+    final w = node['width'] != null ? exprContext.resolveDouble(node['width']) : null;
+    final h = node['height'] != null ? exprContext.resolveDouble(node['height']) : 160.0;
+    final radius = exprContext.resolveDouble(node['cornerRadius'], fallback: 14.0);
+    if (url.startsWith('http://') || url.startsWith('https://')) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: Image.network(
+          url,
+          width: w,
+          height: h,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => Container(
+            width: w,
+            height: h,
+            color: t.fill2,
+            alignment: Alignment.center,
+            child: Icon(CupertinoIcons.photo, color: t.text3),
+          ),
+        ),
+      );
+    }
+    return const SizedBox.shrink();
+  }
+
+  Widget _buildIcon(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final name = exprContext.resolveString(node['name'] ?? node['systemName'] ?? node['icon']);
+    final color = GrassBagUiAdapter.resolveColor(node['color'], t) ?? t.primary;
+    final size = exprContext.resolveDouble(node['size'], fallback: 22.0);
+    if (node['squircle'] == true) {
+      return GrassBagSquircleIcon(
+        icon: GrassBagUiAdapter.resolveIcon(name),
+        color: color,
+        size: size.clamp(28.0, 64.0),
+        iconSize: (size * 0.48).clamp(13.0, 28.0),
+        filled: node['filled'] == true,
+      );
+    }
+    return Icon(GrassBagUiAdapter.resolveIcon(name), size: size, color: color);
+  }
+
+  Widget _buildLabel(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final title = exprContext.resolveString(node['title'] ?? node['text']);
+    final iconName = exprContext.resolveString(node['systemImage'] ?? node['icon']);
+    final color = GrassBagUiAdapter.resolveColor(node['color'] ?? node['foregroundStyle'], t) ?? t.text;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (iconName.isNotEmpty) ...[
+          Icon(GrassBagUiAdapter.resolveIcon(iconName), size: 16, color: color),
+          const SizedBox(width: 6),
+        ],
+        Flexible(
+          child: Text(
+            title,
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: color),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildLink(BuildContext context, GbUiRenderBackend backend) {
+    final label = exprContext.resolveString(node['title'] ?? node['label'] ?? node['url']);
+    final url = exprContext.resolveString(node['url'] ?? node['destination']);
+    return backend.buildButton(
+      context,
+      label: label,
+      icon: CupertinoIcons.arrow_up_right_square,
+      variant: GbButtonVariant.ghost,
+      height: 36,
+      tier: tier,
+      onTap: url.isNotEmpty
+          ? () => unawaited(
+                _dispatchResolvedAction(
+                  context,
+                  GbUiAction(type: 'open_url', value: url),
+                ),
+              )
+          : null,
     );
   }
 }

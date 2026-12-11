@@ -437,6 +437,11 @@ export class SessionNormalizer {
     if (!ctx) {
       ctx = { lastToolName: '', malformedBlocks: [] };
       this.sessionFailureContexts.set(sessionId, ctx);
+      while (this.sessionFailureContexts.size > 64) {
+        const oldestKey = this.sessionFailureContexts.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.sessionFailureContexts.delete(oldestKey);
+      }
     }
     return ctx;
   }
@@ -1136,7 +1141,13 @@ export class SessionNormalizer {
         phase: 'thinking',
         target: undefined,
       };
+      this.turnStats.delete(sessionId);
       this.turnStats.set(sessionId, stat);
+      while (this.turnStats.size > 64) {
+        const oldestKey = this.turnStats.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.turnStats.delete(oldestKey);
+      }
     } else if (ctype === 'step/start') {
       stat.activeDecodeMs = 0;
       stat.lastDecodeAt = 0;

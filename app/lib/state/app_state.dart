@@ -1306,12 +1306,14 @@ class GrassBagAppState {
     this.codeBlockWrap = false,
     this.hapticsEnabled = true,
     this.thermalGlassThrottled = false,
+    this.thermalReliefLevel = 0,
     this.activeTtsTurnId,
     this.isTtsSpeaking = false,
     this.recentModelKeys = const [],
     this.useSystemProxy = false,
     this.onboardingCompleted = true,
     this.nativeRuntimeStatus = const NativeRuntimeStatus(),
+    this.macDshCatalog = const <String, dynamic>{},
     this.nativePermissions = const NativePermissionsStatus(),
     this.adbPrivilege = const NativeAdbPrivilegeStatus(),
     this.runtimeProgressPct = 0,
@@ -1504,6 +1506,13 @@ class GrassBagAppState {
   final bool codeBlockWrap;
   final bool hapticsEnabled;
   final bool thermalGlassThrottled;
+  final int thermalReliefLevel;
+
+  /// Effective two-tier thermal relief level (`0` normal, `1` frosted/60Hz, `2` solid/low-Hz).
+  int get effectiveThermalReliefLevel {
+    if (thermalReliefLevel > 0) return thermalReliefLevel.clamp(0, 2);
+    return thermalGlassThrottled ? 1 : 0;
+  }
   final String? activeTtsTurnId;
   final bool isTtsSpeaking;
   final List<String> recentModelKeys;
@@ -1537,6 +1546,7 @@ class GrassBagAppState {
   }
   final bool onboardingCompleted;
   final NativeRuntimeStatus nativeRuntimeStatus;
+  final Map<String, dynamic> macDshCatalog;
   final NativePermissionsStatus nativePermissions;
   final NativeAdbPrivilegeStatus adbPrivilege;
   final int runtimeProgressPct;
@@ -2287,6 +2297,7 @@ class GrassBagAppState {
     bool? codeBlockWrap,
     bool? hapticsEnabled,
     bool? thermalGlassThrottled,
+    int? thermalReliefLevel,
     String? activeTtsTurnId,
     bool clearActiveTtsTurnId = false,
     bool? isTtsSpeaking,
@@ -2294,6 +2305,7 @@ class GrassBagAppState {
     bool? useSystemProxy,
     bool? onboardingCompleted,
     NativeRuntimeStatus? nativeRuntimeStatus,
+    Map<String, dynamic>? macDshCatalog,
     NativePermissionsStatus? nativePermissions,
     NativeAdbPrivilegeStatus? adbPrivilege,
     int? runtimeProgressPct,
@@ -2525,13 +2537,21 @@ class GrassBagAppState {
           : (enterToSendOverride ?? this.enterToSendOverride),
       codeBlockWrap: codeBlockWrap ?? this.codeBlockWrap,
       hapticsEnabled: hapticsEnabled ?? this.hapticsEnabled,
-      thermalGlassThrottled: thermalGlassThrottled ?? this.thermalGlassThrottled,
+      thermalGlassThrottled: thermalGlassThrottled ??
+          (thermalReliefLevel != null ? thermalReliefLevel >= 1 : this.thermalGlassThrottled),
+      thermalReliefLevel: thermalReliefLevel ??
+          (thermalGlassThrottled != null
+              ? (thermalGlassThrottled
+                  ? (this.thermalReliefLevel >= 1 ? this.thermalReliefLevel : 1)
+                  : 0)
+              : this.thermalReliefLevel),
       activeTtsTurnId: clearActiveTtsTurnId ? null : (activeTtsTurnId ?? this.activeTtsTurnId),
       isTtsSpeaking: isTtsSpeaking ?? this.isTtsSpeaking,
       recentModelKeys: recentModelKeys ?? this.recentModelKeys,
       useSystemProxy: useSystemProxy ?? this.useSystemProxy,
       onboardingCompleted: onboardingCompleted ?? this.onboardingCompleted,
       nativeRuntimeStatus: nativeRuntimeStatus ?? this.nativeRuntimeStatus,
+      macDshCatalog: macDshCatalog ?? this.macDshCatalog,
       nativePermissions: nativePermissions ?? this.nativePermissions,
       adbPrivilege: adbPrivilege ?? this.adbPrivilege,
       runtimeProgressPct: runtimeProgressPct ?? this.runtimeProgressPct,
@@ -2722,6 +2742,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _attachmentDownloadCacheBytes = 0;
   static const int _maxAttachmentCacheBytes = 24 * 1024 * 1024;
   final Map<String, Future<void>> _inFlightBundleSyncs = {};
+  final Set<String> _skillsSyncedSessionIds = <String>{};
   final Map<String, Map<String, dynamic>> _offlineHistoryByHost = {};
   final Map<String, Map<String, dynamic>> _startupSnapshotByHost = {};
   final List<Map<String, dynamic>> _pendingOutbox = [];
@@ -5804,7 +5825,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
           if (addedLines.isNotEmpty) {
             _pendingEngineLogs.addAll(addedLines);
-            _engineLogFlushTimer ??= Timer(const Duration(milliseconds: 200), () {
+            _engineLogFlushTimer ??= Timer(const Duration(milliseconds: 650), () {
               _engineLogFlushTimer = null;
               if (!mounted || !state.activeHost.isLocal || _pendingEngineLogs.isEmpty) {
                 _pendingEngineLogs.clear();
@@ -5870,6 +5891,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               unawaited(_tryConnectLiveHost(state.activeHost, gen: gen, restoreLastSession: false));
             }
           }
+        } else if (evt.type == 'runtime.state' && native.isMacOsNative) {
+          final parsed = NativeRuntimeStatus.fromMap(evt.data);
+          state = state.copyWith(
+            nativeStatusHydrated: true,
+            nativeRuntimeStatus: parsed,
+          );
         } else if (evt.type == 'engine_web_url') {
           final webUrl = evt.data['dshWebUrl']?.toString() ?? '';
           if (webUrl.isNotEmpty && webUrl != state.nativeRuntimeStatus.dshWebUrl) {
@@ -6041,11 +6068,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             state = state.copyWith(isDragOverActive: active);
           }
         } else if (evt.type == 'device.power_thermal') {
-          final throttled = evt.data['shouldThrottleGlass'] == true;
-          GrassBagGlassConfig.thermalReliefActive = throttled;
-          if (throttled != state.thermalGlassThrottled) {
-            state = state.copyWith(thermalGlassThrottled: throttled);
-          }
+          final rawLevel = (evt.data['thermalReliefLevel'] as num?)?.toInt();
+          final thermal = (evt.data['thermalStatus'] as num?)?.toInt() ?? 0;
+          final powerSave = evt.data['powerSaveMode'] == true;
+          final throttledFlag = evt.data['shouldThrottleGlass'] == true;
+          final level = (rawLevel ??
+                  (thermal >= 2
+                      ? 2
+                      : ((powerSave || thermal >= 1 || throttledFlag) ? 1 : 0)))
+              .clamp(0, 2);
+          _applyThermalReliefLevel(level);
+        } else if (evt.type == 'device.memory_pressure') {
+          final severe = evt.data['severe'] == true;
+          handleMemoryPressure(severe: severe);
         } else if (evt.type == 'pairing.deeplink') {
           final uri = evt.data['uri']?.toString().trim() ?? '';
           if (uri.isNotEmpty) {
@@ -6177,11 +6212,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
         final thermal = await native.getPowerThermalStatus();
         if (mounted) {
-          final throttled = thermal.shouldThrottleGlass;
-          GrassBagGlassConfig.thermalReliefActive = throttled;
-          if (throttled != state.thermalGlassThrottled) {
-            state = state.copyWith(thermalGlassThrottled: throttled);
-          }
+          _applyThermalReliefLevel(thermal.thermalReliefLevel);
         }
         final launchPairLink = await native.takePendingPairLink();
         if (launchPairLink != null && launchPairLink.isNotEmpty && mounted) {
@@ -7672,8 +7703,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> stopLocalEngine() async {
     final native = GrassBagNativeBridge.instance;
-    if (!native.isAndroidNative) {
-      showToast('仅 Android 本机内置引擎支持直接启停', tone: ToastTone.info);
+    if (!native.supportsManagedLocalEngine) {
+      showToast('当前平台不支持直接启停本机内置引擎', tone: ToastTone.info);
       return;
     }
     _userStoppedLocalEngine = true;
@@ -7691,6 +7722,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
     await native.stopLocalEngine();
+    if (native.isMacOsNative) {
+      await refreshMacDshCatalog();
+      if (!mounted) return;
+      state = state.copyWith(
+        hosts: [
+          for (final h in state.hosts)
+            h.isLocal
+                ? h.copyWith(
+                    online: false,
+                    bridged: false,
+                    clearLastError: true,
+                  )
+                : h,
+        ],
+      );
+      showToast('本机 DSH 核心已停止', tone: ToastTone.info);
+      return;
+    }
     await refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
     if (!mounted) return;
     showToast('本机 DSH 引擎已停止', tone: ToastTone.info);
@@ -9592,7 +9641,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (syncedPerm != null && syncedPerm.isNotEmpty) {
         _syncNativeChatPermissionPreset(syncedPerm);
       }
-      unawaited(_syncSessionSkillsAndFeedback(client, sessionId));
+      final shouldSyncSkillsAndFeedback =
+          (!lightPostTurnSync && includeWorkbench) ||
+              !_skillsSyncedSessionIds.contains(sessionId);
+      if (shouldSyncSkillsAndFeedback) {
+        if (_skillsSyncedSessionIds.length >= 48) {
+          _skillsSyncedSessionIds.remove(_skillsSyncedSessionIds.first);
+        }
+        _skillsSyncedSessionIds.add(sessionId);
+        unawaited(_syncSessionSkillsAndFeedback(client, sessionId));
+      }
     } catch (e) {
       if (_isStillLive(client) && state.activeSessionId == sessionId) {
         state = state.copyWith(
@@ -15927,6 +15985,63 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> restartLocalEngine() async {
     final native = GrassBagNativeBridge.instance;
+    if (native.isMacOsNative) {
+      if (_restartingLocalEngine) {
+        showToast('本机 DSH 核心正在启动或重启中，请稍候…', tone: ToastTone.info);
+        return;
+      }
+      _restartingLocalEngine = true;
+      _userStoppedLocalEngine = false;
+      showToast('正在重启本机 DSH 核心…', tone: ToastTone.info);
+      try {
+        final isLocalActive = state.activeHost.isLocal;
+        final gen = isLocalActive ? ++_hostConnectGen : null;
+        if (isLocalActive) {
+          _detachLiveClientsSync();
+          if (mounted) {
+            state = state.copyWith(
+              connectionPhase: ConnectionPhase.connecting,
+              loadingSessions: true,
+              isStreaming: false,
+              isStopping: false,
+              sendStage: SendStage.idle,
+              streamStalled: false,
+            );
+          }
+        }
+        final res = await native.restartLocalEngine();
+        final logs = await native.getEngineLogs();
+        await refreshMacDshCatalog();
+        if (!mounted) return;
+        if (logs.isNotEmpty) {
+          state = state.copyWith(engineLogs: logs);
+        }
+        if (res['ok'] == true) {
+          await _probeAndConnectLocalMacDsh(gen: gen, silent: true);
+          if (mounted) {
+            final coreLabel = res['activeCore']?.toString() == 'cli'
+                ? 'DSH 命令行核心'
+                : 'DSH Desktop 核心';
+            showToast('本机 $coreLabel 已启动并直连', tone: ToastTone.ok);
+          }
+        } else {
+          final err = res['error']?.toString().trim() ?? '启动本机 DSH 核心失败';
+          state = state.copyWith(
+            connectionPhase: isLocalActive ? ConnectionPhase.error : state.connectionPhase,
+            loadingSessions: false,
+            hydratingDomains: false,
+            hosts: [
+              for (final h in state.hosts)
+                h.isLocal ? h.copyWith(online: false, lastError: err) : h,
+            ],
+          );
+          showToast(err, tone: ToastTone.warn);
+        }
+      } finally {
+        _restartingLocalEngine = false;
+      }
+      return;
+    }
     if (native.isAndroidNative) {
       if (_restartingLocalEngine) {
         showToast('本机引擎正在重启中，请稍候…', tone: ToastTone.info);
@@ -15975,18 +16090,78 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     await switchHost(state.activeHostId, awaitConnect: true);
   }
 
+  void _applyThermalReliefLevel(int rawLevel) {
+    final level = rawLevel.clamp(0, 2);
+    final throttled = level >= 1;
+    GrassBagGlassConfig.thermalReliefLevel = level;
+    if (level != state.thermalReliefLevel || throttled != state.thermalGlassThrottled) {
+      state = state.copyWith(
+        thermalReliefLevel: level,
+        thermalGlassThrottled: throttled,
+      );
+    }
+  }
+
+  /// Releases non-essential decoded image, Markdown/code/LaTeX, tool-detail, and dormant
+  /// session caches in response to Android `onTrimMemory` / `onLowMemory` or Flutter
+  /// `WidgetsBindingObserver.didHaveMemoryPressure()`.
+  void handleMemoryPressure({bool severe = false}) {
+    final activeSid = state.activeSessionId;
+    final activeHostScopePrefix = '${state.activeHostId}::';
+    _attachmentDownloadCache.clear();
+    _attachmentDownloadCacheBytes = 0;
+    _toolDetailCache.clear();
+    _skillsSyncedSessionIds.removeWhere((sid) => sid != activeSid);
+    _sessionTurnsMemory.removeWhere((sid, _) => sid != activeSid);
+    _sessionPaginationMemory.removeWhere((sid, _) => sid != activeSid);
+    _sessionUiStateMemory.removeWhere(
+      (k, _) => activeSid == null || k != '$activeHostScopePrefix$activeSid',
+    );
+    clearTurnProcessCaches(includeMarkdownCaches: true);
+    try {
+      final imgCache = PaintingBinding.instance.imageCache;
+      imgCache.clear();
+      if (severe) {
+        imgCache.clearLiveImages();
+      }
+    } catch (_) {}
+
+    if (!mounted) return;
+    // Under severe OS memory pressure while idle, trim very long in-memory histories back to
+    // the newest 40 turns while preserving `hasMoreTurns = true` + cursor so scrolling up
+    // re-fetches older turns transparently on demand without risking OOM / LMKD freezes.
+    const maxIdleTurnsUnderPressure = 40;
+    if (severe &&
+        !state.isStreaming &&
+        activeSid != null &&
+        !isEphemeralSessionId(activeSid) &&
+        state.turns.length > maxIdleTurnsUnderPressure) {
+      final kept = state.turns.sublist(state.turns.length - maxIdleTurnsUnderPressure);
+      final oldestSeq = kept.first.seqStart;
+      final nextCursor = oldestSeq > 0 ? oldestSeq.toString() : state.turnsNextCursor;
+      _turnReducer.replaceAll(kept);
+      _cacheSessionTurns(activeSid, kept);
+      _sessionPaginationMemory[activeSid] = (hasMore: true, nextCursor: nextCursor);
+      state = state.copyWith(
+        turns: kept,
+        hasMoreTurns: true,
+        turnsNextCursor: nextCursor,
+        sessionRenderGen: state.sessionRenderGen + 1,
+      );
+    }
+  }
+
   Future<void> cleanLocalCache() async {
+    handleMemoryPressure(severe: false);
     final native = GrassBagNativeBridge.instance;
     if (native.isAndroidNative) {
       final res = await native.cleanRuntimeCache();
       await refreshNativeStatus();
       final kb = (res['freedKb'] as num?)?.toInt() ?? 0;
-      showToast('已清理容器临时缓存，释放 ${kb >= 1024 ? '${(kb / 1024).toStringAsFixed(1)} MB' : '$kb KB'}');
+      showToast('已清理容器与渲染缓存，释放 ${kb >= 1024 ? '${(kb / 1024).toStringAsFixed(1)} MB' : '$kb KB'}');
       return;
     }
-    final activeSid = state.activeSessionId;
-    _sessionTurnsMemory.removeWhere((sid, _) => sid != activeSid);
-    showToast('已清理客户端内存会话缓存');
+    showToast('已清理客户端内存与渲染缓存');
   }
 
   Future<void> rebuildLocalContainer() async {
@@ -16101,6 +16276,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     if (target.isLocal && GrassBagNativeBridge.instance.isMacOsNative) {
+      _userStoppedLocalEngine = false;
       await _probeAndConnectLocalMacDsh(
         gen: isActive ? ++_hostConnectGen : null,
         silent: false,
@@ -20273,31 +20449,242 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
   }
 
+  Future<void> refreshMacDshCatalog() async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isMacOsNative) return;
+    _attachAndroidNativeEventStream();
+    final results = await Future.wait<Object?>([
+      native.getMacDshEngineCatalog(),
+      native.getRuntimeStatus(),
+      native.getEngineLogs(),
+    ]);
+    if (!mounted) return;
+    final catalog = results[0] as Map<String, dynamic>?;
+    final rt = results[1] as NativeRuntimeStatus?;
+    final logs = (results[2] as List<String>?) ?? const <String>[];
+    state = state.copyWith(
+      macDshCatalog: catalog ?? state.macDshCatalog,
+      nativeRuntimeStatus: rt ?? state.nativeRuntimeStatus,
+      nativeStatusHydrated: rt != null ? true : state.nativeStatusHydrated,
+      engineLogs: logs.isNotEmpty ? logs : state.engineLogs,
+    );
+  }
+
+  Future<void> startLocalMacDshEngine() async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isMacOsNative) return;
+    _userStoppedLocalEngine = false;
+    final isLocalActive = state.activeHost.isLocal;
+    final gen = isLocalActive ? ++_hostConnectGen : null;
+    await _probeAndConnectLocalMacDsh(gen: gen, silent: false);
+  }
+
+  Future<void> setMacDshEngineMode(String mode) async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isMacOsNative) return;
+    final normalized = mode.trim().toLowerCase();
+    _userStoppedLocalEngine = false;
+    final isLocalActive = state.activeHost.isLocal;
+    final gen = isLocalActive ? ++_hostConnectGen : null;
+    if (isLocalActive) {
+      _detachLiveClientsSync();
+      state = state.copyWith(
+        connectionPhase: ConnectionPhase.connecting,
+        loadingSessions: true,
+      );
+    }
+    final modeLabel = switch (normalized) {
+      'desktop' => 'DSH Desktop 核心',
+      'cli' => 'DSH 命令行核心',
+      'external' => '外部运行实例',
+      _ => '自动选择模式',
+    };
+    showToast('正在切换到 $modeLabel…', tone: ToastTone.info);
+    await native.setExecutorMode(normalized);
+    await refreshMacDshCatalog();
+    if (!mounted) return;
+    await _probeAndConnectLocalMacDsh(gen: gen, silent: false);
+  }
+
+  Future<void> installMacDshCliCore() async {
+    final native = GrassBagNativeBridge.instance;
+    if (!native.isMacOsNative) return;
+    showToast('正在安装 @deepseek-ai/dsh 命令行核心（首次约需 20–60 秒）…', tone: ToastTone.info);
+    final res = await native.installMacDshCliCore();
+    await refreshMacDshCatalog();
+    if (!mounted) return;
+    if (res['ok'] == true) {
+      final ver = res['version']?.toString().trim() ?? '';
+      showToast(
+        ver.isNotEmpty ? 'DSH 命令行核心 v$ver 安装完成，正在启动连接…' : 'DSH 命令行核心安装完成，正在启动连接…',
+        tone: ToastTone.ok,
+      );
+      _userStoppedLocalEngine = false;
+      final isLocalActive = state.activeHost.isLocal;
+      await _probeAndConnectLocalMacDsh(
+        gen: isLocalActive ? ++_hostConnectGen : null,
+        silent: false,
+      );
+    } else {
+      final err = res['error']?.toString().trim() ?? '安装失败，请检查网络或 npm 环境';
+      showToast('安装 DSH CLI 失败：$err', tone: ToastTone.error);
+    }
+  }
+
   Future<void> _probeAndConnectLocalMacDsh({int? gen, bool silent = false}) async {
     final native = GrassBagNativeBridge.instance;
     if (!native.isMacOsNative) return;
+    _attachAndroidNativeEventStream();
     final discovered = await native.discoverLocalMacDsh();
     if (!mounted || (gen != null && gen != _hostConnectGen)) return;
+
+    final rawCatalog = discovered?['catalog'];
+    final catalog = rawCatalog is Map
+        ? rawCatalog.map((k, v) => MapEntry(k.toString(), v))
+        : state.macDshCatalog;
+    final configuredMode = (discovered?['configuredMode']?.toString().trim().isNotEmpty == true)
+        ? discovered!['configuredMode'].toString().trim().toLowerCase()
+        : (catalog['configuredMode']?.toString().trim().toLowerCase() ?? 'auto');
+    final anyHealthyCore = catalog['anyHealthy'] == true;
     final hostEnv = discovered?['hostEnv']?.toString().trim() ?? '';
     final cleanDiscoveredDshVer =
         ManagedHost.sanitizeDshVersion(discovered?['dshVersion']?.toString()) ??
             ManagedHost.sanitizeDshVersion(discovered?['dshAppVersion']?.toString());
     final tokenFilePresent = discovered?['tokenFilePresent'] == true;
 
-    if (discovered != null && discovered['found'] == true) {
+    if (catalog.isNotEmpty) {
+      state = state.copyWith(macDshCatalog: catalog);
+    }
+
+    final found = discovered != null && discovered['found'] == true;
+    final managedByGrassBag = discovered?['managedByGrassBag'] == true;
+    final discoveredTokenRaw = discovered?['token']?.toString().trim();
+    final discoveredCookieRaw = discovered?['cookie']?.toString().trim();
+    final tokenValid = discovered?['tokenValid'] == true &&
+        discoveredTokenRaw != null &&
+        discoveredTokenRaw.isNotEmpty;
+    final cookieValid = discovered?['cookieValid'] == true &&
+        discoveredCookieRaw != null &&
+        discoveredCookieRaw.isNotEmpty;
+    final requiresAuth = discovered?['requiresAuth'] == true;
+    final externalAuthorized =
+        found && !managedByGrassBag && (tokenValid || cookieValid || !requiresAuth);
+
+    // ZERO-CONFIG AUTO-BOOT:
+    // Whenever GrassBag is configured to manage the local Mac DSH core (`auto` / `desktop` / `cli`)
+    // and the user did NOT explicitly click "停止", launch GrassBag's own headless DSH core
+    // directly instead of asking the user to manually start DSH Desktop, run `dsh web`, or sync tokens!
+    final shouldBootManagedCore = configuredMode != 'external' &&
+        !managedByGrassBag &&
+        !_userStoppedLocalEngine &&
+        anyHealthyCore &&
+        !(configuredMode == 'auto' && externalAuthorized);
+
+    if (shouldBootManagedCore) {
+      if (state.activeHost.isLocal) {
+        state = state.copyWith(
+          connectionPhase: ConnectionPhase.connecting,
+          loadingSessions: state.sessions.isEmpty,
+          nativeRuntimeStatus: state.nativeRuntimeStatus.copyWith(
+            initialized: true,
+            engineState: 'starting',
+            engineRunning: false,
+            clearEngineError: true,
+          ),
+          hosts: [
+            for (final h in state.hosts)
+              h.isLocal
+                  ? h.copyWith(
+                      containerVersion: hostEnv.isNotEmpty ? hostEnv : h.containerVersion,
+                      containerLatest: hostEnv.isNotEmpty ? hostEnv : h.containerLatest,
+                      dshVersion: cleanDiscoveredDshVer ?? h.dshVersion,
+                      clearLastError: true,
+                    )
+                  : h,
+          ],
+        );
+      }
+
+      final started = await native.startLocalEngine();
+      if (!mounted || (gen != null && gen != _hostConnectGen)) return;
+      await refreshMacDshCatalog();
+      if (!mounted || (gen != null && gen != _hostConnectGen)) return;
+
+      if (started['ok'] == true) {
+        final addr = started['address']?.toString().trim() ?? '';
+        final tok = started['token']?.toString().trim() ?? '';
+        final coreKind = started['activeCore']?.toString() ?? 'desktop';
+        final ver = ManagedHost.sanitizeDshVersion(started['dshVersion']?.toString()) ??
+            cleanDiscoveredDshVer ??
+            '检测中';
+        final bridgeVer = started['bridgeVersion']?.toString().trim() ?? '0.2.2';
+        final coreTitle = coreKind == 'cli' ? '本机 DSH 命令行核心' : '本机 DSH Desktop 核心';
+        final prevLocal = state.localHost;
+        final resolvedContainerEnv =
+            hostEnv.isNotEmpty ? hostEnv : prevLocal.containerVersion;
+        final updatedLocal = prevLocal.copyWith(
+          name: coreTitle,
+          address: addr,
+          bridged: true,
+          bridgeMode: 'managed',
+          helperVersion: bridgeVer,
+          token: tok.isNotEmpty ? tok : prevLocal.token,
+          dshVersion: ver,
+          dshLatest: ManagedHost.sanitizeDshVersion(prevLocal.dshLatest) ?? ver,
+          containerVersion: resolvedContainerEnv,
+          containerLatest: resolvedContainerEnv,
+          clearLastError: true,
+        );
+        state = state.copyWith(
+          hosts: [for (final h in state.hosts) h.isLocal ? updatedLocal : h],
+          connectionPhase: state.activeHost.isLocal
+              ? ConnectionPhase.connecting
+              : state.connectionPhase,
+          loadingSessions: state.activeHost.isLocal ? state.sessions.isEmpty : state.loadingSessions,
+        );
+        _persistHosts();
+        if (state.activeHost.isLocal) {
+          await _tryConnectLiveHost(updatedLocal, gen: gen);
+        } else if (!silent) {
+          showToast('本机 $coreTitle 已就绪', tone: ToastTone.ok);
+        }
+        return;
+      }
+
+      // Managed core failed to boot — surface exact error clearly (unless we have an external fallback).
+      final errMsg = started['error']?.toString().trim() ?? '启动本机 DSH 核心失败';
+      if (state.activeHost.isLocal) {
+        state = state.copyWith(
+          connectionPhase: ConnectionPhase.error,
+          loadingSessions: false,
+          hydratingDomains: false,
+          hosts: [
+            for (final h in state.hosts)
+              h.isLocal
+                  ? h.copyWith(
+                      online: false,
+                      bridged: false,
+                      containerVersion: hostEnv.isNotEmpty ? hostEnv : h.containerVersion,
+                      containerLatest: hostEnv.isNotEmpty ? hostEnv : h.containerLatest,
+                      dshVersion: cleanDiscoveredDshVer ?? h.dshVersion,
+                      lastError: errMsg,
+                      lastErrorCode: 'engine_error',
+                    )
+                  : h,
+          ],
+        );
+      }
+      if (!silent) {
+        showToast(errMsg, tone: ToastTone.warn);
+      }
+      return;
+    }
+
+    if (found) {
       final addr = discovered['address']?.toString().trim() ?? 'http://127.0.0.1:3081';
       final hasGbridge = discovered['hasGbridge'] == true;
       final surface = discovered['surface']?.toString() ?? '';
       final discoveredName = discovered['name']?.toString().trim() ?? '';
-      final discoveredTokenRaw = discovered['token']?.toString().trim();
-      final discoveredCookieRaw = discovered['cookie']?.toString().trim();
-      final tokenValid = discovered['tokenValid'] == true &&
-          discoveredTokenRaw != null &&
-          discoveredTokenRaw.isNotEmpty;
-      final cookieValid = discovered['cookieValid'] == true &&
-          discoveredCookieRaw != null &&
-          discoveredCookieRaw.isNotEmpty;
-      final requiresAuth = discovered['requiresAuth'] == true;
       final bridgeVer = discovered['bridgeVersion']?.toString().trim() ?? '';
 
       final prevLocal = state.localHost;
@@ -20323,7 +20710,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         name: discoveredName.isNotEmpty ? discoveredName : '本机 DSH Desktop',
         address: addr,
         bridged: hasGbridge,
-        bridgeMode: surface == 'lan-bridge' ? 'lan' : null,
+        bridgeMode: managedByGrassBag ? 'managed' : (surface == 'lan-bridge' ? 'lan' : null),
         helperVersion: bridgeVer.isNotEmpty ? bridgeVer : prevLocal.helperVersion,
         token: effectiveToken,
         sessionCookie: effectiveCookie,
@@ -20331,12 +20718,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         dshLatest: ManagedHost.sanitizeDshVersion(prevLocal.dshLatest) ?? resolvedDshVer,
         containerVersion: resolvedContainerEnv,
         containerLatest: resolvedContainerEnv,
-        clearLastError: tokenValid || cookieValid || !requiresAuth,
+        clearLastError: managedByGrassBag || tokenValid || cookieValid || !requiresAuth,
       );
-      if (tokenValid && effectiveToken != null) {
+      if (!managedByGrassBag && tokenValid && effectiveToken != null) {
         unawaited(native.putSecret('host_token_${updatedLocal.id}', effectiveToken));
       }
-      if (cookieValid && effectiveCookie != null) {
+      if (!managedByGrassBag && cookieValid && effectiveCookie != null) {
         unawaited(native.putSecret('host_cookie_${updatedLocal.id}', effectiveCookie));
       }
       state = state.copyWith(
@@ -20348,14 +20735,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
       _persistHosts();
       if (state.activeHost.isLocal) {
-        if (requiresAuth &&
+        if (!managedByGrassBag &&
+            requiresAuth &&
             !tokenValid &&
             !cookieValid &&
             (effectiveToken == null || effectiveToken.isEmpty) &&
             (effectiveCookie == null || effectiveCookie.isEmpty)) {
           final authMsg = tokenFilePresent
-              ? '已发现本机 DSH Desktop（$addr），运行中实例令牌与本机 ~/.dsh/gbridge-lan-token 未同步，请重启 DSH Desktop 后点「扫描连接」，或粘贴配对令牌'
-              : '已发现本机 DSH Desktop（$addr），请粘贴配对链接或令牌完成一次授权';
+              ? '已发现外部 DSH 实例（$addr），令牌未同步；建议切换为「自动托管」由 GrassBag 直接拉起，或粘贴配对令牌'
+              : '已发现外部 DSH 实例（$addr），请粘贴配对链接或令牌完成授权';
           final authPending = updatedLocal.copyWith(
             online: false,
             lastError: authMsg,
@@ -20368,7 +20756,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             hydratingDomains: false,
           );
           if (!silent) {
-            showToast('已发现本机 DSH Desktop（$addr），请重启 DSH Desktop 同步令牌或手动授权', tone: ToastTone.info);
+            showToast(authMsg, tone: ToastTone.info);
           }
           return;
         }
@@ -20393,9 +20781,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         ],
       );
     }
-    // If localhost already had an explicit http URL with token/cookie, still attempt connecting directly.
+    // If localhost already had an explicit http URL with token/cookie in external mode, still try connecting.
     final local = state.localHost;
-    if (local.address.startsWith('http') &&
+    if (configuredMode == 'external' &&
+        local.address.startsWith('http') &&
         ((local.token != null && local.token!.isNotEmpty) ||
             (local.sessionCookie != null && local.sessionCookie!.isNotEmpty))) {
       if (state.activeHost.isLocal) {
@@ -20404,7 +20793,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     if (state.activeHost.isLocal) {
-      final dshInstalled = discovered?['dshInstalled'] == true;
+      final canInstallCli = catalog['canInstallCli'] == true;
+      final stoppedMsg = _userStoppedLocalEngine
+          ? '本机 DSH 核心已手动停止，点击「启动核心」即可恢复'
+          : (anyHealthyCore
+              ? '本机 DSH 核心已就绪，点击「启动核心」直接拉起'
+              : (canInstallCli
+                  ? '本机尚未安装可用的 DSH 核心，可在「本机环境」一键安装 DSH 命令行核心'
+                  : '未检测到本机 DSH Desktop 或 DSH CLI，请安装 DeepSeek Harness.app 或 Node.js + @deepseek-ai/dsh'));
       state = state.copyWith(
         connectionPhase: ConnectionPhase.disconnected,
         loadingSessions: false,
@@ -20417,16 +20813,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                     dshVersion: cleanDiscoveredDshVer ?? '未启动',
                     containerVersion: hostEnv.isNotEmpty ? hostEnv : h.containerVersion,
                     containerLatest: hostEnv.isNotEmpty ? hostEnv : h.containerLatest,
-                    lastError: dshInstalled
-                        ? '已检测到本机安装的 DSH Desktop，请先打开 DeepSeek Harness 或运行 dsh web'
-                        : '未检测到本机 DSH 服务（可在终端启动 dsh web 或打开 DSH Desktop）',
+                    lastError: _userStoppedLocalEngine ? null : stoppedMsg,
+                    clearLastError: _userStoppedLocalEngine,
                   )
                 : h,
         ],
       );
     }
     if (!silent) {
-      showToast('未检测到本机 Mac 上的 DSH 服务，请先启动 DSH Desktop 或 dsh web，或连接远程主机', tone: ToastTone.warn);
+      showToast(
+        _userStoppedLocalEngine
+            ? '本机 DSH 核心已停止，点击「启动核心」即可运行'
+            : '未检测到可用的本机 DSH 核心，请安装 DSH Desktop 或一键安装 DSH CLI',
+        tone: ToastTone.warn,
+      );
     }
   }
 
@@ -20524,6 +20924,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _pendingInteractionsById.clear();
     _syncingSessionBundleIds.clear();
     _inFlightBundleSyncs.clear();
+    _skillsSyncedSessionIds.clear();
     _pendingResyncFlags.clear();
     _inFlightCancelBySession.clear();
     _attachmentDownloadCache.clear();
@@ -25044,10 +25445,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (state.streamStalled) {
             state = state.copyWith(streamStalled: false);
           }
-          // 16ms (1-frame 60Hz) Riverpod batching aligned with server/mux 16ms coalesce window
-          // so tokens feed `_AssistantBody`'s EMA typewriter continuously with zero beat jitter.
+          // Adaptive Riverpod stream batching: 16ms (60Hz) when cool, widening to 32ms / 48ms
+          // under thermal relief so the UI thread & GPU cool down smoothly during long streams.
+          final thermalLevel = state.effectiveThermalReliefLevel;
+          final coalesceMs = thermalLevel >= 2 ? 48 : (thermalLevel >= 1 ? 32 : 16);
           _streamCoalesceTimer ??= Timer(
-            const Duration(milliseconds: 16),
+            Duration(milliseconds: coalesceMs),
             _flushCoalescedStreamFrame,
           );
         }

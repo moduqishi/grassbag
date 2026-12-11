@@ -537,7 +537,26 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   // Cached local Mac host environment info
   private let hostInfoLock = NSLock()
   private var cachedNodeVersion: String?
+  private var cachedNodePath: String?
   private var nodeVersionProbed = false
+
+  // GrassBag-managed headless macOS DSH core engine (Desktop & CLI zero-config controller)
+  private let managedEngineQueue = DispatchQueue(label: "dev.grassbag.mac.dsh.engine")
+  private let managedEngineLock = NSLock()
+  private var managedProcess: Process?
+  private var managedStdinPipe: Pipe?
+  private var managedEngineState: String = "stopped" // stopped | starting | running | error
+  private var managedEngineError: String?
+  private var managedBridgeUrl: String = ""
+  private var managedBridgeToken: String = ""
+  private var managedDshVersion: String = ""
+  private var managedBridgeVersion: String = "0.2.2"
+  private var managedActiveCore: String = "" // desktop | cli
+  private var managedActiveProfile: String = "" // desktop | web
+  private var managedLogs: [String] = []
+  private var managedEngineGen: Int = 0
+  private var installingCliCore: Bool = false
+  private static let kMacDshEngineModeKey = "gb_mac_dsh_engine_mode"
 
   private override init() {
     super.init()
@@ -780,6 +799,37 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       }
     case "mac.discoverLocalDsh":
       discoverLocalMacDsh(result: result)
+    case "mac.engineCatalog":
+      DispatchQueue.global(qos: .userInitiated).async {
+        let catalog = self.collectMacDshCoreCatalog()
+        DispatchQueue.main.async { result(catalog) }
+      }
+    case "mac.installCliCore":
+      installDshCliCoreOnMac(result: result)
+
+    // 6B. Unified Local Runtime Engine Controls (Zero-Config Managed DSH Desktop & CLI Core)
+    case "runtime.status":
+      DispatchQueue.global(qos: .userInitiated).async {
+        let status = self.buildMacRuntimeStatusMap()
+        DispatchQueue.main.async { result(status) }
+      }
+    case "runtime.startEngine":
+      startManagedMacDshEngine(result: result)
+    case "runtime.stopEngine":
+      stopManagedMacDshEngine(result: result)
+    case "runtime.restartEngine":
+      restartManagedMacDshEngine(result: result)
+    case "runtime.ensureHealthy":
+      let allowRestart = (args["allowRestart"] as? Bool) ?? true
+      ensureManagedMacDshHealthy(allowRestart: allowRestart, result: result)
+    case "runtime.engineLogs":
+      managedEngineLock.lock()
+      let snap = managedLogs
+      managedEngineLock.unlock()
+      result(snap)
+    case "runtime.setExecutor":
+      let mode = (args["mode"] as? String) ?? "auto"
+      setMacDshEngineMode(mode: mode, result: result)
 
     // 7. Local Mac PTY Shell
     case "term.start":
@@ -1528,13 +1578,24 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         candidates.append("\(nvmDir)/\(ver)/bin/node")
       }
     }
+    let extraNodeDirs = [
+      "\(home)/.volta/bin/node",
+      "\(home)/.fnm/current/bin/node",
+      "\(home)/.asdf/shims/node",
+      "\(home)/.local/share/mise/shims/node",
+    ]
+    for p in extraNodeDirs where !candidates.contains(p) {
+      candidates.append(p)
+    }
 
     var detected: String?
+    var detectedPath: String?
     for path in candidates {
       if let out = runCommandSync(executable: path, arguments: ["-v"], timeoutSec: 0.60) {
         let clean = out.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.hasPrefix("v") && clean.count >= 2 {
           detected = clean
+          detectedPath = path
           break
         }
       }
@@ -1542,9 +1603,36 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
     hostInfoLock.lock()
     cachedNodeVersion = detected
+    cachedNodePath = detectedPath
     nodeVersionProbed = true
     hostInfoLock.unlock()
     return detected
+  }
+
+  private func detectInstalledNodeExecutable() -> String? {
+    _ = detectInstalledNodeVersion()
+    hostInfoLock.lock()
+    let p = cachedNodePath
+    hostInfoLock.unlock()
+    return p
+  }
+
+  private func detectInstalledNpmExecutable() -> String? {
+    let fm = FileManager.default
+    var candidates: [String] = []
+    if let nodePath = detectInstalledNodeExecutable() {
+      let sibling = URL(fileURLWithPath: nodePath).deletingLastPathComponent().appendingPathComponent("npm").path
+      candidates.append(sibling)
+    }
+    candidates.append(contentsOf: [
+      "/opt/homebrew/bin/npm",
+      "/usr/local/bin/npm",
+      "/usr/bin/npm",
+    ])
+    for c in candidates where fm.isExecutableFile(atPath: c) {
+      return c
+    }
+    return nil
   }
 
   private func detectInstalledDshDesktopVersion() -> String? {
@@ -2037,6 +2125,58 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       let session = URLSession(configuration: cfg)
       defer { session.finishTasksAndInvalidate() }
 
+      let catalog = self.collectMacDshCoreCatalog()
+      let configuredMode = self.readConfiguredMacDshEngineMode()
+
+      // Priority 0: If GrassBag's own zero-config managed DSH core is already running, return it immediately!
+      self.managedEngineLock.lock()
+      let mState = self.managedEngineState
+      let mUrl = self.managedBridgeUrl
+      let mToken = self.managedBridgeToken
+      let mDshVer = self.managedDshVersion
+      let mBridgeVer = self.managedBridgeVersion
+      let mCore = self.managedActiveCore
+      let mProfile = self.managedActiveProfile
+      let mRunning = (self.managedProcess?.isRunning == true) && mState == "running" && !mUrl.isEmpty
+      self.managedEngineLock.unlock()
+
+      if mRunning {
+        let hostInfo = self.collectMacHostInfo(dshProcessRunningOverride: true)
+        let parsedPort = URL(string: mUrl)?.port ?? 0
+        let coreTitle = mCore == "cli" ? "本机 DSH 命令行核心" : "本机 DSH Desktop 核心"
+        DispatchQueue.main.async {
+          result([
+            "found": true,
+            "managedByGrassBag": true,
+            "address": mUrl,
+            "port": parsedPort,
+            "name": coreTitle,
+            "hasGbridge": true,
+            "requiresAuth": false,
+            "tokenValid": true,
+            "cookieValid": false,
+            "token": mToken,
+            "surface": "webServer",
+            "hostName": hostInfo["hostName"] ?? "",
+            "bridgeVersion": mBridgeVer,
+            "dshVersion": mDshVer,
+            "activeCore": mCore,
+            "activeProfile": mProfile,
+            "configuredMode": configuredMode,
+            "hostEnv": hostInfo["hostEnv"] ?? "",
+            "osVersion": hostInfo["osVersion"] ?? "",
+            "arch": hostInfo["arch"] ?? "",
+            "nodeVersion": hostInfo["nodeVersion"] ?? "",
+            "dshAppVersion": hostInfo["dshAppVersion"] ?? "",
+            "dshInstalled": (catalog["anyHealthy"] as? Bool) ?? (hostInfo["dshInstalled"] as? Bool) ?? false,
+            "dshProcessRunning": true,
+            "tokenFilePresent": hostInfo["tokenFilePresent"] ?? false,
+            "catalog": catalog,
+          ])
+        }
+        return
+      }
+
       let runtimeInfo = self.readLocalDshRuntimeInfo()
       let localTokens = self.readLocalCandidateTokens()
       let localCookie = self.vaultGet(key: "host_cookie_local")
@@ -2138,6 +2278,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         if let hit = bestHit {
           var out: [String: Any] = [
             "found": true,
+            "managedByGrassBag": false,
             "address": hit["address"] ?? "http://127.0.0.1:3081",
             "port": hit["port"] ?? 3081,
             "name": hit["name"] ?? "本机 DSH Desktop",
@@ -2149,14 +2290,16 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
             "hostName": hit["hostName"] ?? (hostInfo["hostName"] ?? ""),
             "bridgeVersion": hit["bridgeVersion"] ?? "",
             "dshVersion": resolvedDshVer,
+            "configuredMode": configuredMode,
             "hostEnv": hostInfo["hostEnv"] ?? "",
             "osVersion": hostInfo["osVersion"] ?? "",
             "arch": hostInfo["arch"] ?? "",
             "nodeVersion": hostInfo["nodeVersion"] ?? "",
             "dshAppVersion": hostInfo["dshAppVersion"] ?? "",
-            "dshInstalled": hostInfo["dshInstalled"] ?? false,
+            "dshInstalled": (catalog["anyHealthy"] as? Bool) ?? (hostInfo["dshInstalled"] as? Bool) ?? false,
             "dshProcessRunning": hostInfo["dshProcessRunning"] ?? false,
             "tokenFilePresent": hostInfo["tokenFilePresent"] ?? false,
+            "catalog": catalog,
           ]
           if let tok = hit["token"] as? String, !tok.isEmpty {
             out["token"] = tok
@@ -2168,16 +2311,928 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         } else {
           result([
             "found": false,
+            "managedByGrassBag": false,
             "dshVersion": resolvedDshVer,
+            "configuredMode": configuredMode,
             "hostEnv": hostInfo["hostEnv"] ?? "",
             "osVersion": hostInfo["osVersion"] ?? "",
             "arch": hostInfo["arch"] ?? "",
             "nodeVersion": hostInfo["nodeVersion"] ?? "",
             "dshAppVersion": hostInfo["dshAppVersion"] ?? "",
-            "dshInstalled": hostInfo["dshInstalled"] ?? false,
+            "dshInstalled": (catalog["anyHealthy"] as? Bool) ?? (hostInfo["dshInstalled"] as? Bool) ?? false,
             "dshProcessRunning": hostInfo["dshProcessRunning"] ?? false,
             "tokenFilePresent": hostInfo["tokenFilePresent"] ?? false,
+            "catalog": catalog,
           ])
+        }
+      }
+    }
+  }
+
+  // MARK: - Managed Local macOS DSH Core Engine (Desktop & CLI Zero-Config Controller)
+
+  private struct DetectedDesktopCore {
+    let installed: Bool
+    let healthy: Bool
+    let appPath: String
+    let executablePath: String
+    let resourcesPath: String
+    let version: String
+    let profileReady: Bool
+    let error: String
+  }
+
+  private struct DetectedCliCore {
+    let installed: Bool
+    let healthy: Bool
+    let binPath: String
+    let resolvedBinPath: String
+    let nodePath: String
+    let version: String
+    let error: String
+  }
+
+  private func readConfiguredMacDshEngineMode() -> String {
+    let raw = (UserDefaults.standard.string(forKey: Self.kMacDshEngineModeKey) ?? "auto")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    switch raw {
+    case "desktop", "cli", "external", "auto":
+      return raw
+    default:
+      return "auto"
+    }
+  }
+
+  private func saveConfiguredMacDshEngineMode(_ mode: String) -> String {
+    let clean = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let normalized: String
+    switch clean {
+    case "desktop", "cli", "external":
+      normalized = clean
+    default:
+      normalized = "auto"
+    }
+    UserDefaults.standard.set(normalized, forKey: Self.kMacDshEngineModeKey)
+    return normalized
+  }
+
+  private func appendManagedLog(_ line: String) {
+    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    managedEngineLock.lock()
+    managedLogs.append(trimmed)
+    if managedLogs.count > 250 {
+      managedLogs.removeFirst(managedLogs.count - 250)
+    }
+    managedEngineLock.unlock()
+  }
+
+  private func generateSecureRandomHex(byteCount: Int = 24) -> String {
+    var bytes = [UInt8](repeating: 0, count: byteCount)
+    _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+    return bytes.map { String(format: "%02x", $0) }.joined()
+  }
+
+  private func buildEnrichedMacPath() -> String {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    var parts = [
+      "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
+      "/usr/local/bin",
+      "/usr/bin",
+      "/bin",
+      "/usr/sbin",
+      "/sbin",
+      "\(home)/.volta/bin",
+      "\(home)/.local/bin",
+      "\(home)/.npm-global/bin",
+      "\(home)/.local/share/pnpm",
+    ]
+    if let nodePath = detectInstalledNodeExecutable() {
+      let nodeDir = URL(fileURLWithPath: nodePath).deletingLastPathComponent().path
+      if !parts.contains(nodeDir) {
+        parts.insert(nodeDir, at: 0)
+      }
+    }
+    if let existing = ProcessInfo.processInfo.environment["PATH"] {
+      for dir in existing.split(separator: ":") {
+        let s = String(dir)
+        if !s.isEmpty && !parts.contains(s) {
+          parts.append(s)
+        }
+      }
+    }
+    return parts.joined(separator: ":")
+  }
+
+  private func resolveBundledGbridgePaths() -> (gbridgeEntry: String, launcherScript: String)? {
+    let fm = FileManager.default
+    var candidateRoots: [URL] = []
+
+    if let envDir = ProcessInfo.processInfo.environment["GRASSBAG_GBRIDGE_DIR"], !envDir.isEmpty {
+      candidateRoots.append(URL(fileURLWithPath: envDir, isDirectory: true))
+    }
+    if let resURL = Bundle.main.resourceURL {
+      candidateRoots.append(resURL.appendingPathComponent("dsh-gbridge", isDirectory: true))
+    }
+    // Walk up from `.app` bundle (covers `flutter run -d macos` inside `app/build/macos/...`)
+    var cursor = Bundle.main.bundleURL
+    for _ in 0..<8 {
+      let pkgCand = cursor.appendingPathComponent("packages/dsh-gbridge", isDirectory: true)
+      candidateRoots.append(pkgCand)
+      let parent = cursor.deletingLastPathComponent()
+      if parent.path == cursor.path { break }
+      cursor = parent
+    }
+
+    for root in candidateRoots {
+      let entry = root.appendingPathComponent("lib/index.js").path
+      let launcher = root.appendingPathComponent("scripts/mac-dsh-host.mjs").path
+      if fm.fileExists(atPath: entry) && fm.fileExists(atPath: launcher) {
+        return (entry, launcher)
+      }
+    }
+    return nil
+  }
+
+  private func detectMacDesktopCore() -> DetectedDesktopCore {
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser.path
+    let appCandidates = [
+      "/Applications/DeepSeek Harness.app",
+      "\(home)/Applications/DeepSeek Harness.app",
+      "/Applications/DeepSeek.app",
+      "\(home)/Applications/DeepSeek.app",
+    ]
+    let desktopProfilePkg = resolveDshHomeDir()
+      .appendingPathComponent("profiles/desktop/package.json")
+      .path
+    let profileReady = fm.fileExists(atPath: desktopProfilePkg)
+
+    for appPath in appCandidates {
+      guard fm.fileExists(atPath: appPath) else { continue }
+      let plistPath = "\(appPath)/Contents/Info.plist"
+      var version = ""
+      var execName = "DeepSeek Harness"
+      if let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+         let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+        if let rawVer = plist["CFBundleShortVersionString"] as? String {
+          version = sanitizeDshVersion(rawVer)
+        }
+        if let rawExec = plist["CFBundleExecutable"] as? String, !rawExec.isEmpty {
+          execName = rawExec
+        }
+      }
+      let execPath = "\(appPath)/Contents/MacOS/\(execName)"
+      let resourcesPath = "\(appPath)/Contents/Resources"
+      let asarPath = "\(resourcesPath)/app.asar"
+      let healthy = fm.isExecutableFile(atPath: execPath) && fm.fileExists(atPath: asarPath)
+      return DetectedDesktopCore(
+        installed: true,
+        healthy: healthy,
+        appPath: appPath,
+        executablePath: execPath,
+        resourcesPath: resourcesPath,
+        version: version,
+        profileReady: profileReady,
+        error: healthy ? "" : "DeepSeek Harness.app 缺少内置运行资源（app.asar）"
+      )
+    }
+    return DetectedDesktopCore(
+      installed: false,
+      healthy: false,
+      appPath: "",
+      executablePath: "",
+      resourcesPath: "",
+      version: "",
+      profileReady: profileReady,
+      error: ""
+    )
+  }
+
+  private func detectMacCliCore() -> DetectedCliCore {
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser.path
+    let nodePath = detectInstalledNodeExecutable() ?? ""
+
+    var candidates = [
+      "/opt/homebrew/bin/dsh",
+      "/usr/local/bin/dsh",
+      "\(home)/.npm-global/bin/dsh",
+      "\(home)/.local/share/pnpm/dsh",
+      "\(home)/.volta/bin/dsh",
+      "\(home)/.fnm/current/bin/dsh",
+      "\(home)/.asdf/shims/dsh",
+      "\(home)/.local/share/mise/shims/dsh",
+    ]
+    let nvmDir = "\(home)/.nvm/versions/node"
+    if let entries = try? fm.contentsOfDirectory(atPath: nvmDir) {
+      for ver in entries.sorted().reversed() {
+        candidates.append("\(nvmDir)/\(ver)/bin/dsh")
+      }
+    }
+    if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+      for dir in pathEnv.split(separator: ":") {
+        let p = "\(dir)/dsh"
+        if !candidates.contains(p) { candidates.append(p) }
+      }
+    }
+
+    var firstBroken: DetectedCliCore?
+
+    for cand in candidates {
+      guard fm.isExecutableFile(atPath: cand) else { continue }
+      let resolved = URL(fileURLWithPath: cand).resolvingSymlinksInPath().path
+      let libDir = URL(fileURLWithPath: resolved).deletingLastPathComponent()
+      let pkgJson = libDir.deletingLastPathComponent().appendingPathComponent("package.json")
+      var ver = ""
+      if let data = try? Data(contentsOf: pkgJson),
+         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+         let raw = obj["version"] as? String {
+        ver = sanitizeDshVersion(raw)
+      }
+      if ver.isEmpty, let out = runCommandSync(executable: cand, arguments: ["--version"], timeoutSec: 0.70) {
+        ver = sanitizeDshVersion(out)
+      }
+
+      // Fast integrity check: verify relative `./profile-boot-*.js` chunk imported by `bin.js` exists!
+      var healthErr = ""
+      if nodePath.isEmpty {
+        healthErr = "未检测到本机 Node.js，无法启动 DSH 命令行核心"
+      } else if let binSrc = try? String(contentsOfFile: resolved, encoding: .utf8),
+                let regex = try? NSRegularExpression(pattern: #"\./profile-boot-[A-Za-z0-9_-]+\.js"#),
+                let match = regex.firstMatch(in: binSrc, range: NSRange(binSrc.startIndex..., in: binSrc)),
+                let range = Range(match.range, in: binSrc) {
+        let relChunk = String(binSrc[range]).replacingOccurrences(of: "./", with: "")
+        let chunkPath = libDir.appendingPathComponent(relChunk).path
+        if !fm.fileExists(atPath: chunkPath) {
+          healthErr = "CLI 文件不完整（缺少 \(relChunk)，可能是旧版第三方补丁导致），可点击一键重装修复"
+        }
+      }
+
+      let found = DetectedCliCore(
+        installed: true,
+        healthy: healthErr.isEmpty,
+        binPath: cand,
+        resolvedBinPath: resolved,
+        nodePath: nodePath,
+        version: ver,
+        error: healthErr
+      )
+      if found.healthy {
+        return found
+      }
+      if firstBroken == nil {
+        firstBroken = found
+      }
+    }
+
+    if let broken = firstBroken {
+      return broken
+    }
+    return DetectedCliCore(
+      installed: false,
+      healthy: false,
+      binPath: "",
+      resolvedBinPath: "",
+      nodePath: nodePath,
+      version: "",
+      error: ""
+    )
+  }
+
+  private func collectMacDshCoreCatalog() -> [String: Any] {
+    let desktop = detectMacDesktopCore()
+    let cli = detectMacCliCore()
+    let configured = readConfiguredMacDshEngineMode()
+    let npmPath = detectInstalledNpmExecutable() ?? ""
+    let hasBundledBridge = resolveBundledGbridgePaths() != nil
+
+    managedEngineLock.lock()
+    let activeCore = managedActiveCore
+    let activeProfile = managedActiveProfile
+    let state = managedEngineState
+    let err = managedEngineError ?? ""
+    let url = managedBridgeUrl
+    let dshVer = managedDshVersion
+    let installingCli = installingCliCore
+    managedEngineLock.unlock()
+
+    var recommendedCore = "none"
+    if desktop.healthy {
+      recommendedCore = "desktop"
+    } else if cli.healthy {
+      recommendedCore = "cli"
+    }
+
+    return [
+      "configuredMode": configured,
+      "activeCore": activeCore,
+      "activeProfile": activeProfile,
+      "engineState": state,
+      "engineError": err,
+      "bridgeUrl": url,
+      "managedDshVersion": dshVer,
+      "recommendedCore": recommendedCore,
+      "anyHealthy": desktop.healthy || cli.healthy,
+      "hasBundledBridge": hasBundledBridge,
+      "canInstallCli": !npmPath.isEmpty,
+      "installingCli": installingCli,
+      "desktop": [
+        "installed": desktop.installed,
+        "healthy": desktop.healthy,
+        "version": desktop.version,
+        "appPath": desktop.appPath,
+        "profileReady": desktop.profileReady,
+        "error": desktop.error,
+      ],
+      "cli": [
+        "installed": cli.installed,
+        "healthy": cli.healthy,
+        "version": cli.version,
+        "binPath": cli.binPath,
+        "error": cli.error,
+      ],
+    ]
+  }
+
+  private func buildMacRuntimeStatusMap() -> [String: Any] {
+    let hostInfo = collectMacHostInfo()
+    let desktop = detectMacDesktopCore()
+    let cli = detectMacCliCore()
+    let configured = readConfiguredMacDshEngineMode()
+
+    managedEngineLock.lock()
+    let running = (managedProcess?.isRunning == true) && managedEngineState == "running" && !managedBridgeUrl.isEmpty
+    let state = running ? "running" : managedEngineState
+    let err = managedEngineError
+    let url = managedBridgeUrl
+    let token = managedBridgeToken
+    let dshVer = managedDshVersion
+    let bridgeVer = managedBridgeVersion
+    let activeCore = managedActiveCore
+    managedEngineLock.unlock()
+
+    let bestVer = !dshVer.isEmpty
+      ? dshVer
+      : (!desktop.version.isEmpty ? desktop.version : cli.version)
+    let anyHealthy = desktop.healthy || cli.healthy
+    let effectiveExecutor = !activeCore.isEmpty
+      ? activeCore
+      : (configured == "auto" ? (desktop.healthy ? "desktop" : (cli.healthy ? "cli" : "none")) : configured)
+
+    var out: [String: Any] = [
+      "initialized": anyHealthy,
+      "containerExtracted": anyHealthy,
+      "slotExtracted": anyHealthy,
+      "engineState": state,
+      "engineRunning": running,
+      "activeSlot": effectiveExecutor,
+      "lkgSlot": effectiveExecutor,
+      "canRollback": false,
+      "dshVersion": bestVer.isEmpty ? "未安装" : bestVer,
+      "bridgeVersion": bridgeVer.isEmpty ? "0.2.2" : bridgeVer,
+      "containerVersion": hostInfo["hostEnv"] ?? "macOS",
+      "executorMode": effectiveExecutor,
+      "configuredExecutorMode": configured,
+      "hasBundledAssets": true,
+      "hasBundledRuntimePayloads": true,
+      "runtimeDelivery": "mac_managed",
+      "homePath": FileManager.default.homeDirectoryForCurrentUser.path,
+      "bridgeSocketPath": "",
+      "bridgeHttpUrl": url,
+      "dshWebUrl": url,
+      "bridgeToken": token,
+      "udsReady": false,
+      "bridgeReady": running,
+      "sdcardMounted": false,
+      "useSystemProxy": false,
+      "deviceAbi": hostInfo["arch"] ?? "arm64",
+    ]
+    if let e = err, !e.isEmpty {
+      out["engineError"] = e
+    }
+    return out
+  }
+
+  private func emitManagedRuntimeState() {
+    emitEvent("runtime.state", data: buildMacRuntimeStatusMap())
+  }
+
+  private func stopManagedProcessLockedSync() {
+    let proc = managedProcess
+    let stdinPipe = managedStdinPipe
+    managedProcess = nil
+    managedStdinPipe = nil
+    managedEngineGen += 1
+    managedEngineState = "stopped"
+    managedEngineError = nil
+    managedBridgeUrl = ""
+    managedBridgeToken = ""
+    managedActiveCore = ""
+    managedActiveProfile = ""
+    managedEngineLock.unlock()
+
+    try? stdinPipe?.fileHandleForWriting.close()
+    if let p = proc, p.isRunning {
+      p.terminate()
+      let deadline = Date().addingTimeInterval(2.5)
+      while p.isRunning && Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.05)
+      }
+      if p.isRunning {
+        kill(p.processIdentifier, SIGKILL)
+      }
+    }
+    managedEngineLock.lock()
+  }
+
+  func shutdownManagedDshSync() {
+    managedEngineLock.lock()
+    stopManagedProcessLockedSync()
+    managedEngineLock.unlock()
+  }
+
+  private func startManagedMacDshEngine(result: @escaping FlutterResult) {
+    managedEngineQueue.async {
+      self.managedEngineLock.lock()
+      if let p = self.managedProcess, p.isRunning, self.managedEngineState == "running", !self.managedBridgeUrl.isEmpty {
+        let url = self.managedBridgeUrl
+        let token = self.managedBridgeToken
+        let core = self.managedActiveCore
+        let ver = self.managedDshVersion
+        self.managedEngineLock.unlock()
+        DispatchQueue.main.async {
+          result([
+            "ok": true,
+            "address": url,
+            "token": token,
+            "activeCore": core,
+            "dshVersion": ver,
+          ])
+        }
+        return
+      }
+      self.managedEngineLock.unlock()
+
+      let outcome = self.startManagedEngineSync()
+      DispatchQueue.main.async {
+        result(outcome)
+      }
+    }
+  }
+
+  private func stopManagedMacDshEngine(result: @escaping FlutterResult) {
+    managedEngineQueue.async {
+      self.managedEngineLock.lock()
+      self.stopManagedProcessLockedSync()
+      self.managedEngineLock.unlock()
+      self.appendManagedLog("[grassbag] 本机 DSH 核心已停止")
+      self.emitManagedRuntimeState()
+      DispatchQueue.main.async {
+        result(["ok": true])
+      }
+    }
+  }
+
+  private func restartManagedMacDshEngine(result: @escaping FlutterResult) {
+    managedEngineQueue.async {
+      self.managedEngineLock.lock()
+      self.stopManagedProcessLockedSync()
+      self.managedEngineLock.unlock()
+      let outcome = self.startManagedEngineSync()
+      DispatchQueue.main.async {
+        result(outcome)
+      }
+    }
+  }
+
+  private func ensureManagedMacDshHealthy(allowRestart: Bool, result: @escaping FlutterResult) {
+    managedEngineQueue.async {
+      self.managedEngineLock.lock()
+      let p = self.managedProcess
+      let url = self.managedBridgeUrl
+      let token = self.managedBridgeToken
+      let running = (p?.isRunning == true) && self.managedEngineState == "running" && !url.isEmpty
+      self.managedEngineLock.unlock()
+
+      if running, let capsURL = URL(string: "\(url)/gbridge/v1/capabilities") {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.5
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+        var req = URLRequest(url: capsURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
+        if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        session.dataTask(with: req) { _, resp, _ in
+          if let http = resp as? HTTPURLResponse, http.statusCode == 200 { ok = true }
+          sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.0)
+        if ok {
+          DispatchQueue.main.async {
+            result(["ok": true, "address": url, "token": token])
+          }
+          return
+        }
+      }
+
+      if !allowRestart {
+        DispatchQueue.main.async {
+          result(["ok": false, "error": "本机 DSH 核心未运行"])
+        }
+        return
+      }
+      self.managedEngineLock.lock()
+      self.stopManagedProcessLockedSync()
+      self.managedEngineLock.unlock()
+      let outcome = self.startManagedEngineSync()
+      DispatchQueue.main.async {
+        result(outcome)
+      }
+    }
+  }
+
+  private func setMacDshEngineMode(mode: String, result: @escaping FlutterResult) {
+    let saved = saveConfiguredMacDshEngineMode(mode)
+    managedEngineQueue.async {
+      self.managedEngineLock.lock()
+      let wasRunning = self.managedProcess?.isRunning == true
+      if saved == "external" || wasRunning {
+        self.stopManagedProcessLockedSync()
+      }
+      self.managedEngineLock.unlock()
+
+      if saved != "external" {
+        _ = self.startManagedEngineSync()
+      } else {
+        self.emitManagedRuntimeState()
+      }
+
+      let status = self.buildMacRuntimeStatusMap()
+      DispatchQueue.main.async {
+        result(["ok": true, "mode": saved, "status": status])
+      }
+    }
+  }
+
+  private func startManagedEngineSync() -> [String: Any] {
+    let mode = readConfiguredMacDshEngineMode()
+    if mode == "external" {
+      return ["ok": false, "error": "当前设置为仅连接外部已运行的 DSH 实例"]
+    }
+
+    guard let gbridge = resolveBundledGbridgePaths() else {
+      let msg = "未找到 GrassBag 内置 dsh-gbridge 启动器，请重新构建 macOS 应用"
+      managedEngineLock.lock()
+      managedEngineState = "error"
+      managedEngineError = msg
+      managedEngineLock.unlock()
+      emitManagedRuntimeState()
+      return ["ok": false, "error": msg]
+    }
+
+    let desktop = detectMacDesktopCore()
+    let cli = detectMacCliCore()
+
+    let chosenCore: String
+    switch mode {
+    case "desktop":
+      if !desktop.healthy {
+        let msg = desktop.installed ? desktop.error : "未检测到本机安装的 DeepSeek Harness.app（DSH Desktop）"
+        managedEngineLock.lock()
+        managedEngineState = "error"
+        managedEngineError = msg
+        managedEngineLock.unlock()
+        emitManagedRuntimeState()
+        return ["ok": false, "error": msg]
+      }
+      chosenCore = "desktop"
+    case "cli":
+      if !cli.healthy {
+        let msg = cli.installed
+          ? cli.error
+          : "未检测到本机安装的 dsh 命令行核心（可点击「一键安装 DSH CLI」或切换到 Desktop 核心）"
+        managedEngineLock.lock()
+        managedEngineState = "error"
+        managedEngineError = msg
+        managedEngineLock.unlock()
+        emitManagedRuntimeState()
+        return ["ok": false, "error": msg]
+      }
+      chosenCore = "cli"
+    default:
+      if desktop.healthy {
+        chosenCore = "desktop"
+      } else if cli.healthy {
+        chosenCore = "cli"
+      } else {
+        let detail: String
+        if cli.installed && !cli.error.isEmpty {
+          detail = cli.error
+        } else if desktop.installed && !desktop.error.isEmpty {
+          detail = desktop.error
+        } else {
+          detail = "未检测到本机 DSH Desktop 或 DSH 命令行核心，请点击「一键安装 DSH CLI」或安装 DeepSeek Harness.app"
+        }
+        managedEngineLock.lock()
+        managedEngineState = "error"
+        managedEngineError = detail
+        managedEngineLock.unlock()
+        emitManagedRuntimeState()
+        return ["ok": false, "error": detail]
+      }
+    }
+
+    let token = generateSecureRandomHex(byteCount: 24)
+    let proc = Process()
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = buildEnrichedMacPath()
+    env["GBRIDGE_TOKEN"] = token
+    env["GBRIDGE_LAN_ENABLED"] = "0"
+    env["GBRIDGE_MDNS"] = "0"
+
+    if chosenCore == "desktop" {
+      env["ELECTRON_RUN_AS_NODE"] = "1"
+      proc.executableURL = URL(fileURLWithPath: desktop.executablePath)
+      proc.arguments = [
+        "--expose-internals",
+        gbridge.launcherScript,
+        "--mode", "desktop",
+        "--app-resources", desktop.resourcesPath,
+        "--gbridge-entry", gbridge.gbridgeEntry,
+        "--port", "0",
+        "--parent-pid", "\(getpid())",
+      ]
+    } else {
+      proc.executableURL = URL(fileURLWithPath: cli.nodePath)
+      proc.arguments = [
+        gbridge.launcherScript,
+        "--mode", "cli",
+        "--node-bin", cli.nodePath,
+        "--dsh-bin", cli.resolvedBinPath,
+        "--gbridge-entry", gbridge.gbridgeEntry,
+        "--profile", "web",
+        "--port", "0",
+        "--parent-pid", "\(getpid())",
+      ]
+    }
+    proc.environment = env
+
+    let stdinPipe = Pipe()
+    let stdoutPipe = Pipe()
+    let stderrPipe = Pipe()
+    proc.standardInput = stdinPipe
+    proc.standardOutput = stdoutPipe
+    proc.standardError = stderrPipe
+
+    managedEngineLock.lock()
+    managedEngineGen += 1
+    let myGen = managedEngineGen
+    managedProcess = proc
+    managedStdinPipe = stdinPipe
+    managedEngineState = "starting"
+    managedEngineError = nil
+    managedBridgeUrl = ""
+    managedBridgeToken = token
+    managedActiveCore = chosenCore
+    managedActiveProfile = (chosenCore == "desktop" && desktop.profileReady) ? "desktop" : "web"
+    managedDshVersion = chosenCore == "desktop" ? desktop.version : cli.version
+    managedLogs = ["[grassbag] 正在以零配置托管模式启动本机 \(chosenCore == "desktop" ? "DSH Desktop" : "DSH CLI") 核心…"]
+    managedEngineLock.unlock()
+    emitManagedRuntimeState()
+
+    let readySem = DispatchSemaphore(value: 0)
+    let readyLock = NSLock()
+    var readySignaled = false
+    var readyPayload: [String: Any]?
+    var lastFatalLine = ""
+
+    func signalOnce() {
+      readyLock.lock()
+      let shouldSignal = !readySignaled
+      readySignaled = true
+      readyLock.unlock()
+      if shouldSignal { readySem.signal() }
+    }
+
+    var stdoutRemainder = ""
+    stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+      let data = handle.availableData
+      if data.isEmpty {
+        handle.readabilityHandler = nil
+        return
+      }
+      guard let text = String(data: data, encoding: .utf8) else { return }
+      let combined = stdoutRemainder + text
+      let lines = combined.components(separatedBy: .newlines)
+      stdoutRemainder = combined.hasSuffix("\n") ? "" : (lines.last ?? "")
+      let completeCount = combined.hasSuffix("\n") ? lines.count : max(0, lines.count - 1)
+      for i in 0..<completeCount {
+        let line = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.isEmpty { continue }
+        if line.hasPrefix("GRASSBAG_READY ") {
+          let jsonPart = String(line.dropFirst("GRASSBAG_READY ".count))
+          if let jData = jsonPart.data(using: .utf8),
+             let obj = try? JSONSerialization.jsonObject(with: jData) as? [String: Any] {
+            readyLock.lock()
+            readyPayload = obj
+            readyLock.unlock()
+            self?.appendManagedLog("[grassbag] 核心已就绪：\(obj["url"] ?? "")")
+            signalOnce()
+          }
+        } else {
+          self?.appendManagedLog(line)
+        }
+      }
+    }
+
+    var stderrRemainder = ""
+    stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+      let data = handle.availableData
+      if data.isEmpty {
+        handle.readabilityHandler = nil
+        return
+      }
+      guard let text = String(data: data, encoding: .utf8) else { return }
+      let combined = stderrRemainder + text
+      let lines = combined.components(separatedBy: .newlines)
+      stderrRemainder = combined.hasSuffix("\n") ? "" : (lines.last ?? "")
+      let completeCount = combined.hasSuffix("\n") ? lines.count : max(0, lines.count - 1)
+      for i in 0..<completeCount {
+        let line = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.isEmpty { continue }
+        self?.appendManagedLog("[stderr] \(line)")
+        if line.lowercased().contains("error") || line.lowercased().contains("fatal") {
+          readyLock.lock()
+          lastFatalLine = line
+          readyLock.unlock()
+        }
+      }
+    }
+
+    proc.terminationHandler = { [weak self] finished in
+      stdoutPipe.fileHandleForReading.readabilityHandler = nil
+      stderrPipe.fileHandleForReading.readabilityHandler = nil
+      guard let self = self else { return }
+      self.managedEngineLock.lock()
+      let isCurrent = (self.managedEngineGen == myGen)
+      if isCurrent {
+        let wasRunning = self.managedEngineState == "running"
+        self.managedProcess = nil
+        self.managedStdinPipe = nil
+        self.managedBridgeUrl = ""
+        if finished.terminationStatus != 0 {
+          self.managedEngineState = "error"
+          readyLock.lock()
+          let reason = lastFatalLine
+          readyLock.unlock()
+          self.managedEngineError = reason.isEmpty
+            ? "本机 DSH 核心异常退出（code \(finished.terminationStatus)）"
+            : reason
+        } else {
+          self.managedEngineState = "stopped"
+          if wasRunning {
+            self.managedEngineError = nil
+          }
+        }
+      }
+      self.managedEngineLock.unlock()
+      signalOnce()
+      if isCurrent {
+        self.emitManagedRuntimeState()
+      }
+    }
+
+    do {
+      try proc.run()
+    } catch {
+      let msg = "无法拉起本机 DSH 核心进程：\(error.localizedDescription)"
+      managedEngineLock.lock()
+      if managedEngineGen == myGen {
+        managedProcess = nil
+        managedStdinPipe = nil
+        managedEngineState = "error"
+        managedEngineError = msg
+      }
+      managedEngineLock.unlock()
+      appendManagedLog("[grassbag] \(msg)")
+      emitManagedRuntimeState()
+      return ["ok": false, "error": msg]
+    }
+
+    let waitResult = readySem.wait(timeout: .now() + 25.0)
+    readyLock.lock()
+    let payload = readyPayload
+    let fatalMsg = lastFatalLine
+    readyLock.unlock()
+
+    if waitResult == .timedOut || payload == nil {
+      let msg = !fatalMsg.isEmpty
+        ? "本机 DSH 核心启动失败：\(fatalMsg)"
+        : (waitResult == .timedOut ? "本机 DSH 核心启动超时（25s），请查看引擎日志" : "本机 DSH 核心未就绪即退出，请查看引擎日志")
+      managedEngineLock.lock()
+      if managedEngineGen == myGen {
+        stopManagedProcessLockedSync()
+        managedEngineState = "error"
+        managedEngineError = msg
+      }
+      managedEngineLock.unlock()
+      appendManagedLog("[grassbag] \(msg)")
+      emitManagedRuntimeState()
+      return ["ok": false, "error": msg]
+    }
+
+    let boundUrl = (payload?["url"] as? String) ?? ""
+    let dshVer = sanitizeDshVersion(payload?["dshVersion"] as? String)
+    let bridgeVer = (payload?["bridgeVersion"] as? String) ?? "0.2.2"
+    let profile = (payload?["profile"] as? String) ?? (chosenCore == "desktop" ? "desktop" : "web")
+
+    managedEngineLock.lock()
+    if managedEngineGen == myGen {
+      managedEngineState = "running"
+      managedEngineError = nil
+      managedBridgeUrl = boundUrl
+      managedBridgeToken = token
+      if !dshVer.isEmpty { managedDshVersion = dshVer }
+      if !bridgeVer.isEmpty { managedBridgeVersion = bridgeVer }
+      managedActiveCore = chosenCore
+      managedActiveProfile = profile
+    }
+    let finalVer = managedDshVersion
+    managedEngineLock.unlock()
+    emitManagedRuntimeState()
+
+    return [
+      "ok": true,
+      "address": boundUrl,
+      "token": token,
+      "activeCore": chosenCore,
+      "activeProfile": profile,
+      "dshVersion": finalVer,
+      "bridgeVersion": bridgeVer,
+    ]
+  }
+
+  private func installDshCliCoreOnMac(result: @escaping FlutterResult) {
+    guard let npmPath = detectInstalledNpmExecutable() else {
+      result(["ok": false, "error": "未检测到本机 npm，请先安装 Node.js 或直接安装 DeepSeek Harness.app"])
+      return
+    }
+    managedEngineLock.lock()
+    if installingCliCore {
+      managedEngineLock.unlock()
+      result(["ok": false, "error": "正在安装 DSH 命令行核心，请稍候…"])
+      return
+    }
+    installingCliCore = true
+    managedEngineLock.unlock()
+
+    DispatchQueue.global(qos: .userInitiated).async {
+      defer {
+        self.managedEngineLock.lock()
+        self.installingCliCore = false
+        self.managedEngineLock.unlock()
+      }
+      self.appendManagedLog("[grassbag] 正在执行 npm install -g @deepseek-ai/dsh@latest …")
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: npmPath)
+      proc.arguments = ["install", "-g", "@deepseek-ai/dsh@latest"]
+      var env = ProcessInfo.processInfo.environment
+      env["PATH"] = self.buildEnrichedMacPath()
+      proc.environment = env
+      let pipe = Pipe()
+      proc.standardOutput = pipe
+      proc.standardError = pipe
+      do {
+        try proc.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        let outText = String(data: data, encoding: .utf8) ?? ""
+        for line in outText.components(separatedBy: .newlines).suffix(20) {
+          self.appendManagedLog(line)
+        }
+        if proc.terminationStatus == 0 {
+          let cli = self.detectMacCliCore()
+          DispatchQueue.main.async {
+            result([
+              "ok": cli.healthy,
+              "version": cli.version,
+              "binPath": cli.binPath,
+              "error": cli.healthy ? "" : (cli.error.isEmpty ? "安装完成但未检测到可用 dsh 命令" : cli.error),
+            ])
+          }
+        } else {
+          let tail = outText.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.last ?? "npm 安装失败"
+          DispatchQueue.main.async {
+            result(["ok": false, "error": tail])
+          }
+        }
+      } catch {
+        DispatchQueue.main.async {
+          result(["ok": false, "error": error.localizedDescription])
         }
       }
     }

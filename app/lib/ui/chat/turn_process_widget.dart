@@ -131,6 +131,7 @@ void clearTurnProcessCaches({bool includeMarkdownCaches = false}) {
   _ToolStepRowState._kDetailCacheTotalChars = 0;
   if (includeMarkdownCaches) {
     _clearMarkdownAndCodeRenderLrus();
+    _FencedCodeBlockState._persistedCodeExpandedState.clear();
   }
 }
 
@@ -1717,25 +1718,40 @@ class _LiveAwaitingResponseRow extends ConsumerStatefulWidget {
 
 class _LiveAwaitingResponseRowState extends ConsumerState<_LiveAwaitingResponseRow> {
   Timer? _timer;
+  bool _slowTimerMode = false;
   late final ValueNotifier<int> _elapsedTenthsNotifier;
   late final int _originMs;
 
-  void _syncTimer() {
+  void _syncTimer({bool forceRestart = false}) {
     final active = WidgetsBinding.instance is WidgetsFlutterBinding &&
         widget.waitingInteractionKind == null &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.of(context)?.isCurrent ?? true);
     if (active) {
-      _timer ??= Timer.periodic(const Duration(milliseconds: 100), (_) {
-        if (!mounted || widget.waitingInteractionKind != null) return;
-        final tenths = (DateTime.now().millisecondsSinceEpoch - _originMs) ~/ 100;
-        if (tenths != _elapsedTenthsNotifier.value) {
-          _elapsedTenthsNotifier.value = tenths;
-        }
-      });
+      final elapsedTenths = (DateTime.now().millisecondsSinceEpoch - _originMs) ~/ 100;
+      final wantSlow = elapsedTenths >= 100;
+      if (_timer != null && !forceRestart && _slowTimerMode == wantSlow) return;
+      _timer?.cancel();
+      _slowTimerMode = wantSlow;
+      // Downgrade from 10Hz to 1Hz once elapsed >= 10s (when only integer seconds are displayed).
+      _timer = Timer.periodic(
+        wantSlow ? const Duration(seconds: 1) : const Duration(milliseconds: 100),
+        (_) {
+          if (!mounted || widget.waitingInteractionKind != null) return;
+          final tenths = (DateTime.now().millisecondsSinceEpoch - _originMs) ~/ 100;
+          if (!_slowTimerMode && tenths >= 100) {
+            _syncTimer(forceRestart: true);
+          }
+          final prev = _elapsedTenthsNotifier.value;
+          if (tenths >= 100 ? (tenths ~/ 10 != prev ~/ 10) : (tenths != prev)) {
+            _elapsedTenthsNotifier.value = tenths;
+          }
+        },
+      );
     } else {
       _timer?.cancel();
       _timer = null;
+      _slowTimerMode = false;
     }
   }
 
@@ -3904,6 +3920,7 @@ class _LiveElapsedClock extends StatefulWidget {
 
 class _LiveElapsedClockState extends State<_LiveElapsedClock> {
   Timer? _timer;
+  bool _slowTimerMode = false;
   late final ValueNotifier<int> _tenthsNotifier;
   late int _originMs;
 
@@ -3919,24 +3936,36 @@ class _LiveElapsedClockState extends State<_LiveElapsedClock> {
     }
   }
 
-  void _syncTimer() {
+  void _syncTimer({bool forceRestart = false}) {
     final active = WidgetsBinding.instance is WidgetsFlutterBinding &&
         !widget.paused &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.of(context)?.isCurrent ?? true);
     if (active) {
-      _timer ??= Timer.periodic(const Duration(milliseconds: 100), (_) {
-        if (!mounted || widget.paused) return;
-        final tenths = (DateTime.now().millisecondsSinceEpoch - _originMs) ~/ 100;
-        // After 10s we only display integer seconds, so avoid redundant repaints on sub-second ticks.
-        final prev = _tenthsNotifier.value;
-        if (tenths >= 100 ? (tenths ~/ 10 != prev ~/ 10) : (tenths != prev)) {
-          _tenthsNotifier.value = tenths;
-        }
-      });
+      final elapsedTenths = (DateTime.now().millisecondsSinceEpoch - _originMs) ~/ 100;
+      final wantSlow = elapsedTenths >= 100;
+      if (_timer != null && !forceRestart && _slowTimerMode == wantSlow) return;
+      _timer?.cancel();
+      _slowTimerMode = wantSlow;
+      // Downgrade timer wakeups from 10Hz to 1Hz once elapsed >= 10s (integer seconds only).
+      _timer = Timer.periodic(
+        wantSlow ? const Duration(seconds: 1) : const Duration(milliseconds: 100),
+        (_) {
+          if (!mounted || widget.paused) return;
+          final tenths = (DateTime.now().millisecondsSinceEpoch - _originMs) ~/ 100;
+          if (!_slowTimerMode && tenths >= 100) {
+            _syncTimer(forceRestart: true);
+          }
+          final prev = _tenthsNotifier.value;
+          if (tenths >= 100 ? (tenths ~/ 10 != prev ~/ 10) : (tenths != prev)) {
+            _tenthsNotifier.value = tenths;
+          }
+        },
+      );
     } else {
       _timer?.cancel();
       _timer = null;
+      _slowTimerMode = false;
     }
   }
 
@@ -5194,12 +5223,13 @@ class _BreathingStatusDotState extends State<_BreathingStatusDot>
       vsync: this,
       duration: const Duration(milliseconds: 950),
     );
+    GrassBagGlassConfig.thermalReliefLevelNotifier.addListener(_syncRunState);
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void _syncRunState() {
+    if (!mounted) return;
     final shouldRun = WidgetsBinding.instance is WidgetsFlutterBinding &&
+        GrassBagGlassConfig.thermalReliefLevel < 2 &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.of(context)?.isCurrent ?? true) &&
         !GrassBagMotion.reduceMotion(context);
@@ -5209,11 +5239,19 @@ class _BreathingStatusDotState extends State<_BreathingStatusDot>
     } else if (!shouldRun && _running) {
       _running = false;
       _ctrl.stop();
+      _ctrl.value = 0.5;
     }
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncRunState();
+  }
+
+  @override
   void dispose() {
+    GrassBagGlassConfig.thermalReliefLevelNotifier.removeListener(_syncRunState);
     _ctrl.dispose();
     super.dispose();
   }
@@ -5624,6 +5662,8 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
     }
   }
 
+  int _lastAutoFollowMs = 0;
+
   void _maybeAutoFollowLiveTicker(bool showLiveTicker, int textLen) {
     if (!showLiveTicker) {
       _lastLiveTextLen = textLen;
@@ -5631,19 +5671,26 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
     }
     if (textLen > _lastLiveTextLen) {
       _lastLiveTextLen = textLen;
-      if (!_scrollScheduled) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final minIntervalMs = GrassBagGlassConfig.thermalReliefLevel >= 2 ? 180 : 85;
+      if (!_scrollScheduled && nowMs - _lastAutoFollowMs >= minIntervalMs) {
         _scrollScheduled = true;
+        _lastAutoFollowMs = nowMs;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           _scrollScheduled = false;
           if (!mounted || !_thinkScrollCtrl.hasClients) return;
           final max = _thinkScrollCtrl.position.maxScrollExtent;
           final delta = max - _thinkScrollCtrl.offset;
           if (max > 0 && delta > 1.5) {
-            if (!GrassBagMotion.reduceMotion(context) && delta < 60.0) {
+            // Avoid spawning a brand-new 120Hz ScrollPosition AnimationController on every
+            // reasoning token during 60s DeepSeek R1 traces: jump cleanly when warm or fast!
+            if (GrassBagGlassConfig.thermalReliefLevel == 0 &&
+                !GrassBagMotion.reduceMotion(context) &&
+                delta < 48.0) {
               unawaited(
                 _thinkScrollCtrl.animateTo(
                   max,
-                  duration: const Duration(milliseconds: 90),
+                  duration: const Duration(milliseconds: 80),
                   curve: Curves.easeOut,
                 ),
               );
@@ -5852,6 +5899,22 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                 }
                 tickerText = '…${tickerText.substring(cut)}';
               }
+              final tickerBgColor = thinkSolid
+                  ? t.fill1
+                  : (t.isDark
+                      ? const Color(0xFF0E1724).withValues(alpha: 0.42)
+                      : Colors.white.withValues(alpha: 0.56));
+              final fadeCapColor = thinkSolid
+                  ? t.fill1
+                  : (t.isDark
+                      ? Color.alphaBlend(
+                          const Color(0xFF0E1724).withValues(alpha: 0.42),
+                          t.bgSolid,
+                        )
+                      : Color.alphaBlend(
+                          Colors.white.withValues(alpha: 0.56),
+                          t.bgSolid,
+                        ));
               return Padding(
                 key: const ValueKey('thinking-live-ticker'),
                 padding: const EdgeInsets.only(left: 10, top: 2, bottom: 6),
@@ -5863,11 +5926,7 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                     child: Container(
                       padding: const EdgeInsets.fromLTRB(11, 7, 11, 7),
                       decoration: BoxDecoration(
-                        color: thinkSolid
-                            ? t.fill1
-                            : (t.isDark
-                                ? const Color(0xFF0E1724).withValues(alpha: 0.42)
-                                : Colors.white.withValues(alpha: 0.56)),
+                        color: tickerBgColor,
                         border: Border(
                           left: BorderSide(
                             color: t.primary.withValues(alpha: 0.68),
@@ -5880,33 +5939,42 @@ class _ThinkingStepRowState extends ConsumerState<_ThinkingStepRow> {
                           ConstrainedBox(
                             constraints: const BoxConstraints(maxHeight: 60),
                             child: RepaintBoundary(
-                              child: ShaderMask(
-                                blendMode: BlendMode.dstIn,
-                                shaderCallback: (rect) => const LinearGradient(
-                                  begin: Alignment.topCenter,
-                                  end: Alignment.bottomCenter,
-                                  stops: [0.0, 0.20, 1.0],
-                                  colors: [
-                                    Colors.transparent,
-                                    Colors.black,
-                                    Colors.black,
-                                  ],
-                                ).createShader(rect),
-                                child: IgnorePointer(
-                                  child: SingleChildScrollView(
-                                    controller: _thinkScrollCtrl,
-                                    physics: const NeverScrollableScrollPhysics(),
-                                    child: Padding(
-                                      padding: const EdgeInsets.only(right: 40),
-                                      child: Text(
-                                        tickerText,
-                                        style: TextStyle(
-                                          fontSize: 12.2,
-                                          height: 1.48,
-                                          color: t.text2.withValues(alpha: 0.90),
-                                        ),
+                              child: IgnorePointer(
+                                child: SingleChildScrollView(
+                                  controller: _thinkScrollCtrl,
+                                  physics: const NeverScrollableScrollPhysics(),
+                                  child: Padding(
+                                    padding: const EdgeInsets.only(right: 40),
+                                    child: Text(
+                                      tickerText,
+                                      style: TextStyle(
+                                        fontSize: 12.2,
+                                        height: 1.48,
+                                        color: t.text2.withValues(alpha: 0.90),
                                       ),
                                     ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          // Zero-saveLayer top fade overlay (eliminates 60-120Hz ShaderMask offscreen
+                          // GPU render-target allocation during long DeepSeek R1 thinking streams).
+                          Positioned(
+                            top: 0,
+                            left: 0,
+                            right: 38,
+                            height: 14,
+                            child: IgnorePointer(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topCenter,
+                                    end: Alignment.bottomCenter,
+                                    colors: [
+                                      fadeCapColor,
+                                      fadeCapColor.withValues(alpha: 0.0),
+                                    ],
                                   ),
                                 ),
                               ),
@@ -9176,9 +9244,19 @@ class _AssistantBodyState extends State<_AssistantBody>
     final step = _charBudget.floor();
     if (step <= 0) return;
 
-    // Consistent 60Hz (15.5ms) pacing across both prose AND code blocks (code highlighting is
-    // already line-cached, so keeping 60Hz eliminates any sudden 60Hz -> 30Hz drop!).
-    const minEmitUs = 15500;
+    // Adaptive pacing: keep crisp 60Hz (15.5ms) for normal prose when cool, and smoothly
+    // step down to ~35Hz (28.5ms) / ~24Hz (42ms) during long open code/table tails or
+    // device thermal relief so Flutter never re-layouts 300-line paragraphs at 60Hz!
+    final unsettledTailLen = _revealedLen - _settledLen;
+    final thermalLevel = GrassBagGlassConfig.thermalReliefLevel;
+    final int minEmitUs;
+    if (thermalLevel >= 2 || unsettledTailLen > 5000) {
+      minEmitUs = 42000;
+    } else if (thermalLevel >= 1 || unsettledTailLen > 1800) {
+      minEmitUs = 28500;
+    } else {
+      minEmitUs = 15500;
+    }
     if (_lastEmitElapsed != null &&
         (elapsed - _lastEmitElapsed!).inMicroseconds < minEmitUs &&
         _revealedLen + step < targetLen) {
@@ -14536,6 +14614,8 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
   // even a 300-line block with `/* ... */` tokenizes ONLY the active tail line in O(line)!
   String _cachedLineLang = '';
   bool? _cachedLineIsDark;
+  String _cachedLineSource = '';
+  int _cachedLastLineOffset = 0;
   final List<String> _cachedLines = [];
   final List<bool> _cachedLineEndInComment = [];
   final List<InlineSpan> _cachedLineSpans = [];
@@ -14650,32 +14730,64 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
       if (_cachedLineLang != lang || _cachedLineIsDark != isDark) {
         _cachedLineLang = lang;
         _cachedLineIsDark = isDark;
+        _cachedLineSource = '';
+        _cachedLastLineOffset = 0;
         _cachedLines.clear();
         _cachedLineEndInComment.clear();
         _cachedLineSpans.clear();
       }
-      final lines = displayText.split('\n');
-      var common = 0;
-      final limit = math.min(_cachedLines.length, lines.length);
-      // Completed lines before the final line hit O(1) string equality!
-      while (common < limit - 1 && _cachedLines[common] == lines[common]) {
-        common++;
+      // O(tail) monotonic-append fast path: avoids `displayText.split('\n')` allocating
+      // hundreds of String objects on every streaming frame of a 200-500 line code block!
+      final canAppendFastPath = _cachedLines.isNotEmpty &&
+          _cachedLineSource.isNotEmpty &&
+          _cachedLastLineOffset <= _cachedLineSource.length &&
+          displayText.length >= _cachedLineSource.length &&
+          displayText.startsWith(_cachedLineSource);
+      if (canAppendFastPath) {
+        final common = _cachedLines.length - 1;
+        _cachedLines.removeLast();
+        _cachedLineEndInComment.removeLast();
+        _cachedLineSpans.removeLast();
+        var inComment = common > 0 ? _cachedLineEndInComment[common - 1] : false;
+        final tailLines = displayText.substring(_cachedLastLineOffset).split('\n');
+        for (var i = 0; i < tailLines.length; i++) {
+          final lineText = tailLines[i];
+          final lineWithNl = i == tailLines.length - 1 ? lineText : '$lineText\n';
+          final res =
+              _highlightLineIncremental(lineWithNl, effectiveLang, inComment, isDark: isDark);
+          inComment = res.endInBlockComment;
+          _cachedLines.add(lineText);
+          _cachedLineEndInComment.add(inComment);
+          _cachedLineSpans.add(res.span);
+        }
+      } else {
+        final lines = displayText.split('\n');
+        var common = 0;
+        final limit = math.min(_cachedLines.length, lines.length);
+        // Completed lines before the final line hit O(1) string equality!
+        while (common < limit - 1 && _cachedLines[common] == lines[common]) {
+          common++;
+        }
+        if (common < _cachedLines.length) {
+          _cachedLines.removeRange(common, _cachedLines.length);
+          _cachedLineEndInComment.removeRange(common, _cachedLineEndInComment.length);
+          _cachedLineSpans.removeRange(common, _cachedLineSpans.length);
+        }
+        var inComment = common > 0 ? _cachedLineEndInComment[common - 1] : false;
+        for (var i = common; i < lines.length; i++) {
+          final lineText = lines[i];
+          final lineWithNl = i == lines.length - 1 ? lineText : '$lineText\n';
+          final res =
+              _highlightLineIncremental(lineWithNl, effectiveLang, inComment, isDark: isDark);
+          inComment = res.endInBlockComment;
+          _cachedLines.add(lineText);
+          _cachedLineEndInComment.add(inComment);
+          _cachedLineSpans.add(res.span);
+        }
       }
-      if (common < _cachedLines.length) {
-        _cachedLines.removeRange(common, _cachedLines.length);
-        _cachedLineEndInComment.removeRange(common, _cachedLineEndInComment.length);
-        _cachedLineSpans.removeRange(common, _cachedLineSpans.length);
-      }
-      var inComment = common > 0 ? _cachedLineEndInComment[common - 1] : false;
-      for (var i = common; i < lines.length; i++) {
-        final lineText = lines[i];
-        final lineWithNl = i == lines.length - 1 ? lineText : '$lineText\n';
-        final res = _highlightLineIncremental(lineWithNl, effectiveLang, inComment, isDark: isDark);
-        inComment = res.endInBlockComment;
-        _cachedLines.add(lineText);
-        _cachedLineEndInComment.add(inComment);
-        _cachedLineSpans.add(res.span);
-      }
+      _cachedLineSource = displayText;
+      final lastNl = displayText.lastIndexOf('\n');
+      _cachedLastLineOffset = lastNl >= 0 ? lastNl + 1 : 0;
       baseSpan = TextSpan(
         style: TextStyle(
           fontFamily: 'monospace',
@@ -15256,14 +15368,28 @@ class _FencedCodeBlockState extends State<_FencedCodeBlock> {
                     },
                   ),
                 )
+              else if (widget.isStreaming || !isLong)
+                Stack(
+                  children: [
+                    _softWrap
+                        ? Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: _buildCodeText(displayText, t),
+                          )
+                        : _HorizontalCodeScroller(
+                            controller: _hCtrl,
+                            fadeColor: t.codeBg,
+                            child: _buildCodeText(displayText, t),
+                          ),
+                  ],
+                )
               else
                 AnimatedSize(
-                  duration: widget.isStreaming
-                      ? Duration.zero
-                      : GrassBagMotion.duration(
-                          context,
-                          GrassBagMotion.disclosureDuration,
-                        ),
+                  duration: GrassBagMotion.duration(
+                    context,
+                    GrassBagMotion.disclosureDuration,
+                    reduced: const Duration(milliseconds: 1),
+                  ),
                   curve: Curves.easeOutCubic,
                   alignment: Alignment.topCenter,
                   child: Stack(
@@ -15704,12 +15830,21 @@ class _LiveStreamingCaretState extends State<_LiveStreamingCaret>
       duration: const Duration(milliseconds: 780),
       value: 1.0,
     );
+    GrassBagGlassConfig.thermalReliefLevelNotifier.addListener(_onThermalChanged);
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
+  void _onThermalChanged() {
+    if (!mounted) return;
+    final prevRunning = _running;
+    _syncRunState();
+    if (prevRunning != _running) {
+      setState(() {});
+    }
+  }
+
+  void _syncRunState() {
     final shouldRun = WidgetsBinding.instance is WidgetsFlutterBinding &&
+        GrassBagGlassConfig.thermalReliefLevel < 2 &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.of(context)?.isCurrent ?? true) &&
         !GrassBagMotion.reduceMotion(context);
@@ -15724,7 +15859,14 @@ class _LiveStreamingCaretState extends State<_LiveStreamingCaret>
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncRunState();
+  }
+
+  @override
   void dispose() {
+    GrassBagGlassConfig.thermalReliefLevelNotifier.removeListener(_onThermalChanged);
     _ctrl.dispose();
     super.dispose();
   }

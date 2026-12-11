@@ -3080,6 +3080,17 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         )
     }
 
+    fun notifyMemoryPressure(level: Int, severe: Boolean) {
+        if (detached || eventSink == null) return
+        sendEvent(
+            "device.memory_pressure",
+            mapOf(
+                "level" to level,
+                "severe" to severe
+            )
+        )
+    }
+
     private fun readPowerThermalSnapshot(): Map<String, Any> {
         val pm = activity.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val powerSave = runCatching { pm?.isPowerSaveMode == true }.getOrDefault(false)
@@ -3089,10 +3100,20 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         } else {
             0
         }
+        // Two-tier adaptive relief:
+        // Level 1 (LIGHT thermal or Power Save): cap display to 60Hz, liquid -> frosted, 35Hz stream pacing.
+        // Level 2 (MODERATE+ thermal): drop glass to solid (0 GPU blur), pause idle pulse tickers, 24Hz pacing.
+        val reliefLevel = when {
+            thermal >= PowerManager.THERMAL_STATUS_MODERATE -> 2
+            powerSave || thermal >= PowerManager.THERMAL_STATUS_LIGHT -> 1
+            else -> 0
+        }
         return mapOf(
             "powerSaveMode" to powerSave,
             "thermalStatus" to thermal,
-            "shouldThrottleGlass" to (powerSave || thermal >= 2)
+            "thermalReliefLevel" to reliefLevel,
+            "shouldThrottleGlass" to (reliefLevel >= 1),
+            "severeThermalRelief" to (reliefLevel >= 2)
         )
     }
 
@@ -3106,6 +3127,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         runCatching {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
+                    mainHandler.post {
+                        (activity as? MainActivity)?.refreshDisplayRefreshRateForThermal()
+                    }
                     emitPowerThermalState()
                 }
             }
@@ -3121,6 +3145,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             runCatching {
                 val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return@runCatching
                 val listener = PowerManager.OnThermalStatusChangedListener { _ ->
+                    mainHandler.post {
+                        (activity as? MainActivity)?.refreshDisplayRefreshRateForThermal()
+                    }
                     emitPowerThermalState()
                 }
                 thermalListenerObj = listener

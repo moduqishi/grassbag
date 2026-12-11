@@ -13,7 +13,12 @@ import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/grassbag_sheets.dart';
 import 'flutter_impeller_backend.dart';
+import 'mini_app_capabilities.dart';
+import 'mini_app_permissions.dart';
+import 'scripting_runtime.dart';
+import 'scripting_widget_renderer.dart';
 import 'ui_adapter_renderer.dart';
+import 'ui_backend.dart';
 import 'ui_expression.dart';
 import 'ui_protocol.dart';
 import 'ui_viewport.dart';
@@ -451,6 +456,7 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
     this.onEditSchema,
     this.onSendPrompt,
     this.onOpenHostSettings,
+    this.onConsoleChanged,
   });
 
   final GbMiniAppPackage package;
@@ -459,6 +465,7 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
   final VoidCallback? onEditSchema;
   final FutureOr<void> Function(String prompt)? onSendPrompt;
   final VoidCallback? onOpenHostSettings;
+  final ValueChanged<List<ScriptingConsoleEntry>>? onConsoleChanged;
 
   @override
   ConsumerState<GbMiniAppHostRunner> createState() => _GbMiniAppHostRunnerState();
@@ -466,13 +473,18 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
 
 class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   GbMiniAppController? _ownedController;
+  ScriptingEngine? _scriptingEngine;
+  MiniAppHostBridge? _scriptingBridge;
+  String _lastScriptingSignature = '';
 
   GbMiniAppController get _ctrl => widget.controller ?? _ownedController!;
 
   @override
   void initState() {
     super.initState();
-    if (widget.controller == null) {
+    if (widget.package.isScripting) {
+      _bootScriptingEngine(widget.package);
+    } else if (widget.controller == null) {
       _ownedController = GbMiniAppController(
         package: widget.package,
         persistState: !widget.embedded,
@@ -481,11 +493,116 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     }
   }
 
+  String _scriptingSignatureFor(GbMiniAppPackage pkg) =>
+      jsonEncode(<String, Object?>{
+        'id': pkg.id,
+        'entry': pkg.entryFile,
+        'files': pkg.files,
+      });
+
+  void _disposeScripting() {
+    _scriptingEngine?.removeListener(_onScriptingEngineChanged);
+    _scriptingEngine?.dispose();
+    _scriptingEngine = null;
+    _scriptingBridge?.dispose();
+    _scriptingBridge = null;
+  }
+
+  void _onScriptingEngineChanged() {
+    final eng = _scriptingEngine;
+    if (eng != null && widget.onConsoleChanged != null) {
+      widget.onConsoleChanged!(eng.consoleEntries);
+    }
+  }
+
+  void _bootScriptingEngine(GbMiniAppPackage pkg) {
+    _disposeScripting();
+    _lastScriptingSignature = _scriptingSignatureFor(pkg);
+    final bridge = MiniAppHostBridge(
+      package: pkg,
+      contextGetter: () => mounted ? context : null,
+      readAppState: () => mounted ? ref.read(appProvider) : null,
+      readAppController: () => mounted ? ref.read(appProvider.notifier) : null,
+      onOpenHostSettings: widget.onOpenHostSettings,
+      onToast: (msg, tone) {
+        if (mounted) ref.read(appProvider.notifier).showToast(msg, tone: tone);
+      },
+      onSendPrompt: (prompt) async {
+        if (widget.onSendPrompt != null) {
+          await widget.onSendPrompt!(prompt);
+          return;
+        }
+        if (!mounted) return;
+        final appCtrl = ref.read(appProvider.notifier);
+        final snap = ref.read(appProvider);
+        if (snap.connectionPhase != ConnectionPhase.connected) {
+          await Clipboard.setData(ClipboardData(text: prompt));
+          appCtrl.showToast('当前未连接主机，提示词已复制到剪贴板', tone: ToastTone.info);
+          return;
+        }
+        unawaited(appCtrl.sendPrompt(prompt));
+        appCtrl.showToast('已发送至 GrassBag 对话', tone: ToastTone.ok);
+        if (!widget.embedded && mounted) {
+          Navigator.of(context).popUntil((r) => r.isFirst);
+        }
+      },
+      persistKv: !widget.embedded,
+    );
+
+    final engine = ScriptingEngine(
+      files: pkg.files.isNotEmpty
+          ? pkg.files
+          : <String, String>{pkg.entryFile: ''},
+      entryFile: pkg.entryFile,
+      hostBindingsBuilder: bridge.buildBindings,
+      colorSchemeProvider: () {
+        if (!mounted) return 'dark';
+        return Theme.of(context).brightness == Brightness.dark ? 'dark' : 'light';
+      },
+      onExitRequested: () {
+        if (!widget.embedded && mounted) {
+          Navigator.of(context).maybePop();
+        }
+      },
+    );
+    engine.addListener(_onScriptingEngineChanged);
+    _scriptingBridge = bridge;
+    _scriptingEngine = engine;
+
+    unawaited(() async {
+      await bridge.hydrate();
+      if (_scriptingEngine == engine && !engine.disposed) {
+        await engine.start();
+      }
+    }());
+  }
+
   @override
   void didUpdateWidget(covariant GbMiniAppHostRunner oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.controller == null && _ownedController != null) {
-      if (oldWidget.package.id != widget.package.id ||
+    if (widget.package.isScripting) {
+      if (_ownedController != null) {
+        _ownedController?.dispose();
+        _ownedController = null;
+      }
+      final nextSig = _scriptingSignatureFor(widget.package);
+      if (_scriptingEngine == null || nextSig != _lastScriptingSignature) {
+        _bootScriptingEngine(widget.package);
+      }
+      return;
+    }
+
+    if (_scriptingEngine != null) {
+      _disposeScripting();
+    }
+    if (widget.controller == null) {
+      if (_ownedController == null) {
+        _ownedController = GbMiniAppController(
+          package: widget.package,
+          persistState: !widget.embedded,
+        );
+        unawaited(_ownedController!.hydrate());
+      } else if (oldWidget.package.id != widget.package.id ||
           jsonEncode(oldWidget.package.toJson()) != jsonEncode(widget.package.toJson())) {
         _ownedController!.updatePackage(
           widget.package,
@@ -497,6 +614,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
 
   @override
   void dispose() {
+    _disposeScripting();
     _ownedController?.dispose();
     super.dispose();
   }
@@ -572,9 +690,383 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     );
   }
 
+  Future<void> _showScriptingConsoleSheet(GrassBagGlassTier tier) async {
+    final engine = _scriptingEngine;
+    if (engine == null) return;
+    await showGrassBagSheet<void>(
+      context,
+      title: '开发者控制台',
+      subtitle: '${widget.package.name} · 共 ${engine.consoleEntries.length} 条日志',
+      icon: CupertinoIcons.chevron_left_slash_chevron_right,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        return ListenableBuilder(
+          listenable: engine,
+          builder: (ctx, _) {
+            final logs = engine.consoleEntries;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: GrassBagSecondaryGlassButton(
+                        label: '复制全部日志',
+                        icon: CupertinoIcons.doc_on_doc,
+                        height: 36,
+                        tier: tier,
+                        onTap: () async {
+                          final text = logs
+                              .map((e) => '[${e.level.toUpperCase()}] ${e.message}')
+                              .join('\n');
+                          await Clipboard.setData(ClipboardData(text: text));
+                          if (mounted) {
+                            ref
+                                .read(appProvider.notifier)
+                                .showToast('已复制控制台输出', tone: ToastTone.ok);
+                          }
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    GrassBagSecondaryGlassButton(
+                      label: '清空',
+                      icon: CupertinoIcons.trash,
+                      height: 36,
+                      tier: tier,
+                      onTap: engine.clearConsole,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                GrassBagSheetSection(
+                  padding: const EdgeInsets.all(12),
+                  children: [
+                    if (logs.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        child: Text(
+                          '暂无控制台日志。脚本中的 console.log / warn / error 输出将实时显示在这里。',
+                          style: TextStyle(fontSize: 12.5, color: t.text3),
+                        ),
+                      )
+                    else
+                      for (final entry in logs.reversed.take(80))
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                decoration: ShapeDecoration(
+                                  color: (entry.level == 'error'
+                                          ? t.err
+                                          : (entry.level == 'warn' ? t.warn : t.primary))
+                                      .withValues(alpha: 0.14),
+                                  shape: const StadiumBorder(),
+                                ),
+                                child: Text(
+                                  entry.level.toUpperCase(),
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w700,
+                                    color: entry.level == 'error'
+                                        ? t.err
+                                        : (entry.level == 'warn' ? t.warn : t.primary),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: SelectableText(
+                                  entry.message,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    height: 1.4,
+                                    fontFamily: 'SF Mono',
+                                    fontFamilyFallback: const ['Menlo', 'monospace'],
+                                    color: t.text,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                  ],
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildScriptingRunner(BuildContext context, GrassBagAppState appState) {
+    final engine = _scriptingEngine;
+    final t = GrassBagTokens.of(context);
+    if (engine == null) {
+      return const Center(child: CupertinoActivityIndicator());
+    }
+
+    return ListenableBuilder(
+      listenable: engine,
+      builder: (ctx, _) {
+        final vnode = engine.renderResolvedTree();
+        final err = engine.lastError;
+        final hasErrLog = engine.consoleEntries.any((e) => e.level == 'error');
+
+        Widget renderedBody;
+        if (err != null && err.isNotEmpty) {
+          renderedBody = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              GrassBagStatusBanner(
+                tone: GrassBagBannerTone.error,
+                icon: CupertinoIcons.exclamationmark_triangle_fill,
+                title: 'Scripting 运行错误',
+                message: err,
+                borderRadius: 18,
+                padding: const EdgeInsets.all(14),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: GrassBagPrimaryGlassButton(
+                      label: '重新运行脚本',
+                      icon: CupertinoIcons.refresh,
+                      height: 38,
+                      tier: appState.glassTier,
+                      onTap: () => unawaited(engine.start()),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: GrassBagSecondaryGlassButton(
+                      label: '查看控制台',
+                      icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                      height: 38,
+                      tier: appState.glassTier,
+                      onTap: () => unawaited(_showScriptingConsoleSheet(appState.glassTier)),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          );
+        } else if (vnode == null) {
+          renderedBody = GrassBagUiAdapter.of(ctx).buildEmptyState(
+            ctx,
+            icon: CupertinoIcons.sparkles,
+            title: engine.exited ? '脚本已执行完成' : '正在启动 Scripting 引擎…',
+            subtitle: engine.exited
+                ? (engine.consoleEntries.isNotEmpty
+                    ? engine.consoleEntries.last.message
+                    : '可通过右上角控制台查看脚本输出或点击重新运行')
+                : '支持 TSX / React Hooks / SwiftUI 视图与 GrassBag 全部原生能力',
+            actionLabel: engine.exited ? '重新运行' : null,
+            onAction: engine.exited ? () => unawaited(engine.start()) : null,
+            tier: appState.glassTier,
+          );
+        } else {
+          final treeWidget = ScriptingVNodeRenderer(
+            node: vnode,
+            engine: engine,
+            tier: appState.glassTier,
+            onCopied: (label) =>
+                ref.read(appProvider.notifier).showToast('已复制 $label', tone: ToastTone.ok),
+          );
+
+          if (engine.isWidgetMode) {
+            renderedBody = Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Row(
+                    children: [
+                      GrassBagUiAdapter.of(ctx).buildBadge(
+                        ctx,
+                        label: 'Widget 桌面小组件预览',
+                        tone: GbSemanticTone.accent,
+                      ),
+                    ],
+                  ),
+                ),
+                GrassBagCard(
+                  borderRadius: 26,
+                  padding: const EdgeInsets.all(16),
+                  child: treeWidget,
+                ),
+              ],
+            );
+          } else {
+            renderedBody = Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (engine.hasPresentedModal && engine.activeIsSheet)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: Row(
+                      children: [
+                        GrassBagSecondaryGlassButton(
+                          label: '关闭弹窗',
+                          icon: CupertinoIcons.xmark,
+                          height: 34,
+                          tier: appState.glassTier,
+                          onTap: () => engine.dismissPresented(),
+                        ),
+                      ],
+                    ),
+                  ),
+                treeWidget,
+              ],
+            );
+          }
+        }
+
+        if (widget.embedded) {
+          return renderedBody;
+        }
+
+        final metrics = GbViewportMetrics.of(ctx);
+        final topPad = metrics.effectiveTopInset;
+        final botPad = metrics.bottomSafeInset;
+        final isWide = metrics.size.width >= 760.0;
+
+        return GrassBagGlassPage(
+          child: Scaffold(
+            backgroundColor: Colors.transparent,
+            body: GrassBagScrollProgressHost(
+              builder: (scrollCtx, scrollProgress) => Stack(
+                children: [
+                  Positioned.fill(
+                    child: SingleChildScrollView(
+                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                      physics: const BouncingScrollPhysics(
+                        parent: AlwaysScrollableScrollPhysics(),
+                      ),
+                      padding: EdgeInsets.fromLTRB(
+                        16,
+                        topPad + 78,
+                        16,
+                        44 + botPad,
+                      ),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxWidth: isWide ? 760.0 : double.infinity,
+                          ),
+                          child: renderedBody,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: GrassBagUnifiedHeader(
+                      title: widget.package.name,
+                      subtitle: widget.package.subtitle.isNotEmpty
+                          ? widget.package.subtitle
+                          : 'Scripting TSX 原生小程序',
+                      tier: appState.glassTier,
+                      scrollProgressListenable: scrollProgress,
+                      onBack: () {
+                        if (engine.hasPresentedModal && engine.activeIsSheet) {
+                          engine.dismissPresented();
+                        } else {
+                          Navigator.of(ctx).pop();
+                        }
+                      },
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          GrassBagGlassCircleButton(
+                            icon: CupertinoIcons.lock_shield,
+                            tooltip: '权限与能力管理',
+                            tier: appState.glassTier,
+                            useOwnLayer: false,
+                            onTap: () => unawaited(
+                              showMiniAppPermissionsSheet(
+                                ctx,
+                                widget.package,
+                                tier: appState.glassTier,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              GrassBagGlassCircleButton(
+                                icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                                tooltip: '开发者控制台',
+                                tier: appState.glassTier,
+                                useOwnLayer: false,
+                                onTap: () =>
+                                    unawaited(_showScriptingConsoleSheet(appState.glassTier)),
+                              ),
+                              if (hasErrLog || (err != null && err.isNotEmpty))
+                                Positioned(
+                                  right: 2,
+                                  top: 2,
+                                  child: Container(
+                                    width: 8,
+                                    height: 8,
+                                    decoration: BoxDecoration(
+                                      color: t.err,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          if (widget.onEditSchema != null) ...[
+                            const SizedBox(width: 6),
+                            GrassBagGlassCircleButton(
+                              icon: CupertinoIcons.pencil,
+                              tooltip: '编辑小程序源码',
+                              tier: appState.glassTier,
+                              useOwnLayer: false,
+                              onTap: widget.onEditSchema!,
+                            ),
+                          ],
+                          const SizedBox(width: 6),
+                          GrassBagGlassCircleButton(
+                            icon: CupertinoIcons.arrow_counterclockwise,
+                            tooltip: '重新运行脚本',
+                            tier: appState.glassTier,
+                            useOwnLayer: false,
+                            onTap: () => unawaited(engine.start()),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const GrassBagToastOverlay(bottomOffset: 28),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final appState = ref.watch(appProvider);
+    if (widget.package.isScripting) {
+      return _buildScriptingRunner(context, appState);
+    }
     final t = GrassBagTokens.of(context);
     final hostMap = _buildHostContext(appState);
 

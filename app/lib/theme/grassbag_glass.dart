@@ -56,9 +56,44 @@ abstract final class GrassBagGlassConfig {
   /// `1.0` = vivid prismatic refraction & chromatic dispersion across all floating chrome.
   static const double defaultOpticalStrength = 0.50;
 
-  /// Runtime thermal / Battery Saver relief flag automatically synced from Android `PowerManager`.
-  /// When active, `liquid` chrome gracefully steps down to `frosted` to save GPU shader power.
-  static bool thermalReliefActive = false;
+  /// Reactive two-tier thermal / Battery Saver relief level synced from Android `PowerManager`:
+  /// - `0`: Normal (full Liquid Glass + 120Hz display + full animations)
+  /// - `1`: Light thermal / Power Save (step `liquid` -> `frosted`, 60Hz display, ~35Hz stream pacing)
+  /// - `2`: Moderate+ thermal (step all glass -> `solid` zero-blur, pause decorative pulse tickers, ~24Hz pacing)
+  static final ValueNotifier<int> thermalReliefLevelNotifier = ValueNotifier<int>(0);
+
+  static int get thermalReliefLevel => thermalReliefLevelNotifier.value;
+
+  static set thermalReliefLevel(int value) {
+    final clamped = value.clamp(0, 2);
+    if (thermalReliefLevelNotifier.value != clamped) {
+      thermalReliefLevelNotifier.value = clamped;
+    }
+  }
+
+  /// Backward-compatible boolean view (`true` whenever `thermalReliefLevel >= 1`).
+  static bool get thermalReliefActive => thermalReliefLevel >= 1;
+
+  static set thermalReliefActive(bool active) {
+    if (active) {
+      if (thermalReliefLevel < 1) thermalReliefLevel = 1;
+    } else {
+      thermalReliefLevel = 0;
+    }
+  }
+
+  /// Pure tier resolver applying [thermalReliefLevel] without requiring a [BuildContext].
+  static GrassBagGlassTier applyThermalRelief(
+    GrassBagGlassTier requested, {
+    int? levelOverride,
+  }) {
+    final level = (levelOverride ?? thermalReliefLevel).clamp(0, 2);
+    if (level >= 2) return GrassBagGlassTier.solid;
+    if (level >= 1 && requested == GrassBagGlassTier.liquid) {
+      return GrassBagGlassTier.frosted;
+    }
+    return requested;
+  }
 
   /// Maps user-facing optical strength (`0.0..1.0`) onto shader `chromaticAberration` so:
   /// - `0.0` cleanly disables RGB channel splitting (`0.0`)
@@ -708,14 +743,15 @@ GrassBagGlassTier resolveEffectiveGlassTier(
   BuildContext context,
   GrassBagGlassTier requested,
 ) {
+  // Subscribe to GrassBagGlassTierScope so thermal tier step-downs (liquid -> frosted -> solid)
+  // immediately rebuild every floating chrome surface even when the parent widget passes a
+  // constant or preference-level `tier`.
+  GrassBagGlassTierScope.maybeOf(context);
   if (MediaQuery.highContrastOf(context) ||
       GlassAccessibilityData.of(context).reduceTransparency) {
     return GrassBagGlassTier.solid;
   }
-  if (requested == GrassBagGlassTier.liquid && GrassBagGlassConfig.thermalReliefActive) {
-    return GrassBagGlassTier.frosted;
-  }
-  return requested;
+  return GrassBagGlassConfig.applyThermalRelief(requested);
 }
 
 /// Resolves the ambient [GrassBagGlassTier] from [GrassBagGlassTierScope] (or falls back
@@ -728,9 +764,10 @@ GrassBagGlassTier resolveAmbientGlassTier(BuildContext context) {
   }
   final scoped = GrassBagGlassTierScope.maybeOf(context);
   if (scoped != null) {
-    return (scoped == GrassBagGlassTier.liquid && GrassBagGlassConfig.thermalReliefActive)
-        ? GrassBagGlassTier.frosted
-        : scoped;
+    return GrassBagGlassConfig.applyThermalRelief(scoped);
+  }
+  if (GrassBagGlassConfig.thermalReliefLevel >= 2) {
+    return GrassBagGlassTier.solid;
   }
   final glassTheme = GlassTheme.maybeOf(context)?.data;
   if (glassTheme?.light.quality == GlassQuality.minimal) {
@@ -6783,11 +6820,29 @@ class _GrassBagStatusDotState extends State<GrassBagStatusDot>
   bool _routeCurrent = true;
   bool _animationsEnabled = true;
 
+  @override
+  void initState() {
+    super.initState();
+    GrassBagGlassConfig.thermalReliefLevelNotifier.addListener(_onThermalReliefChanged);
+  }
+
+  void _onThermalReliefChanged() {
+    if (!mounted) return;
+    final prevCtrl = _ctrl;
+    _syncController();
+    if ((prevCtrl == null) != (_ctrl == null)) {
+      setState(() {});
+    }
+  }
+
   void _syncController() {
-    // Only spin an infinite pulse ticker on real app bindings when this route is foremost
-    // and OS animations are enabled — prevents sheets/dialogs above from re-blurring at 120Hz
-    // and lets flutter_test `pumpAndSettle()` finish cleanly!
-    final canAnimate = widget.pulsing && WidgetsBinding.instance is WidgetsFlutterBinding;
+    // Only spin an infinite pulse ticker on real app bindings when this route is foremost,
+    // OS animations are enabled, and device is not in severe/moderate thermal relief —
+    // prevents floating glass bars from re-blurring at 120Hz when warm and lets
+    // flutter_test `pumpAndSettle()` finish cleanly!
+    final thermalPaused = GrassBagGlassConfig.thermalReliefLevel >= 2;
+    final canAnimate =
+        widget.pulsing && !thermalPaused && WidgetsBinding.instance is WidgetsFlutterBinding;
     if (!canAnimate) {
       _ctrl?.dispose();
       _ctrl = null;
@@ -6831,6 +6886,7 @@ class _GrassBagStatusDotState extends State<GrassBagStatusDot>
 
   @override
   void dispose() {
+    GrassBagGlassConfig.thermalReliefLevelNotifier.removeListener(_onThermalReliefChanged);
     _ctrl?.dispose();
     super.dispose();
   }
@@ -11039,10 +11095,21 @@ class _GrassBagShimmerTextState extends State<GrassBagShimmerText>
       vsync: this,
       duration: const Duration(milliseconds: 1750),
     );
+    GrassBagGlassConfig.thermalReliefLevelNotifier.addListener(_onThermalChanged);
+  }
+
+  void _onThermalChanged() {
+    if (!mounted) return;
+    final wasRunning = _running;
+    _syncAnim();
+    if (wasRunning != _running) {
+      setState(() {});
+    }
   }
 
   void _syncAnim() {
     final shouldRun = widget.enabled &&
+        GrassBagGlassConfig.thermalReliefLevel < 2 &&
         WidgetsBinding.instance is WidgetsFlutterBinding &&
         TickerMode.valuesOf(context).enabled &&
         (ModalRoute.of(context)?.isCurrent ?? true) &&
@@ -11072,6 +11139,7 @@ class _GrassBagShimmerTextState extends State<GrassBagShimmerText>
 
   @override
   void dispose() {
+    GrassBagGlassConfig.thermalReliefLevelNotifier.removeListener(_onThermalChanged);
     _measureTp?.dispose();
     _measureTp = null;
     _shimmerTp?.dispose();

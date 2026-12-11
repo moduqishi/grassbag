@@ -1,5 +1,6 @@
 package dev.grassbag.grassbag
 
+import android.app.ActivityManager
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -2738,8 +2739,9 @@ class RuntimeController private constructor(
             }
         }
         if (shouldSchedule) {
+            val delayMs = if (engineState == "running") 500L else 200L
             runCatching {
-                coalesceScheduler.schedule({ flushEngineLogsBatch() }, 200, TimeUnit.MILLISECONDS)
+                coalesceScheduler.schedule({ flushEngineLogsBatch() }, delayMs, TimeUnit.MILLISECONDS)
             }
         }
     }
@@ -3927,6 +3929,10 @@ class RuntimeController private constructor(
             put("GBRIDGE_NET_GEN_FILE", "/run/grassbag/net-gen")
             if (includeBridgeSecrets) {
                 // Scope shim + V8 compile cache strictly to the DSH engine process (not shells/npm/droid scripts).
+                // Cap libuv threadpool & glibc malloc arenas inside PRoot/Tawcroot so long sessions never
+                // spawn 8+ syscall-intercepted worker threads or bloat native RSS with per-thread arenas.
+                put("UV_THREADPOOL_SIZE", "2")
+                put("MALLOC_ARENA_MAX", "2")
                 put("GBRIDGE_DSH_BOOT", "1")
                 put("GBRIDGE_BOOT_CACHE_TIMEOUT_MS", if (forceProot == true) "120000" else "90000")
                 put("GBRIDGE_BOOT_CACHE_GRACE_MS", "500")
@@ -4328,6 +4334,26 @@ class RuntimeController private constructor(
         }
     }
 
+    /**
+     * Dynamically sizes V8 old-space & semi-space limits for the local Android Node 24 container
+     * based on physical device RAM so long chats trigger incremental GC well before V8 balloons
+     * to 1.5-4 GB and trips Android kswapd / LMKD freezes or SoC thermal runaway.
+     */
+    private fun computeNodeHeapLimitsMb(): Pair<Int, Int> {
+        val totalMemGb = runCatching {
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(mi)
+            mi.totalMem / (1024.0 * 1024.0 * 1024.0)
+        }.getOrDefault(6.0)
+        return when {
+            totalMemGb <= 4.5 -> 256 to 4
+            totalMemGb <= 6.5 -> 384 to 6
+            totalMemGb <= 8.5 -> 512 to 8
+            else -> 640 to 8
+        }
+    }
+
     private fun launchAndWaitForEngine(
         activeSlot: String,
         forceProot: Boolean,
@@ -4361,10 +4387,14 @@ class RuntimeController private constructor(
 
             val resolvedSlotName = if (activeSlot == "slot-b") "slot-b" else "slot-a"
             val patchFileName = cordisPatchFileName(localWebUiEnabled)
+            val (nodeOldSpaceMb, nodeSemiSpaceMb) = computeNodeHeapLimitsMb()
             val (pb, tag) = buildProotProcess(
                 listOf(
                     "/usr/local/bin/node",
                     "--no-warnings",
+                    "--max-old-space-size=$nodeOldSpaceMb",
+                    "--max-semi-space-size=$nodeSemiSpaceMb",
+                    "--v8-pool-size=2",
                     "--import=/opt/shims/android-shim.mjs",
                     "/opt/dsh-slots/$resolvedSlotName/node_modules/@deepseek-ai/dsh/lib/bin.js",
                     "web",
@@ -4382,7 +4412,7 @@ class RuntimeController private constructor(
             )
             executorTag = tag
             activeExecutorUsed = tag
-            appendLog("[runtime] starting REAL DSH engine via $tag (slot=$activeSlot port=$LOCAL_DSH_PORT)...")
+            appendLog("[runtime] starting REAL DSH engine via $tag (slot=$activeSlot port=$LOCAL_DSH_PORT heap=${nodeOldSpaceMb}MB/${nodeSemiSpaceMb}MB)...")
 
             proc = try {
                 spawnProcess(pb)

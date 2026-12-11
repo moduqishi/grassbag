@@ -17,4 +17,9 @@ class AppDelegate: FlutterAppDelegate {
     }
     super.application(application, open: urls)
   }
+
+  override func applicationWillTerminate(_ notification: Notification) {
+    GrassBagMacBridge.shared.shutdownManagedDshSync()
+    super.applicationWillTerminate(notification)
+  }
 }

@@ -109,6 +109,7 @@ export class StreamHub {
     logger,
     ctx,
     replayCapacity = DEFAULT_REPLAY_CAPACITY,
+    replayMaxBytes = DEFAULT_REPLAY_MAX_BYTES,
     durableReplayMaxBytes = DEFAULT_DURABLE_REPLAY_MAX_BYTES,
   } = {}) {
     this.bootId = bootId || randomUUID();
@@ -118,6 +119,7 @@ export class StreamHub {
     this.logger = logger;
     this.ctx = ctx ?? null;
     this.replayCapacity = replayCapacity;
+    this.replayMaxBytes = replayMaxBytes;
     this.durableReplayMaxBytes = durableReplayMaxBytes;
 
     this.seq = 0;
@@ -722,7 +724,7 @@ export class StreamHub {
     this.ringBytes += bytes;
     while (
       (this.ring.length - this.ringHead) > this.replayCapacity ||
-      (this.ringBytes > DEFAULT_REPLAY_MAX_BYTES && (this.ring.length - this.ringHead) > 1)
+      (this.ringBytes > this.replayMaxBytes && (this.ring.length - this.ringHead) > 1)
     ) {
       const dropped = this.ring[this.ringHead];
       this.ring[this.ringHead] = undefined;

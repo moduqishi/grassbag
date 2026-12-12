@@ -2717,9 +2717,67 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     });
   }
 
+  static (String, int, bool, int) _editorScope(GrassBagAppState s) =>
+      (s.activeHostId, s.sessionRenderGen, s.isTemporaryChat, s.newChatSignal);
+
+  // Only the editing viewport changes backend. No runner may dispatch a route,
+  // permission, model, host, or session ID; normal send/steer always go through
+  // the same guarded controller and draft recovery path as the action button.
+  Widget _buildEditor({
+    required (String, int, bool, int) scope,
+    required bool enterToSend,
+    required String placeholder,
+    required int maxLines,
+    required Widget fallback,
+  }) {
+    if (!GrassBagAppleNativeUi.isApplePlatform) return fallback;
+    bool inScope() => mounted && _editorScope(ref.read(appProvider)) == scope;
+    final snapshot = ref.read(appProvider);
+    return GbComposerEditor(
+      key: ValueKey(scope),
+      controller: widget.controller,
+      focusNode: widget.focusNode,
+      maxLines: maxLines,
+      placeholder: placeholder,
+      private: scope.$3,
+      enterToSend: enterToSend,
+      hardwareSend: enterToSend ||
+          (GrassBagAppleNativeUi.isIpad(context) && snapshot.enterToSendOverride == null),
+      inScope: inScope,
+      plainText: (text) =>
+          !GrassBagComposerTextController.containsInlineToken(text) &&
+          !text.contains('@') && !text.contains('＠') && !text.contains('`') &&
+          !text.trimLeft().startsWith('/') && !text.trimLeft().startsWith('／'),
+      onCommand: (command) {
+        if (!inScope() || isGrassBagContextMenuOpen || _mentionTrigger != null) return;
+        if (command == 'paste') {
+          unawaited(_tryPasteClipboardBinaryAttachment(showEmptyToast: true));
+          return;
+        }
+        if (command == 'up' || command == 'escape') {
+          final up = command == 'up';
+          _handleComposerKeyEvent(widget.focusNode, KeyDownEvent(
+            physicalKey: up ? PhysicalKeyboardKey.arrowUp : PhysicalKeyboardKey.escape,
+            logicalKey: up ? LogicalKeyboardKey.arrowUp : LogicalKeyboardKey.escape,
+            timeStamp: Duration.zero,
+          ));
+          return;
+        }
+        if (DateTime.now().millisecondsSinceEpoch - _lastImeComposingEndMs < 110) return;
+        if (command == 'steer' && ref.read(appProvider).isStreaming) {
+          unawaited(_submit(mode: 'steer'));
+        } else if (command == 'send') {
+          unawaited(_submit());
+        }
+      },
+      fallback: fallback,
+    );
+  }
+
   Future<bool> _tryPasteClipboardBinaryAttachment({bool showEmptyToast = false}) async {
+    final scope = _editorScope(ref.read(appProvider));
     final picked = await GrassBagNativeBridge.instance.readClipboardBinaryItem();
-    if (!mounted) return false;
+    if (!mounted || _editorScope(ref.read(appProvider)) != scope) return false;
     final ctrl = ref.read(appProvider.notifier);
     if (picked != null && picked.bytes.isNotEmpty) {
       final ts = DateTime.now().millisecondsSinceEpoch;
@@ -5381,6 +5439,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
           final model = s.effectiveActiveModelEntry;
           return (
             glassTier: s.glassTier,
+            editorScope: _editorScope(s),
             activePermission: s.activePermission,
             planMode: s.planMode,
             planReadyProse: (!s.isStreaming &&
@@ -5769,6 +5828,35 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                     : (maxDockH < 270.0 || (hasComposerAccessories && maxDockH < 420.0)
                         ? 3
                         : (isDesktopPlatform && maxDockH >= 480.0 ? 10 : 6)));
+            final composerPlaceholder = state.isStopping
+                ? '正在停止当前生成…'
+                : (isHostNeedsAuth
+                    ? '请点击下方「待授权」完成授权…'
+                    : (needsModelConfig
+                        ? '登录 DeepSeek 或添加 API Key 后即可对话…'
+                        : (_activeQuote != null
+                            ? '输入你对引用内容的提问…'
+                            : (state.pendingAttachments.isNotEmpty
+                                ? '添加说明，或直接发送附件…'
+                                : ((hasTakeover && _takeoverCollapsed)
+                                    ? '当前有待确认操作，点击上方横条展开处理'
+                                    : (state.isStreaming
+                                        ? '继续输入补充内容…'
+                                        : (state.planMode
+                                            ? '计划模式：先出方案，确认后执行…'
+                                            : (state.isTemporaryChat
+                                                ? (isDesktopPlatform
+                                                    ? (state.enterToSend
+                                                        ? '发送临时消息（关闭自动清理 · Enter 发送）'
+                                                        : '发送临时消息（关闭自动清理 · ⌘/Ctrl+Enter 发送）')
+                                                    : '发送临时消息（不保存记录与文件）…')
+                                                : (isDesktopPlatform
+                                                    ? (state.enterToSend
+                                                        ? '给 GrassBag 发消息…（Enter 发送 · Shift+Enter 换行）'
+                                                        : '给 GrassBag 发消息…（⌘/Ctrl+Enter 发送 · Enter 换行）')
+                                                    : (state.enterToSend
+                                                        ? '给 GrassBag 发消息…（回车发送）'
+                                                        : '给 GrassBag 发消息…'))))))))));
             final suggestionListMaxH = math.min(
               236.0,
               math.max(128.0, maxDockH - (hasStatusPills ? 192.0 : 152.0)),
@@ -8833,7 +8921,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                               removeBottom: true,
                                               removeLeft: true,
                                               removeRight: true,
-                                              child: Scrollbar(
+                                              child: _buildEditor(
+                                                scope: state.editorScope,
+                                                enterToSend: state.enterToSend,
+                                                maxLines: effectiveTextMaxLines,
+                                                placeholder: composerPlaceholder,
+                                                fallback: Scrollbar(
                                                 controller: _inputScrollCtrl,
                                                 notificationPredicate: (n) => n.metrics.axis == Axis.vertical,
                                                 radius: const Radius.circular(3),
@@ -8913,35 +9006,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                               ),
                                               decoration: InputDecoration(
                                                 hintMaxLines: 1,
-                                                hintText: state.isStopping
-                                                    ? '正在停止当前生成…'
-                                                    : (isHostNeedsAuth
-                                                        ? '请点击下方「待授权」完成授权…'
-                                                        : (needsModelConfig
-                                                            ? '登录 DeepSeek 或添加 API Key 后即可对话…'
-                                                            : (_activeQuote != null
-                                                                ? '输入你对引用内容的提问…'
-                                                                : (state.pendingAttachments.isNotEmpty
-                                                                    ? '添加说明，或直接发送附件…'
-                                                                    : ((hasTakeover && _takeoverCollapsed)
-                                                                        ? '当前有待确认操作，点击上方横条展开处理'
-                                                                        : (state.isStreaming
-                                                                            ? '继续输入补充内容…'
-                                                                            : (state.planMode
-                                                                                ? '计划模式：先出方案，确认后执行…'
-                                                                                : (state.isTemporaryChat
-                                                                                    ? (isDesktopPlatform
-                                                                                        ? (state.enterToSend
-                                                                                            ? '发送临时消息（关闭自动清理 · Enter 发送）'
-                                                                                            : '发送临时消息（关闭自动清理 · ⌘/Ctrl+Enter 发送）')
-                                                                                        : '发送临时消息（不保存记录与文件）…')
-                                                                                    : (isDesktopPlatform
-                                                                                        ? (state.enterToSend
-                                                                                            ? '给 GrassBag 发消息…（Enter 发送 · Shift+Enter 换行）'
-                                                                                            : '给 GrassBag 发消息…（⌘/Ctrl+Enter 发送 · Enter 换行）')
-                                                                                        : (state.enterToSend
-                                                                                            ? '给 GrassBag 发消息…（回车发送）'
-                                                                                            : '给 GrassBag 发消息…')))))))))),
+                                                hintText: composerPlaceholder,
                                                 hintStyle: TextStyle(
                                                   fontSize: 15,
                                                   letterSpacing: -0.15,
@@ -8957,6 +9022,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                 ),
                                                 ),
                                               ),
+                                            ),
                                             ),
                                             ),
                                             ValueListenableBuilder<TextEditingValue>(

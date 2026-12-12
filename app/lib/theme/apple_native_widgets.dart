@@ -6,13 +6,9 @@ import 'package:flutter/foundation.dart';
 import '../services/native_bridge.dart';
 import '../ui_adapter/flutter_impeller_backend.dart';
 
-/// Runtime coordinator for GrassBag's decoupled UI Adapter Layer & Apple OS bridges:
-/// - **UI Adapter Layer (all platforms)**: Pure-Flutter Impeller GPU rendering (`FlutterImpellerUiBackend`)
-///   eliminates broken inline `AppKitView` / `UiKitView` PlatformViews so scrolling, clipping,
-///   sheets, and Liquid Glass surfaces never glitch or squish on macOS, iOS, or iPadOS.
-/// - **Apple OS Non-Embedded Bridges**: Keeps genuine OS-level modals, menus, file pickers,
-///   Keychain, Vision QR, PDFKit, Bonjour/mDNS, `PlatformMenuBar`, and window drag/zoom.
-/// - **Android & Web**: GrassBag's custom Kyant0 / `liquid_glass_widgets` GPU shader Liquid Glass suite.
+/// Runtime coordinator: negotiate bounded Apple page and document hosts via
+/// GbPageRoot. Impeller remains the renderer for unsupported surfaces and the
+/// cross-platform shell. System menus and pickers use separate OS bridges.
 abstract final class GrassBagAppleNativeUi {
   /// User-toggleable preference (default `true` on iOS, iPadOS, and macOS).
   /// When `true` on Apple devices, the UI Adapter renders Apple HIG Impeller controls +
@@ -30,8 +26,8 @@ abstract final class GrassBagAppleNativeUi {
   static int activeNativeGlassBackdrops = 0;
   static const int maxConcurrentNativeGlassBackdrops = 0;
 
-  /// Architectural invariant: GrassBag NEVER mounts inline `AppKitView` / `UiKitView`
-  /// controls inside scrollable or floating Flutter widget trees.
+  /// No per-control platform views or per-bubble backdrops. The page/document
+  /// hosts negotiate separately and never instantiate a view per leaf.
   static bool get shouldUseInlinePlatformViews => false;
 
   static bool get isMacOs => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;

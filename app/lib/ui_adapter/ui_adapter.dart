@@ -1,3 +1,4 @@
+export 'declarative_surface.dart';
 export 'flutter_impeller_backend.dart';
 export 'gb_rich_components.dart';
 export 'mini_app_ai_skill.dart';
@@ -11,6 +12,10 @@ export 'mini_app_test_runner.dart';
 export 'scripting_package_importer.dart';
 export 'scripting_parser.dart';
 export 'scripting_runtime.dart';
+export 'scripting_surface.dart';
+export 'surface_host.dart';
+export 'composer_editor.dart';
+export 'surface_tree.dart';
 export 'scripting_webview_bridge.dart';
 export 'scripting_widget_renderer.dart';
 export 'ui_adapter_renderer.dart';

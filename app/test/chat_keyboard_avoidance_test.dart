@@ -8,6 +8,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/shell/grassbag_shell.dart';
+import 'package:grassbag/ui_adapter/ui_adapter.dart';
+import 'support/editor_runner.dart';
 
 void main() {
   List<NormalizedTurn> buildTurns(
@@ -47,6 +49,7 @@ void main() {
       pumpMobileChatShell(
     WidgetTester tester, {
     Size screenSize = const Size(390, 844),
+    bool native = false,
   }) async {
     GrassBagController.disableAutoAppUpdateCheck = true;
     SharedPreferences.setMockInitialValues({});
@@ -95,6 +98,7 @@ void main() {
                   Brightness.dark,
                 ).toMaterialTheme(),
                 home: const GrassBagShell(),
+                builder: native ? (_, child) => GbPageRoot(child: child!) : null,
               ),
             );
           },
@@ -120,6 +124,41 @@ void main() {
   }
 
   group('Chat keyboard avoidance after model reply', () {
+    testWidgets('native multiline growth, interactive IME and history use one bottom inset',
+        (tester) async {
+      final runner = EditorRunner()..install();
+      final env = await pumpMobileChatShell(tester, native: true);
+      env.ctrl.state = env.ctrl.state.copyWith(
+        activeSessionId: 'editor-test', turns: buildTurns(10, lastExtra: '完成标记'),
+        sessionJumpSignal: env.ctrl.state.sessionJumpSignal + 1,
+      );
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 2));
+      final pos = findChatScrollPosition(tester);
+      final input = find.byType(GbComposerEditor);
+      final last = find.textContaining('完成标记').last;
+      final before = pos.pixels;
+      expect(await runner.emit('focus', {'focused': true}), isTrue);
+      await tester.pump();
+      await animateKeyboard(tester, env.kb, [30, 140, 225, 265, 300, 320]);
+      expect(await runner.edit('第一行\n第二行\n第三行'), isTrue);
+      expect(await runner.emit('height', {'height': 71.0}), isTrue);
+      await tester.pumpAndSettle();
+      expect(pos.pixels - before, inInclusiveRange(310, 374));
+      expect(tester.getRect(last).bottom, lessThan(tester.getRect(input).top - 8));
+      expect(pos.extentAfter, lessThan(2.0));
+      // Leave enough history for a 320px inset to shrink without clamping.
+      await tester.dragFrom(const Offset(180, 180), const Offset(0, 560));
+      await tester.pumpAndSettle();
+      final history = pos.pixels;
+      expect(pos.extentAfter, greaterThan(420));
+      await animateKeyboard(tester, env.kb, [250, 170, 75, 0]);
+      await animateKeyboard(tester, env.kb, [45, 130, 250, 320]);
+      expect((pos.pixels - history).abs(), lessThan(3));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 20));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
     for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
       testWidgets(
         'Model finishes streaming reply at bottom -> tapping composer lifts messages 1:1 above keyboard (${platform.name})',

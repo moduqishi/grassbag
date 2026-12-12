@@ -13,6 +13,8 @@ import '../state/app_state.dart';
 import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/grassbag_sheets.dart';
+import '../ui/sdui/schemastery_form.dart';
+import 'declarative_surface.dart';
 import 'flutter_impeller_backend.dart';
 import 'mini_app_capabilities.dart';
 import 'mini_app_floating_capsule.dart';
@@ -20,6 +22,9 @@ import 'mini_app_permissions.dart';
 import 'mini_app_skill_registry.dart';
 import 'mini_app_test_runner.dart';
 import 'scripting_runtime.dart';
+import 'scripting_surface.dart';
+import 'surface_host.dart';
+import 'surface_tree.dart';
 import 'scripting_widget_renderer.dart';
 import 'ui_adapter_renderer.dart';
 import 'ui_backend.dart';
@@ -1108,12 +1113,17 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
               tier: appState.glassTier,
             );
 
-        Widget buildTree(BuildContext c) => ScriptingVNodeRenderer(
-              node: vnode!,
-              engine: engine,
-              tier: appState.glassTier,
-              onCopied: (label) =>
-                  ref.read(appProvider.notifier).showToast('已复制 $label', tone: ToastTone.ok),
+        final surface = vnode != null && err == null && !widget.embedded && !engine.isWidgetMode
+            ? ScriptingSurface.compile(vnode, engine)
+            : null;
+        Widget buildTree(BuildContext c) => Builder(
+              builder: (_) => ScriptingVNodeRenderer(
+                node: surface == null ? vnode! : ScriptingSurface.grassBagNode(surface),
+                engine: engine,
+                tier: appState.glassTier,
+                onCopied: (label) =>
+                    ref.read(appProvider.notifier).showToast('已复制 $label', tone: ToastTone.ok),
+              ),
             );
 
         // Embedded Studio IDE Preview Mode
@@ -1300,6 +1310,16 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                   ),
                 );
               },
+            );
+          }
+
+          if (surface != null) {
+            final compatibilityCanvas = canvasChild;
+            canvasChild = GbSurfaceHost(
+              owner: engine,
+              tree: surface,
+              padding: EdgeInsets.fromLTRB(16, topPad + 54, 16, 40 + botPad),
+              fallback: (_) => compatibilityCanvas,
             );
           }
 
@@ -1513,7 +1533,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                     child: Builder(
                       builder: (innerCtx) {
                         final innerTopPad = math.max(topPad, MediaQuery.paddingOf(innerCtx).top);
-                        return SingleChildScrollView(
+                        Widget compatibility(BuildContext _) => SingleChildScrollView(
                           keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                           physics: const BouncingScrollPhysics(
                             parent: AlwaysScrollableScrollPhysics(),
@@ -1573,6 +1593,61 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                               ),
                             ),
                           ),
+                        );
+                        if (page == null || !GrassBagAppleNativeUi.isApplePlatform ||
+                            _ctrl.package.schemaVersion < 1 ||
+                            _ctrl.package.schemaVersion > kGbUiProtocolVersion) {
+                          return compatibility(innerCtx);
+                        }
+                        final padding = EdgeInsets.fromLTRB(16, innerTopPad + 54, 16, 44 + botPad);
+                        if (page.body['type'] == 'schema_form' &&
+                            !page.body.containsKey('when') && page.body['schema'] is Map &&
+                            page.body.keys.every(const {'type','schema','values','submitActionId'}.contains)) {
+                          final data = expr.resolve(page.body, deep: true) as Map;
+                          final id = data['submitActionId']?.toString() ?? 'submit';
+                          return SchemasteryForm(
+                            key: ValueKey((appState.activeHostId, page)), ownsViewport: true,
+                            viewportTitle: pageTitle, viewportSubtitle: pageSubtitle, viewportPadding: padding,
+                            tier: appState.glassTier,
+                            schema: Map<String, dynamic>.from(data['schema'] as Map),
+                            initialValues: data['values'] is Map
+                                ? Map<String, dynamic>.from(data['values'] as Map) : const {},
+                            onSubmit: (values) async {
+                              if (!mounted || ref.read(appProvider).activeHostId != appState.activeHostId) {
+                                return '主机已变化，请重新打开。';
+                              }
+                              return _handleAction(
+                                GbUiAction(type: 'sdui_action', target: id, payload: values), hostMap);
+                            },
+                          );
+                        }
+                        if (GbPageScope.of(innerCtx) == null) return compatibility(innerCtx);
+                        final surface = GbDeclarativeSurface.miniApp(
+                          onChange: _ctrl.setStateValue,
+                          onAction: (loop, action) => unawaited(
+                            GbUiNodeRenderer.dispatchResolvedAction(innerCtx, loop, action, (resolved) {
+                              if (!mounted || _ctrl.currentPage != page ||
+                                  ref.read(appProvider).activeHostId != appState.activeHostId) {
+                                return null;
+                              }
+                              return _handleAction(resolved, hostMap);
+                            }),
+                          ),
+                          copy: (value) {
+                            unawaited(Clipboard.setData(ClipboardData(text: value)));
+                            ref.read(appProvider.notifier).showToast('已复制 $value', tone: ToastTone.ok);
+                          },
+                        ).compile(page.body, expression: expr, compact: !isWide, prefix: [
+                          if (pageTitle.isNotEmpty)
+                            GbElementNode(id: const GbNodeId('page-title'), kind: GbElement.text,
+                              props: {'title': pageTitle, 'font': 'title2', 'bold': true}),
+                          if (pageSubtitle.isNotEmpty)
+                            GbElementNode(id: const GbNodeId('page-subtitle'), kind: GbElement.text,
+                              props: {'title': pageSubtitle, 'foregroundStyle': 'secondary'}),
+                        ]);
+                        return surface == null ? compatibility(innerCtx) : GbSurfaceHost(
+                          key: ValueKey((appState.activeHostId, _ctrl.pageStack.length)),
+                          owner: page, tree: surface, padding: padding, fallback: compatibility,
                         );
                       },
                     ),

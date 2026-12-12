@@ -27,6 +27,7 @@ import '../../ui_adapter/ui_adapter.dart';
 import '../chat/chat_empty_state.dart';
 import '../chat/composer_bar.dart';
 import '../chat/turn_process_widget.dart';
+import '../chat/turn_outline_surface.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 import '../detail/session_detail_page.dart';
@@ -1260,6 +1261,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       return;
     }
     final visibleTurnId = _findCurrentlyVisibleTurnId(initialSnap.turns);
+    final identities = <String, int>{};
+    bool currentScope(GrassBagAppState s) =>
+        s.activeHostId == initialSnap.activeHostId &&
+        s.sessionRenderGen == initialSnap.sessionRenderGen &&
+        s.isTemporaryChat == initialSnap.isTemporaryChat;
     showGrassBagSheet(
       context,
       title: '提问大纲',
@@ -1275,6 +1281,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           final slice = ref.watch(
             appProvider.select(
               (s) => (
+                current: currentScope(s),
                 turns: s.turns,
                 hasMoreTurns: s.hasMoreTurns,
                 loadingOlderTurns: s.loadingOlderTurns,
@@ -1283,7 +1290,29 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             ),
           );
           final t = GrassBagTokens.of(sheetCtx);
-          final entries = <({int index, NormalizedTurn turn, String prompt})>[];
+          if (!slice.current) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (sheetCtx.mounted && ModalRoute.isCurrentOf(sheetCtx) == true) {
+                Navigator.of(sheetCtx).pop();
+              }
+            });
+            return const SizedBox.shrink();
+          }
+          void loadEarlier() {
+            if (!mounted || !sheetCtx.mounted) return;
+            final s = ref.read(appProvider);
+            if (currentScope(s) && s.hasMoreTurns && !s.loadingOlderTurns) {
+              unawaited(_handleLoadOlderTurns());
+            }
+          }
+          void jump(String id) {
+            if (!mounted || !sheetCtx.mounted || ModalRoute.isCurrentOf(sheetCtx) == false) return;
+            final s = ref.read(appProvider);
+            if (!currentScope(s) || !s.turns.any((t) => t.turnId == id)) return;
+            Navigator.of(sheetCtx).pop();
+            _jumpToTurnById(id);
+          }
+          final entries = <GbOutlineEntry>[];
           for (var i = 0; i < slice.turns.length; i++) {
             final turn = slice.turns[i];
             final u = turn.userMessage;
@@ -1296,7 +1325,16 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     : '[提问]');
             entries.add((index: i, turn: turn, prompt: label));
           }
-          return Column(
+          return gbTurnOutline(
+            context: sheetCtx,
+            identities: identities,
+            entries: entries,
+            current: visibleTurnId,
+            hasMore: slice.hasMoreTurns,
+            loading: slice.loadingOlderTurns,
+            onMore: loadEarlier,
+            onJump: jump,
+            fallback: (_) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (slice.hasMoreTurns) ...[
@@ -1309,7 +1347,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     tier: slice.glassTier,
                     insideGlass: true,
                     enabled: !slice.loadingOlderTurns,
-                    onTap: () => unawaited(_handleLoadOlderTurns()),
+                    onTap: loadEarlier,
                   ),
                 ),
               ],
@@ -1324,10 +1362,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     final isLive = item.turn.isStreaming;
                     final isCurrent = visibleTurnId != null && item.turn.turnId == visibleTurnId;
                     return GrassBagSpringTap(
-                      onTap: () {
-                        Navigator.of(sheetCtx).pop();
-                        _jumpToTurnById(item.turn.turnId);
-                      },
+                      onTap: () => jump(item.turn.turnId),
                       pressedScale: 0.98,
                       child: Padding(
                         padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
@@ -1375,31 +1410,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                     ),
                                   ),
                                   () {
-                                    final prose = item.turn.combinedAssistantProse.trim();
-                                    String summary = '';
-                                    if (prose.isNotEmpty) {
-                                      for (final line in prose.split('\n')) {
-                                        final clean = line
-                                            .trim()
-                                            .replaceFirst(RegExp(r'^#{1,6}\s+'), '')
-                                            .replaceAll(RegExp(r'\*\*|`'), '')
-                                            .trim();
-                                        if (clean.isNotEmpty && !clean.startsWith('```')) {
-                                          summary = clean;
-                                          break;
-                                        }
-                                      }
-                                    }
-                                    final modCount = item.turn.deliverables.length +
-                                        item.turn.steps
-                                            .whereType<ToolStep>()
-                                            .where((s) {
-                                              final n = s.name.toLowerCase();
-                                              return n.contains('edit') ||
-                                                  n.contains('write') ||
-                                                  n.contains('patch');
-                                            })
-                                            .length;
+                                    final (:summary, :modCount) = gbTurnDigest(item.turn);
                                     if (summary.isEmpty && modCount == 0) {
                                       return const SizedBox.shrink();
                                     }
@@ -1482,6 +1493,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 ),
               ),
             ],
+            ),
           );
         },
       ),

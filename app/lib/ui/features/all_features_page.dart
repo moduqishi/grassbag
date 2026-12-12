@@ -20,6 +20,7 @@ import 'subagents_page.dart';
 class _FeatureTileSpec {
   const _FeatureTileSpec({
     required this.icon,
+    required this.symbol,
     required this.color,
     required this.title,
     required this.subtitle,
@@ -30,6 +31,7 @@ class _FeatureTileSpec {
   });
 
   final IconData icon;
+  final String symbol;
   final Color color;
   final String title;
   final String subtitle;
@@ -154,6 +156,7 @@ class AllFeaturesPage extends ConsumerWidget {
         tiles: [
           _FeatureTileSpec(
             icon: CupertinoIcons.tray_fill,
+            symbol: 'tray.fill',
             color: state.pendingInboxCount > 0 ? t.warn : t.primary,
             title: '待处理收件箱',
             subtitle: state.pendingInboxCount > 0
@@ -178,6 +181,7 @@ class AllFeaturesPage extends ConsumerWidget {
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.folder_fill,
+            symbol: 'folder.fill',
             color: t.primary,
             title: '对话详情',
             subtitle: '文件、改动、进度与用量',
@@ -195,6 +199,7 @@ class AllFeaturesPage extends ConsumerWidget {
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.chevron_left_slash_chevron_right,
+            symbol: 'terminal.fill',
             color: t.isDark ? const Color(0xFF94A3B8) : const Color(0xFF3E5368),
             title: '终端',
             subtitle: '多标签 · 本地与远程命令行',
@@ -202,6 +207,7 @@ class AllFeaturesPage extends ConsumerWidget {
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.arrow_branch,
+            symbol: 'arrow.triangle.branch',
             color: t.dusk,
             title: '协作子代理',
             subtitle: subagentsSupported ? '并发任务流与实时补充指令' : '当前主机未启用子代理接口',
@@ -218,6 +224,7 @@ class AllFeaturesPage extends ConsumerWidget {
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.globe,
+            symbol: 'globe',
             color: t.isDark ? const Color(0xFF45B9AA) : const Color(0xFF34766F),
             title: '官方网页版',
             subtitle: '一键免密进入完整 Web 端',
@@ -230,6 +237,7 @@ class AllFeaturesPage extends ConsumerWidget {
         tiles: [
           _FeatureTileSpec(
             icon: CupertinoIcons.cube_box_fill,
+            symbol: 'shippingbox.fill',
             color: t.primary,
             title: '小程序与应用工坊',
             subtitle: '基于 UI 转接层定制与运行原生小程序',
@@ -243,6 +251,7 @@ class AllFeaturesPage extends ConsumerWidget {
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.square_stack_3d_up_fill,
+            symbol: 'square.stack.3d.up.fill',
             color: t.ok,
             title: '插件与市场',
             subtitle: pluginsSupported ? '详情、有界面插件与市场安装' : '当前主机未开放插件管理',
@@ -259,6 +268,7 @@ class AllFeaturesPage extends ConsumerWidget {
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.sparkles,
+            symbol: 'sparkles',
             color: t.isDark ? const Color(0xFFA993DE) : const Color(0xFF6B5B8E),
             title: '预设管理',
             subtitle: '本地 .zip/.yml/.md 导入、编辑与导出',
@@ -270,6 +280,7 @@ class AllFeaturesPage extends ConsumerWidget {
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.clock_fill,
+            symbol: 'clock.fill',
             color: t.warn,
             title: '定时任务',
             subtitle: scheduleSupported ? '按计划周期自动触发执行' : '当前主机未启用定时任务域',
@@ -286,6 +297,7 @@ class AllFeaturesPage extends ConsumerWidget {
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.waveform_path_ecg,
+            symbol: 'waveform.path.ecg',
             color: t.isDark ? const Color(0xFF34D399) : const Color(0xFF0E9F6E),
             title: '后台任务',
             subtitle: jobsSupported ? '长耗时命令与实时日志流' : '当前主机未开放后台任务域',
@@ -302,6 +314,7 @@ class AllFeaturesPage extends ConsumerWidget {
           ),
           _FeatureTileSpec(
             icon: CupertinoIcons.chart_bar_alt_fill,
+            symbol: 'chart.bar.fill',
             color: t.isDark ? const Color(0xFFF472B6) : const Color(0xFFC026D3),
             title: '诊断与扩展',
             subtitle: sduiSupported
@@ -328,6 +341,7 @@ class AllFeaturesPage extends ConsumerWidget {
         tiles: [
           _FeatureTileSpec(
             icon: CupertinoIcons.tray_2_fill,
+            symbol: 'desktopcomputer',
             color: t.isDark ? const Color(0xFF818CF8) : const Color(0xFF4B67B4),
             title: '主机与环境',
             subtitle: state.activeHost.needsAuth
@@ -351,6 +365,7 @@ class AllFeaturesPage extends ConsumerWidget {
           if (GrassBagNativeBridge.instance.isAndroidNative)
             _FeatureTileSpec(
               icon: CupertinoIcons.device_phone_portrait,
+              symbol: 'iphone',
               color: t.isDark ? const Color(0xFF4DA3E8) : const Color(0xFF2B7FC3),
               title: '操控手机',
               subtitle: phoneReady ? '无障碍已就绪 · 安全护栏保护' : '去开启无障碍与安全护栏',
@@ -371,6 +386,53 @@ class AllFeaturesPage extends ConsumerWidget {
     final cardExtent =
         (isWide ? 124.0 : 122.0) * (1.0 + (textScaleFactor - 1.0) * 0.72);
 
+    // Both renderers use the exact same filtered features, live badges,
+    // connection checks and navigation closures. Never dispatch a command
+    // or a route name supplied by the platform.
+    Widget renderFeatures(Widget legacy) {
+      if (GbPageScope.of(context) == null) return legacy;
+      final children = <GbElementNode>[];
+      for (final (index, group) in sections.indexed) {
+        children.add(GbElementNode(
+          id: GbNodeId('features:heading:$index'),
+          kind: GbElement.text,
+          props: {'title': group.title, 'font': 'headline'},
+        ));
+        children.add(GbElementNode(
+          id: GbNodeId('features:grid:$index'),
+          kind: GbElement.grid,
+          props: {'columns': isWide ? 4 : 2, 'spacing': 10},
+          children: [
+            for (final tile in group.tiles)
+              GbElementNode(
+                id: GbNodeId('features:${tile.symbol}'),
+                kind: GbElement.item,
+                props: {
+                  'tile': true,
+                  'icon': tile.symbol,
+                  'title': tile.title,
+                  'subtitle': tile.subtitle,
+                  if (tile.badgeText != null) 'badge': tile.badgeText!,
+                  'warn': tile.badgeColor == t.warn,
+                },
+                handlers: {GbInput.press: (_) => tile.onTap()},
+              ),
+          ],
+        ));
+      }
+      try {
+        return GbSurfaceHost(
+          owner: context,
+          tree: GbSurfaceTree(GbElementNode(
+            id: const GbNodeId('features'), kind: GbElement.page, children: children)),
+          padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, botPad + 28),
+          fallback: (_) => legacy,
+        );
+      } on FormatException {
+        return legacy;
+      }
+    }
+
     return GrassBagGlassPage(
       child: Scaffold(
         backgroundColor: Colors.transparent,
@@ -381,7 +443,7 @@ class AllFeaturesPage extends ConsumerWidget {
                 child: Center(
                   child: ConstrainedBox(
                     constraints: BoxConstraints(maxWidth: isWide ? 780 : double.infinity),
-                    child: CustomScrollView(
+                    child: renderFeatures(CustomScrollView(
                       physics: const BouncingScrollPhysics(
                         parent: AlwaysScrollableScrollPhysics(),
                       ),
@@ -420,7 +482,7 @@ class AllFeaturesPage extends ConsumerWidget {
                         ],
                         SliverPadding(padding: EdgeInsets.only(bottom: botPad + 28)),
                       ],
-                    ),
+                    )),
                   ),
                 ),
               ),

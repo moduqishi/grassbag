@@ -297,8 +297,10 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
                       final a11y = GlassAccessibilityData.of(ctx);
                       final highContrast = MediaQuery.highContrastOf(ctx);
                       final forceSolid = highContrast || a11y.reduceTransparency;
-                      final host = GrassBagGlobalToastHost(
-                        child: child ?? const SizedBox.shrink(),
+                      final host = GbPageRoot(
+                        child: GrassBagGlobalToastHost(
+                          child: child ?? const SizedBox.shrink(),
+                        ),
                       );
                       if (!forceSolid) {
                         if (!GrassBagGlassConfig.useKyantLiquidEngine) return host;

@@ -484,6 +484,8 @@ final class GrassBagIosBridge: NSObject,
     self.eventChannel = eChannel
 
     // Register Apple Native Component PlatformView Factories
+    registrar.register(GBSurfaceFactory(messenger: messenger), withId: GBSurfaceFactory.name)
+    registrar.register(GBComposerFactory(messenger: messenger), withId: GBComposerFactory.name)
     registrar.register(GrassBagIosNativeGlassFactory(messenger: messenger), withId: "dev.grassbag/native_glass")
     registrar.register(GrassBagIosNativeSwitchFactory(messenger: messenger), withId: "dev.grassbag/native_switch")
     registrar.register(GrassBagIosNativeSliderFactory(messenger: messenger), withId: "dev.grassbag/native_slider")

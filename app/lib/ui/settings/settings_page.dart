@@ -303,7 +303,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               child: GrassBagDirectionalTabSwitcher(
                                 direction: _paneDirection,
                                 duration: const Duration(milliseconds: 180),
-                                child: SingleChildScrollView(
+                                child: DshSettingsViewport(
+                                  sectionId: _selected.manifestId,
                                   key: PageStorageKey('settings-pane-${_selected.name}-${_hostDetailId ?? ''}'),
                                   keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                                   padding: EdgeInsets.fromLTRB(
@@ -590,7 +591,8 @@ class _PhoneSettingsSubpageState extends ConsumerState<_PhoneSettingsSubpage> {
                   child: GrassBagDirectionalTabSwitcher(
                     direction: _drillDir,
                     duration: const Duration(milliseconds: 180),
-                    child: SingleChildScrollView(
+                    child: DshSettingsViewport(
+                      sectionId: widget.section.manifestId,
                       key: PageStorageKey('phone-settings-${widget.section.name}-${_hostDetailId ?? ''}'),
                       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                       physics: const BouncingScrollPhysics(
@@ -980,8 +982,7 @@ class _SettingsNavList extends ConsumerWidget {
             it.$1,
     ];
     final hasAnySearchHit = q.isEmpty || matchedSections.isNotEmpty;
-
-    return ListView(
+    Widget buildGrassBagMenu() => ListView(
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       physics: const BouncingScrollPhysics(
         parent: AlwaysScrollableScrollPhysics(),
@@ -1273,6 +1274,104 @@ class _SettingsNavList extends ConsumerWidget {
           ),
       ],
     );
+
+    final native = GbPageScope.of(context);
+    if (native != null) {
+      // Project the SAME filtered manifest and actions as the GrassBag menu.
+      // No credentials, host objects or scripts cross the view boundary.
+      void changeQuery(Object? raw) {
+        final text = raw as String;
+        searchCtrl.value = TextEditingValue(
+          text: text,
+          selection: TextSelection.collapsed(offset: text.length),
+        );
+        onQueryChanged(text);
+      }
+
+      GbElementNode item(String id, SettingsSection section, String title, String summary,
+          {bool warn = false, String? icon}) =>
+          GbElementNode(
+            id: GbNodeId(id),
+            kind: GbElement.item,
+            props: {
+              'title': title,
+              'subtitle': summary,
+              'selected': isSplit && selected == section,
+              'warn': warn,
+              'icon': icon ?? switch (section) {
+                SettingsSection.account => 'person.crop.circle.fill',
+                SettingsSection.general => 'bubble.left.and.bubble.right.fill',
+                SettingsSection.model => 'sparkles',
+                SettingsSection.webSearch || SettingsSection.webui => 'globe',
+                SettingsSection.agentRuntime => 'person.2.fill',
+                SettingsSection.mcp => 'antenna.radiowaves.left.and.right',
+                SettingsSection.plugins => 'square.stack.3d.up.fill',
+                SettingsSection.hosts || SettingsSection.local => 'desktopcomputer',
+                SettingsSection.appearance => 'paintpalette.fill',
+                SettingsSection.permissions => 'lock.shield.fill',
+                SettingsSection.phone => 'iphone',
+                SettingsSection.diagnostics => 'waveform.path.ecg',
+                SettingsSection.about => 'info.circle.fill',
+              },
+            },
+            handlers: {GbInput.press: (_) => onSelect(section)},
+          );
+
+      final rows = <GbElementNode>[
+        GbElementNode(
+          id: const GbNodeId('settings:search'),
+          kind: GbElement.search,
+          props: {'value': query, 'placeholder': '搜索设置（如 无障碍、代理、中转、深色）'},
+          handlers: {
+            GbInput.change: changeQuery,
+            GbInput.submit: (v) {
+              if (v == query && q.isNotEmpty && matchedSections.length == 1) {
+                onSelect(matchedSections.first);
+              }
+            },
+          },
+        ),
+        if (accountMatchesSearch)
+          GbElementNode(
+            id: const GbNodeId('settings:hero'),
+            kind: GbElement.section,
+            children: [
+              item('settings:account', SettingsSection.account, 'DeepSeek 账号',
+                  '${state.accountSummaryLabel} · ${state.providerCredentials.where((p) => p.configured).length} 个渠道已就绪'),
+              item('settings:host', SettingsSection.hosts, hostDisconnected ? '去连接主机' : '主机管理',
+                  hostItem.$5, warn: hostDisconnected),
+            ],
+          ),
+      ];
+      for (final (i, group) in groups.indexed) {
+        final children = <GbElementNode>[
+          for (final (j, it) in group.$2.indexed)
+            if (settingsSectionMatchesQuery(it.$1, title: it.$4, summary: it.$5,
+                groupTitle: group.$1, rawQuery: q))
+              item('settings:$i:$j:${it.$1.name}', it.$1, it.$4, it.$5, warn: it.$6),
+        ];
+        if (children.isNotEmpty) {
+          rows.add(GbElementNode(id: GbNodeId('settings:g:$i'), kind: GbElement.section,
+              props: {'header': group.$1}, children: children));
+        }
+      }
+      if (!hasAnySearchHit) {
+        rows.add(GbElementNode(id: const GbNodeId('settings:clear'), kind: GbElement.item,
+          props: {'icon': 'xmark.circle', 'title': '没有找到与「$query」匹配的设置项', 'subtitle': '清除搜索'},
+          handlers: {GbInput.press: (_) => changeQuery('')}));
+      }
+      try {
+        final tree = GbSurfaceTree(GbElementNode(id: const GbNodeId('settings'), kind: GbElement.page,
+            props: {if (!isSplit) 'navigationTitle': '设置'}, children: rows));
+        return GbSurfaceHost(owner: searchCtrl, tree: tree,
+          padding: EdgeInsets.fromLTRB(16, topInsetPadding, 16, 40 + MediaQuery.viewPaddingOf(context).bottom),
+          fallback: (_) => buildGrassBagMenu());
+      } on FormatException {
+        // An oversized remote manifest remains fully accessible through GrassBag.
+      }
+    }
+
+    return buildGrassBagMenu();
   }
 }
 
@@ -2072,8 +2171,8 @@ class _SettingsDetailBody extends ConsumerWidget {
             if (GrassBagAppleNativeUi.isApplePlatform) ...[
               const SizedBox(height: 16),
               GrassBagGroupedSection(
-                header: 'Apple HIG 视觉与原生弹窗引擎（UI 转接层）',
-                footer: '开启后由 GrassBag 自研 UI 转接层在 Impeller 管线上渲染 Apple HIG 控件，并保留系统菜单栏、右键菜单与原生弹窗；关闭后切换为 Kyant 液态玻璃控件。',
+                header: 'Apple 原生界面',
+                footer: '开启后，设置导航、通用与对话、智能体与终端设置、全部功能及支持的表单、诊断和小程序使用 SwiftUI。其他页面保留 GrassBag 兼容渲染；关闭后恢复自定义控件。',
                 children: [
                   GrassBagListTile(
                     leading: GrassBagSquircleIcon(
@@ -2085,8 +2184,8 @@ class _SettingsDetailBody extends ConsumerWidget {
                     title: const Text('使用 Apple 系统原生组件'),
                     subtitle: Text(
                       GrassBagAppleNativeUi.isMacOs
-                          ? 'UI 转接层 Impeller Apple HIG 控件 + AppKit 菜单与系统弹窗'
-                          : 'UI 转接层 Impeller Apple HIG 控件 + UIKit 弹出菜单与系统弹窗',
+                          ? 'SwiftUI 页面、AppKit 菜单与系统弹窗'
+                          : 'SwiftUI 页面、UIKit 菜单与系统弹窗',
                     ),
                     trailing: GrassBagGlassSwitch(
                       value: state.useAppleNativeUi,

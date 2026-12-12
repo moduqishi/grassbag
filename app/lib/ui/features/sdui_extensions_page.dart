@@ -10,6 +10,7 @@ import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import '../sdui/sdui_renderer.dart';
+import '../sdui/sdui_surface.dart';
 
 class SduiExtensionsPage extends ConsumerStatefulWidget {
   const SduiExtensionsPage({super.key, this.initialViewId});
@@ -79,6 +80,7 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
           sduiSurfaces: s.sduiSurfaces,
           activeView: s.sduiViews[_activeViewId],
           activeHostName: s.activeHost.name,
+          activeHostId: s.activeHostId,
           glassTier: s.glassTier,
           connectionPhase: s.connectionPhase,
         ),
@@ -94,6 +96,32 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
 
     final surfaces = state.sduiSurfaces;
     final activeView = state.sduiViews[_activeViewId];
+    final viewId = _activeViewId;
+    void select(int index) {
+      final meta = surfaces[index];
+      if (_activeViewId == meta.id) return;
+      final prevIdx = surfaces.indexWhere((s) => s.id == _activeViewId);
+      setState(() {
+        _tabDirection = prevIdx < 0 ? 0 : index.compareTo(prevIdx);
+        _activeViewId = meta.id;
+      });
+      unawaited(_loadCurrent());
+    }
+    Future<String?> invoke(String actionId, Map<String,dynamic>? payload) async {
+      if (!mounted || _activeViewId != viewId ||
+          ref.read(appProvider).activeHostId != state.activeHostId) {
+        return '面板已更改，请重试。';
+      }
+      final navigator = Navigator.of(context);
+      final prevSid = ref.read(appProvider).activeSessionId;
+      final err = await ctrl.invokeSduiAction(viewId, actionId, payload);
+      if (context.mounted && ref.read(appProvider).activeHostId == state.activeHostId &&
+          _activeViewId == viewId && ref.read(appProvider).activeSessionId != prevSid &&
+          ModalRoute.of(context)?.isCurrent == true) {
+        navigator.pop();
+      }
+      return err;
+    }
 
     return GrassBagGlassPage(
       child: Scaffold(
@@ -105,7 +133,17 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
               child: Center(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(maxWidth: isWide ? 740 : double.infinity),
-                  child: RefreshIndicator.adaptive(
+                  child: SduiSurfaceViewport(
+                    key: ValueKey((state.activeHostId, viewId)),
+                    root: activeView?.root, connected: state.connectionPhase == ConnectionPhase.connected,
+                    padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 40 + botPad),
+                    tabs: [for (final s in surfaces) s.title],
+                    selected: surfaces.indexWhere((s) => s.id == viewId),
+                    select: select, loading: _loading, tier: state.glassTier,
+                    onAction: invoke, onCopied: (val) => ctrl.showToast('已复制：$val', tone: ToastTone.info),
+                    reconnect: () => unawaited(ctrl.probeAndRefreshHost(state.activeHostId)),
+                    refresh: () => unawaited(_loadCurrent(refreshSurfaces: true)),
+                    fallback: RefreshIndicator.adaptive(
                     edgeOffset: topPad + 74,
                     onRefresh: () => _loadCurrent(refreshSurfaces: true),
                     child: ListView(
@@ -164,15 +202,7 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                                   selected: selected,
                                   padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7.5),
                                   fontSize: 13,
-                                  onTap: () {
-                                    if (_activeViewId == meta.id) return;
-                                    final prevIdx = surfaces.indexWhere((s) => s.id == _activeViewId);
-                                    setState(() {
-                                      _tabDirection = prevIdx < 0 ? 0 : i.compareTo(prevIdx);
-                                      _activeViewId = meta.id;
-                                    });
-                                    _loadCurrent();
-                                  },
+                                  onTap: () => select(i),
                                 ),
                               );
                             },
@@ -211,15 +241,7 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                                         key: ValueKey('sdui-view-$_activeViewId'),
                                         node: activeView.root,
                                         tier: state.glassTier,
-                                        onAction: (actionId, payload) async {
-                                          final navigator = Navigator.of(context);
-                                          final prevSid = ref.read(appProvider).activeSessionId;
-                                          final err = await ctrl.invokeSduiAction(_activeViewId, actionId, payload);
-                                          if (mounted && ref.read(appProvider).activeSessionId != prevSid) {
-                                            navigator.pop();
-                                        }
-                                        return err;
-                                      },
+                                        onAction: invoke,
                                       onCopied: (val) => ctrl.showToast('已复制：$val', tone: ToastTone.info),
                                     )
                                   : GrassBagEmptyStateCard(
@@ -238,6 +260,7 @@ class _SduiExtensionsPageState extends ConsumerState<SduiExtensionsPage> {
                       ),
                     ],
                     ),
+                   ),
                   ),
                 ),
               ),

@@ -7,7 +7,11 @@ import 'package:flutter/services.dart';
 
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/surface_host.dart';
+import '../../ui_adapter/surface_tree.dart';
 import '../common/grassbag_sheets.dart';
+
+part 'schema_surface.dart';
 
 /// Dynamic option injected from live DSH APIs (e.g. `web/listProviders`,
 /// `permissionPresets/catalog`, `agentPresets/list`, `session/modelCatalog`).
@@ -675,6 +679,10 @@ class SchemasteryForm extends StatefulWidget {
     this.dynamicOptions = const {},
     this.availableModels = const [],
     this.showJsonToggle = true,
+    this.ownsViewport = false,
+    this.viewportTitle = '',
+    this.viewportSubtitle = '',
+    this.viewportPadding = EdgeInsets.zero,
     this.insideGlass = true,
     this.onDirtyChanged,
   });
@@ -699,6 +707,12 @@ class SchemasteryForm extends StatefulWidget {
   final List<(String, String, String)> availableModels;
 
   final bool showJsonToggle;
+
+  /// Only for a full, bounded sheet or page, never inline/list/scroll children.
+  final bool ownsViewport;
+  final String viewportTitle;
+  final String viewportSubtitle;
+  final EdgeInsets viewportPadding;
   final bool insideGlass;
   final ValueChanged<bool>? onDirtyChanged;
 
@@ -936,8 +950,66 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
     }
   }
 
+  void _selectEditorMode(int idx) {
+    if (idx == 1 && !_jsonMode) {
+      _cancelAllNumValidateTimers();
+      _pendingFieldErrors.clear();
+      _fieldErrors.clear();
+      _syncJsonText(force: true);
+      setState(() {
+        _userToggledJsonMode = true;
+        _jsonMode = true;
+      });
+    } else if (idx == 0 && _jsonMode) {
+      try {
+        final parsed = jsonDecode(_jsonCtrl.text);
+        if (parsed is Map) {
+          _cancelAllNumValidateTimers();
+          _pendingFieldErrors.clear();
+          setState(() {
+            _values = _deepCopyMap(Map<String, dynamic>.from(parsed));
+            _fieldErrors.clear();
+            _jsonParseError = null;
+            _userToggledJsonMode = true;
+            _jsonMode = false;
+          });
+        } else {
+          setState(() => _jsonParseError = '根节点必须为 JSON 对象');
+        }
+      } catch (e) {
+        setState(() => _jsonParseError = 'JSON 格式无效，无法切回可视化：$e');
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (!widget.ownsViewport) return _compatibility(context);
+    Widget fallback(BuildContext ctx) => SingleChildScrollView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: widget.viewportPadding,
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            if (widget.viewportTitle.isNotEmpty)
+              Text(widget.viewportTitle, style: Theme.of(ctx).textTheme.titleLarge),
+            if (widget.viewportSubtitle.isNotEmpty) Text(widget.viewportSubtitle),
+            _compatibility(ctx),
+          ]),
+        );
+    if (GbPageScope.of(context) == null || _jsonMode || _saveError != null ||
+        _fieldErrors.isNotEmpty || _pendingFieldErrors.isNotEmpty) {
+      return fallback(context);
+    }
+    final tree = _schemaSurface(widget, _normalizedSchema,
+        read: _readPath, options: _lookupDynamicOptions,
+        dirty: _dirty, saving: _saving,
+        write: (path, value) => _writePath(path, value, removeIfNull: true),
+        editJson: () => _selectEditorMode(1), save: _handleSave);
+    return tree == null
+        ? fallback(context)
+        : GbSurfaceHost(owner: this, tree: tree, padding: widget.viewportPadding, fallback: fallback);
+  }
+
+  Widget _compatibility(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final props = _normalizedSchema['properties'];
     final hasProps = props is Map<String, dynamic> && props.isNotEmpty;
@@ -973,37 +1045,7 @@ class _SchemasteryFormState extends State<SchemasteryForm> {
                   selectedIndex: _jsonMode ? 1 : 0,
                   tier: widget.tier,
                   height: 34,
-                  onSelected: (idx) {
-                      if (idx == 1 && !_jsonMode) {
-                        _cancelAllNumValidateTimers();
-                        _pendingFieldErrors.clear();
-                        _fieldErrors.clear();
-                        _syncJsonText(force: true);
-                        setState(() {
-                          _userToggledJsonMode = true;
-                          _jsonMode = true;
-                        });
-                      } else if (idx == 0 && _jsonMode) {
-                        try {
-                          final parsed = jsonDecode(_jsonCtrl.text);
-                          if (parsed is Map) {
-                            _cancelAllNumValidateTimers();
-                            _pendingFieldErrors.clear();
-                            setState(() {
-                              _values = _deepCopyMap(Map<String, dynamic>.from(parsed));
-                              _fieldErrors.clear();
-                              _jsonParseError = null;
-                              _userToggledJsonMode = true;
-                              _jsonMode = false;
-                            });
-                          } else {
-                            setState(() => _jsonParseError = '根节点必须为 JSON 对象');
-                          }
-                        } catch (e) {
-                          setState(() => _jsonParseError = 'JSON 格式无效，无法切回可视化：$e');
-                        }
-                      }
-                  },
+                  onSelected: _selectEditorMode,
                 ),
               ),
             ],

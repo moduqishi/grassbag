@@ -588,6 +588,8 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
     // Register Apple Native Component PlatformView Factories
     let registrar = controller.registrar(forPlugin: "GrassBagMacNativeViews")
+    registrar.register(GBSurfaceFactory(messenger: messenger), withId: GBSurfaceFactory.name)
+    registrar.register(GBComposerFactory(messenger: messenger), withId: GBComposerFactory.name)
     registrar.register(GrassBagMacNativeGlassFactory(messenger: messenger), withId: "dev.grassbag/native_glass")
     registrar.register(GrassBagMacNativeSwitchFactory(messenger: messenger), withId: "dev.grassbag/native_switch")
     registrar.register(GrassBagMacNativeSliderFactory(messenger: messenger), withId: "dev.grassbag/native_slider")

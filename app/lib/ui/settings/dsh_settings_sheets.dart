@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/app_state.dart';
+import '../../ui_adapter/surface_host.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
@@ -52,9 +53,13 @@ void showDshNamespaceEditorSheet(
   DshSettingsNamespace ns,
 ) {
   var isDirty = false;
+  final nativeViewport = GbPageScope.of(context) != null;
+  final openingHost = ref.read(appProvider).activeHostId;
+  int? editedRevision;
   showGrassBagSheet<void>(
     context,
     title: ns.title,
+    scrollableBody: !nativeViewport,
     subtitle: '${ns.ns} · ${ns.subtitle}',
     expandable: true,
     onWillDismiss: () async {
@@ -72,6 +77,7 @@ void showDshNamespaceEditorSheet(
         cRef.watch(
           appProvider.select(
             (s) => (
+              activeHostId: s.activeHostId,
               dshNamespaces: s.dshNamespaces,
               dshDynamicOptions: s.dshDynamicOptions,
               presets: s.presets,
@@ -84,19 +90,34 @@ void showDshNamespaceEditorSheet(
         );
         final state = cRef.read(appProvider);
         final ctrl = cRef.read(appProvider.notifier);
-        final liveNs = state.effectiveDshNamespaces.where((n) => n.ns == ns.ns).firstOrNull ?? ns;
+        final currentNs = state.activeHostId == openingHost
+            ? state.effectiveDshNamespaces.where((n) => n.ns == ns.ns).firstOrNull : null;
+        final liveNs = currentNs ?? ns;
         return SchemasteryForm(
+          ownsViewport: nativeViewport,
           namespaceId: liveNs.ns,
           secretPaths: liveNs.secrets,
           schema: liveNs.schema,
           initialValues: liveNs.value,
           tier: state.glassTier,
-          readOnly: !liveNs.writable || !state.isDshConnected,
+          readOnly: currentNs == null || !liveNs.writable || !state.isDshConnected,
           dynamicOptions: buildDynamicSchemaOptions(state),
           availableModels: buildAvailableModelTuples(state),
           submitLabel: '保存配置',
-          onDirtyChanged: (d) => isDirty = d,
+          onDirtyChanged: (dirty) {
+            isDirty = dirty;
+            editedRevision = dirty ? liveNs.revision : null;
+          },
           onSubmit: (vals) async {
+            final current = cRef.read(appProvider);
+            final latest = current.effectiveDshNamespaces.where((n) => n.ns == ns.ns).firstOrNull;
+            if (!current.isDshConnected || current.activeHostId != openingHost ||
+                latest == null || !latest.writable) {
+              return '主机或写入权限已变化，请重新打开配置。';
+            }
+            if (latest.revision != (editedRevision ?? liveNs.revision)) {
+              return '配置已在其他位置更新。请复制当前修改后重新打开，避免覆盖较新的设置。';
+            }
             final ops = computeSchemasteryMutationOps(
               liveNs.value,
               vals,

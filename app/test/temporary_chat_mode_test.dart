@@ -2,7 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:grassbag/ui_adapter/ui_adapter.dart';
+import 'package:grassbag/ui/chat/composer_bar.dart';
+import 'support/editor_runner.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -678,6 +682,8 @@ void main() {
       });
       ctrl.startNewChat();
 
+      final apple = defaultTargetPlatform == TargetPlatform.iOS;
+      final runner = apple ? (EditorRunner()..install()) : null;
       mockHost.replyPageEmpty = scenario == 'emptyPage';
       mockHost.retainOnReload = scenario == 'warmReload' || scenario == 'ownerChanged';
       mockHost.rejectOwner = scenario == 'ownerChanged';
@@ -695,7 +701,10 @@ void main() {
       final theme = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme();
       await tester.pumpWidget(UncontrolledProviderScope(
         container: container,
-        child: MaterialApp(theme: theme, home: const GrassBagShell()),
+        child: MaterialApp(
+          theme: theme, home: const GrassBagShell(),
+          builder: apple ? (_, child) => GbPageRoot(child: child!) : null,
+        ),
       ));
       await tester.pump(const Duration(milliseconds: 450));
       for (var n = 0; n < 60; n++) {
@@ -711,7 +720,22 @@ void main() {
       expect(ctrl.state.isTemporaryChat, isTrue);
       final field = find.byType(EditableText).first;
       const prompt = '临时首发内容';
-      await tester.enterText(field, prompt);
+      final channel = runner?.editors.last;
+      String draft() => runner == null
+          ? tester.widget<EditableText>(field).controller.text
+          : tester.widget<ChatComposerDock>(find.byType(ChatComposerDock)).controller.text;
+      if (runner == null) {
+        await tester.enterText(field, prompt);
+      } else {
+        expect(runner.last['style']['private'], isTrue);
+        expect(await runner.emit('focus', {'focused': true}), isTrue);
+        await tester.pump();
+        expect(await runner.edit('lin', mark: 0, limit: 3), isTrue);
+        expect(await runner.emit('command', {'command': 'send'}), isFalse);
+        expect(mockHost.createPayloads, isEmpty);
+        expect(await runner.edit(prompt), isTrue);
+        expect(draft(), prompt);
+      }
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 220));
       await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
@@ -771,7 +795,10 @@ void main() {
         if (scenario == 'failedMessage') {
           expect(ctrl.state.offlineUnsentNotice, contains('状态不明'));
         }
-        expect(tester.widget<EditableText>(field).controller.text, prompt);
+        expect(draft(), prompt);
+        if (runner != null) {
+          expect(runner.frames.lastWhere((f) => f.containsKey('text'))['text'], prompt);
+        }
         expect(find.byKey(const ValueKey('composer-offline-unsent-strip')), findsOneWidget);
         expect(ctrl.state.recentErrors, isEmpty);
       } else {
@@ -791,7 +818,10 @@ void main() {
           }
           await tickUntil(() => ctrl.state.activeSessionId == null);
           expect(ctrl.state.isTemporaryChat, isTrue);
-          expect(tester.widget<EditableText>(field).controller.text, prompt);
+          expect(draft(), prompt);
+          if (runner != null) {
+            expect(runner.frames.lastWhere((f) => f.containsKey('text'))['text'], prompt);
+          }
           expect(find.byKey(const ValueKey('composer-offline-unsent-strip')), findsOneWidget);
         } else {
           if (scenario == 'warmReload') {
@@ -868,10 +898,29 @@ void main() {
           expect(find.textContaining(prompt), findsWidgets);
           expect(find.textContaining(reply), findsWidgets);
           expect(ctrl.state.sessions.map((s) => s.id), ['sess-saved-1']);
+          if (runner != null && scenario == 'success') {
+            expect(draft(), isEmpty);
+            tester.widget<ChatComposerDock>(find.byType(ChatComposerDock)).onOpenTurnOutline!();
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 420));
+            await tester.pump();
+            final tree = runner.pageFrames.first['tree'] as Map;
+            expect(tree['id'], 'outline');
+            expect(tree.toString(), contains(prompt));
+            expect(tree.toString(), contains(reply));
+            expect(tree.toString(), isNot(contains(sid)));
+            expect(tree.toString(), isNot(contains('test-tok')));
+            expect(await runner.edit('hidden behind sheet'), isFalse);
+            expect(await runner.press('turn:0'), isTrue);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 420));
+            expect(find.text('提问大纲'), findsNothing);
+          }
         }
       }
       // Let staged bootstrap requests finish before tearing down the loopback host.
       await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured));
+      final previouslySentFrames = runner?.frames.length ?? 0;
       ctrl.exitTemporaryChat(silent: true);
       await tester.pump();
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 70)));
@@ -879,9 +928,16 @@ void main() {
       expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
       expect(ctrl.state.turns, isEmpty);
       expect(find.textContaining(prompt), findsNothing);
+      if (runner != null) {
+        expect(runner.disposed, contains(channel!.name));
+        expect(await runner.edit('迟到的临时文字', channel: channel), isFalse);
+        expect(draft(), isEmpty);
+        expect(runner.last['style']['private'], isFalse);
+        expect(runner.frames.skip(previouslySentFrames).toString(), isNot(contains(prompt)));
+      }
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 20));
-    });
+    }, variant: TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
   }
 
   testWidgets('Empty state toggle, sidebar incognito button, and active shell banner clean up Temporary Chat in 1 tap', (tester) async {

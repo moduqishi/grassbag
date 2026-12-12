@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../state/app_state.dart';
+import '../../ui_adapter/surface_host.dart';
+import '../../ui_adapter/surface_tree.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../common/grassbag_sheets.dart';
@@ -14,6 +16,8 @@ import '../features/plugins_center_page.dart';
 import '../features/presets_manager_page.dart';
 import '../sdui/schemastery_form.dart';
 import 'dsh_settings_sheets.dart';
+
+part 'dsh_settings_surface.dart';
 
 class _DshOfflineBannerCard extends StatelessWidget {
   const _DshOfflineBannerCard({
@@ -153,19 +157,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
                         color: tierOpt.risky ? t.warn : t.primary,
                       )
                     : null,
-                onTap: () async {
-                  if (tierOpt.risky && state.activePermissionId != tierOpt.id) {
-                    final ok = await showGrassBagConfirmDialog(
-                      context,
-                      title: '切换到「${tierOpt.name}」高权限模式？',
-                      message: '该模式可能跳过敏感命令或文件写入的手动审批，请确认你信任当前对话与工作区操作。',
-                      confirmLabel: '确认开启',
-                      isDestructive: true,
-                    );
-                    if (!ok) return;
-                  }
-                  ctrl.setPermission(tierOpt.id);
-                },
+                onTap: () => _selectPermission(context, ref, tierOpt),
               ),
           ],
         ),
@@ -192,11 +184,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
                   filled: preset.isDefault,
                 ),
                 title: Text(
-                  '${preset.name}'
-                  '${preset.isDefault ? ' · 默认' : ''}'
-                  '${!preset.isDefault && state.activePresetId == preset.id ? ' · 当前对话' : ''}'
-                  '${preset.bundled ? ' · 内置' : (preset.isLocal ? ' · 本地' : '')}'
-                  '${preset.isBroken ? ' · 异常' : (preset.pendingRestart ? ' · 待重启' : '')}',
+                  _presetTitle(preset, state),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(fontWeight: FontWeight.w600, color: t.text),
@@ -214,13 +202,7 @@ class DshGeneralSettingsView extends ConsumerWidget {
                     : (preset.isDefault
                         ? Icon(CupertinoIcons.checkmark_circle_fill, size: 19, color: t.primary)
                         : null),
-                onTap: () {
-                  if (preset.isBroken || preset.pendingRestart) {
-                    showPresetDetailSheet(context, ref, preset);
-                  } else {
-                    ctrl.setPreset(preset.id);
-                  }
-                },
+                onTap: () => _selectPreset(context, ref, preset),
               ),
             GrassBagListTile(
               leading: GrassBagSquircleIcon(

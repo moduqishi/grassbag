@@ -308,7 +308,12 @@ class GbUiNodeRenderer extends StatelessWidget {
     return resolved is Map ? Map<String, dynamic>.from(resolved) : raw;
   }
 
-  Future<void> _dispatchResolvedAction(BuildContext context, GbUiAction raw) async {
+  Future<void> _dispatchResolvedAction(BuildContext context, GbUiAction raw) =>
+      dispatchResolvedAction(context, exprContext, raw, onAction);
+
+  // One expression resolver and confirmation gate for both page backends.
+  static Future<void> dispatchResolvedAction(BuildContext context,
+      GbExpressionContext exprContext, GbUiAction raw, GbUiActionCallback onAction) async {
     final resolvedPayload = raw.payload != null
         ? Map<String, dynamic>.from(exprContext.resolve(raw.payload, deep: true) as Map)
         : null;
@@ -322,15 +327,25 @@ class GbUiNodeRenderer extends StatelessWidget {
       destructive: raw.destructive,
       steps: raw.steps,
     );
-    if (resolvedAction.confirmMessage != null && resolvedAction.confirmMessage!.isNotEmpty) {
+    if (resolvedAction.confirmMessage?.isNotEmpty == true ||
+        resolvedAction.confirmTitle?.isNotEmpty == true) {
       final ok = await showGrassBagConfirmDialog(
         context,
         title: resolvedAction.confirmTitle ?? '确认操作',
-        message: resolvedAction.confirmMessage!,
+        message: resolvedAction.confirmMessage?.isNotEmpty == true
+            ? resolvedAction.confirmMessage! : '是否继续执行该操作？',
         confirmLabel: '确认',
         isDestructive: resolvedAction.destructive,
       );
       if (!ok || !context.mounted) return;
+      // Consume only this confirmation. The controller still guards direct
+      // invocation and every independently confirmed batch step.
+      await onAction(GbUiAction(
+        type: resolvedAction.type, target: resolvedAction.target,
+        value: resolvedAction.value, payload: resolvedAction.payload,
+        destructive: resolvedAction.destructive, steps: resolvedAction.steps,
+      ));
+      return;
     }
     await onAction(resolvedAction);
   }
@@ -633,6 +648,9 @@ class GbUiNodeRenderer extends StatelessWidget {
               target: act.target ?? bindKey,
               value: next,
               payload: {...?act.payload, 'value': next},
+              confirmTitle: act.confirmTitle,
+              confirmMessage: act.confirmMessage,
+              destructive: act.destructive,
               steps: act.steps,
             ),
           ));
@@ -761,6 +779,9 @@ class GbUiNodeRenderer extends StatelessWidget {
               target: act.target ?? bindKey,
               value: nextVal,
               payload: {...?act.payload, 'value': nextVal, 'index': nextIdx},
+              confirmTitle: act.confirmTitle,
+              confirmMessage: act.confirmMessage,
+              destructive: act.destructive,
               steps: act.steps,
             ),
           ));

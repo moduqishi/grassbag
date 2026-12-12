@@ -575,6 +575,7 @@ class VanillaDshNormalizer {
     bool isSteer = false,
   }) {
     final turns = <Map<String, dynamic>>[];
+    final confirmedUserIds = incremental ? null : <String>{};
     Map<String, dynamic>? current;
     final toolIndex = <String, Map<String, dynamic>>{};
     final toolStartTimes = <String, int>{};
@@ -741,6 +742,7 @@ class VanillaDshNormalizer {
           continue;
         }
         final msgId = (msg['id'] ?? ev['id'])?.toString() ?? '';
+        if (msgId.isNotEmpty && confirmedUserIds?.add(msgId) == false) continue;
         final canReuse = current != null &&
             current!['userMessage'] == null &&
             (current!['steps'] as List).isEmpty &&

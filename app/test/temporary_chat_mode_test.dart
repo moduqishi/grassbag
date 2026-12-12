@@ -354,6 +354,16 @@ class _MockEphemeralHost {
         return;
       }
 
+      if (path == '/gbridge/v1/settings/manifest') {
+        // A permanently empty fixture forces the controller to cold-reload
+        // every domain during teardown and can race HttpClient.close().
+        await resJson({
+          'v': 1,
+          'sections': [{'id': 'general', 'title': '通用', 'order': 1}],
+        });
+        return;
+      }
+
       if (path == '/gbridge/v1/speech/config') {
         await resJson({'v': 1, 'configured': true});
         return;
@@ -653,6 +663,135 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 20));
   });
+
+  for (final temporary in [false, true]) {
+    testWidgets('one submission, replayed stream, deliberate repeat (temporary: $temporary)', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(430, 932));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final host = _MockEphemeralHost()..holdMessageResponse = Completer<void>();
+      late ProviderContainer container;
+      late GrassBagController ctrl;
+      await tester.runAsync(() async {
+        await host.start();
+        container = ProviderContainer();
+        ctrl = container.read(appProvider.notifier);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        final addedHost = ctrl.addRemoteHost(
+          'http://127.0.0.1:${host.port}/?token=test-tok',
+          name: 'MacStudio',
+          autoProbe: false,
+          silent: true,
+        )!;
+        await ctrl.switchHost(addedHost.id, awaitConnect: true);
+        await waitUntil(() => container.read(appProvider).sessions.any((s) => s.id == 'sess-saved-1'));
+      });
+      addTearDown(() async {
+        container.dispose();
+        await host.stop();
+      });
+      ctrl.startNewChat();
+
+      ctrl.state = ctrl.state.copyWith(enterToSendOverride: true);
+      final theme = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme();
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          theme: theme, home: const GrassBagShell(),
+        ),
+      ));
+      await tester.pump(const Duration(milliseconds: 450));
+      for (var n = 0; n < 60; n++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
+        await tester.pump(const Duration(milliseconds: 25));
+        if (ctrl.state.isDshConnected && ctrl.state.hasAvailableModels) break;
+      }
+      expect(ctrl.state.isDshConnected, isTrue);
+      expect(ctrl.state.hasAvailableModels, isTrue);
+      Future<void> tick([int count = 4]) async {
+        for (int i = 0; i < count; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await tester.pump(const Duration(milliseconds: 18));
+        }
+      }
+      if (temporary) {
+        await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 360));
+      }
+      final field = find.byType(EditableText).first;
+      final action = find.byKey(const ValueKey('composer-action-btn'));
+      const text = '发送两条相同内容的独立消息';
+      await tester.enterText(field, text);
+      await tester.pump(const Duration(milliseconds: 250));
+      final pointer = await tester.startGesture(tester.getCenter(action));
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await pointer.up();
+      await tester.pump();
+      await tester.tap(action);
+      for (int i = 0; i < 35 && host.attemptIds.isEmpty; i++) {
+        await tick(1);
+      }
+      await tick();
+      expect(host.attemptIds, hasLength(1));
+      expect(ctrl.state.isStreaming, isTrue);
+      expect(ctrl.state.turns, hasLength(1));
+      final stableKey = ctrl.state.turns.single.stableKey;
+      final sid = ctrl.state.activeSessionId!;
+      var seq = 1;
+      void frame(String type, Map<String, dynamic> data) {
+        host.activeWs!.add(jsonEncode({
+          'op': type == 'turn.delta' ? 'delta' : 'event', 'seq': ++seq,
+          'channel': 'session:$sid', 'type': type, 'data': {'sessionId': sid, ...data},
+        }));
+      }
+      void echo(String tid, {bool steer = false}) => frame('session.event', {
+        'raw': {'type': 'user/message', 'seq': 2},
+        'eventSeq': 2,
+        'normalizedTurn': {
+          'turnId': tid, 'status': 'streaming', 'isSteer': steer,
+          'userMessage': {'id': 'u-1', 'text': text},
+        },
+      });
+      frame('turn.start', {'turnId': 't-1', 'eventSeq': 1});
+      echo('t-1');
+      await tick();
+      expect(ctrl.state.turns.single.userMessage?.id, 'u-1');
+      // Old bridges can label the replay as a steer and route deltas under that alias.
+      echo('steer-u-1', steer: true);
+      frame('turn.delta', {'turnId': 'steer-u-1', 'chunk': {'type': 'text', 'delta': '第一次回复'}});
+      await tick(7);
+      expect(ctrl.state.turns, hasLength(1));
+      expect(ctrl.state.turns.single.stableKey, stableKey);
+      expect(ctrl.state.turns.single.assistantText, '第一次回复');
+      expect(host.attemptIds, hasLength(1));
+      host.holdMessageResponse!.complete();
+      await tick(6);
+      expect(tester.widget<EditableText>(field).controller.text, isEmpty);
+      await tester.enterText(field, text);
+      await tester.pump(const Duration(milliseconds: 260));
+      await tester.tap(action);
+      await tester.pump();
+      await tick(8);
+      expect(host.attemptIds, hasLength(2));
+      expect(host.attemptIds.toSet(), hasLength(2));
+      expect(host.sentMessageSessionIds, [sid, sid]);
+      if (temporary) {
+        expect(ctrl.state.pendingOutbox, isEmpty);
+        expect(ctrl.state.sessions.map((s) => s.id), ['sess-saved-1']);
+        ctrl.exitTemporaryChat(silent: true);
+        await tick(5);
+        expect(host.deletedEphemeralIds, contains(sid));
+      } else {
+        frame('turn.completed', {'turnId': 'steer-u-1'});
+        await tick(7);
+        expect(ctrl.state.isStreaming, isFalse);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 20));
+      await tick();
+    });
+  }
 
   for (final scenario in ['success', 'emptyPage', 'first410', 'failedCreate', 'failedMessage', 'legacy', 'bootChange', 'reconnect', 'warmReload', 'ownerChanged', 'emptySnapshot', 'lateAck']) {
     testWidgets('Temporary shell tap Send: $scenario', (tester) async {

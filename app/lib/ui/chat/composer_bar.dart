@@ -1601,6 +1601,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   int _lastStreamEndedAtMs = 0;
   bool _submitting = false;
   Timer? _sendTapGuard;
+  bool _awaitingEditAttachments = false;
   Timer? _refDebounceTimer;
   Timer? _draftSyncTimer;
   Timer? _clearedUndoTimer;
@@ -4946,19 +4947,33 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     // Native commands and hardware Enter already guard marked text. Also
     // protect taps, long-press menu choices and the expanded editor.
     final composition = widget.controller.value.composing;
-    if (_submitting || (composition.isValid && !composition.isCollapsed)) return;
-    final pendingEditHydration = widget.editingContextNotifier?.value?.pendingAttachmentsHydration;
+    if (_submitting || _awaitingEditAttachments || (composition.isValid && !composition.isCollapsed)) return;
+    final edit = widget.editingContextNotifier?.value;
+    final pendingEditHydration = edit?.pendingAttachmentsHydration;
     if (pendingEditHydration != null) {
+      // Reserve the submit before the first await. Enter and pointer-up can
+      // otherwise both resume with the same attachment (even if text cleared).
+      final scope = _editorScope(ref.read(appProvider));
+      final value = widget.controller.value;
+      _awaitingEditAttachments = true;
+      List<ComposerAttachment> hydrated = const [];
       try {
-        final hydratedAtts = await pendingEditHydration.timeout(
+        hydrated = await pendingEditHydration.timeout(
           const Duration(seconds: 4),
           onTimeout: () => const <ComposerAttachment>[],
         );
-        if (!mounted) return;
-        if (hydratedAtts.isNotEmpty && ref.read(appProvider).pendingAttachments.isEmpty) {
-          ref.read(appProvider.notifier).setPendingAttachments(hydratedAtts);
-        }
-      } catch (_) {}
+      } catch (_) {
+        // Preserve the existing text-only fallback on a failed restore.
+      } finally {
+        _awaitingEditAttachments = false;
+      }
+      if (!mounted || _submitting || scope != _editorScope(ref.read(appProvider)) ||
+          !identical(edit, widget.editingContextNotifier?.value) || widget.controller.value != value) {
+        return;
+      }
+      if (hydrated.isNotEmpty && ref.read(appProvider).pendingAttachments.isEmpty) {
+        ref.read(appProvider.notifier).setPendingAttachments(hydrated);
+      }
     }
     final rawText = _serializedDraftText();
     final wireBodyText = _serializedWirePromptText().trim();
@@ -5147,6 +5162,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       final quotedLines = clipped.split('\n').map((l) => '> $l').join('\n');
       return wireBodyText.isEmpty ? quotedLines : '$quotedLines\n\n$wireBodyText';
     }();
+    // Cover hardware Enter, native commands and menus as well as taps. The
+    // same pointer sequence must not stop the turn that just replaced Send.
+    _sendTapGuard?.cancel();
+    _sendTapGuard = Timer(const Duration(milliseconds: 280), () => _sendTapGuard = null);
     // Persist the unconfirmed prompt BEFORE clearing the visual controller so an app kill,
     // crash, offline failure, or RPC error NEVER loses the user's draft!
     if (editCtx == null) {
@@ -9524,9 +9543,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             320) {
                                       return;
                                     }
-                                    // A second tap intended for Send must not cancel the new turn.
-                                    _sendTapGuard?.cancel();
-                                    _sendTapGuard = Timer(const Duration(milliseconds: 280), () => _sendTapGuard = null);
                                     unawaited(_submit());
                                   } else if (voiceAvailable) {
                                     if (_sendTapGuard?.isActive == true) return;

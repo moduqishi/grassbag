@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show Random;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -2742,6 +2743,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _toastSeq = 0;
   int _hostIdSeq = 0;
   int _streamRunId = 0;
+  // IDs identify one submission, not its text or millisecond. Different
+  // windows, deliberate repeated sends and queue items must never collide.
+  final String _deliveryNonce = Random.secure().nextInt(1 << 30).toRadixString(36);
   int _sendRunSeq = 0;
   final Map<String, int> _activeSendRunIdBySession = <String, int>{};
   final Set<int> _cancelledSendRunIds = <int>{};
@@ -2760,6 +2764,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   bool _userStoppedLocalEngine = false;
   bool _pendingAutoConnectRequested = false;
   final Set<String> _inFlightSendKeys = <String>{};
+
+  String _sendKey(int? temporaryGeneration) {
+    final scope = _attachmentsScopeKey(state.activeHostId, state.activeSessionId);
+    return '$_hostConnectGen::$scope::$temporaryGeneration';
+  }
+
+  bool get _sendingToActiveSession {
+    final id = state.activeSessionId;
+    final temporary = state.isTemporaryChat || isEphemeralSessionId(id);
+    return (id != null && _activeSendRunIdBySession.containsKey(id)) ||
+        _inFlightSendKeys.contains(_sendKey(temporary ? state.sessionRenderGen : null));
+  }
   bool _startingAppUpdateDownload = false;
   final Set<String> _compactingScopes = <String>{};
   bool _bootstrappingLocal = false;
@@ -17669,7 +17685,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (uploadedRefs == null) return false;
     if (!_isStillLive(client, gen: enqueueGen) || state.activeSessionId != sid) return false;
 
-    final tempId = 'q-${DateTime.now().millisecondsSinceEpoch}-${++_enqueueSeq}';
+    final tempId = 'q-$_deliveryNonce-${DateTime.now().millisecondsSinceEpoch}-${++_enqueueSeq}';
     final label = trimmed.isNotEmpty
         ? trimmed
         : (attached.length == 1 ? '[附带 1 个附件]' : '[附带 ${attached.length} 个附件]');
@@ -19141,8 +19157,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       );
     }
     final sendGen = _hostConnectGen;
-    final sendSessionKey = _attachmentsScopeKey(state.activeHostId, state.activeSessionId);
-    final sendLockKey = '$sendGen::$sendSessionKey::$tempGeneration';
+    final sendLockKey = _sendKey(tempGeneration);
     final sendClient = _liveClient;
     final sendBootstrap = _bootstrapClient;
     if (!_inFlightSendKeys.add(sendLockKey)) {
@@ -19169,9 +19184,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : const <SessionGoalRecord>[];
 
       final nowMs = DateTime.now().millisecondsSinceEpoch;
-      final turnId = temporary && !allowEphemeralRecovery
-          ? 'client-turn-$nowMs-$sendRunId'
-          : 'client-turn-$nowMs';
+      final turnId = 'client-turn-$nowMs-$_deliveryNonce-$sendRunId';
       final previewRefs = [
         for (final a in attached)
           {
@@ -20235,8 +20248,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     NormalizedTurn turn, {
     bool forkBefore = false,
   }) async {
-    final activeSendKey = _attachmentsScopeKey(state.activeHostId, state.activeSessionId);
-    if (_inFlightSendKeys.contains('$_hostConnectGen::$activeSendKey')) {
+    if (_sendingToActiveSession) {
       return false;
     }
     if (state.isStreaming) {
@@ -20323,10 +20335,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   /// Continue generating from a stopped partial reply without discarding what was already produced.
   Future<bool> continueTurn(NormalizedTurn turn) async {
-    final activeSendKey = _attachmentsScopeKey(state.activeHostId, state.activeSessionId);
-    if (state.isStreaming ||
-        state.isStopping ||
-        _inFlightSendKeys.contains('$_hostConnectGen::$activeSendKey')) {
+    if (state.isStreaming || state.isStopping || _sendingToActiveSession) {
       return false;
     }
     final sample = turn.assistantText.trim().isNotEmpty

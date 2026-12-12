@@ -534,6 +534,41 @@ export function registerChatAndInteractionsDomain(router, {
   phoneState = null,
   waitForLegacyImageRepair,
 }) {
+  // Ordinary requests previously passed their ID through to DSH, but the
+  // prompt endpoint may enqueue twice. Reserve before even cancelling or
+  // draining the previous turn. Keep only bounded in-memory receipts, never
+  // prompts/attachments/queue snapshots. Private receipts belong to their
+  // existing leased session, not this cache.
+  const ordinaryReceipts = new Map();
+  const receiptWindowMs = 10 * 60_000;
+  const reserveOrdinary = (sid, key, body, res) => {
+    const now = Date.now();
+    for (const [k, record] of ordinaryReceipts) {
+      if (now - record.created < receiptWindowMs) break;
+      ordinaryReceipts.delete(k);
+    }
+    const id = JSON.stringify([String(sid), key]);
+    const fingerprint = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+    const previous = ordinaryReceipts.get(id);
+    if (previous) {
+      if (previous.fingerprint !== fingerprint) {
+        throw new GbridgeError(409, 'gbridge/request_id_conflict', '同一发送编号对应不同内容，请核对消息。');
+      }
+      if (previous.state !== 'accepted') {
+        throw new GbridgeError(409, 'gbridge/send_pending', '消息已提交，结果尚未确认。请先核对本次发送状态。');
+      }
+      sendJson(res, 200, {
+        v: 1, result: { accepted: true }, duplicate: true,
+        ...(previous.itemId ? { itemId: previous.itemId, placement: previous.placement } : {}),
+      });
+      return null;
+    }
+    while (ordinaryReceipts.size >= 2048) ordinaryReceipts.delete(ordinaryReceipts.keys().next().value);
+    const receipt = { created: now, state: 'unknown', fingerprint };
+    ordinaryReceipts.set(id, receipt);
+    return receipt;
+  };
+
   const assertActiveEphemeralWorkDir = (sid, requireIsolation = false) => {
     // Unknown sessions are fine only for ordinary requests. After a host
     // restart a previously acknowledged temporary ID is not proof of ownership.
@@ -1049,10 +1084,13 @@ export function registerChatAndInteractionsDomain(router, {
     }
     // Keep no prompt, file data or hashes. An accepted response lost in a
     // socket handoff can be reconciled without POSTing the prompt again.
-    const deliveryId = deliveryOwner && typeof body.clientRequestId === 'string' &&
+    const deliveryId = typeof body.clientRequestId === 'string' &&
       /^[a-zA-Z0-9_-]{1,128}$/.test(body.clientRequestId) ? body.clientRequestId : null;
-    const receipt = { state: 'unknown' };
-    if (deliveryId) {
+    let receipt = { state: 'unknown' };
+    if (deliveryId && !requireIsolation && !ephemeralSessions?.isEphemeralSession(params.id)) {
+      receipt = reserveOrdinary(params.id, deliveryId, body, res);
+      if (!receipt) return;
+    } else if (deliveryId && deliveryOwner) {
       const existing = deliveryOwner.deliveries.get(deliveryId);
       if (existing) {
         if (existing.state === 'accepted') {
@@ -1226,6 +1264,10 @@ export function registerChatAndInteractionsDomain(router, {
     const matchedItem = (Array.isArray(queue) && reqId)
       ? (queue.find((q) => q.rpcId === reqId) ?? null)
       : null;
+    if (matchedItem && !requireIsolation) {
+      receipt.itemId = matchedItem.id;
+      receipt.placement = matchedItem.mode;
+    }
     sendJson(res, 200, {
       v: 1,
       result,

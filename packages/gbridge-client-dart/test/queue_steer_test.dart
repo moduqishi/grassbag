@@ -2,6 +2,46 @@ import 'package:gbridge_client/gbridge_client.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('a replay labelled steer by an older bridge keeps one user bubble and all reply text', () {
+    final reducer = TurnStreamReducer();
+    void user(String tid, String mid) => reducer.apply(StreamFrame(
+      op: 'event', channel: 'session:one', type: 'session.event',
+      data: {'normalizedTurn': {
+        'turnId': tid, 'status': 'streaming', 'isSteer': tid.startsWith('steer-'),
+        'userMessage': {'id': mid, 'text': '重复内容'},
+      }},
+    ));
+    user('turn-1', 'm1');
+    user('steer-m1', 'm1');
+    expect(reducer.turns, hasLength(1));
+    reducer.apply(const StreamFrame(op: 'event', channel: 'session:one', type: 'text.delta',
+      data: {'turnId': 'steer-m1', 'delta': '回复'}));
+    expect(reducer.turns.single.assistantText, '回复');
+    user('steer-m2', 'm2');
+    expect(reducer.turns.map((t) => t.userMessage?.id), ['m1', 'm2']);
+    expect(reducer.turns.last.isSteer, true);
+    reducer.replaceAll([]);
+    user('steer-m1', 'm1');
+    expect(reducer.turns.single.turnId, 'steer-m1');
+  });
+
+  test('vanilla replay keeps equal text from two distinct sends', () {
+    final normalizer = VanillaDshNormalizer();
+    Map<String, dynamic> user(String id, int seq) => {
+      'seq': seq, 'type': 'user/message',
+      'data': {
+        'id': id,
+        'source': {'kind': 'user'},
+        'content': [{'type': 'text', 'text': '相同内容'}],
+      },
+    };
+    final turns = normalizer.normalizeEvents('s1', [
+      {'type': 'turn/start', 'seq': 1, 'data': {'turn': 1}},
+      user('m1', 2), user('m1', 2), user('m2', 3),
+    ]);
+    expect(turns.map((t) => t['userMessage']['id']), ['m1', 'm2']);
+  });
+
   group('TurnStreamReducer & VanillaDshNormalizer queue/steer parity', () {
     test('live mid-turn steer settles prior turn, renders steer bubble immediately, and closes cleanly', () {
       final reducer = TurnStreamReducer();

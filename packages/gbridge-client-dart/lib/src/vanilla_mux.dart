@@ -46,6 +46,7 @@ class VanillaDshMuxEngine {
   final Map<String, Completer<dynamic>> _oneShotWaiters = <String, Completer<dynamic>>{};
   final Map<String, String> _activeTurns = <String, String>{};
   final Set<String> _activeTurnHasInput = <String>{};
+  final _activeUserIds = <String, Set<String>>{};
   final Map<String, VanillaInboxTracker> _inboxTrackers = <String, VanillaInboxTracker>{};
   final Map<String, _PendingVanillaInteraction> _pendingInteractions =
       <String, _PendingVanillaInteraction>{};
@@ -476,6 +477,7 @@ class VanillaDshMuxEngine {
       final sid = channel.substring(8);
       _activeTurns.remove(sid);
       _activeTurnHasInput.remove(sid);
+      _activeUserIds.remove(sid);
       _inboxTrackers.remove(sid);
       normalizer.clearSessionStat(sid);
     }
@@ -518,6 +520,7 @@ class VanillaDshMuxEngine {
     unsubscribe('session:$sid');
     _activeTurns.remove(sid);
     _activeTurnHasInput.remove(sid);
+    _activeUserIds.remove(sid);
     _inboxTrackers.remove(sid);
     _sessionAlwaysAllowed.remove(sid);
     normalizer.purgeSession(sid);
@@ -1158,6 +1161,9 @@ class VanillaDshMuxEngine {
       if (turns.isNotEmpty && turns.last['status'] == 'streaming') {
         final tid = turns.last['turnId']?.toString();
         if (tid != null && tid.isNotEmpty) _activeTurns[targetId] = tid;
+        _activeUserIds[targetId] = turns.reversed.take(64)
+            .map((turn) => turn['userMessage']).whereType<Map>()
+            .map((user) => user['id']?.toString() ?? '').where((id) => id.isNotEmpty).toSet();
         final hasIn = turns.last['userMessage'] != null ||
             (turns.last['steps'] is List && (turns.last['steps'] as List).isNotEmpty) ||
             (turns.last['assistantText']?.toString().isNotEmpty ?? false);
@@ -1165,10 +1171,12 @@ class VanillaDshMuxEngine {
           _activeTurnHasInput.add(targetId);
         } else {
           _activeTurnHasInput.remove(targetId);
+          _activeUserIds.remove(targetId);
         }
       } else {
         _activeTurns.remove(targetId);
         _activeTurnHasInput.remove(targetId);
+        _activeUserIds.remove(targetId);
       }
       _publish(channel, 'turn.snapshot', {
         'sessionId': targetId,
@@ -1204,6 +1212,7 @@ class VanillaDshMuxEngine {
                     : 'turn-${eventSeq ?? DateTime.now().millisecondsSinceEpoch}'));
         _activeTurns[targetId] = turnId;
         _activeTurnHasInput.remove(targetId);
+        _activeUserIds.remove(targetId);
         _publish(channel, 'turn.start', {
           'sessionId': targetId,
           'turnId': turnId,
@@ -1220,6 +1229,7 @@ class VanillaDshMuxEngine {
                 (evData['turn'] != null ? 'turn-${evData['turn']}' : currentActive));
         _activeTurns.remove(targetId);
         _activeTurnHasInput.remove(targetId);
+        _activeUserIds.remove(targetId);
         final fail = normalizer.extractFailureForSession(targetId, evData['reason'], evData);
         normalizer.clearSessionStat(targetId);
         _publish(channel, 'turn.completed', {
@@ -1241,6 +1251,8 @@ class VanillaDshMuxEngine {
       if (isUserEvent && activeTurnId != null && _activeTurnHasInput.contains(targetId)) {
         final msg = evData['message'] is Map ? _asStringMap(evData['message'] as Map) : evData;
         final msgId = (msg['id'] ?? ev['id'])?.toString() ?? '';
+        // A replayed opening message is not a new mid-turn steer.
+        if (msgId.isNotEmpty && (_activeUserIds[targetId]?.contains(msgId) ?? false)) return;
         isMidTurnSteer = true;
         effectiveTurnId = ev['turnId']?.toString() ??
             (msgId.isNotEmpty ? 'steer-$msgId' : 'steer-${eventSeq ?? DateTime.now().millisecondsSinceEpoch}');
@@ -1255,6 +1267,11 @@ class VanillaDshMuxEngine {
       if (isUserEvent && deltaTurns.isNotEmpty && deltaTurns.first['userMessage'] is Map) {
         final msgId = (deltaTurns.first['userMessage'] as Map)['id']?.toString() ?? '';
         if (msgId.isNotEmpty) {
+          if (activeTurnId != null) {
+            final ids = _activeUserIds.putIfAbsent(targetId, () => <String>{});
+            ids.add(msgId);
+            if (ids.length > 64) ids.remove(ids.first);
+          }
           _inboxTrackers[targetId]?.consumeClaimedNextStep(msgId);
         }
         if (isMidTurnSteer) {
@@ -1289,6 +1306,7 @@ class VanillaDshMuxEngine {
                   : 'turn-${eventSeq ?? DateTime.now().millisecondsSinceEpoch}'));
       _activeTurns[targetId] = turnId;
       _activeTurnHasInput.remove(targetId);
+      _activeUserIds.remove(targetId);
       _publish(channel, 'turn.start', {
         'sessionId': targetId,
         'turnId': turnId,
@@ -1308,6 +1326,7 @@ class VanillaDshMuxEngine {
               (evData['turn'] != null ? 'turn-${evData['turn']}' : currentActive));
       _activeTurns.remove(targetId);
       _activeTurnHasInput.remove(targetId);
+      _activeUserIds.remove(targetId);
       final fail = normalizer.extractFailureForSession(targetId, evData['reason'], evData);
       normalizer.clearSessionStat(targetId);
       _publish(channel, 'turn.completed', {
@@ -1537,6 +1556,7 @@ class VanillaDshMuxEngine {
     }
     _activeTurns.clear();
     _activeTurnHasInput.clear();
+    _activeUserIds.clear();
     _inboxTrackers.clear();
     _activeChannelStreams.clear();
     _streamIdToChannel.clear();

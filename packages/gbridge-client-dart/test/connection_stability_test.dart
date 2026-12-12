@@ -6,6 +6,41 @@ import 'package:gbridge_client/gbridge_client.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('only an authoritative pre-dispatch reload can retry a message POST', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final transport = GbridgeHttpTransport(HostEndpoint.http(
+      baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
+    ));
+    addTearDown(transport.close);
+    final seen = <String>[];
+    server.listen((req) async {
+      final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map;
+      final id = body['clientRequestId'] as String;
+      seen.add(id);
+      final reject = id == 'preflight' && seen.where((v) => v == id).length == 1;
+      req.response.headers.contentType = ContentType.json;
+      if (reject || id == 'ambiguous') {
+        req.response.statusCode = 503;
+        req.response.write(jsonEncode({'error': {
+          'code': reject ? 'gbridge/reloading' : 'gbridge/upstream_error',
+          'message': 'diagnostics mention gbridge/reloading',
+        }}));
+      } else {
+        req.response.write('{"v":1,"result":{"accepted":true}}');
+      }
+      await req.response.close();
+    });
+    Future<Map<String, dynamic>> send(String id) => transport.requestJson(
+      'POST', '/gbridge/v1/sessions/demo/messages',
+      body: {'text': '合成测试', 'clientRequestId': id},
+    );
+    await expectLater(send('ambiguous'), throwsA(isA<GbridgeException>()));
+    expect(seen, ['ambiguous']);
+    expect((await send('preflight'))['result']['accepted'], true);
+    expect(seen, ['ambiguous', 'preflight', 'preflight']);
+  });
+
   test('WS 503 during reload never misclassifies as needsAuth and never calls auth exchange (even with 401 in path)',
       () async {
     var authCalls = 0;

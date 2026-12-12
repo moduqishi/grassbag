@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'models.dart';
 import 'raw_ws.dart';
+import 'reload_response.dart';
 import 'vanilla_mux.dart';
 
 /// Browser Fetch + WebSocket transport for Flutter Web (`dart:js_interop`),
@@ -198,15 +199,9 @@ class GbridgeHttpTransport {
   }
 
   static bool _shouldRetry503Text(String text, String method) {
-    if (text.contains('gbridge/reloading')) return true;
     final m = method.toUpperCase();
-    if (m != 'GET' && m != 'HEAD') return false;
-    if (text.contains('gbridge/web_unavailable') ||
-        text.contains('gbridge/auth_unconfigured') ||
-        text.contains('gbridge/gateway_unavailable')) {
-      return false;
-    }
-    return false;
+    if (m != 'GET' && m != 'HEAD') return isPreDispatchReload(text);
+    return text.contains('gbridge/reloading');
   }
 
   Future<bool> exchangeAuthToken([String? tokenOverride]) {

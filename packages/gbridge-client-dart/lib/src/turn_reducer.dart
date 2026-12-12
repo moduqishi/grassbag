@@ -7,6 +7,9 @@ class TurnStreamReducer {
       : _turns = List<NormalizedTurn>.of(initial);
 
   final List<NormalizedTurn> _turns;
+  // Older bridges may classify a resumed user/message as a steer. Preserve
+  // the original bubble and route later deltas addressed to the false ID.
+  final _replayAliases = <String, String>{};
   List<NormalizedTurn>? _cachedTurns;
 
   // Amortized O(1) StringBuffer accumulators for hot streaming assistant text & reasoning deltas
@@ -253,6 +256,10 @@ class TurnStreamReducer {
   }
 
   void replaceAll(List<NormalizedTurn> turns) {
+    if (_replayAliases.isNotEmpty) {
+      _replayAliases.removeWhere((alias, canonical) =>
+          !turns.any((t) => t.turnId == canonical && 'steer-${t.userMessage?.id}' == alias));
+    }
     _uncommittedReasoningId = null;
     _activeTextBuf = null;
     _activeTextTurnIdx = -1;
@@ -292,7 +299,11 @@ class TurnStreamReducer {
   bool apply(StreamFrame frame) {
     final type = frame.type;
     if (type == null) return false;
-    final data = frame.dataMap ?? const <String, dynamic>{};
+    var data = frame.dataMap ?? const <String, dynamic>{};
+    if (_replayAliases.isNotEmpty) {
+      final canonical = _replayAliases[data['turnId']];
+      if (canonical != null) data = {...data, 'turnId': canonical};
+    }
     // Only use DSH's per-session event seq (`eventSeq` / `raw.seq`) for `seqStart`/`seqEnd`,
     // never StreamHub's global ring sequence (`frame.seq`), so `session/fork(atSeq)` stays exact.
     final rawMap = data['raw'] is Map<String, dynamic> ? data['raw'] as Map<String, dynamic> : null;
@@ -701,7 +712,21 @@ class TurnStreamReducer {
         _flushBuffers();
         final norm = data['normalizedTurn'];
         if (norm is Map<String, dynamic>) {
-          final snap = NormalizedTurn.fromJson(norm);
+          final alias = norm['turnId'];
+          final user = norm['userMessage'];
+          final mid = user is Map ? user['id'] : null;
+          if (norm['isSteer'] == true && mid is String && mid.isNotEmpty &&
+              alias is String && alias == 'steer-$mid') {
+            final original = _turns.reversed.take(64).where((t) => t.userMessage?.id == mid).firstOrNull;
+            if (original != null && original.turnId != alias) {
+              _replayAliases[alias] = original.turnId;
+              if (_replayAliases.length > 64) _replayAliases.remove(_replayAliases.keys.first);
+              return false;
+            }
+          }
+          final canonical = _replayAliases[alias];
+          final snap = NormalizedTurn.fromJson(canonical == null
+              ? norm : {...norm, 'turnId': canonical, 'isSteer': false});
           return _mergeNormalizedTurn(snap, eventSeq);
         }
         return false;

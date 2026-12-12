@@ -630,6 +630,7 @@ export class SessionNormalizer {
    */
   normalizeEvents(sessionId, rawEvents = [], { incremental = false, activeTurnId = null, isSteer = false } = {}) {
     const turns = [];
+    const confirmedUserIds = incremental ? null : new Set();
     let current = null;
     const toolIndex = new Map();
     const toolStartTimes = new Map();
@@ -781,6 +782,10 @@ export class SessionNormalizer {
           continue;
         }
         const msgId = String(msg?.id || ev.id || '');
+        if (msgId && confirmedUserIds) {
+          if (confirmedUserIds.has(msgId)) continue;
+          confirmedUserIds.add(msgId);
+        }
         // In real DSH 0.2.x, `turn/start` precedes the opening `user/message` in the same turn.
         // Attach the opening prompt to that freshly-started turn instead of leaving an empty turn.
         // When a subsequent human `user/message` arrives INSIDE an already-open turn (mid-turn steer),

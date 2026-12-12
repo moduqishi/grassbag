@@ -356,6 +356,34 @@ test('HTTP chat queue endpoints return authoritative itemId/queue and drain inbo
   assert.equal(clearRes.body.result.removedCount, 2);
   assert.deepEqual(clearRes.body.queue, []);
 
+  // A retried transport envelope is not a second user action. Explicitly
+  // repeated text with another request ID, however, is a distinct send.
+  const send = (id, text = '重复内容', mode = 'auto') => jsonReq(port, '/sessions/' + sid + '/messages', {
+    method: 'POST', body: { text, mode, clientRequestId: id },
+  });
+  const prompts = () => dispatched.filter(d => d.ep === 'session/prompt').length;
+  dispatched.length = 0;
+  assert.equal((await send('once')).status, 200);
+  const again = await send('once');
+  assert.equal(prompts(), 1, 'replayed ordinary POST must not dispatch twice');
+  assert.equal(again.body.duplicate, true);
+  assert.equal((await send('once', '不能借用原编号')).status, 409);
+  assert.equal(prompts(), 1);
+  assert.equal((await send('second')).status, 200);
+  assert.equal(prompts(), 2);
+  const queued = await send('unique-queue', '待办', 'queue');
+  const queuedAgain = await send('unique-queue', '待办', 'queue');
+  assert.equal(queuedAgain.body.duplicate, true);
+  assert.equal(queuedAgain.body.itemId, queued.body.itemId);
+  assert.equal(prompts(), 3);
+  const two = await Promise.all([send('race'), send('race')]);
+  assert.equal(two.filter(r => r.status === 200 && !r.body.duplicate).length, 1);
+  assert.equal(prompts(), 4);
+  await send('interrupt-once', '换话题', 'interrupt');
+  const callsBeforeReplay = dispatched.length;
+  await send('interrupt-once', '换话题', 'interrupt');
+  assert.equal(dispatched.length, callsBeforeReplay, 'must not cancel or drain twice');
+
   // 7. InboxSpliceTracker unit check
   const tracker = new InboxSpliceTracker();
   tracker.applyEvent({
@@ -370,4 +398,26 @@ test('HTTP chat queue endpoints return authoritative itemId/queue and drain inbo
   assert.equal(tracker.getQueue().length, 0);
   assert.equal(tracker.consumeClaimedNextStep('m1'), true);
   assert.equal(tracker.consumeClaimedNextStep('m1'), false);
+});
+
+test('same server user event replayed across a live handoff is not a new steer; same text with a new id is', () => {
+  const normalizer = new SessionNormalizer();
+  const hub = new StreamHub({ bootId: 'replay-once', normalizer, logger: { warn() {} } });
+  const user = (id, seq) => ({ seq, type: 'user/message', data: {
+    id, content: [{ type: 'text', text: '重复内容' }], source: { kind: 'user', rpcId: 'req-' + id } } });
+  const history = [
+    { seq: 1, type: 'turn/start', data: { turn: 7 } },
+    user('u1', 2), user('u1', 2), user('u2', 3), user('u2', 3),
+  ];
+  const live = [];
+  hub.publish = (_, __, data) => { if (data.normalizedTurn?.userMessage) live.push(data.normalizedTurn); };
+  try {
+    for (const event of history) hub._forwardUpstreamStreamItem('session', 's', 'session:s', { type: 'event', event });
+    assert.deepEqual(live.map(t => t.userMessage.id), ['u1', 'u2']);
+    assert.equal(live[0].turnId, 'turn-7');
+    assert.equal(live[1].turnId, 'steer-u2');
+    assert.deepEqual(normalizer.normalizeEvents('s', history).map(t => t.userMessage?.id), ['u1', 'u2']);
+  } finally {
+    hub.dispose();
+  }
 });

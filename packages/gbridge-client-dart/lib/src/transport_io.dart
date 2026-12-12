@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'models.dart';
 import 'raw_ws.dart';
+import 'reload_response.dart';
 import 'vanilla_mux.dart';
 
 /// Low-level HTTP transport supporting both TCP HTTP/HTTPS and `0600` Unix Domain Sockets,
@@ -252,10 +253,10 @@ class GbridgeHttpTransport {
     final bodyPreview = res.bytes.isEmpty
         ? ''
         : utf8.decode(res.bytes.length > 512 ? res.bytes.sublist(0, 512) : res.bytes, allowMalformed: true);
-    if (bodyPreview.contains('gbridge/reloading')) return true;
     final m = method.toUpperCase();
     final isIdempotent = m == 'GET' || m == 'HEAD';
-    if (!isIdempotent) return false;
+    if (!isIdempotent) return isPreDispatchReload(bodyPreview);
+    if (bodyPreview.contains('gbridge/reloading')) return true;
     if (bodyPreview.contains('gbridge/web_unavailable') ||
         bodyPreview.contains('gbridge/auth_unconfigured') ||
         bodyPreview.contains('gbridge/gateway_unavailable')) {

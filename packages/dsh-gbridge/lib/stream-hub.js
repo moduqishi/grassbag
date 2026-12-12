@@ -138,6 +138,7 @@ export class StreamHub {
     this.clients = new Map(); // clientId -> ClientState
     this.upstreamStreams = new Map(); // channel -> { subscribers: Set<clientId>, abort: AbortController }
     this.activeTurns = new Map(); // sessionId -> active server turnId (e.g. 'turn-1' or 'steer-<msgId>')
+    this.activeUserIds = new Map(); // at most 64 confirmed IDs per active turn; no message bodies
     this.activeTurnHasInput = new Set(); // sessionId whose active turn already has a prompt/steps/text
     this.sessionInboxTrackers = new Map(); // sessionId -> InboxSpliceTracker
     this.pendingTurnEndTimers = new Map(); // sessionId -> fallback timer handle
@@ -1392,6 +1393,7 @@ export class StreamHub {
             const sid = channel.slice(8);
             this.activeTurns.delete(sid);
             this.activeTurnHasInput.delete(sid);
+            this.activeUserIds.delete(sid);
             this.sessionInboxTrackers.delete(sid);
             this.normalizer?.clearSessionStat(sid);
           }
@@ -1539,14 +1541,17 @@ export class StreamHub {
       const last = turns.length > 0 ? turns[turns.length - 1] : null;
       if (last && last.status === 'streaming' && last.turnId) {
         this.activeTurns.set(targetId, last.turnId);
+        this.activeUserIds.set(targetId, new Set(turns.slice(-64).map(t => t.userMessage?.id).filter(Boolean)));
         if (last.userMessage || (last.steps && last.steps.length > 0) || last.assistantText) {
           this.activeTurnHasInput.add(targetId);
         } else {
           this.activeTurnHasInput.delete(targetId);
+          this.activeUserIds.delete(targetId);
         }
       } else {
         this.activeTurns.delete(targetId);
         this.activeTurnHasInput.delete(targetId);
+        this.activeUserIds.delete(targetId);
       }
       const queue = this._resolveSessionQueue(targetId, item.projections ?? null);
       this.publish(channel, 'turn.snapshot', {
@@ -1579,6 +1584,7 @@ export class StreamHub {
           (ev.data?.turn !== undefined ? `turn-${ev.data.turn}` : (ev.id || `turn-${ev.seq ?? Date.now()}`));
         this.activeTurns.set(targetId, turnId);
         this.activeTurnHasInput.delete(targetId);
+        this.activeUserIds.delete(targetId);
         try {
           this._onTurnStarted?.({ sessionId: targetId, turnId });
         } catch (err) {
@@ -1600,6 +1606,7 @@ export class StreamHub {
           : (ev.data?.turnId || (ev.data?.turn !== undefined ? `turn-${ev.data.turn}` : currentActive));
         this.activeTurns.delete(targetId);
         this.activeTurnHasInput.delete(targetId);
+        this.activeUserIds.delete(targetId);
         const failCtx = this.normalizer?.getSessionFailureContext?.(targetId) ?? null;
         this.normalizer?.clearSessionStat(targetId);
         const fail = extractFailureInfo(ev.data?.reason, ev.data ?? ev, failCtx);
@@ -1630,6 +1637,9 @@ export class StreamHub {
       if (isUserEvent) {
         const msg = ev.data?.message && typeof ev.data.message === 'object' ? ev.data.message : ev.data;
         const msgId = String(msg?.id || ev.id || '');
+        // A resumed stream may replay the opening user/message after the
+        // initial snapshot. Only a new message ID can start a steer segment.
+        if (activeTurnId && msgId && this.activeUserIds.get(targetId)?.has(msgId)) return;
         if (activeTurnId && this.activeTurnHasInput.has(targetId)) {
           isMidTurnSteer = true;
           effectiveTurnId = ev.turnId || (msgId ? `steer-${msgId}` : `steer-${eventSeq ?? Date.now()}`);
@@ -1642,6 +1652,12 @@ export class StreamHub {
       }) ?? [];
       if (isUserEvent && deltaTurns.length > 0 && deltaTurns[0]?.userMessage) {
         const msgId = deltaTurns[0].userMessage.id;
+        if (activeTurnId && msgId) {
+          const ids = this.activeUserIds.get(targetId) ?? new Set();
+          ids.add(msgId);
+          if (ids.size > 64) ids.delete(ids.values().next().value);
+          this.activeUserIds.set(targetId, ids);
+        }
         this._getInboxTracker(targetId).consumeClaimedNextStep(msgId);
         if (isMidTurnSteer && deltaTurns[0].turnId) {
           this.activeTurns.set(targetId, deltaTurns[0].turnId);
@@ -1686,6 +1702,7 @@ export class StreamHub {
         : (evData?.turnId || (evData?.turn !== undefined ? `turn-${evData.turn}` : currentActive));
       this.activeTurns.delete(targetId);
       this.activeTurnHasInput.delete(targetId);
+      this.activeUserIds.delete(targetId);
       this.ephemeralSessions?.noteSubscriberChange?.(targetId, { isTurnActive: false });
       const failCtx = this.normalizer?.getSessionFailureContext?.(targetId) ?? null;
       this.normalizer?.clearSessionStat(targetId);
@@ -1736,6 +1753,7 @@ export class StreamHub {
           const sid = channel.slice(8);
           this.activeTurns.delete(sid);
           this.activeTurnHasInput.delete(sid);
+          this.activeUserIds.delete(sid);
           this.sessionInboxTrackers.delete(sid);
           this.normalizer?.clearSessionStat(sid);
         }
@@ -1880,6 +1898,7 @@ export class StreamHub {
     this.sessionAlwaysAllowed.delete(sid);
     this.activeTurns.delete(sid);
     this.activeTurnHasInput.delete(sid);
+    this.activeUserIds.delete(sid);
     this.sessionInboxTrackers.delete(sid);
     this._clearPendingTurnEndTimer(sid);
     this.normalizer?.purgeSession?.(sid);
@@ -1968,6 +1987,7 @@ export class StreamHub {
     this.sessionAlwaysAllowed.clear();
     this.activeTurns.clear();
     this.activeTurnHasInput.clear();
+    this.activeUserIds.clear();
     this.sessionInboxTrackers.clear();
     this.tornDownChannels.clear();
     this.channelGapSeq.clear();

@@ -41,6 +41,9 @@ class OnboardingPage extends ConsumerStatefulWidget {
   ConsumerState<OnboardingPage> createState() => _OnboardingPageState();
 }
 
+// Local engine health is independent of whichever computer the app is talking to.
+enum _LocalStep { missing, deploying, starting, stopped, failed, ready }
+
 class _OnboardingPageState extends ConsumerState<OnboardingPage>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   final PageController _pageCtrl = PageController();
@@ -50,6 +53,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
   int _currentPage = 0;
   int _selectedMode = 0; // 0: Local container, 1: Remote PC/Server
   bool _bootstrapping = false;
+  bool _startingEngine = false;
   bool _finishing = false;
   bool _expandRemoteCardWhenConnected = false;
   bool _keepRemoteCardMounted = false;
@@ -177,6 +181,75 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     }
   }
 
+  Future<void> _startInstalledEngine() async {
+    if (_startingEngine || _bootstrapping) return;
+    final now = ref.read(appProvider).nativeRuntimeStatus;
+    if (!now.initialized || now.engineRunning || now.bootstrapActive || now.engineState == 'starting') {
+      return;
+    }
+    setState(() => _startingEngine = true);
+    try {
+      // Reuse the controller's guarded restart. No bootstrap or host switch here.
+      await ref.read(appProvider.notifier).restartLocalEngine();
+    } finally {
+      if (mounted) setState(() => _startingEngine = false);
+    }
+  }
+
+  _LocalStep _localStep(NativeRuntimeStatus rt, bool deploying) {
+    if (deploying) return _LocalStep.deploying;
+    if (_startingEngine || rt.engineState == 'starting') return _LocalStep.starting;
+    if (rt.engineState == 'error') return _LocalStep.failed;
+    if (!rt.initialized) return _LocalStep.missing;
+    return rt.engineRunning ? _LocalStep.ready : _LocalStep.stopped;
+  }
+
+  Widget? _engineNotice(_LocalStep? step, NativeRuntimeStatus rt, ManagedHost activeHost) {
+    final error = rt.engineError?.trim() ?? '';
+    final notice = switch (step) {
+      _LocalStep.failed => GrassBagStatusBanner(
+          tone: GrassBagBannerTone.error,
+          icon: CupertinoIcons.exclamationmark_triangle_fill,
+          title: rt.initialized ? '本机引擎启动失败' : '本机环境部署失败',
+          message: error.isNotEmpty
+              ? error
+              : rt.initialized
+                  ? '可以重新启动引擎，无需重新下载环境。'
+                  : '请检查网络和剩余存储空间后重试。',
+          padding: const EdgeInsets.all(11),
+          borderRadius: 14,
+        ),
+      _LocalStep.stopped => const GrassBagStatusBanner(
+          tone: GrassBagBannerTone.warn,
+          icon: CupertinoIcons.pause_circle_fill,
+          title: '本机容器已就绪（引擎未运行）',
+          message: '点下方按钮启动 DSH 引擎。',
+          padding: EdgeInsets.all(11),
+          borderRadius: 14,
+        ),
+      _LocalStep.starting => const GrassBagStatusBanner(
+          tone: GrassBagBannerTone.info,
+          icon: CupertinoIcons.clock,
+          title: '正在启动本机引擎…',
+          message: '启动完成后，这里会自动更新。',
+          padding: EdgeInsets.all(11),
+          borderRadius: 14,
+        ),
+      _LocalStep.ready => GrassBagStatusBanner(
+          tone: GrassBagBannerTone.ok,
+          icon: CupertinoIcons.checkmark_circle_fill,
+          title: '本机引擎运行正常',
+          message: activeHost.isLocal
+              ? '可以继续配置模型，或进入对话。'
+              : '当前对话仍连接电脑，启动本机引擎不会切换主机。',
+          padding: const EdgeInsets.all(11),
+          borderRadius: 14,
+        ),
+      _LocalStep.missing || _LocalStep.deploying || null => null,
+    };
+    return notice == null ? null : Semantics(liveRegion: true, child: notice);
+  }
+
   Future<void> _finishOnboarding() async {
     if (_finishing) return;
     setState(() => _finishing = true);
@@ -253,18 +326,20 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     final isWide = MediaQuery.sizeOf(context).width >= 760;
 
     final rt = slice.nativeRuntimeStatus;
+    final isBootstrappingNow = _isAndroidDevice &&
+        (_bootstrapping ||
+            rt.bootstrapActive ||
+            (slice.activeHost.isLocal && slice.connectionPhase == ConnectionPhase.bootstrapping) ||
+            (slice.runtimeProgressPct > 0 && slice.runtimeProgressPct < 100));
+    final localStep = _isAndroidDevice ? _localStep(rt, isBootstrappingNow) : null;
     final localReady = _isAndroidDevice
-        ? (rt.initialized &&
-            rt.engineState != 'error' &&
-            (rt.engineRunning || slice.connectionPhase == ConnectionPhase.connected))
+        ? localStep == _LocalStep.ready
         : (slice.activeHost.isLocal && slice.activeHost.isConnectedUsable);
     final remoteConnected = !slice.activeHost.isLocal && slice.activeHost.isConnectedUsable;
-    final envReady =
-        localReady || remoteConnected || slice.connectionPhase == ConnectionPhase.connected;
+    final envReady = _isAndroidDevice
+        ? (slice.activeHost.isLocal ? localReady : remoteConnected)
+        : localReady || remoteConnected || slice.connectionPhase == ConnectionPhase.connected;
     final modelReady = slice.routableCount > 0;
-    final isBootstrappingNow = _isAndroidDevice &&
-        (slice.connectionPhase == ConnectionPhase.bootstrapping ||
-            (slice.runtimeProgressPct > 0 && slice.runtimeProgressPct < 100));
 
     ref.listen<String?>(
       appProvider.select((s) => s.pendingPairDeepLinkUri),
@@ -459,6 +534,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                         slice.runtimeProgressMsg,
                         slice.runtimeProgressCanCancel,
                         localReady,
+                        localStep,
                         remoteConnected,
                         slice.activeHost,
                         slice.connectionPhase,
@@ -473,6 +549,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                         slice.routableCount,
                         slice.selectedModel,
                         slice.nativePermissions,
+                        localStep,
                       ),
                     ],
                   ),
@@ -693,25 +770,22 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     String runtimeProgressMsg,
     bool runtimeProgressCanCancel,
     bool localReady,
+    _LocalStep? localStep,
     bool remoteConnected,
     ManagedHost activeHost,
     ConnectionPhase connectionPhase,
   ) {
     final progress = (runtimeProgressPct / 100.0).clamp(0.0, 1.0);
-    final isBootstrappingNow =
-        _bootstrapping || (runtimeProgressPct > 0 && runtimeProgressPct < 100);
+    final isBootstrappingNow = localStep == _LocalStep.deploying;
     final isRemoteThin = _isAndroidDevice && !rt.hasBundledRuntimePayloads;
     final downloadSizeLabel = rt.formattedDownloadSize;
-    final localHasError = rt.engineState == 'error' && (rt.engineError?.isNotEmpty == true);
+    final localHasError = localStep == _LocalStep.failed;
+    final notice = _engineNotice(localStep, rt, activeHost);
     final launcherDisplay =
         rt.executorMode.startsWith('proot') ? '标准兼容内核' : '高速原生内核';
     final localInstalled = _isAndroidDevice && rt.initialized;
-    final localStopped = localInstalled &&
-        !rt.engineRunning &&
-        rt.engineState != 'starting' &&
-        !localHasError &&
-        !isBootstrappingNow;
-    final localStarting = localInstalled && rt.engineState == 'starting' && !isBootstrappingNow;
+    final localStopped = localStep == _LocalStep.stopped;
+    final localStarting = localStep == _LocalStep.starting;
     final desktopLocalConnected = !_isAndroidDevice &&
         activeHost.isLocal &&
         activeHost.isConnectedUsable;
@@ -761,11 +835,13 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                             ? '本机独立运行'
                             : (GrassBagAppleNativeUi.isMacOs ? '本机 Mac 服务' : '连接本机服务'),
                         subtitle: _isAndroidDevice
-                            ? (localReady
-                                ? '已就绪 · 离线可用'
-                                : (isRemoteThin ? '按需下载 · 约 $downloadSizeLabel' : '内置 Ubuntu · 离线可用'))
+                            ? (localInstalled
+                                ? (localReady ? '引擎运行中' : '已安装 · 无需下载')
+                                : (isRemoteThin ? '按需下载 · 约 $downloadSizeLabel' : '内置 Ubuntu'))
                             : (GrassBagAppleNativeUi.isMacOs ? 'DSH Desktop / 3080' : '127.0.0.1:3080'),
-                        badge: localReady ? '已就绪' : (_isAndroidDevice ? '推荐' : null),
+                        badge: localReady
+                            ? '已就绪'
+                            : (_isAndroidDevice && !localInstalled && !localHasError ? '推荐' : null),
                         badgeOk: localReady,
                         selected: _selectedMode == 0,
                         onTap: () => setState(() => _selectedMode = 0),
@@ -849,7 +925,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                         const SizedBox(height: 2),
                                         Text(
                                           _isAndroidDevice
-                                              ? 'Ubuntu 24.04.5 · Node 24.22.3 · $launcherDisplay'
+                                              ? '${rt.containerVersion} · $launcherDisplay'
                                               : '自动连接本机 127.0.0.1:3080',
                                           style: TextStyle(fontSize: 11.5, color: t.text3),
                                         ),
@@ -861,11 +937,13 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                               const SizedBox(height: 12),
                               Text(
                                 _isAndroidDevice
-                                    ? (isRemoteThin
-                                        ? (rt.hasPartialDownload
-                                            ? '检测到上次未完成的下载断点（剩余约 $downloadSizeLabel），点击下方按钮即可断点续传并完成 Ubuntu + DeepSeek Harness 部署。'
-                                            : '安装包已瘦身，首次部署将按需在线下载 ARM64 Ubuntu 与官方 DeepSeek Harness（约 $downloadSizeLabel），内置多国内镜像容灾、断点续传与 SHA-256 校验，部署完成后即可离线使用。')
-                                        : '首次部署会自动释放 ARM64 Linux 根文件系统与官方 DeepSeek Harness，并支持后续一键安装 Python、Git、Ripgrep 等工具链。')
+                                    ? (localInstalled
+                                        ? '工作区和工具在手机上运行，无需电脑。使用云端模型仍需联网。'
+                                        : isRemoteThin
+                                            ? (rt.hasPartialDownload
+                                                ? '上次下载未完成，还剩约 $downloadSizeLabel。可以从断点继续。'
+                                                : '首次使用需下载约 $downloadSizeLabel 的运行环境，支持断点续传和 SHA-256 校验。使用云端模型时仍需联网。')
+                                            : '首次使用将解压安装包内的 Linux 和 DeepSeek Harness，无需另行下载。')
                                     : '当前非 Android 设备，可直接连接本机运行的 dsh web，或切换至右侧接入局域网/服务器上的远程主机。',
                                 style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                               ),
@@ -893,53 +971,23 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                   ],
                                 ),
                               ],
-                              if (localHasError) ...[
+                              if (notice != null) ...[
                                 const SizedBox(height: 12),
-                                GrassBagStatusBanner(
-                                  tone: GrassBagBannerTone.error,
-                                  icon: CupertinoIcons.exclamationmark_triangle_fill,
-                                  title: '本机容器启动遇到异常',
-                                  message: rt.engineError ?? '请检查剩余存储空间后重试',
-                                  padding: const EdgeInsets.all(11),
-                                  borderRadius: 14,
-                                ),
+                                notice,
                               ],
-                              if (localReady || localInstalled) ...[
-                                const SizedBox(height: 12),
-                                GrassBagStatusBanner(
-                                  tone: localStopped
-                                      ? GrassBagBannerTone.warn
-                                      : GrassBagBannerTone.ok,
-                                  icon: localStopped
-                                      ? CupertinoIcons.pause_circle_fill
-                                      : CupertinoIcons.checkmark_circle_fill,
-                                  title: rt.engineRunning || localReady
-                                      ? '本机引擎运行正常'
-                                      : (localStopped
-                                          ? '本机容器已就绪（引擎未运行）'
-                                          : (localStarting ? '正在启动本机引擎…' : '本机容器已部署完成')),
-                                  message: rt.engineRunning || localReady
-                                      ? 'DeepSeek Harness 已就绪，可以继续下一步配置模型或直接进入对话。'
-                                      : (localStopped
-                                          ? '容器环境已就绪，点按下方按钮即可立即拉起本机 DSH 引擎。'
-                                          : '容器环境已就绪，引擎正在后台自动拉起。'),
-                                  padding: const EdgeInsets.all(11),
-                                  borderRadius: 14,
-                                ),
-                              ],
-                              if (localStopped) ...[
+                              if (localStopped || (localHasError && localInstalled)) ...[
                                 const SizedBox(height: 14),
                                 GrassBagPrimaryGlassButton(
-                                  label: '启动本机引擎',
-                                  icon: CupertinoIcons.play_fill,
-                                  height: 44,
+                                  label: localHasError ? '重试启动本机引擎' : '启动本机引擎',
+                                  icon: localHasError
+                                      ? CupertinoIcons.arrow_clockwise
+                                      : CupertinoIcons.play_fill,
+                                  height: 48,
                                   tier: tier,
                                   insideGlass: true,
-                                  onTap: () => unawaited(
-                                    ref.read(appProvider.notifier).restartLocalEngine(),
-                                  ),
+                                  onTap: _startInstalledEngine,
                                 ),
-                              ] else if (_isAndroidDevice && !localInstalled && !localReady) ...[
+                              ] else if (_isAndroidDevice && !localInstalled && !localStarting) ...[
                                 const SizedBox(height: 14),
                                 if (isBootstrappingNow && runtimeProgressCanCancel)
                                   Row(
@@ -1147,7 +1195,9 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     int routableCount,
     String selectedModel,
     NativePermissionsStatus perms,
+    _LocalStep? localStep,
   ) {
+    final canStartEngine = activeHost.isLocal && localStep == _LocalStep.stopped;
     final allReady = envReady && modelReady;
     return SingleChildScrollView(
       physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
@@ -1255,12 +1305,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                           ? null
                           : GrassBagSpringTap(
                               onTap: () {
-                                final rtNow = ref.read(appProvider).nativeRuntimeStatus;
-                                if (_isAndroidDevice &&
-                                    rtNow.initialized &&
-                                    !rtNow.engineRunning &&
-                                    rtNow.engineState != 'error') {
-                                  unawaited(ref.read(appProvider.notifier).restartLocalEngine());
+                                if (canStartEngine) {
+                                  unawaited(_startInstalledEngine());
                                 } else {
                                   _goToPage(1);
                                 }
@@ -1275,13 +1321,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                                 padding: const EdgeInsets.symmetric(
                                     horizontal: 11, vertical: 5.5),
                                 child: Text(
-                                  (_isAndroidDevice &&
-                                          ref.read(appProvider).nativeRuntimeStatus.initialized &&
-                                          !ref.read(appProvider).nativeRuntimeStatus.engineRunning &&
-                                          ref.read(appProvider).nativeRuntimeStatus.engineState !=
-                                              'error')
-                                      ? '启动引擎'
-                                      : '去配置',
+                                  canStartEngine ? '启动引擎' : '去配置',
                                   style: TextStyle(
                                     fontSize: 12,
                                     fontWeight: FontWeight.w600,

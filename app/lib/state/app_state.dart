@@ -2664,11 +2664,7 @@ class GrassBagAppState {
 class GrassBagController extends StateNotifier<GrassBagAppState> {
   GrassBagController() : super(_initialState()) {
     final preCtx = preloadedInitialHostContexts;
-    if (preCtx != null && preCtx.isNotEmpty) {
-      for (final entry in preCtx.entries) {
-        _hostContexts[entry.key] = Map<String, dynamic>.from(entry.value);
-      }
-    }
+    if (preCtx != null) _mergeInitialHostContexts(preCtx);
     GbMiniAppSkillRegistry.instance.addListener(_onMiniAppSkillsChanged);
     unawaited(
       GbMiniAppSkillRegistry.instance.ensureLoaded().then((_) {
@@ -5339,6 +5335,64 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   bool _isStillLive(GbridgeClient client, {int? gen}) =>
       mounted && identical(_liveClient, client) && (gen == null || gen == _hostConnectGen);
 
+  static const _maxDraftsPerHost = 30;
+  // Only needed until initial preferences resolve. Never record temporary scopes here.
+  Map<String, Set<String>>? _clearedWhileLoading = {};
+  bool _flushContextsAfterLoad = false;
+
+  // sessionDrafts is an insertion-ordered map, oldest edit first. Keep the old
+  // composerDraft alias in sync so an evicted new-chat draft cannot reappear.
+  void _commitDrafts(Map<String, dynamic> host, Map<String, dynamic> drafts) {
+    while (drafts.length > _maxDraftsPerHost) {
+      drafts.remove(drafts.keys.first);
+    }
+    if (drafts.isEmpty) {
+      host.remove('sessionDrafts');
+    } else {
+      host['sessionDrafts'] = drafts;
+    }
+    if (drafts.containsKey('__new__')) {
+      host['composerDraft'] = drafts['__new__'];
+    } else {
+      host.remove('composerDraft');
+    }
+  }
+
+  void _mergeInitialHostContexts(Map<String, Map<String, dynamic>> saved) {
+    final cleared = _clearedWhileLoading;
+    if (cleared == null) return;
+    for (final entry in saved.entries) {
+      final memory = _hostContexts[entry.key];
+      final merged = {...entry.value, ...?memory};
+      final stored = entry.value['sessionDrafts'];
+      final legacy = entry.value['composerDraft'];
+      final drafts = <String, dynamic>{
+        if (legacy is String && legacy.isNotEmpty &&
+            (stored is! Map || !stored.containsKey('__new__'))) '__new__': legacy,
+        if (stored is Map) ...Map<String, dynamic>.from(stored),
+      };
+      for (final scope in cleared[entry.key] ?? const <String>{}) {
+        drafts.remove(scope);
+      }
+      // Disk is older than any edits made on the first frame. Assignment to an
+      // existing key alone does not move it to the end of a Dart map.
+      final recent = memory?['sessionDrafts'];
+      if (recent is Map) {
+        for (final edit in recent.entries) {
+          drafts.remove(edit.key);
+          drafts[edit.key as String] = edit.value;
+        }
+      }
+      _commitDrafts(merged, drafts);
+      _hostContexts[entry.key] = merged;
+    }
+    _clearedWhileLoading = null;
+    if (_flushContextsAfterLoad) {
+      _flushContextsAfterLoad = false;
+      _persistHostContexts(immediate: true);
+    }
+  }
+
   String _draftScopeKey([String? sessionId]) =>
       (sessionId != null && sessionId.isNotEmpty) ? sessionId : '__new__';
 
@@ -5393,38 +5447,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final scope = _draftScopeKey(sessionId);
     final existingEntry = _hostContexts[hostId];
     final existingDrafts = existingEntry?['sessionDrafts'];
-    final currentVal = existingDrafts is Map
-        ? (existingDrafts[scope]?.toString() ?? '')
-        : (scope == '__new__' ? (existingEntry?['composerDraft']?.toString() ?? '') : '');
-    if (currentVal == text) return;
+    final currentVal = existingDrafts is Map ? existingDrafts[scope] : null;
+    final earlyClear = text.isEmpty && _clearedWhileLoading != null;
+    if (!earlyClear && (currentVal ?? '') == text) return;
     final entry = existingEntry ?? _hostContexts.putIfAbsent(hostId, () => <String, dynamic>{});
-    final Map<String, dynamic> drafts;
-    if (existingDrafts is Map<String, dynamic>) {
-      drafts = existingDrafts;
-    } else if (existingDrafts is Map) {
-      drafts = Map<String, dynamic>.from(existingDrafts);
-      entry['sessionDrafts'] = drafts;
-    } else {
-      drafts = <String, dynamic>{};
-    }
+    final drafts = existingDrafts is Map<String, dynamic> ? existingDrafts : <String, dynamic>{};
+    drafts.remove(scope);
     if (text.isEmpty) {
-      drafts.remove(scope);
-      if (scope == '__new__') entry.remove('composerDraft');
+      _clearedWhileLoading?.putIfAbsent(hostId, () => <String>{}).add(scope);
     } else {
       if (markUserNavigated && hostId == state.activeHostId) {
         _userNavigatedSinceHostBind = true;
       }
       drafts[scope] = text;
-      if (drafts.length > 30) {
-        drafts.remove(drafts.keys.first);
-      }
-      if (scope == '__new__') entry['composerDraft'] = text;
     }
-    if (drafts.isEmpty) {
-      entry.remove('sessionDrafts');
-    } else {
-      entry['sessionDrafts'] = drafts;
-    }
+    _commitDrafts(entry, drafts);
     // Debounce draft persistence even when clearing on Send so Frame 0 of the
     // send animation never blocks on synchronous SharedPreferences write.
     // App lifecycle pause/background already flushes immediately.
@@ -5515,26 +5552,33 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return out.isEmpty ? const {} : Map<String, SessionBranchNode>.unmodifiable(out);
   }
 
+  void _writeHostContexts() {
+    if (!mounted) return;
+    // A very early pause must not replace other hosts' drafts with a partial snapshot.
+    if (_clearedWhileLoading != null) {
+      _flushContextsAfterLoad = true;
+      return;
+    }
+    unawaited(GrassBagStorage.instance.saveHostContexts(_hostContexts));
+  }
+
   void _flushHostContextsNow() {
     if (_persistHostContextsTimer == null) return;
     _persistHostContextsTimer?.cancel();
     _persistHostContextsTimer = null;
-    if (!mounted) return;
-    unawaited(GrassBagStorage.instance.saveHostContexts(_hostContexts));
+    _writeHostContexts();
   }
 
   void _persistHostContexts({bool immediate = false}) {
     _persistHostContextsTimer?.cancel();
     if (immediate) {
       _persistHostContextsTimer = null;
-      if (!mounted) return;
-      unawaited(GrassBagStorage.instance.saveHostContexts(_hostContexts));
+      _writeHostContexts();
       return;
     }
     _persistHostContextsTimer = Timer(const Duration(milliseconds: 1200), () {
       _persistHostContextsTimer = null;
-      if (!mounted) return;
-      unawaited(GrassBagStorage.instance.saveHostContexts(_hostContexts));
+      _writeHostContexts();
     });
   }
 
@@ -6549,7 +6593,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : storage.loadSavedHosts(),
       preloadedInitialHostContexts != null
           ? Future.value(preloadedInitialHostContexts)
-          : storage.loadHostContexts(),
+          : storage.loadHostContexts().then((saved) {
+              if (mounted) _mergeInitialHostContexts(saved);
+              return saved;
+            }),
       storage.loadStartupSnapshot(),
       storage.loadOfflineHistory(),
     ]);
@@ -6576,32 +6623,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             entry.key,
             () => Map<String, dynamic>.from(entry.value as Map),
           );
-        }
-      }
-    }
-    if (savedContexts != null && savedContexts.isNotEmpty) {
-      for (final entry in savedContexts.entries) {
-        final existing = _hostContexts[entry.key];
-        if (existing == null) {
-          _hostContexts[entry.key] = Map<String, dynamic>.from(entry.value);
-        } else {
-          // Deep-merge persisted context under any in-memory cold-start edits so
-          // early typing never wipes remembered `lastSessionId` / `lastWorkspace` / sibling drafts.
-          for (final kv in entry.value.entries) {
-            if (kv.key == 'sessionDrafts' && kv.value is Map) {
-              final memDrafts = existing['sessionDrafts'] is Map
-                  ? Map<String, dynamic>.from(existing['sessionDrafts'] as Map)
-                  : <String, dynamic>{};
-              for (final d in (kv.value as Map).entries) {
-                memDrafts.putIfAbsent(d.key.toString(), () => d.value);
-              }
-              if (memDrafts.isNotEmpty) {
-                existing['sessionDrafts'] = memDrafts;
-              }
-            } else {
-              existing.putIfAbsent(kv.key, () => kv.value);
-            }
-          }
         }
       }
     }

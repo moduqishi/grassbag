@@ -153,7 +153,7 @@ void main() {
     );
 
     testWidgets(
-      '1-tap @ toolbar orb opens categorized picker, supports multi-pick (+) without closing, and Done strips @ trigger',
+      '+ panel opens categorized reference picker, supports multi-pick (+) without closing, and Done strips @ trigger',
       (tester) async {
         tester.view.physicalSize = const Size(430, 860);
         tester.view.devicePixelRatio = 1.0;
@@ -199,12 +199,14 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // 1. Tap dedicated 1-tap `@` orb on toolbar -> `@` picker blooms with category tabs!
-        final mentionBtn = find.byKey(const ValueKey('composer-mention-btn'));
-        expect(mentionBtn, findsOneWidget);
-        await tester.tap(mentionBtn);
+        // References still have a touch route without a permanent extra button.
+        expect(find.byKey(const ValueKey('composer-mention-btn')), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('composer-plus-btn')));
         await tester.pumpAndSettle();
-
+        await tester.tap(find.text('引用文件 / 会话'));
+        await tester.pumpAndSettle();
+        expect(focusNode.hasFocus, isTrue);
+        expect(find.byKey(const ValueKey('plus-deck-open')), findsNothing);
         expect(find.byKey(const ValueKey('mention-cat-all')), findsOneWidget);
         expect(find.byKey(const ValueKey('mention-cat-folder')), findsOneWidget);
         expect(find.text('alpha.dart'), findsOneWidget);

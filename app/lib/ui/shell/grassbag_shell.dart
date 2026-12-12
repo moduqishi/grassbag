@@ -7533,30 +7533,39 @@ class _HeaderLiveSubtitle extends ConsumerWidget {
               textScaler: textScaler,
               style: textStyle,
             )
-          : Row(
+          : LayoutBuilder(
               key: ValueKey('$baseLabel|$statusSuffix|${color.toARGB32()}'),
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (baseLabel.isNotEmpty) ...[
-                  Flexible(
-                    child: Text(
-                      baseLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textScaler: textScaler,
-                      style: textStyle,
-                    ),
-                  ),
-                  Text(' · ', textScaler: textScaler, style: textStyle),
-                ],
-                Text(
-                  statusSuffix,
+              builder: (_, constraints) {
+                // In split view even the separator can crowd out the live state.
+                // Let the status take the whole line; retain the full accessible name.
+                final label = statusSuffix!;
+                final compact = constraints.maxWidth < textScaler.scale(11) * (label.length + 5);
+                final status = Text(
+                  label,
                   maxLines: 1,
-                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
                   textScaler: textScaler,
                   style: textStyle,
-                ),
-              ],
+                  semanticsLabel: compact && baseLabel.isNotEmpty ? '$baseLabel · $statusSuffix' : null,
+                );
+                if (compact || baseLabel.isEmpty) return status;
+                return Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        baseLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textScaler: textScaler,
+                        style: textStyle,
+                      ),
+                    ),
+                    Text(' · ', textScaler: textScaler, style: textStyle),
+                    status,
+                  ],
+                );
+              },
             ),
     );
   }

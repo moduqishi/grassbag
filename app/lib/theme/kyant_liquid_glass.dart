@@ -9,6 +9,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 
+import 'android_glass_tuning.dart';
 import 'grassbag_theme.dart';
 
 /// Marks a subtree as residing inside a live [KyantLiquidGlass] surface so nested controls
@@ -45,6 +46,7 @@ enum KyantHighlightKind {
 class KyantLiquidGlassStyle {
   const KyantLiquidGlassStyle({
     this.regularSamples = 0,
+    this.diffusion,
     this.blurRadius = 1.4,
     this.refractionHeight = 14.0,
     this.refractionAmount = 26.0,
@@ -68,8 +70,38 @@ class KyantLiquidGlassStyle {
     this.shadows = const <BoxShadow>[],
   }) : assert(regularSamples == 0 || regularSamples == 8 || regularSamples == 16);
 
-  /// Outer taps for the adaptive Regular material. Zero keeps the clear lens.
+  /// Maximum outer taps. The active shader cost is [regularBodyReads].
+  /// Zero selects a non-Regular material, not a center-only Regular lens.
   final int regularSamples;
+
+  /// Only neutral Regular surfaces and pre-blurred text panels opt in.
+  /// Clear media, tinted actions and nested lenses keep this null.
+  final double? diffusion;
+
+  /// Total reads for a fully covered, flat Regular pixel, including its
+  /// original texel. Zero denotes a different material. Use the extra field
+  /// only when the user explicitly asks for more than standard softening.
+  int get regularBodyReads {
+    if (regularSamples == 0) return 0;
+    final strength = diffusion ?? 0.5;
+    if (strength > 0.5) return 1 + regularSamples;
+    if (strength == 0) return 1;
+    return 5;
+  }
+
+  /// No fallback blur pass on normal or clear controls. Match the large
+  /// scatter range only when requested, without changing the widget tree.
+  double get fallbackBlurRadius => regularSamples == 0
+      ? blurRadius
+      : blurRadius * ((diffusion ?? 0.5) * 2 - 1).clamp(0.0, 1.0);
+
+  /// Zero marks non-adaptive Clear / custom materials. Cap the *baseline*
+  /// first so the upper half of the slider still works on 36dp circles.
+  double regularFieldRadius(double halfExtent) {
+    if (diffusion == null && regularSamples == 0) return 0.0;
+    return math.min(10.0, halfExtent * 0.5) * (0.60 + 0.80 * (diffusion ?? 0.5));
+  }
+
   final double blurRadius;
   final double refractionHeight;
   final double refractionAmount;
@@ -94,6 +126,7 @@ class KyantLiquidGlassStyle {
 
   KyantLiquidGlassStyle copyWith({
     int? regularSamples,
+    double? diffusion,
     double? blurRadius,
     double? refractionHeight,
     double? refractionAmount,
@@ -118,6 +151,7 @@ class KyantLiquidGlassStyle {
   }) {
     return KyantLiquidGlassStyle(
       regularSamples: regularSamples ?? this.regularSamples,
+      diffusion: diffusion ?? this.diffusion,
       blurRadius: blurRadius ?? this.blurRadius,
       refractionHeight: refractionHeight ?? this.refractionHeight,
       refractionAmount: refractionAmount ?? this.refractionAmount,
@@ -139,6 +173,37 @@ class KyantLiquidGlassStyle {
       ambientEdgeDarken: ambientEdgeDarken ?? this.ambientEdgeDarken,
       specularSheen: specularSheen ?? this.specularSheen,
       shadows: shadows ?? this.shadows,
+    );
+  }
+
+  /// Apply once to the component recipe, before choosing Impeller or the
+  /// fallback. The 0.78..1.22 blur multiplier keeps the largest Regular control
+  /// below and the smallest panel above the 3.2dp pass threshold. No setting
+  /// can increase texture taps or turn on dispersion.
+  KyantLiquidGlassStyle tuned(AndroidGlassTuning tuning) {
+    if (tuning == AndroidGlassTuning.defaults || refractionHeight <= 0) return this;
+    final classic = tuning.profile == AndroidGlassProfile.ios26;
+    // WWDC26 describes stronger diffusion, a darker edge and a brighter
+    // specular return. These ratios are GrassBag's calibration, not Apple API.
+    final scatter = tuning.diffusion * (classic ? 0.78 : 1.0);
+    final delta = diffusion == null ? 0.0 : scatter - 0.5;
+    final tint = diffusion == null ? 0.0 : tuning.effectiveTint - 0.5;
+    final gain = (tuning.highlights <= 0.5
+        ? 2.0 * tuning.highlights
+        : 1.0 + (tuning.highlights - 0.5) * 0.9) * (classic ? 0.76 : 1.0);
+    if (delta == 0 && tint == 0 && gain == 1) return this;
+    return copyWith(
+      diffusion: diffusion == null ? null : scatter,
+      blurRadius: blurRadius * (1.0 + delta * 0.44),
+      surfaceColor: tint == 0
+          ? surfaceColor
+          : surfaceColor.withValues(
+              alpha: (surfaceColor.a + tint * (regularSamples > 0 ? 0.28 : 0.22))
+                  .clamp(0.0, 1.0),
+            ),
+      ambientEdgeDarken: ambientEdgeDarken * (classic ? 0.55 : 1.0),
+      highlightAlpha: (highlightAlpha * gain).clamp(0.0, 1.0),
+      specularSheen: (specularSheen * gain).clamp(0.0, 1.0),
     );
   }
 
@@ -172,6 +237,7 @@ class KyantLiquidGlassStyle {
     bool elevated = false,
     bool insideGlass = false,
     bool regular = false,
+    bool clear = false,
     double opticalStrength = 0.50,
     bool reduceDispersion = false,
   }) {
@@ -198,7 +264,7 @@ class KyantLiquidGlassStyle {
                     ? const Color(0xFFFAFAFA).withValues(alpha: 0.58)
                     : Colors.white.withValues(alpha: insideGlass ? 0.24 : 0.16))));
     return KyantLiquidGlassStyle(
-      blurRadius: isFrosted ? (insideGlass ? 0.0 : 8.0) : (insideGlass ? 0.0 : 1.15),
+      blurRadius: isFrosted ? (insideGlass ? 0.0 : 8.0) : (insideGlass || clear ? 0.0 : 1.15),
       refractionHeight: isFrosted ? 0.0 : (insideGlass ? (9.5 + 3.5 * s) : (11.0 + 7.0 * s)),
       refractionAmount: isFrosted ? 0.0 : (insideGlass ? (16.0 + 8.0 * s) : (20.0 + 16.0 * s)),
       depthEffect: !isFrosted,
@@ -308,6 +374,7 @@ class KyantLiquidGlassStyle {
       // introduce a small amount of color separation at the bevel only.
       return KyantLiquidGlassStyle(
         regularSamples: reduceDispersion ? 8 : 16,
+        diffusion: 0.5,
         blurRadius: elevated ? 2.4 : 1.5, // Non-Impeller fallback only.
         refractionHeight: (elevated ? 7.28 : 6.24) + 4.16 * s,
         refractionAmount: (elevated ? 12.96 : 10.80) + 9.72 * s,
@@ -322,7 +389,7 @@ class KyantLiquidGlassStyle {
         highlightFalloff: 1.18,
         highlightWidth: 0.92,
         highlightBlur: 0.28,
-        ambientEdgeDarken: t.isDark ? 0.0 : 0.15,
+        ambientEdgeDarken: t.isDark ? 0.12 : 0.15,
         specularSheen: t.isDark ? 0.15 : 0.17,
         shadows: [
           BoxShadow(
@@ -345,7 +412,7 @@ class KyantLiquidGlassStyle {
                 ? const Color(0xFFFAFAFA).withValues(alpha: elevated ? 0.66 : 0.56)
                 : Colors.white.withValues(alpha: elevated ? 0.30 : 0.20)));
     return KyantLiquidGlassStyle(
-      blurRadius: isFrosted ? 10.0 : (elevated ? 2.4 : 1.5),
+      blurRadius: isFrosted ? 10.0 : (clear ? 0.0 : (elevated ? 2.4 : 1.5)),
       refractionHeight: isFrosted ? 0.0 : ((elevated ? 14.0 : 12.0) + 8.0 * s),
       refractionAmount: isFrosted ? 0.0 : ((elevated ? 24.0 : 20.0) + 18.0 * s),
       depthEffect: !isFrosted,
@@ -402,6 +469,7 @@ class KyantLiquidGlassStyle {
                 alpha: isFrosted ? 0.70 : (isDialog ? 0.72 : 0.62),
               ));
     return KyantLiquidGlassStyle(
+      diffusion: neutral ? 0.5 : null,
       blurRadius: isFrosted ? 12.0 : (isDialog ? 5.6 : 4.6),
       refractionHeight: isFrosted ? 0.0 : height * (neutral ? 0.62 : 1.0),
       refractionAmount: isFrosted ? 0.0 : amount * (neutral ? 0.60 : 1.0),
@@ -571,6 +639,7 @@ class KyantLiquidGlassStyle {
     if (identical(this, other)) return true;
     return other is KyantLiquidGlassStyle &&
         other.regularSamples == regularSamples &&
+        other.diffusion == diffusion &&
         other.blurRadius == blurRadius &&
         other.refractionHeight == refractionHeight &&
         other.refractionAmount == refractionAmount &&
@@ -597,6 +666,7 @@ class KyantLiquidGlassStyle {
   @override
   int get hashCode => Object.hashAll([
         regularSamples,
+        diffusion,
         blurRadius,
         refractionHeight,
         refractionAmount,
@@ -740,6 +810,7 @@ class _KyantLiquidGlassState extends State<KyantLiquidGlass> {
 
     final t = GrassBagTokens.of(context);
     final program = KyantLiquidGlassEngine.program;
+    final style = widget.style.tuned(AndroidGlassTuningScope.of(context));
     final useGpuShader = program != null && KyantLiquidGlassEngine.isSupported;
 
     final Widget scopedChild = widget.markAsGlassAncestor
@@ -748,7 +819,7 @@ class _KyantLiquidGlassState extends State<KyantLiquidGlass> {
 
     if (!useGpuShader) {
       return _KyantFallbackGlass(
-        style: widget.style,
+        style: style,
         borderRadius: widget.borderRadius,
         isCapsule: widget.isCapsule,
         isCircle: widget.isCircle,
@@ -772,7 +843,7 @@ class _KyantLiquidGlassState extends State<KyantLiquidGlass> {
 
     return _KyantShaderBox(
       program: program,
-      style: widget.style,
+      style: style,
       borderRadius: widget.borderRadius,
       isCapsule: widget.isCapsule,
       isCircle: widget.isCircle,
@@ -880,8 +951,9 @@ class _KyantFallbackGlass extends StatelessWidget {
       return painted;
     }
 
-    final sigma = (style.blurRadius * visibility).clamp(0.0, 60.0);
+    final sigma = (style.fallbackBlurRadius * visibility).clamp(0.0, 60.0);
     final blurred = BackdropFilter(
+      enabled: sigma > 0.01,
       filter: ui.ImageFilter.blur(
         sigmaX: sigma,
         sigmaY: sigma,
@@ -929,7 +1001,9 @@ class _KyantFallbackRimPainter extends CustomPainter {
     final superellipse = useCircular ? null : _resolveRSuperellipse(size, borderRadius);
 
     if (pressIntensity > 0.01) {
-      final radius = math.max(size.shortestSide * 1.3, 40.0);
+      final radius = math.max(size.shortestSide * 0.82, 20.0);
+      final intensity = (pressIntensity * visibility).clamp(0.0, 1.0);
+      final glow = (isDark ? 0.05 : 0.075) * intensity;
       canvas.save();
       if (useCircular) {
         canvas.clipRRect(rrect);
@@ -939,11 +1013,10 @@ class _KyantFallbackRimPainter extends CustomPainter {
       canvas.drawRect(
         rect,
         Paint()
-          ..blendMode = isDark ? BlendMode.plus : BlendMode.srcOver
           ..shader = RadialGradient(
             colors: [
-              Colors.white.withValues(alpha: (isDark ? 0.22 : 0.28) * pressIntensity),
-              Colors.transparent,
+              Colors.white.withValues(alpha: glow),
+              const Color(0x00FFFFFF),
             ],
           ).createShader(Rect.fromCircle(center: pressPos, radius: radius)),
       );
@@ -964,7 +1037,7 @@ class _KyantFallbackRimPainter extends CustomPainter {
           end: Alignment.bottomRight,
           colors: [
             Colors.white.withValues(alpha: alpha * (isDark ? 0.85 : 0.95)),
-            Colors.white.withValues(alpha: isDark ? 0.03 : 0.14),
+            Colors.white.withValues(alpha: alpha * (isDark ? 0.03 : 0.14)),
             Colors.white.withValues(alpha: alpha * (isDark ? 0.55 : 0.72)),
           ],
           stops: const [0.0, 0.50, 1.0],
@@ -1447,11 +1520,14 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
     // 38..41: uExtraParams
     shader.setFloat(38, s.ambientEdgeDarken);
     shader.setFloat(39, _isDark ? 1.0 : 0.0);
-    shader.setFloat(40, hasExternalBlur ? 0.0 : (inShaderBlurLogical * effScaleDpr));
+    // Regular uses a dimensionless control, never the fallback blur in px.
+    shader.setFloat(40, s.regularSamples > 0
+        ? (s.diffusion ?? 0.5)
+        : (hasExternalBlur ? 0.0 : inShaderBlurLogical * effScaleDpr));
     shader.setFloat(41, s.specularSheen);
-    // 42..43: Regular field radius in physical pixels and sampling budget.
-    shader.setFloat(42, 10.0 * effScaleDpr);
-    shader.setFloat(43, s.regularSamples.toDouble());
+    // 42..43: Regular field radius and total flat-body texture reads.
+    shader.setFloat(42, s.regularFieldRadius(size.shortestSide * 0.5) * effScaleDpr);
+    shader.setFloat(43, s.regularBodyReads.toDouble());
     // Impeller may elide an ancestor saveLayer. Pass both origins so the
     // shader can use the actual backdrop size to recognize the root pass.
     shader.setFloat(44, _rootPhysicalSize.width);
@@ -1474,27 +1550,25 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
     } catch (_) {
       return;
     }
-    final passPhysical = _resolvePassPhysical();
-    if (!_uniformsDirty &&
-        _cachedShaderFilter != null &&
+    final filter = _lensFilter(currentTransform, _resolvePassPhysical());
+    if (layer.filter != filter) layer.filter = filter;
+  }
+
+  /// Only cache uniforms and the filter wrapper. The source backdrop must
+  /// stay live while text scrolls or moves behind a stationary control.
+  ui.ImageFilter _lensFilter(Matrix4 transform, Rect passPhysical) {
+    final cached = _cachedShaderFilter;
+    if (cached != null &&
+        !_uniformsDirty &&
         _lastWrittenSize == size &&
         passPhysical == _lastPassPhysical &&
-        MatrixUtils.matrixEquals(currentTransform, _lastWrittenTransform)) {
-      if (layer.filter != _cachedShaderFilter) {
-        layer.filter = _cachedShaderFilter;
-      }
-      return;
+        MatrixUtils.matrixEquals(transform, _lastWrittenTransform)) {
+      return cached;
     }
-    final effectiveBlur = _style.blurRadius * _visibility;
-    final hasExternalBlur = effectiveBlur > _externalBlurThreshold;
-    _writeUniforms(
-      currentTransform,
-      passPhysical,
-      hasExternalBlur,
-      hasExternalBlur ? 0.0 : effectiveBlur,
-    );
-    _cachedShaderFilter = ui.ImageFilter.shader(shader);
-    layer.filter = _cachedShaderFilter;
+    final blur = _style.blurRadius * _visibility;
+    final external = blur > _externalBlurThreshold;
+    _writeUniforms(transform, passPhysical, external, external ? 0.0 : blur);
+    return _cachedShaderFilter = ui.ImageFilter.shader(_shader!);
   }
 
   Path? _cachedShadowClipPath;
@@ -1589,12 +1663,7 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
     final passPhysical = _resolvePassPhysical();
     final effectiveBlur = _style.blurRadius * _visibility;
     final hasExternalBlur = effectiveBlur > _externalBlurThreshold;
-    _writeUniforms(
-      transform,
-      passPhysical,
-      hasExternalBlur,
-      hasExternalBlur ? 0.0 : effectiveBlur,
-    );
+    final lensFilter = _lensFilter(transform, passPhysical);
 
     if (hasExternalBlur) {
       if (_cachedBlurFilter == null || (_cachedBlurSigma - effectiveBlur).abs() > 0.01) {
@@ -1610,10 +1679,9 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
       _blurLayerHandle.layer = null;
     }
 
-    _cachedShaderFilter = ui.ImageFilter.shader(_shader!);
     final shaderLayer = (_shaderLayerHandle.layer ??= _KyantBackdropFilterLayer())
       ..renderObject = this
-      ..filter = _cachedShaderFilter!;
+      ..filter = lensFilter;
 
     // 3. Push shape-clipped single-pass (or external-bokeh + lens) pass with EMPTY child painters
     //    so child widgets paint cleanly in root coordinates after!
@@ -2226,6 +2294,23 @@ class KyantDampedDragController extends ChangeNotifier {
     notifyListeners();
   }
 
+  // Accessibility changes can arrive mid-fling. Cancel both wakeups and
+  // settle every channel now so a stale release cannot restart the ticker.
+  void _snapReduced(double value, {bool pressed = false}) {
+    _releaseTimer?.cancel();
+    _velDecayTimer?.cancel();
+    if (_ticker.isActive) _ticker.stop();
+    _lastElapsed = null;
+    _pendingRelease = false;
+    _smoothedVel = 0.0;
+    _val.snap(value);
+    _vel.snap(0.0);
+    _press.snap(pressed ? 1.0 : 0.0);
+    _scaleX.snap(initialScale);
+    _scaleY.snap(initialScale);
+    notifyListeners();
+  }
+
   void press({bool reduceMotion = false}) {
     if (_disposed) return;
     _releaseTimer?.cancel();
@@ -2234,10 +2319,7 @@ class KyantDampedDragController extends ChangeNotifier {
     _lastSampleVal = _val.position;
     _smoothedVel = 0.0;
     if (reduceMotion) {
-      _press.snap(1.0);
-      _scaleX.snap(pressedScale);
-      _scaleY.snap(pressedScale);
-      notifyListeners();
+      _snapReduced(_val.target, pressed: true);
       return;
     }
     _press.target = 1.0;
@@ -2252,12 +2334,7 @@ class KyantDampedDragController extends ChangeNotifier {
     void doRelease() {
       if (_disposed) return;
       if (reduceMotion) {
-        _pendingRelease = false;
-        _press.snap(0.0);
-        _scaleX.snap(initialScale);
-        _scaleY.snap(initialScale);
-        _vel.snap(0.0);
-        notifyListeners();
+        _snapReduced(_val.target);
         return;
       }
       if ((_val.position - _val.target).abs() > _span * 0.025) {
@@ -2284,8 +2361,7 @@ class KyantDampedDragController extends ChangeNotifier {
     maxValue = maxV;
     final clamped = currentV.clamp(minValue, maxValue);
     if (reduceMotion) {
-      _val.snap(clamped);
-      notifyListeners();
+      _snapReduced(clamped);
       return;
     }
     _val.target = clamped;
@@ -2296,9 +2372,7 @@ class KyantDampedDragController extends ChangeNotifier {
     if (_disposed) return;
     final clamped = nextValue.clamp(minValue, maxValue);
     if (reduceMotion) {
-      _val.snap(clamped);
-      _vel.snap(0.0);
-      notifyListeners();
+      _snapReduced(clamped, pressed: _press.target > 0.5);
       return;
     }
 
@@ -2336,13 +2410,7 @@ class KyantDampedDragController extends ChangeNotifier {
     _velDecayTimer?.cancel();
     _smoothedVel = 0.0;
     if (reduceMotion) {
-      _val.snap(clamped);
-      _vel.snap(0.0);
-      _press.snap(0.0);
-      _scaleX.snap(initialScale);
-      _scaleY.snap(initialScale);
-      _pendingRelease = false;
-      notifyListeners();
+      _snapReduced(clamped);
       return;
     }
     final clampedNormVel = normalizedVelocity.clamp(-16.0, 16.0);
@@ -2368,9 +2436,7 @@ class KyantDampedDragController extends ChangeNotifier {
     if (_disposed) return;
     final clamped = nextValue.clamp(minValue, maxValue);
     if (reduceMotion) {
-      _val.snap(clamped);
-      _vel.snap(0.0);
-      notifyListeners();
+      _snapReduced(clamped);
       return;
     }
     press();
@@ -3063,20 +3129,35 @@ class _KyantLiquidSliderState extends State<KyantLiquidSlider>
             },
           );
 
+          // Announce the committed value, not an intermediate spring frame.
+          // One semantic step is a division, or 5% for a continuous slider.
+          final value = widget.value.clamp(widget.min, _safeMax);
+          final divisions = widget.divisions ?? 0;
+          final step = (_safeMax - widget.min) / (divisions > 0 ? divisions : 20);
+          final up = _quantize(value + step);
+          final down = _quantize(value - step);
+          String percent(double v) =>
+              '${((v - widget.min) / (_safeMax - widget.min) * 100).round()}%';
+          void commit(double next) {
+            _ctrl.animateToValue(next, reduceMotion: MediaQuery.disableAnimationsOf(context));
+            widget.onChanged?.call(next);
+            widget.onChangeEnd?.call(next);
+          }
+
           return Semantics(
             slider: true,
             enabled: enabled,
-            value: '${((_ctrl.progress) * 100).round()}%',
+            value: percent(value),
+            increasedValue: enabled && up > value ? percent(up) : null,
+            decreasedValue: enabled && down < value ? percent(down) : null,
+            onIncrease: enabled && up > value ? () => commit(up) : null,
+            onDecrease: enabled && down < value ? () => commit(down) : null,
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTapUp: enabled
                   ? (details) {
-                      final next = valueFromLocalDx(details.localPosition.dx);
-                      final reduce = MediaQuery.disableAnimationsOf(context);
                       HapticFeedback.selectionClick();
-                      _ctrl.animateToValue(next, reduceMotion: reduce);
-                      widget.onChanged?.call(next);
-                      widget.onChangeEnd?.call(next);
+                      commit(valueFromLocalDx(details.localPosition.dx));
                     }
                   : null,
               onHorizontalDragStart: enabled

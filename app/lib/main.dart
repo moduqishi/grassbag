@@ -11,6 +11,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'data/grassbag_storage.dart';
 import 'services/native_bridge.dart';
 import 'state/app_state.dart';
+import 'theme/android_glass_tuning.dart';
 import 'theme/grassbag_glass.dart';
 import 'theme/grassbag_theme.dart';
 import 'ui/common/grassbag_sheets.dart';
@@ -293,7 +294,18 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
                       final host = GrassBagGlobalToastHost(
                         child: child ?? const SizedBox.shrink(),
                       );
-                      if (!forceSolid) return host;
+                      if (!forceSolid) {
+                        if (!GrassBagGlassConfig.useKyantLiquidEngine) return host;
+                        return Consumer(
+                          child: host,
+                          builder: (context, ref, child) => AndroidGlassTuningScope(
+                            value: effectiveGlassTier == GrassBagGlassTier.liquid
+                                ? ref.watch(appProvider.select((s) => s.androidGlassTuning))
+                                : AndroidGlassTuning.defaults,
+                            child: child!,
+                          ),
+                        );
+                      }
                       // Route OS High Contrast / Reduce Transparency cleanly to `solid`
                       // BEFORE `AdaptiveGlass` runs its white-washing fallback slab on Dark mode,
                       // and elevate token border/text contrast when High Contrast is active.

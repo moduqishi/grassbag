@@ -573,6 +573,15 @@ void main() {
         expect(tester.getSize(darkBackdropFinder), equals(viewSize));
         final closeOnDarkCtx = tester.element(find.byIcon(CupertinoIcons.xmark));
         expect(Theme.of(closeOnDarkCtx).brightness, equals(Brightness.dark));
+        if (GrassBagGlassConfig.useKyantLiquidEngine) {
+          // Both HUD clusters sit above a contrast gradient. Keep the
+          // underlying photo visible instead of applying the chat material.
+          final close = closeOnDarkCtx.findAncestorWidgetOfExactType<KyantLiquidGlass>();
+          expect(close?.style.regularSamples, 0);
+          final selector = tester.element(find.byKey(const ValueKey('lightbox-surf-opt-light')));
+          final lens = selector.findAncestorWidgetOfExactType<KyantLiquidGlass>();
+          expect(lens?.style.regularSamples, 0);
+        }
 
         // 2. Direct 1-tap switch to Light (`浅色`) & LightGrid (`亮格`) & DarkGrid (`暗格`) surfaces:
         await tester.tap(find.byKey(const ValueKey('lightbox-surf-opt-light')));

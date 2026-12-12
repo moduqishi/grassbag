@@ -1,4 +1,5 @@
-// High-efficiency Flutter Impeller GLSL replica of Kyant0 AndroidLiquidGlass + iOS 26/27 Clear Optics:
+// GrassBag's Android material. Kyant-style refraction and an app-tuned
+// approximation of the behaviors in Apple's public Liquid Glass guidance.
 // - Exact RoundedRect SDF & analytical gradient (Shaders.kt: RoundedRectSDF)
 // - Curved bevel lens refraction with circleMap & depthEffect (Lens.kt)
 // - Fast single-pass rotated bokeh micro-blur (eliminates 2nd BackdropFilterLayer pass on chrome/buttons!)
@@ -74,11 +75,12 @@ uniform vec4 uInteractiveParams;
 // Slot 38..41: Fine optical calibration & single-pass micro-blur:
 // x = ambientEdgeDarken (subtle Light-mode meniscus waist separation, 0.0..0.18)
 // y = isDark (1.0 = dark theme, 0.0 = light theme)
-// z = inShaderBlurPx (physical-pixel radius for fast single-pass circular bokeh when no external blur ran)
+// z = Regular softness (0..1), or the micro-blur radius in px for other roles
 // w = specularSheen (0.0..1.0 curved meniscus catchlight & Fresnel bevel crystal luminosity)
 uniform vec4 uExtraParams;
 
-// Slots 42..43: Regular field radius in physical pixels, outer taps (0, 8 or 16).
+// Slots 42..43: neutral field radius, total flat Regular reads (1/5/9/17).
+// Non-Regular has zero reads here; x>0 with y=0 identifies a neutral panel.
 uniform vec2 uRegularParams;
 
 // Slots 44..47: physical view size and inferred offscreen pass origin.
@@ -110,16 +112,18 @@ float sdRoundedRect(vec2 coord, vec2 halfSize, float radius) {
     float minHalf = min(halfSize.x, halfSize.y);
     float r = min(radius, minHalf);
     float zone = min(r * 1.528665, minHalf);
-    // Exact calibration: when r == minHalf (capsule/circle), zone == r -> n == 2.0 (true circle!).
-    // When r < minHalf, n smoothly rises to ~3.26 matching Flutter RSuperellipse!
-    float ratio = clamp(0.29289322 * r / max(zone, 0.0001), 0.02, 0.29289322);
-    float n = clamp(-0.69314718 / log(1.0 - ratio), 2.0, 4.2);
-
     vec2 q = abs(coord) - (halfSize - vec2(zone));
-    if (q.x <= 0.0 && q.y <= 0.0) {
+    // Axis-aligned faces have an exact linear distance. A log / pow
+    // round-trip can leak one code value onto the first row outside the AA.
+    if (q.x <= 0.0 || q.y <= 0.0) {
         return max(q.x, q.y) - zone;
     }
-    vec2 m = max(q, vec2(0.0)) / max(zone, 0.0001);
+    // Capsules and circles are Euclidean; reserve superellipse math for
+    // actual continuous corners instead of approximating exponent two.
+    if (r == minHalf) return length(q) - r;
+    float ratio = clamp(0.29289322 * r / zone, 0.02, 0.29289322);
+    float n = clamp(-0.69314718 / log(1.0 - ratio), 2.0, 4.2);
+    vec2 m = q / zone;
     float pNorm = pow(pow(m.x, n) + pow(m.y, n), 1.0 / n);
     return (pNorm - 1.0) * zone;
 }
@@ -135,8 +139,9 @@ vec2 gradSdRoundedRect(vec2 coord, vec2 halfSize, float radius) {
         return sgn * vec2(gx0, 1.0 - gx0);
     }
     vec2 q = abs(coord) - (halfSize - vec2(zone));
-    if (q.x >= 0.0 || q.y >= 0.0) {
-        float ratio = clamp(0.29289322 * r / max(zone, 0.0001), 0.02, 0.29289322);
+    if (q.x > 0.0 && q.y > 0.0) {
+        if (r == minHalf) return sgn * normalize(q);
+        float ratio = clamp(0.29289322 * r / zone, 0.02, 0.29289322);
         float n = clamp(-0.69314718 / log(1.0 - ratio), 2.0, 4.2);
         vec2 m = max(q, vec2(0.0)) / zone;
         vec2 g = vec2(
@@ -256,42 +261,67 @@ vec3 blendHue(vec3 bg, vec3 src) {
     return w3cSetLum(w3cSetSat(src, w3cSat(bg)), w3cLum(bg));
 }
 
-// Regular retains broad color but compresses distracting text edges.
-// The clear and pre-blurred sheet paths skip this sampling loop.
+// Preserve the local glyph signal instead of projecting sparse, displaced
+// copies of it across the whole glass. The flat region reads the exact source
+// pixel once. Four immediate neighbours soften only pixel-scale contrast,
+// independent of display density. Zero diffusion needs no neighbours.
 vec3 regularColor(vec2 fragPx, vec2 minSamplePx, vec2 maxSamplePx, vec2 invPassSize,
-                  float minHalf, vec3 rgb, float luma, out float busy) {
-    // Keep a small sharp refracted signal over a wider, low-contrast field.
-    float spread = min(uRegularParams.x, minHalf * 0.58);
-    float taps = uRegularParams.y;
-    vec4 field = vec4(0.0);
-    // A golden-angle disk avoids axis-aligned ghosts. Keep offsets
-    // deterministic so no new noise pattern is introduced each frame.
-    vec2 v = vec2(0.959, 0.283);
-    float energy = 0.0;
-    for (int i = 0; i < 16; ++i) {
-        if (float(i) >= taps) break;
-        float r = spread * sqrt((float(i) + 0.5) / taps);
-        vec2 point = fragPx + r * v;
-        vec4 tap = sampleClamped(point, minSamplePx, maxSamplePx, invPassSize);
-        field += tap;
-        float value = dot(tap.rgb, vec3(0.213, 0.715, 0.072));
-        energy += value * value;
-        v = mat2(-0.73737, 0.67549, -0.67549, -0.73737) * v;
+                  float minHalf, float fold, vec3 rgb, float luma, out float busy) {
+    const vec3 weights = vec3(0.213, 0.715, 0.072);
+    float outer = uRegularParams.y - 1.0;
+    float softness = clamp(uExtraParams.z, 0.0, 1.0);
+    vec3 signal = rgb;
+    busy = 0.0;
+    // Never overlay an unbent copy of a letter on its refracted counterpart.
+    // As the bevel takes over we keep only its bilinear refracted sample.
+    if (outer > 0.5 && fold < 0.999) {
+        vec2 dx = vec2(1.0, 0.0);
+        vec2 dy = vec2(0.0, 1.0);
+        vec4 crossSum = sampleClamped(fragPx + dx, minSamplePx, maxSamplePx, invPassSize)
+                      + sampleClamped(fragPx - dx, minSamplePx, maxSamplePx, invPassSize)
+                      + sampleClamped(fragPx + dy, minSamplePx, maxSamplePx, invPassSize)
+                      + sampleClamped(fragPx - dy, minSamplePx, maxSamplePx, invPassSize);
+        vec3 adjacent = crossSum.rgb / max(crossSum.a, 0.001);
+        busy = smoothstep(0.035, 0.38, abs(luma - dot(adjacent, weights)));
+        float nearMix = 0.22 * smoothstep(0.0, 0.50, softness);
+        vec3 local = mix(rgb, adjacent, nearMix);
+
+        // Only an explicit stronger setting requests a wide field. Credit
+        // the four taps above against the existing 16/8 outer-sample cap.
+        if (outer > 4.5) {
+            float count = outer - 4.0;
+            float spread = min(uRegularParams.x, minHalf * 0.70);
+            vec4 field = vec4(0.0);
+            vec2 v = vec2(0.959, 0.283);
+            for (int i = 0; i < 12; ++i) {
+                if (float(i) >= count) break;
+                float r = spread * sqrt((float(i) + 0.5) / count);
+                field += sampleClamped(fragPx + r * v, minSamplePx, maxSamplePx, invPassSize);
+                v = mat2(-0.73737, 0.67549, -0.67549, -0.73737) * v;
+            }
+            vec3 wide = field.rgb / max(field.a, 0.001);
+            float wideMix = 0.78 * smoothstep(0.5, 1.0, softness);
+            // Dampen isolated taps on text rather than drawing shifted glyphs.
+            vec3 calm = mix(wide, vec3(0.64 - 0.20 * uExtraParams.y), 0.42 * busy);
+            local = mix(local, calm, wideMix);
+        }
+        signal = mix(local, rgb, fold);
     }
-    vec3 wide = field.rgb / max(field.a, 0.001);
-    float avg = dot(wide, vec3(0.213, 0.715, 0.072));
+
+    // Tone mapping is independent of spatial blur. In particular, a dark
+    // toolbar can retain sharp white-page strokes without turning light.
+    float density = smoothstep(0.62, 0.90, uSurfaceColor.a);
+    float veil = dot(uSurfaceColor.rgb, weights);
+    float lum = dot(signal, weights);
     float dark = uExtraParams.y;
-    // Dampen fluctuations in the sparse blur on high-contrast backgrounds.
-    float variance = max(0.0, energy / taps - avg * avg);
-    busy = smoothstep(0.025, 0.11, variance);
-    float fieldLum = mix(avg, 0.64 - 0.2 * dark, 0.53 * busy);
-    float low = mix(0.98 + 0.36 * (fieldLum - 0.97), 0.238 + 0.62 * (fieldLum - 0.123), dark);
-    float colorfulness = max(max(wide.r, wide.g), wide.b) - min(min(wide.r, wide.g), wide.b);
-    low -= (1.0 - dark) * 0.025 * smoothstep(0.14, 0.62, colorfulness);
-    float detail = mix(0.103, 0.152, dark) * (luma - fieldLum);
-    vec3 chroma = mix(wide - avg, rgb - luma, 0.26);
-    return clamp(vec3(low + detail) + uColorControls.z * chroma
-                + dark * vec3(-0.012, 0.0, 0.021), 0.0, 1.0);
+    float base = mix(0.645 + 0.33 * lum, 0.095 + 0.315 * lum, dark);
+    base = mix(base, veil, 0.78 * density);
+    vec3 chroma = (signal - lum) * uColorControls.z * (0.92 - 0.46 * density);
+    // Fit color into the available range without per-channel clipping.
+    float positive = max(max(chroma.r, chroma.g), max(chroma.b, 0.001));
+    float negative = max(max(-chroma.r, -chroma.g), max(-chroma.b, 0.001));
+    float fit = min(1.0, min((1.0 - base) / positive, base / negative));
+    return clamp(vec3(base) + fit * chroma + dark * vec3(-0.012, 0.0, 0.021), 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -353,10 +383,13 @@ void main() {
             inShaderBlurPx = 0.0;
         }
         vec4 sampledBg;
+        float fold = 0.0;
         if (refractionHeight > 0.01 && refractionAmount > 0.01 && -sd < refractionHeight) {
             float clampedSd = min(sd, 0.0);
             float bevelFrac = clamp(1.0 - (-clampedSd / refractionHeight), 0.0, 1.0);
-            float rawD = circleMap(bevelFrac) * refractionAmount;
+            fold = smoothstep(0.0, 0.24, bevelFrac);
+            float bend = circleMap(bevelFrac);
+            float rawD = bend * refractionAmount;
             // Negate refractionAmount identically to Kyant0 Lens.kt:49 so bevel refracts inward!
             float maxInward = minHalf * 1.30;
             float d = -min(rawD, maxInward);
@@ -396,7 +429,10 @@ void main() {
                 // composer & sheets (razor-smooth edges at 2.75x-3.5x DPR, low GPU cost!)
                 float denom = max(halfSize.x * halfSize.y, 1.0);
                 float cornerFactor = (centered.x * centered.y) / denom;
-                float edgeBoost = mix(0.42, 1.0, abs(cornerFactor)) * (cornerFactor < 0.0 ? -1.0 : 1.0);
+                // Crossing an axis used to flip the RGB offsets by 84% in
+                // one pixel. Taper through zero instead of painting a seam.
+                float side = smoothstep(-0.18, 0.18, cornerFactor) * 2.0 - 1.0;
+                float edgeBoost = mix(0.42, 1.0, abs(cornerFactor)) * side;
                 float dispersionIntensity = clamp(chromaticAberration * edgeBoost * 1.25, -0.52, 0.52);
                 vec2 dispPx = d * grad * dispersionIntensity;
 
@@ -420,6 +456,22 @@ void main() {
                     : sampleBackdropBilinear(refractedPx, minSamplePx, maxSamplePx, invPassSize);
             } else {
                 sampledBg = sampleBackdropBilinear(refractedPx, minSamplePx, maxSamplePx, invPassSize);
+                // The steepest part of a neutral lens compresses several
+                // source pixels into one. Integrate along the normal there
+                // to avoid shimmering hairlines, never across the flat text.
+                // Reuse 1-bend = sqrt(1-t²) for the circle-map derivative.
+                if (regular) {
+                    float slope = refractionAmount * bevelFrac /
+                                  max(refractionHeight * (1.0 - bend), 0.001);
+                    float footprint = abs(1.0 - slope);
+                    if (footprint > 1.30) {
+                        vec2 axis = grad * min(1.65, footprint / 3.0);
+                        vec4 a = sampleBackdropBilinear(refractedPx - axis, minSamplePx, maxSamplePx, invPassSize);
+                        vec4 b = sampleBackdropBilinear(refractedPx + axis, minSamplePx, maxSamplePx, invPassSize);
+                        float weight = smoothstep(1.30, 2.35, footprint);
+                        sampledBg = mix(sampledBg, (a + sampledBg + b) / 3.0, weight);
+                    }
+                }
             }
         } else {
             // Flat interior region: single-pass circular Gaussian micro-blur or exact 1-tap fetch!
@@ -443,7 +495,7 @@ void main() {
         float busy = 0.0;
         if (regular) {
             rgb = regularColor(fragPx, minSamplePx, maxSamplePx, invPassSize,
-                               minHalf, rgb, luma, busy);
+                               minHalf, fold, rgb, luma, busy);
         } else {
             rgb = mix(vec3(luma), rgb, saturation);
             rgb = (rgb - 0.5) * contrast + 0.5 + brightness;
@@ -459,21 +511,35 @@ void main() {
 
             // Whisper-clear translucent glass veil
             if (uSurfaceColor.a > 0.001) {
-                rgb = mix(rgb, uSurfaceColor.rgb, clamp(uSurfaceColor.a, 0.0, 1.0));
+                float density = clamp(uSurfaceColor.a, 0.0, 1.0);
+                if (uRegularParams.x > 0.0) {
+                    // A neutral panel already has a separable blur. Reuse its
+                    // center luma instead of applying a second sampling loop.
+                    // Keep text readable over an oppositely bright scene.
+                    float conflict = mix(1.0 - luma, luma, uExtraParams.y);
+                    float limit = mix(0.70, 0.78, uExtraParams.y);
+                    density = mix(density, max(density, limit), smoothstep(0.46, 0.97, conflict));
+                }
+                rgb = mix(rgb, uSurfaceColor.rgb, density);
             }
         }
 
         // -------------------------------------------------------------------
         // 3D Crystal Meniscus Catchlight & Fresnel Curved-Bevel Luminosity
         // -------------------------------------------------------------------
+        // A single light direction for the meniscus and rim. The bounded
+        // offset cannot cancel the unit key light, even in a far corner.
+        float pressIntensity = clamp(uInteractiveParams.z, 0.0, 1.0);
+        vec2 touch = clamp(uInteractiveParams.xy, vec2(0.0), boxSize);
+        vec2 touchTilt = (touch - halfSize) / max(halfSize, vec2(1.0));
+        float angle = uHighlightParams.z;
+        vec2 hlDir = normalize(vec2(cos(angle), sin(angle)) + 0.46 * touchTilt * pressIntensity);
         float sheen = clamp(uExtraParams.w, 0.0, 1.0);
         if (sheen > 0.001) {
             float isDark = uExtraParams.y;
             float bevelSpan = max(refractionHeight, minHalf * 0.42);
             float bevelT = clamp(1.0 - (max(0.0, -sd) / max(bevelSpan, 1.0)), 0.0, 1.0);
 
-            float angle = uHighlightParams.z;
-            vec2 hlDir = vec2(cos(angle), sin(angle));
             float dirMatch = pow(abs(dot(baseGrad, hlDir)), 1.6);
             float fresnel = pow(bevelT, 2.6) * (0.22 + 0.78 * dirMatch);
             float fresnelGain = (isDark > 0.5 ? 0.12 : 0.14) * sheen;
@@ -507,14 +573,14 @@ void main() {
         // -------------------------------------------------------------------
         // Kyant0 InteractiveHighlight touch-following spotlight
         // -------------------------------------------------------------------
-        float pressIntensity = clamp(uInteractiveParams.z, 0.0, 1.0);
+        float spot = 0.0;
         if (pressIntensity > 0.001) {
-            vec2 clampedTouch = clamp(uInteractiveParams.xy, vec2(0.0), boxSize);
-            float dist = distance(localPx, clampedTouch);
-            float glowRadius = min(boxSize.x, boxSize.y) * (regular ? 0.85 : 1.5);
-            float spot = 1.0 - smoothstep(glowRadius * 0.5, glowRadius, dist);
-            float glowBoost = (regular ? 0.12 * spot : 0.08 + 0.16 * spot) * pressIntensity;
-            rgb = clamp(rgb + vec3(glowBoost), 0.0, 1.0);
+            float d = distance(localPx, touch);
+            spot = (1.0 - smoothstep(0.0, minHalf * 1.64, d)) * pressIntensity;
+            // No uniform white veil. Keep tinted actions and dark-mode
+            // glyphs legible while a narrow catchlight follows the finger.
+            float gain = mix(0.075, 0.05, uExtraParams.y) * (1.0 - 0.45 * uTintColor.a);
+            rgb = mix(rgb, vec3(1.0), gain * spot);
         }
 
         // -------------------------------------------------------------------
@@ -524,25 +590,30 @@ void main() {
         float hlAlpha = clamp(uHighlightParams.y, 0.0, 1.0);
         if (regular) {
             float outline = 1.0 - smoothstep(0.0, max(uEdgeParams.x, 1.0), max(-sd, 0.0));
-            rgb *= 1.0 - outline * (0.21 + 0.14 * max(baseGrad.y, 0.0) + 0.10 * busy);
+            float edge = uExtraParams.x * (1.55 + 0.85 * max(baseGrad.y, 0.0) + 0.55 * busy);
+            rgb *= 1.0 - outline * edge;
         }
         if (hlStyle >= -0.5 && hlAlpha > 0.001) {
             float insetPx = max(0.0, -sd);
             float rimWidth = max(uEdgeParams.x, 1.0);
             float rimBlur = max(uEdgeParams.y, 0.45);
-            float rimMask = 1.0 - smoothstep(rimWidth * 0.40, rimWidth + rimBlur * 1.5, insetPx);
+            // Place the glint just *inside* the silhouette. A coincident
+            // white hairline and dark rim would cancel on pale backgrounds.
+            float rimMask = regular
+                ? 1.0 - smoothstep(0.0, rimWidth + rimBlur, abs(insetPx - rimWidth))
+                : 1.0 - smoothstep(rimWidth * 0.40, rimWidth + rimBlur * 1.5, insetPx);
 
-            float angle = uHighlightParams.z;
             float falloff = max(uHighlightParams.w, 0.1);
-            vec2 hlNormal = vec2(cos(angle), sin(angle));
-            float hlDot = dot(baseGrad, hlNormal);
+            float hlDot = dot(baseGrad, hlDir);
             float hlPow = pow(abs(hlDot), falloff);
 
             if (hlStyle < 0.5) {
                 // HighlightStyle.Default: luminous opposite-corner specular + gentle base hairline
                 float baseHairline = (uExtraParams.y > 0.5 ? 0.14 : 0.22);
                 float specStrength = (baseHairline + (1.0 - baseHairline) * hlPow) * hlAlpha * rimMask;
-                rgb = clamp(rgb + vec3(specStrength), 0.0, 1.0);
+                float glint = specStrength * (regular ? 1.65 : 1.0)
+                              + spot * rimMask * min(0.16, hlAlpha);
+                rgb = mix(rgb, vec3(1.0), min(1.0, glint));
             } else if (hlStyle < 1.5) {
                 // HighlightStyle.Ambient: directional white/dark split with srcOver
                 float t = step(0.0, hlDot);

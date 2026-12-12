@@ -11,6 +11,7 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
+import '../../theme/android_glass_tuning.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
@@ -71,7 +72,7 @@ const Map<SettingsSection, String> kSettingsSearchAliases = {
   SettingsSection.hosts: '主机 远程 本机 容器 引擎 更新 局域网 代理 proxy 镜像 下载源 mirror 备份 backup 缓存 槽位 分区 token 证书 桌面端 ubuntu dsh proot tawcroot',
   SettingsSection.local: '本机 容器 更新 备份 代理 镜像 下载源 mirror 缓存 槽位 分区 ubuntu dsh proot tawcroot backup proxy',
   SettingsSection.appearance:
-      '外观 主题 深色 浅色 夜间 液态 玻璃 液态玻璃 折射 色散 磨砂 纯色 光学 配色 dark light glass theme accent liquid frosted solid refraction dispersion',
+      '外观 主题 深色 浅色 夜间 液态 玻璃 液态玻璃 折射 色散 磨砂 纯色 光学 配色 通透 着色 柔化 高光 dark light glass theme accent liquid frosted solid refraction dispersion tint diffusion highlights',
   SettingsSection.permissions:
       '权限 无障碍 受限设置 电池 保活 悬浮窗 存储 sdcard 麦克风 通知 shizuku adb 无线调试 配对 一键开放权限 accessibility battery overlay storage wireless debugging',
   SettingsSection.phone: '操控 手机 自动化 安全护栏 急停 无障碍 safetygate phone control accessibility',
@@ -2658,8 +2659,13 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final isSolid = widget.glassTier == GrassBagGlassTier.solid;
-    final isLiquid = widget.glassTier == GrassBagGlassTier.liquid;
+    // This demo creates a raw lens, bypassing the normal component routing.
+    // Apply the same system/thermal overrides as the controls being previewed.
+    final previewTier = GrassBagGlassConfig.useKyantLiquidEngine
+        ? resolveEffectiveGlassTier(context, widget.glassTier)
+        : widget.glassTier;
+    final isSolid = previewTier == GrassBagGlassTier.solid;
+    final isLiquid = previewTier == GrassBagGlassTier.liquid;
     final opticalStrength = widget.opticalStrength.clamp(0.0, 1.0);
     final opticalPct = (opticalStrength * 100).round();
     final isModified =
@@ -2669,7 +2675,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
     // driven directly by the global persisted `opticalStrength` setting (7-band corner dispersion!).
     final prismStyle = KyantLiquidGlassStyle.prismShowcase(
       t,
-      widget.glassTier,
+      previewTier,
       blurRadius: 0.0,
       refractionHeight: 14.0 + 10.0 * opticalStrength,
       refractionAmount: 20.0 + 26.0 * opticalStrength,
@@ -2818,7 +2824,7 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                         const SizedBox(width: 6),
                         Flexible(
                           child: Text(
-                            '${widget.accent.label} · ${widget.glassTier == GrassBagGlassTier.solid ? '纯色质感' : '${widget.glassTier.label}玻璃'}',
+                            '${widget.accent.label} · ${isSolid ? '纯色质感' : '${previewTier.label}玻璃'}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -3005,11 +3011,13 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                 ],
               ),
               child: Align(
-                key: ValueKey(widget.glassTier),
+                key: ValueKey(previewTier),
                 alignment: Alignment.centerLeft,
                 child: Text(
-                  switch (widget.glassTier) {
-                    GrassBagGlassTier.liquid => '通透液态玻璃：开启完整实时光学折射、色散、SDF 融球与镜面高光（拖动上方棱镜可实时预览）',
+                  switch (previewTier) {
+                    GrassBagGlassTier.liquid => GrassBagGlassConfig.useKyantLiquidEngine
+                        ? '轻点上方文档图标切换背景，对比玻璃在文字和图片上的效果。'
+                        : '通透液态玻璃：开启完整实时光学折射、色散、SDF 融球与镜面高光（拖动上方棱镜可实时预览）',
                     GrassBagGlassTier.frosted => '轻柔磨砂：均衡 GPU 功耗与半透明通透层次，无折射色散，适合日常续航',
                     GrassBagGlassTier.solid => '纯色简约：零实时模糊开销，极致清晰对比度与省电表现',
                   },
@@ -3093,7 +3101,9 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    '全局实时生效并自动保存 · 可向上拖动棱镜感受液态融球与色散',
+                    GrassBagGlassConfig.useKyantLiquidEngine
+                        ? '调整边缘折射，拖动上方棱镜查看色散。'
+                        : '全局实时生效并自动保存 · 可向上拖动棱镜感受液态融球与色散',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 11, color: t.text3),
@@ -3121,11 +3131,120 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
                       widget.onOpticalStrengthChangeEnd(v);
                     },
                   ),
+                  if (GrassBagGlassConfig.useKyantLiquidEngine && isLiquid)
+                    const _AndroidGlassControls(),
                 ],
               ),
             ),
           ),
         ),
+      ],
+    );
+  }
+}
+
+/// The original optical slider still controls refraction and dispersion.
+class _AndroidGlassControls extends ConsumerWidget {
+  const _AndroidGlassControls();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final tokens = GrassBagTokens.of(context);
+    final tuning = ref.watch(appProvider.select((s) => s.androidGlassTuning));
+    final controller = ref.read(appProvider.notifier);
+
+    Widget adjustment(String name, String label, double value,
+        AndroidGlassTuning Function(AndroidGlassTuning, double) update) {
+      void set(double next, {bool flush = false}) {
+        // Read at gesture time so simultaneous drags cannot undo each other.
+        final current = ref.read(appProvider).androidGlassTuning;
+        controller.setAndroidGlassTuning(update(current, next), persistImmediately: flush);
+      }
+
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(label, style: TextStyle(
+                  fontSize: 13, fontWeight: FontWeight.w600, color: tokens.text,
+                )),
+              ),
+              Text(
+                value == 0.5 ? '标准' : '${(value * 100).round()}%',
+                key: ValueKey('glass-$name-label'),
+                style: TextStyle(
+                  fontSize: 12.5, fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()], color: tokens.primary,
+                ),
+              ),
+            ],
+          ),
+          Semantics(
+            label: label,
+            child: GrassBagGlassSlider(
+              key: ValueKey('glass-$name-slider'),
+              tier: GrassBagGlassTier.liquid,
+              value: value,
+              min: 0.0,
+              max: 1.0,
+              onChanged: set,
+              onChangeEnd: (v) => set(v, flush: true),
+            ),
+          ),
+        ],
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        GrassBagSegmentedControl(
+          key: const ValueKey('glass-reference-profile'),
+          labels: const ['参考 iOS 26', '参考 iOS 27'],
+          selectedIndex: tuning.profile.index,
+          onSelected: (i) => controller.setAndroidGlassTuning(
+            tuning.copyWith(profile: AndroidGlassProfile.values[i]),
+            persistImmediately: true,
+          ),
+          tier: GrassBagGlassTier.liquid,
+        ),
+        const SizedBox(height: 8),
+        if (tuning.profile == AndroidGlassProfile.ios26) ...[
+          GrassBagSegmentedControl(
+            key: const ValueKey('glass-classic-tint'),
+            labels: const ['通透', '着色'],
+            selectedIndex: tuning.classicTinted ? 1 : 0,
+            onSelected: (i) => controller.setAndroidGlassTuning(
+              tuning.copyWith(classicTinted: i == 1),
+              persistImmediately: true,
+            ),
+            tier: GrassBagGlassTier.liquid,
+          ),
+          const SizedBox(height: 8),
+        ] else
+          adjustment('tint', '玻璃着色', tuning.tint,
+              (t, v) => t.copyWith(tint: v)),
+        adjustment('diffusion', '背景柔化', tuning.diffusion,
+            (t, v) => t.copyWith(diffusion: v)),
+        adjustment('highlights', '边缘高光', tuning.highlights,
+            (t, v) => t.copyWith(highlights: v)),
+        Text(
+          '标准柔化保留底图字形。降到 0% 可关闭控件中心柔化，调高则淡化背景。图片预览始终清透。',
+          style: TextStyle(fontSize: 11, color: tokens.text3, height: 1.4),
+        ),
+        if (tuning != AndroidGlassTuning.defaults)
+          Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: TextButton(
+              key: const ValueKey('glass-tuning-reset'),
+              onPressed: () => controller.setAndroidGlassTuning(
+                AndroidGlassTuning.defaults, persistImmediately: true,
+              ),
+              child: const Text('重置参考风格与材质'),
+            ),
+          ),
       ],
     );
   }

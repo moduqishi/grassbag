@@ -13,6 +13,7 @@ import '../data/grassbag_storage.dart';
 import '../services/app_update_service.dart';
 import '../services/models_dev_service.dart';
 import '../services/native_bridge.dart';
+import '../theme/android_glass_tuning.dart';
 import '../theme/apple_native_widgets.dart';
 import '../theme/grassbag_glass.dart' show GrassBagGlassConfig, GrassBagHaptics;
 import '../theme/grassbag_theme.dart';
@@ -1154,6 +1155,7 @@ class GrassBagAppState {
     this.accent = GrassBagAccent.teal,
     this.glassTier = GrassBagGlassTier.liquid,
     this.glassOpticalStrength = 0.50,
+    this.androidGlassTuning = AndroidGlassTuning.defaults,
     this.tabletSidebarOpen = true,
     this.tabletSidebarWidth = 280.0,
     this.tabletWorkbenchOpen = false,
@@ -1364,6 +1366,7 @@ class GrassBagAppState {
   final GrassBagAccent accent;
   final GrassBagGlassTier glassTier;
   final double glassOpticalStrength;
+  final AndroidGlassTuning androidGlassTuning;
   final bool tabletSidebarOpen;
   final double tabletSidebarWidth;
   final bool tabletWorkbenchOpen;
@@ -2148,6 +2151,7 @@ class GrassBagAppState {
     GrassBagAccent? accent,
     GrassBagGlassTier? glassTier,
     double? glassOpticalStrength,
+    AndroidGlassTuning? androidGlassTuning,
     bool? tabletSidebarOpen,
     double? tabletSidebarWidth,
     bool? tabletWorkbenchOpen,
@@ -2389,6 +2393,7 @@ class GrassBagAppState {
       accent: accent ?? this.accent,
       glassTier: glassTier ?? this.glassTier,
       glassOpticalStrength: glassOpticalStrength ?? this.glassOpticalStrength,
+      androidGlassTuning: androidGlassTuning ?? this.androidGlassTuning,
       tabletSidebarOpen: tabletSidebarOpen ?? this.tabletSidebarOpen,
       tabletSidebarWidth: tabletSidebarWidth ?? this.tabletSidebarWidth,
       tabletWorkbenchOpen: tabletWorkbenchOpen ?? this.tabletWorkbenchOpen,
@@ -5511,6 +5516,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       accent: initialAccent,
       glassTier: initialTier,
       glassOpticalStrength: initialOpticalStrength,
+      androidGlassTuning: AndroidGlassTuning.defaults.merge(p?['androidGlassTuning']),
       autoFoldSteps: initialAutoFold,
       enterToSendOverride: initialEnterToSend,
       codeBlockWrap: initialCodeBlockWrap,
@@ -6646,6 +6652,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 prefs?['glassOpticalStrength'] is num)
             ? (prefs!['glassOpticalStrength'] as num).toDouble().clamp(0.0, 1.0)
             : state.glassOpticalStrength,
+        androidGlassTuning: _userEditedAndroidGlassTuning
+            ? state.androidGlassTuning
+            : state.androidGlassTuning.merge(prefs?['androidGlassTuning']),
         autoFoldSteps: prefs?['autoFoldSteps'] is bool
             ? prefs!['autoFoldSteps'] as bool
             : state.autoFoldSteps,
@@ -7233,6 +7242,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           'accent': state.accent.name,
           'glassTier': state.glassTier.name,
           'glassOpticalStrength': state.glassOpticalStrength,
+          'androidGlassTuning': state.androidGlassTuning.toJson(),
           'autoFoldSteps': state.autoFoldSteps,
           if (state.enterToSendOverride != null) 'enterToSend': state.enterToSendOverride,
           'codeBlockWrap': state.codeBlockWrap,
@@ -8605,6 +8615,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   bool _userEditedGlassOpticalStrength = false;
+  bool _userEditedAndroidGlassTuning = false;
   bool _userEditedEnterToSend = false;
   bool _userEditedCodeBlockWrap = false;
 
@@ -8657,6 +8668,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (state.glassTier == tier) return;
     state = state.copyWith(glassTier: tier);
     _persistPrefs();
+  }
+
+  void setAndroidGlassTuning(AndroidGlassTuning value, {bool persistImmediately = false}) {
+    _userEditedAndroidGlassTuning = true;
+    final changed = state.androidGlassTuning != value;
+    if (changed) state = state.copyWith(androidGlassTuning: value);
+    if (changed || persistImmediately) {
+      _persistPrefs(immediate: persistImmediately);
+    }
   }
 
   void setGlassOpticalStrength(double strength, {bool persistImmediately = false}) {
@@ -16879,6 +16899,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         'accent': state.accent.name,
         'glassTier': state.glassTier.name,
         'glassOpticalStrength': state.glassOpticalStrength,
+        'androidGlassTuning': state.androidGlassTuning.toJson(),
         'autoFoldSteps': state.autoFoldSteps,
         if (state.enterToSendOverride != null) 'enterToSend': state.enterToSendOverride,
         'codeBlockWrap': state.codeBlockWrap,
@@ -16980,6 +17001,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           glassOpticalStrength: prefs['glassOpticalStrength'] is num
               ? (prefs['glassOpticalStrength'] as num).toDouble().clamp(0.0, 1.0)
               : state.glassOpticalStrength,
+          androidGlassTuning: state.androidGlassTuning.merge(prefs['androidGlassTuning']),
           autoFoldSteps: prefs['autoFoldSteps'] is bool
               ? prefs['autoFoldSteps'] as bool
               : state.autoFoldSteps,

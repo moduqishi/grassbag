@@ -2565,6 +2565,7 @@ class GrassBagGlassCircleButton extends StatelessWidget {
         effectiveTier,
         tint: tintColor,
         regular: !clearGlass,
+        clear: clearGlass,
         opticalStrength: opticalStrength,
         reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
       );
@@ -2817,6 +2818,7 @@ class GrassBagGlassPillButton extends StatelessWidget {
         tint: prominent ? (tintColor ?? t.primary) : tintColor,
         elevated: prominent,
         regular: !clearGlass,
+        clear: clearGlass,
         opticalStrength: opticalStrength,
         reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
       );

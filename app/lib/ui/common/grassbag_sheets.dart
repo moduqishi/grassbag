@@ -9192,6 +9192,8 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                     ),
                   ),
               ],
+              // Top and bottom HUDs have a legibility gradient behind Clear.
+              // The wide side arrows over unprotected pixels stay Regular.
               // Top HUD gradient & title / gallery counter / Liquid Glass close button
               Positioned(
                 top: 0,
@@ -9250,6 +9252,7 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                                 GrassBagGlass(
                                   tier: ambientGlassTier,
                                   borderRadius: 999,
+                                  clearGlass: true,
                                   tintColor: hudPillBg,
                                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                                   child: Text(
@@ -9296,6 +9299,7 @@ class _GrassBagImageLightboxState extends State<_GrassBagImageLightbox>
                                 iconSize: 16,
                                 iconColor: hudFg,
                                 tintColor: hudPillBg,
+                                clearGlass: true,
                                 tooltip: '关闭预览',
                                 tier: ambientGlassTier,
                                 onTap: () => Navigator.of(context).pop(),
@@ -9509,6 +9513,7 @@ class _LightboxSurfaceSelectorPill extends StatelessWidget {
       tier: tier,
       borderRadius: 999,
       height: 38,
+      clearGlass: true,
       tintColor: bg,
       padding: const EdgeInsets.symmetric(horizontal: 4),
       child: Row(
@@ -9643,6 +9648,7 @@ class _LightboxHudPill extends StatelessWidget {
       child: GrassBagGlassPillButton(
         tier: tier,
         height: 38,
+        clearGlass: true,
         tintColor: bg,
         padding: const EdgeInsets.symmetric(horizontal: 13),
         onTap: busy ? () {} : onTap,

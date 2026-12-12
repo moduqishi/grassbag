@@ -6,20 +6,12 @@ import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 import { isPlainObject } from './http-util.js';
 
 const MINIAPP_TOOLS_OWNERS_SYM = Symbol.for('grassbag.gbridge.miniappToolsOwners');
-const MINIAPP_TOOLS_REG_IDS_SYM = Symbol.for('grassbag.gbridge.miniappToolsRegistryIds');
-const activeOwners = (globalThis[MINIAPP_TOOLS_OWNERS_SYM] ??= new Map());
-const registryIds = (globalThis[MINIAPP_TOOLS_REG_IDS_SYM] ??= new WeakMap());
-let nextRegistryId = 1;
-let nextMountOwnerId = 1;
+const activeOwners = (globalThis[MINIAPP_TOOLS_OWNERS_SYM] ??= new WeakMap());
 
 function registryIdentityOf(tools) {
-  if (!tools || typeof tools !== 'object') return null;
-  let id = registryIds.get(tools);
-  if (!id) {
-    id = `miniapp-reg-${nextRegistryId++}`;
-    registryIds.set(tools, id);
-  }
-  return id;
+  // Cordis hands get() and inject() distinct proxies over one registry.
+  // Resolve ownership by the shared layer, not by a proxy or module counter.
+  return tools?.layers && typeof tools.layers === 'object' ? tools.layers : tools;
 }
 
 const MINIAPP_TOOL_DEFS = [
@@ -157,36 +149,28 @@ const MINIAPP_TOOL_DEFS = [
   },
 ];
 
+// ToolExecutionPipeline owns the complete, lossless JSON value returned by
+// execute(). Only this *projection* goes to the model and DSH post-execute
+// policies. They require ContentBlock[], even for a failed device operation.
+// Never reinterpret arbitrary Skill return data as provider content blocks.
 function formatMiniAppToolOutput(toolName, value) {
-  if (!value || typeof value !== 'object') {
-    return { text: String(value ?? ''), data: value };
-  }
-  const textParts = [];
-  if (typeof value.summary === 'string' && value.summary.trim()) {
-    textParts.push(value.summary.trim());
-  } else if (typeof value.message === 'string' && value.message.trim()) {
-    textParts.push(value.message.trim());
-  }
-  if (typeof value.testMarkdown === 'string' && value.testMarkdown.trim()) {
-    textParts.push(value.testMarkdown.trim());
-  } else if (typeof value.markdown === 'string' && value.markdown.trim()) {
-    textParts.push(value.markdown.trim());
-  }
-  if (value.ok === false && typeof value.error === 'string' && value.error.trim()) {
-    textParts.push(`Error (${toolName}): ${value.error.trim()}`);
-  }
-  if (textParts.length === 0) {
-    try {
-      const compact = JSON.stringify(value, null, 2);
-      textParts.push(compact.length > 6000 ? `${compact.slice(0, 6000)}\n... (truncated)` : compact);
-    } catch {
-      textParts.push(String(value));
-    }
-  }
-  return {
-    text: textParts.join('\n\n'),
-    data: value,
-  };
+  const block = text => [{ type: 'text', text }];
+  if (!isPlainObject(value)) return block(String(value ?? 'No result'));
+  const { consoleLogs, testMarkdown, markdown, testReport, report, ...details } = value;
+  const readable = [testMarkdown, markdown].find(s => typeof s === 'string' && s.trim());
+  // Avoid echoing device logs and duplicate reports. Keep action status,
+  // revision, retryability, Skill output and source visible alongside summaries.
+  if (!readable && testReport != null) details.testReport = testReport;
+  if (!readable && report != null) details.report = report;
+  const result = JSON.stringify(details);
+  const text = (value.ok === false ? toolName + ' failed: ' : '') +
+    result + (readable ? '\n\n' + readable : '');
+  // Keep this a bounded projection. Canonical value still contains the full
+  // object; never imply that a partial file is complete or suitable for edits.
+  const limit = 32_768;
+  if (text.length <= limit) return block(text);
+  const end = /[\uD800-\uDBFF]/.test(text[limit - 1]) ? limit - 1 : limit;
+  return block(text.slice(0, end) + '\n[Truncated preview; do not overwrite a file from incomplete source.]');
 }
 
 function buildDynamicSystemPromptSection(catalog) {
@@ -262,7 +246,7 @@ function buildDynamicSkillFileMarkdown(catalog) {
  * to the connected GrassBag Flutter device!
  */
 export function mountMiniAppTools(ctx, { hub, logger = null, dshHome = null } = {}) {
-  const mountOwnerId = `miniapp-mount-${nextMountOwnerId++}`;
+  const mountOwnerId = Symbol('gbridge.miniapp.mountOwner');
   const disposers = [];
   const ownedToolSets = new Map();
   const pendingCalls = new Map(); // callId -> { resolve, timer }

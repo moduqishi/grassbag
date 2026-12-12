@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -1823,4 +1823,127 @@ test('AI deleting its own ephemeral sandbox root mid-turn (rm -rf, file collisio
   await core.handleHttp(createHttpReq('DELETE', '/gbridge/v1/sessions/ephem-ai-rm-1?ephemeral=true'), delRes);
   assert.equal(delRes.statusCode, 200);
   assert.equal(existsSync(scratchCwd), false);
+});
+
+
+function isolatedHost(t, call) {
+  const root = mkdtempSync(join(tmpdir(), 'gb-ephem-gate-'));
+  const dshHome = join(root, 'dsh');
+  const scratch = join(root, 'grassbag-ephemeral');
+  const calls = [];
+  const gateway = {
+    ready: true, peerReady: true,
+    has: (ep) => ['session/create', 'session/list', 'session/prompt', 'session/delete', 'fileUploads/upload'].includes(ep),
+    listEndpoints: () => ['session/create', 'session/list', 'session/prompt', 'session/delete'],
+    resolvePeer: () => ({ id: 'fixture' }), openRemoteEvents: () => null,
+    call: async (ep, args) => {
+      calls.push(ep);
+      if (ep === 'session/list') return [];
+      return call(ep, args, dshHome);
+    },
+  };
+  const core = createGbridgeCore({
+    get: (n) => n === 'connection' ? { admit: () => ({ peer: { id: 'fixture' } }) } : undefined,
+  }, { gateway, dshHome, ephemeralRootDir: scratch, ephemeralOrphanTtlMs: 60000 });
+  t.after(() => { core.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const request = async (method, path, body = {}) => {
+    const res = createHttpRes();
+    await core.handleHttp(createHttpReq(method, '/gbridge/v1/' + path, { body }), res);
+    return res;
+  };
+  return { root, core, dshHome, scratch, calls, request };
+}
+
+test('temporary intent rejects stale or ordinary IDs before prompt, command, attachment, queue or deletion', async (t) => {
+  const { request, calls } = isolatedHost(t, () => ({ ok: true }));
+  for (const [method, path] of [
+    ['POST', 'sessions/normal/messages'],
+    ['POST', 'sessions/normal/commands'],
+    ['PATCH', 'sessions/normal/queue'],
+    ['POST', 'uploads'],
+  ]) {
+    const res = await request(method, path + '?ephemeral=true&sessionId=normal', { sessionId: 'normal' });
+    assert.equal(res.statusCode, 410, path);
+    assert.equal(res.json.error.code, 'gbridge/ephemeral_expired');
+  }
+  const del = await request('DELETE', 'sessions/normal?ephemeral=true');
+  assert.equal(del.statusCode, 200);
+  assert.equal(del.json.deleted, false);
+  assert.equal(calls.some((ep) => /prompt|delete|queue|execute|upload/i.test(ep)), false);
+});
+
+test('temporary creation never acknowledges invalid identity, workspace or scratch and cleans failed allocations', async (t) => {
+  const responses = [
+    {}, { sessionId: 'existing', workspaceId: 'persistent' },
+    { sessionId: 'other', cwd: '/a/normal/project' },
+  ];
+  const { request, core, scratch } = isolatedHost(t, (ep) => ep === 'session/create' ? responses.shift() : {});
+  while (responses.length) {
+    const res = await request('POST', 'sessions', { ephemeral: true });
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.json.error.code, 'gbridge/ephemeral_unsupported');
+    assert.equal(core.ephemeralSessions.records.size, 0);
+    assert.deepEqual(readdirSync(scratch).filter((n) => n.startsWith('ephem-')), []);
+  }
+});
+
+test('temporary cleanup waits for in-flight upload and never unlinks another profile or similar cwd', async (t) => {
+  let uploaded;
+  let release;
+  let started;
+  const began = new Promise((resolve) => { started = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  const { request, core, scratch, root } = isolatedHost(t, async (ep, args, home) => {
+    if (ep === 'session/create') return { sessionId: 'private', cwd: args.cwd };
+    if (ep === 'fileUploads/upload') {
+      started();
+      await gate;
+      uploaded = writeFakeAttachment(home, Buffer.from(args.request.data, 'base64'), 'late.txt');
+      return { receiptId: 'receipt', sha256: uploaded.hex };
+    }
+    return {};
+  });
+  const created = await request('POST', 'sessions', { ephemeral: true });
+  assert.equal(created.statusCode, 201);
+  const cwd = created.json.session.cwd;
+  const similar = cwd + '-project';
+  mkdirSync(similar);
+  assert.equal(core.ephemeralSessions._findRecordForSessionOrCwd('not-a-child', similar), null);
+  const upload = request('POST', 'uploads?sessionId=private&ephemeral=true', {
+    sessionId: 'private', data: Buffer.from('late synthetic file').toString('base64'),
+  });
+  await began;
+  const closing = request('DELETE', 'sessions/private?ephemeral=true');
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  await Promise.all([upload, closing]);
+  assert.equal(existsSync(uploaded.objFile), false);
+  assert.equal(existsSync(cwd), false);
+
+  const foreign = 'ephem-11111111-2222-4333-8444-555555555555';
+  mkdirSync(join(scratch, foreign));
+  mkdirSync(join(scratch, '.registry'), { recursive: true });
+  writeFileSync(join(scratch, '.registry', foreign + '.json'), JSON.stringify({
+    token: foreign, pid: 9999999, dshHome: join(root, 'different-host'), workDir: join(scratch, foreign),
+  }));
+  core.ephemeralSessions.sweepOrphanedOnBoot();
+  assert.equal(existsSync(join(scratch, foreign)), true);
+  assert.equal(existsSync(similar), true);
+});
+
+test('a replaced scratch symlink is rejected without writing into its target', async (t) => {
+  const { request, root, calls } = isolatedHost(t, (ep, args) =>
+    ep === 'session/create' ? { sessionId: 'private-link', cwd: args.cwd } : {});
+  const created = await request('POST', 'sessions', { ephemeral: true });
+  const cwd = created.json.session.cwd;
+  const other = join(root, 'user-project');
+  mkdirSync(other);
+  writeFileSync(join(other, 'keep'), 'safe');
+  rmSync(cwd, { recursive: true });
+  symlinkSync(other, cwd, 'dir');
+  const res = await request('POST', 'sessions/private-link/messages?ephemeral=true', { text: 'synthetic' });
+  assert.equal(res.statusCode, 410);
+  assert.equal(calls.includes('session/prompt'), false);
+  await request('DELETE', 'sessions/private-link?ephemeral=true');
+  assert.equal(existsSync(join(other, 'keep')), true);
 });

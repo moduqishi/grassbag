@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -25,6 +26,15 @@ class _MockEphemeralHost {
   final List<Map<String, dynamic>> settingsWrites = [];
   final List<String> sentMessageSessionIds = [];
   final Set<String> expiredSessionIds = {};
+  bool acknowledgeIsolation = true;
+  bool advertiseEphemeral = true;
+  bool rejectCreate = false;
+  bool rejectMessage = false;
+  bool replyPageEmpty = false;
+  String? lastPrompt;
+  String? lastReply;
+  int temporaryPageRequests = 0;
+  Completer<void>? holdFirstCreate;
   String currentBootId = 'boot-ephem-test';
   WebSocket? activeWs;
   int _ephemCounter = 0;
@@ -83,7 +93,7 @@ class _MockEphemeralHost {
           'domains': {
             'chat': {
               'ok': true,
-              'features': ['steer', 'queue', 'fork', 'export', 'ephemeral'],
+              'features': ['steer', 'queue', 'fork', 'export', if (advertiseEphemeral) 'ephemeral'],
             },
             'files': {
               'ok': true,
@@ -91,6 +101,17 @@ class _MockEphemeralHost {
             },
           },
           'endpointsCount': 42,
+        });
+        return;
+      }
+
+      if (path == '/gbridge/v1/models') {
+        await resJson({
+          'v': 1, 'catalog': {'routableProviders': ['deepseek'],
+          'groups': [{
+            'id': 'deepseek', 'name': 'DeepSeek', 'routable': true,
+            'models': [{'id': 'deepseek-chat', 'name': 'DeepSeek V3', 'provider': 'deepseek'}],
+          }]},
         });
         return;
       }
@@ -115,7 +136,7 @@ class _MockEphemeralHost {
               'replayCapacity': 200,
             },
             'domains': {
-              'chat': {'ok': true, 'features': ['ephemeral']},
+              'chat': {'ok': true, 'features': [if (advertiseEphemeral) 'ephemeral']},
               'files': {'ok': true, 'features': ['workspaces', 'upload']},
             },
             'endpointsCount': 42,
@@ -146,7 +167,7 @@ class _MockEphemeralHost {
             },
           ],
           'workspacesOk': true,
-          'models': {
+          'models': {'catalog': {
             'default': {'provider': 'deepseek', 'model': 'deepseek-chat'},
             'routableProviders': ['deepseek'],
             'groups': [
@@ -158,7 +179,7 @@ class _MockEphemeralHost {
                 ],
               },
             ],
-          },
+          }},
           'modelsOk': true,
           'account': {'state': {'status': 'signed-in'}},
         });
@@ -207,8 +228,14 @@ class _MockEphemeralHost {
         final raw = await utf8.decoder.bind(req).join();
         final body = jsonDecode(raw) as Map<String, dynamic>;
         createPayloads.add(body);
-        final isEphem = body['ephemeral'] == true;
+        if (rejectCreate) {
+          await resJson({'error': {'code': 'gbridge/unavailable', 'message': 'host unavailable'}}, status: 503);
+          return;
+        }
+        final isEphem = body['ephemeral'] == true && acknowledgeIsolation;
         final sid = isEphem ? 'ephem-live-${++_ephemCounter}' : 'normal-live-${++_ephemCounter}';
+        final instance = _ephemCounter;
+        if (instance == 1) await holdFirstCreate?.future;
         await resJson(
           {
             'v': 1,
@@ -216,7 +243,7 @@ class _MockEphemeralHost {
               'sessionId': sid,
               'ephemeral': isEphem,
               'cwd': isEphem
-                  ? '/tmp/grassbag-ephemeral/ephem-box-$_ephemCounter'
+                  ? '/tmp/grassbag-ephemeral/ephem-box-$instance'
                   : '/Users/test/grassbag',
             },
           },
@@ -229,6 +256,7 @@ class _MockEphemeralHost {
         final bytes = await req.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
         uploadedFiles.add({
           'sessionId': req.uri.queryParameters['sessionId'],
+          'ephemeral': req.uri.queryParameters['ephemeral'],
           'filename': req.uri.queryParameters['filename'],
           'size': bytes.length,
         });
@@ -240,7 +268,16 @@ class _MockEphemeralHost {
         final segs = req.uri.pathSegments;
         final sessIdx = segs.indexOf('sessions');
         final sid = sessIdx >= 0 && sessIdx + 1 < segs.length ? segs[sessIdx + 1] : '';
+        if (sid.startsWith('ephem-live-')) {
+          expect(req.uri.queryParameters['ephemeral'], 'true');
+        }
+        final payload = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        lastPrompt = payload['text'] as String?;
         sentMessageSessionIds.add(sid);
+        if (rejectMessage) {
+          await resJson({'error': {'code': 'gbridge/upstream_error', 'message': 'synthetic-failure'}}, status: 503);
+          return;
+        }
         if (expiredSessionIds.contains(sid)) {
           await resJson(
             {
@@ -303,16 +340,18 @@ class _MockEphemeralHost {
 
       if (path.endsWith('/turns')) {
         final sid = path.split('/')[4];
+        if (sid.startsWith('ephem-live-')) temporaryPageRequests++;
         await resJson({
           'v': 1,
           'sessionId': sid,
           'hasMore': false,
           'turns': [
+            if (!sid.startsWith('ephem-live-') || (!replyPageEmpty && lastReply != null))
             {
               'turnId': 't-1',
               'status': 'completed',
-              'userMessage': {'id': 'u-1', 'text': '历史提问'},
-              'assistantText': '历史回答',
+              'userMessage': {'id': 'u-1', 'text': lastPrompt ?? '历史提问'},
+              'assistantText': lastReply ?? '历史回答',
               'steps': const [],
             },
           ],
@@ -355,6 +394,99 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 25));
     }
   }
+
+  Future<GrassBagController> connectTemporary(_MockEphemeralHost mockHost) async {
+    await mockHost.start();
+    addTearDown(mockHost.stop);
+
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final ctrl = container.read(appProvider.notifier);
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+
+    final addedHost = ctrl.addRemoteHost(
+      'http://127.0.0.1:${mockHost.port}/?token=test-tok',
+      name: 'MacStudio',
+      autoProbe: false,
+      silent: true,
+    )!;
+    await ctrl.switchHost(addedHost.id, awaitConnect: true);
+    await waitUntil(() => container.read(appProvider).sessions.any((s) => s.id == 'sess-saved-1'));
+
+    ctrl.startTemporaryChat(announce: false);
+    return ctrl;
+  }
+
+  test('Temporary Chat recovers the first rejected prompt once, never retries indefinitely', () async {
+    final host = _MockEphemeralHost()..expiredSessionIds.add('ephem-live-1');
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.sendPrompt('临时首发'), isTrue);
+    expect(host.sentMessageSessionIds, ['ephem-live-1', 'ephem-live-2']);
+    await waitUntil(() => host.deletedEphemeralIds.contains('ephem-live-1'));
+    expect(host.deletedEphemeralIds, contains('ephem-live-1'));
+    expect(ctrl.state.activeSessionId, 'ephem-live-2');
+    ctrl.exitTemporaryChat(silent: true);
+    ctrl.startTemporaryChat(announce: false);
+    host.expiredSessionIds.addAll(['ephem-live-3', 'ephem-live-4']);
+    expect(await ctrl.sendPrompt('再次失效'), isFalse);
+    expect(host.createPayloads.length, 4);
+    expect(host.createPayloads.every((p) => p['ephemeral'] == true), isTrue);
+    expect(ctrl.state.pendingOutbox, isEmpty);
+    expect(ctrl.state.isStreaming, isFalse);
+    ctrl.exitTemporaryChat(silent: true);
+  });
+
+  for (final advertised in [false, true]) {
+    test('Temporary Chat fails closed before private uploads or messages (advertised: $advertised)', () async {
+      final host = _MockEphemeralHost()
+        ..advertiseEphemeral = advertised
+        ..acknowledgeIsolation = false;
+      final ctrl = await connectTemporary(host);
+      ctrl.setComposerDraftForActiveHost('private-draft-marker');
+      ctrl.addPendingAttachment(ComposerAttachment(
+        id: 'private-test', name: 'private.txt', sizeBytes: 3,
+        mimeType: 'text/plain', bytes: Uint8List.fromList([1,2,3]),
+      ));
+      expect(await ctrl.sendPrompt('private-message-marker'), isFalse);
+      expect(host.createPayloads, hasLength(advertised ? 1 : 0));
+      expect(host.uploadedFiles, isEmpty);
+      expect(host.sentMessageSessionIds, isEmpty);
+      expect(host.deletedNormalIds, isEmpty);
+      expect(host.deletedEphemeralIds, isEmpty);
+      expect(ctrl.state.activeSessionId, isNull);
+      expect(ctrl.state.turns, isEmpty);
+      expect(ctrl.state.isStreaming, isFalse);
+      expect(ctrl.state.pendingAttachments, hasLength(1));
+      expect(ctrl.state.pendingOutbox, isEmpty);
+      expect(ctrl.state.isTemporaryChat, isTrue);
+      expect(ctrl.getComposerDraftForActiveHost(), 'private-draft-marker');
+      ctrl.exitTemporaryChat(silent: true);
+      final prefs = await SharedPreferences.getInstance();
+      for (final key in prefs.getKeys()) {
+        expect(prefs.get(key).toString(), isNot(contains('private-')));
+      }
+    });
+  }
+
+  test('Temporary Chat close and immediate re-open do not share a send lock or stale session', () async {
+    final gate = Completer<void>();
+    final host = _MockEphemeralHost()..holdFirstCreate = gate;
+    final ctrl = await connectTemporary(host);
+    final old = ctrl.sendPrompt('abandoned-turn');
+    await waitUntil(() => host.createPayloads.isNotEmpty);
+    ctrl.exitTemporaryChat(silent: true);
+    ctrl.startTemporaryChat(announce: false);
+    final fresh = await ctrl.sendPrompt('fresh-turn');
+    gate.complete();
+    expect(await old, isFalse);
+    expect(fresh, isTrue);
+    await waitUntil(() => host.deletedEphemeralIds.contains('ephem-live-1'));
+    expect(host.deletedEphemeralIds, ['ephem-live-1']);
+    expect(host.sentMessageSessionIds, ['ephem-live-2']);
+    expect(ctrl.state.activeSessionId, 'ephem-live-2');
+    expect(ctrl.state.turns.single.userMessage?.text, 'fresh-turn');
+    ctrl.exitTemporaryChat(silent: true);
+  });
 
   test('Temporary chat enforces zero local persistence and auto-cleans server session & files on every close trigger', () async {
     final mockHost = _MockEphemeralHost();
@@ -412,6 +544,7 @@ void main() {
     expect(mockHost.createPayloads.single.containsKey('workspaceId'), isFalse);
     expect(mockHost.createPayloads.single.containsKey('cwd'), isFalse);
     expect(mockHost.uploadedFiles.single['sessionId'], 'ephem-live-1');
+    expect(mockHost.uploadedFiles.single['ephemeral'], 'true');
 
     // Temporary session MUST NEVER appear in sidebar `state.sessions`!
     expect(activeTempState.sessions.any((s) => s.id == 'ephem-live-1'), isFalse);
@@ -458,6 +591,142 @@ void main() {
     expect(container.read(appProvider).activeSessionId, 'sess-saved-1');
     expect(mockHost.deletedEphemeralIds, ['ephem-live-1', 'ephem-live-2']);
   });
+
+  for (final scenario in ['success', 'emptyPage', 'first410', 'failedCreate', 'failedMessage', 'legacy', 'bootChange', 'reconnect']) {
+    testWidgets('Temporary shell tap Send: $scenario', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(430, 932));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final mockHost = _MockEphemeralHost();
+      late ProviderContainer container;
+      late GrassBagController ctrl;
+      await tester.runAsync(() async {
+        await mockHost.start();
+        container = ProviderContainer();
+        ctrl = container.read(appProvider.notifier);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        final addedHost = ctrl.addRemoteHost(
+          'http://127.0.0.1:${mockHost.port}/?token=test-tok',
+          name: 'MacStudio',
+          autoProbe: false,
+          silent: true,
+        )!;
+        await ctrl.switchHost(addedHost.id, awaitConnect: true);
+        await waitUntil(() => container.read(appProvider).sessions.any((s) => s.id == 'sess-saved-1'));
+      });
+      addTearDown(() async {
+        container.dispose();
+        await mockHost.stop();
+      });
+      ctrl.startNewChat();
+
+      mockHost.replyPageEmpty = scenario == 'emptyPage';
+      mockHost.rejectCreate = scenario == 'failedCreate';
+      mockHost.rejectMessage = scenario == 'failedMessage';
+      mockHost.acknowledgeIsolation = scenario != 'legacy';
+      if (scenario == 'first410') mockHost.expiredSessionIds.add('ephem-live-1');
+      final theme = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme();
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(theme: theme, home: const GrassBagShell()),
+      ));
+      await tester.pump(const Duration(milliseconds: 450));
+      for (var n = 0; n < 60; n++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 15)));
+        await tester.pump(const Duration(milliseconds: 25));
+        if (ctrl.state.isDshConnected && ctrl.state.hasAvailableModels) break;
+      }
+      expect(ctrl.state.isDshConnected, isTrue);
+      expect(ctrl.state.hasAvailableModels, isTrue);
+      await tester.tap(find.byKey(const ValueKey('empty-temp-chat-toggle')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 360));
+      expect(ctrl.state.isTemporaryChat, isTrue);
+      final field = find.byType(EditableText).first;
+      const prompt = '临时首发内容';
+      await tester.enterText(field, prompt);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 220));
+      await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
+      await tester.pump();
+
+      Future<void> tickUntil(bool Function() ready) async {
+        for (var n = 0; n < 50; n++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+          await tester.pump(const Duration(milliseconds: 25));
+          if (ready()) break;
+        }
+        await tester.pump(const Duration(milliseconds: 450));
+      }
+      final rejected = scenario == 'failedCreate' || scenario == 'failedMessage' || scenario == 'legacy';
+      await tickUntil(() => rejected
+          ? mockHost.createPayloads.isNotEmpty && !ctrl.state.isStreaming
+          : ctrl.state.activeSessionId != null && mockHost.sentMessageSessionIds.isNotEmpty &&
+              ctrl.state.sendStage == SendStage.awaitingFirstToken);
+      expect(mockHost.createPayloads, isNotEmpty, reason: 'Send must reach the session creation route');
+      expect(ctrl.state.isTemporaryChat, isTrue);
+      expect(ctrl.state.sessions.map((s) => s.id), ['sess-saved-1']);
+      expect(ctrl.state.pendingOutbox, isEmpty);
+      if (rejected) {
+        expect(mockHost.sentMessageSessionIds, hasLength(scenario == 'failedMessage' ? 1 : 0));
+        expect(tester.widget<EditableText>(field).controller.text, prompt);
+        expect(find.byKey(const ValueKey('composer-offline-unsent-strip')), findsOneWidget);
+        expect(ctrl.state.recentErrors, isEmpty);
+      } else {
+        final sid = ctrl.state.activeSessionId!;
+        expect(mockHost.lastPrompt, prompt);
+        expect(sid, scenario == 'first410' ? 'ephem-live-2' : 'ephem-live-1');
+        expect(find.byKey(const ValueKey('exit-temp-chat-btn')), findsOneWidget);
+        expect(find.textContaining(prompt), findsWidgets);
+        if (scenario == 'bootChange' || scenario == 'reconnect') {
+          if (scenario == 'reconnect') {
+            await tester.runAsync(() => ctrl.switchHost(ctrl.state.activeHostId, awaitConnect: true, announce: false));
+          } else {
+            mockHost.activeWs!.add(jsonEncode({
+              'op': 'welcome', 'v': 1, 'bootId': 'restarted', 'serverSeq': 1,
+              'replayed': 0, 'gap': false,
+            }));
+          }
+          await tickUntil(() => ctrl.state.activeSessionId == null);
+          expect(ctrl.state.isTemporaryChat, isTrue);
+          expect(tester.widget<EditableText>(field).controller.text, prompt);
+          expect(find.byKey(const ValueKey('composer-offline-unsent-strip')), findsOneWidget);
+        } else {
+          const reply = '临时首条回复';
+          mockHost.lastReply = reply;
+          void frame(int seq, String type, Map<String, dynamic> data) {
+            mockHost.activeWs!.add(jsonEncode({
+              'op': type == 'turn.delta' ? 'delta' : 'event', 'seq': seq,
+              'channel': 'session:$sid', 'type': type,
+              'data': {'sessionId': sid, 'turnId': 't-1', ...data},
+            }));
+          }
+          frame(2, 'turn.start', {'userMessage': {'id': 'u-1', 'text': prompt}});
+          frame(3, 'turn.delta', {'chunk': {'type': 'text', 'delta': reply}});
+          frame(4, 'turn.completed', {});
+          await tickUntil(() => !ctrl.state.isStreaming);
+          await tickUntil(() => mockHost.temporaryPageRequests > 0);
+          expect(mockHost.temporaryPageRequests, greaterThan(0));
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 40)));
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(ctrl.state.isTemporaryChat, isTrue);
+          expect(ctrl.state.turns.single.userMessage?.text, prompt);
+          expect(find.textContaining(prompt), findsWidgets);
+          expect(find.textContaining(reply), findsWidgets);
+          expect(ctrl.state.sessions.map((s) => s.id), ['sess-saved-1']);
+        }
+      }
+      ctrl.exitTemporaryChat(silent: true);
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 70)));
+      await tester.pump(const Duration(milliseconds: 450));
+      expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+      expect(ctrl.state.turns, isEmpty);
+      expect(find.textContaining(prompt), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 20));
+    });
+  }
 
   testWidgets('Empty state toggle, sidebar incognito button, and active shell banner clean up Temporary Chat in 1 tap', (tester) async {
     await tester.binding.setSurfaceSize(const Size(430, 932));

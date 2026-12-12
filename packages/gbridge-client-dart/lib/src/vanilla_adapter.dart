@@ -220,7 +220,7 @@ class VanillaDshAdapter {
       domains: {
         'chat': const DomainCapability(
           ok: true,
-          features: ['streaming', 'turns', 'search', 'fork', 'queue', 'export_markdown', 'ephemeral'],
+          features: ['streaming', 'turns', 'search', 'fork', 'queue', 'export_markdown'],
         ),
         'interactions': const DomainCapability(ok: true, features: ['approval', 'user_questions']),
         'workspaces': const DomainCapability(ok: true, features: ['list', 'create', 'rename', 'delete', 'browse']),
@@ -439,14 +439,15 @@ class VanillaDshAdapter {
     bool ephemeral = false,
   }) async {
     // DSH session/create rejects passing BOTH workspaceId and cwd simultaneously.
-    // In Direct Mode ephemeral chats, never bind to an explicit persistent workspace!
-    var useWorkspaceId = !ephemeral && workspaceId != null && workspaceId.isNotEmpty;
+    // Client-side hiding or deleting later is not host-side isolation.
+    if (ephemeral) throw GbridgeException.ephemeralUnsupported;
+    var useWorkspaceId = workspaceId != null && workspaceId.isNotEmpty;
     final cleanPreset = (presetId != null && presetId.trim().isNotEmpty && presetId.trim() != 'default')
         ? presetId.trim()
         : null;
     var req = <String, dynamic>{
       if (useWorkspaceId) 'workspaceId': workspaceId,
-      if (!ephemeral && !useWorkspaceId && cwd != null && cwd.isNotEmpty) 'cwd': cwd,
+      if (!useWorkspaceId && cwd != null && cwd.isNotEmpty) 'cwd': cwd,
       if (cleanPreset != null) 'agentPreset': cleanPreset,
     };
     final setupWarnings = <Map<String, String>>[];
@@ -492,7 +493,7 @@ class VanillaDshAdapter {
 
     dynamic raw;
     String? effectiveWorkspaceId = useWorkspaceId ? workspaceId : null;
-    String? effectiveCwd = (!ephemeral && !useWorkspaceId) ? cwd : null;
+    String? effectiveCwd = (!useWorkspaceId) ? cwd : null;
     for (var attempt = 0; attempt < 3; attempt++) {
       try {
         raw = await rpc('session/create', {'request': req});
@@ -531,11 +532,8 @@ class VanillaDshAdapter {
     final m = _asMap(raw);
     final sid = (m['sessionId'] ?? m['id'] ?? '').toString();
     if (sid.isNotEmpty) {
-      if (ephemeral) {
-        _ephemeralSessionIds.add(sid);
-      }
       final setupFutures = <Future<Object?>>[];
-      if (!ephemeral && title != null && title.trim().isNotEmpty) {
+      if (title != null && title.trim().isNotEmpty) {
         setupFutures.add(
           rpc('session/rename', {
             'request': {'sessionId': sid, 'title': title.trim()},
@@ -638,10 +636,9 @@ class VanillaDshAdapter {
     return SessionSummary.fromJson({
       ...m,
       'sessionId': sid,
-      if (!ephemeral && title != null && title.isNotEmpty) 'title': title,
+      if (title != null && title.isNotEmpty) 'title': title,
       if (effectiveWorkspaceId != null) 'workspaceId': effectiveWorkspaceId,
       if (effectiveCwd != null) 'cwd': effectiveCwd,
-      if (ephemeral) 'ephemeral': true,
       if (setupWarnings.isNotEmpty) 'setupWarnings': setupWarnings,
     });
   }

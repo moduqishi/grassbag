@@ -4050,12 +4050,16 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   String? _draftScopeHostId;
   String? _draftScopeSessionId;
   bool _hasUnsyncedDraftEdit = false;
+  bool _draftScopeWasTemporary = false;
 
   void _flushPendingDraftToOutgoingScope(String? outgoingHostId, String? outgoingSessionId) {
     _draftSyncTimer?.cancel();
     _draftSyncTimer = null;
     if (!_hasUnsyncedDraftEdit || outgoingHostId == null || outgoingHostId.isEmpty) return;
     _hasUnsyncedDraftEdit = false;
+    // During exit the controller has already purged this ID. Do not reclassify
+    // a final, still-debounced private edit as an ordinary persisted draft.
+    if (_draftScopeWasTemporary) return;
     // Never overwrite the outgoing session's saved draft with an edited turn's text!
     final editCtx = widget.editingContextNotifier?.value;
     final draftText = editCtx != null ? editCtx.stashedDraft : _serializedDraftText();
@@ -4183,6 +4187,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       final draftHostId = snap.activeHostId;
       final draftSessionId = snap.activeSessionId;
       final draftRenderGen = snap.sessionRenderGen;
+      _draftScopeWasTemporary = snap.isTemporaryChat;
       _draftScopeHostId = draftHostId;
       _draftScopeSessionId = draftSessionId;
       _hasUnsyncedDraftEdit = true;
@@ -5184,7 +5189,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     // while switching sessions or hosts ALWAYS increments `sessionRenderGen` — fixing first-turn `sameScope`!
     final sameScope =
         curState.activeHostId == startHostId && curState.sessionRenderGen == expectedRenderGen;
-    setState(() => _submitting = false);
     if (!sameScope) {
       // User switched hosts or sessions while sending; never overwrite the new composer.
       if (startedInTempChat) {
@@ -5208,6 +5212,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       }
       return;
     }
+    setState(() => _submitting = false);
     if (sent) {
       _pickedReferences.clear();
       _stashedPickedReferences = const [];
@@ -5215,7 +5220,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       // Server confirmed receipt: now clear the persisted pre-send draft (while keeping any
       // brand-new text the user already started typing into the composer while in flight!).
       if (editCtx == null) {
-        if (startSessionId != curState.activeSessionId) {
+        if (!startedInTempChat && startSessionId != curState.activeSessionId) {
           ctrl.setComposerDraftForScope(startHostId, startSessionId, '');
         }
         ctrl.setComposerDraftForScope(
@@ -5265,7 +5270,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       }
       if (rawText.isNotEmpty) {
         final curText = _serializedDraftText();
-        final restored = curText.isEmpty ? rawText : '$rawText\n\n$curText';
+        final restored = curText.isEmpty || curText == rawText
+            ? rawText
+            : curText.startsWith('$rawText\n\n') ? curText : '$rawText\n\n$curText';
         _setControllerTextHydrated(restored, knownReferences: activeRefs);
         if (editCtx == null) {
           ctrl.setComposerDraftForScope(startHostId, curState.activeSessionId, restored);
@@ -7752,7 +7759,8 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   children: [
                                     GrassBagSmoothDisclosure(
                                       expanded:
-                                          state.offlineUnsentNotice != null && !state.isDshConnected,
+                                          state.offlineUnsentNotice != null &&
+                                              (!state.isDshConnected || state.isTemporaryChat),
                                       duration: const Duration(milliseconds: 180),
                                       reverseDuration: const Duration(milliseconds: 140),
                                       child: state.offlineUnsentNotice == null
@@ -7776,7 +7784,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                             Expanded(
                                               child: Text(
                                                 state.offlineUnsentNotice!,
-                                                maxLines: 2,
+                                                maxLines: state.isTemporaryChat ? 4 : 2,
                                                 overflow: TextOverflow.ellipsis,
                                                 style: TextStyle(
                                                   fontSize: 11.5,
@@ -7786,38 +7794,40 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                                 ),
                                               ),
                                             ),
-                                            const SizedBox(width: 6),
-                                            GrassBagSpringTap(
-                                              key: const ValueKey('composer-offline-connect-btn'),
-                                              enablePointerGlow: false,
-                                              haptic: true,
-                                              onTap: () {
-                                                widget.focusNode.unfocus();
-                                                if (widget.onOpenHostSettings != null) {
-                                                  widget.onOpenHostSettings!();
-                                                } else {
-                                                  showHostQuickSheet(context, ref);
-                                                }
-                                              },
-                                              child: GrassBagFresnelGlassSurface(
-                                                isPill: true,
-                                                innerWell: true,
-                                                interactive: true,
-                                                tintColor: t.primary.withValues(alpha: 0.90),
-                                                padding: const EdgeInsets.symmetric(
-                                                  horizontal: 10,
-                                                  vertical: 5,
-                                                ),
-                                                child: Text(
-                                                  '连接主机',
-                                                  style: TextStyle(
-                                                    fontSize: 11.5,
-                                                    fontWeight: FontWeight.w600,
-                                                    color: t.onPrimary,
+                                            if (!state.isDshConnected) ...[
+                                              const SizedBox(width: 6),
+                                              GrassBagSpringTap(
+                                                key: const ValueKey('composer-offline-connect-btn'),
+                                                enablePointerGlow: false,
+                                                haptic: true,
+                                                onTap: () {
+                                                  widget.focusNode.unfocus();
+                                                  if (widget.onOpenHostSettings != null) {
+                                                    widget.onOpenHostSettings!();
+                                                  } else {
+                                                    showHostQuickSheet(context, ref);
+                                                  }
+                                                },
+                                                child: GrassBagFresnelGlassSurface(
+                                                  isPill: true,
+                                                  innerWell: true,
+                                                  interactive: true,
+                                                  tintColor: t.primary.withValues(alpha: 0.90),
+                                                  padding: const EdgeInsets.symmetric(
+                                                    horizontal: 10,
+                                                    vertical: 5,
+                                                  ),
+                                                  child: Text(
+                                                    '连接主机',
+                                                    style: TextStyle(
+                                                      fontSize: 11.5,
+                                                      fontWeight: FontWeight.w600,
+                                                      color: t.onPrimary,
+                                                    ),
                                                   ),
                                                 ),
                                               ),
-                                            ),
+                                            ],
                                             const SizedBox(width: 2),
                                             Tooltip(
                                               message: '收起未发送提示',

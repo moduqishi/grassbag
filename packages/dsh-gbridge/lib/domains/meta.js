@@ -162,7 +162,7 @@ function detectHostTimeZone() {
   }
 }
 
-export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneState, isLocalAndroid, mode } = {}) {
+export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode } = {}) {
   const has = (ep) => gateway.has(ep);
   const featuresOf = (pairs) => pairs.filter(([, ok]) => ok).map(([name]) => name);
 
@@ -175,7 +175,7 @@ export function buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneSt
     ['feedback', has('messageFeedback/put')],
     ['commands', has('commands/execute')],
     ['skills', has('skills/list')],
-    ['ephemeral', has('session/create')],
+    ['ephemeral', Boolean(ephemeralSessions) && has('session/create') && has('session/prompt')],
   ]);
 
   const filesFeatures = featuresOf([
@@ -279,7 +279,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
     placement: 'settings',
     order: 10,
     render: () => {
-      const caps = buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneState, isLocalAndroid });
+      const caps = buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid });
       const enabledDomains = Object.entries(caps.domains).filter(([, d]) => d.ok).length;
       return {
         type: 'column',
@@ -354,7 +354,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
   });
 
   router.get('/capabilities', async (_req, res, { mode } = {}) => {
-    sendJson(res, 200, buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneState, isLocalAndroid, mode }));
+    sendJson(res, 200, buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode }));
   });
 
   // Single-round-trip cold-start bootstrap: delivers capabilities, sessions, workspaces,
@@ -362,7 +362,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
   // `session/list` + `workspaceRegistry` read and ZERO public-internet HTTPS stalls!).
   router.get('/bootstrap', async (_req, res, { searchParams, peer, mode } = {}) => {
     const includeArchived = searchParams?.get('includeArchived') !== 'false';
-    const capabilities = buildCapabilities({ ctx, gateway, bridgeVersion, bootId, phoneState, isLocalAndroid, mode });
+    const capabilities = buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode });
 
     // `session/modelCatalog` on cold boot may trigger an outbound public-internet HTTPS `GET /models`
     // (up to 5,000ms timeout in `dsh-llm-deepseek`).

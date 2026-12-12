@@ -367,7 +367,7 @@ class ChatEmptyState extends ConsumerWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 5.0),
                 child: Text(
-                  '不保存对话记录、附件与生成文件，关闭对话即自动清理',
+                  '不进历史，关闭后清理临时文件。模型服务商可能保留请求',
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 12.5,

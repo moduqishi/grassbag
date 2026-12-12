@@ -16,7 +16,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -903,7 +903,7 @@ export class EphemeralSessionManager {
   }
 
   _writeRegistryMarkerSync(meta) {
-    if (!meta?.token) return;
+    if (!meta?.token) return false;
     const payload = JSON.stringify({
       v: 1,
       pid: process.pid,
@@ -925,7 +925,7 @@ export class EphemeralSessionManager {
         tmp = `${target}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
         writeFileSync(tmp, payload, { mode: 0o600 });
         renameSync(tmp, target);
-        return;
+        return true;
       } catch (err) {
         lastErr = err;
         if (tmp) {
@@ -934,8 +934,9 @@ export class EphemeralSessionManager {
       }
     }
     if (lastErr) {
-      logSuppressed(this.logger, 'ephemeral', lastErr, { level: 'debug', detail: 'writeRegistryMarkerSync failed' });
+      logSuppressed(this.logger, 'ephemeral', new Error('cleanup marker unavailable'), { level: 'debug', detail: 'writeRegistryMarkerSync failed' });
     }
+    return false;
   }
 
   async _writeRegistryMarkerAsync(meta) {
@@ -959,7 +960,13 @@ export class EphemeralSessionManager {
         const target = this._registryFilePath(meta.token, regDir);
         tmp = `${target}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`;
         await writeFile(tmp, payload, { mode: 0o600 });
-        await rename(tmp, target);
+        // Do not resurrect a marker for an already closed session. Make the
+        // final ownership check and publish atomic with respect to purge.
+        if (this._disposed || this.records.get(meta.sessionId) !== meta) {
+          await unlink(tmp).catch(ignoreCleanupError);
+          return;
+        }
+        renameSync(tmp, target);
         return;
       } catch (err) {
         if (tmp) {
@@ -1036,13 +1043,23 @@ export class EphemeralSessionManager {
           try { unlinkSync(full); } catch (err) { ignoreCleanupError(err); }
           continue;
         }
+        // A shared temporary root can also hold another DSH profile's markers.
+        // Never derive a deletion root from a marker or sweep a foreign profile.
+        const validOwner = typeof meta.token === 'string' && /^ephem-[A-Za-z0-9_-]+$/.test(meta.token) &&
+          name === meta.token + '.json' && typeof meta.workDir === 'string' &&
+          basename(meta.workDir) === meta.token && this._isContainedScratchDir(meta.workDir) &&
+          typeof meta.dshHome === 'string' && resolve(meta.dshHome) === this.dshHome;
+        if (!validOwner) {
+          liveTokens.add(name.slice(0, -5));
+          continue;
+        }
         const sameLiveBoot = meta.pid === process.pid && meta.bootId === this.bootId;
         if (sameLiveBoot || isOtherPidAlive(meta.pid) || (meta.token && liveTokens.has(String(meta.token)))) {
           if (meta.token) liveTokens.add(String(meta.token));
           continue;
         }
         this._shredEntrySync({
-          dshHome: typeof meta.dshHome === 'string' && meta.dshHome ? meta.dshHome : this.dshHome,
+          dshHome: this.dshHome,
           sessionIds: [
             ...(meta.sessionId ? [String(meta.sessionId)] : []),
             ...(Array.isArray(meta.childSessionIds) ? meta.childSessionIds.map(String) : []),
@@ -1062,7 +1079,7 @@ export class EphemeralSessionManager {
       try {
         if (existsSync(root)) {
           for (const ent of readdirSync(root, { withFileTypes: true })) {
-            if (!ent.isDirectory() || !ent.name.startsWith('ephem-')) continue;
+            if (!ent.isDirectory() || !/^ephem-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(ent.name)) continue;
             if (liveTokens.has(ent.name)) continue;
             this._shredEntrySync({
               dshHome: this.dshHome,
@@ -1113,7 +1130,7 @@ export class EphemeralSessionManager {
     }
     const workDir = safeRealpathLocal(rawDir) || rawDir;
     const createdAtMs = Date.now();
-    this._writeRegistryMarkerSync({
+    const registered = this._writeRegistryMarkerSync({
       token,
       sessionId: null,
       childSessionIds: [],
@@ -1121,6 +1138,10 @@ export class EphemeralSessionManager {
       createdAtMs,
       createdDigests: [],
     });
+    if (!registered) {
+      this.abortPendingAllocation({ workDir, token });
+      throw new Error('temporary cleanup registry unavailable');
+    }
     return { workDir, token, createdAtMs };
   }
 
@@ -1157,8 +1178,8 @@ export class EphemeralSessionManager {
       isTurnActive: false,
       orphanTimer: null,
     };
+    if (!this._writeRegistryMarkerSync(record)) return null;
     this.records.set(sid, record);
-    this._writeRegistryMarkerSync(record);
     this._syncOrphanTimer(record);
     void ensureZstdRepairMod().catch(ignoreCleanupError);
     return record;
@@ -1219,7 +1240,8 @@ export class EphemeralSessionManager {
     for (const rec of this.records.values()) {
       if (sid && rec.childSessionIds.has(sid)) return rec;
       if (trimmedCwd) {
-        let matched = Boolean(rec.token && trimmedCwd.includes(rec.token));
+        const absCwd = resolve(trimmedCwd);
+        let matched = Boolean(rec.workDir && (absCwd === rec.workDir || absCwd.startsWith(rec.workDir + sep)));
         if (!matched && rec.workDir) {
           if (realCwd === null) realCwd = safeRealpathLocal(trimmedCwd);
           matched = Boolean(realCwd && (realCwd === rec.workDir || realCwd.startsWith(`${rec.workDir}${sep}`)));
@@ -1329,6 +1351,23 @@ export class EphemeralSessionManager {
     return hex;
   }
 
+  // Close can race a DSH file upload. Finish tracking newly created digests
+  // before purge scans the blob store; never let a late write outlive cleanup.
+  async uploadWhileActive(sessionId, write) {
+    const rec = this._findRecordForSessionOrCwd(sessionId);
+    if (!rec) return write();
+    const pending = rec.pendingUploads ??= new Set();
+    const upload = Promise.resolve().then(write);
+    pending.add(upload);
+    try {
+      const result = await upload;
+      this.trackAttachmentUploadResult(sessionId, result);
+      return result;
+    } finally {
+      pending.delete(upload);
+    }
+  }
+
   trackAttachmentUploadResult(sessionId, uploadResult) {
     if (!sessionId || !uploadResult || typeof uploadResult !== 'object') return [];
     const rec = this._findRecordForSessionOrCwd(sessionId);
@@ -1415,32 +1454,25 @@ export class EphemeralSessionManager {
   }
 
   _ensureScratchDirUsableSync(targetDir) {
-    if (!targetDir || !this._isContainedScratchDir(targetDir)) return false;
-    let dirOk = false;
-    let needsUnlink = false;
-    try {
-      const lst = lstatSync(targetDir);
-      if (lst.isDirectory()) {
-        dirOk = true;
-      } else {
-        needsUnlink = true;
-      }
-    } catch {
-      dirOk = false;
+    if (!targetDir || !this._isContainedScratchDir(targetDir)) throw new Error('invalid scratch path');
+    const root = dirname(targetDir);
+    // Use fresh, uncached filesystem identity for writes. A removed /tmp
+    // root or session entry may have been replaced by a symbolic link.
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    if (realpathSync(root) !== root) throw new Error('scratch root changed');
+    const st = lstatSync(targetDir, { throwIfNoEntry: false });
+    if (st && !st.isDirectory()) {
+      // Heal ordinary file collisions inside the owned slot. Never traverse
+      // links or recursively remove an unverified path.
+      if (!st.isFile()) throw new Error('invalid scratch entry');
+      unlinkSync(targetDir);
     }
-    if (needsUnlink) {
-      rmSync(targetDir, { recursive: true, force: true });
-    }
-    if (!dirOk) {
-      mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    if (!st?.isDirectory()) {
+      mkdirSync(targetDir, { mode: 0o700 });
       return true;
     }
-    try {
-      accessSync(targetDir, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
-    } catch {
-      chmodSync(targetDir, 0o700);
-      return true;
-    }
+    if ((st.mode & 0o777) !== 0o700) chmodSync(targetDir, 0o700);
+    accessSync(targetDir, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
     return false;
   }
 
@@ -1457,28 +1489,25 @@ export class EphemeralSessionManager {
       return { ok: false, expired: true, recreated: false, workDir: '' };
     }
     const rec = this._findRecordForSessionOrCwd(sid, cwdHint);
+    if (rec && this.inFlightPurges.has(rec.sessionId)) {
+      return { ok: false, expired: true, recreated: false, workDir: '' };
+    }
     if (rec) {
       let recreated = false;
       try {
         recreated = this._ensureScratchDirUsableSync(rec.workDir);
         if (recreated) {
-          this._writeRegistryMarkerSync(rec);
-          logSuppressed(
-            this.logger,
-            'ephemeral',
-            new Error(`recreated missing active scratch directory ${rec.workDir}`),
-            { level: 'debug', detail: `ensureWorkDir healed ${rec.sessionId}` },
-          );
+          if (!this._writeRegistryMarkerSync(rec)) throw new Error('cleanup registry unavailable');
         }
-      } catch (err) {
-        logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: `ensureWorkDir mkdir failed for ${rec.sessionId}` });
+      } catch {
+        return { ok: false, expired: true, recreated: false, workDir: '' };
       }
       this.touchActivity(rec.sessionId);
       return { ok: true, expired: false, recreated, workDir: rec.workDir };
     }
 
     if (adoptLiveIfContained && typeof cwdHint === 'string' && cwdHint.trim() && this._isContainedScratchDir(cwdHint)) {
-      const targetDir = safeRealpathLocal(cwdHint) || resolve(cwdHint.trim());
+      const targetDir = resolve(cwdHint.trim());
       let recreated = false;
       try {
         recreated = this._ensureScratchDirUsableSync(targetDir);
@@ -1491,8 +1520,8 @@ export class EphemeralSessionManager {
           });
         }
         return { ok: true, expired: false, recreated, workDir: resolvedDir };
-      } catch (err) {
-        logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: `ensureWorkDir adopt failed for ${sid || targetDir}` });
+      } catch {
+        return { ok: false, expired: true, recreated: false, workDir: '' };
       }
     }
 
@@ -1818,6 +1847,8 @@ export class EphemeralSessionManager {
       rec.orphanTimer = null;
     }
 
+    if (rec?.pendingUploads?.size) await Promise.allSettled([...rec.pendingUploads]);
+
     // Snapshot OTHER live ephemeral sessions so purging an already-replaced forked session ID
     // (or sibling session sharing the same scratch dir after `replaceSessionOnFork`) can NEVER
     // drag a surviving live session into `targetSids` or delete its active `workDir`!
@@ -1870,8 +1901,7 @@ export class EphemeralSessionManager {
           if (
             !otherLiveWorkDirs.has(realCwd) &&
             (realCwd === discoveredWorkDir ||
-              realCwd.startsWith(`${discoveredWorkDir}${sep}`) ||
-              (discoveredToken && !otherLiveTokens.has(discoveredToken) && itemCwd.includes(discoveredToken)))
+              realCwd.startsWith(discoveredWorkDir + sep))
           ) {
             targetSids.add(itemSid);
           }

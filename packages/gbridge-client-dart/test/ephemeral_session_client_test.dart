@@ -75,87 +75,55 @@ void main() {
       expect(capturedDeleteUri!.queryParameters['ephemeral'], 'true');
     });
 
-    test('VanillaDshAdapter hides ephemeral sessions from list/search and scrubs archivedSessionIds on delete', () async {
-      final rpcCalls = <String>[];
-      Map<String, dynamic>? createReq;
-
+    test('Vanilla direct and bootstrap reject temporary sessions before any RPC', () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));
-
+      final calls = <String>[];
       server.listen((req) async {
-        final path = req.uri.path;
-        req.response.headers.contentType = ContentType.json;
-        if (path.startsWith('/api/')) {
-          final ep = path.substring('/api/'.length);
-          rpcCalls.add(ep);
-          final raw = await utf8.decoder.bind(req).join();
-          final body = raw.isNotEmpty ? (jsonDecode(raw) as Map<String, dynamic>) : <String, dynamic>{};
-          final args = ((body['payload'] as Map<String, dynamic>?)?['args'] as Map<String, dynamic>?) ?? body;
-          void replyRpc(Object? val) {
-            req.response.write(jsonEncode({
-              'result': {'ok': true, 'value': val},
-            }));
-          }
-
-          if (ep == 'session/create') {
-            createReq = (args['request'] as Map<String, dynamic>?) ?? args;
-            replyRpc({'sessionId': 'vanilla-ephem-1'});
-          } else if (ep == 'session/list') {
-            replyRpc([
-              {'sessionId': 'normal-1', 'title': 'Normal Chat'},
-              {'sessionId': 'vanilla-ephem-1', 'title': 'Hidden Ephemeral'},
-            ]);
-          } else if (ep == 'session/search') {
-            replyRpc({
-              'items': [
-                {'sessionId': 'normal-1', 'title': 'Normal Chat'},
-                {'sessionId': 'vanilla-ephem-1', 'title': 'Hidden Ephemeral'},
-              ],
-            });
-          } else if (ep == 'session/delete') {
-            req.response.statusCode = 404;
-            req.response.write(jsonEncode({'error': 'not mounted'}));
-          } else {
-            replyRpc({'ok': true});
-          }
-          await req.response.close();
-          return;
-        }
-        req.response.statusCode = 404;
+        calls.add(req.uri.path);
+        req.response.statusCode = 501;
         await req.response.close();
       });
-
       final client = GbridgeClient(
-        HostEndpoint.http(
-          baseUri: Uri.parse('http://127.0.0.1:${server.port}'),
-          token: 'tok',
-        ),
+        HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:${server.port}'), token: 'tok'),
         autoReconnect: false,
       )..enableVanillaDirectMode(dshVersion: '0.2.2-rc.5');
       addTearDown(client.dispose);
+      final rejected = throwsA(same(GbridgeException.ephemeralUnsupported));
+      await expectLater(client.createSession(ephemeral: true), rejected);
+      await expectLater(client.bootstrap.createVanillaSession(ephemeral: true), rejected);
+      expect(calls, isEmpty);
+    });
 
-      final created = await client.createSession(
-        workspaceId: 'ws-ignored',
-        cwd: '/Users/test/ignored',
-        title: 'Ignored Title',
-        ephemeral: true,
+    test('Rejects legacy and contradictory scratch acknowledgements without deleting ordinary sessions', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final responses = [
+        {'sessionId': 'normal'},
+        {'sessionId': 'normal', 'ephemeral': true, 'cwd': '/project'},
+        {'ephemeral': true, 'cwd': '/tmp/ephem-valid'},
+        {'sessionId': 'normal', 'ephemeral': true, 'cwd': '/tmp/ephem-valid', 'workspaceId': 'ws'},
+        {'sessionId': 'not/a/path', 'ephemeral': true, 'cwd': '/tmp/ephem-valid'},
+      ];
+      var i = 0;
+      server.listen((req) async {
+        expect(req.method, 'POST');
+        expect(req.uri.path, '/gbridge/v1/sessions');
+        await req.drain<void>();
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({'session': responses[i++]}));
+        await req.response.close();
+      });
+      final client = GbridgeClient(
+        HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:${server.port}'), token: 'tok'),
+        autoReconnect: false,
       );
-      expect(created.id, 'vanilla-ephem-1');
-      expect(created.ephemeral, isTrue);
-      expect(createReq, isNotNull);
-      expect(createReq!.containsKey('workspaceId'), isFalse);
-      expect(createReq!.containsKey('cwd'), isFalse);
-      expect(rpcCalls.contains('session/rename'), isFalse);
-
-      final sessions = await client.listSessions(includeArchived: true);
-      expect(sessions.map((s) => s.id), ['normal-1']);
-
-      final hits = await client.searchSessions('Chat');
-      expect(hits.map((h) => h['sessionId']), ['normal-1']);
-
-      await client.deleteSession('vanilla-ephem-1', ephemeral: true);
-      expect(rpcCalls, contains('workspace/archiveSession'));
-      expect(rpcCalls, contains('workspace/unarchiveSession'));
+      addTearDown(client.dispose);
+      for (final _ in responses) {
+        await expectLater(client.createSession(ephemeral: true),
+            throwsA(same(GbridgeException.ephemeralUnsupported)));
+      }
+      expect(i, responses.length);
     });
 
     test('VanillaDshAdapter getSessionTurns self-heals required throughSeq when strict DSH host rejects omitted throughSeq', () async {

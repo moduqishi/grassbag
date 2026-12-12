@@ -861,9 +861,10 @@ class RemoteBootstrapClient {
     String? title,
     bool ephemeral = false,
   }) async {
+    if (ephemeral) throw GbridgeException.ephemeralUnsupported;
     final req = <String, dynamic>{
-      if (!ephemeral && workspaceId != null) 'workspaceId': workspaceId,
-      if (!ephemeral && title != null) 'title': title,
+      if (workspaceId != null) 'workspaceId': workspaceId,
+      if (title != null) 'title': title,
     };
     Map<String, dynamic> res;
     try {
@@ -874,10 +875,7 @@ class RemoteBootstrapClient {
     }
     final raw = res['session'] ?? res['value'] ?? res;
     final map = raw is Map<String, dynamic> ? raw : res;
-    return SessionSummary.fromJson({
-      ...map,
-      if (ephemeral) 'ephemeral': true,
-    });
+    return SessionSummary.fromJson(map);
   }
 
   Future<Map<String, dynamic>> sendVanillaPrompt(String sessionId, String text) async {

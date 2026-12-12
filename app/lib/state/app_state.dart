@@ -2823,6 +2823,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final Map<String, GbridgeClient> _ephemeralClientBySessionId = <String, GbridgeClient>{};
   final Map<String, GbridgeClient> _ephemeralBootstrapBySessionId = <String, GbridgeClient>{};
   final Map<String, String> _ephemeralDraftByHost = <String, String>{};
+  // Unlike sessionRenderGen this does not change just because a cold-start
+  // connection refreshes its transport before the first send.
+  int _temporaryLifetime = 0;
   Timer? _offlineHistorySaveTimer;
   Timer? _startupSnapshotSaveTimer;
   final Map<String, int> _sessionStreamRetryCount = {};
@@ -2871,28 +2874,65 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             lower.contains('grassbag-ephemeral'));
   }
 
+  void _noticeTemporarySendFailure(String message) {
+    if (!mounted || !state.isTemporaryChat) return;
+    // This inline notice contains no host exception, path, file name or prompt.
+    // Unlike showError it never enters the global error history.
+    state = state.copyWith(offlineUnsentNotice: message);
+  }
+
+  // A host restart is not an explicit exit. Preserve an interrupted send only
+  // in memory and never replay it automatically: the old host may have accepted it.
+  ({String draft, List<ComposerAttachment> attachments, bool interrupted}) _temporaryRecovery() {
+    final turn = state.turns.lastOrNull;
+    final interrupted = state.isStreaming && turn != null;
+    final message = interrupted ? turn.userMessage : null;
+    final prompt = message?.text.trim() ?? '';
+    final draft = _ephemeralDraftByHost[state.activeHostId] ?? '';
+    final merged = prompt.isEmpty || draft == prompt || draft.startsWith('$prompt\n\n')
+        ? draft
+        : draft.isEmpty ? prompt : '$prompt\n\n$draft';
+    final files = <ComposerAttachment>[...state.pendingAttachments];
+    for (final file in message?.attachments ?? const <Map<String, dynamic>>[]) {
+      final bytes = file['bytes'] ?? file['previewBytes'];
+      if (bytes is! Uint8List || bytes.isEmpty || files.any((a) => identical(a.bytes, bytes))) continue;
+      files.add(ComposerAttachment(
+        id: 'recovered-${message?.id}-${files.length}',
+        name: file['name']?.toString() ?? 'attachment',
+        mimeType: file['mimeType']?.toString() ?? 'application/octet-stream',
+        sizeBytes: bytes.length,
+        bytes: bytes,
+      ));
+    }
+    return (draft: merged, attachments: files, interrupted: interrupted);
+  }
+
+  static const _temporaryInterruptedNotice = '连接已重置，上一条发送状态不明。请确认草稿后再发送';
+
   /// Detaches a dead/expired temporary chat server session from local state while keeping
   /// `isTemporaryChat: true` so the next send transparently creates a fresh ephemeral session.
   void _resetExpiredEphemeralSessionLocally(
     String deadSessionId, {
     GbridgeClient? clientOverride,
     bool clearTurns = true,
+    bool recoverInterrupted = false,
   }) {
     _disarmStreamWatchdog();
-    _ephemeralSessionIds.remove(deadSessionId);
-    _ephemeralClientBySessionId.remove(deadSessionId);
-    _ephemeralBootstrapBySessionId.remove(deadSessionId);
-    final client = clientOverride ?? _liveClient;
-    if (client != null && !deadSessionId.startsWith('pending-session-')) {
-      try {
-        client.stream.unsubscribe('session:$deadSessionId');
-      } catch (_) {}
-    }
+    final recovery = recoverInterrupted ? _temporaryRecovery() : null;
+    final draft = recovery?.draft ?? _ephemeralDraftByHost[state.activeHostId];
+    _purgeEphemeralMemoryAndServer(
+      sessionId: deadSessionId,
+      clientOverride: clientOverride,
+    );
+    if (draft != null && draft.isNotEmpty) _ephemeralDraftByHost[state.activeHostId] = draft;
     if (clearTurns) {
       _turnReducer.replaceAll(const []);
     }
     state = state.copyWith(
       clearActiveSession: state.activeSessionId == deadSessionId,
+      pendingAttachments: recovery?.attachments,
+      offlineUnsentNotice: recovery?.interrupted == true ? _temporaryInterruptedNotice : null,
+      draftHydratedSignal: recovery == null ? null : state.draftHydratedSignal + 1,
       clearParentSession: true,
       clearTemporaryChatCwd: true,
       turns: clearTurns ? const [] : state.turns,
@@ -2925,9 +2965,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     GbridgeClient? bootstrapOverride,
   }) {
     if (sessionId.isEmpty || sessionId.startsWith('pending-session-')) return;
-    final client = clientOverride ?? _ephemeralClientBySessionId.remove(sessionId) ?? _liveClient;
-    final bootstrap =
-        bootstrapOverride ?? _ephemeralBootstrapBySessionId.remove(sessionId) ?? _bootstrapClient;
+    // Only use the original owner: the current connection may already be a
+    // different host. Clear both maps even when a caller supplies an override.
+    final owner = _ephemeralClientBySessionId.remove(sessionId);
+    final bootOwner = _ephemeralBootstrapBySessionId.remove(sessionId);
+    final client = owner ?? clientOverride;
+    final bootstrap = bootOwner ?? bootstrapOverride;
     if (client != null) {
       try {
         client.stream.unsubscribe('session:$sessionId');
@@ -5549,6 +5592,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         String hostId,
         String? sessionId,
         bool isTemporaryChat,
+        int temporaryLifetime,
         String text,
         String mode,
         List<Map<String, dynamic>>? references,
@@ -5588,6 +5632,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       hostId: state.activeHostId,
       sessionId: state.activeSessionId,
       isTemporaryChat: isTemp,
+      temporaryLifetime: _temporaryLifetime,
       text: trimmed,
       mode: mode,
       references: references,
@@ -5603,24 +5648,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     unawaited(() async {
       for (var i = 0; i < items.length; i++) {
         final item = items[i];
-        if (!mounted || _liveClient == null) {
-          _bootDeferredSends.insertAll(0, items.sublist(i));
-          break;
+        if (!mounted) return;
+        // Exit may happen while an earlier deferred prompt awaits the host.
+        // A detached batch must never resurrect a closed temporary chat.
+        if (item.isTemporaryChat &&
+            (!state.isTemporaryChat || item.hostId != state.activeHostId ||
+                item.temporaryLifetime != _temporaryLifetime)) {
+          continue;
         }
-        if (item.hostId != state.activeHostId) {
+        if (_liveClient == null || item.hostId != state.activeHostId) {
           _bootDeferredSends.add(item);
           continue;
         }
-        if (item.isTemporaryChat) {
-          if (!state.isTemporaryChat ||
-              (item.sessionId == null && state.activeSessionId != null)) {
-            startTemporaryChat(announce: false);
-          }
-        } else if (item.sessionId == null) {
+        if (!item.isTemporaryChat && item.sessionId == null) {
           if (state.isTemporaryChat || state.activeSessionId != null) {
             startNewChat();
           }
-        } else if (item.sessionId != state.activeSessionId) {
+        } else if (!item.isTemporaryChat && item.sessionId != state.activeSessionId) {
           selectSession(item.sessionId!);
         }
         _clearOutboxEntry(item.outboxId);
@@ -5632,6 +5676,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           explicitAttachments: item.attachments.isEmpty ? null : item.attachments,
         );
         if (!ok && mounted) {
+          if (item.isTemporaryChat &&
+              (!state.isTemporaryChat || item.hostId != state.activeHostId ||
+                  item.temporaryLifetime != _temporaryLifetime)) {
+            continue;
+          }
           if (item.attachments.isNotEmpty) {
             final curIds = state.pendingAttachments.map((a) => a.id).toSet();
             state = state.copyWith(
@@ -8864,6 +8913,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _stashPendingAttachmentsForScope(state.activeHostId, null);
       }
     }
+    _temporaryLifetime++;
     _ephemeralDraftByHost.remove(state.activeHostId);
     _turnReducer.replaceAll(const []);
     _userNavigatedSinceHostBind = true;
@@ -8916,7 +8966,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     _recomputeVisibleInteractions();
     if (announce) {
-      showToast('已进入临时聊天 · 对话记录与文件均不保存，关闭自动清理', tone: ToastTone.info);
+      showToast('已进入临时聊天 · 不进历史，关闭后清理临时文件', tone: ToastTone.info);
     }
   }
 
@@ -8933,7 +8983,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     startNewChat();
     if (!silent) {
       showToast(
-        hadActivity ? '已结束临时聊天并自动清理对话记录与临时文件' : '已退出临时聊天模式',
+        hadActivity ? '已结束临时聊天，正在清理临时文件' : '已退出临时聊天模式',
         tone: ToastTone.info,
       );
     }
@@ -9512,6 +9562,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // so optimistic -> server turn reconciliation & post-turn bundle sync NEVER unmount/remount
       // `TurnView` / `_AssistantBody`, wipe user text selection, or replay the typewriter!
       final prevTurns = _turnReducer.turns;
+      // Temporary hosts can legitimately expose no persisted page, even
+      // immediately after delivering the complete turn over the live stream.
+      // An empty history snapshot is NOT a deletion event for this private UI.
+      if (state.isTemporaryChat && page.turns.isEmpty && prevTurns.isNotEmpty && !prevTurns.last.isStreaming) {
+        if (state.loadingSession) state = state.copyWith(loadingSession: false);
+        return;
+      }
       final prevByTurnId = <String, NormalizedTurn>{
         for (final pt in prevTurns) pt.turnId: pt,
       };
@@ -17514,6 +17571,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         sid,
         text: trimmed,
         mode: mode,
+        ephemeral: isEphemeralQueue,
         clientRequestId: tempId,
         attachments: uploadedRefs.isEmpty ? null : uploadedRefs,
         references: references != null && references.isNotEmpty ? references : null,
@@ -17521,6 +17579,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _inFlightEnqueueIds.remove(tempId);
       final deferredOp = _deferredInFlightQueueOps.remove(tempId);
       if (!_isStillLive(client)) return true;
+      if (isEphemeralQueue && (!state.isTemporaryChat || state.activeSessionId != sid)) {
+        return false;
+      }
 
       final serverQueue = _parseQueueWireList(resp['queue']);
       final res = resp['result'];
@@ -17547,7 +17608,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             'action': deferredOp.action,
             if (deferredOp.action == 'edit' && deferredOp.text != null) 'text': deferredOp.text,
           };
-          final replayResp = await client.updateQueue(sid, replayBody);
+          final replayResp = await client.updateQueue(sid, replayBody, ephemeral: isEphemeralQueue);
           if (_isStillLive(client) && state.activeSessionId == sid) {
             final replayQueue = _parseQueueWireList(replayResp['queue']);
             if (replayQueue != null) {
@@ -17640,7 +17701,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           ...prevStashed,
         ]);
       }
-      if (!silent) showError('加入待发队列失败', error: e);
+      if (!silent) {
+        if (isEphemeralQueue) {
+          if (state.activeSessionId == sid) showToast('临时消息未加入待发队列', tone: ToastTone.error);
+        } else {
+          showError('加入待发队列失败', error: e);
+        }
+      }
       return false;
     }
   }
@@ -17973,7 +18040,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     if (sid != null && !sid.startsWith('pending-session-') && client != null && isServerKnown) {
       try {
-        final resp = await client.updateQueue(sid, {'itemId': id, 'action': 'edit', 'text': wireText});
+        final resp = await client.updateQueue(
+          sid, {'itemId': id, 'action': 'edit', 'text': wireText},
+          ephemeral: isEphemeralSessionId(sid),
+        );
         if (!_isStillLive(client)) return true;
         final serverQueue = _parseQueueWireList(resp['queue']);
         if (serverQueue != null && state.activeSessionId == sid) {
@@ -18368,6 +18438,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool updateSendStage = true,
     bool rethrowEphemeralExpired = false,
   }) async {
+    final isPrivateUpload = isEphemeralSessionId(sessionId);
     const inlineImageMimes = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'};
     final validAttached = attached.where((a) => a.bytes != null && a.bytes!.isNotEmpty).toList(growable: false);
     if (validAttached.isEmpty) return const <Map<String, dynamic>>[];
@@ -18410,6 +18481,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final resBytes = await client.uploadBinary(
             rawBytes,
             filename: a.name,
+            ephemeral: isPrivateUpload,
             sessionId: sessionId,
             contentType: normMime.isNotEmpty ? normMime : 'application/octet-stream',
           );
@@ -18458,7 +18530,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             uploadTotalCount: 0,
           );
         }
-        showError('上传附件 ${failedName ?? ''} 失败，已保留待发附件', error: failedErr);
+        if (isPrivateUpload) {
+          if (state.activeSessionId == sessionId) {
+            _noticeTemporarySendFailure('临时附件上传失败，已保留待发附件，请重试');
+          }
+        } else {
+          showError('上传附件 ${failedName ?? ''} 失败，已保留待发附件', error: failedErr);
+        }
       }
       return null;
     }
@@ -18498,6 +18576,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       return true;
     }
+    final temporary = state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId);
+    final tempGeneration = temporary ? state.sessionRenderGen : null;
+    if (temporary &&
+        !const {'/temp', '/temp off', '/exit', '/new', '/temp on', '/incognito', '/ephemeral',
+          '/fork', '/export', '/status'}.contains(trimmed)) {
+      final chat = state.liveCapabilities?.domains['chat'];
+      if ((_liveClient?.isVanillaDirect ?? false) ||
+          (_liveClient == null && _bootstrapClient != null) ||
+          (chat != null && (!chat.ok || !chat.hasFeature('ephemeral')))) {
+        _noticeTemporarySendFailure(GbridgeException.ephemeralUnsupported.message);
+        return false;
+      }
+      if (trimmed.toLowerCase().startsWith('/miniapp:') ||
+          RegExp(r'^/(memory|init)(?:\s|$)', caseSensitive: false).hasMatch(trimmed)) {
+        showToast('临时聊天不支持会写入外部存储的指令', tone: ToastTone.info);
+        return false;
+      }
+    }
     if (trimmed == '/compact' || trimmed.startsWith('/compact ')) {
       final focus = trimmed.length > 8 ? trimmed.substring(8).trim() : null;
       await compactContext(focus: focus);
@@ -18534,7 +18630,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       await setPlanMode(false);
       return true;
     }
-      if (trimmed == '/fork') {
+    if (trimmed == '/fork') {
       if (state.isTemporaryChat) {
         showToast('临时聊天为无痕模式，不支持分叉保存', tone: ToastTone.info);
         return true;
@@ -18646,7 +18742,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (looksLikeSlashCommand && !trimmed.contains('\n') && slashClient != null) {
       final slashGen = _hostConnectGen;
       final slashSessionKey = _attachmentsScopeKey(state.activeHostId, state.activeSessionId);
-      final slashLockKey = '$slashGen::$slashSessionKey';
+      final slashLockKey = '$slashGen::$slashSessionKey::$tempGeneration';
+      bool sameSlashScope() => _isStillLive(slashClient, gen: slashGen) &&
+          (!temporary || (state.isTemporaryChat && state.sessionRenderGen == tempGeneration));
       if (!_inFlightSendKeys.add(slashLockKey)) {
         return false;
       }
@@ -18689,13 +18787,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               reasoningEffort: effEffortId.isEmpty ? null : effEffortId,
               ephemeral: isTempSlashCreate,
             );
-            if (!_isStillLive(slashClient, gen: slashGen)) return false;
             sid = created.id;
-            if (isTempSlashCreate) {
-              if (!state.isTemporaryChat) {
+            if (!sameSlashScope() || (isTempSlashCreate && state.activeSessionId != null)) {
+              if (isTempSlashCreate) {
                 _destroyEphemeralSessionOnServer(sid, clientOverride: slashClient);
-                return false;
               }
+              return false;
+            }
+            if (isTempSlashCreate) {
               _ephemeralSessionIds.add(sid);
               _ephemeralClientBySessionId[sid] = slashClient;
               state = state.copyWith(
@@ -18723,7 +18822,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
             slashClient.stream.subscribe('session:$sid');
           } catch (e) {
-            if (_isStillLive(slashClient, gen: slashGen)) showError('执行斜杠指令 $trimmed 失败', error: e);
+            if (sameSlashScope()) {
+              if (temporary) {
+                showToast(e is GbridgeException && e.code == 'gbridge/ephemeral_unsupported'
+                    ? GbridgeException.ephemeralUnsupported.message
+                    : '临时聊天创建失败，指令未发送', tone: ToastTone.error);
+              } else {
+                showError('执行斜杠指令 $trimmed 失败', error: e);
+              }
+            }
             return false;
           }
         }
@@ -18742,7 +18849,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 slashAttached,
                 gen: slashGen,
               );
-              if (!_isStillLive(slashClient, gen: slashGen)) return false;
+              if (!sameSlashScope()) return false;
               if (preparedSlashAtts == null) {
                 state = state.copyWith(
                   sendStage: SendStage.idle,
@@ -18755,11 +18862,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             final resp = await slashClient.executeSlashCommand(
               sid,
               command: trimmed,
+              ephemeral: temporary,
               args: (preparedSlashAtts != null && preparedSlashAtts.isNotEmpty)
                   ? {'submittedAttachments': preparedSlashAtts}
                   : null,
             );
-            if (!_isStillLive(slashClient, gen: slashGen)) return true;
+            if (!sameSlashScope()) return true;
             final res = resp['result'];
             final msg = (resp['text'] ??
                     (res is Map
@@ -18776,7 +18884,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                   uploadTotalCount: 0,
                 );
               }
-              showError('斜杠指令 $trimmed 未执行', error: msg.isNotEmpty ? msg : '主机返回错误');
+              if (temporary) {
+                showToast('临时聊天指令未执行', tone: ToastTone.warn);
+              } else {
+                showError('斜杠指令 $trimmed 未执行', error: msg.isNotEmpty ? msg : '主机返回错误');
+              }
               return false;
             }
             if (slashAttached.isNotEmpty && !hasExplicitAttachments) {
@@ -18800,7 +18912,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
             return true;
           } catch (e) {
-            if (!_isStillLive(slashClient, gen: slashGen)) return false;
+            if (!sameSlashScope()) return false;
             if (state.isTemporaryChat &&
                 sid.isNotEmpty &&
                 state.activeSessionId == sid &&
@@ -18813,7 +18925,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 uploadTotalCount: 0,
               );
             }
-            showError('执行斜杠指令 $trimmed 失败', error: e);
+            if (temporary) {
+              showToast('临时聊天指令执行失败', tone: ToastTone.warn);
+            } else {
+              showError('执行斜杠指令 $trimmed 失败', error: e);
+            }
             return false;
           }
         }
@@ -18853,7 +18969,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final sendGen = _hostConnectGen;
     final sendSessionKey = _attachmentsScopeKey(state.activeHostId, state.activeSessionId);
-    final sendLockKey = '$sendGen::$sendSessionKey';
+    final sendLockKey = '$sendGen::$sendSessionKey::$tempGeneration';
     final sendClient = _liveClient;
     final sendBootstrap = _bootstrapClient;
     if (!_inFlightSendKeys.add(sendLockKey)) {
@@ -18947,7 +19063,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final isEphemeralSend = state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId);
       final turnZeroParentSid = (!isEphemeralSend && isBrandNewSession) ? _pendingTurnZeroBranchParentId : null;
       _pendingTurnZeroBranchParentId = null;
-      var sessionId = state.activeSessionId ?? 'pending-session-$nowMs';
+      var sessionId = state.activeSessionId ??
+          (isEphemeralSend ? 'pending-session-$nowMs-$sendRunId' : 'pending-session-$nowMs');
       if (isEphemeralSend) {
         _ephemeralSessionIds.add(sessionId);
       }
@@ -19130,7 +19247,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
             if (isEphemeralSend) {
               _ephemeralSessionIds.remove(prevTempId);
-              if (!stillOnTemp || !state.isTemporaryChat) {
+              if (!stillOnTemp || !state.isTemporaryChat || state.sessionRenderGen != tempGeneration) {
                 // User already closed Temporary Chat while `POST /sessions` was in-flight:
                 // immediately shred the newly created server session so zero trace remains!
                 _pendingSessionCreateCompleters.remove(prevTempId);
@@ -19152,7 +19269,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
             // Migrate any draft typed during session creation from temp ID -> real UUID!
             final tempDraft = getComposerDraftForScope(state.activeHostId, prevTempId);
-            if (tempDraft.isNotEmpty && sessionId != prevTempId) {
+            if (!isEphemeralSend && tempDraft.isNotEmpty && sessionId != prevTempId) {
               setComposerDraftForScope(state.activeHostId, sessionId, tempDraft);
               setComposerDraftForScope(state.activeHostId, prevTempId, '');
             }
@@ -19256,7 +19373,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             if (initialPlanMode) {
               postCreateTasks.add(
                 sendClient
-                    .executeSlashCommand(sessionId, command: '/plan on')
+                    .executeSlashCommand(sessionId, command: '/plan on', ephemeral: isEphemeralSend)
                     .catchError((_) => <String, dynamic>{}),
               );
             }
@@ -19309,7 +19426,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               uploadTotalCount: stillOnTempErr ? 0 : state.uploadTotalCount,
               streamTick: stillOnTempErr ? state.streamTick + 1 : state.streamTick,
             );
-            showError('创建 DSH 会话失败', error: e);
+            if (isEphemeralSend) {
+              if (stillOnTempErr) {
+                _noticeTemporarySendFailure(
+                  e is GbridgeException && e.code == 'gbridge/ephemeral_unsupported'
+                      ? GbridgeException.ephemeralUnsupported.message
+                      : '临时会话创建失败，未发送。请重新发送',
+                );
+              }
+            } else {
+              showError('创建 DSH 会话失败', error: e);
+            }
             return false;
           }
         } else if (sendBootstrap != null) {
@@ -19329,7 +19456,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             final stillOnTemp = state.activeSessionId == prevTempId;
             if (isEphemeralSend) {
               _ephemeralSessionIds.remove(prevTempId);
-              if (!stillOnTemp || !state.isTemporaryChat) {
+              if (!stillOnTemp || !state.isTemporaryChat || state.sessionRenderGen != tempGeneration) {
                 if (created.id.isNotEmpty) {
                   _destroyEphemeralSessionOnServer(created.id, bootstrapOverride: sendBootstrap);
                 }
@@ -19394,13 +19521,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             sessionId,
             attached,
             gen: sendGen,
-            rethrowEphemeralExpired:
-                allowEphemeralRecovery && isEphemeralSend && !isBrandNewSession,
+            rethrowEphemeralExpired: allowEphemeralRecovery && isEphemeralSend,
           );
         } catch (e) {
           if (allowEphemeralRecovery &&
               isEphemeralSend &&
-              !isBrandNewSession &&
+              !_cancelledSendRunIds.contains(sendRunId) &&
               _isStillLive(sendClient, gen: sendGen) &&
               state.isTemporaryChat &&
               state.activeSessionId == sessionId &&
@@ -19413,7 +19539,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             _cancelledSendRunIds.remove(sendRunId);
             _inFlightSendKeys.remove(sendLockKey);
             lockReleased = true;
-            showToast('临时会话已过期，已自动新建并续发', tone: ToastTone.info);
+            showToast('临时会话已失效，正在重新建立隔离会话', tone: ToastTone.info);
             return sendPrompt(
               text,
               mode: mode == 'interrupt' ? 'auto' : mode,
@@ -19570,8 +19696,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               status: 'sending',
             );
           }
+          if (isEphemeralSend &&
+              (!_isStillLive(sendClient, gen: sendGen) || !state.isTemporaryChat ||
+                  state.activeSessionId != sessionId || state.sessionRenderGen != tempGeneration ||
+                  _cancelledSendRunIds.contains(sendRunId))) {
+            return false;
+          }
           final sendResp = await sendClient.sendMessage(
             sessionId,
+            ephemeral: isEphemeralSend,
             text: trimmed,
             mode: mode,
             attachments: uploadedRefs.isEmpty ? null : uploadedRefs,
@@ -19601,7 +19734,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         } catch (e) {
           if (allowEphemeralRecovery &&
               isEphemeralSend &&
-              !isBrandNewSession &&
+              !_cancelledSendRunIds.contains(sendRunId) &&
               _isStillLive(sendClient, gen: sendGen) &&
               state.isTemporaryChat &&
               state.activeSessionId == sessionId &&
@@ -19614,7 +19747,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             _cancelledSendRunIds.remove(sendRunId);
             _inFlightSendKeys.remove(sendLockKey);
             lockReleased = true;
-            showToast('临时会话已过期，已自动新建并续发', tone: ToastTone.info);
+            showToast('临时会话已失效，正在重新建立隔离会话', tone: ToastTone.info);
             return sendPrompt(
               text,
               mode: mode == 'interrupt' ? 'auto' : mode,
@@ -19699,7 +19832,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               ],
             );
           }
-          showError('发送消息失败（已保留草稿）', error: e);
+          if (isEphemeralSend) {
+            if (onTarget) {
+              if (_isRecoverableEphemeralSessionError(e)) {
+                _resetExpiredEphemeralSessionLocally(sessionId, clientOverride: sendClient);
+              }
+              _noticeTemporarySendFailure('临时消息发送失败，请确认草稿后重试');
+            }
+          } else {
+            showError('发送消息失败（已保留草稿）', error: e);
+          }
           return false;
         }
       } else if (sendBootstrap != null) {
@@ -21204,7 +21346,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final ver = ManagedHost.sanitizeDshVersion(started['dshVersion']?.toString()) ??
             cleanDiscoveredDshVer ??
             '检测中';
-        final bridgeVer = started['bridgeVersion']?.toString().trim() ?? '0.2.2';
+        final bridgeVer = started['bridgeVersion']?.toString().trim() ?? '0.2.3';
         final coreTitle = coreKind == 'cli' ? '本机 DSH 命令行核心' : '本机 DSH Desktop 核心';
         final prevLocal = state.localHost;
         final resolvedContainerEnv =
@@ -21553,6 +21695,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final isSameHostReconnect = state.activeHostId == hostId;
     final prevActiveSessionId = state.activeSessionId;
     final outgoingWasTemp = state.isTemporaryChat || isEphemeralSessionId(prevActiveSessionId);
+    final recovery = isSameHostReconnect && outgoingWasTemp ? _temporaryRecovery() : null;
     if ((!isSameHostReconnect && (outgoingWasTemp || _ephemeralSessionIds.isNotEmpty)) ||
         (isSameHostReconnect && outgoingWasTemp && prevActiveSessionId != null)) {
       _purgeAllEphemeralSessions(
@@ -21561,6 +21704,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         hostId: state.activeHostId,
       );
     }
+    if (recovery != null && recovery.draft.isNotEmpty) _ephemeralDraftByHost[hostId] = recovery.draft;
     // Save outgoing host's session/workspace/filter context & attachments BEFORE wiping state,
     // including same-host reconnects (e.g. token refresh / config tweak) when origin stayed intact!
     if (!outgoingWasTemp &&
@@ -21577,7 +21721,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _lastAutoSyncedDefaultKey = null;
     _hostProbeGen[hostId] = (_hostProbeGen[hostId] ?? 0) + 1;
     _streamRunId++;
-    _userNavigatedSinceHostBind = false;
+    _userNavigatedSinceHostBind = recovery != null;
     // CRITICAL: Synchronously detach old client, cancel subscriptions & clear ALL timers/caches
     // BEFORE committing `activeHostId = hostId`, preventing any in-flight event cross-talk!
     _detachLiveClientsSync();
@@ -21620,7 +21764,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       clearActiveSession: true,
       clearParentSession: true,
       isTemporaryChat: isSameHostReconnect ? state.isTemporaryChat : false,
-      clearTemporaryChatCwd: !isSameHostReconnect,
+      clearTemporaryChatCwd: true,
       sessionBranches: _readSessionBranchesForHost(hostId),
       sessionAllowedCommandPrefixes: const {},
       sidebarWorkspaceFilter: restoredFilter,
@@ -21628,7 +21772,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       clearPendingApproval: true,
       clearActiveQuestion: true,
       clearActiveCordisRequest: true,
-      clearOfflineUnsentNotice: true,
+      clearOfflineUnsentNotice: recovery?.interrupted != true,
+      offlineUnsentNotice: recovery?.interrupted == true ? _temporaryInterruptedNotice : null,
       pendingInteractions: const [],
       clearLiveCapabilities: true,
       accountSnapshot: (snap != null && snap.accountSignedIn)
@@ -21684,7 +21829,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       collapsedTurnProcessIds: const {},
       expandedStepIds: const {},
       pendingAttachments: outgoingWasTemp
-          ? const []
+          ? recovery?.attachments ?? const []
           : _restorePendingAttachmentsForScope(
               hostId,
               (isSameHostReconnect && preserveActiveDrafts) ? prevActiveSessionId : null,
@@ -22742,6 +22887,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final isSameHostReconnect = state.activeHostId == hostId;
     final prevActiveSessionId = state.activeSessionId;
     final outgoingWasTemp = state.isTemporaryChat || isEphemeralSessionId(prevActiveSessionId);
+    final recovery = isSameHostReconnect && outgoingWasTemp ? _temporaryRecovery() : null;
     if ((!isSameHostReconnect && (outgoingWasTemp || _ephemeralSessionIds.isNotEmpty)) ||
         (isSameHostReconnect && outgoingWasTemp && prevActiveSessionId != null)) {
       _purgeAllEphemeralSessions(
@@ -22750,6 +22896,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         hostId: state.activeHostId,
       );
     }
+    if (recovery != null && recovery.draft.isNotEmpty) _ephemeralDraftByHost[hostId] = recovery.draft;
     if (!outgoingWasTemp &&
         (!isSameHostReconnect || state.pendingAttachments.isNotEmpty || prevActiveSessionId != null)) {
       _stashPendingAttachmentsForScope(state.activeHostId, prevActiveSessionId);
@@ -22761,7 +22908,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _lastAutoSyncedDefaultKey = null;
     _hostProbeGen[hostId] = (_hostProbeGen[hostId] ?? 0) + 1;
     _streamRunId++;
-    _userNavigatedSinceHostBind = false;
+    _userNavigatedSinceHostBind = recovery != null;
     _detachLiveClientsSync();
 
     final mappedSessions = _mapSessionSummaries(preloadedSessions);
@@ -22770,7 +22917,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       clearActiveSession: true,
       clearParentSession: true,
       isTemporaryChat: isSameHostReconnect ? state.isTemporaryChat : false,
-      clearTemporaryChatCwd: !isSameHostReconnect,
+      clearTemporaryChatCwd: true,
       sessionBranches: _readSessionBranchesForHost(hostId),
       sessionAllowedCommandPrefixes:
           isSameHostReconnect ? state.sessionAllowedCommandPrefixes : const {},
@@ -22778,7 +22925,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       clearPendingApproval: true,
       clearActiveQuestion: true,
       clearActiveCordisRequest: true,
-      clearOfflineUnsentNotice: true,
+      clearOfflineUnsentNotice: recovery?.interrupted != true,
+      offlineUnsentNotice: recovery?.interrupted == true ? _temporaryInterruptedNotice : null,
       pendingInteractions: const [],
       clearAccountSnapshot: true,
       clearUpdateCheck: true,
@@ -22826,7 +22974,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       collapsedTurnProcessIds: const {},
       expandedStepIds: const {},
       pendingAttachments: outgoingWasTemp
-          ? const []
+          ? recovery?.attachments ?? const []
           : _restorePendingAttachmentsForScope(
               hostId,
               isSameHostReconnect ? prevActiveSessionId : null,
@@ -23536,6 +23684,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _resetExpiredEphemeralSessionLocally(
           state.activeSessionId!,
           clientOverride: client,
+          recoverInterrupted: true,
+          clearTurns: state.isStreaming,
         );
       }
       _interactionMutationSeq++;
@@ -24072,6 +24222,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (attempt == 0) deferredActiveWorkbenchSid = state.activeSessionId;
         }
       } else if (restoreLastSession &&
+          !state.isTemporaryChat &&
           !_launchSplashCompleted &&
           !_userNavigatedSinceHostBind &&
           attempt == 0 &&

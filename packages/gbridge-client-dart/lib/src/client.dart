@@ -296,9 +296,20 @@ class GbridgeClient {
       },
     );
     final raw = json['session'];
-    return SessionSummary.fromJson(
+    final session = SessionSummary.fromJson(
       raw is Map<String, dynamic> ? raw : json,
     );
+    // Some older bridges silently ignored ephemeral:true and returned a normal
+    // session. Never upload, send to or delete an unacknowledged session.
+    if (ephemeral &&
+        (!session.ephemeral ||
+            session.workspaceId != null ||
+            !RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(session.id) ||
+            session.id.startsWith('pending-session-') ||
+            !RegExp(r'[/\\]ephem-[A-Za-z0-9_-]+$').hasMatch(session.cwd ?? ''))) {
+      throw GbridgeException.ephemeralUnsupported;
+    }
+    return session;
   }
 
   Future<List<Map<String, dynamic>>> searchSessions(String query, {int? limit}) async {
@@ -403,8 +414,10 @@ class GbridgeClient {
     List<Map<String, dynamic>>? references,
     String? clientRequestId,
     bool? clearQueue,
+    bool ephemeral = false,
   }) {
     final v = _vanilla;
+    if (ephemeral && v != null) throw GbridgeException.ephemeralUnsupported;
     if (v != null) {
       return v.sendMessage(
         sessionId,
@@ -419,6 +432,7 @@ class GbridgeClient {
     return _transport.requestJson(
       'POST',
       '$prefix/sessions/${Uri.encodeComponent(sessionId)}/messages',
+      query: ephemeral ? const {'ephemeral': 'true'} : null,
       body: {
         'text': text,
         'mode': mode,
@@ -440,12 +454,18 @@ class GbridgeClient {
     );
   }
 
-  Future<Map<String, dynamic>> updateQueue(String sessionId, Map<String, dynamic> body) {
+  Future<Map<String, dynamic>> updateQueue(
+    String sessionId,
+    Map<String, dynamic> body, {
+    bool ephemeral = false,
+  }) {
     final v = _vanilla;
+    if (ephemeral && v != null) throw GbridgeException.ephemeralUnsupported;
     if (v != null) return v.updateQueue(sessionId, body);
     return _transport.requestJson(
       'PATCH',
       '$prefix/sessions/${Uri.encodeComponent(sessionId)}/queue',
+      query: ephemeral ? const {'ephemeral': 'true'} : null,
       body: body,
     );
   }
@@ -650,12 +670,15 @@ class GbridgeClient {
     String sessionId, {
     required String command,
     Map<String, dynamic>? args,
+    bool ephemeral = false,
   }) {
     final v = _vanilla;
+    if (ephemeral && v != null) throw GbridgeException.ephemeralUnsupported;
     if (v != null) return v.executeSlashCommand(sessionId, command: command, args: args);
     return _transport.requestJson(
       'POST',
       '$prefix/sessions/${Uri.encodeComponent(sessionId)}/commands',
+      query: ephemeral ? const {'ephemeral': 'true'} : null,
       body: {
         'command': command,
         if (args != null) ...args,
@@ -1436,8 +1459,10 @@ class GbridgeClient {
     required String filename,
     String? sessionId,
     String contentType = 'application/octet-stream',
+    bool ephemeral = false,
   }) {
     final v = _vanilla;
+    if (ephemeral && v != null) throw GbridgeException.ephemeralUnsupported;
     if (v != null) {
       return v.uploadBinary(
         bytes,
@@ -1451,6 +1476,7 @@ class GbridgeClient {
       '$prefix/uploads',
       query: {
         'filename': filename,
+        if (ephemeral) 'ephemeral': 'true',
         if (sessionId != null) 'sessionId': sessionId,
       },
       bodyBytes: bytes,

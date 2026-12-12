@@ -88,6 +88,13 @@ class GbridgeException implements Exception {
   final String message;
   final Object? details;
 
+  /// Raw DSH/legacy bridges cannot guarantee an isolated scratch session.
+  static const ephemeralUnsupported = GbridgeException(
+    status: 409,
+    code: 'gbridge/ephemeral_unsupported',
+    message: '当前主机未确认临时隔离，消息和附件未发送。请更新并启用 GrassBag 连接助手。',
+  );
+
   bool get isAuthError => status == 401 || status == 403;
   bool get isNotFound => status == 404;
   bool get isUnsupported => status == 501 || code == 'gbridge/endpoint_unsupported';

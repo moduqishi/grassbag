@@ -216,6 +216,90 @@ void main() {
       );
     }
 
+    for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+      testWidgets('Finished turn stays above a reopened IME after final layout growth (${platform.name})', (tester) async {
+        debugDefaultTargetPlatformOverride = platform;
+        try {
+          final env = await pumpMobileChatShell(tester);
+          final turns = buildTurns(5);
+          env.ctrl.state = env.ctrl.state.copyWith(
+            activeSessionId: 'sess-late-layout',
+            turns: turns,
+            sessionJumpSignal: env.ctrl.state.sessionJumpSignal + 1,
+          );
+          await tester.pumpAndSettle();
+          await tester.pump(const Duration(seconds: 2));
+          final pos = findChatScrollPosition(tester);
+          final input = find.byType(EditableText).first;
+          await tester.tap(input);
+          await tester.pump();
+          await animateKeyboard(tester, env.kb, [40, 150, 240, 320]);
+          await animateKeyboard(tester, env.kb, [180, 40, 0]);
+          // An attachment or markdown expansion finishing after the stream
+          // settle timer must not leave the final lines under the composer.
+          env.ctrl.state = env.ctrl.state.copyWith(
+            turns: buildTurns(5, lastExtra: '\nA\nB\nC\nD\nE\nF\n末行标记'),
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(input);
+          await tester.pump();
+          await animateKeyboard(tester, env.kb, [40, 120, 220, 320]);
+          final lastLine = find.textContaining('末行标记').last;
+          expect(tester.getRect(lastLine).bottom,
+              lessThan(tester.getRect(input).top - 8));
+          expect(pos.extentAfter, lessThan(2.0));
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
+      });
+    }
+
+    testWidgets('Return to the beginning resolves the promoted turn id and cancels follow', (tester) async {
+      final env = await pumpMobileChatShell(tester);
+      final prompt = buildTurns(5, lastStreaming: true, lastExtra: '\n${'回复段落\n' * 52}');
+      env.ctrl.state = env.ctrl.state.copyWith(
+        activeSessionId: 'sess-turn-promotion',
+        turns: prompt,
+        isStreaming: true,
+        sessionJumpSignal: env.ctrl.state.sessionJumpSignal + 1,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      final done = NormalizedTurn(
+        assistantText: prompt.last.assistantText,
+        userMessage: prompt.last.userMessage,
+        stableKey: prompt.last.stableKey,
+        turnId: 'server-promoted',
+        status: 'completed',
+      );
+      env.ctrl.state = env.ctrl.state.copyWith(
+        turns: [...prompt.take(4), done],
+        isStreaming: false,
+        streamTick: env.ctrl.state.streamTick + 1,
+      );
+      for (var i = 0; i < 45; i++) {
+        await tester.pump(const Duration(milliseconds: 33));
+      }
+      await tester.pumpAndSettle();
+      final pos = findChatScrollPosition(tester);
+      final atBottom = pos.pixels;
+      final action = find.byKey(const ValueKey('reply-scroll-turn-top-server-promoted'));
+      expect(action, findsOneWidget);
+      await tester.tap(action);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 96));
+      // A preceding turn finishes laying out during the jump. A fixed target
+      // calculated only at tap time will end below the requested turn.
+      env.ctrl.state = env.ctrl.state.copyWith(
+        turns: [...buildTurns(4, lastExtra: '\n${'前一条消息补全\n' * 9}'), done],
+        streamTick: env.ctrl.state.streamTick + 1,
+      );
+      await tester.pumpAndSettle();
+      expect(atBottom - pos.pixels, greaterThan(280.0));
+      final y = tester.getRect(find.textContaining('用户问题 4').last).top;
+      expect(y, inInclusiveRange(120, 210));
+    });
+
     testWidgets(
       'Instant OEM single-frame keyboard snap (0 -> 320 -> 0) smoothly lifts messages with zero overlap',
       (tester) async {

@@ -323,7 +323,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             _activeTypingCount > 0 ||
             (mounted && ref.read(appProvider).isStreaming));
     _scrollCtrl.stickToBottom = active;
-    _scrollCtrl.allowImeAnchor = !_userScrolledAway && !_userDraggingList;
+    _scrollCtrl.allowImeAnchor = !_userScrolledAway && !_userDraggingList && !_selectionAutoScrolling;
     if (!active) {
       _stopStreamChase();
     }
@@ -605,7 +605,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     bool settle = false,
     int durationMs = 220,
   }) {
+    final gen = _programmaticScrollGen;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || gen != _programmaticScrollGen || _userScrolledAway || _userDraggingList) return;
       _performScrollToBottom(animated: animated, durationMs: durationMs);
     });
   }
@@ -934,13 +936,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     if (stageRo is RenderBox && stageRo.hasSize && stageRo.attached) {
       stageTopGlobal = stageRo.localToGlobal(Offset.zero).dy;
     }
-    final topPad = MediaQuery.viewPaddingOf(context).top;
-    final bannerH = _topBannerStackHeight.value;
-    final clearance = topPad + 88.0 + (bannerH > 0.5 ? bannerH + 14.0 : 0.0);
-    return stageTopGlobal + clearance;
+    // Match the list's actual safe area, responsive header and live banners.
+    return stageTopGlobal + _lastListTopPad + 8.0;
   }
 
-  void _scrollMountedTurnContext(BuildContext turnCtx, {double? relativeTurnOffset}) {
+  void _scrollMountedTurnContext(
+    BuildContext turnCtx, {
+    double? relativeTurnOffset,
+    bool correcting = false,
+  }) {
     final screenH = MediaQuery.sizeOf(context).height;
     final readableTopY = _computeReadableTurnTopGlobalY();
     if (_scrollCtrl.hasClients && _scrollCtrl.positions.length == 1) {
@@ -962,15 +966,41 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               (pos.pixels + (boxTopGlobal - readableTopY)).clamp(pos.minScrollExtent, pos.maxScrollExtent);
         }
         if ((targetPixels - pos.pixels).abs() > 2.0) {
-          if (GrassBagMotion.reduceMotion(context)) {
+          final gen = _programmaticScrollGen;
+          final sessionGen = ref.read(appProvider).sessionRenderGen;
+          void finish() {
+            if (!mounted || gen != _programmaticScrollGen) return;
+            _isProgrammaticScroll = false;
+            _refreshScrollToBottomVisibility();
+            if (correcting) return;
+            // The sliver may have moved while a previous turn, banner or
+            // attachment completed layout. Re-measure once after the animation.
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || !turnCtx.mounted || gen != _programmaticScrollGen ||
+                  _userDraggingList || !_userScrolledAway || _selectionAutoScrolling ||
+                  ref.read(appProvider).sessionRenderGen != sessionGen) {
+                return;
+              }
+              _scrollMountedTurnContext(
+                turnCtx,
+                relativeTurnOffset: relativeTurnOffset,
+                correcting: true,
+              );
+            });
+            WidgetsBinding.instance.ensureVisualUpdate();
+          }
+
+          _isProgrammaticScroll = true;
+          if (correcting || GrassBagMotion.reduceMotion(context)) {
             _scrollCtrl.jumpTo(targetPixels);
+            finish();
           } else {
             unawaited(
               _scrollCtrl.animateTo(
                 targetPixels,
                 duration: GrassBagMotion.duration(context, const Duration(milliseconds: 240)),
                 curve: Curves.easeOutCubic,
-              ),
+              ).whenComplete(finish),
             );
           }
         }
@@ -998,8 +1028,15 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     bool highlight = true,
   }) {
     final turns = ref.read(appProvider).turns;
-    final idx = turns.indexWhere((t) => t.turnId == turnId);
+    final idx = turns.indexWhere((t) => t.turnId == turnId || t.stableKey == turnId);
     if (idx < 0) return;
+    // A turn can be promoted from a client ID while its sliver remains
+    // mounted. Resolve the current ID, and retire any previous scroll chase.
+    turnId = turns[idx].turnId;
+    final gen = ++_programmaticScrollGen;
+    _isProgrammaticScroll = false;
+    _scrollCtrl.clearPendingImeAnchor();
+    _scrollCtrl.cancelMomentumAndHold();
     _visibleTurnIndexNotifier.value = idx;
     if (_inChatSearchOpen && _inChatSearchQuery.trim().isNotEmpty) {
       _revealMatchedStepIfNeeded(turns[idx], _inChatSearchQuery);
@@ -1032,7 +1069,6 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final pos = _scrollCtrl.position;
     final ratio = turns.length <= 1 ? 1.0 : (idx / (turns.length - 1)).clamp(0.0, 1.0);
     final initialEst = pos.minScrollExtent + (pos.maxScrollExtent - pos.minScrollExtent) * ratio;
-    final gen = ++_programmaticScrollGen;
 
     void converge(int remainingPasses, double targetOffset, {required bool animateFirst}) {
       if (!mounted ||
@@ -1546,6 +1582,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         _upwardScrollAccum = 0.0;
       }
       if (notification.dragDetails != null) {
+        ++_programmaticScrollGen;
+        _isProgrammaticScroll = false;
         _userDraggingList = true;
         _scrollCtrl.clearPendingImeAnchor();
         _syncStickToBottomLock();
@@ -2820,6 +2858,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                 }
               },
               onUserUpwardWheel: () {
+                ++_programmaticScrollGen;
+                _isProgrammaticScroll = false;
                 if (!_userScrolledAway) {
                   _userScrolledAway = true;
                   _scrollCtrl.clearPendingImeAnchor();
@@ -3611,7 +3651,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                       const SizedBox(width: 7),
                                       Expanded(
                                         child: Text(
-                                          '临时聊天 · 不保存对话记录与任何文件',
+                                          '临时聊天 · 不进历史，关闭清理',
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
@@ -5408,6 +5448,21 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
         _imeAnchorLatched = false;
       }
     }
+    // A final markdown/image layout may finish long after the stream settle
+    // timer. When the previous frame was genuinely pinned, follow that change
+    // even if the field already has focus and the keyboard has not reopened yet.
+    // No ticker, repeated frame callbacks or threshold-based history jumps.
+    if (!controller.stickToBottom &&
+        controller.allowImeAnchor &&
+        activity is IdleScrollActivity &&
+        oldPosition.hasContentDimensions &&
+        newPosition.hasContentDimensions &&
+        (oldPosition.maxScrollExtent - currentPixels).abs() <= 1.5 &&
+        newPosition.maxScrollExtent > oldPosition.maxScrollExtent + 0.1 &&
+        (newPosition.maxScrollExtent - pixels).abs() > 0.1) {
+      correctPixels(newPosition.maxScrollExtent);
+      return false;
+    }
     // Also keep bottom messages clear when the viewport itself shrinks vertically (e.g.
     // split-screen, foldables, mobile Web virtual keyboard, or non-edge-to-edge adjustResize).
     if (!isUserDrivenActivity &&
@@ -6158,7 +6213,7 @@ class _ChatCanvasArea extends ConsumerWidget {
           onQuoteRichExcerpt: onQuoteRichExcerpt,
           onEditTurn: onEditTurn,
           onScrollToTurnTop: turn != null && onScrollTurnToTop != null
-              ? () => onScrollTurnToTop!(turn.turnId)
+              ? () => onScrollTurnToTop!(turnKey)
               : null,
           onTypingActiveChanged: onTypingActiveChanged,
           onOpenModelSettings: onOpenModelSettings,
@@ -8405,7 +8460,7 @@ class _PendingInboxBannerPill extends ConsumerWidget {
           pendingInteractions: s.pendingInteractions.length,
           failedJobs: s.failedJobsCount,
           unsentCount: s.unsentOutboxCountForActiveHost,
-          hasInlineUnsentStrip: s.offlineUnsentNotice != null && !s.isDshConnected,
+          hasInlineUnsentStrip: s.offlineUnsentNotice != null && (!s.isDshConnected || s.isTemporaryChat),
           hasActiveTakeover: s.pendingApprovalCommand != null ||
               s.activeQuestion != null ||
               s.activeCordisRequest != null,

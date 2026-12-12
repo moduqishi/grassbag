@@ -534,10 +534,11 @@ export function registerChatAndInteractionsDomain(router, {
   phoneState = null,
   waitForLegacyImageRepair,
 }) {
-  const assertActiveEphemeralWorkDir = (sid) => {
-    if (!sid || !ephemeralSessions) return;
-    const wdState = ephemeralSessions.ensureWorkDir?.(String(sid));
-    if (wdState?.expired) {
+  const assertActiveEphemeralWorkDir = (sid, requireIsolation = false) => {
+    // Unknown sessions are fine only for ordinary requests. After a host
+    // restart a previously acknowledged temporary ID is not proof of ownership.
+    const wdState = ephemeralSessions?.ensureWorkDir?.(String(sid));
+    if (wdState?.expired || (requireIsolation && (!wdState?.ok || !wdState.workDir))) {
       throw new GbridgeError(
         410,
         'gbridge/ephemeral_expired',
@@ -576,16 +577,16 @@ export function registerChatAndInteractionsDomain(router, {
     const body = await readJsonBody(req);
     const isEphemeral = body.ephemeral === true;
     const createArgs = {};
+    if (isEphemeral && !ephemeralSessions) {
+      throw new GbridgeError(409, 'gbridge/ephemeral_unsupported', '此主机未启用临时隔离');
+    }
 
     // DSH 0.2.x `session/create` accepts EITHER `workspaceId` OR `cwd`, NEVER both!
     // Ephemeral sessions ALWAYS run inside a dedicated isolated `0o700` scratch directory and
     // NEVER register with `workspaceRegistry` so zero project files or history leak onto disk.
     let resolvedWorkspaceId = null;
     let ephemeralAlloc = null;
-    if (isEphemeral && ephemeralSessions) {
-      ephemeralAlloc = ephemeralSessions.allocateScratchDir();
-      createArgs.cwd = ephemeralAlloc.workDir;
-    } else {
+    if (!isEphemeral) {
       if (typeof body.workspaceId === 'string' && body.workspaceId.trim() && !isFilesystemPath(body.workspaceId)) {
         resolvedWorkspaceId = body.workspaceId.trim();
       } else {
@@ -609,7 +610,7 @@ export function registerChatAndInteractionsDomain(router, {
         createArgs.cwd = body.cwd.trim();
       }
     }
-    if (typeof body.sessionId === 'string' && body.sessionId) createArgs.sessionId = body.sessionId;
+    if (!isEphemeral && typeof body.sessionId === 'string' && body.sessionId) createArgs.sessionId = body.sessionId;
     const rawPreset = body.agentPreset ?? body.presetId;
     const cleanPreset = typeof rawPreset === 'string' ? rawPreset.trim() : '';
     if (cleanPreset && cleanPreset !== 'default') {
@@ -648,6 +649,12 @@ export function registerChatAndInteractionsDomain(router, {
       return liveIds[0] || null;
     };
 
+    // Do not allocate before the async preset loader: failure there used to
+    // strand a directory that never acquired a session or orphan timer.
+    if (isEphemeral) {
+      ephemeralAlloc = ephemeralSessions.allocateScratchDir();
+      createArgs.cwd = ephemeralAlloc.workDir;
+    }
     let attemptArgs = { ...createArgs };
     let created;
     try {
@@ -702,18 +709,23 @@ export function registerChatAndInteractionsDomain(router, {
       }
       throw createErr;
     }
+    if (created?.session && typeof created.session === 'object') created = created.session;
     const createdId = created?.sessionId ?? created?.id;
-    if (isEphemeral && ephemeralAlloc && ephemeralSessions) {
-      if (createdId) {
-        ephemeralSessions.registerSession(createdId, ephemeralAlloc, {
-          ctx,
-          gateway,
-          hub,
-          normalizer,
-          drainPendingUserQueue,
-        });
-      } else {
+    if (isEphemeral) {
+      const validId = typeof createdId === 'string' && /^[A-Za-z0-9_-]+$/.test(createdId) &&
+        !createdId.startsWith('pending-session-');
+      const actualCwd = created?.cwd ?? created?.projections?.values?.workingDirectory;
+      if (!validId || created?.workspaceId ||
+          (actualCwd != null && resolve(String(actualCwd)) !== resolve(ephemeralAlloc.workDir))) {
         ephemeralSessions.abortPendingAllocation(ephemeralAlloc);
+        throw new GbridgeError(409, 'gbridge/ephemeral_unsupported', '主机未确认独立临时目录');
+      }
+      const record = ephemeralSessions.registerSession(createdId, ephemeralAlloc, {
+        ctx, gateway, hub, normalizer, drainPendingUserQueue,
+      });
+      if (!record) {
+        ephemeralSessions.abortPendingAllocation(ephemeralAlloc);
+        throw new GbridgeError(409, 'gbridge/ephemeral_unsupported', '临时会话未完成清理登记');
       }
     }
     if (createdId) {
@@ -820,12 +832,13 @@ export function registerChatAndInteractionsDomain(router, {
         await Promise.all(postOps);
       }
     }
+    if (isEphemeral) assertActiveEphemeralWorkDir(createdId, true);
     sendJson(res, 201, {
       v: 1,
       session: {
         ...(created && typeof created === 'object' ? created : { sessionId: createdId }),
         ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
-        ...(ephemeralAlloc ? { cwd: ephemeralAlloc.workDir, ephemeral: true } : (isEphemeral ? { ephemeral: true } : {})),
+        ...(ephemeralAlloc ? { cwd: ephemeralAlloc.workDir, ephemeral: true } : {}),
         ...(warnings.length > 0 ? { setupWarnings: warnings } : {}),
       },
       ...(warnings.length > 0 ? { warnings } : {}),
@@ -1001,8 +1014,9 @@ export function registerChatAndInteractionsDomain(router, {
   }, { domain: 'chat' });
 
   // Unified send / steer / queue / interrupt
-  router.post('/sessions/:id/messages', async (req, res, { params, peer }) => {
-    assertActiveEphemeralWorkDir(params.id);
+  router.post('/sessions/:id/messages', async (req, res, { params, searchParams, peer }) => {
+    const requireIsolation = searchParams.get('ephemeral') === 'true';
+    assertActiveEphemeralWorkDir(params.id, requireIsolation);
     if (typeof waitForLegacyImageRepair === 'function') {
       await waitForLegacyImageRepair(2000);
     }
@@ -1151,7 +1165,7 @@ export function registerChatAndInteractionsDomain(router, {
         }
       }
     }
-    assertActiveEphemeralWorkDir(params.id);
+    assertActiveEphemeralWorkDir(params.id, requireIsolation);
     const result = await gateway.call('session/prompt', promptArgs, { peer });
     ephemeralSessions?.touchActivity?.(params.id);
     const wantQueueLookup = mode === 'steer' || mode === 'queue' || mode === 'interrupt';
@@ -1170,7 +1184,9 @@ export function registerChatAndInteractionsDomain(router, {
     });
   }, { domain: 'chat' });
 
-  router.patch('/sessions/:id/queue', async (req, res, { params, peer }) => {
+  router.patch('/sessions/:id/queue', async (req, res, { params, searchParams, peer }) => {
+    const requireIsolation = searchParams.get('ephemeral') === 'true';
+    assertActiveEphemeralWorkDir(params.id, requireIsolation);
     const body = await readJsonBody(req);
     const rawActionKind = typeof body.action === 'string'
       ? body.action
@@ -1226,6 +1242,7 @@ export function registerChatAndInteractionsDomain(router, {
       itemId: String(srcReq.itemId ?? srcReq.id ?? body.itemId ?? body.id ?? ''),
       action: cleanAction,
     };
+    assertActiveEphemeralWorkDir(params.id, requireIsolation);
     const result = await gateway.call('session/updateQueue', { request: reqPayload }, { peer });
     const queue = await resolveAuthoritativeQueue(ctx, gateway, params.id, peer);
     sendJson(res, 200, {
@@ -1282,8 +1299,9 @@ export function registerChatAndInteractionsDomain(router, {
     sendJson(res, 200, { v: 1, result });
   }, { domain: 'chat' });
 
-  router.post('/sessions/:id/commands', async (req, res, { params, peer }) => {
-    assertActiveEphemeralWorkDir(params.id);
+  router.post('/sessions/:id/commands', async (req, res, { params, searchParams, peer }) => {
+    const requireIsolation = searchParams.get('ephemeral') === 'true';
+    assertActiveEphemeralWorkDir(params.id, requireIsolation);
     const body = await readJsonBody(req, Math.max(DEFAULT_MAX_UPLOAD_BYTES, 16 * 1024 * 1024));
     const rawLine = String(body.line ?? body.command ?? '').trim();
     const normalizedLine = rawLine && !rawLine.startsWith('/') ? `/${rawLine}` : rawLine;
@@ -1318,6 +1336,7 @@ export function registerChatAndInteractionsDomain(router, {
         });
       }
     }
+    assertActiveEphemeralWorkDir(params.id, requireIsolation);
     const result = await gateway.call('commands/execute', {
       agentId: params.id,
       line: normalizedLine,
@@ -1556,10 +1575,15 @@ export function registerChatAndInteractionsDomain(router, {
   }, { domain: 'chat' });
 
   router.delete('/sessions/:id', async (_req, res, { params, searchParams, peer }) => {
-    const wantEphemeral =
-      searchParams.get('ephemeral') === 'true' ||
-      Boolean(ephemeralSessions?.isEphemeralSession(params.id));
-    if (wantEphemeral && ephemeralSessions) {
+    const knownTemporary = ephemeralSessions?.isEphemeralSession(params.id);
+    if (searchParams.get('ephemeral') === 'true' &&
+        (!knownTemporary || ephemeralSessions.wasPurged(params.id))) {
+      // A delayed close after restart MUST NOT delete an ordinary session,
+      // even if a stale client accidentally supplies that session's ID.
+      sendJson(res, 200, { v: 1, deleted: false, ephemeral: true, absent: true });
+      return;
+    }
+    if (knownTemporary) {
       const purged = await ephemeralSessions.purgeSession(params.id, {
         ctx,
         gateway,
@@ -1663,7 +1687,21 @@ export function registerChatAndInteractionsDomain(router, {
     sendJson(res, 200, { v: 1, skills });
   }, { domain: 'chat' });
 
+  const upload = (sid, args) => {
+    const temporary = ephemeralSessions?.isEphemeralSession(sid);
+    const write = () => callFileUploadWithRepair(gateway, {
+      ...args,
+      agentId: String(sid),
+      logger: temporary ? null : ctx?.logger,
+    });
+    return temporary ? ephemeralSessions.uploadWhileActive(String(sid), write) : write();
+  };
+
   router.post('/uploads', async (req, res, { searchParams, peer }) => {
+    const requireIsolation = searchParams.get('ephemeral') === 'true';
+    if (requireIsolation && searchParams.has('sessionId')) {
+      assertActiveEphemeralWorkDir(searchParams.get('sessionId'), true);
+    }
     const contentType = String(req.headers['content-type'] || 'application/octet-stream');
     // Treat requests carrying ?filename= as raw binary uploads even if the uploaded file is .json (application/json)!
     const isBinaryUpload = searchParams.has('filename') || !contentType.includes('application/json');
@@ -1673,7 +1711,7 @@ export function registerChatAndInteractionsDomain(router, {
       if (!agentId) {
         throw new GbridgeError(400, 'gbridge/validation_error', 'sessionId is required for file upload');
       }
-      assertActiveEphemeralWorkDir(String(agentId));
+      assertActiveEphemeralWorkDir(String(agentId), requireIsolation);
       const uploadReq = body.request && typeof body.request === 'object'
         ? body.request
         : {
@@ -1683,15 +1721,7 @@ export function registerChatAndInteractionsDomain(router, {
       if (ephemeralSessions?.isEphemeralSession(agentId) && typeof uploadReq?.data === 'string') {
         ephemeralSessions.trackAttachmentBase64(String(agentId), uploadReq.data);
       }
-      const result = await callFileUploadWithRepair(gateway, {
-        agentId: String(agentId),
-        request: uploadReq,
-        peer,
-        logger: ctx?.logger,
-      });
-      if (ephemeralSessions?.isEphemeralSession(agentId)) {
-        ephemeralSessions.trackAttachmentUploadResult(String(agentId), result);
-      }
+      const result = await upload(agentId, { request: uploadReq, peer });
       sendJson(res, 200, {
         v: 1,
         upload: result,
@@ -1705,23 +1735,15 @@ export function registerChatAndInteractionsDomain(router, {
     if (!sessionId) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'query param sessionId is required for binary upload');
     }
-    assertActiveEphemeralWorkDir(String(sessionId));
+    assertActiveEphemeralWorkDir(String(sessionId), requireIsolation);
     if (ephemeralSessions?.isEphemeralSession(sessionId)) {
       ephemeralSessions.trackAttachmentBuffer(String(sessionId), raw);
     }
-    const result = await callFileUploadWithRepair(gateway, {
-      agentId: String(sessionId),
-      request: {
-        data: raw.toString('base64'),
-        name: filename,
-      },
+    const result = await upload(sessionId, {
+      request: { data: raw.toString('base64'), name: filename },
       rawBytes: raw,
       peer,
-      logger: ctx?.logger,
     });
-    if (ephemeralSessions?.isEphemeralSession(sessionId)) {
-      ephemeralSessions.trackAttachmentUploadResult(String(sessionId), result);
-    }
     sendJson(res, 200, {
       v: 1,
       upload: result,

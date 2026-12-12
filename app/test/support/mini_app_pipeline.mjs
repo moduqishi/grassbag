@@ -29,6 +29,7 @@ const bridge = mountMiniAppTools(ctx, { hub });
 const pipeline = new ToolExecutionPipeline(ctx);
 async function invoke(msg) {
   const { exec, kind } = await pipeline.prepare({
+    ...(msg.sessionId ? { agent: { session: { id: msg.sessionId } } } : {}),
     name: msg.name, callId: 'call-' + msg.id, arguments: msg.args, signal: new AbortController().signal,
   });
   assert.equal(kind, 'dispatch');

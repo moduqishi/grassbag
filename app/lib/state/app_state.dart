@@ -5403,6 +5403,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _hostContexts[entry.key] = merged;
     }
     _clearedWhileLoading = null;
+    if (saved.values.any((host) => host.containsKey('miniAppProjects'))) _chatProjectChanges.value++;
     if (_flushContextsAfterLoad) {
       _flushContextsAfterLoad = false;
       _persistHostContexts(immediate: true);
@@ -8407,6 +8408,63 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return true;
   }
 
+  // Ordinary chat only. Keep a pointer, never a second copy of source,
+  // proposal data, credentials or prompts. A changed revision needs fresh review.
+  final _chatProjectChanges = ValueNotifier<int>(0);
+  ValueListenable<int> get chatProjectChanges => _chatProjectChanges;
+
+  String? get _projectSession {
+    final id = state.activeSessionId;
+    if (state.isTemporaryChat || id == null || id.isEmpty || id.startsWith('pending-session-') ||
+        _isEphemeralDraftScope(state.activeHostId, id)) {
+      return null;
+    }
+    return id;
+  }
+
+  GbMiniAppPackage? get chatProject {
+    final session = _projectSession;
+    if (session == null) return null;
+    final links = _hostContexts[state.activeHostId]?['miniAppProjects'];
+    final link = links is Map ? links[session] : null;
+    if (link is! Map || link['id'] is! String) return null;
+    final pkg = GbMiniAppRegistry.instance.findById(link['id'] as String);
+    return pkg != null && pkg.isScripting && !pkg.builtIn && !pkg.importedCopy &&
+        pkg.updatedAtMs == link['revision'] ? pkg : null;
+  }
+
+  void _linkReviewedChatProject(String id, int revision) {
+    final session = _projectSession;
+    if (session == null) return;
+    final package = GbMiniAppRegistry.instance.findById(id);
+    if (package == null || !package.isScripting || package.builtIn ||
+        package.importedCopy || package.updatedAtMs != revision) {
+      return;
+    }
+    final host = _hostContexts.putIfAbsent(state.activeHostId, () => <String, dynamic>{});
+    final old = host['miniAppProjects'];
+    final links = <String, dynamic>{if (old is Map) ...Map<String, dynamic>.from(old)};
+    links.remove(session);
+    links[session] = {'id': id, 'revision': revision};
+    while (links.length > 32) {
+      links.remove(links.keys.first);
+    }
+    host['miniAppProjects'] = links;
+    _persistHostContexts(immediate: true);
+    _chatProjectChanges.value++;
+  }
+
+  void unlinkChatProject() {
+    final session = _projectSession;
+    if (session == null) return;
+    final host = _hostContexts[state.activeHostId];
+    final links = host?['miniAppProjects'];
+    if (links is! Map || links.remove(session) == null) return;
+    if (links.isEmpty) host?.remove('miniAppProjects');
+    _persistHostContexts(immediate: true);
+    _chatProjectChanges.value++;
+  }
+
   MiniAppBuildApproval? reviewMiniAppBuild;
   MiniAppSkillApproval? reviewMiniAppSkill;
   final _miniAppReviews = MiniAppReviewQueue();
@@ -8452,6 +8510,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         stillCurrent: current,
       );
       if (!identical(_liveClient, client)) return;
+      // Never infer the origin from the visible screen for an unscoped tool.
+      // Only an authenticated, session-matched live response carries the link.
+      if (current() && originSession.isNotEmpty && originSession == _projectSession) {
+        if (op == 'build' && result['saved'] == true &&
+            result['appId'] is String && result['revision'] is int) {
+          _linkReviewedChatProject(result['appId'] as String, result['revision'] as int);
+        }
+        final project = chatProject;
+        if (op == 'list' && result['ok'] == true && project != null) {
+          result['activeProject'] = {
+            'appId': project.id, 'name': project.name, 'revision': project.updatedAtMs,
+          };
+        }
+      }
       await client.respondMiniAppRpc(
         callId: callId,
         ok: result['ok'] != false,
@@ -11460,6 +11532,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final activeHostId = state.activeHostId;
     final hostCtxEntry = _hostContexts[activeHostId];
     final draftsMap = hostCtxEntry?['sessionDrafts'];
+    final projects = hostCtxEntry?['miniAppProjects'];
+    var linksChanged = false;
+    if (projects is Map) {
+      for (final id in allPurgedIds) {
+        if (projects.remove(id) != null) linksChanged = true;
+      }
+      if (projects.isEmpty) hostCtxEntry?.remove('miniAppProjects');
+    }
     var draftsChanged = false;
     var lastSidCleared = false;
     if (hostCtxEntry != null &&
@@ -11591,7 +11671,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       sessionRenderGen: clearCur ? state.sessionRenderGen + 1 : state.sessionRenderGen,
     );
     _recomputeVisibleInteractions();
-    if (clearCur || draftsChanged || branchesChanged || lastSidCleared) {
+    if (linksChanged) _chatProjectChanges.value++;
+    if (clearCur || draftsChanged || branchesChanged || lastSidCleared || linksChanged) {
       _saveCurrentHostContext(
         immediate: true,
         allowClearSession: clearCur || lastSidCleared,
@@ -29280,6 +29361,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     GbMiniAppSkillRegistry.instance.removeListener(_onMiniAppSkillsChanged);
     _miniAppCatalogSyncTimer?.cancel();
     _miniAppReviews.clear();
+    _chatProjectChanges.dispose();
     _appUpdateMirrorProbeAbort?.call();
     _appUpdateMirrorProbeAbort = null;
     _toastTimer?.cancel();

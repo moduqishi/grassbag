@@ -202,10 +202,24 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
       : GbMiniAppPermissionManager.detectPermissions(proposal.previous!).toSet();
   final added = GbMiniAppPermissionManager.detectPermissions(pkg).where((p) => !oldPermissions.contains(p));
   ModalRoute<dynamic>? route;
-  final timeout = Timer(const Duration(seconds: 116), () {
+  ModalRoute<void>? trial;
+  void closeTrial() {
+    final current = trial;
+    if (current != null && current.isActive) current.navigator?.removeRoute(current);
+  }
+  var expired = false;
+  void expire() {
+    expired = true;
+    closeTrial();
     final target = route;
     if (target != null && target.isActive) target.navigator?.removeRoute(target);
-  });
+  }
+
+  final scope = ref.listenManual(
+    appProvider.select((s) => (s.activeHostId, s.activeSessionId, s.isTemporaryChat)),
+    (_, next) => expire(),
+  );
+  final timeout = Timer(const Duration(seconds: 116), expire);
   try {
     return await showGrassBagSheet<bool>(context,
             title: proposal.previous == null ? '保存 AI 新项目？' : '应用 AI 修改？',
@@ -213,11 +227,31 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
             icon: CupertinoIcons.sparkles,
             expandable: true, bodyBuilder: (ctx) {
           route = ModalRoute.of(ctx);
+          if (expired) {
+            WidgetsBinding.instance.addPostFrameCallback((_) => expire());
+            return const SizedBox.shrink();
+          }
           final t = GrassBagTokens.of(ctx);
           return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _PackageReview(pkg: pkg),
             const SizedBox(height: 12),
-            _ProposalTrial(package: pkg, tier: tier),
+            GrassBagSecondaryGlassButton(
+              label: '试用草稿',
+              icon: CupertinoIcons.arrow_up_left_arrow_down_right,
+              tier: tier,
+              height: 46,
+              onTap: () async {
+                if (trial != null || route?.isCurrent != true) return;
+                try {
+                  await previewChatMiniApp(ctx, pkg, tier: tier, draft: true, onRoute: (page) => trial = page);
+                } finally {
+                  trial = null;
+                }
+              },
+            ),
+            const SizedBox(height: 8),
+            Text('全屏预览不会联网或使用已有数据，部分组件受限。关闭后试用数据会清空。',
+              style: TextStyle(color: t.text2, height: 1.4, fontSize: 12)),
             const SizedBox(height: 12),
             Text('变更 ${proposal.changed.length} 个文件，删除 ${proposal.deleted.length} 个',
                 style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: t.text)),
@@ -245,16 +279,23 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
             Text('只保存文件，不会启动脚本或启用 AI 技能。请在两分钟内确认。',
                 style: TextStyle(color: t.text2, height: 1.45, fontSize: 13)),
             const SizedBox(height: 14),
-            GrassBagPrimaryGlassButton(
-                label: '确认保存', tier: tier, height: 46, onTap: () => Navigator.of(ctx).pop(true)),
-            const SizedBox(height: 8),
-            GrassBagSecondaryGlassButton(
-                label: '暂不保存', tier: tier, height: 44, onTap: () => Navigator.of(ctx).pop(false)),
+            LayoutBuilder(builder: (ctx, box) {
+              final cancel = GrassBagSecondaryGlassButton(
+                  label: '暂不保存', tier: tier, height: 48, onTap: () => Navigator.of(ctx).pop(false));
+              final save = GrassBagPrimaryGlassButton(
+                  label: '确认保存', tier: tier, height: 48, onTap: () => Navigator.of(ctx).pop(!expired));
+              if (box.maxWidth < MediaQuery.textScalerOf(ctx).scale(16) * 15) {
+                return Column(children: [save, const SizedBox(height: 8), cancel]);
+              }
+              return Row(children: [Expanded(child: cancel), const SizedBox(width: 12), Expanded(child: save)]);
+            }),
           ]);
         }) ??
         false;
   } finally {
     timeout.cancel();
+    scope.close();
+    closeTrial();
   }
 }
 
@@ -264,112 +305,133 @@ String _sourcePreview(String value) => value.startsWith('data:')
         ? value
         : '${value.substring(0, 4096)}\n…（仅显示前 4096 个字符）';
 
-/// Starts only after a user tap. Run the real interpreter, but with the same
-/// isolated, non-persistent bindings as automated validation; never mount the
-/// normal host, which can hydrate existing project data and has live services.
-class _ProposalTrial extends StatefulWidget {
-  const _ProposalTrial({required this.package, required this.tier});
-  final GbMiniAppPackage package;
-  final GrassBagGlassTier tier;
-
-  @override
-  State<_ProposalTrial> createState() => _ProposalTrialState();
+/// A disposable, full-viewport trial, not the installed host. Only an explicit
+/// tap creates a new interpreter. Close destroys hooks, KV and all bindings.
+Future<void> previewChatMiniApp(
+  BuildContext context,
+  GbMiniAppPackage package, {
+  required GrassBagGlassTier tier,
+  bool draft = false,
+  ValueChanged<ModalRoute<void>>? onRoute,
+}) {
+  final route = MaterialPageRoute<void>(
+    settings: const RouteSettings(name: '/chat/mini-app-preview'),
+    builder: (_) => _ChatMiniAppTrial(package: package, tier: tier, draft: draft),
+  );
+  onRoute?.call(route);
+  return Navigator.of(context, rootNavigator: true).push(route);
 }
 
-class _ProposalTrialState extends State<_ProposalTrial> {
-  MiniAppHostBridge? _bridge;
-  ScriptingEngine? _engine;
-  bool _ready = false;
-  String? _error;
+class _ChatMiniAppTrial extends ConsumerStatefulWidget {
+  const _ChatMiniAppTrial({required this.package, required this.tier, required this.draft});
+  final GbMiniAppPackage package;
+  final GrassBagGlassTier tier;
+  final bool draft;
 
-  Future<void> _start() async {
-    if (_engine != null) return;
+  @override
+  ConsumerState<_ChatMiniAppTrial> createState() => _ChatMiniAppTrialState();
+}
+
+class _ChatMiniAppTrialState extends ConsumerState<_ChatMiniAppTrial> {
+  late final MiniAppHostBridge _bridge;
+  late final ScriptingEngine _engine;
+  bool _ready = false;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
     final pkg = widget.package;
-    final bridge = _bridge = MiniAppHostBridge(package: pkg, validationOnly: true, persistKv: false);
-    final engine = _engine = ScriptingEngine(
+    _bridge = MiniAppHostBridge(package: pkg, validationOnly: true, persistKv: false);
+    _engine = ScriptingEngine(
       files: pkg.files,
       entryFile: pkg.entryFile,
-      hostBindingsBuilder: bridge.buildBindings,
+      hostBindingsBuilder: _bridge.buildBindings,
       restrictedPreview: true,
     );
-    setState(() {});
-    try {
-      await engine.start().timeout(const Duration(seconds: 5));
-      if (!mounted || !identical(engine, _engine)) return;
-      setState(() => _ready = true);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !identical(engine, _engine)) return;
-        unawaited(Scrollable.ensureVisible(context,
-            alignment: 0.06,
-            duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 220),
-            curve: Curves.easeOut));
-      });
-    } catch (_) {
-      if (mounted && identical(engine, _engine)) setState(() => _error = '试用失败。可以取消并让 AI 调整。');
-    }
+    unawaited(_start());
   }
 
-  void _stop() {
-    _engine?.dispose();
-    _engine = null;
-    _bridge?.dispose();
-    _bridge = null;
-    _error = null;
-    _ready = false;
+  Future<void> _start() async {
+    try {
+      await _engine.start().timeout(const Duration(seconds: 5));
+      if (mounted) setState(() => _ready = true);
+    } catch (_) {
+      if (mounted) setState(() => _failed = true);
+    }
   }
 
   @override
   void dispose() {
-    _stop();
+    _engine.dispose();
+    _bridge.dispose();
     super.dispose();
+  }
+
+  Widget _canvas(BuildContext context, Widget? _) {
+    if (_failed) return const Center(child: Text('试用失败，返回对话让 AI 调整。'));
+    if (!_ready) return const Center(child: CupertinoActivityIndicator());
+    final tree = _engine.renderResolvedTree();
+    if (tree == null || _engine.lastError != null) {
+      return const Center(child: Text('暂时无法显示这个页面，请让 AI 检查。'));
+    }
+    final surface = ScriptingSurface.compile(tree, _engine);
+    const padding = EdgeInsets.fromLTRB(16, 12, 16, 24);
+    Widget fallback(BuildContext context) {
+      final view = ScriptingVNodeRenderer(
+        node: surface == null ? tree : ScriptingSurface.grassBagNode(surface),
+        engine: _engine,
+        tier: widget.tier,
+      );
+      if (ScriptingVNodeRenderer.prefersFullBleedViewport(tree)) return view;
+      return SingleChildScrollView(
+        padding: padding,
+        child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: view)),
+      );
+    }
+
+    return surface == null
+        ? fallback(context)
+        : GbSurfaceHost(owner: _engine, tree: surface, padding: padding, fallback: fallback);
   }
 
   @override
   Widget build(BuildContext context) {
-    final engine = _engine;
     final t = GrassBagTokens.of(context);
-    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      GrassBagSecondaryGlassButton(
-        label: engine == null ? '试用草稿' : '结束试用',
-        icon: engine == null ? CupertinoIcons.play_fill : CupertinoIcons.stop_fill,
-        tier: widget.tier,
-        height: 44,
-        onTap: () {
-          if (engine == null) {
-            unawaited(_start());
-          } else {
-            setState(_stop);
-          }
-        },
-      ),
-      if (engine != null) ...[
-        const SizedBox(height: 8),
-        Text('未保存 · 试用数据将在关闭后清空。联网、外部操作和部分组件不可用。',
-            style: TextStyle(color: t.text2, fontSize: 12, height: 1.4)),
-        const SizedBox(height: 8),
-        Container(
-          height: 260,
-          clipBehavior: Clip.antiAlias,
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(color: t.fill1, borderRadius: BorderRadius.circular(16)),
-          child: ListenableBuilder(
-            listenable: engine,
-            builder: (context, _) {
-              if (_error != null) return Text(_error!);
-              if (!_ready) return const Center(child: CupertinoActivityIndicator());
-              final tree = engine.renderResolvedTree();
-              if (tree == null || engine.lastError != null) {
-                return const Center(child: Text('无法试用此页面，请让 AI 检查后再保存。'));
-              }
-              final view = ScriptingVNodeRenderer(node: tree, engine: engine, tier: widget.tier);
-              return ScriptingVNodeRenderer.prefersFullBleedViewport(tree)
-                  ? view
-                  : SingleChildScrollView(child: view);
-            },
+    ref.listen(appProvider.select((s) => (s.activeHostId, s.activeSessionId, s.isTemporaryChat)), (_, next) {
+      final route = ModalRoute.of(context);
+      if (route != null && route.isActive) route.navigator?.removeRoute(route);
+    });
+    return Scaffold(
+      key: const ValueKey('chat-miniapp-preview'),
+      backgroundColor: t.bgSolid,
+      body: SafeArea(
+        child: Column(children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 2, 8, 0),
+            child: Row(children: [
+              Expanded(
+                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(widget.package.name, style: TextStyle(color: t.text, fontSize: 17, fontWeight: FontWeight.w700),
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+                  Text(widget.draft ? '草稿预览 · 未保存' : '项目预览 · 试用数据不会保留',
+                    maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: t.text2)),
+                ]),
+              ),
+              TextButton(
+                onPressed: () => Navigator.of(context).maybePop(),
+                style: TextButton.styleFrom(minimumSize: const Size(64, 48), foregroundColor: t.primary),
+                child: const Text('结束试用'),
+              ),
+            ]),
           ),
-        ),
-      ],
-    ]);
+          Expanded(
+            key: const ValueKey('miniapp-trial-viewport'),
+            child: ListenableBuilder(listenable: _engine, builder: _canvas),
+          ),
+        ]),
+      ),
+    );
   }
 }
 

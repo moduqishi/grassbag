@@ -1,6 +1,6 @@
 {
   "name": "dsh-gbridge",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Official zero-conflict Cordis bridge & QR pairing UI plugin for GrassBag native DSH client",
   "icon": "./icon.svg",
   "license": "MIT",

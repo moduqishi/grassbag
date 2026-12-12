@@ -67,6 +67,15 @@ test('large sources stay lossless in the canonical value and nested data stays i
     const content = tools.get('miniapp_call_skill').output.render({}, skill);
     assert.equal(content.length, 1);
     verify(content, 'not-an-attachment');
+    const catalog = {
+      ok: true, apps: [{ description: 'x'.repeat(40_000) }], cached: false,
+      capabilities: { ready: true }, activeProject: { appId: 'scoped', revision: 324 },
+    };
+    const rendered = tools.get('miniapp_list').output.render({}, catalog);
+    verify(rendered, '"activeProject":{"appId":"scoped","revision":324}');
+    verify(rendered, '"cached":false,"capabilities":{"ready":true}');
+    verify(rendered, '[Truncated preview');
+    assert.equal(catalog.apps[0].description.length, 40_000);
   } finally {
     bridge.dispose();
   }

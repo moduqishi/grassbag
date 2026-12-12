@@ -114,7 +114,7 @@ final class ScriptingSurface {
 
   GbElementNode _lower(
       ScriptingVNode node, String parent, int index, int depth) {
-    if (--_remaining < 0 || depth > 32) _unsupported();
+    if (--_remaining < 0 || depth > 32 || (engine.restrictedPreview && !node.previewSafe)) _unsupported();
     final kind =
         node.isFragment ? GbElement.column : _tags[node.tag] ?? _unsupported();
     final props = Map<String, Object?>.of(node.props)..remove('key');

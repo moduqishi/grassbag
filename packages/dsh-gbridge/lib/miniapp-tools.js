@@ -19,7 +19,7 @@ const MINIAPP_TOOL_DEFS = [
   {
     name: 'miniapp_list',
     description:
-      'Check capabilities.ready first; cached data is not actionable. List GrassBag Mini-Apps installed on the user\'s connected device (phone/desktop) and every enabled Mini-App AI Skill that you can invoke via miniapp_call_skill.',
+      'Use in ordinary chat to create or edit a mini-app. Check capabilities.ready first; cached data is not actionable. activeProject, when present, is a revision linked to this conversation only. List GrassBag Mini-Apps installed on the user\'s connected device (phone/desktop) and every enabled Mini-App AI Skill that you can invoke via miniapp_call_skill.',
     properties: {},
   },
   {
@@ -173,7 +173,12 @@ function formatMiniAppToolOutput(toolName, value) {
   // revision, retryability, Skill output and source visible alongside summaries.
   if (!readable && testReport != null) details.testReport = testReport;
   if (!readable && report != null) details.report = report;
-  const result = JSON.stringify(details);
+  // Do not clip availability or the current conversation's pointer behind a
+  // long catalog. This does not enrich cached data or mutate the tool result.
+  const result = JSON.stringify(toolName === 'miniapp_list'
+    ? { ok: details.ok, cached: details.cached, capabilities: details.capabilities,
+        activeProject: details.activeProject, ...details }
+    : details);
   const text = (value.ok === false ? toolName + ' failed: ' : '') +
     result + (readable ? '\n\n' + readable : '');
   // Keep this a bounded projection. Canonical value still contains the full
@@ -185,6 +190,8 @@ function formatMiniAppToolOutput(toolName, value) {
 }
 
 const workflowGuide = [
+  '用户直接在普通主对话里制作或修改小程序。工具就绪时直接执行预检并送审，无需前往工坊、粘贴代码或先手动安装技能。',
+  '“继续改刚才的”优先核对本次 miniapp_list 的 activeProject.appId。没有关联或目标矛盾时向用户确认，不推断最近更新的项目，不擅自新建。',
   '先用 miniapp_list 检查 capabilities.ready 和 tools；未就绪、缓存或缺少所需工具时说明原因，只提供可复制的草案，不假装已经操作设备。',
   '先用一句话确认目标、交互与验收条件。创建使用 Scripting TSX；修改前用 miniapp_inspect 读取项目和 app.revision，长文件按 file/offset/revision 续读。不可覆盖未知或截断内容。',
   'miniapp_build 先传 previewOnly:true、files 和可执行的 runTests()；修改还需 baseRevision。按 testMarkdown 修复，仅当 retryable=true 才可修复，最多两轮。不要删除测试或扩大权限。',

@@ -4448,6 +4448,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                   ),
                 ),
 
+                _ChatMiniAppProject(tier: shellSlice.glassTier),
+
                 // In-App Live Phone-Control Floating Pill stacked cleanly inside the same
                 // measured Column so it NEVER overlaps another top status banner at any font scale!
                 _LivePhoneControlOverlayPill(
@@ -9115,6 +9117,72 @@ class _SplitScreenDragDropOverlay extends ConsumerWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Only the current ordinary conversation's last accepted revision is visible.
+/// This lives inside the measured status stack, outside the IME animation path.
+class _ChatMiniAppProject extends ConsumerWidget {
+  const _ChatMiniAppProject({required this.tier});
+  final GrassBagGlassTier tier;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final controller = ref.read(appProvider.notifier);
+    ref.watch(appProvider.select((s) => (s.activeHostId, s.activeSessionId, s.isTemporaryChat)));
+    return ListenableBuilder(
+      listenable: Listenable.merge([controller.chatProjectChanges, GbMiniAppRegistry.instance]),
+      builder: (context, _) {
+        final project = controller.chatProject;
+        if (project == null) return const SizedBox.shrink();
+        final t = GrassBagTokens.of(context);
+        return Align(
+          alignment: Alignment.topCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 560),
+            child: Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: GrassBagGlass(
+                tier: tier,
+                borderRadius: 22,
+                child: Row(children: [
+                  Expanded(
+                    child: TextButton(
+                      key: const ValueKey('chat-project-preview'),
+                      onPressed: () {
+                        if (controller.chatProject != project) return;
+                        unawaited(previewChatMiniApp(context, project, tier: tier));
+                      },
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 48),
+                        padding: const EdgeInsets.only(left: 14, right: 2),
+                        foregroundColor: t.primary,
+                      ),
+                      child: Row(children: [
+                        const Icon(CupertinoIcons.square_stack_3d_up_fill, size: 18),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Text(project.name,
+                              maxLines: 1, overflow: TextOverflow.ellipsis,
+                              style: TextStyle(color: t.text, fontWeight: FontWeight.w600)),
+                        ),
+                        const SizedBox(width: 6),
+                        const Text('全屏预览', maxLines: 1, overflow: TextOverflow.ellipsis),
+                      ]),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '解除小程序关联',
+                    icon: Icon(CupertinoIcons.xmark, size: 14, color: t.text2),
+                    onPressed: () => controller.unlinkChatProject(),
+                  ),
+                ]),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }

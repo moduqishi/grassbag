@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
+import 'package:grassbag/main.dart' show GrassBagApp;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/data/grassbag_storage.dart';
@@ -14,7 +16,20 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final dsh = Platform.environment['GRASSBAG_DSH_TEST_ROOT'];
-  test('DSH tools → real stream → Flutter receiver → TSX draft, review and skill response', () async {
+  Future<
+      ({
+        ProviderContainer container,
+        GrassBagController ctrl,
+        WebSocket ws,
+        List<String> prompts,
+        List<String> replies,
+        GbMiniAppRegistry apps,
+        GbMiniAppSkillRegistry skills,
+        String Function() lastProjection,
+        int Function() actions,
+        bool Function() finished,
+        Future<Map<String, dynamic>> Function(Map<String, dynamic>) request,
+      })> start() async {
     final previous = HttpOverrides.current;
     HttpOverrides.global = null;
     GrassBagController.disableAutoAppUpdateCheck = true;
@@ -27,32 +42,41 @@ void main() {
     GrassBagStorage.instance.resetCacheForTest();
     final apps = GbMiniAppRegistry.instance..resetForTest();
     final skills = GbMiniAppSkillRegistry.instance..resetForTest();
-    final node = await Process.start('node', ['test/support/mini_app_pipeline.mjs']);
+    final node =
+        await Process.start('node', ['test/support/mini_app_pipeline.mjs']);
     final error = node.stderr.transform(utf8.decoder).join();
     addTearDown(() async {
       await node.stdin.close();
       final exit = await node.exitCode.timeout(const Duration(seconds: 5));
       expect(exit, 0, reason: await error);
     });
-    void input(Map<String, dynamic> data) => node.stdin.writeln(jsonEncode(data));
+    void input(Map<String, dynamic> data) =>
+        node.stdin.writeln(jsonEncode(data));
     final requests = <int, Completer<Map<String, dynamic>>>{};
     var next = 0;
     Future<Map<String, dynamic>> request(Map<String, dynamic> data) async {
       final id = ++next;
       final ticket = requests[id] = Completer<Map<String, dynamic>>();
       input({...data, 'id': id});
-      return ticket.future.timeout(const Duration(seconds: 6));
+      final approval =
+          data['args'] is Map && data['args']['proposalId'] != null;
+      return ticket.future.timeout(Duration(seconds: approval ? 135 : 6));
     }
 
     WebSocket? ws;
     final connected = Completer<void>();
     var actions = 0;
     String lastProjection = '';
-    node.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen((raw) {
+    node.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen((raw) {
       final msg = jsonDecode(raw) as Map<String, dynamic>;
       final frame = msg['frame'];
       if (frame is Map) {
-        if (frame['op'] == 'welcome' && !connected.isCompleted) connected.complete();
+        if (frame['op'] == 'welcome' && !connected.isCompleted) {
+          connected.complete();
+        }
         if (frame['type'] == 'miniapp.rpc') {
           actions++;
           // Simulate a duplicate delivery of the same ID to an older receiver.
@@ -61,7 +85,9 @@ void main() {
         ws!.add(jsonEncode(frame));
       } else {
         lastProjection = msg['visible'] as String? ?? lastProjection;
-        requests.remove(msg['id'])!.complete(msg['response'] as Map<String, dynamic>);
+        requests
+            .remove(msg['id'])!
+            .complete(msg['response'] as Map<String, dynamic>);
       }
     });
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -74,8 +100,17 @@ void main() {
       'bridgeVersion': '0.2.5',
       'bootId': 'studio',
       'dshVersion': '0.2.2-rc.5',
-      'host': {'name': 'Studio', 'platform': 'darwin', 'arch': 'arm64', 'isLocalAndroid': false},
-      'transport': {'wsPath': '/gbridge/v1/stream', 'coalesceMs': 16, 'replayCapacity': 200},
+      'host': {
+        'name': 'Studio',
+        'platform': 'darwin',
+        'arch': 'arm64',
+        'isLocalAndroid': false
+      },
+      'transport': {
+        'wsPath': '/gbridge/v1/stream',
+        'coalesceMs': 16,
+        'replayCapacity': 200
+      },
       'domains': {
         'chat': {
           'ok': true,
@@ -84,15 +119,34 @@ void main() {
       },
     };
     final channels = <String>{};
+    final prompts = <String>[];
+    final replies = <String>[];
+    const models = {
+      'routableProviders': ['deepseek'],
+      'default': {'provider': 'deepseek', 'model': 'deepseek-chat'},
+      'groups': [
+        {
+          'id': 'deepseek',
+          'name': 'DeepSeek',
+          'routable': true,
+          'models': [
+            {'id': 'deepseek-chat', 'name': 'DeepSeek', 'provider': 'deepseek'}
+          ],
+        }
+      ],
+    };
     server.listen((req) async {
       final path = req.uri.path;
-      if (path.endsWith('/stream') && WebSocketTransformer.isUpgradeRequest(req)) {
+      if (path.endsWith('/stream') &&
+          WebSocketTransformer.isUpgradeRequest(req)) {
         final socket = ws = await WebSocketTransformer.upgrade(req);
         socket.listen((raw) {
           final frame = jsonDecode(raw as String);
           final names = frame['channels'];
           if (names is List) channels.addAll(names.cast<String>());
-          if (frame['channel'] is String) channels.add(frame['channel'] as String);
+          if (frame['channel'] is String) {
+            channels.add(frame['channel'] as String);
+          }
           input({'frame': frame});
         });
         return;
@@ -103,10 +157,53 @@ void main() {
         result.addAll({
           'capabilities': caps,
           'sessions': [],
-          'workspaces': [],
+          'workspaces': [
+            {
+              'id': 'demo',
+              'workspaceId': 'demo',
+              'name': 'Demo',
+              'path': '/demo',
+              'rootPath': '/demo',
+              'explicit': true
+            }
+          ],
+          'models': {'catalog': models},
+          'modelsOk': true,
+          'account': {
+            'state': {'status': 'signed-in'}
+          },
           'sessionsOk': true,
           'workspacesOk': true
         });
+      }
+      if (path.endsWith('/models')) result['catalog'] = models;
+      if (path.endsWith('/sessions') && req.method == 'POST') {
+        final body = jsonDecode(await utf8.decoder.bind(req).join());
+        expect(body['ephemeral'], isNot(true));
+        result['session'] = {'sessionId': 'studio-chat', 'cwd': '/demo'};
+        req.response.statusCode = 201;
+      }
+      if (path.endsWith('/turns')) {
+        result.addAll({
+          'sessionId': 'studio-chat',
+          'hasMore': false,
+          'turns': [
+            for (final (i, text) in prompts.indexed)
+              {
+                'turnId': 't-${i + 1}',
+                'status': i < replies.length ? 'completed' : 'streaming',
+                'userMessage': {'id': 'u-${i + 1}', 'text': text},
+                if (i < replies.length) 'assistantText': replies[i],
+                'steps': const []
+              },
+          ],
+        });
+      }
+      if (path.endsWith('/messages') && req.method == 'POST') {
+        expect(path, endsWith('/sessions/studio-chat/messages'));
+        final payload = jsonDecode(await utf8.decoder.bind(req).join());
+        prompts.add(payload['text'] as String);
+        result['result'] = {'accepted': true};
       }
       if (path.endsWith('/miniapps/catalog')) {
         await req.drain<void>();
@@ -125,13 +222,39 @@ void main() {
     addTearDown(container.dispose);
     final ctrl = container.read(appProvider.notifier);
     await Future<void>.delayed(const Duration(milliseconds: 60));
-    final host = ctrl.addRemoteHost('http://127.0.0.1:${server.port}/?token=test-only',
-        name: 'Studio', autoProbe: false, silent: true)!;
+    final host = ctrl.addRemoteHost(
+        'http://127.0.0.1:${server.port}/?token=test-only',
+        name: 'Studio',
+        autoProbe: false,
+        silent: true)!;
     await ctrl.switchHost(host.id, awaitConnect: true);
     await connected.future.timeout(const Duration(seconds: 4));
     expect(channels, contains('miniapp:v2'));
     final tools = await ctrl.checkMiniAppTools();
     expect(tools.canBuild && tools.canInvoke, isTrue, reason: tools.message);
+    return (
+      container: container,
+      ctrl: ctrl,
+      ws: ws!,
+      prompts: prompts,
+      replies: replies,
+      apps: apps,
+      skills: skills,
+      lastProjection: () => lastProjection,
+      actions: () => actions,
+      finished: () => requests.isEmpty,
+      request: request
+    );
+  }
+
+  test(
+      'DSH tools → real stream → Flutter receiver → TSX draft, review and skill response',
+      () async {
+    final f = await start();
+    final ctrl = f.ctrl;
+    final apps = f.apps;
+    final skills = f.skills;
+    final request = f.request;
     var reviews = 0;
     var calls = 0;
     ctrl.reviewMiniAppBuild = (review) async {
@@ -148,15 +271,19 @@ void main() {
     expect(catalog['capabilities']['ready'], true);
     const prompt = '记一次专注，显示总次数';
     final draft = GbMiniAppAiSkill.buildMainChatPrompt(
-        userInstruction: prompt, isNewApp: true, acceptance: '记两次显示 2', includeAiSkill: true);
-    expect(await ctrl.handOffMiniAppToMainChat(prompt: draft, autoSend: false), true);
+        userInstruction: prompt,
+        isNewApp: true,
+        acceptance: '记两次显示 2',
+        includeAiSkill: true);
+    expect(await ctrl.handOffMiniAppToMainChat(prompt: draft, autoSend: false),
+        true);
     expect(ctrl.getComposerDraftForActiveHost(), contains(prompt));
     final invalid = await tool('build', {
       'files': {'index.tsx': 'export default function Broken( {'},
       'previewOnly': true
     });
     expect(invalid['retryable'], true);
-    expect(lastProjection, contains('index.tsx'));
+    expect(f.lastProjection(), contains('index.tsx'));
     expect(reviews, 0);
     expect(apps.customApps, isEmpty);
     final md = GbMiniAppAiSkill.skillMarkdown;
@@ -195,7 +322,7 @@ void main() {
     expect(preview['ok'], true, reason: preview.toString());
     expect(preview['preview'], true);
     expect(preview['saved'], false);
-    expect(lastProjection, contains('proposalId'));
+    expect(f.lastProjection(), contains('proposalId'));
     expect(apps.customApps, isEmpty);
     expect(reviews, 0);
     final approval = {'proposalId': preview['proposalId']};
@@ -238,8 +365,230 @@ void main() {
     expect((await ctrl.checkMiniAppTools()).canBuild, false);
     expect((await tool('call_skill', action))['ok'], false);
     expect(calls, 2);
-    expect(actions, greaterThanOrEqualTo(12));
-    expect(requests, isEmpty);
+    expect(f.actions(), greaterThanOrEqualTo(12));
+    expect(f.finished(), isTrue);
     ctrl.exitTemporaryChat(silent: true);
-  }, skip: dsh == null ? 'Set GRASSBAG_DSH_TEST_ROOT for the real DSH pipeline' : false);
+  },
+      skip: dsh == null
+          ? 'Set GRASSBAG_DSH_TEST_ROOT for the real DSH pipeline'
+          : false);
+
+  testWidgets(
+    'GrassBagApp: normal composer → pinned DSH actions → full-screen trial → same-chat edit',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.viewPadding = const FakeViewPadding(top: 48, bottom: 24);
+      tester.view.padding = const FakeViewPadding(top: 48, bottom: 24);
+      addTearDown(tester.view.reset);
+      final f = (await tester.runAsync(start))!;
+      final ctrl = f.ctrl;
+      ctrl.startNewChat();
+      await tester.pumpWidget(UncontrolledProviderScope(
+          container: f.container,
+          child: const GrassBagApp(skipLaunchGate: true)));
+      Future<void> tick([int count = 4]) async {
+        for (int i = 0; i < count; i++) {
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 14)));
+          await tester.pump(const Duration(milliseconds: 90));
+        }
+      }
+
+      Future<void> waitFor(bool Function() ready) async {
+        for (var i = 0; i < 60 && !ready(); i++) {
+          await tick(1);
+        }
+        expect(ready(), isTrue);
+        await tick();
+      }
+
+      Future<void> tap(String label) async {
+        final text = find.text(label).first;
+        await tester.ensureVisible(text);
+        await tester.pump();
+        await tester.tap(text);
+        await tick(6);
+      }
+
+      const sid = 'studio-chat';
+      final field = find.byType(EditableText).first;
+      var seq = 1;
+      void frame(String type, Map<String, dynamic> data) {
+        f.ws.add(jsonEncode({
+          'op': type == 'turn.delta' ? 'delta' : 'event',
+          'seq': ++seq,
+          'channel': 'session:$sid',
+          'type': type,
+          'data': {'sessionId': sid, ...data},
+        }));
+      }
+
+      Future<void> ask(String text) async {
+        final next = f.prompts.length + 1;
+        await tester.enterText(field, text);
+        await tester.pump(const Duration(milliseconds: 280));
+        await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
+        await waitFor(() => f.prompts.length == next);
+        expect(f.prompts.last, text);
+        expect(ctrl.state.activeSessionId, sid);
+        expect(ctrl.state.isTemporaryChat, false);
+        frame('turn.start', {'turnId': 't-$next', 'eventSeq': seq + 1});
+        frame('session.event', {
+          'raw': {'type': 'user/message', 'seq': seq + 1},
+          'eventSeq': seq + 1,
+          'normalizedTurn': {
+            'turnId': 't-$next',
+            'status': 'streaming',
+            'userMessage': {'id': 'u-$next', 'text': text},
+          }
+        });
+        await tick();
+      }
+
+      Future<void> answer(String text) async {
+        f.replies.add(text);
+        final turn = 't-${f.prompts.length}';
+        frame('turn.delta', {
+          'turnId': turn,
+          'chunk': {'type': 'text', 'delta': text}
+        });
+        await tick(5);
+        frame('turn.completed', {'turnId': turn});
+        await waitFor(() => !ctrl.state.isStreaming);
+      }
+
+      Future<Map<String, dynamic>> tool(String name, Map<String, dynamic> args,
+              {String? session = sid}) =>
+          f.request({
+            'name': 'miniapp_$name',
+            'args': args,
+            if (session != null) 'sessionId': session
+          });
+      Future<Map<String, dynamic>> invoke(
+          String name, Map<String, dynamic> args,
+          {String? session = sid}) async {
+        final call = tool(name, args, session: session);
+        Map<String, dynamic>? result;
+        call.then((res) => result = res);
+        await waitFor(() => result != null);
+        return result!;
+      }
+
+      await waitFor(
+          () => ctrl.state.isDshConnected && ctrl.state.hasAvailableModels);
+      const prompt = '帮我做个专注记录小程序，每天四轮，点一下记录一轮。';
+      await ask(prompt);
+      final catalog = await invoke('list', {});
+      expect(catalog['capabilities']['ready'], true,
+          reason: catalog.toString());
+      expect(catalog['activeProject'], isNull);
+      const code = r'''
+import { VStack, Text, Button, useState, Section } from "scripting"
+function add(n: number) { return n + 1 }
+export default function App() {
+  const [n, setN] = useState(0)
+  return <VStack spacing={18}>
+    <Section header="今日目标">
+      <Text font="headline">今天的专注记录</Text>
+      <Text font="largeTitle">{String(n) + " / 4 轮"}</Text>
+      <Button title="完成一轮" action={() => setN(add(n))} />
+    </Section>
+    <Section header="下一轮"><Text>整理本周笔记</Text><Text>专注 25 分钟，休息 5 分钟。</Text></Section>
+  </VStack>
+}
+export function runTests() { return add(0) === 1 && add(3) === 4 }
+''';
+      final draft = await invoke('build', {
+        'previewOnly': true,
+        'name': '专注小记',
+        'files': {'index.tsx': code}
+      });
+      expect(draft['preview'], true, reason: draft.toString());
+      expect(ctrl.chatProject, isNull);
+      final approval = tool('build', {'proposalId': draft['proposalId']});
+      await waitFor(() => find.text('试用草稿').evaluate().isNotEmpty);
+      await tap('试用草稿');
+      expect(
+          find.byKey(const ValueKey('chat-miniapp-preview')), findsOneWidget);
+      expect(tester.getTopLeft(find.text('结束试用')).dy, greaterThanOrEqualTo(48));
+      await tap('完成一轮');
+      await tap('完成一轮');
+      expect(find.text('2 / 4 轮'), findsOneWidget);
+      expect(f.apps.customApps, isEmpty);
+      await tester.binding.handlePopRoute();
+      await tick(6);
+      expect(ctrl.state.activeSessionId, sid);
+      await tap('确认保存');
+      await waitFor(() => ctrl.chatProject != null);
+      final saved = await approval;
+      expect(saved['saved'], true);
+      await answer('已保存「专注小记」。点上方的全屏预览就能试用，想调整什么，直接在这里告诉我。');
+      const next = '改成每天六轮，其他地方不动。';
+      await tester.enterText(field, next);
+      await tick();
+      final card = find.byKey(const ValueKey('chat-project-preview'));
+      expect(card, findsOneWidget);
+      expect(ctrl.state.turns.last.assistantText, contains("已保存"));
+      final conversation =
+          tester.element(find.byKey(const ValueKey('active-chat-stage')));
+      await tester.tap(card);
+      await tick(7);
+      expect(find.text('0 / 4 轮'), findsOneWidget);
+      await tap('结束试用');
+      expect(tester.widget<EditableText>(field).controller.text, next);
+      expect(tester.element(find.byKey(const ValueKey('active-chat-stage'))),
+          same(conversation));
+      await ask(next);
+      expect(
+          (await invoke('list', {}, session: null))
+              .containsKey('activeProject'),
+          false);
+      expect((await invoke('list', {}, session: 'other-chat'))['ok'], false);
+      final link = (await invoke('list', {}))['activeProject'];
+      expect(link['appId'], saved['appId']);
+      expect(link['revision'], saved['revision']);
+      final current = await invoke('inspect', {'appId': link['appId']});
+      expect(current['app']['revision'], link['revision']);
+      final edit = await invoke('build', {
+        'appId': link['appId'],
+        'baseRevision': current['app']['revision'],
+        'previewOnly': true,
+        'files': {'index.tsx': code.replaceAll(' / 4 轮', ' / 6 轮')},
+      });
+      final saving = tool('build', {'proposalId': edit['proposalId']});
+      await waitFor(() => find.text('应用 AI 修改？').evaluate().isNotEmpty);
+      expect(f.apps.customApps.single.files['index.tsx'], code);
+      await tap('试用草稿');
+      expect(find.text('0 / 6 轮'), findsOneWidget);
+      await tap('结束试用');
+      await tap('确认保存');
+      await waitFor(() =>
+          ctrl.chatProject != null &&
+          ctrl.chatProject?.updatedAtMs != saved['revision']);
+      final edited = await saving;
+      expect(edited['saved'], true);
+      expect(edited['appId'], saved['appId']);
+      expect(edited['revision'], greaterThan(saved['revision'] as int));
+      expect(f.apps.customApps, hasLength(1));
+      await answer('已改为每天六轮。其他功能保持不变。');
+      expect(f.prompts, [prompt, next]);
+      final contexts = await GrassBagStorage.instance.loadHostContexts();
+      final hostId = ctrl.state.activeHostId;
+      expect(contexts[hostId]!['miniAppProjects'][sid], {
+        'id': edited['appId'],
+        'revision': edited['revision'],
+      });
+      ctrl.startTemporaryChat(announce: false);
+      await tick(5);
+      expect(ctrl.chatProject, isNull);
+      expect(card, findsNothing);
+      expect((await invoke('list', {}))['ok'], false);
+      ctrl.exitTemporaryChat(silent: true);
+      await tick(5);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 12));
+    },
+    skip: dsh == null,
+  );
 }

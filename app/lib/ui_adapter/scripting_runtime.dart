@@ -46,6 +46,15 @@ class ScriptingVNode {
   final List<Object?> children;
   final Object? key;
   final bool isFragment;
+
+  /// The native lowering and compatibility renderer enforce the same trial boundary.
+  bool get previewSafe => isFragment || const {
+      'Navigation', 'NavigationStack', 'NavigationView', 'ScrollView',
+      'VStack', 'HStack', 'ZStack', 'LazyVStack', 'LazyHStack', 'Group',
+      'Text', 'Button', 'Divider', 'Spacer', 'Toggle', 'Slider', 'ProgressView',
+      'List', 'Form', 'Section', 'TextField', 'TextEditor', 'Label', 'Picker',
+      'Stepper', 'Gauge', 'LabeledContent', 'RoundedRectangle', 'Rectangle', 'Circle',
+    }.contains(tag);
 }
 
 /// Boxed JS Promise preventing Dart's `async` function return-unwrapping from implicitly

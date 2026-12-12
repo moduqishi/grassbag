@@ -595,6 +595,12 @@ export default function App(){return <Text background={color}>{flag}</Text>}''',
     await tap(tester, '试用草稿');
     expect(find.byType(ScriptingVNodeRenderer), findsOneWidget);
     expect(find.text('试用中已隔离：Image'), findsOneWidget);
+    expect(find.text('草稿预览 · 未保存'), findsOneWidget);
+    final page = tester.getSize(find.byKey(const ValueKey('chat-miniapp-preview')));
+    final canvas = tester.getSize(find.byKey(const ValueKey('miniapp-trial-viewport')));
+    expect(canvas.width, page.width);
+    expect(canvas.height, greaterThan(page.height * .8));
+    expect(find.text('确认保存'), findsNothing);
     expect(find.text('0'), findsOneWidget);
     await tap(tester, '记一次');
     expect(find.text('1'), findsOneWidget);
@@ -602,10 +608,94 @@ export default function App(){return <Text background={color}>{flag}</Text>}''',
     await tap(tester, '结束试用');
     await tap(tester, '试用草稿');
     expect(find.text('0'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await settle(tester);
+    expect(find.text('试用草稿'), findsOneWidget);
     await tap(tester, '暂不保存');
     expect(result?['saved'], false);
     expect(result?['retryable'], false);
     expect(registry.customApps, isEmpty);
+    await teardown(tester);
+  });
+
+  testWidgets('trial expiration removes just its two routes; a later dialog remains on top',
+      (tester) async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final ctrl = c.read(appProvider.notifier);
+    await mount(tester, c, const GrassBagShell());
+    Map<String, dynamic>? result;
+    _build(_demo, approve: ctrl.reviewMiniAppBuild).then((r) => result = r);
+    await settle(tester);
+    await tap(tester, '试用草稿');
+    final navigator = Navigator.of(tester.element(find.text('结束试用')));
+    navigator.push(MaterialPageRoute<void>(builder: (_) => const Scaffold(body: Text('保留此页面'))));
+    await settle(tester);
+    await tester.pump(const Duration(seconds: 117));
+    await settle(tester);
+    expect(result?['saved'], false);
+    expect(find.text('保留此页面'), findsOneWidget);
+    navigator.pop();
+    await settle(tester);
+    expect(find.text('试用草稿'), findsNothing);
+    expect(find.text('结束试用'), findsNothing);
+    expect(registry.customApps, isEmpty);
+    await teardown(tester);
+  });
+
+  testWidgets('switching away rejects the open draft and destroys its preview', (tester) async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final ctrl = c.read(appProvider.notifier);
+    await mount(tester, c, const GrassBagShell());
+    Map<String, dynamic>? result;
+    _build(_demo, approve: ctrl.reviewMiniAppBuild).then((r) => result = r);
+    await settle(tester);
+    await tap(tester, '试用草稿');
+    ctrl.startTemporaryChat(announce: false);
+    await settle(tester);
+    expect(result?['saved'], false);
+    expect(find.text('试用草稿'), findsNothing);
+    expect(find.text('结束试用'), findsNothing);
+    expect(registry.customApps, isEmpty);
+    ctrl.exitTemporaryChat(silent: true);
+    await teardown(tester);
+  });
+
+  testWidgets('cold chat link matches host, session and revision, and unlink does not delete the app',
+      (tester) async {
+    final first = (await tester.runAsync(() => _build(_demo, approve: _yes)))!;
+    final revision = first['revision'] as int;
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final ctrl = c.read(appProvider.notifier);
+    final id = ctrl.state.activeHostId;
+    const sid = 'ordinary-saved';
+    await GrassBagStorage.instance.saveHostContexts({
+      id: {'miniAppProjects': {sid: {'id': 'daily', 'revision': revision}}}
+    });
+    GrassBagController.preloadedInitialHostContexts = await GrassBagStorage.instance.loadHostContexts();
+    addTearDown(() => GrassBagController.preloadedInitialHostContexts = null);
+    final second = ProviderContainer();
+    addTearDown(second.dispose);
+    final restored = second.read(appProvider.notifier);
+    await mount(tester, second, const GrassBagShell());
+    restored.state = restored.state.copyWith(activeSessionId: sid);
+    await settle(tester);
+    expect(restored.chatProject?.updatedAtMs, revision);
+    expect(find.text('全屏预览'), findsOneWidget);
+    restored.state = restored.state.copyWith(activeSessionId: 'not-linked');
+    await settle(tester);
+    expect(restored.chatProject, isNull);
+    expect(find.text('全屏预览'), findsNothing);
+    restored.state = restored.state.copyWith(activeSessionId: sid);
+    await settle(tester);
+    await tester.tap(find.byTooltip('解除小程序关联'));
+    await settle(tester);
+    expect(restored.chatProject, isNull);
+    expect(registry.customApps.single.id, 'daily');
+    final saved = await GrassBagStorage.instance.loadHostContexts();
+    expect(saved[id]?['miniAppProjects'], isNull);
     await teardown(tester);
   });
 

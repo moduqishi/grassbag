@@ -1,0 +1,130 @@
+import 'scripting_parser.dart';
+
+/// The interpreter, importer and studio must resolve exactly the same virtual
+/// files. No filesystem, package manager or network lookup is allowed here.
+bool isSafeScriptingPath(String path) =>
+    path.isNotEmpty &&
+    path.length <= 1024 &&
+    !RegExp(r'[:\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]').hasMatch(path) &&
+    path.split('/').every((p) => p.isNotEmpty && p != '.' && p != '..');
+
+bool isScriptModule(String path) {
+  final key = path.toLowerCase();
+  return !key.endsWith('.d.ts') && RegExp(r'\.(?:[jt]sx?|[mc]js)$').hasMatch(key);
+}
+
+String? resolveScriptingModule(String specifier, String from, Map<String, String> files) {
+  final name = specifier.trim();
+  final parts = name.startsWith('./') || name.startsWith('../')
+      ? (from.split('/')..removeLast())
+      : <String>[];
+  if (name.isEmpty || name.startsWith('/') || name.contains(r'\') || name.contains(':')) {
+    return null;
+  }
+  for (final part in name.split('/')) {
+    if (part.isEmpty || part == '.') continue;
+    if (part == '..') {
+      if (parts.isEmpty) return null;
+      parts.removeLast();
+    } else {
+      parts.add(part);
+    }
+  }
+  final path = parts.join('/');
+  if (path.isNotEmpty && !isSafeScriptingPath(path)) return null;
+  if (files.containsKey(path)) return path;
+  // TS sources often use the .js name that tsc would emit. Prefer an exact JS
+  // match if present, then try the TypeScript counterpart.
+  if (path.endsWith('.js') || path.endsWith('.jsx')) {
+    final base = path.substring(0, path.lastIndexOf('.'));
+    for (final extension in ['ts', 'tsx']) {
+      if (files.containsKey('$base.$extension')) return '$base.$extension';
+    }
+  }
+  const extensions = ['tsx', 'ts', 'jsx', 'js', 'mjs', 'cjs', 'json'];
+  for (final base in [if (path.isNotEmpty) path, path.isEmpty ? 'index' : '$path/index']) {
+    for (final extension in extensions) {
+      if (files.containsKey('$base.$extension')) return '$base.$extension';
+    }
+  }
+  return null;
+}
+
+bool isScriptingBuiltin(String spec) =>
+    spec == 'scripting' ||
+    spec.startsWith('scripting/') ||
+    spec == 'react' ||
+    spec.startsWith('react/') ||
+    spec == 'grassbag' ||
+    spec == '@grassbag/scripting';
+
+typedef ScriptDependencyIssue = ({int line, int column, String message, bool missing});
+
+/// Walk parsed value imports / barrel re-exports; type-only clauses and
+/// commented-out imports are not runtime dependencies. Dynamic import remains
+/// a runtime concern, and a resolved symbol is not proof of platform parity.
+Iterable<ScriptDependencyIssue> scriptingDependencyIssues(
+  ScProgram program,
+  String path,
+  Map<String, String> files,
+) sync* {
+  const nodeAliases = {
+    'process',
+    'path',
+    'url',
+    'crypto',
+    'events',
+    'buffer',
+    'util',
+    'fs',
+    'fs/promises',
+    'os',
+    'querystring',
+    'assert',
+    'stream',
+    'string_decoder',
+    'http',
+    'https',
+    'zlib',
+    'vm',
+    'module',
+    'net',
+    'tls',
+    'timers',
+    'timers/promises'
+  };
+  final src = files[path] ?? '';
+  var cursor = 0, line = 1, column = 1;
+  for (final statement in program.body) {
+    final dep = switch (statement) {
+      ScImportDecl(:final source, :final offset) => (source, offset),
+      ScExportNamedDecl(:final source, :final offset) => (source, offset),
+      ScExportAllDecl(:final source, :final offset) => (source, offset),
+      _ => null,
+    };
+    if (dep == null || dep.$1 == null) continue;
+    final name = dep.$1!.trim();
+    if (isScriptingBuiltin(name)) continue;
+    final node = name.startsWith('node:') ? name.substring(5) : name;
+    String message;
+    final missing = !nodeAliases.contains(node);
+    if (!missing) {
+      if (!{'net', 'tls', 'vm', 'module'}.contains(node)) continue;
+      message = '“$name” 仅提供兼容占位，不能保证系统功能可用。';
+    } else {
+      if (resolveScriptingModule(name, path, files) != null) continue;
+      final safe = name.startsWith('https:') || name.startsWith('http:') ? '远程模块' : name;
+      final reason = name.startsWith('.') ? '无法解析相对模块' : '找不到依赖';
+      message = '$reason “$safe”。请将模块加入包内并使用相对路径，不会自动下载。';
+    }
+    while (cursor < dep.$2 && cursor < src.length) {
+      if (src.codeUnitAt(cursor++) == 10) {
+        line++;
+        column = 1;
+      } else {
+        column++;
+      }
+    }
+    yield (line: line, column: column, message: message, missing: missing);
+  }
+}

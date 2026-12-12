@@ -60,11 +60,13 @@ class ScImportSpecifier {
 class ScImportDecl extends ScStmt {
   const ScImportDecl({
     required this.source,
+    this.offset = 0,
     this.defaultName,
     this.namespaceName,
     this.named = const [],
   });
   final String source;
+  final int offset;
   final String? defaultName;
   final String? namespaceName;
   final List<ScImportSpecifier> named;
@@ -79,15 +81,18 @@ class ScExportNamedDecl extends ScStmt {
   const ScExportNamedDecl({
     this.declaration,
     this.specifiers = const [],
+    this.offset = 0,
     this.source,
   });
   final ScStmt? declaration;
   final List<ScImportSpecifier> specifiers;
+  final int offset;
   final String? source;
 }
 
 class ScExportAllDecl extends ScStmt {
-  const ScExportAllDecl({required this.source, this.alias});
+  const ScExportAllDecl({required this.source, this.alias, this.offset = 0});
+  final int offset;
   final String source;
   final String? alias;
 }
@@ -494,6 +499,16 @@ class ScriptingParser {
   final String _src;
   final int _len;
   int _pos = 0;
+  // A failed arrow-parameter probe can recursively read default expressions twice.
+  // Remember negative parenthesized probes, not the AST or user source, so nested
+  // assignments in bundled JS do not branch exponentially. Limit hostile inputs.
+  final _notArrow = <int>{};
+  late int _remaining = 100000 + _len * 160;
+  late final List<int> _starts = [
+    0,
+    for (var i = 0; i < _len; i++)
+      if (_src.codeUnitAt(i) == 10) i + 1
+  ];
 
   static ScProgram parse(String source) {
     final p = ScriptingParser(source);
@@ -502,17 +517,17 @@ class ScriptingParser {
 
   ({int line, int col}) _lineCol([int? at]) {
     final target = (at ?? _pos).clamp(0, _len);
-    var line = 1;
-    var col = 1;
-    for (var i = 0; i < target; i++) {
-      if (_src.codeUnitAt(i) == 0x0A) {
-        line++;
-        col = 1;
+    var lo = 0;
+    var hi = _starts.length;
+    while (lo + 1 < hi) {
+      final mid = (lo + hi) >> 1;
+      if (_starts[mid] <= target) {
+        lo = mid;
       } else {
-        col++;
+        hi = mid;
       }
     }
-    return (line: line, col: col);
+    return (line: lo + 1, col: target - _starts[lo] + 1);
   }
 
   Never _fail(String msg, [int? at]) {
@@ -543,6 +558,7 @@ class ScriptingParser {
   bool _isSpace(int c) => c == 0x20 || c == 0x09 || c == 0x0D || c == 0x0A || c == 0xFEFF;
 
   void _skipWs() {
+    if (--_remaining < 0) _fail('语法分支过于复杂，建议拆分模块');
     if (_pos == 0 && _startsWith('#!')) {
       while (_pos < _len && _src.codeUnitAt(_pos) != 0x0A) {
         _pos++;
@@ -1404,6 +1420,7 @@ class ScriptingParser {
   }
 
   ScStmt _parseImportDecl() {
+    final offset = _pos;
     _matchKeyword('import');
     // Skip `import type ...` (but NOT `import type from './mod'` or `import type, { x } from './mod'`)
     var isTypeOnly = false;
@@ -1421,7 +1438,7 @@ class ScriptingParser {
     if (_peek() == 0x27 || _peek() == 0x22) {
       final src = _parseStringLiteral();
       _consumeOptionalSemicolon();
-      return isTypeOnly ? const ScEmptyStmt() : ScImportDecl(source: src);
+      return isTypeOnly ? const ScEmptyStmt() : ScImportDecl(source: src, offset: offset);
     }
     String? defaultName;
     String? namespaceName;
@@ -1453,6 +1470,7 @@ class ScriptingParser {
     _consumeOptionalSemicolon();
     if (isTypeOnly) return const ScEmptyStmt();
     return ScImportDecl(
+      offset: offset,
       source: source,
       defaultName: defaultName,
       namespaceName: namespaceName,
@@ -1511,6 +1529,7 @@ class ScriptingParser {
   }
 
   ScStmt _parseExportDecl() {
+    final offset = _pos;
     _matchKeyword('export');
     if (_matchKeyword('type')) {
       // Skip `export type Foo = ...`, `export type { ... }`, `export type * from '...'`
@@ -1614,14 +1633,14 @@ class ScriptingParser {
       _matchKeyword('from');
       final source = _parseStringLiteral();
       _consumeOptionalSemicolon();
-      return ScExportAllDecl(source: source, alias: alias);
+      return ScExportAllDecl(source: source, alias: alias, offset: offset);
     }
     if (_peek() == 0x7B) {
       final specs = _parseImportSpecifiers();
       String? source;
       if (_matchKeyword('from')) source = _parseStringLiteral();
       _consumeOptionalSemicolon();
-      return ScExportNamedDecl(specifiers: specs, source: source);
+      return ScExportNamedDecl(specifiers: specs, source: source, offset: offset);
     }
     final inner = _parseStmt();
     if (inner is ScEmptyStmt) return const ScEmptyStmt();
@@ -2335,8 +2354,13 @@ class ScriptingParser {
   }
 
   ScExpr _parseAssignment() {
-    final arrow = _tryParseArrowFunction();
-    if (arrow != null) return arrow;
+    _skipWs();
+    final start = _pos;
+    if (!_notArrow.contains(start)) {
+      final arrow = _tryParseArrowFunction();
+      if (arrow != null) return arrow;
+      if (_peek() == 0x28) _notArrow.add(start);
+    }
 
     final left = _parseConditional();
     _skipWs();

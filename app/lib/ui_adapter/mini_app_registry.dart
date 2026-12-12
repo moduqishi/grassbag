@@ -1,5 +1,6 @@
-import 'dart:async';
 import 'dart:convert';
+import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
@@ -54,112 +55,157 @@ class GbMiniAppRegistry extends ChangeNotifier {
         }
       } catch (_) {}
     }
+    if (_loaded && !force) return;
     _customApps = parsed;
     _loaded = true;
     notifyListeners();
   }
 
-  Future<void> upsertCustomApp(GbMiniAppPackage package) async {
-    await ensureLoaded();
+  // Serialize read-modify-write across incoming files, the IDE and AI RPCs.
+  // Do not mutate the in-memory catalog until storage acknowledged the batch.
+  Future<void>? _writes;
+  final _previous = <String, GbMiniAppPackage>{};
+
+  Future<T> _write<T>(Future<T> Function() body) async {
+    final pending = _writes;
+    final done = Completer<void>();
+    _writes = done.future;
+    try {
+      if (pending != null) await pending;
+      await ensureLoaded();
+      return await body();
+    } finally {
+      if (identical(_writes, done.future)) _writes = null;
+      done.complete();
+    }
+  }
+
+  Future<void> _persist(List<GbMiniAppPackage> next) async {
+    await GrassBagStorage.instance.saveCustomMiniApps(
+      [for (final app in next) app.toJson()],
+    );
+    _customApps = next;
+  }
+
+  static const importPrefix = 'gb-import-';
+  static bool isExternal(GbMiniAppPackage pkg) => pkg.importedCopy;
+  static bool skillsRequireConsent(GbMiniAppPackage pkg) => pkg.requiresSkillConsent;
+
+  GbMiniAppPackage? previousVersion(String id) => _previous[id];
+
+  /// One in-memory rollback per project, at most five recent projects or
+  /// 8 Mi UTF-16 code units in total. Never back up data, grants or secrets.
+  void _remember(GbMiniAppPackage? pkg) {
+    if (pkg == null || pkg.builtIn) return;
+    _previous.remove(pkg.id);
+    _previous[pkg.id] = pkg;
+    while (_previous.length > 5 ||
+        _previous.values
+                .expand((p) => p.files.values)
+                .fold<int>(0, (n, source) => n + source.length) >
+            8 * 1024 * 1024) {
+      _previous.remove(_previous.keys.first);
+    }
+  }
+
+  Future<void> _replace(GbMiniAppPackage package) async {
+    final old = findById(package.id);
     final stamped = package.copyWith(
       builtIn: false,
-      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      updatedAtMs: max(DateTime.now().millisecondsSinceEpoch, (old?.updatedAtMs ?? 0) + 1),
+      scriptingMeta: old != null && old.scriptingMeta['_gbAiReview'] == true
+          ? {...package.scriptingMeta, '_gbAiReview': true}
+          : package.scriptingMeta,
     );
-    final next = <GbMiniAppPackage>[
+    await _persist([
       stamped,
       for (final a in _customApps)
-        if (a.id != stamped.id) a,
-    ];
-    _customApps = next;
-    await GrassBagStorage.instance.saveCustomMiniApps(
-      [for (final a in next) a.toJson()],
-    );
+        if (a.id != stamped.id) a
+    ]);
+    if (old != null &&
+        (!mapEquals(old.files, stamped.files) ||
+            old.name != stamped.name ||
+            old.entryFile != stamped.entryFile ||
+            old.subtitle != stamped.subtitle)) {
+      _remember(old);
+    }
     notifyListeners();
   }
 
-  Future<void> deleteCustomApp(String id) async {
-    await ensureLoaded();
-    final next = _customApps.where((a) => a.id != id).toList(growable: false);
-    if (next.length == _customApps.length) return;
-    _customApps = next;
-    await GrassBagStorage.instance.saveCustomMiniApps(
-      [for (final a in next) a.toJson()],
-    );
-    await GrassBagStorage.instance.clearMiniAppState(id);
-    await GrassBagStorage.instance.clearMiniAppKv(id);
-    await GbMiniAppPermissionManager.instance.revokeAll(id);
-    notifyListeners();
-  }
+  Future<void> upsertCustomApp(GbMiniAppPackage package) => _write(() => _replace(package));
 
-  Future<GbMiniAppValidationResult> importFromJson(String rawJson) async {
-    final result = GbMiniAppValidationResult.parseAndValidateJson(rawJson);
-    if (!result.ok || result.package == null) return result;
-    await upsertCustomApp(result.package!);
-    return result;
-  }
+  /// The revision is checked under the same lock as the eventual write.
+  Future<bool> saveIfCurrent(GbMiniAppPackage package,
+          {required int? revision, bool Function()? stillCurrent}) =>
+      _write(() async {
+        final current = findById(package.id);
+        if (stillCurrent?.call() == false ||
+            current?.builtIn == true ||
+            current?.updatedAtMs != revision) {
+          return false;
+        }
+        await _replace(package);
+        return true;
+      });
 
-  /// Universal smart importer: auto-detects GrassBag JSON, Scripting TSX/TS/JS code,
-  /// `script.json` multi-file bundles, or `scripting://` / `https://scripting.fun/import_scripts?...` URLs!
-  Future<ScriptingImportResult> importSmartText(
-    String rawText, {
-    String? suggestedName,
-  }) async {
-    final trimmed = rawText.trim();
-    if (trimmed.startsWith('scripting://') ||
-        trimmed.startsWith('http://') ||
-        trimmed.startsWith('https://')) {
-      return importFromUrl(trimmed);
-    }
-    final res = ScriptingPackageImporter.importFromText(
-      trimmed,
-      suggestedName: suggestedName,
-    );
-    if (res.ok) {
-      for (final pkg in res.allPackages) {
-        await upsertCustomApp(pkg);
-      }
-    }
-    return res;
-  }
+  Future<bool> restorePrevious(String id, {required int revision}) => _write(() async {
+        final older = _previous[id];
+        if (older == null || findById(id)?.updatedAtMs != revision) return false;
+        await _replace(older);
+        return true;
+      });
 
-  /// Imports a real iOS `.scripting` / `.zip` archive (single OR multi-script bundle)
-  /// or `.tsx`/`.ts`/`.js`/`.json` file bytes!
-  Future<ScriptingImportResult> importArchiveBytes(
-    Uint8List bytes, {
-    String? fileName,
-  }) async {
-    final lower = (fileName ?? '').trim().toLowerCase();
-    final isZipMagic = bytes.length >= 4 &&
-        bytes[0] == 0x50 &&
-        bytes[1] == 0x4B &&
-        bytes[2] == 0x03 &&
-        bytes[3] == 0x04;
-    final ScriptingImportResult res;
-    if (isZipMagic || lower.endsWith('.scripting') || lower.endsWith('.zip')) {
-      res = ScriptingPackageImporter.importFromArchiveBytes(bytes, fileName: fileName);
-    } else {
-      res = ScriptingPackageImporter.importFromText(
-        utf8.decode(bytes, allowMalformed: true),
-        suggestedName: fileName,
-      );
-    }
-    if (res.ok) {
-      for (final pkg in res.allPackages) {
-        await upsertCustomApp(pkg);
-      }
-    }
-    return res;
-  }
+  Future<void> deleteCustomApp(String id) => _write(() async {
+        final next = _customApps.where((a) => a.id != id).toList(growable: false);
+        if (next.length == _customApps.length) return;
+        await _persist(next);
+        _previous.remove(id);
+        await GrassBagStorage.instance.clearMiniAppState(id);
+        await GrassBagStorage.instance.clearMiniAppKv(id);
+        await GbMiniAppPermissionManager.instance.revokeAll(id);
+        notifyListeners();
+      });
 
-  Future<ScriptingImportResult> importFromUrl(String rawUrl) async {
-    final res = await ScriptingPackageImporter.importFromUrl(rawUrl);
-    if (res.ok) {
-      for (final pkg in res.allPackages) {
-        await upsertCustomApp(pkg);
-      }
-    }
-    return res;
-  }
+  /// Review is read-only. In particular, a copied URL is not a download grant.
+  Future<GbMiniAppValidationResult> importFromJson(String rawJson) async =>
+      GbMiniAppValidationResult.parseAndValidateJson(rawJson);
+
+  Future<ScriptingImportResult> reviewText(String text, {String? suggestedName}) =>
+      text.length < 64 * 1024
+          ? Future.value(_parseText((text, suggestedName)))
+          : compute(_parseText, (text, suggestedName));
+  static ScriptingImportResult _parseText((String, String?) input) =>
+      ScriptingPackageImporter.importFromText(input.$1, suggestedName: input.$2);
+
+  Future<ScriptingImportResult> reviewBytes(Uint8List bytes, {String? fileName}) =>
+      compute(_parseBytes, (bytes, fileName));
+  static ScriptingImportResult _parseBytes((Uint8List, String?) input) =>
+      ScriptingPackageImporter.importFromArchiveBytes(input.$1, fileName: input.$2);
+
+  /// Installs only vetted copies, never updates a project by an untrusted id.
+  /// Fresh opaque ids isolate storage, permission overrides and enabled skills
+  /// even after an old project has been removed.
+  Future<List<GbMiniAppPackage>> installReviewed(Iterable<GbMiniAppPackage> selection) =>
+      _write(() async {
+        final packages = selection.toList(growable: false);
+        if (packages.isEmpty || packages.length > 64) throw ArgumentError('无效的项目数量');
+        final random = Random.secure();
+        final ids = allApps.map((a) => a.id).toSet();
+        final installed = <GbMiniAppPackage>[];
+        for (final pkg in packages) {
+          String id;
+          do {
+            id = importPrefix +
+                List.generate(16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'))
+                    .join();
+          } while (!ids.add(id));
+          installed.add(pkg.copyWith(
+              id: id, builtIn: false, updatedAtMs: DateTime.now().millisecondsSinceEpoch));
+        }
+        await _persist([...installed, ..._customApps]);
+        notifyListeners();
+        return installed;
+      });
 
   Future<GbMiniAppPackage> duplicateApp(GbMiniAppPackage source) async {
     await ensureLoaded();
@@ -184,6 +230,8 @@ class GbMiniAppRegistry extends ChangeNotifier {
   /// Resets in-memory cache for unit/widget tests.
   void resetForTest() {
     _loaded = false;
+    _writes = null;
+    _previous.clear();
     _customApps = const [];
   }
 
@@ -250,7 +298,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
 
 /// Starter multi-file Scripting TSX template (100% compatible with iOS Scripting + GrassBag SDK).
 GbMiniAppPackage createBlankScriptingTemplate() {
-  final ts = DateTime.now().millisecondsSinceEpoch % 10000;
+  final ts = DateTime.now().microsecondsSinceEpoch;
   const indexTsx = '''// @name 我的 Scripting TSX 小程序
 // @description 支持 React Hooks、SwiftUI 组件与 GrassBag 原生超级能力
 // @icon sparkles
@@ -436,7 +484,7 @@ export async function getCounter() {
 
 /// Starter template used when creating a blank Mini-App in the Studio Editor.
 GbMiniAppPackage createBlankMiniAppTemplate() {
-  final ts = DateTime.now().millisecondsSinceEpoch % 10000;
+  final ts = DateTime.now().microsecondsSinceEpoch;
   return GbMiniAppPackage(
     id: 'my-miniapp-$ts',
     name: '我的原生小程序',
@@ -536,7 +584,7 @@ final List<GbMiniAppPackage> kBuiltInMiniApps = <GbMiniAppPackage>[
   GbMiniAppPackage(
     id: 'scripting-showcase-studio',
     name: 'Scripting TSX 全组件体验馆',
-    subtitle: '完整适配 iOS Scripting TSX 语法、React Hooks、仪表盘、图表与原生交互控件',
+    subtitle: '用 Scripting TSX 和 React Hooks 搭建仪表盘与交互控件',
     icon: 'sparkles',
     accent: 'indigo',
     version: '2.0.0',

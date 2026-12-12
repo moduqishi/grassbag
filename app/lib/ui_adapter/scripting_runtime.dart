@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
+import 'scripting_modules.dart';
 import 'scripting_parser.dart';
 
 class ScriptingRuntimeError implements Exception {
@@ -442,6 +443,9 @@ class ScriptingEngine extends ChangeNotifier {
   int _activeHookIndex = 0;
 
   late final _JsEnv _globalEnv = _buildGlobalEnv();
+
+  /// Names only, for offline tooling. A binding can be a compatibility stub.
+  Set<String> get registeredExportNames => Set.unmodifiable(_scriptingExports().keys);
 
   bool get disposed => _disposed;
   bool get exited => _exited;
@@ -1018,37 +1022,8 @@ class ScriptingEngine extends ChangeNotifier {
   // Module Loading & Global Environment
   // -------------------------------------------------------------------------
 
-  String? _resolveModulePath(String specifier, String fromFile) {
-    var clean = specifier.trim();
-    if (clean.startsWith('./') || clean.startsWith('../')) {
-      final baseParts = fromFile.split('/')..removeLast();
-      for (final seg in clean.split('/')) {
-        if (seg.isEmpty || seg == '.') continue;
-        if (seg == '..') {
-          if (baseParts.isNotEmpty) baseParts.removeLast();
-        } else {
-          baseParts.add(seg);
-        }
-      }
-      clean = baseParts.join('/');
-    }
-    final candidates = <String>[
-      clean,
-      '$clean.tsx',
-      '$clean.ts',
-      '$clean.jsx',
-      '$clean.js',
-      '$clean.json',
-      '$clean/index.tsx',
-      '$clean/index.ts',
-      '$clean/index.jsx',
-      '$clean/index.js',
-    ];
-    for (final cand in candidates) {
-      if (files.containsKey(cand)) return cand;
-    }
-    return null;
-  }
+  String? _resolveModulePath(String specifier, String fromFile) =>
+      resolveScriptingModule(specifier, fromFile, files);
 
   Map<String, Object?> _scriptingExports() {
     final cached = _cachedScriptingExports;
@@ -1593,6 +1568,22 @@ class ScriptingEngine extends ChangeNotifier {
       },
       ...hooks,
       ...hostBindings,
+      // Constructors are available both as ECMAScript globals and as named
+      // Scripting imports. They share implementations, not placeholder tags.
+      'Headers': <String, Object?>{
+        '__gb_builtin_type__': 'Headers',
+        '__ctor__': ScriptingHostFunction.sync((a) => createJsHeaders(a.firstOrNull)),
+      },
+      'gradient': ScriptingHostFunction.sync((args) {
+        final first = args.firstOrNull;
+        final kind = first is String ? first : 'linear';
+        final options = first is String ? (args.length > 1 ? args[1] : null) : first;
+        return <String, Object?>{
+          if (options is Map) ...Map<String, Object?>.from(options),
+          if (options is List) (options.firstOrNull is Map ? 'stops' : 'colors'): options,
+          'type': kind,
+        };
+      }),
       'AbortController': _buildAbortControllerCtor(),
       'AbortSignal': _buildAbortSignalNamespace(),
     };
@@ -2519,11 +2510,6 @@ class ScriptingEngine extends ChangeNotifier {
     });
 
     // Standard Web & Scripting Fetch/Network classes: Headers, FormData, Blob, Request, Response, WebSocket
-    env.define('Headers', <String, Object?>{
-      '__gb_builtin_type__': 'Headers',
-      '__ctor__': ScriptingHostFunction.sync((a) => createJsHeaders(a.firstOrNull)),
-    });
-
     env.define('FormData', <String, Object?>{
       '__gb_builtin_type__': 'FormData',
       '__ctor__': ScriptingHostFunction.sync((_) => createJsFormData()),
@@ -4297,13 +4283,7 @@ class ScriptingEngine extends ChangeNotifier {
     return exports;
   }
 
-  bool _isBuiltinModule(String spec) =>
-      spec == 'scripting' ||
-      spec.startsWith('scripting/') ||
-      spec == 'react' ||
-      spec.startsWith('react/') ||
-      spec == 'grassbag' ||
-      spec == '@grassbag/scripting';
+  bool _isBuiltinModule(String spec) => isScriptingBuiltin(spec);
 
   Future<void> _execModuleStmtAsync(
     ScStmt stmt,

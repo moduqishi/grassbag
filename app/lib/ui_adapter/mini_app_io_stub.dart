@@ -23,6 +23,7 @@ class MiniAppHttpResponse {
 Future<MiniAppHttpResponse> miniAppHttpFetch(
   String url, {
   String method = 'GET',
+  bool scriptImport = false,
   Map<String, String> headers = const {},
   Uint8List? bodyBytes,
   Duration timeout = const Duration(seconds: 20),

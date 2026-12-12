@@ -30,6 +30,7 @@ class MiniAppHttpResponse {
 Future<MiniAppHttpResponse> miniAppHttpFetch(
   String url, {
   String method = 'GET',
+  bool scriptImport = false,
   Map<String, String> headers = const {},
   Uint8List? bodyBytes,
   Duration timeout = const Duration(seconds: 20),
@@ -39,6 +40,11 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
     throw ArgumentError('仅支持 http:// 或 https:// 网络请求: $url');
   }
   final init = JSObject();
+  if (scriptImport) {
+    init.setProperty('redirect'.toJS, 'error'.toJS);
+    init.setProperty('credentials'.toJS, 'omit'.toJS);
+    init.setProperty('referrerPolicy'.toJS, 'no-referrer'.toJS);
+  }
   init.setProperty('method'.toJS, method.toUpperCase().toJS);
   if (headers.isNotEmpty) {
     final hdrs = JSObject();
@@ -78,6 +84,34 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
     } catch (_) {}
   }
 
+  if (scriptImport) {
+    const limit = 16 * 1024 * 1024;
+    final body = resp.getProperty<JSObject?>('body'.toJS);
+    if (body == null) throw StateError('下载响应为空');
+    final reader = body.callMethod<JSObject>('getReader'.toJS);
+    final output = BytesBuilder(copy: false);
+    final elapsed = Stopwatch()..start();
+    try {
+      while (true) {
+        final remaining = timeout - elapsed.elapsed;
+        if (remaining <= Duration.zero) throw TimeoutException('下载超时');
+        final next =
+            await reader.callMethod<JSPromise<JSObject>>('read'.toJS).toDart.timeout(remaining);
+        if (next.getProperty<JSBoolean>('done'.toJS).toDart) break;
+        final chunk = next.getProperty<JSUint8Array>('value'.toJS).toDart;
+        if (output.length + chunk.length > limit) throw StateError('下载超过 16 MiB');
+        output.add(chunk);
+      }
+    } finally {
+      reader.callMethod<JSAny?>('cancel'.toJS);
+    }
+    return MiniAppHttpResponse(
+        status: status,
+        statusText: statusText,
+        url: finalUrl,
+        headers: respHeaders,
+        bodyBytes: output.takeBytes());
+  }
   final buf = await resp.callMethod<JSPromise<JSArrayBuffer>>('arrayBuffer'.toJS).toDart.timeout(timeout);
   final bytes = Uint8List.fromList(buf.toDart.asUint8List());
   return MiniAppHttpResponse(

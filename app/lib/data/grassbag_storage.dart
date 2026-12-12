@@ -520,14 +520,11 @@ class GrassBagStorage {
 
   Future<void> saveCustomMiniApps(List<Map<String, dynamic>> apps) async {
     final p = await _prefs();
-    if (p == null) return;
-    try {
-      if (apps.isEmpty) {
-        await p.remove(_kMiniAppsKey);
-      } else {
-        await p.setString(_kMiniAppsKey, jsonEncode(apps));
-      }
-    } catch (_) {}
+    if (p == null) throw StateError('无法打开项目存储');
+    final ok = apps.isEmpty
+        ? await p.remove(_kMiniAppsKey)
+        : await p.setString(_kMiniAppsKey, jsonEncode(apps));
+    if (!ok) throw StateError('项目保存失败，请检查可用空间');
   }
 
   Future<Map<String, dynamic>?> loadMiniAppState(String appId) async {

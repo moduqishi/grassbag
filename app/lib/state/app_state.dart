@@ -19,11 +19,9 @@ import '../theme/grassbag_glass.dart' show GrassBagGlassConfig, GrassBagHaptics;
 import '../theme/grassbag_theme.dart';
 import '../ui/chat/turn_process_widget.dart' show clearTurnProcessCaches;
 import '../ui/web/web_embed.dart';
-import '../ui_adapter/mini_app_ai_skill.dart';
 import '../ui_adapter/mini_app_registry.dart';
 import '../ui_adapter/mini_app_skill_registry.dart';
 import '../ui_adapter/mini_app_test_runner.dart';
-import '../ui_adapter/scripting_package_importer.dart';
 import '../ui_adapter/ui_protocol.dart';
 import 'default_fixtures.dart';
 import 'domain_models.dart';
@@ -1353,6 +1351,7 @@ class GrassBagAppState {
     this.pendingOutbox = const [],
     this.offlineUnsentNotice,
     this.pendingPairDeepLinkUri,
+    this.pendingMiniAppImports = const [],
     this.pendingLaunchMiniApp,
     this.pendingLaunchMiniAppOpenIde = false,
     this.pendingComposerInsert,
@@ -1601,6 +1600,7 @@ class GrassBagAppState {
   final List<PendingOutboxItem> pendingOutbox;
   final String? offlineUnsentNotice;
   final String? pendingPairDeepLinkUri;
+  final List<IncomingScriptingPayload> pendingMiniAppImports;
   final GbMiniAppPackage? pendingLaunchMiniApp;
   final bool pendingLaunchMiniAppOpenIde;
   final ComposerExternalInsert? pendingComposerInsert;
@@ -2376,6 +2376,7 @@ class GrassBagAppState {
     bool clearOfflineUnsentNotice = false,
     String? pendingPairDeepLinkUri,
     bool clearPendingPairDeepLinkUri = false,
+    List<IncomingScriptingPayload>? pendingMiniAppImports,
     GbMiniAppPackage? pendingLaunchMiniApp,
     bool? pendingLaunchMiniAppOpenIde,
     bool clearPendingLaunchMiniApp = false,
@@ -2638,6 +2639,7 @@ class GrassBagAppState {
       pendingPairDeepLinkUri: clearPendingPairDeepLinkUri
           ? null
           : (pendingPairDeepLinkUri ?? this.pendingPairDeepLinkUri),
+      pendingMiniAppImports: pendingMiniAppImports ?? this.pendingMiniAppImports,
       pendingLaunchMiniApp: clearPendingLaunchMiniApp
           ? null
           : (pendingLaunchMiniApp ?? this.pendingLaunchMiniApp),
@@ -8164,35 +8166,25 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(pendingPairDeepLinkUri: trimmed);
   }
 
-  /// Imports an OS-opened `.scripting`/`.zip`/`.tsx` file or `scripting://` link and queues it to launch.
+  /// Incoming OS intents are untrusted. They never initiate network, registry
+  /// or execution work. Keep only a bounded in-memory queue until shell review.
   Future<void> handleIncomingScriptingImport(IncomingScriptingPayload payload) async {
-    if (!mounted) return;
-    await GbMiniAppRegistry.instance.ensureLoaded();
-    if (!mounted) return;
-    ScriptingImportResult res;
-    if (payload.isFile) {
-      res = await GbMiniAppRegistry.instance.importArchiveBytes(
-        payload.bytes!,
-        fileName: payload.name,
-      );
-    } else if (payload.isUrl) {
-      showToast('正在下载并解析 Scripting 脚本包…', tone: ToastTone.info);
-      res = await GbMiniAppRegistry.instance.importFromUrl(payload.uri);
-    } else {
+    if (!mounted || (!payload.isFile && !payload.isUrl)) return;
+    final pending = state.pendingMiniAppImports;
+    final bytes =
+        pending.fold<int>(payload.bytes?.length ?? 0, (n, p) => n + (p.bytes?.length ?? 0));
+    if (pending.length >= 8 || bytes > 16 * 1024 * 1024 || payload.uri.length > 8192) {
+      showToast('待检查文件过多或过大，请分批导入', tone: ToastTone.warn);
       return;
     }
-    if (!mounted) return;
-    if (!res.ok || res.allPackages.isEmpty) {
-      showToast(res.errors.firstOrNull ?? '导入 Scripting 包失败', tone: ToastTone.error);
-      return;
-    }
-    final all = res.allPackages;
-    if (all.length > 1) {
-      showToast('已批量导入 ${all.length} 个小程序，正在打开「${all.first.name}」', tone: ToastTone.ok);
-    } else {
-      showToast('已导入小程序「${all.first.name}」', tone: ToastTone.ok);
-    }
-    state = state.copyWith(pendingLaunchMiniApp: all.first);
+    state = state.copyWith(pendingMiniAppImports: [...pending, payload]);
+  }
+
+  IncomingScriptingPayload? takeIncomingMiniApp() {
+    final queue = state.pendingMiniAppImports;
+    if (!mounted || queue.isEmpty) return null;
+    state = state.copyWith(pendingMiniAppImports: queue.sublist(1));
+    return queue.first;
   }
 
   GbMiniAppPackage? consumePendingLaunchMiniApp() {
@@ -8300,15 +8292,42 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final trimmed = prompt.trim();
     if (trimmed.isEmpty) return false;
 
+    final host = state.activeHostId;
+    final session = state.activeSessionId;
+    final lifetime = _temporaryLifetime;
+    bool stillHere() =>
+        mounted &&
+        host == state.activeHostId &&
+        session == state.activeSessionId &&
+        !state.isTemporaryChat &&
+        lifetime == _temporaryLifetime;
+    if (!autoSend && getComposerDraftForActiveHost().trim().isNotEmpty) {
+      showToast('主对话有未发送草稿，未覆盖原内容', tone: ToastTone.warn);
+      return false;
+    }
+    if (state.isTemporaryChat) {
+      showToast('临时聊天不保存项目或传递源码，请先返回普通对话', tone: ToastTone.warn);
+      return false;
+    }
     if (package != null) {
-      await GbMiniAppRegistry.instance.upsertCustomApp(package);
+      if (package.importedCopy) {
+        showToast('外部源码不会自动提供给 AI，请选择要分享的代码片段', tone: ToastTone.warn);
+        return false;
+      }
+      final registry = GbMiniAppRegistry.instance;
+      await registry.ensureLoaded();
+      if (!stillHere()) return false;
+      if (registry.findById(package.id) == null &&
+          !await registry.saveIfCurrent(package, revision: null, stillCurrent: stillHere)) {
+        return false;
+      }
+      if (!stillHere()) return false;
       if (state.connectionPhase == ConnectionPhase.connected) {
         await syncMiniAppCatalogNow();
       }
     }
 
-    unawaited(GbMiniAppAiSkill.installToLocalDsh());
-
+    if (!stillHere()) return false;
     final connected = state.connectionPhase == ConnectionPhase.connected;
     if (connected &&
         presetId != null &&
@@ -8318,7 +8337,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       await setPreset(presetId, alsoSetDefault: false);
     }
 
-    if (autoSend && connected) {
+    if (!stillHere()) return false;
+    if (autoSend && connected && state.connectionPhase == ConnectionPhase.connected) {
       final ok = await sendPrompt(trimmed);
       if (ok) {
         showToast(toastMessage ?? '已在主对话中发起小程序 AI 协作', tone: ToastTone.ok);
@@ -8326,6 +8346,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return ok;
     }
 
+    if (getComposerDraftForActiveHost().trim().isNotEmpty) {
+      showToast('主对话有未发送草稿，未覆盖原内容', tone: ToastTone.warn);
+      return false;
+    }
     prefillComposerPrompt(trimmed, focus: true);
     showToast(
       toastMessage ??
@@ -8337,6 +8361,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return false;
   }
 
+  MiniAppBuildApproval? reviewMiniAppBuild;
+
   Future<void> _handleIncomingMiniAppRpc(
     GbridgeClient client, {
     required String callId,
@@ -8344,11 +8370,23 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required Map<String, dynamic> payload,
   }) async {
     try {
+      final hostId = state.activeHostId;
+      final session = state.activeSessionId;
+      final lifetime = _temporaryLifetime;
+      bool current() =>
+          mounted &&
+          identical(_liveClient, client) &&
+          hostId == state.activeHostId &&
+          session == state.activeSessionId &&
+          !state.isTemporaryChat &&
+          lifetime == _temporaryLifetime;
       final result = await GbMiniAppTestRunner.handleDshMiniAppRpc(
         op: op,
         payload: payload,
         appState: state,
         appController: this,
+        approveBuild: reviewMiniAppBuild,
+        stillCurrent: current,
       );
       if (!identical(_liveClient, client)) return;
       await client.respondMiniAppRpc(

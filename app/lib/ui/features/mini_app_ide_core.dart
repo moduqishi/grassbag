@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 
 import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/scripting_modules.dart';
 import '../../ui_adapter/ui_adapter.dart';
 
 // ---------------------------------------------------------------------------
@@ -1351,7 +1352,9 @@ export function $compName({ title }: ${compName}Props) {
     if (!isScripting) {
       final res = GbMiniAppValidationResult.parseAndValidateJson(_files['schema.json'] ?? '');
       if (res.ok && res.package != null) {
-        _package = res.package!;
+        final parsed = res.package!;
+        _package =
+            parsed.copyWith(id: _package.id, builtIn: false, updatedAtMs: _package.updatedAtMs);
         _diagnostics = const [];
       } else {
         _diagnostics = [
@@ -1381,6 +1384,11 @@ export function $compName({ title }: ${compName}Props) {
           final decoded = jsonDecode(content);
           if (decoded is Map) {
             nextMeta = Map<String, dynamic>.from(decoded);
+            // This is local provenance, not a permission the manifest can erase.
+            if (_package.scriptingMeta['_gbAiReview'] == true) {
+              nextMeta['_gbAiReview'] = true;
+            }
+
             if (decoded['name']?.toString().trim().isNotEmpty == true) {
               nextName = decoded['name'].toString().trim();
             }
@@ -1403,12 +1411,15 @@ export function $compName({ title }: ${compName}Props) {
         } catch (e) {
           diags.add(IdeDiagnostic(file: path, line: 1, column: 1, message: 'JSON 格式错误: $e'));
         }
-      } else if (lower.endsWith('.tsx') ||
-          lower.endsWith('.ts') ||
-          lower.endsWith('.jsx') ||
-          lower.endsWith('.js')) {
+      } else if (isScriptModule(lower)) {
         try {
-          ScriptingParser.parse(content);
+          final ast = ScriptingParser.parse(content);
+          for (final issue in scriptingDependencyIssues(ast, path, _files)) {
+            if (issue.missing) {
+              diags.add(IdeDiagnostic(
+                  file: path, line: issue.line, column: issue.column, message: issue.message));
+            }
+          }
         } on ScriptingSyntaxError catch (e) {
           diags.add(IdeDiagnostic(
             file: path,

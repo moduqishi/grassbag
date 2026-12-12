@@ -333,6 +333,7 @@ export async function runAiSuite() {
     test('handleDshMiniAppRpc executes full DSH AI build -> test -> list -> inspect -> call_skill loop', () async {
       final buildRes = await GbMiniAppTestRunner.handleDshMiniAppRpc(
         op: 'build',
+        approveBuild: (proposal) async => proposal.report.passed,
         payload: {
           'appId': 'dsh-built-countdown',
           'name': 'AI 倒数日',
@@ -380,6 +381,12 @@ Navigation.present(
       expect(buildRes['ok'], isTrue, reason: buildRes.toString());
       expect(buildRes['saved'], isTrue);
       expect((buildRes['skills'] as List).length, 1);
+      final blocked = await GbMiniAppTestRunner.handleDshMiniAppRpc(
+          op: 'call_skill',
+          payload: const {'appId': 'dsh-built-countdown', 'skillId': 'add_event'});
+      expect(blocked['ok'], false, reason: 'AI 不得自行启用技能');
+      await GbMiniAppSkillRegistry.instance
+          .setSkillEnabled('dsh-built-countdown', 'add_event', true);
 
       final listRes = await GbMiniAppTestRunner.handleDshMiniAppRpc(op: 'list', payload: const {});
       expect(listRes['ok'], isTrue);

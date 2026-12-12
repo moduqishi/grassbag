@@ -490,7 +490,12 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
       final p = GbMiniAppPermission.fromId(raw);
       if (p != null) found.add(p);
     }
-    final combined = pkg.files.values.join('\n');
+    final combined = pkg.files.entries
+        .where((e) =>
+            RegExp(r'\.(?:[jt]sx?|[mc]js|json)$', caseSensitive: false).hasMatch(e.key) &&
+            !e.value.startsWith('data:'))
+        .map((e) => e.value)
+        .join('\n');
     if (combined.isNotEmpty) {
       void match(RegExp re, GbMiniAppPermission perm) {
         if (re.hasMatch(combined)) found.add(perm);
@@ -499,7 +504,8 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
       match(RegExp(r'\bStorage\b'), GbMiniAppPermission.storage);
       match(RegExp(r'\bHapticFeedback\b|\bhaptic\b'), GbMiniAppPermission.haptics);
       match(RegExp(r'\bDevice\b'), GbMiniAppPermission.device);
-      match(RegExp(r'\bfetch\s*\(|\bnew\s+WebSocket\b'), GbMiniAppPermission.network);
+      match(RegExp(r'\b(fetch|Network|WebSocket|SSHClient|WebScraper)\b'),
+          GbMiniAppPermission.network);
       match(RegExp(r'\b(Pasteboard|Clipboard)\b'), GbMiniAppPermission.clipboard);
       match(RegExp(r'\bNotification\b'), GbMiniAppPermission.notifications);
       match(RegExp(r'\b(FileManager|DocumentPicker)\b'), GbMiniAppPermission.files);

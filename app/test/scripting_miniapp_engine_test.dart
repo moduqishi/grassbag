@@ -1669,7 +1669,8 @@ await main()
       expect(_collectVNodeTexts(tree!), contains('true,true,true,true,true,true'));
     });
 
-    test('App controller auto-imports incoming .scripting archive and queues immediate launch', () async {
+    test('App controller queues incoming .scripting archive without installing or launching',
+        () async {
       final zipBytes = _buildDeflateZip({
         'WeatherNote/script.json': Uint8List.fromList(
           utf8.encode(jsonEncode({'name': 'WeatherNote', 'description': 'Incoming package test'})),
@@ -1689,12 +1690,9 @@ await main()
           bytes: zipBytes,
         ),
       );
-      final imported = ctrl.state.pendingLaunchMiniApp;
-      expect(imported, isNotNull);
-      expect(imported!.name, 'WeatherNote');
-
-      final consumed = ctrl.consumePendingLaunchMiniApp();
-      expect(consumed?.id, imported.id);
+      expect(ctrl.state.pendingMiniAppImports.single.name, 'WeatherNote.scripting');
+      expect(ctrl.takeIncomingMiniApp()?.bytes, zipBytes);
+      expect(ctrl.state.pendingMiniAppImports, isEmpty);
       expect(ctrl.state.pendingLaunchMiniApp, isNull);
     });
 

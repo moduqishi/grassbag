@@ -136,11 +136,17 @@ class _ZipInternalRecord {
     required this.entry,
     required this.method,
     required this.localHeaderOffset,
+    required this.crc,
+    required this.rawName,
+    required this.flags,
   });
 
   final ArchiveEntry entry;
   final int method;
   final int localHeaderOffset;
+  final int crc;
+  final String rawName;
+  final int flags;
 }
 
 bool _isZipMagic(Uint8List b) =>
@@ -251,7 +257,7 @@ Map<String, String> _parsePaxRecords(Uint8List slice) {
   return out;
 }
 
-List<_ZipInternalRecord>? _parseZipCentralDirectory(Uint8List b) {
+List<_ZipInternalRecord>? _parseZipCentralDirectory(Uint8List b, {bool forImport = false}) {
   if (b.length < 22) return null;
   final minOff = math.max(0, b.length - (65535 + 22));
   var eocdOff = -1;
@@ -290,6 +296,15 @@ List<_ZipInternalRecord>? _parseZipCentralDirectory(Uint8List b) {
   }
 
   if (cdOff < 0 || cdOff + cdSize > b.length) return null;
+  if (forImport &&
+      (cdOff + cdSize != eocdOff ||
+          _readU16LE(b, eocdOff + 4) != 0 ||
+          _readU16LE(b, eocdOff + 6) != 0 ||
+          _readU16LE(b, eocdOff + 8) != _readU16LE(b, eocdOff + 10))) {
+    throw const FormatException('不支持分卷或异常的 ZIP 目录');
+  }
+  final seen = <String>{};
+  var total = 0;
   final out = <_ZipInternalRecord>[];
   var pos = cdOff;
   final end = cdOff + cdSize;
@@ -309,11 +324,14 @@ List<_ZipInternalRecord>? _parseZipCentralDirectory(Uint8List b) {
     var localOff = _readU32LE(b, pos + 42);
 
     final nextPos = pos + 46 + nameLen + extraLen + commentLen;
-    if (nextPos > b.length) break;
+    if (nextPos > b.length || (forImport && nextPos > end)) break;
+    if (forImport && (out.length >= 1024 || nameLen == 0 || nameLen > 1024)) {
+      throw const FormatException('文件数超过 1024 或路径长度异常');
+    }
 
     final rawName = utf8.decode(
       Uint8List.sublistView(b, pos + 46, pos + 46 + nameLen),
-      allowMalformed: true,
+      allowMalformed: !forImport,
     );
 
     // Parse ZIP64 extra field (header ID 0x0001) if needed
@@ -346,6 +364,34 @@ List<_ZipInternalRecord>? _parseZipCentralDirectory(Uint8List b) {
 
     final isDir = rawName.endsWith('/') || rawName.endsWith('\\');
     final norm = _normalizeArchiveEntryPath(rawName);
+    if (forImport) {
+      final kind = (_readU32LE(b, pos + 38) >> 16) & 0xf000;
+      if (kind != 0 && kind != 0x8000 && kind != 0x4000) {
+        throw const FormatException('压缩包含链接或非常规文件');
+      }
+      if ((flags & 0x2041) != 0 || (method != 0 && method != 8)) {
+        throw const FormatException('不支持加密或非常规压缩方式，请导出未加密的 ZIP 源码包');
+      }
+      if (norm.isEmpty ||
+          rawName.startsWith('/') ||
+          rawName.startsWith('\\') ||
+          RegExp(r'[:\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]').hasMatch(rawName) ||
+          !seen.add(norm.toLowerCase())) {
+        throw const FormatException('压缩包含不安全或重复路径');
+      }
+      total += uncompSize;
+      if (uncompSize < 0 ||
+          compSize < 0 ||
+          localOff < 0 ||
+          localOff + 30 > cdOff ||
+          localOff + 30 + _readU16LE(b, localOff + 26) + _readU16LE(b, localOff + 28) + compSize >
+              cdOff ||
+          uncompSize > 2 * 1024 * 1024 ||
+          total > 32 * 1024 * 1024 ||
+          (isDir && uncompSize != 0)) {
+        throw const FormatException('文件大小异常，单文件上限 2 MiB，解包总计上限 32 MiB');
+      }
+    }
     if (norm.isNotEmpty) {
       final parts = norm.split('/');
       out.add(
@@ -361,12 +407,58 @@ List<_ZipInternalRecord>? _parseZipCentralDirectory(Uint8List b) {
           ),
           method: method,
           localHeaderOffset: localOff,
+          crc: _readU32LE(b, pos + 16),
+          rawName: rawName,
+          flags: flags,
         ),
       );
     }
     pos = nextPos;
   }
+  if (forImport && (pos != end || out.length != _readU16LE(b, eocdOff + 10))) {
+    throw const FormatException('压缩包目录不完整');
+  }
   return out;
+}
+
+/// A fail-closed in-memory import path. Unlike best-effort file previews it
+/// validates every member before returning anything. Never writes to disk.
+Map<String, Uint8List> readCheckedScriptZip(Uint8List bytes,
+    {required int Function(Uint8List) crc32, int maxTotal = 32 * 1024 * 1024}) {
+  if (bytes.length > 16 * 1024 * 1024) throw const FormatException('压缩包上限 16 MiB');
+  final records = _parseZipCentralDirectory(bytes, forImport: true);
+  if (records == null || records.isEmpty) throw const FormatException('ZIP 为空或已损坏');
+  final output = <String, Uint8List>{};
+  final expanded = records.fold<int>(0, (sum, r) => sum + r.entry.size);
+  if (expanded > maxTotal) throw const FormatException('合集解包总计超过 32 MiB');
+  final sorted = records.toList()
+    ..sort((a, b) => a.localHeaderOffset.compareTo(b.localHeaderOffset));
+  var end = 0;
+  for (final record in sorted) {
+    final e = record.entry;
+    final off = record.localHeaderOffset;
+    if (off < end ||
+        off + 30 > bytes.length ||
+        _readU32LE(bytes, off) != 0x04034b50 ||
+        _readU16LE(bytes, off + 6) != record.flags ||
+        _readU16LE(bytes, off + 8) != record.method) {
+      throw const FormatException('ZIP 文件头与目录不匹配');
+    }
+    final nameEnd = off + 30 + _readU16LE(bytes, off + 26);
+    final dataOffset = nameEnd + _readU16LE(bytes, off + 28);
+    end = dataOffset + e.compressedSize;
+    if (end > bytes.length ||
+        utf8.decode(Uint8List.sublistView(bytes, off + 30, nameEnd)) != record.rawName) {
+      throw const FormatException('ZIP 文件名或长度不匹配');
+    }
+    final compressed = Uint8List.sublistView(bytes, dataOffset, end);
+    final data = record.method == 0 ? compressed : inflateRawBytes(compressed, maxBytes: e.size);
+    if (data == null || data.length != e.size || crc32(data) != record.crc) {
+      throw FormatException('解包或校验失败：${e.path}');
+    }
+    if (!e.isDir) output[e.path] = data;
+  }
+  return output;
 }
 
 List<ArchiveEntry> _sortArchiveEntries(List<ArchiveEntry> list) {

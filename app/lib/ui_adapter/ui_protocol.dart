@@ -179,6 +179,8 @@ class GbMiniAppPackage {
   final int updatedAtMs;
 
   bool get isScripting => runtimeKind == GbMiniAppRuntimeKind.scripting;
+  bool get importedCopy => id.startsWith('gb-import-');
+  bool get requiresSkillConsent => importedCopy || scriptingMeta['_gbAiReview'] == true;
 
   String get entrySource =>
       files[entryFile] ??

@@ -10,6 +10,7 @@ import 'mini_app_capabilities.dart';
 import 'mini_app_registry.dart';
 import 'mini_app_runtime.dart';
 import 'scripting_runtime.dart';
+import 'scripting_package_importer.dart';
 import 'ui_protocol.dart';
 
 /// Single typed input parameter of a Mini-App registered AI Skill.
@@ -294,6 +295,7 @@ class GbMiniAppSkillSpec {
     GbMiniAppPackage pkg, {
     Map<String, String>? overrideFiles,
   }) {
+    if (pkg.isScripting && ScriptingPackageImporter.isExtensionOnly(pkg.entryFile)) return const [];
     final files = overrideFiles ?? pkg.files;
     final byId = <String, GbMiniAppSkillSpec>{};
     final defaultEntry = files.containsKey('skills.ts')
@@ -545,6 +547,16 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
     _rebuildCache();
   }
 
+  GbMiniAppSkillSpec _withConsent(GbMiniAppPackage pkg, GbMiniAppSkillSpec spec) {
+    final enabled = _enabledOverrides[_key(pkg, spec.id)] ??
+        (!GbMiniAppRegistry.skillsRequireConsent(pkg) && spec.enabled);
+    return spec.copyWith(enabled: enabled);
+  }
+
+  String _key(GbMiniAppPackage pkg, String id) => GbMiniAppRegistry.skillsRequireConsent(pkg)
+      ? '${pkg.id}.$id@${pkg.updatedAtMs}'
+      : '${pkg.id}.$id';
+
   void _rebuildCache({bool notify = true}) {
     final out = <GbMiniAppSkillSpec>[];
     for (final pkg in GbMiniAppRegistry.instance.allApps) {
@@ -559,8 +571,7 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
         }
       }
       for (final s in byId.values) {
-        final override = _enabledOverrides[s.qualifiedId];
-        out.add(override != null ? s.copyWith(enabled: override) : s);
+        out.add(_withConsent(pkg, s));
       }
     }
     _cachedAllSkills = out;
@@ -572,10 +583,7 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
     if (pkg == null) return const <GbMiniAppSkillSpec>[];
     final raw = GbMiniAppSkillSpec.extractFromPackage(pkg, overrideFiles: overrideFiles);
     return [
-      for (final s in raw)
-        _enabledOverrides.containsKey(s.qualifiedId)
-            ? s.copyWith(enabled: _enabledOverrides[s.qualifiedId]!)
-            : s,
+      for (final s in raw) _withConsent(pkg, s),
     ];
   }
 
@@ -596,7 +604,9 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
   }
 
   Future<void> setSkillEnabled(String appId, String skillId, bool enabled) async {
-    final key = '$appId.$skillId';
+    final pkg = GbMiniAppRegistry.instance.findById(appId);
+    if (pkg == null) return;
+    final key = _key(pkg, skillId);
     _enabledOverrides[key] = enabled;
     _rebuildCache();
     try {
@@ -649,13 +659,23 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
     GbMiniAppSkillSpec? spec;
     for (final s in pkgSkills) {
       if (s.id == skillId) {
-        final ov = _enabledOverrides[s.qualifiedId];
-        spec = ov != null ? s.copyWith(enabled: ov) : s;
+        spec = _withConsent(pkg, s);
         break;
       }
     }
     spec ??= findSkill(pkg.id, skillId);
 
+    if (spec == null &&
+        (caller == 'dsh_ai' ||
+            caller == 'miniapp' ||
+            GbMiniAppRegistry.skillsRequireConsent(pkg))) {
+      return GbMiniAppSkillExecutionResult(
+          ok: false,
+          appId: pkg.id,
+          skillId: skillId,
+          error: '该技能尚未注册或授权',
+          durationMs: sw.elapsedMilliseconds);
+    }
     if (spec != null && !spec.enabled) {
       return GbMiniAppSkillExecutionResult(
         ok: false,
@@ -976,17 +996,18 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
       'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
       'apps': [
         for (final a in apps)
-          <String, dynamic>{
-            'id': a.id,
-            'name': a.name,
-            'subtitle': a.subtitle,
-            'icon': a.icon,
-            'runtimeKind': a.runtimeKind.name,
-            'builtIn': a.builtIn,
-            'entryFile': a.entryFile,
-            'fileCount': a.files.length,
-            'skillCount': skillsForApp(a.id).where((s) => s.enabled).length,
-          },
+          if (!GbMiniAppRegistry.isExternal(a) || enabledSkills.any((s) => s.appId == a.id))
+            <String, dynamic>{
+              'id': a.id,
+              'name': a.name,
+              'subtitle': a.subtitle,
+              'icon': a.icon,
+              'runtimeKind': a.runtimeKind.name,
+              'builtIn': a.builtIn,
+              'entryFile': a.entryFile,
+              'fileCount': a.files.length,
+              'skillCount': skillsForApp(a.id).where((s) => s.enabled).length,
+            },
       ],
       'skills': [
         for (final s in enabledSkills) s.toJson(),

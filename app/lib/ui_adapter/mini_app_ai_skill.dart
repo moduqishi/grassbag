@@ -877,6 +877,7 @@ metadata:
     bool preferScripting = true,
     bool includeAiSkill = false,
     bool isNewApp = false,
+    String acceptance = '',
   }) {
     final sb = StringBuffer();
     final cleanReq = userInstruction.trim();
@@ -888,20 +889,25 @@ metadata:
       sb.writeln('请帮我构建一个 $modeLabel：');
       sb.writeln(cleanReq.isNotEmpty ? cleanReq : '请设计并实现一个精致实用的原生小程序');
       sb.writeln();
+      sb.writeln('先用三句话列出首屏、核心操作、数据与权限，再做一个可离线试用的版本。');
+      sb.writeln(
+          '验收：${acceptance.trim().isEmpty ? '空状态有下一步，完成一次核心操作，退出再打开仍符合预期。' : acceptance.trim()}');
+      sb.writeln('不要加入未要求的网络请求、系统权限或真实个人数据。');
       sb.writeln('要求：');
       if (preferScripting) {
         sb.writeln(
-          '- 请严格遵循内置 `grassbag-miniapp-builder` Skill 与 iOS HIG 液态玻璃规范，直接调用 `miniapp_build` 创建并自动完成三阶段沙箱自测（若未通过请自动修复直到 `passed: true`）。',
+          '- 调用 `miniapp_build` 创建，包含可执行的 `runTests()` 验证核心行为。读取 testReport，按文件行号修复；最多两轮，不得以删除测试或降级功能求通过。',
         );
         if (includeAiSkill) {
           sb.writeln(
             '- 请同时在 `script.json` 的 `"skills"` 中注册 1~2 个高实用价值的 AI 技能（并在 `skills.ts` 导出对应的 async 处理函数读写同一份 `Storage` 数据），并导出 `runTests()` 自测函数。',
           );
         }
-        sb.writeln('- 测试通过后可调用 `miniapp_open` 让我立即预览效果。');
+        if (!includeAiSkill) sb.writeln('- 不要创建或注册 AI 技能。');
+        sb.writeln('- 仅在我确认且 saved=true 后说明如何预览和还原。若 retryable=false、取消或超时，停止操作。不要自动运行或发布。');
       } else {
         sb.writeln(
-          '- 请输出合法的 GbUiProtocol v$kGbUiProtocolVersion 声明式 JSON 配置，或通过 `miniapp_build` 直接保存并自测。',
+          '- 仅输出合法的 GbUiProtocol v$kGbUiProtocolVersion 声明式 JSON 配置，供我在工坊检查和导入。不要用 TSX 工具保存。',
         );
       }
       return sb.toString().trim();
@@ -941,7 +947,7 @@ metadata:
 
     sb.writeln();
     sb.writeln(
-      '请先调用 `miniapp_inspect({ appId: "${package.id}" })` 读取最新保存源码，按 `grassbag-miniapp-builder` Skill 规范通过 `miniapp_build` 更新并确保三阶段自测全部通过，完成后可调用 `miniapp_open` 预览。',
+      '请先调用 `miniapp_inspect({ appId: "${package.id}" })` 读取保存版本，把 app.revision 作为 baseRevision 传给 `miniapp_build`，保留无关文件和现有权限，补齐回归测试。只在 retryable=true 时按文件行号修复，最多两轮；如拒绝、超时或冲突请停止。只有 saved=true 才算完成，不要自动运行。',
     );
     return sb.toString().trim();
   }

@@ -6,9 +6,11 @@ import 'package:flutter/widgets.dart';
 
 import '../state/app_state.dart';
 import 'mini_app_capabilities.dart';
+import 'mini_app_permissions.dart';
 import 'mini_app_registry.dart';
 import 'mini_app_skill_registry.dart';
 import 'scripting_package_importer.dart';
+import 'scripting_modules.dart';
 import 'scripting_parser.dart';
 import 'scripting_runtime.dart';
 import 'ui_protocol.dart';
@@ -160,6 +162,16 @@ class GbMiniAppTestReport {
 }
 
 /// Deterministic headless automated test & diagnostic suite for GrassBag Mini-Apps.
+/// Immutable review data stays local and is never included in the tool reply.
+typedef MiniAppBuildReview = ({
+  GbMiniAppPackage? previous,
+  GbMiniAppPackage candidate,
+  GbMiniAppTestReport report,
+  List<String> changed,
+  List<String> deleted,
+});
+typedef MiniAppBuildApproval = Future<bool> Function(MiniAppBuildReview proposal);
+
 class GbMiniAppTestRunner {
   const GbMiniAppTestRunner._();
 
@@ -190,10 +202,6 @@ class GbMiniAppTestRunner {
   static final RegExp _bannedDomApiRe = RegExp(
     r'\b(document\.(?:getElementById|querySelector|createElement|body)|window\.alert)\b',
   );
-  static final RegExp _relativeImportRe = RegExp(
-    r'''(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?["'](\.{1,2}/[^"']+)["']''',
-  );
-
   /// Executes the full 3-stage headless test suite on [package] (optionally overriding [files]).
   static Future<GbMiniAppTestReport> runFullSuite(
     GbMiniAppPackage package, {
@@ -215,6 +223,17 @@ class GbMiniAppTestRunner {
         : package;
     final files = effectivePkg.files;
     final discoveredSkills = GbMiniAppSkillSpec.extractFromPackage(effectivePkg);
+    if (effectivePkg.isScripting &&
+        ScriptingPackageImporter.isExtensionOnly(effectivePkg.entryFile)) {
+      syntaxErrors.add('系统扩展入口不能在应用中执行，已保留静态诊断');
+      checks.add(GbMiniAppTestCheck(
+          id: 'source_only',
+          stage: 'syntax',
+          title: '系统扩展入口',
+          status: 'fail',
+          detail: syntaxErrors.first,
+          file: effectivePkg.entryFile));
+    }
 
     if (!effectivePkg.isScripting) {
       // Declarative GbUiProtocol JSON validation
@@ -299,13 +318,23 @@ class GbMiniAppTestRunner {
         continue;
       }
 
-      if (lower.endsWith('.tsx') ||
-          lower.endsWith('.ts') ||
-          lower.endsWith('.jsx') ||
-          lower.endsWith('.js')) {
+      if (isScriptModule(lower)) {
         parsedCodeFiles++;
         try {
-          ScriptingParser.parse(src);
+          final program = ScriptingParser.parse(src);
+          for (final issue in scriptingDependencyIssues(program, path, files)) {
+            final msg = '$path:${issue.line}:${issue.column} ${issue.message}';
+            if (issue.missing) syntaxErrors.add(msg);
+            checks.add(GbMiniAppTestCheck(
+              id: 'import_${path}_${issue.line}_${issue.column}',
+              stage: 'syntax',
+              title: '模块导入检查 ($path)',
+              status: issue.missing ? 'fail' : 'warn',
+              detail: msg,
+              file: path,
+              line: issue.line,
+            ));
+          }
         } catch (e) {
           final lineMatch = RegExp(r'第\s*(\d+)\s*行|line\s*(\d+)', caseSensitive: false)
               .firstMatch(e.toString());
@@ -323,24 +352,6 @@ class GbMiniAppTestRunner {
             file: path,
             line: line,
           ));
-        }
-
-        // Check broken relative module imports
-        for (final m in _relativeImportRe.allMatches(src)) {
-          final spec = m.group(1) ?? '';
-          if (spec.isEmpty) continue;
-          if (!_resolveRelativeExists(path, spec, files)) {
-            final msg = '$path: 无法解析相对模块 "$spec"';
-            syntaxErrors.add(msg);
-            checks.add(GbMiniAppTestCheck(
-              id: 'import_${path}_$spec',
-              stage: 'syntax',
-              title: '模块导入检查 ($path)',
-              status: 'fail',
-              detail: '相对路径 "$spec" 未在工程文件中找到对应模块',
-              file: path,
-            ));
-          }
         }
 
         // Check banned browser DOM primitives
@@ -386,7 +397,7 @@ class GbMiniAppTestRunner {
     if (syntaxErrors.isEmpty) {
       final bridge = MiniAppHostBridge(
         package: effectivePkg,
-        readAppState: () => appState,
+        validationOnly: true,
         persistKv: false,
       );
       final engine = ScriptingEngine(
@@ -557,7 +568,8 @@ class GbMiniAppTestRunner {
         final fn = exports['runTests'] ?? exports['__test__'];
         if (fn is! ScriptingCallable) continue;
         final res = await fn.callAsync(const []).timeout(const Duration(seconds: 4));
-        final resolved = res is ScriptingPromise ? await res.future : res;
+        final resolved =
+            res is ScriptingPromise ? await res.future.timeout(const Duration(seconds: 4)) : res;
         if (resolved == false || (resolved is Map && resolved['ok'] == false)) {
           final reason = resolved is Map ? (resolved['error'] ?? resolved['message'] ?? '自定义测试返回失败').toString() : 'runTests() 返回 false';
           runtimeErrors.add('$mod: $reason');
@@ -772,34 +784,6 @@ class GbMiniAppTestRunner {
     return count;
   }
 
-  static bool _resolveRelativeExists(
-    String fromFile,
-    String specifier,
-    Map<String, String> files,
-  ) {
-    final fromDir = fromFile.contains('/') ? fromFile.substring(0, fromFile.lastIndexOf('/')) : '';
-    final combined = fromDir.isEmpty ? specifier : '$fromDir/$specifier';
-    final segs = <String>[];
-    for (final part in combined.split('/')) {
-      if (part.isEmpty || part == '.') continue;
-      if (part == '..') {
-        if (segs.isNotEmpty) segs.removeLast();
-      } else {
-        segs.add(part);
-      }
-    }
-    final base = segs.join('/');
-    if (files.containsKey(base)) return true;
-    const exts = ['.tsx', '.ts', '.jsx', '.js', '.json'];
-    for (final ext in exts) {
-      if (files.containsKey('$base$ext')) return true;
-    }
-    for (final ext in exts) {
-      if (files.containsKey('$base/index$ext')) return true;
-    }
-    return false;
-  }
-
   static GbMiniAppTestReport _finalizeReport(
     GbMiniAppPackage pkg, {
     required List<GbMiniAppTestCheck> checks,
@@ -842,8 +826,25 @@ class GbMiniAppTestRunner {
     required Map<String, dynamic> payload,
     GrassBagAppState? appState,
     GrassBagController? appController,
+    MiniAppBuildApproval? approveBuild,
+    bool Function()? stillCurrent,
   }) async {
+    if (appState?.isTemporaryChat == true) {
+      return {'ok': false, 'saved': false, 'retryable': false, 'error': '临时聊天不读取、保存或调用小程序，请转到普通对话'};
+    }
     await GbMiniAppSkillRegistry.instance.ensureLoaded();
+    if (stillCurrent?.call() == false) {
+      return {'ok': false, 'saved': false, 'retryable': false, 'error': '对话已变化，未继续操作'};
+    }
+    final targetId = (payload['appId'] ?? payload['id'] ?? '').toString().trim();
+    if (op != 'list' && op != 'call_skill' && targetId.startsWith(GbMiniAppRegistry.importPrefix)) {
+      return {
+        'ok': false,
+        'saved': false,
+        'retryable': false,
+        'error': '外部副本需由你在工坊内预览；不会自动读取、修改或运行'
+      };
+    }
     switch (op) {
       case 'list':
         return <String, dynamic>{
@@ -899,6 +900,7 @@ class GbMiniAppTestRunner {
             'entryFile': pkg.entryFile,
             'widgetFile': pkg.widgetFile,
             'builtIn': pkg.builtIn,
+            'revision': pkg.updatedAtMs,
           },
           'skills': [for (final s in skills) s.toJson()],
           if (includeFiles)
@@ -916,6 +918,9 @@ class GbMiniAppTestRunner {
         final pkg = GbMiniAppRegistry.instance.findById(appId);
         if (pkg == null) {
           return <String, dynamic>{'ok': false, 'error': '未找到小程序 "$appId"'};
+        }
+        if (pkg.requiresSkillConsent && mode != 'ide' && mode != 'studio' && mode != 'edit') {
+          return {'ok': false, 'retryable': false, 'error': '请在工坊点预览，不会由 AI 自动运行新代码'};
         }
         if (mode == 'ide' || mode == 'studio' || mode == 'edit') {
           appController?.requestLaunchMiniApp(pkg, openInStudioIde: true);
@@ -937,6 +942,8 @@ class GbMiniAppTestRunner {
           payload: payload,
           appState: appState,
           appController: appController,
+          approveBuild: approveBuild,
+          stillCurrent: stillCurrent,
         );
 
       default:
@@ -948,29 +955,46 @@ class GbMiniAppTestRunner {
     required Map<String, dynamic> payload,
     GrassBagAppState? appState,
     GrassBagController? appController,
+    MiniAppBuildApproval? approveBuild,
+    bool Function()? stillCurrent,
   }) async {
+    Map<String, dynamic> reject(String message, {bool retryable = false}) =>
+        {'ok': false, 'saved': false, 'error': message, 'retryable': retryable};
     final rawId = (payload['appId'] ?? payload['id'] ?? '').toString().trim();
     final name = (payload['name'] ?? '').toString().trim();
     final description = (payload['description'] ?? payload['subtitle'] ?? '').toString().trim();
     final icon = (payload['icon'] ?? '').toString().trim();
     final accent = (payload['accent'] ?? payload['color'] ?? '').toString().trim();
-    final entryFile = (payload['entryFile'] ?? 'index.tsx').toString().trim();
+    final entryFile = (payload['entryFile'] ?? '').toString().trim();
     final rawFiles = payload['files'];
     final rawDeletes = payload['deleteFiles'];
     final openAfter = payload['openAfter'] == true;
-    final runTests = payload['runTests'] != false;
-
-    final existing = rawId.isNotEmpty ? GbMiniAppRegistry.instance.findById(rawId) : null;
+    if (rawId.isNotEmpty && !RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$').hasMatch(rawId)) {
+      return reject('请使用字母、数字、下划线或短横线作为项目 ID');
+    }
+    final registry = GbMiniAppRegistry.instance;
+    final existing = rawId.isNotEmpty ? registry.findById(rawId) : null;
+    if (existing != null && (existing.builtIn || !existing.isScripting || existing.importedCopy)) {
+      return reject('原始项目不能由此工具覆盖，请使用新 ID 创建副本');
+    }
+    if (payload.containsKey('baseRevision') && payload['baseRevision'] != existing?.updatedAtMs) {
+      return reject('项目已变化，请先重新检查并确认修改');
+    }
+    if (rawFiles is! Map ||
+        rawFiles.length > 256 ||
+        rawFiles.entries.any((e) =>
+            e.key is! String || !isSafeScriptingPath(e.key as String) || e.value is! String) ||
+        (rawDeletes != null &&
+            (rawDeletes is! List ||
+                rawDeletes.length > 256 ||
+                rawDeletes.any((p) => p is! String || !isSafeScriptingPath(p))))) {
+      return reject('请提交合法的相对文件路径和文本源码，最多 256 个文件', retryable: true);
+    }
     final mergedFiles = <String, String>{
       if (existing != null) ...existing.files,
     };
-    if (rawFiles is Map) {
-      for (final e in rawFiles.entries) {
-        final k = e.key.toString().trim();
-        if (k.isNotEmpty && e.value != null) {
-          mergedFiles[k] = e.value.toString();
-        }
-      }
+    for (final e in rawFiles.entries) {
+      mergedFiles[e.key as String] = e.value as String;
     }
     if (rawDeletes is List) {
       for (final d in rawDeletes) {
@@ -984,31 +1008,47 @@ class GbMiniAppTestRunner {
       };
     }
 
-    final resolvedId = rawId.isNotEmpty
-        ? rawId.replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '-').toLowerCase()
-        : (existing?.id ?? 'app-${DateTime.now().millisecondsSinceEpoch % 100000}');
-    final resolvedEntry = mergedFiles.containsKey(entryFile)
-        ? entryFile
-        : (mergedFiles.containsKey('index.tsx')
-            ? 'index.tsx'
-            : mergedFiles.keys.firstWhere(
-                (k) => k.endsWith('.tsx') || k.endsWith('.ts') || k.endsWith('.js'),
-                orElse: () => mergedFiles.keys.first,
-              ));
-
+    if (mergedFiles.length > 256 ||
+        mergedFiles.keys.map((k) => k.toLowerCase()).toSet().length != mergedFiles.length ||
+        mergedFiles.values.any((src) => src.length > 2 * 1024 * 1024) ||
+        mergedFiles.values.fold<int>(0, (len, src) => len + src.length) > 8 * 1024 * 1024) {
+      return reject('文件路径冲突或项目太大，请缩小后重试');
+    }
+    final resolvedId = rawId.isNotEmpty ? rawId : 'app-${DateTime.now().microsecondsSinceEpoch}';
     // Extract optional metadata / skills from `script.json`
     Map<String, dynamic> meta = Map<String, dynamic>.from(existing?.scriptingMeta ?? const {});
     if (mergedFiles.containsKey('script.json')) {
       try {
         final parsed = jsonDecode(mergedFiles['script.json']!);
-        if (parsed is Map) {
-          meta = Map<String, dynamic>.from(parsed);
+        if (parsed is! Map) {
+          return reject('script.json:1:1 应为 JSON 对象', retryable: true);
         }
-      } catch (_) {}
+        meta = Map<String, dynamic>.from(parsed);
+      } on FormatException catch (e) {
+        final source = mergedFiles['script.json']!;
+        final prefix = source.substring(0, (e.offset ?? 0).clamp(0, source.length));
+        final lines = prefix.split('\n');
+        return reject('script.json:${lines.length}:${lines.last.length + 1} JSON 语法错误', retryable: true);
+      }
     }
     if (payload['skills'] is List) {
       meta['skills'] = payload['skills'];
     }
+    final declared = meta['entry'] ?? meta['entryFile'];
+    if (declared != null && declared is! String) {
+      return reject('script.json:1:1 入口必须是字符串', retryable: true);
+    }
+    final resolvedEntry = (entryFile.isNotEmpty
+            ? entryFile
+            : (declared?.toString() ?? existing?.entryFile ?? 'index.tsx'))
+        .trim()
+        .replaceFirst(RegExp(r'^\./'), '');
+    if (!isScriptModule(resolvedEntry) ||
+        mergedFiles[resolvedEntry]?.trim().isNotEmpty != true ||
+        ScriptingPackageImporter.isExtensionOnly(resolvedEntry)) {
+      return reject('入口 $resolvedEntry 不存在、为空或仅能作为系统扩展，请指定应用入口', retryable: true);
+    }
+    meta['_gbAiReview'] = true;
     final resolvedName = name.isNotEmpty
         ? name
         : (meta['name']?.toString().trim().isNotEmpty == true
@@ -1048,7 +1088,9 @@ class GbMiniAppTestRunner {
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
 
-    if (!mergedFiles.containsKey('script.json')) {
+    if (!mergedFiles.containsKey('script.json') ||
+        (entryFile.isNotEmpty && declared != resolvedEntry) ||
+        payload['skills'] is List) {
       final withManifest = Map<String, String>.from(mergedFiles);
       withManifest['script.json'] = const JsonEncoder.withIndent('  ').convert(
         ScriptingPackageImporter.buildScriptJson(pkg),
@@ -1056,28 +1098,68 @@ class GbMiniAppTestRunner {
       pkg = pkg.copyWith(files: withManifest);
     }
 
-    await GbMiniAppRegistry.instance.upsertCustomApp(pkg);
-    await GbMiniAppSkillRegistry.instance.ensureLoaded();
-
-    GbMiniAppTestReport? report;
-    if (runTests) {
-      report = await runFullSuite(pkg, appState: appState);
+    final permissions = GbMiniAppPermissionManager.detectPermissions(pkg);
+    pkg = pkg.copyWith(permissions: permissions.map((p) => p.id).toList());
+    // Tests may not opt out of validation, see real user data or write the
+    // existing project's sandbox. Nothing has been saved or launched yet.
+    final GbMiniAppTestReport report;
+    try {
+      report = await runFullSuite(pkg).timeout(const Duration(seconds: 12));
+    } on TimeoutException {
+      return reject('自测超时，未保存或启用程序');
     }
-    if (openAfter && (report == null || report.passed)) {
-      appController?.requestLaunchMiniApp(pkg);
-    }
-
-    final skills = GbMiniAppSkillRegistry.instance.skillsForApp(pkg.id);
-    return <String, dynamic>{
-      'ok': report == null || report.passed,
-      'saved': true,
+    final summary = <String, dynamic>{
       'appId': pkg.id,
       'name': pkg.name,
       'fileCount': pkg.files.length,
+      'testReport': report.toJson(),
+      'testMarkdown': report.toAiFeedbackMarkdown(),
+    };
+    if (!report.passed) {
+      return {...summary, ...reject('自测未通过，原项目未更改。请按文件、行号修复后重新提交完整修改。', retryable: true)};
+    }
+    final changed = [
+      for (final k in pkg.files.keys)
+        if (existing?.files[k] != pkg.files[k]) k
+    ]..sort();
+    final deleted = [
+      for (final k in existing?.files.keys ?? const <String>[])
+        if (!pkg.files.containsKey(k)) k
+    ]..sort();
+    if (approveBuild == null || stillCurrent?.call() == false) {
+      return {...summary, ...reject('没有可接受变更的前台页面，未保存')};
+    }
+    final approved = await approveBuild((
+      previous: existing,
+      candidate: pkg,
+      report: report,
+      changed: changed,
+      deleted: deleted
+    )).timeout(const Duration(seconds: 40), onTimeout: () => false);
+    if (!approved || stillCurrent?.call() == false) {
+      return {...summary, ...reject('未获确认或对话已变化，未保存。请勿自动重试。')};
+    }
+    try {
+      final saved = await registry.saveIfCurrent(pkg,
+          revision: existing?.updatedAtMs, stillCurrent: stillCurrent);
+      if (!saved) return {...summary, ...reject('审批期间项目已被修改，保留最新版本，请重新读取。')};
+    } catch (_) {
+      return {...summary, ...reject('无法保存到设备，原项目已保留。请检查存储空间。')};
+    }
+    await GbMiniAppSkillRegistry.instance.ensureLoaded();
+    final installed = registry.findById(pkg.id)!;
+    final opened = openAfter && appController != null && stillCurrent?.call() != false;
+    if (opened) appController.requestLaunchMiniApp(installed, openInStudioIde: true);
+    final skills = GbMiniAppSkillRegistry.instance.skillsForApp(pkg.id);
+    return <String, dynamic>{
+      ...summary,
+      'ok': true,
+      'saved': true,
+      'revision': installed.updatedAtMs,
+      'changedFiles': changed,
+      'deletedFiles': deleted,
       'skills': [for (final s in skills) s.toJson()],
-      if (report != null) 'testReport': report.toJson(),
-      if (report != null) 'testMarkdown': report.toAiFeedbackMarkdown(),
-      if (openAfter && (report == null || report.passed)) 'opened': true,
+      if (opened) 'openedStudio': true,
     };
   }
 }

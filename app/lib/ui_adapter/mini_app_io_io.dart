@@ -25,6 +25,7 @@ class MiniAppHttpResponse {
 Future<MiniAppHttpResponse> miniAppHttpFetch(
   String url, {
   String method = 'GET',
+  bool scriptImport = false,
   Map<String, String> headers = const {},
   Uint8List? bodyBytes,
   Duration timeout = const Duration(seconds: 20),
@@ -36,6 +37,7 @@ Future<MiniAppHttpResponse> miniAppHttpFetch(
   final client = HttpClient()..connectionTimeout = timeout;
   try {
     final req = await client.openUrl(method.toUpperCase(), uri).timeout(timeout);
+    if (scriptImport) req.followRedirects = false;
     headers.forEach((k, v) {
       req.headers.set(k, v);
     });

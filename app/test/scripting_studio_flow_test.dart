@@ -1,0 +1,459 @@
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:grassbag/services/native_bridge.dart';
+import 'package:grassbag/data/grassbag_storage.dart';
+import 'package:grassbag/state/app_state.dart';
+import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/features/mini_app_ide_core.dart';
+import 'package:grassbag/ui/features/mini_app_studio_ide.dart';
+import 'package:grassbag/ui/features/mini_apps_page.dart';
+import 'package:grassbag/ui/shell/grassbag_shell.dart';
+import 'package:grassbag/ui_adapter/scripting_modules.dart';
+import 'package:grassbag/ui_adapter/ui_adapter.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+Uint8List _bytes(String value) => Uint8List.fromList(utf8.encode(value));
+Uint8List _zip(Map<String, Object> files) => ScriptingPackageImporter.buildStoredZip({
+      for (final e in files.entries)
+        e.key: e.value is Uint8List ? e.value as Uint8List : _bytes(e.value as String),
+    });
+ScriptingImportResult _read(Map<String, Object> files) =>
+    ScriptingPackageImporter.importFromArchiveBytes(_zip(files), fileName: 'sample.scripting');
+const _demo =
+    'import { Text } from "scripting"; export default function App(){return <Text>Hello</Text>}';
+const _widget = 'import { Text,Widget } from "scripting";Widget.present(<Text>Demo</Text>);';
+const _v2 =
+    'import { Text } from "scripting"; export default function App(){return <Text>Updated</Text>}';
+Future<Map<String, dynamic>> _build(String source,
+        {MiniAppBuildApproval? approve,
+        int? base,
+        Map<String, Object> extra = const {},
+        GrassBagAppState? state}) =>
+    GbMiniAppTestRunner.handleDshMiniAppRpc(
+        op: 'build',
+        payload: {
+          'appId': 'daily',
+          'name': '每日记录',
+          'files': {'index.tsx': source},
+          'runTests': false,
+          if (base != null) 'baseRevision': base,
+          ...extra,
+        },
+        approveBuild: approve,
+        appState: state);
+Future<bool> _yes(MiniAppBuildReview proposal) async => true;
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final registry = GbMiniAppRegistry.instance;
+  final skills = GbMiniAppSkillRegistry.instance;
+  setUp(() {
+    GrassBagController.disableAutoAppUpdateCheck = true;
+    SharedPreferences.setMockInitialValues({});
+    GrassBagStorage.instance.resetCacheForTest();
+    registry.resetForTest();
+    skills.resetForTest();
+    GbMiniAppPermissionManager.instance.resetForTest();
+  });
+
+  group('Offline compatibility corpus (original synthetic source only)', () {
+    test(
+        'deep assignments run in budget and still preserve generic typed arrows and parameter defaults',
+        () async {
+      final nested = "${'(x=' * 28}7${')' * 28}";
+      final code = 'let x=1; const twice=<T,>(n:T=3)=>n+n; export const result=$nested+twice();';
+      final engine = ScriptingEngine(
+          files: {'index.ts': code}, entryFile: 'index.ts', hostBindingsBuilder: (_) => {});
+      addTearDown(engine.dispose);
+      final module = await engine.loadModuleExports('index.ts');
+      expect(module['result'], 13);
+    });
+    test('typed modules resolve emitted .js paths, directory indexes and re-exports identically',
+        () async {
+      final files = {
+        'index.tsx': '''import type { Ignored } from "./not-runtime";
+import { paint } from "./src/colors.js";
+import { Headers, gradient, Text } from "scripting";
+const h=new Headers({"X-Demo":"yes"});
+export const color=gradient("linear",{colors:[paint,"#ffffff"],startPoint:"top",endPoint:"bottom"});
+export const flag=h.get("x-demo");
+export default function App(){return <Text background={color}>{flag}</Text>}''',
+        'src/colors.ts': 'export {blue as paint} from "./lib"',
+        'src/lib/index.mjs': 'export const blue="#007AFF"',
+        'ambient.d.ts': 'declare global { interface Box<T> { x:T } }',
+      };
+      final pkg = _read(files).package!;
+      expect((await GbMiniAppTestRunner.runFullSuite(pkg)).passed, true);
+      final engine = ScriptingEngine(
+          files: pkg.files, entryFile: pkg.entryFile, hostBindingsBuilder: (_) => {});
+      addTearDown(engine.dispose);
+      final actual = await engine.loadModuleExports(pkg.entryFile);
+      expect(actual['flag'], 'yes');
+      expect((actual['color'] as Map)['colors'], ['#007AFF', '#ffffff']);
+      expect(resolveScriptingModule('../../src/colors', 'src/lib.ts', files), isNull);
+    });
+    test('barrel errors identify the real line, not comments or erased type-only imports',
+        () async {
+      const index =
+          '// import "ignored";\nimport type { Foo } from "./type";\nexport * from "./missing";\n$_demo';
+      final result = _read({'index.tsx': index});
+      expect(result.ok, true);
+      expect(result.warnings.single, contains('index.tsx:3:1'));
+      final controller = MiniAppIdeProjectController(initialPackage: result.package!);
+      addTearDown(controller.dispose);
+      expect(controller.diagnostics.single.line, 3);
+      final report = await GbMiniAppTestRunner.runFullSuite(result.package!);
+      expect(report.passed, false);
+      expect(report.checks.where((c) => c.isFail).first.line, 3);
+      expect(report.renderedNodeCount, 0);
+    });
+    test('static module policy reports an unsupported import without network access', () {
+      final check = _read({
+        'index.tsx': 'import remote from "https://example.invalid/app?credential=private";\\n$_demo'
+            .replaceAll(r'\n', '\n')
+      });
+      expect(check.warnings.single, contains('远程模块'));
+      expect(check.warnings.single, isNot(contains('credential')));
+      expect(ScriptingPackageImporter.acceptsDownload('http://example.invalid/abc'), false);
+      expect(ScriptingPackageImporter.acceptsDownload('https://user@example.invalid/abc'), false);
+    });
+    test('widget-only packages preserve the empty entry and all resources across re-export',
+        () async {
+      final raw = Uint8List.fromList([0, 1, 2, 255]);
+      final result = _read({
+        'wrapper/index.tsx': '',
+        'wrapper/widget.tsx': _widget,
+        'wrapper/script.json': '{"name":"钟"}',
+        'wrapper/assets/data.bin': raw
+      });
+      expect(result.ok, true);
+      final pkg = result.package!;
+      expect(pkg.entryFile, 'widget.tsx');
+      expect(pkg.files['index.tsx'], '');
+      expect(result.warnings.single, contains('组件入口'));
+      final archive = ScriptingPackageImporter.exportAsScriptingZipBytes(pkg);
+      final roundTrip =
+          ScriptingPackageImporter.importFromArchiveBytes(archive, fileName: 'clock.scripting')
+              .package!;
+      expect(roundTrip.entryFile, pkg.entryFile);
+      expect(roundTrip.files['assets/data.bin'], pkg.files['assets/data.bin']);
+      expect((await GbMiniAppTestRunner.runFullSuite(roundTrip)).passed, true);
+    });
+    test('extension-only is marked source only; empty index cannot turn random helper into app',
+        () {
+      for (final file in [
+        'intent.tsx',
+        'notification.tsx',
+        'assistant_tool.tsx',
+        'spotlight.tsx',
+        'keyboard.tsx',
+        'live_activity.tsx',
+        'control_widget_button.tsx',
+        'userscript.user.js'
+      ]) {
+        final result = _read({'index.tsx': '', file: 'export const offline=true;'});
+        expect(result.ok, true, reason: file);
+        expect(ScriptingPackageImporter.isExtensionOnly(result.package!.entryFile), true);
+        expect(result.warnings.single, contains('仅导入源码'));
+      }
+      expect(_read({'index.tsx': '', 'script.json': '{}'}).ok, false);
+      expect(_read({'index.tsx': '', 'helper.ts': 'let x=1;'}).ok, false);
+      expect(_read({'types.d.ts': 'export type A=1'}).ok, false);
+    });
+    test('explicit entry is authoritative, including missing, unsafe and non-UTF8 variants', () {
+      final good = _read({
+        'index.tsx': _demo,
+        'view/index.tsx': _v2,
+        'script.json': '{"entry":"./view/index.tsx"}'
+      });
+      expect(good.package?.entryFile, 'view/index.tsx');
+      for (final bad in ['{}!', '[]', '{"entry":"missing.tsx"}', '{"entry":"../index.tsx"}']) {
+        expect(_read({'index.tsx': _demo, 'script.json': bad}).ok, false, reason: bad);
+      }
+      expect(
+          _read({
+            'index.tsx': Uint8List.fromList([255])
+          }).ok,
+          false);
+      expect(
+          ScriptingPackageImporter.importFromArchiveBytes(_zip({'index.tsx': _demo}),
+                  subdirFilter: 'gone')
+              .ok,
+          false);
+    });
+    test('collection of exported packages is bounded and partial failures stay visible', () {
+      final a = _zip({'index.tsx': _demo});
+      final b = _zip({'index.tsx': '', 'widget.tsx': _widget});
+      final result = _read({
+        'bundle/a.scripting': a,
+        'bundle/b.scripting': b,
+        'bundle/c.scripting': _zip({'index.tsx': ''})
+      });
+      expect(result.allPackages.length, 2);
+      expect(result.warnings.any((w) => w.contains('c.scripting')), true);
+      expect(
+          _read({
+            'a.scripting': _zip({'b.scripting': a})
+          }).ok,
+          false);
+      expect(_read({for (var i = 0; i < 65; i++) '$i.scripting': a}).ok, false);
+    });
+    test('unsafe paths, aliases, oversized source, corruption and malformed archives fail closed',
+        () {
+      for (final key in ['../file.ts', '/absolute.ts', 'a/../file.ts', 'C:/file.ts', 'Index.tsx']) {
+        expect(_read({'index.tsx': _demo, key: _demo}).ok, false, reason: key);
+      }
+      final damaged = _zip({'index.tsx': _demo});
+      damaged[30 + 'index.tsx'.length] ^= 1;
+      expect(ScriptingPackageImporter.importFromArchiveBytes(damaged).ok, false);
+      expect(_read({'index.tsx': 'x' * (2 * 1024 * 1024 + 1)}).ok, false);
+      expect(_read({'index.tsx': _demo, for (var i = 0; i < 1024; i++) 'a$i.txt': 'a'}).ok, false);
+    });
+  });
+
+  group('Review, isolation and recoverable AI workflow', () {
+    test('imported copies do not inherit storage IDs, built-in privileges or AI skills', () async {
+      final pkg =
+          createBlankScriptingTemplate().copyWith(id: registry.builtInApps.first.id, builtIn: true);
+      final result = await registry.reviewText(pkg.toPrettyJson());
+      expect(result.ok, true);
+      expect(registry.customApps, isEmpty);
+      final installed = await registry.installReviewed([result.package!, result.package!]);
+      await skills.ensureLoaded();
+      expect(installed.map((p) => p.id).toSet().length, 2);
+      expect(registry.findById(pkg.id)?.builtIn, true);
+      for (final copy in installed) {
+        expect(copy.builtIn, false);
+        expect(copy.id, isNot(pkg.id));
+        expect(skills.skillsForApp(copy.id).every((s) => !s.enabled), true);
+        for (final op in ['test', 'inspect', 'open']) {
+          final blocked =
+              await GbMiniAppTestRunner.handleDshMiniAppRpc(op: op, payload: {'appId': copy.id});
+          expect(blocked['ok'], false);
+        }
+      }
+      final skill = skills.skillsForApp(installed.first.id).first;
+      await skills.setSkillEnabled(skill.appId, skill.id, true);
+      expect(skills.findSkill(skill.appId, skill.id)!.enabled, true);
+      await registry.upsertCustomApp(installed.first.copyWith(name: '替换后的版本'));
+      expect(skills.findSkill(skill.appId, skill.id)!.enabled, false);
+    });
+    test('unreviewed, invalid and explicitly rejected AI edits cannot replace saved files',
+        () async {
+      final first = await _build(_demo, approve: _yes);
+      expect(first['saved'], true, reason: first.toString());
+      final stable = registry.findById('daily')!;
+      var reviewed = 0;
+      final failed =
+          await _build('$_demo\nexport function runTests(){return false;}', approve: (p) async {
+        reviewed++;
+        return true;
+      });
+      expect(failed['retryable'], true);
+      expect(failed['saved'], false);
+      expect(reviewed, 0);
+      expect((await _build(_v2))['saved'], false);
+      expect((await _build(_v2, approve: (p) async => false))['saved'], false);
+      expect(registry.findById('daily')!.updatedAtMs, stable.updatedAtMs);
+      expect(registry.previousVersion('daily'), isNull);
+      await registry.ensureLoaded(force: true);
+      expect(registry.findById('daily')!.entrySource, _demo);
+    });
+    test('AI manifest errors are actionable and choosing the entry survives a round trip',
+        () async {
+      for (final manifest in ['[]', '{"entry":false}', '{']) {
+        final invalid = await _build(_demo, approve: _yes, extra: {
+          'files': {'index.tsx': _demo, 'script.json': manifest},
+        });
+        expect(invalid['saved'], isFalse);
+        expect(invalid['error'], contains('script.json:'));
+        expect(registry.findById('daily'), isNull);
+      }
+      final ok = await _build(_demo, approve: _yes, extra: {
+        'files': {'other.tsx': _demo, 'script.json': '{"entry":"index.tsx"}'},
+        'entryFile': './other.tsx',
+      });
+      expect(ok['saved'], isTrue, reason: ok.toString());
+      final pkg = registry.findById('daily')!;
+      final manifest = jsonDecode(pkg.files['script.json']!) as Map;
+      expect(manifest['entry'], 'other.tsx');
+      expect(manifest.containsKey('_gbAiReview'), isFalse);
+      final restored = ScriptingPackageImporter.importFromArchiveBytes(
+          ScriptingPackageImporter.exportAsScriptingZipBytes(pkg));
+      expect(restored.package?.entryFile, 'other.tsx');
+    });
+    test('approved changes have a revision, reversible snapshot and stale-write guard', () async {
+      await _build(_demo, approve: _yes);
+      final old = registry.findById('daily')!;
+      final saved = await _build(_v2, base: old.updatedAtMs, approve: (r) async {
+        expect(r.changed, ['index.tsx']);
+        expect(r.deleted, isEmpty);
+        return true;
+      });
+      expect(saved['saved'], true);
+      final revision = saved['revision'] as int;
+      expect((await _build(_demo, approve: _yes, base: old.updatedAtMs))['saved'], false);
+      expect(await registry.restorePrevious('daily', revision: revision), true);
+      expect(registry.findById('daily')!.entrySource, _demo);
+      expect(await registry.restorePrevious('daily', revision: revision), false);
+      await registry.deleteCustomApp('daily');
+      expect(registry.previousVersion('daily'), isNull);
+    });
+    test('an intervening IDE save wins over a pending AI review', () async {
+      await _build(_demo, approve: _yes);
+      final result = await _build(_v2, approve: (r) async {
+        await registry.upsertCustomApp(r.previous!.copyWith(name: '本地修改'));
+        return true;
+      });
+      expect(result['saved'], false);
+      expect(registry.findById('daily')!.name, '本地修改');
+      expect(registry.findById('daily')!.entrySource, _demo);
+    });
+    test('temporary chats and normal drafts remain private and intact', () async {
+      final ctrl = GrassBagController();
+      addTearDown(ctrl.dispose);
+      ctrl.prefillComposerPrompt('保留我的草稿');
+      final prompt = GbMiniAppAiSkill.buildMainChatPrompt(
+          userInstruction: '打卡', acceptance: '同日去重', isNewApp: true);
+      expect(prompt, contains('同日去重'));
+      expect(prompt, contains('不要创建或注册 AI 技能'));
+      await ctrl.handOffMiniAppToMainChat(prompt: prompt, autoSend: false);
+      expect(ctrl.getComposerDraftForActiveHost(), '保留我的草稿');
+      final result =
+          await _build(_demo, state: ctrl.state.copyWith(isTemporaryChat: true), approve: _yes);
+      expect(result['saved'], false);
+      expect(registry.findById('daily'), isNull);
+    });
+    test('offline checks never see live host, network, filesystem, user data or cross-app skills',
+        () async {
+      final pkg = createBlankScriptingTemplate();
+      final bridge = MiniAppHostBridge(package: pkg, persistKv: false, validationOnly: true);
+      final engine = ScriptingEngine(
+          files: const {}, entryFile: 'index.tsx', hostBindingsBuilder: bridge.buildBindings);
+      addTearDown(engine.dispose);
+      addTearDown(bridge.dispose);
+      final api = bridge.buildBindings(engine);
+      for (final key in [
+        'fetch',
+        'FileManager',
+        'WebSocket',
+        'Keychain',
+        'Notification',
+        'CloudSharedData'
+      ]) {
+        expect(api.containsKey(key), false);
+      }
+      expect(((api['GrassBag'] as Map)['skills'] as Map).containsKey('invoke'), false);
+    });
+  });
+
+  Future<void> mount(WidgetTester tester, ProviderContainer container, Widget child) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: GrassBagUiAdapterScope(
+            backend: FlutterImpellerUiBackend.instance,
+            child: MaterialApp(
+                theme:
+                    GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme(),
+                home: child))));
+    await tester.pump(const Duration(milliseconds: 600));
+  }
+
+  Future<void> settle(WidgetTester tester) async {
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 480));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tester.takeException(), isNull);
+  }
+
+  Future<void> tap(WidgetTester tester, String label) async {
+    final finder = find.text(label).first;
+    await tester.ensureVisible(finder);
+    await settle(tester);
+    await tester.tap(finder);
+    await settle(tester);
+    await settle(tester);
+  }
+
+  Future<void> teardown(WidgetTester tester) async {
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 6));
+  }
+
+  testWidgets(
+      'desktop Studio: external source requires an explicit preview and system-only entries stay inert',
+      (tester) async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final pkg = createBlankScriptingTemplate().copyWith(id: 'gb-import-local');
+    await mount(tester, c, MiniAppStudioIdePage(initialPackage: pkg));
+    tester.view.physicalSize = const Size(1440, 900);
+    await settle(tester);
+    expect(find.byType(GbMiniAppHostRunner), findsNothing);
+    await tap(tester, '运行预览');
+    expect(find.byType(GbMiniAppHostRunner), findsOneWidget);
+    await teardown(tester);
+    final extension = _read({'intent.tsx': 'export const offline=true;'}).package!;
+    final report = await GbMiniAppTestRunner.runFullSuite(extension);
+    expect(report.passed, isFalse);
+    expect(report.checks.map((item) => item.id), contains('source_only'));
+    expect(report.renderedNodeCount, 0);
+  });
+  testWidgets('real hub: clipboard import is inert until confirmed and never launches itself',
+      (tester) async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async =>
+            call.method == 'Clipboard.getData' ? {'text': '// @name 小样例\n$_demo'} : null);
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await mount(tester, c, const MiniAppsCenterPage());
+    await tap(tester, '从剪贴板导入');
+    expect(find.text('检查小程序'), findsOneWidget);
+    expect(registry.customApps, isEmpty);
+    await tap(tester, '取消导入');
+    expect(registry.customApps, isEmpty);
+    await tap(tester, '从剪贴板导入');
+    await tap(tester, '保存副本，不运行');
+    expect(registry.customApps.single.name, '小样例');
+    expect(find.byType(MiniAppsCenterPage), findsOneWidget);
+    expect(find.byType(GbMiniAppHostRunner), findsNothing);
+    expect(c.read(appProvider).pendingLaunchMiniApp, isNull);
+    await teardown(tester);
+  });
+  testWidgets('real shell: external URL prompts before download and AI review precedes a write',
+      (tester) async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final ctrl = c.read(appProvider.notifier);
+    await mount(tester, c, const GrassBagShell());
+    await ctrl.handleIncomingScriptingImport(
+        const IncomingScriptingPayload(kind: 'url', uri: 'https://example.invalid/demo.scripting'));
+    await settle(tester);
+    await settle(tester);
+    expect(find.text('下载后先检查'), findsOneWidget);
+    await tap(tester, '取消');
+    expect(registry.customApps, isEmpty);
+    Map<String, dynamic>? reply;
+    _build(_demo, approve: ctrl.reviewMiniAppBuild).then((value) {
+      reply = value;
+    });
+    await settle(tester);
+    await settle(tester);
+    expect(find.text('保存 AI 新项目？'), findsOneWidget);
+    expect(registry.customApps, isEmpty);
+    await tap(tester, '确认保存');
+    expect(reply?['saved'], true, reason: reply?.toString());
+    expect(find.byType(GbMiniAppHostRunner), findsNothing);
+    await teardown(tester);
+  });
+}

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import '../ui/common/archive_preview_utils.dart';
 import 'mini_app_io.dart';
 import 'mini_app_permissions.dart';
+import 'scripting_modules.dart';
 import 'scripting_parser.dart';
 import 'ui_protocol.dart';
 
@@ -83,7 +84,7 @@ abstract final class ScriptingPackageImporter {
     '.woff2': 'font/woff2',
     '.bin': 'application/octet-stream',
   };
-  static const int _maxBinaryAssetBytes = 2 * 1024 * 1024;
+
 
   static String _stripBom(String raw) =>
       raw.startsWith('\uFEFF') ? raw.substring(1) : raw;
@@ -95,31 +96,16 @@ abstract final class ScriptingPackageImporter {
         s.startsWith('<!--') && s.contains('<html');
   }
 
-  static List<String> _extractEmbeddedScriptLinksFromHtml(String html) {
-    final out = <String>[];
-    final seen = <String>{};
-    void addCandidate(String raw) {
-      final clean = raw.replaceAll('&amp;', '&').trim();
-      if (clean.isEmpty) return;
-      for (final u in extractDownloadUrlsFromScriptingLink(clean)) {
-        if (seen.add(u)) out.add(u);
-      }
-    }
-
-    for (final m in RegExp(
-      r'''(?:scripting://import_scripts[^\s"'<>]+|https?://(?:www\.)?scripting\.fun/import_scripts[^\s"'<>]+)''',
-      caseSensitive: false,
-    ).allMatches(html)) {
-      addCandidate(m.group(0)!);
-    }
-    for (final m in RegExp(
-      r'''https?://[^\s"'<>]+\.(?:scripting|zip)(?:\?[^\s"'<>]*)?''',
-      caseSensitive: false,
-    ).allMatches(html)) {
-      final u = m.group(0)!.replaceAll('&amp;', '&').trim();
-      if (seen.add(u)) out.add(u);
-    }
-    return out;
+  /// Remote imports never crawl an arbitrary page or use credentials. The
+  /// source hosts are shown for confirmation before the first request.
+  static bool acceptsDownload(String raw) {
+    if (raw.length > 8192) return false;
+    final uri = Uri.tryParse(raw);
+    return uri != null &&
+        uri.scheme == 'https' &&
+        uri.host.isNotEmpty &&
+        uri.userInfo.isEmpty &&
+        !raw.contains(r'\');
   }
 
   static ({String downloadUrl, String? subdirFilter, String? fallbackZipUrl}) _resolveRemoteTarget(
@@ -177,7 +163,7 @@ abstract final class ScriptingPackageImporter {
   }
 
   /// Unpacks a real `.scripting` or `.zip` archive (single OR multi-script bundle) into
-  /// one or more runnable [GbMiniAppPackage] instances.
+  /// one or more reviewable [GbMiniAppPackage] instances (not a runtime guarantee).
   static ScriptingImportResult importFromArchiveBytes(
     Uint8List bytes, {
     String? fileName,
@@ -191,31 +177,35 @@ abstract final class ScriptingPackageImporter {
       );
     }
 
-    final listing = parseArchiveBytes(bytes, filename: fileName);
-    if (!listing.isSupported || listing.entries.isEmpty) {
-      // Maybe the user picked a plain text `.tsx` / `.json` file with a `.scripting` extension?
-      final maybeText = _stripBom(utf8.decode(bytes, allowMalformed: true)).trim();
-      if (maybeText.isNotEmpty && !maybeText.contains('\x00') && !_looksLikeHtmlPage(maybeText)) {
-        return importFromText(maybeText, suggestedName: fileName);
+    if (bytes.length > 16 * 1024 * 1024) return _failure('文件过大，上限 16 MiB');
+    try {
+      if (bytes.length < 2 || bytes[0] != 0x50 || bytes[1] != 0x4b) {
+        if (bytes.length > 2 * 1024 * 1024 || bytes.contains(0)) {
+          return _failure('不支持的文件格式，请选择未加密的 ZIP 或 UTF-8 源码');
+        }
+        return importFromText(utf8.decode(bytes), suggestedName: fileName);
       }
-      return ScriptingImportResult(
-        ok: false,
-        errors: [listing.unsupportedReason ?? '无法解析压缩包结构，请确认是有效的 .scripting 或 .zip 包'],
-        sourceFormat: 'scripting_archive',
-      );
+      final rawFiles = readCheckedScriptZip(bytes, crc32: _crc32);
+      return _importCheckedFiles(rawFiles, fileName: fileName, subdirFilter: subdirFilter);
+    } on FormatException catch (e) {
+      return _failure(e.message);
+    } catch (_) {
+      return _failure('压缩包结构不完整或数据异常');
     }
+  }
 
-    // Filter out macOS metadata entries (__MACOSX, .DS_Store) & hidden VCS dirs (.git)
-    final realFiles = listing.entries
-        .where((e) =>
-            !e.isDir &&
-            !e.path.startsWith('__MACOSX/') &&
-            !e.path.contains('/__MACOSX/') &&
-            !e.path.startsWith('.git/') &&
-            !e.path.contains('/.git/') &&
-            !e.name.startsWith('._') &&
-            e.name != '.DS_Store')
-        .toList(growable: false);
+  static ScriptingImportResult _failure(String detail) =>
+      ScriptingImportResult(ok: false, errors: [detail], sourceFormat: 'scripting_archive');
+
+  static ScriptingImportResult _importCheckedFiles(Map<String, Uint8List> rawFiles,
+      {String? fileName, String? subdirFilter, bool nested = false}) {
+    final realFiles = rawFiles.keys.where((path) {
+      final segments = path.split('/');
+      return !segments.contains('__MACOSX') &&
+          !segments.contains('.git') &&
+          !segments.last.startsWith('._') &&
+          segments.last != '.DS_Store';
+    }).toList(growable: false);
 
     if (realFiles.isEmpty) {
       return const ScriptingImportResult(
@@ -231,12 +221,12 @@ abstract final class ScriptingPackageImporter {
     final topFolders = <String>{};
     var allNested = true;
     for (final e in realFiles) {
-      final slash = e.path.indexOf('/');
+      final slash = e.indexOf('/');
       if (slash <= 0) {
         allNested = false;
         break;
       }
-      topFolders.add(e.path.substring(0, slash));
+      topFolders.add(e.substring(0, slash));
     }
     if (allNested && topFolders.length == 1) {
       stripPrefix = '${topFolders.first}/';
@@ -247,10 +237,10 @@ abstract final class ScriptingPackageImporter {
     var normalizedEntries = <({String relPath, String origPath})>[
       for (final e in realFiles)
         (
-          relPath: stripPrefix.isNotEmpty && e.path.startsWith(stripPrefix)
-              ? e.path.substring(stripPrefix.length)
-              : e.path,
-          origPath: e.path,
+          relPath: stripPrefix.isNotEmpty && e.startsWith(stripPrefix)
+              ? e.substring(stripPrefix.length)
+              : e,
+          origPath: e,
         ),
     ].where((e) => e.relPath.isNotEmpty).toList(growable: false);
 
@@ -262,9 +252,8 @@ abstract final class ScriptingPackageImporter {
           .map((e) => (relPath: e.relPath.substring(subPrefix.length), origPath: e.origPath))
           .where((e) => e.relPath.isNotEmpty)
           .toList(growable: false);
-      if (filtered.isNotEmpty) {
-        normalizedEntries = filtered;
-      }
+      if (filtered.isEmpty) return _failure('指定的目录不存在，未导入其他项目');
+      normalizedEntries = filtered;
     }
 
     final manifestDirs = <String>{};
@@ -274,16 +263,49 @@ abstract final class ScriptingPackageImporter {
         manifestDirs.add(parts.sublist(0, parts.length - 1).join('/'));
       }
     }
+    if (manifestDirs.length > 64) return _failure('合集最多支持 64 个项目，请分批导入');
     final hasRootManifest = normalizedEntries.any((e) => e.relPath.toLowerCase() == 'script.json');
     final hasRootEntry = normalizedEntries.any(
-      (e) => !e.relPath.contains('/') && _codeExtensions.contains(_extensionOf(e.relPath.toLowerCase())),
+      (e) => !e.relPath.contains('/') && isScriptModule(e.relPath),
     );
 
+    // A community repository may contain exported .scripting files instead
+    // of source directories. Decode one collection level only, with one shared
+    // expansion budget. Never execute an entry while inspecting a collection.
+    final bundles =
+        normalizedEntries.where((e) => e.relPath.toLowerCase().endsWith('.scripting')).toList();
+    if (!hasRootManifest && !hasRootEntry && bundles.isNotEmpty) {
+      if (nested || bundles.length > 64 || manifestDirs.isNotEmpty) {
+        return _failure('请将嵌套或混合合集拆成单层，每批不超过 64 个应用');
+      }
+      final packages = <GbMiniAppPackage>[];
+      final notes = <String>[];
+      var budget = 32 * 1024 * 1024 - rawFiles.values.fold<int>(0, (sum, e) => sum + e.length);
+      for (final item in bundles) {
+        final inner =
+            readCheckedScriptZip(rawFiles[item.origPath]!, crc32: _crc32, maxTotal: budget);
+        budget -= inner.values.fold<int>(0, (sum, e) => sum + e.length);
+        final sub = _importCheckedFiles(inner, fileName: item.relPath, nested: true);
+        notes.addAll([...sub.errors, ...sub.warnings].map((e) => '[${item.relPath}] $e'));
+        if (sub.ok) packages.addAll(sub.allPackages);
+        if (packages.length > 64) return _failure('合集超过 64 个应用，请分批导入');
+      }
+      if (packages.isEmpty) return _failure(notes.firstOrNull ?? '合集没有可用入口');
+      return ScriptingImportResult(
+          ok: true,
+          package: packages.first,
+          packages: packages,
+          warnings: notes,
+          sourceFormat: 'scripting_archive');
+    }
     if (!hasRootManifest && !hasRootEntry && manifestDirs.length >= 2) {
       final importedPkgs = <GbMiniAppPackage>[];
       final allErrors = <String>[];
       final allWarnings = <String>[];
       final sortedDirs = manifestDirs.toList()..sort();
+      if (sortedDirs.any((dir) => sortedDirs.any((other) => dir.startsWith('$other/')))) {
+        return _failure('合集中的脚本目录相互嵌套，请分别导入');
+      }
       for (final dir in sortedDirs) {
         final dirPrefix = '$dir/';
         final subset = normalizedEntries
@@ -292,12 +314,11 @@ abstract final class ScriptingPackageImporter {
             .where((e) => e.relPath.isNotEmpty)
             .toList(growable: false);
         final subRes = _buildSingleScriptFromEntries(
-          bytes: bytes,
+          rawFiles: rawFiles,
           entries: subset,
-          fileName: fileName,
           fallbackName: _cleanBaseName(dir.split('/').last),
         );
-        allWarnings.addAll(subRes.warnings);
+        allWarnings.addAll(subRes.warnings.map((e) => '[$dir] $e'));
         if (subRes.ok && subRes.package != null) {
           importedPkgs.add(subRes.package!);
         } else {
@@ -331,17 +352,15 @@ abstract final class ScriptingPackageImporter {
           .where((e) => e.relPath.isNotEmpty)
           .toList(growable: false);
       return _buildSingleScriptFromEntries(
-        bytes: bytes,
+        rawFiles: rawFiles,
         entries: subset,
-        fileName: fileName,
         fallbackName: _cleanBaseName(dir.split('/').last),
       );
     }
 
     return _buildSingleScriptFromEntries(
-      bytes: bytes,
+      rawFiles: rawFiles,
       entries: normalizedEntries,
-      fileName: fileName,
       fallbackName: _cleanBaseName(
         stripPrefix.isNotEmpty
             ? stripPrefix.replaceAll('/', '')
@@ -351,9 +370,8 @@ abstract final class ScriptingPackageImporter {
   }
 
   static ScriptingImportResult _buildSingleScriptFromEntries({
-    required Uint8List bytes,
+    required Map<String, Uint8List> rawFiles,
     required List<({String relPath, String origPath})> entries,
-    required String? fileName,
     required String fallbackName,
   }) {
     final extractedFiles = <String, String>{};
@@ -363,58 +381,30 @@ abstract final class ScriptingPackageImporter {
       final relPath = entry.relPath;
       final lower = relPath.toLowerCase();
       final ext = _extensionOf(lower);
-      final isText = _textExtensions.contains(ext);
-      final binaryMime = _binaryAssetMimes[ext];
-      if (!isText && binaryMime == null) {
-        continue;
-      }
-      final raw = extractArchiveEntryBytes(bytes, entry.origPath, filename: fileName);
-      if (raw == null) {
-        warnings.add('跳过无法解压的文件: $relPath');
-        continue;
-      }
-      if (isText) {
-        extractedFiles[relPath] = _stripBom(utf8.decode(raw, allowMalformed: true));
-      } else if (binaryMime != null) {
-        if (raw.length > _maxBinaryAssetBytes) {
-          warnings.add('跳过超过 2 MB 的二进制资源: $relPath');
-          continue;
+      final raw = rawFiles[entry.origPath]!;
+      if (_textExtensions.contains(ext)) {
+        try {
+          extractedFiles[relPath] = _stripBom(utf8.decode(raw));
+        } on FormatException {
+          return _failure('$relPath: 需要 UTF-8 编码，请转换后重试');
         }
-        extractedFiles[relPath] = 'data:$binaryMime;base64,${base64Encode(raw)}';
+      } else {
+        // Keep unknown assets opaque for a lossless export, never evaluate them.
+        final mime = _binaryAssetMimes[ext] ?? 'application/octet-stream';
+        extractedFiles[relPath] = 'data:$mime;base64,${base64Encode(raw)}';
       }
     }
 
-    if (extractedFiles.isEmpty) {
-      final hasEncrypted = entries.any((e) {
-        final l = e.relPath.toLowerCase();
-        return l.endsWith('.enc') ||
-            l.endsWith('.protected') ||
-            l.contains('protected') ||
-            l.endsWith('.sjs');
-      });
-      return ScriptingImportResult(
-        ok: false,
-        errors: [
-          hasEncrypted
-              ? '该 .scripting 包为 iOS Scripting 加密/受保护脚本，未包含可读的 .tsx/.ts/.js 源码，暂无法跨平台解包运行'
-              : '压缩包中未包含 .tsx / .ts / .js / .json 脚本源码',
-        ],
-        sourceFormat: 'scripting_archive',
-      );
+    if (extractedFiles.keys
+            .any((p) => RegExp(r'\.(?:enc|protected|sjs)$').hasMatch(p.toLowerCase())) &&
+        !extractedFiles.keys.any(isScriptModule)) {
+      return _failure('加密或受保护的脚本需要原作者提供明文源码');
     }
 
     // Check if it's a GrassBag JSON package zipped up
     if (extractedFiles.length == 1 && extractedFiles.keys.first.toLowerCase().endsWith('.json')) {
       final singleJson = extractedFiles.values.first;
-      final jsonCheck = GbMiniAppValidationResult.parseAndValidateJson(singleJson);
-      if (jsonCheck.ok && jsonCheck.package != null) {
-        return ScriptingImportResult(
-          ok: true,
-          package: jsonCheck.package,
-          packages: [jsonCheck.package!],
-          sourceFormat: 'grassbag_json',
-        );
-      }
+      return importFromText(singleJson, suggestedName: fallbackName);
     }
 
     // Parse script.json metadata if present (official iOS Scripting manifest!)
@@ -425,24 +415,21 @@ abstract final class ScriptingPackageImporter {
     if (scriptJsonKey != null) {
       try {
         final decoded = jsonDecode(extractedFiles[scriptJsonKey]!);
-        if (decoded is Map) {
-          scriptMeta = Map<String, dynamic>.from(decoded);
-        }
-      } catch (e) {
-        warnings.add('script.json 解析失败，将使用默认元信息: $e');
+        if (decoded is! Map) return _failure('script.json: 应为 JSON 对象');
+        scriptMeta = Map<String, dynamic>.from(decoded);
+      } on FormatException catch (e) {
+        return _failure('script.json: 格式错误，位置 ${(e.offset ?? 0) + 1}，请修复后重试');
       }
     }
 
     // Locate entry file & optional widget.tsx
-    final entryFile = _pickEntryFile(extractedFiles);
+    final entryFile = _pickEntryFile(extractedFiles, manifest: scriptMeta);
     if (entryFile == null) {
-      return const ScriptingImportResult(
-        ok: false,
-        errors: ['压缩包中未找到入口脚本（如 index.tsx / index.ts / index.js）'],
-        sourceFormat: 'scripting_archive',
-      );
+      return _failure('未找到可用入口：请检查 script.json 的 entry 或添加非空 index.tsx / widget.tsx');
     }
     final widgetFile = _pickWidgetFile(extractedFiles);
+    if (entryFile == widgetFile) warnings.add('仅有组件入口，使用 $entryFile 预览；不会安装系统桌面小组件。');
+    if (isExtensionOnly(entryFile)) warnings.add('$entryFile 是系统扩展，仅导入源码，不会注册或运行系统扩展。');
 
     // Validate entry file strictly; collect non-fatal warnings for auxiliary files so real
     // exported `.scripting` bundles with helper/.d.ts/intent files import cleanly!
@@ -482,6 +469,9 @@ abstract final class ScriptingPackageImporter {
     String rawInput, {
     String? suggestedName,
   }) {
+    if (rawInput.length > 16 * 1024 * 1024 || utf8.encode(rawInput).length > 16 * 1024 * 1024) {
+      return _failure('文本包上限 16 MiB');
+    }
     final cleaned = _stripMarkdownCodeFences(_stripBom(rawInput).trim());
     if (cleaned.isEmpty) {
       return const ScriptingImportResult(
@@ -504,7 +494,8 @@ abstract final class ScriptingPackageImporter {
       if (jsonRes.ok && jsonRes.package != null) {
         final pkg = jsonRes.package!;
         if (pkg.isScripting) {
-          final syntaxErrors = _validateCodeFiles(pkg.files, pkg.entryFile);
+          final review = _validateCodeFilesSplit(pkg.files, pkg.entryFile);
+          final syntaxErrors = review.fatalErrors;
           if (syntaxErrors.isNotEmpty) {
             return ScriptingImportResult(
               ok: false,
@@ -517,6 +508,7 @@ abstract final class ScriptingPackageImporter {
           return ScriptingImportResult(
             ok: true,
             package: pkg.copyWith(permissions: detectedPerms),
+            warnings: review.warnings,
             sourceFormat: 'scripting_tsx',
           );
         }
@@ -536,9 +528,11 @@ abstract final class ScriptingPackageImporter {
           final meta = decoded['scriptJson'] is Map
               ? Map<String, dynamic>.from(decoded['scriptJson'] as Map)
               : Map<String, dynamic>.from(decoded);
-          final entry = _pickEntryFile(files);
-          if (entry != null) {
-            final errs = _validateCodeFiles(files, entry);
+          final entry = _pickEntryFile(files, manifest: meta);
+          if (entry == null) return _failure('请指定非空、有效的源码入口');
+          {
+            final review = _validateCodeFilesSplit(files, entry);
+            final errs = review.fatalErrors;
             if (errs.isNotEmpty) {
               return ScriptingImportResult(
                 ok: false,
@@ -548,6 +542,7 @@ abstract final class ScriptingPackageImporter {
             }
             return ScriptingImportResult(
               ok: true,
+              warnings: review.warnings,
               package: _buildScriptingPackage(
                 files: files,
                 entryFile: entry,
@@ -559,16 +554,25 @@ abstract final class ScriptingPackageImporter {
             );
           }
         }
-      } catch (_) {}
+        return _failure(jsonRes.errors.firstOrNull ?? 'JSON 不包含小程序定义或 files');
+      } on FormatException {
+        if ((suggestedName ?? '').toLowerCase().endsWith('.json')) return _failure('JSON 格式不正确');
+      }
     }
 
     // 2. Parse as Scripting TSX / TS / JSX / JS source code
+    if (utf8.encode(cleaned).length > 2 * 1024 * 1024) return _failure('单个源码文件上限 2 MiB');
+    final List<String> warnings;
     try {
-      ScriptingParser.parse(cleaned);
+      final ast = ScriptingParser.parse(cleaned);
+      warnings = [
+        for (final i in scriptingDependencyIssues(ast, 'index.tsx', {'index.tsx': cleaned}))
+          'index.tsx:${i.line}:${i.column} ${i.message}'
+      ];
     } on ScriptingSyntaxError catch (e) {
       return ScriptingImportResult(
         ok: false,
-        errors: ['脚本语法解析失败：${e.toString()}'],
+        errors: ['index.tsx:${e.line}:${e.column} ${e.message}'],
         sourceFormat: 'scripting_tsx',
       );
     } catch (e) {
@@ -595,6 +599,7 @@ abstract final class ScriptingPackageImporter {
     return ScriptingImportResult(
       ok: true,
       package: pkg,
+      warnings: warnings,
       sourceFormat: 'scripting_tsx',
     );
   }
@@ -604,10 +609,10 @@ abstract final class ScriptingPackageImporter {
   static Future<ScriptingImportResult> importFromUrl(String rawUrl) async {
     final trimmed = rawUrl.trim();
     final downloadUrls = extractDownloadUrlsFromScriptingLink(trimmed);
-    if (downloadUrls.isEmpty) {
+    if (downloadUrls.isEmpty || downloadUrls.length > 8 || !downloadUrls.every(acceptsDownload)) {
       return const ScriptingImportResult(
         ok: false,
-        errors: ['未检测到有效的 http(s) 或 scripting:// 导入链接'],
+        errors: ['请选择 1 到 8 个 HTTPS 源码或脚本包直链'],
         sourceFormat: 'scripting_url',
       );
     }
@@ -616,6 +621,7 @@ abstract final class ScriptingPackageImporter {
     final errors = <String>[];
     final warnings = <String>[];
 
+    var totalBytes = 0;
     final queue = List<String>.of(downloadUrls);
     final visited = <String>{};
 
@@ -625,13 +631,17 @@ abstract final class ScriptingPackageImporter {
       final targetUrl = resolved.downloadUrl;
       if (!visited.add('$targetUrl#${resolved.subdirFilter ?? ""}')) continue;
 
+      if (!acceptsDownload(targetUrl)) return _failure('无效的下载地址');
+      final host = Uri.parse(targetUrl).host;
       try {
-        var resp = await miniAppHttpFetch(targetUrl);
-        if (!resp.ok && resolved.fallbackZipUrl != null) {
-          resp = await miniAppHttpFetch(resolved.fallbackZipUrl!);
+        var resp = await miniAppHttpFetch(targetUrl, scriptImport: true);
+        if (!resp.ok &&
+            resolved.fallbackZipUrl != null &&
+            Uri.parse(resolved.fallbackZipUrl!).host == host) {
+          resp = await miniAppHttpFetch(resolved.fallbackZipUrl!, scriptImport: true);
         }
         if (!resp.ok) {
-          errors.add('下载脚本失败（HTTP ${resp.status}）：$targetUrl');
+          errors.add('下载脚本失败（HTTP ${resp.status}）：$host，请使用最终下载直链');
           continue;
         }
         final uri = Uri.tryParse(targetUrl);
@@ -646,15 +656,10 @@ abstract final class ScriptingPackageImporter {
             bytes[1] == 0x4B &&
             (bytes[2] == 0x03 || bytes[2] == 0x05 || bytes[2] == 0x07);
 
+        totalBytes += bytes.length;
+        if (totalBytes > 16 * 1024 * 1024) return _failure('本次下载总计超过 16 MiB，请分批导入');
         if (!isZip && _looksLikeHtmlPage(resp.bodyText)) {
-          final embedded = _extractEmbeddedScriptLinksFromHtml(resp.bodyText);
-          if (embedded.isNotEmpty) {
-            for (final link in embedded) {
-              if (!visited.contains('$link#')) queue.add(link);
-            }
-            continue;
-          }
-          errors.add('链接返回的是网页 HTML 而非脚本包或源码：$targetUrl');
+          errors.add('$host 返回网页，请粘贴脚本或压缩包的 HTTPS 直链');
           continue;
         }
 
@@ -664,15 +669,16 @@ abstract final class ScriptingPackageImporter {
                 fileName: nameHint,
                 subdirFilter: resolved.subdirFilter,
               )
-            : importFromText(resp.bodyText, suggestedName: nameHint);
+            : importFromArchiveBytes(bytes, fileName: nameHint);
         warnings.addAll(subRes.warnings);
         if (subRes.ok) {
           collected.addAll(subRes.allPackages);
+          if (collected.length > 64) return _failure('一次最多导入 64 个项目');
         } else {
           errors.addAll(subRes.errors);
         }
-      } catch (e) {
-        errors.add('网络导入失败（$targetUrl）：$e');
+      } catch (_) {
+        errors.add('获取 $host 失败，请检查连接、文件大小或使用最终下载直链');
       }
     }
 
@@ -704,7 +710,7 @@ abstract final class ScriptingPackageImporter {
     if (uri == null) return const [];
 
     if (uri.scheme == 'scripting' ||
-        (uri.host.toLowerCase().contains('scripting.fun') &&
+        (const {'scripting.fun', 'www.scripting.fun'}.contains(uri.host.toLowerCase()) &&
             (uri.path.contains('import_scripts') || uri.path.contains('import')))) {
       final rawUrls = uri.queryParameters['urls'] ??
           uri.queryParameters['url'] ??
@@ -742,7 +748,9 @@ abstract final class ScriptingPackageImporter {
   /// Builds an official iOS Scripting compatible `script.json` manifest map.
   static Map<String, dynamic> buildScriptJson(GbMiniAppPackage pkg) {
     final base = Map<String, dynamic>.from(pkg.scriptingMeta);
+    base.remove('_gbAiReview');
     base['name'] = pkg.name;
+    if (pkg.isScripting) base['entry'] = pkg.entryFile;
     base['description'] = pkg.subtitle;
     base['version'] = pkg.version;
     base['icon'] = pkg.icon;
@@ -758,7 +766,9 @@ abstract final class ScriptingPackageImporter {
   /// containing `<id>/script.json` + all source files AND raw binary assets — directly importable
   /// back into GrassBag or official iOS Scripting!
   static Uint8List exportAsScriptingZipBytes(GbMiniAppPackage pkg) {
-    final folder = pkg.id.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    if (!pkg.files.keys.every(isSafeScriptingPath)) throw const FormatException('导出包含非法路径');
+    final rawFolder = pkg.id.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final folder = isSafeScriptingPath(rawFolder) ? rawFolder : 'Script';
     final entries = <String, Uint8List>{};
     final scriptJsonStr =
         const JsonEncoder.withIndent('  ').convert(buildScriptJson(pkg));
@@ -891,27 +901,57 @@ abstract final class ScriptingPackageImporter {
     return 'sc-app-$ts';
   }
 
-  static String? _pickEntryFile(Map<String, String> files) {
-    const preferred = <String>[
-      'index.tsx',
-      'index.ts',
-      'index.jsx',
-      'index.js',
-      'main.tsx',
-      'main.ts',
-      'app.tsx',
-      'App.tsx',
-      'widget.tsx',
-    ];
-    for (final p in preferred) {
-      for (final k in files.keys) {
-        if (k.toLowerCase() == p.toLowerCase()) return k;
+  static const _extensionStems = {
+    'intent',
+    'app_intents',
+    'live_activity',
+    'control_widget',
+    'keyboard',
+    'share_extension',
+    'home_screen_default_ui',
+    'notification',
+    'alarm_live_activity',
+    'browser',
+    'translation_ui_provider',
+    'spotlight',
+    'assistant_tool',
+    'control_widget_toggle',
+    'control_widget_button',
+  };
+
+  static bool isExtensionOnly(String entry) {
+    final name = entry.toLowerCase().split('/').last;
+    return name.endsWith('.user.js') || _extensionStems.contains(name.split('.').first);
+  }
+
+  static String? _pickEntryFile(Map<String, String> files,
+      {required Map<String, dynamic> manifest}) {
+    final declared = manifest['entry'] ?? manifest['entryFile'];
+    if (declared != null) {
+      if (declared is! String) return null;
+      final name = declared.trim().replaceFirst(RegExp(r'^\./'), '');
+      if (name.isNotEmpty) {
+        return isSafeScriptingPath(name) &&
+                isScriptModule(name) &&
+                files[name]?.trim().isNotEmpty == true
+            ? name
+            : null;
       }
     }
-    for (final k in files.keys) {
-      if (_codeExtensions.contains(_extensionOf(k.toLowerCase()))) return k;
+    final candidates =
+        files.keys.where((k) => isScriptModule(k) && files[k]!.trim().isNotEmpty).toList()..sort();
+    for (final stem in ['index', 'main', 'app', 'widget', ..._extensionStems]) {
+      for (final ext in ['tsx', 'ts', 'jsx', 'js', 'mjs', 'cjs']) {
+        for (final k in candidates) {
+          if (k.toLowerCase() == '$stem.$ext') return k;
+        }
+      }
     }
-    return null;
+    // A single-file project can have a custom name. Never guess a helper if
+    // the author supplied an empty placeholder or multiple potential entries.
+    if (candidates.length == 1 && isExtensionOnly(candidates.single)) return candidates.single;
+    if (files.keys.any((k) => k.toLowerCase() == 'index.tsx')) return null;
+    return candidates.length == 1 ? candidates.single : null;
   }
 
   static String? _pickWidgetFile(Map<String, String> files) {
@@ -924,16 +964,18 @@ abstract final class ScriptingPackageImporter {
     return null;
   }
 
-  static List<String> _validateCodeFiles(Map<String, String> files, String entryFile) {
-    return _validateCodeFilesSplit(files, entryFile).fatalErrors;
-  }
-
   static ({List<String> fatalErrors, List<String> warnings}) _validateCodeFilesSplit(
     Map<String, String> files,
     String entryFile,
   ) {
     final fatal = <String>[];
     final warnings = <String>[];
+    if (files.length > 1024 ||
+        !files.keys.every(isSafeScriptingPath) ||
+        files.keys.map((p) => p.toLowerCase()).toSet().length != files.length ||
+        !isScriptModule(entryFile)) {
+      return (fatalErrors: ['文件过多、路径重复或入口非法，请检查包内文件'], warnings: warnings);
+    }
     final entrySrc = files[entryFile];
     if (entrySrc == null || entrySrc.trim().isEmpty) {
       fatal.add('入口文件 $entryFile 为空');
@@ -946,12 +988,19 @@ abstract final class ScriptingPackageImporter {
       final ext = _extensionOf(lower);
       if (!_codeExtensions.contains(ext)) continue;
       try {
-        ScriptingParser.parse(entry.value);
+        if (utf8.encode(entry.value).length > 2 * 1024 * 1024) {
+          fatal.add('${entry.key} 超过单文件 2 MiB 上限');
+          continue;
+        }
+        final ast = ScriptingParser.parse(entry.value);
+        for (final issue in scriptingDependencyIssues(ast, entry.key, files)) {
+          warnings.add('${entry.key}:${issue.line}:${issue.column} ${issue.message}');
+        }
       } on ScriptingSyntaxError catch (e) {
         if (entry.key == entryFile) {
-          fatal.add('${entry.key}: $e');
+          fatal.add('${entry.key}:${e.line}:${e.column} ${e.message}');
         } else {
-          warnings.add('辅助文件 ${entry.key} 存在高级 TS 语法提示（不影响主入口运行）: $e');
+          warnings.add('${entry.key}:${e.line}:${e.column} ${e.message}；依赖此模块的功能可能不可用');
         }
       } catch (e) {
         if (entry.key == entryFile) {

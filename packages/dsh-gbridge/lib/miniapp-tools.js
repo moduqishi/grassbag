@@ -53,7 +53,7 @@ const MINIAPP_TOOL_DEFS = [
   {
     name: 'miniapp_build',
     description:
-      'Create a new GrassBag Scripting TSX Mini-App or update an existing one directly on the user\'s connected device, automatically run the 3-stage syntax + headless runtime + Skill verification test suite, and return the full test report. Always inspect the returned testReport; if failed, fix the reported issues and call miniapp_build again until passed!',
+      'Create a new GrassBag Scripting TSX Mini-App or update an existing one directly on the user\'s connected device, automatically run the 3-stage syntax + headless runtime + Skill verification test suite, and return the full test report. A successful device review is required before saving. Read testReport. Retry only repairable errors (retryable=true), at most twice; stop on cancellation, conflict or timeout. Only saved=true is a successful write.',
     properties: {
       appId: {
         type: 'string',
@@ -95,13 +95,17 @@ const MINIAPP_TOOL_DEFS = [
         items: { type: 'object', additionalProperties: true },
         description: 'Optional array of AI Skill declarations to register on this Mini-App.',
       },
+      baseRevision: {
+        type: 'integer',
+        description: 'For edits, copy app.revision from miniapp_inspect to prevent stale updates.',
+      },
       runTests: {
         type: 'boolean',
-        description: 'Run automated AST + headless runtime + Skill verification suite immediately (default true).',
+        description: 'Legacy hint only; all builds are checked before a save.',
       },
       openAfter: {
         type: 'boolean',
-        description: 'Automatically launch the Mini-App on the user\'s screen if tests pass (default false).',
+        description: 'Open Studio after approval. It will not launch unreviewed code.',
       },
     },
     required: ['files'],
@@ -193,7 +197,7 @@ function buildDynamicSystemPromptSection(catalog) {
   const lines = [
     '## GrassBag Mini-Apps & Registered AI Skills (Live Connected Device)',
     'The user\'s connected GrassBag device supports native Scripting TSX Mini-Apps and AI-callable Mini-App Skills.',
-    '- To create or edit a Mini-App end-to-end: call `miniapp_build` (auto-tests syntax + headless runtime + Skills), fix any reported errors until `ok: true`, then optionally call `miniapp_open`.',
+    '- To create or edit a Mini-App end-to-end: call `miniapp_build` (auto-tests syntax + headless runtime + Skills), repair only if retryable=true (at most two rounds). Wait for device approval. Never retry a rejection or automatically launch generated code.',
     '- To extend your own capabilities using user Mini-Apps: invoke any enabled Skill below via `miniapp_call_skill({ appId, skillId, args })`.',
   ];
 

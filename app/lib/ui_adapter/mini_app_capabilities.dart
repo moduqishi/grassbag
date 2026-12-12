@@ -37,6 +37,7 @@ class MiniAppHostBridge {
     this.onOpenHostSettings,
     this.aiResponder,
     this.persistKv = true,
+    this.validationOnly = false,
   }) : sandbox = MiniAppFileSandbox(package.id);
 
   /// Optional global hooks wired by `GbMiniAppSkillRegistry` (avoids circular imports).
@@ -67,12 +68,17 @@ class MiniAppHostBridge {
     void Function(String delta, String fullText)? onChunk,
   })? aiResponder;
   final bool persistKv;
+  final bool validationOnly;
   final MiniAppFileSandbox sandbox;
 
   final Map<String, dynamic> _kvCache = <String, dynamic>{};
   final Map<String, String> _keychainCache = <String, String>{};
-  static final Map<String, dynamic> _sharedKvCache = <String, dynamic>{};
-  static final Map<String, ScriptingCallable> _scriptSessionServices = <String, ScriptingCallable>{};
+  static final Map<String, dynamic> _sharedKv = <String, dynamic>{};
+  final _privateSharedKv = <String, dynamic>{};
+  Map<String, dynamic> get _sharedKvCache =>
+      validationOnly || package.requiresSkillConsent ? _privateSharedKv : _sharedKv;
+  static final Map<String, ScriptingCallable> _scriptSessionServices =
+      <String, ScriptingCallable>{};
   final Map<String, Map<String, Object?>> _liveActivities = <String, Map<String, Object?>>{};
   final Map<String, ScriptingCallable> _appIntents = <String, ScriptingCallable>{};
   final Map<String, ({Map<String, dynamic> spec, ScriptingCallable handler})> runtimeSkills =
@@ -90,7 +96,7 @@ class MiniAppHostBridge {
   }
 
   Future<void> hydrate() async {
-    if (_kvHydrated) return;
+    if (_kvHydrated || validationOnly) return;
     _kvHydrated = true;
     await GbMiniAppPermissionManager.instance.ensureLoaded();
     // Always sync bundled package sources & binary assets into `Script.directory`
@@ -132,7 +138,7 @@ class MiniAppHostBridge {
   }
 
   void _scheduleKvPersist() {
-    if (!persistKv || _disposed) return;
+    if (!persistKv || validationOnly || _disposed) return;
     _kvSaveTimer?.cancel();
     _kvSaveTimer = Timer(const Duration(milliseconds: 120), () {
       if (_disposed) return;
@@ -157,7 +163,7 @@ class MiniAppHostBridge {
   Future<void> flushStorageNow() async {
     _kvSaveTimer?.cancel();
     _kvSaveTimer = null;
-    if (!persistKv || _disposed) return;
+    if (!persistKv || validationOnly || _disposed) return;
     await GrassBagStorage.instance.saveMiniAppKv(
       package.id,
       Map<String, dynamic>.from(_kvCache),
@@ -226,6 +232,38 @@ class MiniAppHostBridge {
 
   /// Builds the full global + `"scripting"` / `"grassbag"` module host bindings dictionary.
   Map<String, Object?> buildBindings(ScriptingEngine engine) {
+    if (validationOnly) {
+      // Explicit allow-list. No shared Storage, keychain, disk hydration, HTTP,
+      // real host or phone, live skill registration, OS prompts or UI callbacks.
+      final storage = _buildStorageApi();
+      final skills = _buildSkillsSdkApi()..remove('invoke');
+      final gb = <String, Object?>{
+        'skills': skills,
+        'skill': skills,
+        'host': <String, Object?>{
+          'active': ScriptingHostFunction.sync((_) => {'name': '离线自测', 'status': '离线'}),
+        },
+      };
+      return <String, Object?>{
+        'Navigation': _buildNavigationApi(engine),
+        'Widget': _buildWidgetApi(engine),
+        'Storage': storage,
+        'localStorage': storage,
+        'Script': <String, Object?>{
+          'name': package.name,
+          'id': package.id,
+          'exit': ScriptingHostFunction.sync((_) => null)
+        },
+        'Device': <String, Object?>{
+          'systemName': '自测',
+          'colorScheme': 'light',
+          'screen': {'width': 390.0, 'height': 844.0}
+        },
+        'Path': _buildPathApi(),
+        'GrassBag': gb,
+        'gb': gb,
+      };
+    }
     final storageObj = _buildStorageApi();
     final fileManagerObj = _buildFileManagerApi();
     final fetchFn = _buildFetchApi();
@@ -409,7 +447,7 @@ class MiniAppHostBridge {
     void persistDomain(bool shared) {
       if (!shared) {
         _scheduleKvPersist();
-      } else if (persistKv && !_disposed) {
+      } else if (persistKv && !_disposed && !validationOnly && !package.requiresSkillConsent) {
         unawaited(
           GrassBagStorage.instance.saveMiniAppKv(
             '__gb_shared__',
@@ -1891,7 +1929,7 @@ class MiniAppHostBridge {
     }
 
     void persistKeychain() {
-      if (!persistKv || _disposed) return;
+      if (!persistKv || validationOnly || _disposed) return;
       final encoded = jsonEncode(_keychainCache);
       unawaited(() async {
         try {
@@ -3992,7 +4030,7 @@ class MiniAppHostBridge {
           'id': rawId,
         };
         runtimeSkills[rawId] = (spec: safeSpec, handler: handler);
-        onRuntimeSkillRegistered?.call(package.id, package.name, safeSpec);
+        if (!validationOnly) onRuntimeSkillRegistered?.call(package.id, package.name, safeSpec);
         return true;
       }),
       'unregister': ScriptingHostFunction.sync((args) {
@@ -4001,7 +4039,7 @@ class MiniAppHostBridge {
         return runtimeSkills.remove(id) != null;
       }),
       'list': ScriptingHostFunction.sync((_) {
-        if (onListAllSkills != null) {
+        if (!validationOnly && onListAllSkills != null) {
           return onListAllSkills!();
         }
         return [for (final e in runtimeSkills.values) e.spec];

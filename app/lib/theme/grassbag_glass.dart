@@ -7587,7 +7587,8 @@ class _GrassBagTextFieldState extends State<GrassBagTextField> {
     final resolvedStyle = widget.style ??
         TextStyle(
           fontSize: widget.fontSize,
-          fontFamily: widget.monospace ? 'monospace' : null,
+          fontFamily:
+              widget.monospace ? 'monospace' : Theme.of(context).textTheme.bodyMedium?.fontFamily,
           height: widget.monospace ? 1.45 : 1.35,
           color: widget.enabled ? t.text : t.text3,
         );
@@ -7664,7 +7665,7 @@ class _GrassBagTextFieldState extends State<GrassBagTextField> {
         contextMenuBuilder: buildGrassBagEditableContextMenu,
         placeholderStyle: TextStyle(
           fontSize: widget.fontSize,
-          fontFamily: widget.monospace ? 'monospace' : null,
+          fontFamily: widget.monospace ? 'monospace' : Theme.of(context).textTheme.bodyMedium?.fontFamily,
           color: t.text3,
         ),
         decoration: const BoxDecoration(color: Colors.transparent),
@@ -8054,6 +8055,7 @@ class GrassBagFilterChip extends StatelessWidget {
                 curve: Curves.easeOutCubic,
                 style: TextStyle(
                   fontSize: fontSize,
+                  fontFamily: Theme.of(context).textTheme.labelMedium?.fontFamily,
                   fontWeight: FontWeight.w600,
                   fontFeatures: const [FontFeature.tabularFigures()],
                   color: fg,

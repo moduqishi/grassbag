@@ -344,7 +344,11 @@ ${jsonEncode({
       // Registry import & persistence check
       final imported = await GbMiniAppRegistry.instance.importFromJson(fenced);
       expect(imported.ok, isTrue);
-      expect(GbMiniAppRegistry.instance.customApps.any((a) => a.id == 'counter-demo'), isTrue);
+      expect(GbMiniAppRegistry.instance.customApps.any((a) => a.id == 'counter-demo'), isFalse);
+      final installed = await GbMiniAppRegistry.instance.installReviewed([imported.package!]);
+      expect(installed.single.id, isNot('counter-demo'));
+      expect(
+          GbMiniAppRegistry.instance.findById(installed.single.id)?.name, imported.package!.name);
     });
 
     testWidgets(
@@ -385,7 +389,7 @@ ${jsonEncode({
           );
           await tester.pumpAndSettle();
 
-          expect(find.text('GrassBag 原生小程序工坊'), findsOneWidget);
+          expect(find.text('小程序工坊'), findsWidgets);
           expect(find.text('原生待办与专注看板'), findsOneWidget);
           expect(find.byType(AppKitView), findsNothing);
           expect(find.byType(UiKitView), findsNothing);

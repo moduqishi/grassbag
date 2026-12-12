@@ -23,7 +23,8 @@ final class GBSurfaceFactory: NSObject, FlutterPlatformViewFactory {
         result(FlutterMethodNotImplemented)
         return
       }
-      result(["version": GBFrame.version, "editorVersion": 1, "kinds": GBKind.allCases.map { $0.rawValue }])
+      result(["version": GBFrame.version, "editorVersion": 1, "seedVersion": 1,
+              "chromeVersion": 1, "kinds": GBKind.allCases.map { $0.rawValue }])
     }
   }
 
@@ -32,7 +33,7 @@ final class GBSurfaceFactory: NSObject, FlutterPlatformViewFactory {
     FlutterStandardMessageCodec.sharedInstance()
   }
   func create(withFrame frame: CGRect, viewIdentifier viewId: Int64, arguments args: Any?) -> FlutterPlatformView {
-    let store = GBSurfaceStore(messenger: messenger, id: viewId)
+    let store = GBSurfaceStore(messenger: messenger, id: viewId, initial: args)
     return GBSurfacePlatformView(frame: frame, store: store)
   }
   #elseif os(macOS)
@@ -40,7 +41,7 @@ final class GBSurfaceFactory: NSObject, FlutterPlatformViewFactory {
     FlutterStandardMessageCodec.sharedInstance()
   }
   func create(withViewIdentifier viewId: Int64, arguments args: Any?) -> NSView {
-    let store = GBSurfaceStore(messenger: messenger, id: viewId)
+    let store = GBSurfaceStore(messenger: messenger, id: viewId, initial: args)
     return NSHostingView(rootView: GBSurfaceRoot(store: store))
   }
   #endif
@@ -94,11 +95,19 @@ private final class GBSurfaceStore: ObservableObject {
   private var nextSequence = 0
   private var closed = false
 
-  init(messenger: FlutterBinaryMessenger, id: Int64) {
+  init(messenger: FlutterBinaryMessenger, id: Int64, initial: Any?) {
+    // Validate before the SwiftUI host is constructed, not on a later turn.
+    frame = GBFrame(initial, previous: nil)
     channel = FlutterMethodChannel(name: "\(GBSurfaceFactory.name)/\(id)", binaryMessenger: messenger)
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self = self, !self.closed else { result(false); return }
       switch call.method {
+      case "confirm":
+        guard let seed = self.frame, let stamp = call.arguments as? GBProps else {
+          result(false)
+          return
+        }
+        result(stamp["token"] as? Int == seed.token && stamp["revision"] as? Int == seed.revision)
       case "apply":
         guard let incoming = GBFrame(call.arguments, previous: self.frame) else { result(false); return }
         self.frame = incoming
@@ -133,6 +142,118 @@ private final class GBSurfaceStore: ObservableObject {
   }
 }
 
+private func gbColor(_ value: Any?, fallback: Color) -> Color {
+  guard let value = (value as? NSNumber)?.uint32Value else { return fallback }
+  return Color(.sRGB,
+    red: Double((value >> 16) & 255) / 255,
+    green: Double((value >> 8) & 255) / 255,
+    blue: Double(value & 255) / 255,
+    opacity: Double(value >> 24) / 255)
+}
+
+// Keep system defaults for old clients; never derive tint by sampling a
+// Flutter texture behind the independently composited UIKit/AppKit view.
+private struct GBPalette {
+  let ink, secondary, accent, warning, surface, solid: Color
+  init(_ style: GBProps = [:], highContrast: Bool = false) {
+    ink = highContrast ? .primary : gbColor(style["ink"], fallback: .primary)
+    secondary = highContrast ? .primary : gbColor(style["secondary"], fallback: .secondary)
+    accent = gbColor(style["accent"], fallback: .accentColor)
+    warning = highContrast ? .primary : gbColor(style["warning"], fallback: .orange)
+    let paper = style["dark"] as? Bool == true ? Color(white: 0.14) : Color.white
+    solid = gbColor(style["solidSurface"], fallback: paper)
+    surface = gbColor(style["surface"], fallback: solid)
+  }
+}
+
+private struct GBPaletteKey: EnvironmentKey {
+  static let defaultValue = GBPalette()
+}
+private extension EnvironmentValues {
+  var gbPalette: GBPalette {
+    get { self[GBPaletteKey.self] }
+    set { self[GBPaletteKey.self] = newValue }
+  }
+}
+
+#if os(iOS)
+private struct GBCompactTitleKey: PreferenceKey {
+  static let defaultValue = false
+  static func reduce(value: inout Bool, nextValue: () -> Bool) {
+    value = value || nextValue()
+  }
+}
+
+private struct GBChrome: ViewModifier {
+  let material: String
+  let interactive: Bool
+  @Environment(\.gbPalette) private var palette
+  @ViewBuilder func body(content: Content) -> some View {
+    #if compiler(>=6.2)
+    if #available(iOS 26.0, *), material == "liquid" {
+      content.glassEffect(.regular.interactive(interactive), in: .capsule)
+    } else {
+      classic(content)
+    }
+    #else
+    classic(content)
+    #endif
+  }
+  @ViewBuilder private func classic(_ content: Content) -> some View {
+    if material == "solid" {
+      content.background(palette.solid, in: Capsule())
+    } else {
+      content.background(.regularMaterial, in: Capsule())
+    }
+  }
+}
+
+// Native scroll content and floating controls share one compositor and
+// backdrop. Nothing crosses the channel when the compact title is revealed.
+private struct GBPageBar: ViewModifier {
+  let root: GBNode
+  let store: GBSurfaceStore
+  let material: String
+  @Environment(\.gbPalette) private var palette
+  @State private var compact = false
+  @ViewBuilder func body(content: Content) -> some View {
+    if root.kind == .page && root.flag("nativeBack") && root.events.contains("press") {
+      let title = root.text("barTitle").isEmpty ? (compact ? root.text("navigationTitle") : "") : root.text("barTitle")
+      content
+        .coordinateSpace(name: "gbNativeScroll")
+        .onPreferenceChange(GBCompactTitleKey.self) { compact = $0 }
+        .overlay(alignment: .top) {
+          ZStack(alignment: .center) {
+            if !title.isEmpty {
+              Text(title).font(.headline).lineLimit(1).foregroundColor(palette.ink)
+                .padding(.horizontal, 18).frame(minHeight: 44)
+                .modifier(GBChrome(material: material, interactive: false))
+                .padding(.horizontal, 56)
+                .accessibilityAddTraits(.isHeader)
+            }
+            HStack {
+              Button { store.send(root, "press") } label: {
+                Image(systemName: "chevron.backward")
+                  .font(.system(size: 17, weight: .semibold))
+                  .foregroundColor(palette.ink)
+                  .frame(width: 44, height: 44)
+                  .modifier(GBChrome(material: material, interactive: true))
+                  .contentShape(Circle())
+              }
+              .buttonStyle(.plain)
+              .accessibilityLabel(Text("返回"))
+              .accessibilitySortPriority(1)
+              Spacer()
+            }
+          }
+          .padding(.horizontal, 12)
+          .padding(.top, CGFloat(max(0, root.number("barTop"))))
+        }
+    } else { content }
+  }
+}
+#endif
+
 private struct GBSurfaceRoot: View {
   @ObservedObject var store: GBSurfaceStore
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -142,18 +263,12 @@ private struct GBSurfaceRoot: View {
     CGFloat((style[key] as? NSNumber)?.doubleValue ?? 0)
   }
 
-  private func tint(_ style: GBProps) -> Color {
-    let value = (style["accent"] as? NSNumber)?.uint32Value ?? 0xff007aff
-    return Color(.sRGB,
-      red: Double((value >> 16) & 255) / 255,
-      green: Double((value >> 8) & 255) / 255,
-      blue: Double(value & 255) / 255)
-  }
-
   @ViewBuilder var body: some View {
     if let frame = store.frame {
       let style = frame.style
-      let solid = reduceTransparency || contrast == .increased || style["solid"] as? Bool == true
+      let highContrast = contrast == .increased || style["solid"] as? Bool == true
+      let palette = GBPalette(style, highContrast: highContrast)
+      let solid = reduceTransparency || highContrast
       let material = solid ? "solid" : (style["material"] as? String ?? "frosted")
       let isDark = style["dark"] as? Bool == true
       let padding = EdgeInsets(top: inset(style, "top"), leading: inset(style, "left"),
@@ -166,9 +281,13 @@ private struct GBSurfaceRoot: View {
       }
       .modifier(GBScrollBehavior())
       .modifier(GBRefreshBehavior(store: store, root: frame.tree))
+      #if os(iOS)
+      .modifier(GBPageBar(root: frame.tree, store: store, material: material))
+      #endif
       .ignoresSafeArea(.container)
+      .environment(\.gbPalette, palette)
       .environment(\.colorScheme, isDark ? .dark : .light)
-      .tint(tint(style))
+      .tint(palette.accent)
     }
   }
 }
@@ -207,15 +326,13 @@ private struct GBScrollBehavior: ViewModifier {
 /// interactive controls; do not stack translucent chrome on every row.
 private struct GBCard: ViewModifier {
   let material: String
-  @Environment(\.colorScheme) private var scheme
-  @ViewBuilder func body(content: Content) -> some View {
-    let surface = content.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-    let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-    if material == "solid" {
-      surface.background(scheme == .dark ? Color(white: 0.14) : Color.white, in: shape)
-    } else {
-      surface.background(.regularMaterial, in: shape)
-    }
+  @Environment(\.gbPalette) private var palette
+  func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 21, style: .continuous)
+    return content.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+      .background(material == "solid" ? palette.solid : palette.surface, in: shape)
+      .overlay(shape.stroke(palette.ink.opacity(material == "solid" ? 0.17 : 0.05), lineWidth: 0.6)
+        .allowsHitTesting(false))
   }
 }
 
@@ -251,6 +368,7 @@ private struct GBNodeView: View {
   let store: GBSurfaceStore
   let material: String
   @Environment(\.sizeCategory) private var sizeCategory
+  @Environment(\.gbPalette) private var palette
   // Keep immediate native control feedback and IME editing state while Dart
   // is evaluating hooks. Stable ForEach IDs preserve the focused field.
   @State private var local: Any?
@@ -262,11 +380,11 @@ private struct GBNodeView: View {
   private var tone: Color {
     switch node.text("tone") {
     case "ok": return .green
-    case "warn": return .orange
+    case "warn": return palette.warning
     case "error": return .red
-    case "neutral": return .primary
-    case "muted": return .secondary
-    default: return .accentColor
+    case "neutral": return palette.ink
+    case "muted": return palette.secondary
+    default: return palette.accent
     }
   }
 
@@ -333,7 +451,18 @@ private struct GBNodeView: View {
     case .page, .column:
       VStack(alignment: horizontal, spacing: spacing) {
         if !node.text("navigationTitle").isEmpty {
-          Text(node.text("navigationTitle")).font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
+          Text(node.text("navigationTitle")).font(.largeTitle.bold())
+            .foregroundColor(palette.ink).accessibilityAddTraits(.isHeader)
+            #if os(iOS)
+            .background {
+              if node.flag("nativeBack") {
+                GeometryReader { geo in
+                  Color.clear.preference(key: GBCompactTitleKey.self,
+                    value: geo.frame(in: .named("gbNativeScroll")).maxY < CGFloat(node.number("barTop")) + 44)
+                }
+              }
+            }
+            #endif
         }
         children
       }.frame(maxWidth: .infinity, alignment: horizontal == .center ? .center : horizontal == .trailing ? .trailing : .leading)
@@ -345,14 +474,15 @@ private struct GBNodeView: View {
                spacing: spacing) { children }
       }
     case .section:
+      let rows = !node.children.isEmpty && node.children.allSatisfy { $0.kind == .item }
       VStack(alignment: .leading, spacing: 8) {
         if !node.text("header").isEmpty {
           Text(node.text("header")).font(.subheadline.weight(.medium))
-            .foregroundColor(.secondary).accessibilityAddTraits(.isHeader)
+            .padding(.leading, 10).foregroundColor(palette.secondary).accessibilityAddTraits(.isHeader)
         }
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: rows ? 8 : 12) {
           ForEach(node.children) { child in
-            if child.id != node.children.first?.id { Divider() }
+            if rows && child.id != node.children.first?.id { Divider().padding(.leading, 46) }
             GBNodeView(node: child, store: store, material: material)
           }
         }.modifier(GBCard(material: material))
@@ -371,13 +501,25 @@ private struct GBNodeView: View {
   @ViewBuilder private var caption: some View {
     VStack(alignment: .leading, spacing: 3) {
       if !title.isEmpty {
-        Text(title).font(.body).lineLimit(node.flag("preview") && !sizeCategory.isAccessibilityCategory ? 2 : nil)
+        Text(title).font(node.flag("tile") ? .subheadline.weight(.semibold) : .body)
+          .foregroundColor(palette.ink)
+          .lineLimit(node.flag("preview") && !sizeCategory.isAccessibilityCategory ? 2 : nil)
       }
       if !subtitle.isEmpty {
-        Text(subtitle).font(.caption).foregroundColor(node.flag("warn") ? .orange : .secondary)
+        Text(subtitle).font(node.flag("tile") ? .caption : .footnote)
+          .foregroundColor(!node.flag("tile") && node.flag("warn") ? palette.warning : palette.secondary)
           .lineLimit(node.flag("preview") && !sizeCategory.isAccessibilityCategory ? 1 : nil)
       }
     }
+  }
+
+  private var glyph: some View {
+    let tint = gbColor(node.props["iconTint"], fallback: palette.accent)
+    let side: CGFloat = node.flag("tile") ? 36 : 34
+    return Image(systemName: icon).font(.system(size: 16, weight: .medium))
+      .foregroundColor(tint).frame(width: side, height: side)
+      .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+      .accessibilityHidden(true)
   }
 
   @ViewBuilder private var action: some View {
@@ -385,17 +527,21 @@ private struct GBNodeView: View {
       Button {
         store.send(node, "press")
       } label: {
-        VStack(alignment: .leading, spacing: 8) {
-          HStack {
-            Image(systemName: icon).font(.title3).foregroundColor(.accentColor)
-            Spacer()
+        VStack(alignment: .leading, spacing: 6) {
+          HStack(alignment: .top, spacing: 5) {
+            if !icon.isEmpty { glyph }
+            Spacer(minLength: 0)
             if !node.text("badge").isEmpty {
-              Text(node.text("badge")).font(.caption.weight(.medium))
-                .foregroundColor(node.flag("warn") ? .orange : .secondary)
+              let tint = gbColor(node.props["badgeTint"], fallback: node.flag("warn") ? palette.warning : palette.secondary)
+              Text(node.text("badge")).font(.caption2.weight(.semibold))
+                .foregroundColor(tint)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(gbColor(node.props["badgeFill"], fallback: tint.opacity(0.12)), in: Capsule())
             }
           }
+          Spacer(minLength: 0)
           caption
-        }.frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
+        }.frame(maxWidth: .infinity, minHeight: 96, alignment: .leading)
          .modifier(GBCard(material: material))
          .contentShape(Rectangle())
       }.buttonStyle(.plain).disabled(!node.events.contains("press"))
@@ -404,12 +550,13 @@ private struct GBNodeView: View {
         store.send(node, "press")
       } label: {
         HStack(spacing: 12) {
-          if !icon.isEmpty { Image(systemName: icon).frame(width: 24).foregroundColor(.accentColor) }
+          if !icon.isEmpty { glyph }
           caption
           Spacer(minLength: 4)
-          Image(systemName: node.flag("selected") ? "checkmark" : "chevron.right")
-            .font(.caption.bold()).foregroundColor(node.flag("selected") ? .accentColor : .secondary)
-        }.frame(minHeight: 32).contentShape(Rectangle())
+          Image(systemName: node.flag("selected") ? "checkmark" : "chevron.forward")
+            .font(.caption.bold()).foregroundColor(node.flag("selected") ? palette.accent : palette.secondary)
+            .accessibilityHidden(true)
+        }.frame(minHeight: 44).contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .accessibilityAddTraits(node.flag("selected") ? .isSelected : [])
@@ -424,6 +571,9 @@ private struct GBNodeView: View {
           if !icon.isEmpty { Label(title, systemImage: icon) } else { Text(title) }
         }.frame(maxWidth: node.flag("fullWidth") ? .infinity : nil)
       }
+      #if os(iOS)
+      .controlSize(.large)
+      #endif
       .modifier(GBActionStyle(prominent: prominent, material: material))
       .disabled(!node.events.contains("press"))
     }
@@ -474,7 +624,8 @@ private struct GBNodeView: View {
           } else if node.kind == .search {
             HStack {
               Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-              TextField(placeholder, text: input).textFieldStyle(.plain)
+              TextField(placeholder, text: input, prompt: Text(placeholder).foregroundColor(palette.secondary))
+                .textFieldStyle(.plain).submitLabel(.search)
               if !input.wrappedValue.isEmpty {
                 Button { change("") } label: { Image(systemName: "xmark.circle.fill") }
                   .buttonStyle(.plain).accessibilityLabel(Text("清除搜索"))
@@ -529,8 +680,14 @@ private struct GBNodeView: View {
     case .label:
       Label(title, systemImage: icon)
     case .text:
-      Text(title).font(node.flag("bold") ? font.bold() : font)
-        .foregroundColor(node.text("foregroundStyle") == "secondary" ? .secondary : (node.text("tone").isEmpty ? .primary : tone))
+      if node.flag("groupTitle") {
+        Text(title).font(.subheadline.weight(.semibold)).foregroundColor(palette.secondary)
+          .padding(.leading, 10).padding(.top, 4).accessibilityAddTraits(.isHeader)
+      } else {
+        Text(title).font(node.flag("bold") ? font.bold() : font)
+          .foregroundColor(node.text("foregroundStyle") == "secondary" ? palette.secondary :
+            (node.text("tone").isEmpty ? palette.ink : tone))
+      }
     case .progress:
       if node.props["value"] != nil { ProgressView(title, value: node.number("value")).tint(tone) }
       else { ProgressView(title).tint(tone) }

@@ -497,18 +497,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       onSelect: _selectSection,
                     ),
                   ),
-                  Positioned(
-                    top: 0,
-                    left: 0,
-                    right: 0,
-                    child: GrassBagUnifiedHeader(
-                      title: '设置',
-                      tier: state.glassTier,
-                      scrollProgressListenable: scrollProgress,
-                      revealTitleOnScroll: true,
-                      onBack: () => Navigator.of(context).pop(),
+                  if (!GbPageScope.nativeChrome(context))
+                    Positioned(
+                      top: 0,
+                      left: 0,
+                      right: 0,
+                      child: GrassBagUnifiedHeader(
+                        title: '设置',
+                        tier: state.glassTier,
+                        scrollProgressListenable: scrollProgress,
+                        revealTitleOnScroll: true,
+                        onBack: () => Navigator.of(context).pop(),
+                      ),
                     ),
-                  ),
                   GrassBagToastOverlay(bottomOffset: 28),
                 ],
               ),
@@ -573,6 +574,8 @@ class _PhoneSettingsSubpageState extends ConsumerState<_PhoneSettingsSubpage> {
         ? (host.isLocal ? '本机环境' : host.name)
         : widget.section.title;
 
+    final nativeBar = GbPageScope.nativeChrome(context) &&
+        DshSettingsViewport.supportsSection(widget.section.manifestId);
     final canPopDirect = _hostDetailId == null || widget.section != SettingsSection.hosts;
     return PopScope(
       canPop: canPopDirect,
@@ -593,6 +596,15 @@ class _PhoneSettingsSubpageState extends ConsumerState<_PhoneSettingsSubpage> {
                     duration: const Duration(milliseconds: 180),
                     child: DshSettingsViewport(
                       sectionId: widget.section.manifestId,
+                      phoneBar: !nativeBar ? null : (
+                        title: title,
+                        top: metrics.effectiveTopInset + 12,
+                        fallback: GrassBagUnifiedHeader(
+                          title: title, tier: state.glassTier,
+                          scrollProgressListenable: scrollProgress,
+                          onBack: () => Navigator.of(context).maybePop(),
+                        ),
+                      ),
                       key: PageStorageKey('phone-settings-${widget.section.name}-${_hostDetailId ?? ''}'),
                       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                       physics: const BouncingScrollPhysics(
@@ -629,34 +641,35 @@ class _PhoneSettingsSubpageState extends ConsumerState<_PhoneSettingsSubpage> {
                     ),
                   ),
                 ),
-                Positioned(
-                  top: 0,
-                  left: 0,
-                  right: 0,
-                  child: GrassBagUnifiedHeader(
-                    title: title,
-                    tier: state.glassTier,
-                    scrollProgressListenable: scrollProgress,
-                    trailing: widget.section == SettingsSection.permissions
-                        ? GrassBagGlassCircleButton(
-                            icon: CupertinoIcons.refresh,
-                            tooltip: '重新检测所有权限',
-                            tier: state.glassTier,
-                            useOwnLayer: false,
-                            onTap: () => unawaited(
-                              ref.read(appProvider.notifier).refreshPermissionsOnly(),
-                            ),
-                          )
-                        : null,
-                    onBack: () {
-                      if (_hostDetailId != null && widget.section == SettingsSection.hosts) {
-                        _setHostDetailId(null);
-                      } else {
-                        Navigator.of(context).pop();
-                      }
-                    },
+                if (!nativeBar)
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: GrassBagUnifiedHeader(
+                      title: title,
+                      tier: state.glassTier,
+                      scrollProgressListenable: scrollProgress,
+                      trailing: widget.section == SettingsSection.permissions
+                          ? GrassBagGlassCircleButton(
+                              icon: CupertinoIcons.refresh,
+                              tooltip: '重新检测所有权限',
+                              tier: state.glassTier,
+                              useOwnLayer: false,
+                              onTap: () => unawaited(
+                                ref.read(appProvider.notifier).refreshPermissionsOnly(),
+                              ),
+                            )
+                          : null,
+                      onBack: () {
+                        if (_hostDetailId != null && widget.section == SettingsSection.hosts) {
+                          _setHostDetailId(null);
+                        } else {
+                          Navigator.of(context).pop();
+                        }
+                      },
+                    ),
                   ),
-                ),
                 GrassBagToastOverlay(bottomOffset: 28),
               ],
             ),
@@ -1279,6 +1292,22 @@ class _SettingsNavList extends ConsumerWidget {
     if (native != null) {
       // Project the SAME filtered manifest and actions as the GrassBag menu.
       // No credentials, host objects or scripts cross the view boundary.
+      final nativeBar = !isSplit && GbPageScope.nativeChrome(context);
+      void goBack() => Navigator.of(context).maybePop();
+      Widget fallback() => !nativeBar
+          ? buildGrassBagMenu()
+          : Stack(children: [
+              Positioned.fill(child: buildGrassBagMenu()),
+              Positioned(
+                top: 0, left: 0, right: 0,
+                child: GrassBagUnifiedHeader(
+                  title: '设置', tier: state.glassTier, onBack: goBack,
+                  scrollProgressListenable: scrollProgressListenable,
+                  revealTitleOnScroll: true,
+                ),
+              ),
+            ]);
+
       void changeQuery(Object? raw) {
         final text = raw as String;
         searchCtrl.value = TextEditingValue(
@@ -1289,7 +1318,7 @@ class _SettingsNavList extends ConsumerWidget {
       }
 
       GbElementNode item(String id, SettingsSection section, String title, String summary,
-          {bool warn = false, String? icon}) =>
+          {bool warn = false, Color? tint}) =>
           GbElementNode(
             id: GbNodeId(id),
             kind: GbElement.item,
@@ -1298,7 +1327,8 @@ class _SettingsNavList extends ConsumerWidget {
               'subtitle': summary,
               'selected': isSplit && selected == section,
               'warn': warn,
-              'icon': icon ?? switch (section) {
+              'iconTint': (tint ?? t.primary).toARGB32(),
+              'icon': switch (section) {
                 SettingsSection.account => 'person.crop.circle.fill',
                 SettingsSection.general => 'bubble.left.and.bubble.right.fill',
                 SettingsSection.model => 'sparkles',
@@ -1321,7 +1351,7 @@ class _SettingsNavList extends ConsumerWidget {
         GbElementNode(
           id: const GbNodeId('settings:search'),
           kind: GbElement.search,
-          props: {'value': query, 'placeholder': '搜索设置（如 无障碍、代理、中转、深色）'},
+          props: {'value': query, 'placeholder': isSplit ? '搜索设置' : '搜索设置，如模型、主机或外观'},
           handlers: {
             GbInput.change: changeQuery,
             GbInput.submit: (v) {
@@ -1338,17 +1368,19 @@ class _SettingsNavList extends ConsumerWidget {
             children: [
               item('settings:account', SettingsSection.account, 'DeepSeek 账号',
                   '${state.accountSummaryLabel} · ${state.providerCredentials.where((p) => p.configured).length} 个渠道已就绪'),
-              item('settings:host', SettingsSection.hosts, hostDisconnected ? '去连接主机' : '主机管理',
-                  hostItem.$5, warn: hostDisconnected),
+              if (q.isEmpty)
+                item('settings:host', SettingsSection.hosts, hostDisconnected ? '去连接主机' : '主机管理',
+                    hostItem.$5, warn: hostDisconnected, tint: hostItem.$3),
             ],
           ),
       ];
       for (final (i, group) in groups.indexed) {
         final children = <GbElementNode>[
           for (final (j, it) in group.$2.indexed)
-            if (settingsSectionMatchesQuery(it.$1, title: it.$4, summary: it.$5,
-                groupTitle: group.$1, rawQuery: q))
-              item('settings:$i:$j:${it.$1.name}', it.$1, it.$4, it.$5, warn: it.$6),
+            if ((q.isNotEmpty || it.$1 != SettingsSection.hosts) &&
+                settingsSectionMatchesQuery(it.$1, title: it.$4, summary: it.$5,
+                    groupTitle: group.$1, rawQuery: q))
+              item('settings:$i:$j:${it.$1.name}', it.$1, it.$4, it.$5, warn: it.$6, tint: it.$3),
         ];
         if (children.isNotEmpty) {
           rows.add(GbElementNode(id: GbNodeId('settings:g:$i'), kind: GbElement.section,
@@ -1362,12 +1394,21 @@ class _SettingsNavList extends ConsumerWidget {
       }
       try {
         final tree = GbSurfaceTree(GbElementNode(id: const GbNodeId('settings'), kind: GbElement.page,
-            props: {if (!isSplit) 'navigationTitle': '设置'}, children: rows));
+            props: {
+              if (!isSplit) 'navigationTitle': '设置',
+              if (nativeBar) ...{
+                'nativeBack': true,
+                'barTop': GbViewportMetrics.of(context).effectiveTopInset + 12,
+              },
+            },
+            handlers: {if (nativeBar) GbInput.press: (_) => goBack()},
+            children: rows));
         return GbSurfaceHost(owner: searchCtrl, tree: tree,
           padding: EdgeInsets.fromLTRB(16, topInsetPadding, 16, 40 + MediaQuery.viewPaddingOf(context).bottom),
-          fallback: (_) => buildGrassBagMenu());
+          fallback: (_) => fallback());
       } on FormatException {
         // An oversized remote manifest remains fully accessible through GrassBag.
+        return fallback();
       }
     }
 

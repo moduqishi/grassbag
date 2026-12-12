@@ -389,14 +389,27 @@ class AllFeaturesPage extends ConsumerWidget {
     // Both renderers use the exact same filtered features, live badges,
     // connection checks and navigation closures. Never dispatch a command
     // or a route name supplied by the platform.
+    final nativeBar = GbPageScope.nativeChrome(context);
+    void goBack() => Navigator.of(context).maybePop();
     Widget renderFeatures(Widget legacy) {
+      Widget fallback() => !nativeBar
+          ? legacy
+          : Stack(children: [
+              Positioned.fill(child: legacy),
+              Positioned(
+                top: 0, left: 0, right: 0,
+                child: GrassBagUnifiedHeader(
+                  title: '全部功能', tier: state.glassTier, onBack: goBack,
+                ),
+              ),
+            ]);
       if (GbPageScope.of(context) == null) return legacy;
       final children = <GbElementNode>[];
       for (final (index, group) in sections.indexed) {
         children.add(GbElementNode(
           id: GbNodeId('features:heading:$index'),
           kind: GbElement.text,
-          props: {'title': group.title, 'font': 'headline'},
+          props: {'title': group.title, 'font': 'subheadline', 'groupTitle': true},
         ));
         children.add(GbElementNode(
           id: GbNodeId('features:grid:$index'),
@@ -413,7 +426,10 @@ class AllFeaturesPage extends ConsumerWidget {
                   'title': tile.title,
                   'subtitle': tile.subtitle,
                   if (tile.badgeText != null) 'badge': tile.badgeText!,
-                  'warn': tile.badgeColor == t.warn,
+                  'iconTint': tile.color.toARGB32(),
+                  if (tile.badgeColor != null) 'badgeTint': tile.badgeColor!.toARGB32(),
+                  if (tile.badgeBg != null) 'badgeFill': tile.badgeBg!.toARGB32(),
+                  if (tile.badgeText != null && tile.badgeColor == t.warn) 'warn': true,
                 },
                 handlers: {GbInput.press: (_) => tile.onTap()},
               ),
@@ -424,12 +440,19 @@ class AllFeaturesPage extends ConsumerWidget {
         return GbSurfaceHost(
           owner: context,
           tree: GbSurfaceTree(GbElementNode(
-            id: const GbNodeId('features'), kind: GbElement.page, children: children)),
+            id: const GbNodeId('features'),
+            kind: GbElement.page,
+            props: {
+              if (nativeBar) ...{'nativeBack': true, 'barTitle': '全部功能', 'barTop': topPad + 12},
+            },
+            handlers: {if (nativeBar) GbInput.press: (_) => goBack()},
+            children: children,
+          )),
           padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, botPad + 28),
-          fallback: (_) => legacy,
+          fallback: (_) => fallback(),
         );
       } on FormatException {
-        return legacy;
+        return fallback();
       }
     }
 
@@ -486,17 +509,18 @@ class AllFeaturesPage extends ConsumerWidget {
                   ),
                 ),
               ),
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: GrassBagUnifiedHeader(
-                  title: '全部功能',
-                  tier: state.glassTier,
-                  scrollProgressListenable: scrollProgress,
-                  onBack: () => Navigator.of(context).pop(),
+              if (!nativeBar)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  child: GrassBagUnifiedHeader(
+                    title: '全部功能',
+                    tier: state.glassTier,
+                    scrollProgressListenable: scrollProgress,
+                    onBack: goBack,
+                  ),
                 ),
-              ),
               const GrassBagToastOverlay(bottomOffset: 28),
             ],
           ),

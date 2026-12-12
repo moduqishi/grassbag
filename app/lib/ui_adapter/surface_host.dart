@@ -30,6 +30,15 @@ class GbPageScope extends InheritedWidget {
   final GbPageBackend? backend;
   static GbPageBackend? of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<GbPageScope>()?.backend;
+  // Only move navigation into the same SwiftUI host on iOS runners that
+  // advertise the complete bar. Desktop window chrome stays in its owner.
+  static bool nativeChrome(BuildContext context) {
+    final backend = of(context);
+    return defaultTargetPlatform == TargetPlatform.iOS &&
+        backend is GbSwiftBackend &&
+        backend.pageChrome;
+  }
+
   @override
   bool updateShouldNotify(GbPageScope oldWidget) =>
       backend != oldWidget.backend;
@@ -86,9 +95,15 @@ class GbSurfaceHost extends StatelessWidget {
   Widget build(BuildContext context) {
     final backend = GbPageScope.of(context);
     if (backend == null || !backend.supports(tree)) return fallback(context);
+    final t = GrassBagTokens.of(context);
     final style = <String, Object>{
       'dark': Theme.of(context).brightness == Brightness.dark,
-      'accent': GrassBagTokens.of(context).primary.toARGB32(),
+      'accent': t.primary.toARGB32(),
+      'ink': t.text.toARGB32(),
+      'secondary': t.text2.toARGB32(),
+      'surface': t.card.toARGB32(),
+      'solidSurface': t.cardSolid.toARGB32(),
+      'warning': t.warn.toARGB32(),
       'material':
           (GrassBagGlassTierScope.maybeOf(context) ?? GrassBagGlassTier.frosted)
               .name,
@@ -111,7 +126,10 @@ class GbSurfaceHost extends StatelessWidget {
 }
 
 class GbSwiftBackend implements GbPageBackend {
-  const GbSwiftBackend._(this.supported, this.editorVersion);
+  const GbSwiftBackend._(
+      this.supported, this.editorVersion, this.seededMount, this.pageChrome);
+  final bool seededMount;
+  final bool pageChrome;
   final int editorVersion;
   final Set<String> supported;
   static Future<GbSwiftBackend?> connect() async {
@@ -122,8 +140,11 @@ class GbSwiftBackend implements GbPageBackend {
       if (r?['version'] != gbSurfaceVersion || r?['kinds'] is! List) {
         return null;
       }
-      return GbSwiftBackend._((r!['kinds'] as List).whereType<String>().toSet(),
-          r['editorVersion'] == 1 ? 1 : 0);
+      return GbSwiftBackend._(
+          (r!['kinds'] as List).whereType<String>().toSet(),
+          r['editorVersion'] == 1 ? 1 : 0,
+          r['seedVersion'] == 1,
+          r['chromeVersion'] == 1);
     } on MissingPluginException {
       return null;
     } on PlatformException {
@@ -140,8 +161,11 @@ class GbSwiftBackend implements GbPageBackend {
       tree.nodes.values.every((n) => supported.contains(n.kind.name));
 
   @override
-  Widget build(GbPageRequest page, WidgetBuilder fallback) =>
-      _SwiftPage(key: ObjectKey(page.owner), page: page, fallback: fallback);
+  Widget build(GbPageRequest page, WidgetBuilder fallback) => _SwiftPage(
+      key: ObjectKey(page.owner),
+      page: page,
+      fallback: fallback,
+      seeded: seededMount);
 }
 
 /// Keep closures local even for identical consecutive trees. Compare typed
@@ -219,7 +243,12 @@ class GbSurfaceLink {
 }
 
 class _SwiftPage extends StatefulWidget {
-  const _SwiftPage({super.key, required this.page, required this.fallback});
+  const _SwiftPage(
+      {super.key,
+      required this.page,
+      required this.fallback,
+      required this.seeded});
+  final bool seeded;
   final GbPageRequest page;
   final WidgetBuilder fallback;
   @override
@@ -228,6 +257,9 @@ class _SwiftPage extends StatefulWidget {
 
 class _SwiftPageState extends State<_SwiftPage> {
   late final _link = GbSurfaceLink(widget.page);
+  // Creation and first layout share the same immutable frame. While the
+  // platform view is being allocated, edits may advance _link independently.
+  late Map<String, Object>? _initial = widget.seeded ? _link.snapshot() : null;
   MethodChannel? _channel;
   bool _failed = false;
   bool _inFlight = false;
@@ -252,11 +284,19 @@ class _SwiftPageState extends State<_SwiftPage> {
       }
       return _link.session.receive(call.arguments);
     });
-    // Flutter may rebuild between view allocation and its first frame.
-    unawaited(_send(_link.snapshot()));
+    final revision = _initial?['revision'];
+    _initial = null;
+    if (revision == _link.session.revision) {
+      unawaited(_send(
+          {'token': _link.session.token, 'revision': _link.session.revision},
+          confirming: true));
+    } else {
+      unawaited(_send(_link.snapshot()));
+    }
   }
 
-  Future<void> _send(Map<String, Object> update) async {
+  Future<void> _send(Map<String, Object> update,
+      {bool confirming = false}) async {
     if (_inFlight) {
       _dirty = true;
       return;
@@ -267,8 +307,17 @@ class _SwiftPageState extends State<_SwiftPage> {
       while (mounted && _channel != null) {
         _dirty = false;
         final accepted = await _channel!
-            .invokeMethod<bool>('apply', frame)
+            .invokeMethod<bool>(confirming ? 'confirm' : 'apply', frame)
             .timeout(const Duration(seconds: 3));
+        if (confirming) {
+          confirming = false;
+          if (accepted != true) {
+            // The embedding lost or rejected creationParams. Repair once
+            // with the latest validated snapshot before falling back.
+            frame = _link.snapshot();
+            continue;
+          }
+        }
         if (accepted != true) {
           _fail();
           return;
@@ -309,13 +358,17 @@ class _SwiftPageState extends State<_SwiftPage> {
   @override
   Widget build(BuildContext context) {
     if (_failed) return widget.fallback(context);
-    // Page snapshots travel after creation, once the per-instance channel exists.
     if (defaultTargetPlatform == TargetPlatform.macOS) {
       return AppKitView(
-          viewType: gbSurfaceChannel, onPlatformViewCreated: _created);
+          viewType: gbSurfaceChannel,
+          creationParams: _initial,
+          creationParamsCodec: const StandardMessageCodec(),
+          onPlatformViewCreated: _created);
     }
     return UiKitView(
       viewType: gbSurfaceChannel,
+      creationParams: _initial,
+      creationParamsCodec: const StandardMessageCodec(),
       onPlatformViewCreated: _created,
       gestureRecognizers: {
         Factory<OneSequenceGestureRecognizer>(

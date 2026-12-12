@@ -59,6 +59,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(runner.editors, hasLength(1));
       expect(runner.last['style']['private'], true);
+      expect(runner.last['style']['hintColor'], isA<int>());
       expect(runner.last['text'], '');
       expect(await runner.emit('focus', {'focused': true}), true);
       await tester.pump();

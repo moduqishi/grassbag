@@ -343,6 +343,9 @@ class _GbComposerEditorState extends State<GbComposerEditor> {
       'font': font,
       'dark': colors.isDark,
       'textColor': colors.text.toARGB32(),
+      'hintColor':
+          (MediaQuery.highContrastOf(context) ? colors.text : colors.text2)
+              .toARGB32(),
       'accent': colors.primary.toARGB32(),
       'active': _active,
     };

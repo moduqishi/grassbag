@@ -41,6 +41,7 @@ private struct GBEditorStyle {
   let temporary, send, hardwareSend, dark, active: Bool
   let fontSize: CGFloat
   let foreground, accent: Int
+  let hint: Int?
 
   init?(_ raw: GBProps) {
     guard let title = raw["placeholder"] as? String, title.utf16.count <= 1024,
@@ -60,6 +61,7 @@ private struct GBEditorStyle {
     self.dark = dark
     self.fontSize = CGFloat(font)
     self.foreground = foreground
+    self.hint = raw["hintColor"] as? Int
     self.accent = accent
   }
 
@@ -277,6 +279,7 @@ private final class GBMobileEditor: UITextView, UITextViewDelegate, GBEditorEndp
     }
     textColor = gbInk(style.foreground)
     tintColor = gbInk(style.accent)
+    hint.textColor = style.hint.map(gbInk) ?? .placeholderText
     hint.text = style.placeholder
     accessibilityLabel = style.temporary ? "临时消息输入框" : "消息输入框"
     accessibilityHint = style.placeholder
@@ -541,6 +544,7 @@ private final class GBDesktopEditor: NSScrollView, NSTextViewDelegate, GBEditorE
     }
     editor.textColor = gbInk(style.foreground)
     editor.insertionPointColor = gbInk(style.accent)
+    hint.textColor = style.hint.map(gbInk) ?? .placeholderTextColor
     hint.stringValue = style.placeholder
     editor.setAccessibilityLabel(style.temporary ? "临时消息输入框" : "消息输入框")
     editor.setAccessibilityHelp(style.placeholder)

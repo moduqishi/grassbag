@@ -84,6 +84,19 @@ private enum GBSurfaceSmoke {
     precondition(messenger.handlers[channel] == nil)
     print("AppKit SwiftUI host: codec + mount + 7 elements + patch + stale rejection + disposal passed")
 
+    precondition(caps?["seedVersion"] as? Int == 1)
+    let seeded = factory.create(withViewIdentifier: 84, arguments: frame)
+    let seededChannel = name + "/84"
+    seeded.frame = NSRect(x: 0, y: 0, width: 390, height: 844)
+    seeded.layoutSubtreeIfNeeded()
+    precondition(messenger.call(seededChannel, "confirm", ["token": 4, "revision": 1]) as? Bool == true)
+    precondition(messenger.call(seededChannel, "confirm", ["token": 5, "revision": 1]) as? Bool == false)
+    precondition(messenger.call(seededChannel, "apply", patch) as? Bool == true)
+    precondition(messenger.call(seededChannel, "confirm", ["token": 4, "revision": 1]) as? Bool == false)
+    _ = messenger.call(seededChannel, "dispose")
+    precondition(messenger.handlers[seededChannel] == nil)
+    print("AppKit seeded mount: initial frame + stamp + incremental update + disposal passed")
+
     precondition(caps?["editorVersion"] as? Int == 1)
     let editorFactory = GBComposerFactory(messenger: messenger)
     let editorChannel = GBComposerFactory.name + "/43"
@@ -93,7 +106,7 @@ private enum GBSurfaceSmoke {
     let style: GBProps = [
       "placeholder": "发消息", "lines": 6, "private": true, "send": true,
       "hardwareSend": true, "dark": false, "active": true, "font": 15.0,
-      "textColor": 0xff101010, "accent": 0xff0044ff,
+      "textColor": 0xff101010, "accent": 0xff0044ff, "hintColor": 0xff3a4f61,
     ]
     var compose: GBProps = ["version": 1, "token": 11, "epoch": 1, "style": style,
                             "text": "你🍰", "start": 3, "end": 3, "focus": false]
@@ -101,6 +114,9 @@ private enum GBSurfaceSmoke {
     scroll.layoutSubtreeIfNeeded()
     precondition(text.string == "你🍰" && text.selectedRange().location == 3)
     precondition(!text.isRichText && !text.isAutomaticTextReplacementEnabled)
+    let hint = text.subviews.compactMap { $0 as? NSTextField }.first
+    let red = hint?.textColor?.usingColorSpace(.sRGB)?.redComponent ?? 0
+    precondition(abs(red - CGFloat(0x3a) / 255) < 0.002)
     precondition(messenger.events.contains { $0["kind"] as? String == "height" })
     text.setMarkedText("hao", selectedRange: NSRange(location: 3, length: 0),
                        replacementRange: NSRange(location: 3, length: 0))

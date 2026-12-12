@@ -30,6 +30,9 @@ class _Runner {
   int disposals = 0;
   int probes = 0;
   bool reject = false;
+  bool seeded = false;
+  bool dropSeed = false;
+  int confirmations = 0, applies = 0;
   int version = 1;
   void install() {
     messenger.setMockMethodCallHandler(const MethodChannel(gbSurfaceChannel),
@@ -38,6 +41,8 @@ class _Runner {
       expect(call.method, 'capabilities');
       return {
         'version': version,
+        if (seeded) 'seedVersion': 1,
+        if (seeded) 'chromeVersion': 1,
         'kinds': [for (final k in GbElement.values) k.name]
       };
     });
@@ -49,12 +54,28 @@ class _Runner {
         final id = args['id'] as int;
         final channel = MethodChannel('$gbSurfaceChannel/$id');
         views[id] = channel;
+        if (seeded) {
+          final initial = const StandardMessageCodec().decodeMessage(
+              ByteData.sublistView(args['params'] as Uint8List)) as Map;
+          if (!dropSeed) frames.add(initial);
+        } else {
+          expect(args['params'], isNull);
+        }
         messenger.setMockMethodCallHandler(channel, (call) async {
           if (call.method == 'dispose') {
             disposals++;
             return null;
           }
+          if (call.method == 'confirm') {
+            confirmations++;
+            if (frames.isEmpty) return false;
+            final frame = frames.last;
+            expect(call.arguments,
+                {'token': frame['token'], 'revision': frame['revision']});
+            return true;
+          }
           expect(call.method, 'apply');
+          applies++;
           frames.add(call.arguments as Map);
           return !reject;
         });
@@ -168,6 +189,33 @@ void main() {
 
   for (final platform in [TargetPlatform.iOS, TargetPlatform.macOS]) {
     testWidgets(
+        '$platform receives a usable page at creation, confirms only the stamp, and updates in place',
+        (tester) async {
+      runner.seeded = true;
+      await tester.pumpWidget(
+          _app(GbMiniAppHostRunner(package: createBlankScriptingTemplate())));
+      await tester.pumpAndSettle();
+      expect(runner.views, hasLength(1));
+      expect((runner.confirmations, runner.applies), (1, 0));
+      final initial = runner.frames.single;
+      expect(initial['style'].keys,
+          containsAll(['ink', 'surface', 'secondary', 'solidSurface']));
+      final toggle = _nodes(initial['tree'] as Map)
+          .singleWhere((n) => n['kind'] == 'toggle');
+      expect(
+          await runner.event(
+              id: toggle['id'] as String, event: 'change', value: false),
+          isTrue);
+      await tester.pumpAndSettle();
+      expect(runner.frames.last['props'][toggle['id']]['value'], false);
+      expect(runner.views, hasLength(1));
+      expect((runner.confirmations, runner.applies), (1, 1));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(runner.disposals, 1);
+    }, variant: TargetPlatformVariant.only(platform));
+
+    testWidgets(
         '$platform mounts one page, dispatches back into real TSX hooks and drops stale messages',
         (tester) async {
       await tester.pumpWidget(
@@ -207,6 +255,78 @@ void main() {
       expect(await runner.event(id: id, event: 'change', value: true, seq: 3),
           isFalse);
     }, variant: TargetPlatformVariant.only(platform));
+  }
+
+  testWidgets(
+      'native header shares the settings host; back clears search, then pops',
+      (tester) async {
+    runner.seeded = true;
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(_app(const SizedBox.shrink()));
+    final nav = tester.state<NavigatorState>(find.byType(Navigator));
+    unawaited(nav.push<void>(
+        MaterialPageRoute(builder: (_) => SettingsPage(onOpenWebUi: () {}))));
+    await tester.pumpAndSettle();
+    final root = runner.frames.first['tree'] as Map;
+    expect(root['props']['nativeBack'], true);
+    expect(
+        _nodes(root).where((n) =>
+            n['props']['icon'] == 'desktopcomputer' &&
+            n['kind'] == 'item' &&
+            (n['id'] == 'settings:host' ||
+                (n['id'] as String).endsWith(':hosts'))),
+        hasLength(1));
+    expect(find.byType(GrassBagUnifiedHeader), findsNothing);
+    expect(
+        await runner.event(id: 'settings:search', event: 'change', value: '主机'),
+        true);
+    await tester.pumpAndSettle();
+    expect(jsonEncode(runner.frames.last), contains(':hosts'));
+    expect(await runner.event(id: 'settings', event: 'press', seq: 2), true);
+    await tester.pumpAndSettle();
+    expect(nav.canPop(), isTrue);
+    expect(runner.views, hasLength(1));
+    expect(
+        await runner.event(
+            id: 'settings', event: 'press', value: 'forged route', seq: 3),
+        false);
+    expect(await runner.event(id: 'settings', event: 'press', seq: 4), true);
+    await tester.pumpAndSettle();
+    expect(nav.canPop(), isFalse);
+    expect(runner.disposals, 1);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  for (final reject in [false, true]) {
+    testWidgets(
+        'missing seed: one full retry; fallback keeps navigation on rejection = $reject',
+        (tester) async {
+      runner.seeded = runner.dropSeed = true;
+      runner.reject = reject;
+      await tester.pumpWidget(_app(AllFeaturesPage(
+        onOpenTerminal: () {},
+        onOpenSessionDetail: () {},
+        onOpenHosts: () {},
+        onOpenPlugins: () {},
+        onOpenPhoneControl: () {},
+        onOpenWebUi: () {},
+      )));
+      await tester.pumpAndSettle();
+      expect((runner.confirmations, runner.applies), (1, 1));
+      final root = runner.frames.single['tree'] as Map;
+      final rows = _nodes(root).where((n) => n['kind'] == 'item').toList();
+      expect(rows.every((n) => n['props']['iconTint'] is int), true);
+      expect(
+          rows
+              .where((n) => n['props']['badge'] == null)
+              .any((n) => n['props']['warn'] == true),
+          false);
+      expect(root['props']['barTitle'], '全部功能');
+      expect(find.byType(GrassBagUnifiedHeader),
+          reject ? findsOneWidget : findsNothing);
+      expect(find.byType(UiKitView), reject ? findsNothing : findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
   }
 
   testWidgets(
@@ -293,6 +413,27 @@ Navigation.present(<App />)
     expect(find.byType(ScriptingVNodeRenderer), findsOneWidget);
     expect(find.byType(UiKitView), findsNothing);
   }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  for (final section in [
+    SettingsSection.general,
+    SettingsSection.agentRuntime
+  ]) {
+    testWidgets('compact native settings detail owns exactly one bar: $section',
+        (tester) async {
+      runner.seeded = true;
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(
+          _app(SettingsPage(initialSection: section, onOpenWebUi: () {})));
+      await tester.pumpAndSettle();
+      final root = runner.frames.last['tree'] as Map;
+      expect(root['props']['barTitle'], section.title);
+      expect(root['props']['nativeBack'], true);
+      expect(root['events'], contains('press'));
+      expect(find.byType(GrassBagUnifiedHeader), findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+  }
 
   testWidgets('settings update the real controller; forged indexes rejected',
       (tester) async {

@@ -59,7 +59,9 @@ final class GbElementNode {
       return kind == GbElement.page && value == null;
     }
     if (event == GbInput.press) {
-      return (kind == GbElement.button || kind == GbElement.item) &&
+      return (kind == GbElement.button ||
+              kind == GbElement.item ||
+              (kind == GbElement.page && props['nativeBack'] == true)) &&
           value == null;
     }
     if (event == GbInput.submit &&

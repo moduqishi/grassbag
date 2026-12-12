@@ -49,8 +49,15 @@ class DshSettingsViewport extends ConsumerWidget {
     required this.child,
     required this.keyboardDismissBehavior,
     this.physics,
+    this.phoneBar,
   });
 
+  // Only the two fully native detail forms own their navigation bar. Split
+  // panes, sheets and unsupported sections retain the caller's chrome.
+  static bool supportsSection(String id) =>
+      id == 'general' || id == 'agent-runtime';
+
+  final ({String title, double top, Widget fallback})? phoneBar;
   final String sectionId;
   final EdgeInsets padding;
   final ScrollViewKeyboardDismissBehavior keyboardDismissBehavior;
@@ -59,14 +66,21 @@ class DshSettingsViewport extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    Widget compatibility(BuildContext context) => SingleChildScrollView(
-        keyboardDismissBehavior: keyboardDismissBehavior,
-        physics: physics,
-        padding: padding,
-        child: child);
+    final bar = phoneBar;
+    Widget compatibility(BuildContext context) {
+      final body = SingleChildScrollView(
+          keyboardDismissBehavior: keyboardDismissBehavior,
+          physics: physics,
+          padding: padding,
+          child: child);
+      if (bar == null) return body;
+      return Stack(children: [
+        Positioned.fill(child: body),
+        Positioned(top: 0, left: 0, right: 0, child: bar.fallback),
+      ]);
+    }
 
-    if ((sectionId != 'general' && sectionId != 'agent-runtime') ||
-        GbPageScope.of(context) == null) {
+    if (!supportsSection(sectionId) || GbPageScope.of(context) == null) {
       return compatibility(context);
     }
 
@@ -278,6 +292,17 @@ class DshSettingsViewport extends ConsumerWidget {
           tree: GbSurfaceTree(GbElementNode(
               id: GbNodeId('detail:$sectionId'),
               kind: GbElement.page,
+              props: {
+                if (bar != null) ...{
+                  'nativeBack': true,
+                  'barTitle': bar.title,
+                  'barTop': bar.top,
+                }
+              },
+              handlers: {
+                if (bar != null)
+                  GbInput.press: (_) => Navigator.of(context).maybePop()
+              },
               children: entries)),
           fallback: compatibility);
     } on FormatException {

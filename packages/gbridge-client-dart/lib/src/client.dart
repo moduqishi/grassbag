@@ -354,6 +354,7 @@ class GbridgeClient {
   Future<Map<String, dynamic>> deleteSession(
     String sessionId, {
     bool ephemeral = false,
+    String? ephemeralLease,
   }) {
     final v = _vanilla;
     if (v != null) return v.deleteSession(sessionId, ephemeral: ephemeral);
@@ -361,6 +362,7 @@ class GbridgeClient {
       'DELETE',
       '$prefix/sessions/${Uri.encodeComponent(sessionId)}',
       query: ephemeral ? const {'ephemeral': 'true'} : null,
+      body: ephemeral && ephemeralLease != null ? {'ephemeralLease': ephemeralLease} : null,
     );
   }
 
@@ -405,6 +407,30 @@ class GbridgeClient {
     );
   }
 
+  /// Metadata only. Never ask a normal page for evidence of a private turn
+  /// and never treat an empty, failed or unrecognized response as delivery.
+  Future<({bool current, bool accepted})> checkTemporaryOwner(
+    String sessionId, {
+    required String lease,
+    String? requestId,
+  }) async {
+    if (_vanilla != null || lease.isEmpty) throw GbridgeException.ephemeralUnsupported;
+    final json = await _transport.requestJson(
+      'GET',
+      '$prefix/sessions/${Uri.encodeComponent(sessionId)}/ephemeral',
+      query: {if (requestId != null) 'requestId': requestId},
+    );
+    final current = json['v'] == 1 &&
+        json['sessionId'] == sessionId &&
+        json['ephemeral'] == true &&
+        json['ephemeralLease'] == lease;
+    return (
+      current: current,
+      accepted: current && requestId != null &&
+          json['requestId'] == requestId && json['delivery'] == 'accepted',
+    );
+  }
+
   /// Send a user prompt with delivery mode: `auto` | `steer` | `queue` | `interrupt`.
   Future<Map<String, dynamic>> sendMessage(
     String sessionId, {
@@ -415,6 +441,7 @@ class GbridgeClient {
     String? clientRequestId,
     bool? clearQueue,
     bool ephemeral = false,
+    String? ephemeralLease,
   }) {
     final v = _vanilla;
     if (ephemeral && v != null) throw GbridgeException.ephemeralUnsupported;
@@ -439,6 +466,7 @@ class GbridgeClient {
         if (attachments != null) 'attachments': attachments,
         if (references != null) 'references': references,
         if (clientRequestId != null) 'clientRequestId': clientRequestId,
+        if (ephemeral && ephemeralLease != null) 'ephemeralLease': ephemeralLease,
         if (clearQueue != null) 'clearQueue': clearQueue,
       },
     );

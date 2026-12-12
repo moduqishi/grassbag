@@ -13,6 +13,13 @@
 - **内置智能体预设种子**：`presets/` 下随插件分发的预设（当前为「小码酱」`lcs`）会在每次启动时幂等灌装到 `<dshHome>/grassbag-presets/` 并热注册；内容哈希 + `bundledRev` 让全新安装、旧版本升级、已手工导入同名预设、用户改过的副本、主动删除的设备各自得到正确结果，见 `presets/xiaomajiang/README.md`。
 - **`models.dev` 模型参数自动补全**：内置按需加载、12 小时内存缓存 + 14 天磁盘离线回退 + 主流旗舰模型内置兜底的参数索引引擎；同时打通 `llm.discoverModels` / `POST /gbridge/v1/providers/discover` 自动参数补全、`/api/gbridge/models-dev` 与 `/gbridge/v1/models/autocomplete` 接口，以及 DSH 官方模型设置页插槽（`settings.models.provider-card` 与 `settings.models.footer`），支持输入模型 ID 失焦自动补全、检索 `models.dev` 添加模型与一键批量补全显示名称、上下文窗口、最大输出 Token、视觉多模态与推理挡位。
 
+## 临时聊天与热重载
+
+- Cordis 插件重载会改变 `bootId`，但不一定更换 DSH 进程。创建时返回的随机 `ephemeralLease` 只在本次会话内使用。客户端在重连后向 `GET /gbridge/v1/sessions/:id/ephemeral` 核对会话、隔离目录和原租约，不能仅凭会话 ID 恢复，也不会转发给普通会话。
+- 若 POST 回包丢失，客户端只读核对 `requestId`。桥在内存中保留最近 64 个投递状态，不保存消息原文或附件；只有 DSH 明确确认的回执才算已接收。状态不明时保留内存草稿，交由用户确认，不自动重复发送。
+- 正常退出临时模式或 App 时发起清理；异常断开时，最后一个订阅断开后默认保留 60 秒重连窗口，正在生成也不会无限续期。服务进程也被强杀时，下次启动按目录归属和崩溃标记清理。未完成交接的插件也受这一期限限制。
+- 这不是“全程不写任何文件”：DSH 运行中可能产生临时工作目录、会话记录和附件。恢复标记不含提示词、租约或回执。清理仅覆盖本应用及受管桥，不含第三方模型服务、系统日志、用户主动导出的文件或外部工具的写入。
+
 ## 运行与测试
 
 ```bash

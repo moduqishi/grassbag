@@ -31,6 +31,9 @@ class _MockEphemeralHost {
   bool rejectCreate = false;
   bool rejectMessage = false;
   bool replyPageEmpty = false;
+  bool retainOnReload = false;
+  bool rejectOwner = false;
+  int proofChecks = 0;
   String? lastPrompt;
   String? lastReply;
   int temporaryPageRequests = 0;
@@ -242,6 +245,7 @@ class _MockEphemeralHost {
             'session': {
               'sessionId': sid,
               'ephemeral': isEphem,
+              if (isEphem && retainOnReload) 'ephemeralLease': 'test-grant-on-reload',
               'cwd': isEphem
                   ? '/tmp/grassbag-ephemeral/ephem-box-$instance'
                   : '/Users/test/grassbag',
@@ -274,6 +278,10 @@ class _MockEphemeralHost {
         final payload = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
         lastPrompt = payload['text'] as String?;
         sentMessageSessionIds.add(sid);
+        if (rejectOwner) {
+          await resJson({'error': {'code': 'gbridge/ephemeral_owner_changed', 'message': 'stale'}}, status: 409);
+          return;
+        }
         if (rejectMessage) {
           await resJson({'error': {'code': 'gbridge/upstream_error', 'message': 'synthetic-failure'}}, status: 503);
           return;
@@ -338,6 +346,18 @@ class _MockEphemeralHost {
         return;
       }
 
+      if (path == '/gbridge/v1/speech/config') {
+        await resJson({'v': 1, 'configured': true});
+        return;
+      }
+      if (path.endsWith('/ephemeral') && retainOnReload) {
+        proofChecks++;
+        await resJson({
+          'v': 1, 'ephemeral': true, 'sessionId': 'ephem-live-1',
+          'ephemeralLease': 'test-grant-on-reload',
+        });
+        return;
+      }
       if (path.endsWith('/turns')) {
         final sid = path.split('/')[4];
         if (sid.startsWith('ephem-live-')) temporaryPageRequests++;
@@ -592,7 +612,7 @@ void main() {
     expect(mockHost.deletedEphemeralIds, ['ephem-live-1', 'ephem-live-2']);
   });
 
-  for (final scenario in ['success', 'emptyPage', 'first410', 'failedCreate', 'failedMessage', 'legacy', 'bootChange', 'reconnect']) {
+  for (final scenario in ['success', 'emptyPage', 'first410', 'failedCreate', 'failedMessage', 'legacy', 'bootChange', 'reconnect', 'warmReload', 'ownerChanged']) {
     testWidgets('Temporary shell tap Send: $scenario', (tester) async {
       await tester.binding.setSurfaceSize(const Size(430, 932));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -621,6 +641,8 @@ void main() {
       ctrl.startNewChat();
 
       mockHost.replyPageEmpty = scenario == 'emptyPage';
+      mockHost.retainOnReload = scenario == 'warmReload' || scenario == 'ownerChanged';
+      mockHost.rejectOwner = scenario == 'ownerChanged';
       mockHost.rejectCreate = scenario == 'failedCreate';
       mockHost.rejectMessage = scenario == 'failedMessage';
       mockHost.acknowledgeIsolation = scenario != 'legacy';
@@ -658,7 +680,8 @@ void main() {
         }
         await tester.pump(const Duration(milliseconds: 450));
       }
-      final rejected = scenario == 'failedCreate' || scenario == 'failedMessage' || scenario == 'legacy';
+      final rejected = scenario == 'failedCreate' || scenario == 'failedMessage' ||
+          scenario == 'legacy' || scenario == 'ownerChanged';
       await tickUntil(() => rejected
           ? mockHost.createPayloads.isNotEmpty && !ctrl.state.isStreaming
           : ctrl.state.activeSessionId != null && mockHost.sentMessageSessionIds.isNotEmpty &&
@@ -668,7 +691,15 @@ void main() {
       expect(ctrl.state.sessions.map((s) => s.id), ['sess-saved-1']);
       expect(ctrl.state.pendingOutbox, isEmpty);
       if (rejected) {
-        expect(mockHost.sentMessageSessionIds, hasLength(scenario == 'failedMessage' ? 1 : 0));
+        expect(mockHost.sentMessageSessionIds,
+            hasLength(scenario == 'failedMessage' || scenario == 'ownerChanged' ? 1 : 0));
+        if (scenario == 'ownerChanged') {
+          expect(ctrl.state.activeSessionId, isNull);
+          expect(mockHost.deletedEphemeralIds, isEmpty);
+        }
+        if (scenario == 'failedMessage') {
+          expect(ctrl.state.offlineUnsentNotice, contains('状态不明'));
+        }
         expect(tester.widget<EditableText>(field).controller.text, prompt);
         expect(find.byKey(const ValueKey('composer-offline-unsent-strip')), findsOneWidget);
         expect(ctrl.state.recentErrors, isEmpty);
@@ -692,6 +723,18 @@ void main() {
           expect(tester.widget<EditableText>(field).controller.text, prompt);
           expect(find.byKey(const ValueKey('composer-offline-unsent-strip')), findsOneWidget);
         } else {
+          if (scenario == 'warmReload') {
+            mockHost.activeWs!.add(jsonEncode({
+              'op': 'welcome', 'v': 1, 'bootId': 'plugin-reloaded', 'serverSeq': 1,
+              'replayed': 0, 'gap': false,
+            }));
+            await tickUntil(() => mockHost.proofChecks > 0);
+            expect(mockHost.proofChecks, 1);
+            expect(ctrl.state.activeSessionId, sid);
+            expect(mockHost.sentMessageSessionIds, [sid]);
+            expect(ctrl.state.offlineUnsentNotice, isNull);
+            expect(find.textContaining(prompt), findsWidgets);
+          }
           const reply = '临时首条回复';
           mockHost.lastReply = reply;
           void frame(int seq, String type, Map<String, dynamic> data) {
@@ -716,6 +759,8 @@ void main() {
           expect(ctrl.state.sessions.map((s) => s.id), ['sess-saved-1']);
         }
       }
+      // Let staged bootstrap requests finish before tearing down the loopback host.
+      await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured));
       ctrl.exitTemporaryChat(silent: true);
       await tester.pump();
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 70)));

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -1946,4 +1946,89 @@ test('a replaced scratch symlink is rejected without writing into its target', a
   assert.equal(calls.includes('session/prompt'), false);
   await request('DELETE', 'sessions/private-link?ephemeral=true');
   assert.equal(existsSync(join(other, 'keep')), true);
+});
+
+test('temporary proof and delivery receipts are scoped, payload-free, and never persisted', async (t) => {
+  const { request, calls, scratch } = isolatedHost(t, (ep, args) => {
+    if (ep === 'session/create') return { sessionId: 'owned', cwd: args.cwd };
+    if (ep === 'session/prompt') return args.requestId === 'r1' ? { accepted: true } : {};
+    return {};
+  });
+  const { cwd, ephemeralLease } = (await request('POST', 'sessions', { ephemeral: true })).json.session;
+  assert.match(ephemeralLease, /^[a-z0-9-]{36}$/i);
+  const body = { ephemeralLease, text: 'synthetic-only', clientRequestId: 'r1' };
+  const path = 'sessions/owned/messages?ephemeral=true';
+  const proofPath = 'sessions/owned/ephemeral?requestId=r1';
+  const wrong = await request('POST', path, { ...body, ephemeralLease: 'stale' });
+  assert.equal(wrong.statusCode, 409);
+  assert.equal(calls.includes('session/prompt'), false);
+  assert.equal((await request('GET', proofPath)).json.delivery, undefined);
+  assert.equal((await request('POST', path, body)).statusCode, 200);
+  assert.equal((await request('POST', path, { ...body, mode: 'interrupt' })).json.duplicate, true);
+  assert.equal(calls.filter((ep) => ep === 'session/prompt').length, 1);
+  const proof = await request('GET', proofPath);
+  assert.deepEqual(proof.json, {
+    v: 1, sessionId: 'owned', ephemeral: true, ephemeralLease, requestId: 'r1', delivery: 'accepted',
+  });
+  await request('POST', path, { ...body, clientRequestId: 'unknown-receipt' });
+  assert.equal((await request('GET', 'sessions/owned/ephemeral?requestId=unknown-receipt')).json.delivery, 'unknown');
+  const markerDir = join(scratch, '.registry');
+  for (const name of readdirSync(markerDir)) {
+    const contents = readFileSync(join(markerDir, name), 'utf8');
+    for (const hint of ['unknown-receipt', ephemeralLease, 'synthetic-only']) {
+      assert.equal(contents.includes(hint), false);
+    }
+  }
+  const close = 'sessions/owned?ephemeral=true';
+  assert.equal((await request('DELETE', close, { ephemeralLease: 'stale' })).json.deleted, false);
+  assert.equal(existsSync(cwd), true);
+  assert.equal((await request('DELETE', close, { ephemeralLease })).json.deleted, true);
+  assert.equal((await request('GET', proofPath)).statusCode, 410);
+  assert.equal(existsSync(cwd), false);
+  assert.equal(existsSync(markerDir), false);
+});
+
+async function waitForRemoval(path) {
+  const stopAt = Date.now() + 2000;
+  while (existsSync(path) && Date.now() < stopAt) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(existsSync(path), false);
+}
+
+test('abrupt app loss expires a streaming session even with late events, but a live owner keeps it', async (t) => {
+  const { request, core, root } = isolatedHost(t, (ep, args) =>
+    ep === 'session/create' ? { sessionId: 'streaming', cwd: args.cwd } : {});
+  const mgr = core.ephemeralSessions;
+  mgr.orphanTtlMs = 100;
+  const { cwd } = (await request('POST', 'sessions', { ephemeral: true })).json.session;
+  writeFileSync(join(root, 'regular-file'), 'safe');
+  mgr.noteChannelSubscribed('streaming', 'session:streaming');
+  mgr.noteSubscriberChange('streaming', { isTurnActive: true });
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  assert.equal(existsSync(cwd), true);
+  mgr.noteChannelUnsubscribed('streaming', 'session:streaming');
+  const deadline = mgr.records.get('streaming').expiresAt;
+  const timer = setInterval(() => mgr.touchActivity('streaming'), 15);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(mgr.records.get('streaming')?.expiresAt ?? deadline, deadline);
+    await waitForRemoval(cwd);
+  } finally {
+    clearInterval(timer);
+  }
+  assert.equal((await request('GET', 'sessions/streaming/ephemeral')).statusCode, 410);
+  assert.equal(existsSync(join(root, 'regular-file')), true);
+});
+
+test('a failed Cordis reload does not indefinitely retain the handoff without a successor', async (t) => {
+  const { request, core, scratch } = isolatedHost(t, (ep, args) =>
+    ep === 'session/create' ? { sessionId: 'abandoned', cwd: args.cwd } : {});
+  core.ephemeralSessions.orphanTtlMs = 80;
+  const { cwd } = (await request('POST', 'sessions', { ephemeral: true })).json.session;
+  core.ephemeralSessions.noteChannelSubscribed('abandoned', 'session:abandoned');
+  core.dispose({ preserveActiveEphemeral: true });
+  assert.equal(existsSync(cwd), true);
+  await waitForRemoval(cwd);
+  assert.equal(existsSync(join(scratch, '.registry')), false);
 });

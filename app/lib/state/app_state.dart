@@ -2823,6 +2823,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final Map<String, GbridgeClient> _ephemeralClientBySessionId = <String, GbridgeClient>{};
   final Map<String, GbridgeClient> _ephemeralBootstrapBySessionId = <String, GbridgeClient>{};
   final Map<String, String> _ephemeralDraftByHost = <String, String>{};
+  // Random continuity grants are scoped to the original client/session and
+  // never enter app state, history, the outbox or startup snapshots.
+  final Map<String, String> _ephemeralLeases = {};
+  int _temporaryCheckGeneration = 0;
   // Unlike sessionRenderGen this does not change just because a cold-start
   // connection refreshes its transport before the first send.
   int _temporaryLifetime = 0;
@@ -2874,6 +2878,69 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             lower.contains('grassbag-ephemeral'));
   }
 
+  void _trackTemporaryOwner(SessionSummary session, GbridgeClient client) {
+    _ephemeralClientBySessionId[session.id] = client;
+    _ephemeralLeases.remove(session.id);
+    final lease = session.raw['ephemeralLease'];
+    if (session.ephemeral && lease is String && RegExp(r'^[A-Za-z0-9_-]{16,128}$').hasMatch(lease)) {
+      _ephemeralLeases[session.id] = lease;
+    }
+  }
+
+  // A Cordis plugin reload changes the stream boot ID even when the same
+  // local DSH process still owns the session, workdir and in-flight prompt.
+  // Reconcile by opaque grant, never a prompt substring or a host name.
+  Future<bool> _checkTemporaryContinuity(
+    GbridgeClient client,
+    String sid, {
+    String? requestId,
+  }) async {
+    final lease = _ephemeralLeases[sid];
+    if (lease == null) return false;
+    final generation = state.sessionRenderGen;
+    bool current() => _isStillLive(client) && state.isTemporaryChat &&
+        state.sessionRenderGen == generation && state.activeSessionId == sid &&
+        _ephemeralLeases[sid] == lease;
+    for (final delayMs in const [0, 120, 360]) {
+      if (delayMs > 0) await Future<void>.delayed(Duration(milliseconds: delayMs));
+      if (!current()) return false;
+      try {
+        final proof = await client.checkTemporaryOwner(
+          sid, lease: lease, requestId: requestId,
+        ).timeout(const Duration(seconds: 2));
+        if (!current() || !proof.current) return false;
+        if (requestId == null || proof.accepted) return true;
+      } on GbridgeException catch (e) {
+        if (e.status >= 400 && e.status < 500) return false;
+      } catch (_) {
+        // The replacement UDS listener may still be coming online. Retry
+        // only the read-only proof check, never the ambiguous POST.
+      }
+    }
+    return false;
+  }
+
+  Future<void> _reconcileTemporaryReload(GbridgeClient client, String sid) async {
+    final check = ++_temporaryCheckGeneration;
+    final lifetime = _temporaryLifetime;
+    final sameOwner = await _checkTemporaryContinuity(client, sid);
+    if (!_isStillLive(client) || check != _temporaryCheckGeneration ||
+        lifetime != _temporaryLifetime || !state.isTemporaryChat || state.activeSessionId != sid) {
+      return;
+    }
+    if (sameOwner) {
+      _ephemeralClientBySessionId[sid] = client;
+      client.stream.subscribe('session:$sid', force: true);
+      return;
+    }
+    // A different process may have reused the same textual ID. Never delete
+    // anything on an unverified owner, and don't forward the private draft.
+    _resetExpiredEphemeralSessionLocally(
+      sid, clientOverride: client, recoverInterrupted: true,
+      clearTurns: state.isStreaming, deleteRemote: false,
+    );
+  }
+
   void _noticeTemporarySendFailure(String message) {
     if (!mounted || !state.isTemporaryChat) return;
     // This inline notice contains no host exception, path, file name or prompt.
@@ -2916,6 +2983,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     GbridgeClient? clientOverride,
     bool clearTurns = true,
     bool recoverInterrupted = false,
+    bool deleteRemote = true,
   }) {
     _disarmStreamWatchdog();
     final recovery = recoverInterrupted ? _temporaryRecovery() : null;
@@ -2923,6 +2991,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _purgeEphemeralMemoryAndServer(
       sessionId: deadSessionId,
       clientOverride: clientOverride,
+      deleteRemote: deleteRemote,
     );
     if (draft != null && draft.isNotEmpty) _ephemeralDraftByHost[state.activeHostId] = draft;
     if (clearTurns) {
@@ -2967,6 +3036,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (sessionId.isEmpty || sessionId.startsWith('pending-session-')) return;
     // Only use the original owner: the current connection may already be a
     // different host. Clear both maps even when a caller supplies an override.
+    final lease = _ephemeralLeases.remove(sessionId);
     final owner = _ephemeralClientBySessionId.remove(sessionId);
     final bootOwner = _ephemeralBootstrapBySessionId.remove(sessionId);
     final client = owner ?? clientOverride;
@@ -2977,7 +3047,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       } catch (_) {}
       unawaited(
         client
-            .deleteSession(sessionId, ephemeral: true)
+            .deleteSession(sessionId, ephemeral: true, ephemeralLease: lease)
             .catchError((_) => const <String, dynamic>{}),
       );
       return;
@@ -3005,6 +3075,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String? hostId,
     GbridgeClient? clientOverride,
     GbridgeClient? bootstrapOverride,
+    bool deleteRemote = true,
   }) {
     final effHostId = hostId ?? state.activeHostId;
     _ephemeralDraftByHost.remove(effHostId);
@@ -3035,11 +3106,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       _toolDetailCache.removeWhere((k, _) => k.startsWith('$sid:') || k.contains(':$sid:'));
       _pendingOutbox.removeWhere((e) => e['sessionId']?.toString() == sid);
       _ephemeralSessionIds.remove(sid);
-      _destroyEphemeralSessionOnServer(
-        sid,
-        clientOverride: clientOverride,
-        bootstrapOverride: bootstrapOverride,
-      );
+      if (deleteRemote) {
+        _destroyEphemeralSessionOnServer(
+          sid,
+          clientOverride: clientOverride,
+          bootstrapOverride: bootstrapOverride,
+        );
+      } else {
+        _ephemeralLeases.remove(sid);
+        _ephemeralClientBySessionId.remove(sid);
+        _ephemeralBootstrapBySessionId.remove(sid);
+        clientOverride?.stream.unsubscribe('session:$sid');
+      }
     }
     _attachmentDownloadCache.clear();
     _attachmentDownloadCacheBytes = 0;
@@ -3730,6 +3808,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           ..add(newSid);
         _ephemeralClientBySessionId.remove(oldSid);
         _ephemeralClientBySessionId[newSid] = client;
+        final lease = _ephemeralLeases.remove(oldSid);
+        if (lease != null) _ephemeralLeases[newSid] = lease;
       } else {
         _cacheSessionTurns(newSid, copiedTurns);
       }
@@ -9000,6 +9080,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// Invoked when the app/window detaches (`AppLifecycleState.detached`) so any active
   /// temporary chat is immediately shredded on the server and device cache before exit.
   void handleAppDetached() {
+    // Detach is an exit, not inactive/paused (file or camera picker).
+    // Invalidate deferred sends and clear visible state even if this Flutter
+    // engine survives an Android task removal and later reattaches.
+    if (state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId)) {
+      exitTemporaryChat(silent: true);
+    }
     _purgeAllEphemeralSessions(
       clientOverride: _liveClient,
       bootstrapOverride: _bootstrapClient,
@@ -18796,7 +18882,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
             if (isTempSlashCreate) {
               _ephemeralSessionIds.add(sid);
-              _ephemeralClientBySessionId[sid] = slashClient;
+              _trackTemporaryOwner(created, slashClient);
               state = state.copyWith(
                 activeSessionId: sid,
                 temporaryChatCwd: created.cwd,
@@ -19258,7 +19344,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
                 return false;
               }
               _ephemeralSessionIds.add(sessionId);
-              _ephemeralClientBySessionId[sessionId] = sendClient;
+              _trackTemporaryOwner(created, sendClient);
             }
             if (trackedSessionId != sessionId) {
               if (_activeSendRunIdBySession[trackedSessionId] == sendRunId) {
@@ -19710,6 +19796,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             attachments: uploadedRefs.isEmpty ? null : uploadedRefs,
             references: references != null && references.isNotEmpty ? references : null,
             clientRequestId: turnId,
+            ephemeralLease: isEphemeralSend ? _ephemeralLeases[sessionId] : null,
             clearQueue: mode == 'interrupt' ? true : null,
           );
           _clearOutboxEntry(turnId);
@@ -19732,13 +19819,29 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
           return true;
         } catch (e) {
+          final mayHaveReachedHost = e is! GbridgeException || e.status == 0 ||
+              e.status >= 500 || e.code == 'gbridge/ephemeral_pending';
+          if (isEphemeralSend && mayHaveReachedHost &&
+              !_cancelledSendRunIds.contains(sendRunId) &&
+              _isStillLive(sendClient, gen: sendGen) &&
+              state.isTemporaryChat && state.activeSessionId == sessionId &&
+              await _checkTemporaryContinuity(sendClient, sessionId, requestId: turnId) &&
+              _isStillLive(sendClient, gen: sendGen) && state.activeSessionId == sessionId &&
+              !_cancelledSendRunIds.contains(sendRunId)) {
+            if (state.isStreaming && state.sendStage == SendStage.sending) {
+              state = state.copyWith(sendStage: SendStage.awaitingFirstToken);
+            }
+            return true;
+          }
+          // Only this explicit pre-dispatch rejection authorizes one fresh
+          // session. An arbitrary 410 or a transport failure does not.
           if (allowEphemeralRecovery &&
               isEphemeralSend &&
               !_cancelledSendRunIds.contains(sendRunId) &&
               _isStillLive(sendClient, gen: sendGen) &&
               state.isTemporaryChat &&
               state.activeSessionId == sessionId &&
-              _isRecoverableEphemeralSessionError(e)) {
+              e is GbridgeException && e.status == 410 && e.code == 'gbridge/ephemeral_expired') {
             _resetExpiredEphemeralSessionLocally(sessionId, clientOverride: sendClient);
             if (trackedSessionId.isNotEmpty &&
                 _activeSendRunIdBySession[trackedSessionId] == sendRunId) {
@@ -19834,10 +19937,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
           if (isEphemeralSend) {
             if (onTarget) {
-              if (_isRecoverableEphemeralSessionError(e)) {
+              if (e is GbridgeException && e.code == 'gbridge/ephemeral_owner_changed') {
+                _resetExpiredEphemeralSessionLocally(
+                  sessionId,
+                  clientOverride: sendClient,
+                  deleteRemote: false,
+                );
+              } else if (_isRecoverableEphemeralSessionError(e)) {
                 _resetExpiredEphemeralSessionLocally(sessionId, clientOverride: sendClient);
               }
-              _noticeTemporarySendFailure('临时消息发送失败，请确认草稿后重试');
+              _noticeTemporarySendFailure(mayHaveReachedHost
+                  ? _temporaryInterruptedNotice
+                  : '临时消息发送失败，请确认草稿后重试');
             }
           } else {
             showError('发送消息失败（已保留草稿）', error: e);
@@ -23441,6 +23552,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     _liveClient = client;
+    // A native UDS reconnect may replace the whole GbridgeClient. Its first
+    // welcome has no previous boot ID to compare against. Rebind only to
+    // the same live owner before hydrating the local session.
+    final temporaryId = state.activeSessionId;
+    if (hostId == 'local' && state.activeHost.isLocal && state.isTemporaryChat &&
+        temporaryId != null && _ephemeralLeases.containsKey(temporaryId) &&
+        !identical(_ephemeralClientBySessionId[temporaryId], client)) {
+      await _reconcileTemporaryReload(client, temporaryId);
+      if (!_isStillLive(client, gen: gen)) return;
+    }
     if (hostId == 'local') {
       _autoStartRequestedGen = -1;
       _localConnectRecoveryRound = 0;
@@ -23662,7 +23783,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         state.connectionPhase != ConnectionPhase.connected) {
       state = state.copyWith(connectionPhase: ConnectionPhase.connected);
     }
-    _welcomeSub = client.stream.welcomes.listen((welcome) {
+    _welcomeSub = client.stream.welcomes.listen((welcome) async {
       if (!mounted || !identical(_liveClient, client)) return;
       final isReconnect = _hadInitialWelcome;
       _hadInitialWelcome = true;
@@ -23678,15 +23799,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           state.isTemporaryChat &&
           state.activeSessionId != null &&
           !state.activeSessionId!.startsWith('pending-session-')) {
-        // Host restarted (new `bootId`): `sweepOrphanedOnBoot()` already shredded old
-        // `/tmp/grassbag-ephemeral/ephem-*` workspaces, so detach the dead ephemeral ID now
-        // while preserving Temporary Chat mode and any unsent composer draft!
-        _resetExpiredEphemeralSessionLocally(
-          state.activeSessionId!,
-          clientOverride: client,
-          recoverInterrupted: true,
-          clearTurns: state.isStreaming,
-        );
+        await _reconcileTemporaryReload(client, state.activeSessionId!);
+        if (!_isStillLive(client) || _lastKnownBootId != nextBootId) return;
       }
       _interactionMutationSeq++;
       _pendingInteractionsById
@@ -29080,6 +29194,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     _ephemeralClientBySessionId.clear();
     _ephemeralBootstrapBySessionId.clear();
+    _ephemeralLeases.clear();
     final nativeSub = _nativeSub;
     _nativeSub = null;
     if (nativeSub != null) {

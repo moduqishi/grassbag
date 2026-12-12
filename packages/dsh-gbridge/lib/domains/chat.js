@@ -586,6 +586,7 @@ export function registerChatAndInteractionsDomain(router, {
     // NEVER register with `workspaceRegistry` so zero project files or history leak onto disk.
     let resolvedWorkspaceId = null;
     let ephemeralAlloc = null;
+    let ephemeralLease;
     if (!isEphemeral) {
       if (typeof body.workspaceId === 'string' && body.workspaceId.trim() && !isFilesystemPath(body.workspaceId)) {
         resolvedWorkspaceId = body.workspaceId.trim();
@@ -727,6 +728,7 @@ export function registerChatAndInteractionsDomain(router, {
         ephemeralSessions.abortPendingAllocation(ephemeralAlloc);
         throw new GbridgeError(409, 'gbridge/ephemeral_unsupported', '临时会话未完成清理登记');
       }
+      ephemeralLease = record.lease;
     }
     if (createdId) {
       const postOps = [];
@@ -838,7 +840,7 @@ export function registerChatAndInteractionsDomain(router, {
       session: {
         ...(created && typeof created === 'object' ? created : { sessionId: createdId }),
         ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
-        ...(ephemeralAlloc ? { cwd: ephemeralAlloc.workDir, ephemeral: true } : {}),
+        ...(ephemeralAlloc ? { cwd: ephemeralAlloc.workDir, ephemeral: true, ephemeralLease } : {}),
         ...(warnings.length > 0 ? { setupWarnings: warnings } : {}),
       },
       ...(warnings.length > 0 ? { warnings } : {}),
@@ -1013,6 +1015,24 @@ export function registerChatAndInteractionsDomain(router, {
     sendJson(res, 200, { v: 1, tool: cached });
   }, { domain: 'chat' });
 
+  // A new WebSocket bootId identifies a bridge instance, not a DSH process
+  // or a session. This endpoint never opens a normal session or reads history.
+  // There is no payload or authority in this random in-memory correlation id.
+  router.get('/sessions/:id/ephemeral', async (_req, res, { params, searchParams }) => {
+    const sid = String(params.id);
+    const rec = ephemeralSessions?.records?.get(sid);
+    if (!rec || !rec.lease || ephemeralSessions.inFlightPurges.has(sid)) {
+      throw new GbridgeError(410, 'gbridge/ephemeral_expired', '临时隔离会话已失效');
+    }
+    assertActiveEphemeralWorkDir(sid, true);
+    const reqId = searchParams.get('requestId');
+    const receipt = reqId ? rec.deliveries.get(reqId) : null;
+    sendJson(res, 200, {
+      v: 1, sessionId: sid, ephemeral: true, ephemeralLease: rec.lease,
+      ...(receipt ? { requestId: reqId, delivery: receipt.state } : {}),
+    });
+  }, { domain: 'chat' });
+
   // Unified send / steer / queue / interrupt
   router.post('/sessions/:id/messages', async (req, res, { params, searchParams, peer }) => {
     const requireIsolation = searchParams.get('ephemeral') === 'true';
@@ -1022,6 +1042,30 @@ export function registerChatAndInteractionsDomain(router, {
     }
     // Allow inline base64 images up to 16 MiB so phone camera/screenshot attachments never hit HTTP 413!
     const body = await readJsonBody(req, Math.max(DEFAULT_MAX_UPLOAD_BYTES, 16 * 1024 * 1024));
+    if (requireIsolation) assertActiveEphemeralWorkDir(params.id, true);
+    const deliveryOwner = requireIsolation ? ephemeralSessions?.records?.get(String(params.id)) : null;
+    if (requireIsolation && body.ephemeralLease != null && deliveryOwner?.lease !== body.ephemeralLease) {
+      throw new GbridgeError(409, 'gbridge/ephemeral_owner_changed', '临时隔离会话已更换');
+    }
+    // Keep no prompt, file data or hashes. An accepted response lost in a
+    // socket handoff can be reconciled without POSTing the prompt again.
+    const deliveryId = deliveryOwner && typeof body.clientRequestId === 'string' &&
+      /^[a-zA-Z0-9_-]{1,128}$/.test(body.clientRequestId) ? body.clientRequestId : null;
+    const receipt = { state: 'unknown' };
+    if (deliveryId) {
+      const existing = deliveryOwner.deliveries.get(deliveryId);
+      if (existing) {
+        if (existing.state === 'accepted') {
+          sendJson(res, 200, { v: 1, result: { accepted: true }, duplicate: true });
+          return;
+        }
+        throw new GbridgeError(409, 'gbridge/ephemeral_pending', '临时消息投递状态尚未确认');
+      }
+      deliveryOwner.deliveries.set(deliveryId, receipt);
+      while (deliveryOwner.deliveries.size > 64) {
+        deliveryOwner.deliveries.delete(deliveryOwner.deliveries.keys().next().value);
+      }
+    }
     const mode = body.mode || 'auto'; // auto | steer | queue | interrupt
     if (mode === 'interrupt') {
       // DSH `session/cancel` retains pending inbox items (`keepInbox: true`). Drain pending
@@ -1166,7 +1210,13 @@ export function registerChatAndInteractionsDomain(router, {
       }
     }
     assertActiveEphemeralWorkDir(params.id, requireIsolation);
+    if (deliveryOwner && deliveryOwner !== ephemeralSessions?.records?.get(String(params.id))) {
+      throw new GbridgeError(409, 'gbridge/ephemeral_owner_changed', '临时隔离会话已更换');
+    }
     const result = await gateway.call('session/prompt', promptArgs, { peer });
+    // The DSH SessionPromptValue contract is {accepted: true}. Empty /
+    // unknown replies never permit a client to discard a private draft.
+    if (result?.accepted === true && !result?.error) receipt.state = 'accepted';
     ephemeralSessions?.touchActivity?.(params.id);
     const wantQueueLookup = mode === 'steer' || mode === 'queue' || mode === 'interrupt';
     const queue = wantQueueLookup
@@ -1575,9 +1625,11 @@ export function registerChatAndInteractionsDomain(router, {
   }, { domain: 'chat' });
 
   router.delete('/sessions/:id', async (_req, res, { params, searchParams, peer }) => {
+    const closingPrivate = searchParams.get('ephemeral') === 'true';
+    const body = closingPrivate ? await readJsonBody(_req, 1024) : {};
     const knownTemporary = ephemeralSessions?.isEphemeralSession(params.id);
-    if (searchParams.get('ephemeral') === 'true' &&
-        (!knownTemporary || ephemeralSessions.wasPurged(params.id))) {
+    if (closingPrivate && (!knownTemporary || ephemeralSessions.wasPurged(params.id) ||
+        (body.ephemeralLease != null && body.ephemeralLease !== ephemeralSessions.records.get(params.id)?.lease))) {
       // A delayed close after restart MUST NOT delete an ordinary session,
       // even if a stale client accidentally supplies that session's ID.
       sendJson(res, 200, { v: 1, deleted: false, ephemeral: true, absent: true });

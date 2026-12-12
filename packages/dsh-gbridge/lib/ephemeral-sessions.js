@@ -102,7 +102,9 @@ function decodeZstdSyncOnDemand(buffer) {
   return parts.length > 0 ? Buffer.concat(parts).toString('utf8') : '';
 }
 
-const DEFAULT_ORPHAN_TTL_MS = 30 * 60 * 1000;
+// A closed app has no WebSocket owner, even when a provider is still
+// streaming. Allow a short Cordis/UDS reconnect, not a 30-minute session.
+const DEFAULT_ORPHAN_TTL_MS = 60 * 1000;
 const MAX_PURGED_IDS = 512;
 const MAX_DELETED_PERSISTENT_IDS = 4096;
 const HEX_64_RE = /^[a-f0-9]{64}$/i;
@@ -409,23 +411,26 @@ function shredEntryStaticSync({
   }
 }
 
+function shredStashedSession(item, survivors) {
+  if (item.timer) clearTimeout(item.timer);
+  shredEntryStaticSync({
+    dshHome: item.dshHome,
+    sessionIds: [item.sessionId, ...(item.childSessionIds ?? [])],
+    workDir: item.workDir,
+    token: item.token,
+    createdDigests: item.createdDigests ?? [],
+    scratchRoots: item.scratchRoots ?? [],
+    activeRecords: survivors,
+  });
+  removeRegistryMarkerInDirsSync(item.token, item.registryDirs ?? []);
+}
+
 function shredHotReloadStashOnProcessExit() {
   const map = globalThis[HOT_RELOAD_STASH_KEY];
   if (!(map instanceof Map)) return;
-  for (const [, items] of map.entries()) {
+  for (const items of map.values()) {
     if (!Array.isArray(items)) continue;
-    for (const item of items) {
-      shredEntryStaticSync({
-        dshHome: item.dshHome,
-        sessionIds: [item.sessionId, ...(item.childSessionIds ?? [])],
-        workDir: item.workDir,
-        token: item.token,
-        createdDigests: item.createdDigests ?? [],
-        scratchRoots: item.scratchRoots ?? [],
-        activeRecords: [],
-      });
-      removeRegistryMarkerInDirsSync(item.token, item.registryDirs ?? []);
-    }
+    for (const item of items) shredStashedSession(item, []);
   }
   map.clear();
 }
@@ -738,6 +743,11 @@ export class EphemeralSessionManager {
     stashByHome.delete(this.dshHome);
     for (const item of stashed) {
       if (!item?.sessionId || !item?.workDir) continue;
+      if (item.timer) clearTimeout(item.timer);
+      if (item.expiresAt != null && item.expiresAt <= Date.now()) {
+        shredStashedSession(item, stashed.filter((other) => other !== item && other.expiresAt > Date.now()));
+        continue;
+      }
       if (!existsSync(item.workDir)) {
         if (!this._isContainedScratchDir(item.workDir)) continue;
         try {
@@ -751,6 +761,11 @@ export class EphemeralSessionManager {
         workDir: item.workDir,
         token: item.token || basename(item.workDir),
         createdAtMs: item.createdAtMs || Date.now(),
+        // The reload handoff is in-process only. Never include grants,
+        // receipts or payloads in a crash marker or the profile database.
+        lease: item.lease ?? randomUUID(),
+        deliveries: item.deliveries ?? new Map(),
+        expiresAt: item.expiresAt,
         createdDigests: new Set(item.createdDigests ?? []),
         childSessionIds: new Set(item.childSessionIds ?? []),
         subscribedChannels: new Set(),
@@ -1170,6 +1185,8 @@ export class EphemeralSessionManager {
       workDir: alloc.workDir,
       token: alloc.token || basename(alloc.workDir),
       createdAtMs: alloc.createdAtMs || Date.now(),
+      lease: randomUUID(),
+      deliveries: new Map(),
       createdDigests: new Set(),
       childSessionIds: new Set(),
       subscribedChannels: new Set(),
@@ -1594,15 +1611,21 @@ export class EphemeralSessionManager {
     }
     if (this._disposed || this.orphanTtlMs <= 0) return;
     rec.hasSubscribers = this._hasAnySubscriber(rec);
-    if (rec.hasSubscribers || rec.isTurnActive) return;
+    if (rec.hasSubscribers) {
+      rec.expiresAt = null;
+      return;
+    }
+    // Merely touching a scratch directory, a delayed DSH callback or a
+    // repeated plugin reload must not renew an abandoned conversation.
+    rec.expiresAt ??= Date.now() + this.orphanTtlMs;
     rec.orphanTimer = setTimeout(() => {
       rec.orphanTimer = null;
-      if (this._disposed || !this.records.has(rec.sessionId)) return;
-      if (this._hasAnySubscriber(rec) || rec.isTurnActive) return;
+      if (this._disposed || this.records.get(rec.sessionId) !== rec) return;
+      if (this._hasAnySubscriber(rec)) return;
       this.purgeSession(rec.sessionId, this._runtimeDeps ?? {}).catch((err) => {
         logSuppressed(this.logger, 'ephemeral', err, { detail: `orphan purge failed for ${rec.sessionId}` });
       });
-    }, this.orphanTtlMs);
+    }, Math.max(0, rec.expiresAt - Date.now()));
     rec.orphanTimer.unref?.();
   }
 
@@ -1706,6 +1729,8 @@ export class EphemeralSessionManager {
       createdAtMs: rec.createdAtMs,
       createdDigests: new Set(rec.createdDigests),
       childSessionIds: nextChildIds,
+      lease: rec.lease,
+      deliveries: new Map(),
       subscribedChannels: nextChannels,
       legacyHasSubscribers: false,
       hasSubscribers: nextChannels.size > 0,
@@ -2594,11 +2619,27 @@ export class EphemeralSessionManager {
           createdDigests: [...rec.createdDigests],
           childSessionIds: [...rec.childSessionIds],
           isTurnActive: rec.isTurnActive,
+          lease: rec.lease,
+          deliveries: rec.deliveries,
+          expiresAt: rec.expiresAt ?? (this.orphanTtlMs > 0 ? Date.now() + this.orphanTtlMs : null),
           scratchRoots,
           registryDirs,
         });
       }
       stashByHome.set(this.dshHome, stashed);
+      // A plugin can unload without a successor. Bound that handoff too,
+      // rather than retaining the scratch directory until process exit.
+      for (const item of stashed) {
+        if (item.expiresAt == null) continue;
+        item.timer = setTimeout(() => {
+          const current = stashByHome.get(item.dshHome);
+          if (current !== stashed || !current.includes(item)) return;
+          current.splice(current.indexOf(item), 1);
+          if (current.length === 0) stashByHome.delete(item.dshHome);
+          shredStashedSession(item, current);
+        }, Math.max(0, item.expiresAt - Date.now()));
+        item.timer.unref?.();
+      }
       this.records.clear();
       if (!globalThis[HOT_RELOAD_EXIT_HOOK_KEY]) {
         globalThis[HOT_RELOAD_EXIT_HOOK_KEY] = true;

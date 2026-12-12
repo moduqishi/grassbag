@@ -3,15 +3,15 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../theme/grassbag_theme.dart';
 
-/// Marks an interactive or header UI element inside a Mini-App so the host floating
-/// capsule automatically detects its screen-space bounds and dodges around it.
+/// Marks an interactive or header UI element inside a Mini-App so the host overlay
+/// detects when it would be occluded by the fixed top-right capsule and shifts the
+/// Mini-App's top content downward adaptively.
 @immutable
 class GbMiniAppAvoidanceTarget {
   const GbMiniAppAvoidanceTarget({
@@ -47,7 +47,7 @@ class GbMiniAppAvoidanceRegion extends StatelessWidget {
   }
 }
 
-/// Detected obstacle rectangle in host-overlay local coordinates.
+/// Detected obstacle rectangle in host/content local coordinates.
 @immutable
 class GbMiniAppObstacle {
   const GbMiniAppObstacle({
@@ -59,69 +59,37 @@ class GbMiniAppObstacle {
   final double weight;
 }
 
-/// Candidate dock slot along viewport edges for the floating control capsule.
-@immutable
-class GbMiniAppDockSlot {
-  const GbMiniAppDockSlot({
-    required this.id,
-    required this.origin,
-    required this.priority,
-    required this.isRightEdge,
-  });
-
-  final String id;
-  final Offset origin;
-  final int priority;
-  final bool isRightEdge;
-}
-
-/// Pure, deterministic layout solver that chooses the cleanest unobstructed position
-/// for the Mini-App floating control capsule so it never covers buttons, toolbars,
-/// navigation headers, search bars, or tab bars.
+/// Pure, deterministic layout solver for the Mini-App top-right control capsule.
+///
+/// The capsule is ALWAYS anchored consistently in the top-right corner (`··· | ×` or
+/// `··· | ‹`) so users never have to hunt for a wandering button. When any interactive
+/// control, navigation title, toolbar item, or text field inside the Mini-App would
+/// collide with the fixed top-right capsule, [solveTopContentInset] computes the exact
+/// downward shift needed to clear the capsule cleanly.
 class GbMiniAppCapsuleLayoutSolver {
   const GbMiniAppCapsuleLayoutSolver._();
 
   static const Size defaultCapsuleSize = Size(76, 32);
-  static const double comfortHalo = 6.0;
+  static const double capsuleTopMargin = 8.0;
+  static const double capsuleRightMargin = 12.0;
+  static const double comfortHalo = 4.0;
+  static const double clearanceGap = 8.0;
 
-  /// Generates ergonomic edge dock slots inside [safePadding] (skipping macOS traffic lights).
-  static List<GbMiniAppDockSlot> buildCandidateSlots({
+  /// Resolves the canonical fixed top-right rectangle of the Mini-App capsule.
+  static Rect resolveTopRightRect({
     required Size viewport,
     required EdgeInsets safePadding,
     Size capsuleSize = defaultCapsuleSize,
-    bool reserveMacTrafficLights = false,
   }) {
-    final w = viewport.width;
-    final h = viewport.height;
     final cw = capsuleSize.width;
     final ch = capsuleSize.height;
-
-    final leftX = (safePadding.left + 10.0).clamp(8.0, math.max(8.0, w - cw - 8.0)).toDouble();
-    final rightX = (w - safePadding.right - cw - 12.0).clamp(8.0, math.max(8.0, w - cw - 8.0)).toDouble();
-    final minY = (safePadding.top + 8.0).clamp(8.0, math.max(8.0, h - ch - 8.0)).toDouble();
-    final maxY = (h - safePadding.bottom - ch - 12.0).clamp(minY, math.max(minY, h - ch - 8.0)).toDouble();
-
-    final upperY = (minY + 52.0).clamp(minY, maxY).toDouble();
-    final upperMidY = ((minY + maxY) * 0.28).clamp(minY, maxY).toDouble();
-    final midY = ((minY + maxY) * 0.48).clamp(minY, maxY).toDouble();
-    final lowerMidY = ((minY + maxY) * 0.70).clamp(minY, maxY).toDouble();
-    final aboveTabBarY = (maxY - 68.0).clamp(minY, maxY).toDouble();
-
-    return <GbMiniAppDockSlot>[
-      GbMiniAppDockSlot(id: 'top_right', origin: Offset(rightX, minY), priority: 0, isRightEdge: true),
-      GbMiniAppDockSlot(id: 'bottom_right', origin: Offset(rightX, maxY), priority: 1, isRightEdge: true),
-      GbMiniAppDockSlot(id: 'above_tab_right', origin: Offset(rightX, aboveTabBarY), priority: 2, isRightEdge: true),
-      GbMiniAppDockSlot(id: 'upper_right', origin: Offset(rightX, upperY), priority: 3, isRightEdge: true),
-      GbMiniAppDockSlot(id: 'lower_mid_right', origin: Offset(rightX, lowerMidY), priority: 4, isRightEdge: true),
-      GbMiniAppDockSlot(id: 'mid_right', origin: Offset(rightX, midY), priority: 5, isRightEdge: true),
-      GbMiniAppDockSlot(id: 'upper_mid_right', origin: Offset(rightX, upperMidY), priority: 6, isRightEdge: true),
-      if (!reserveMacTrafficLights)
-        GbMiniAppDockSlot(id: 'top_left', origin: Offset(leftX, minY), priority: 7, isRightEdge: false),
-      GbMiniAppDockSlot(id: 'bottom_left', origin: Offset(leftX, maxY), priority: 8, isRightEdge: false),
-      GbMiniAppDockSlot(id: 'above_tab_left', origin: Offset(leftX, aboveTabBarY), priority: 9, isRightEdge: false),
-      GbMiniAppDockSlot(id: 'upper_left', origin: Offset(leftX, upperY), priority: 10, isRightEdge: false),
-      GbMiniAppDockSlot(id: 'mid_left', origin: Offset(leftX, midY), priority: 11, isRightEdge: false),
-    ];
+    final rightX = (viewport.width - safePadding.right - cw - capsuleRightMargin)
+        .clamp(8.0, math.max(8.0, viewport.width - cw - 8.0))
+        .toDouble();
+    final topY = (safePadding.top + capsuleTopMargin)
+        .clamp(8.0, math.max(8.0, viewport.height - ch - 8.0))
+        .toDouble();
+    return Rect.fromLTWH(rightX, topY, cw, ch);
   }
 
   /// Computes weighted overlap area between [capsuleRect] (with comfort halo) and [obstacles].
@@ -143,159 +111,68 @@ class GbMiniAppCapsuleLayoutSolver {
     return total;
   }
 
-  /// Clamps a user-dragged position cleanly inside the safe viewport and snaps to nearest side edge.
-  static Offset snapToNearestEdge({
-    required Offset rawOffset,
-    required Size viewport,
-    required EdgeInsets safePadding,
-    Size capsuleSize = defaultCapsuleSize,
-    bool reserveMacTrafficLights = false,
-  }) {
-    final cw = capsuleSize.width;
-    final ch = capsuleSize.height;
-    final leftX = (safePadding.left + 10.0).clamp(8.0, math.max(8.0, viewport.width - cw - 8.0)).toDouble();
-    final rightX = (viewport.width - safePadding.right - cw - 12.0).clamp(8.0, math.max(8.0, viewport.width - cw - 8.0)).toDouble();
-    final minY = (safePadding.top + 8.0).clamp(8.0, math.max(8.0, viewport.height - ch - 8.0)).toDouble();
-    final maxY = (viewport.height - safePadding.bottom - ch - 12.0).clamp(minY, math.max(minY, viewport.height - ch - 8.0)).toDouble();
-
-    final centerX = rawOffset.dx + cw * 0.5;
-    final snapRight = centerX >= viewport.width * 0.5;
-    final x = snapRight ? rightX : leftX;
-    var y = rawOffset.dy.clamp(minY, maxY).toDouble();
-
-    // Keep macOS window traffic lights unobstructed on top-left.
-    if (reserveMacTrafficLights && !snapRight && y < minY + 42.0) {
-      y = (minY + 42.0).clamp(minY, maxY).toDouble();
-    }
-    return Offset(x, y);
-  }
-
-  /// Solves the optimal position for the capsule given current live Mini-App [obstacles].
+  /// Solves the exact downward top-content shift needed so no unshifted obstacle in
+  /// [obstacles] is occluded by the fixed top-right capsule.
   ///
-  /// - If [userAnchor] is provided and does not collide with any obstacle, honors it directly.
-  /// - If [userAnchor] suddenly collides (e.g. Mini-App navigated to a screen with a button there),
-  ///   automatically nudges to the closest unobstructed dock slot!
-  /// - Otherwise picks the highest-priority clear slot (with hysteresis to avoid visual jitter).
-  static ({Offset offset, String slotId, bool dodged}) solveBestPosition({
+  /// - When the top-right corner is unobstructed, returns `topInset = 0.0, occluded = false`.
+  /// - When one or more top widgets collide with the capsule (including [halo]), returns
+  ///   the minimum downward shift required so the highest colliding widget's top edge clears
+  ///   `capsuleRect.bottom + clearanceGap`.
+  static ({Rect capsuleRect, double topInset, bool occluded}) solveTopContentInset({
     required Size viewport,
     required EdgeInsets safePadding,
     required List<GbMiniAppObstacle> obstacles,
     Size capsuleSize = defaultCapsuleSize,
-    bool reserveMacTrafficLights = false,
-    Offset? userAnchor,
-    String? currentSlotId,
+    double halo = comfortHalo,
+    double clearanceGap = GbMiniAppCapsuleLayoutSolver.clearanceGap,
   }) {
-    final slots = buildCandidateSlots(
+    final capsuleRect = resolveTopRightRect(
       viewport: viewport,
       safePadding: safePadding,
       capsuleSize: capsuleSize,
-      reserveMacTrafficLights: reserveMacTrafficLights,
     );
-    if (slots.isEmpty) {
-      return (offset: Offset(12, safePadding.top + 8), slotId: 'fallback', dodged: false);
+    if (obstacles.isEmpty || viewport.isEmpty) {
+      return (capsuleRect: capsuleRect, topInset: 0.0, occluded: false);
     }
 
-    // 1. Respect manual drag anchor if it's currently unobstructed.
-    if (userAnchor != null) {
-      final snapped = snapToNearestEdge(
-        rawOffset: userAnchor,
-        viewport: viewport,
-        safePadding: safePadding,
-        capsuleSize: capsuleSize,
-        reserveMacTrafficLights: reserveMacTrafficLights,
-      );
-      final userRect = snapped & capsuleSize;
-      final userScore = computeCollisionScore(userRect, obstacles);
-      if (userScore <= 0.1) {
-        return (offset: snapped, slotId: 'user_custom', dodged: false);
-      }
-      // User anchor is now occluded by new UI! Pick closest zero-collision slot (or minimum score).
-      GbMiniAppDockSlot best = slots.first;
-      var bestScore = double.infinity;
-      var bestDist = double.infinity;
-      for (final slot in slots) {
-        final sScore = computeCollisionScore(slot.origin & capsuleSize, obstacles);
-        final dist = (slot.origin - snapped).distance;
-        final isClear = sScore <= 0.1;
-        final bestIsClear = bestScore <= 0.1;
-        if (isClear && !bestIsClear) {
-          best = slot;
-          bestScore = sScore;
-          bestDist = dist;
-        } else if (isClear && bestIsClear) {
-          if (dist < bestDist) {
-            best = slot;
-            bestScore = sScore;
-            bestDist = dist;
-          }
-        } else if (!bestIsClear && sScore < bestScore) {
-          best = slot;
-          bestScore = sScore;
-          bestDist = dist;
-        }
-      }
-      return (offset: best.origin, slotId: best.id, dodged: true);
-    }
+    final probe = capsuleRect.inflate(halo);
+    final clearBottom = capsuleRect.bottom + clearanceGap;
+    final maxShift = math.min(
+      math.max(0.0, viewport.height * 0.28),
+      clearBottom,
+    );
 
-    // 2. Automatic mode: evaluate every candidate slot.
-    final scored = <({GbMiniAppDockSlot slot, double score})>[
-      for (final slot in slots)
-        (
-          slot: slot,
-          score: computeCollisionScore(slot.origin & capsuleSize, obstacles),
-        ),
-    ];
-
-    // If top_right (primary ergonomic home) is completely clear, return it directly.
-    if (scored.first.score <= 0.1) {
-      return (offset: scored.first.slot.origin, slotId: scored.first.slot.id, dodged: false);
-    }
-
-    // Hysteresis: if we are already parked in a clean slot, stay put instead of hopping around.
-    if (currentSlotId != null) {
-      for (final item in scored) {
-        if (item.slot.id == currentSlotId && item.score <= 0.1) {
-          return (
-            offset: item.slot.origin,
-            slotId: item.slot.id,
-            dodged: item.slot.id != 'top_right',
-          );
-        }
+    var maxNeededShift = 0.0;
+    var occluded = false;
+    for (final obs in obstacles) {
+      if (!probe.overlaps(obs.rect)) continue;
+      final inter = probe.intersect(obs.rect);
+      if (inter.width <= 0.5 || inter.height <= 0.5) continue;
+      occluded = true;
+      final needed = (clearBottom - obs.rect.top).clamp(0.0, maxShift).toDouble();
+      if (needed > maxNeededShift) {
+        maxNeededShift = needed;
       }
     }
 
-    // Pick the highest-priority clear slot.
-    for (final item in scored) {
-      if (item.score <= 0.1) {
-        return (
-          offset: item.slot.origin,
-          slotId: item.slot.id,
-          dodged: item.slot.id != 'top_right',
-        );
-      }
-    }
-
-    // All slots touch something (e.g. full-screen dense content): pick lowest weighted collision.
-    scored.sort((a, b) {
-      final cmp = a.score.compareTo(b.score);
-      return cmp != 0 ? cmp : a.slot.priority.compareTo(b.slot.priority);
-    });
-    final winner = scored.first.slot;
     return (
-      offset: winner.origin,
-      slotId: winner.id,
-      dodged: winner.id != 'top_right',
+      capsuleRect: capsuleRect,
+      topInset: occluded ? maxNeededShift : 0.0,
+      occluded: occluded,
     );
   }
 }
 
 /// Fast, bounded render-tree scanner that detects interactive controls, navigation titles,
-/// toolbars, tab bars, and text inputs inside the running Mini-App canvas.
+/// toolbars, buttons, text inputs, and labels inside the running Mini-App canvas.
 class GbMiniAppObstacleScanner {
   const GbMiniAppObstacleScanner._();
 
   static const int _maxVisitedNodes = 1500;
 
+  /// Scans rendered UI elements inside [contentKey] and returns their bounds in
+  /// [contentKey]-local coordinates (so coordinates stay invariant under any outer
+  /// physical top padding shift applied by [GbMiniAppFloatingOverlay]).
   static List<GbMiniAppObstacle> scan({
     required BuildContext hostContext,
     required GlobalKey contentKey,
@@ -303,21 +180,26 @@ class GbMiniAppObstacleScanner {
   }) {
     final hostRo = hostContext.findRenderObject();
     final contentRo = contentKey.currentContext?.findRenderObject();
-    if (hostRo is! RenderBox || contentRo is! RenderBox || !hostRo.attached || !contentRo.attached) {
+    if (hostRo is! RenderBox ||
+        contentRo is! RenderBox ||
+        !hostRo.attached ||
+        !contentRo.attached ||
+        !contentRo.hasSize ||
+        contentRo.size.isEmpty) {
       return const [];
     }
 
-    final viewportRect = Offset.zero & viewport;
+    final boundsRect = Offset.zero & contentRo.size;
     final obstacles = <GbMiniAppObstacle>[];
     var visited = 0;
 
-    Rect? boxRectInHost(RenderBox box) {
+    Rect? boxRectInContent(RenderBox box) {
       if (!box.hasSize || box.size.isEmpty) return null;
       try {
-        final topLeft = box.localToGlobal(Offset.zero, ancestor: hostRo);
+        final topLeft = box.localToGlobal(Offset.zero, ancestor: contentRo);
         final rect = topLeft & box.size;
-        if (!viewportRect.overlaps(rect)) return null;
-        return rect.intersect(viewportRect);
+        if (!boundsRect.overlaps(rect)) return null;
+        return rect.intersect(boundsRect);
       } catch (_) {
         return null;
       }
@@ -329,18 +211,17 @@ class GbMiniAppObstacleScanner {
 
       if (node is RenderMetaData && node.metaData is GbMiniAppAvoidanceTarget) {
         final target = node.metaData as GbMiniAppAvoidanceTarget;
-        final rect = boxRectInHost(node);
+        final rect = boxRectInContent(node);
         if (rect != null && rect.width >= 10 && rect.height >= 10) {
-          // Ignore giant full-page containers even if accidentally wrapped.
           final coversWholePage =
-              rect.width > viewport.width * 0.88 && rect.height > viewport.height * 0.55;
+              rect.width > viewport.width * 0.88 && rect.height > viewport.height * 0.45;
           if (!coversWholePage) {
             obstacles.add(GbMiniAppObstacle(rect: rect, weight: target.weight));
             return; // Already accounted for this control's bounding box.
           }
         }
       } else if (node is RenderEditable) {
-        final rect = boxRectInHost(node);
+        final rect = boxRectInContent(node);
         if (rect != null && rect.width >= 16 && rect.height >= 14) {
           obstacles.add(GbMiniAppObstacle(rect: rect, weight: 2.2));
           return;
@@ -353,16 +234,16 @@ class GbMiniAppObstacleScanner {
             props.toggled != null ||
             props.slider == true;
         if (isInteractiveOrHeader) {
-          final rect = boxRectInHost(node);
+          final rect = boxRectInContent(node);
           if (rect != null &&
               rect.width >= 16 &&
               rect.height >= 16 &&
-              !(rect.width > viewport.width * 0.88 && rect.height > viewport.height * 0.4)) {
+              !(rect.width > viewport.width * 0.88 && rect.height > viewport.height * 0.35)) {
             obstacles.add(GbMiniAppObstacle(rect: rect, weight: 2.0));
           }
         }
       } else if (node is RenderPointerListener) {
-        final rect = boxRectInHost(node);
+        final rect = boxRectInContent(node);
         if (rect != null &&
             rect.width >= 18 &&
             rect.height >= 18 &&
@@ -371,7 +252,7 @@ class GbMiniAppObstacleScanner {
           obstacles.add(GbMiniAppObstacle(rect: rect, weight: 1.5));
         }
       } else if (node is RenderParagraph) {
-        final rect = boxRectInHost(node);
+        final rect = boxRectInContent(node);
         if (rect != null &&
             rect.width >= 12 &&
             rect.height >= 10 &&
@@ -389,12 +270,18 @@ class GbMiniAppObstacleScanner {
   }
 }
 
-/// Ultra-minimal, draggable, edge-snapping, auto-dodging Liquid Glass floating overlay
-/// for full-screen Mini-App execution.
+/// Fixed top-right Liquid Glass control capsule (`··· | ×` or `··· | ‹`) with adaptive
+/// top-content avoidance for full-screen Mini-App execution.
 ///
-/// Replaces heavy top headers and cluttered multi-button bars with a single 76×32 pill
-/// (`··· | ×` or `··· | ‹`) that automatically scans the Mini-App's live UI layout and
-/// smoothly dodges around navigation bars, toolbar buttons, search bars, and tab bars.
+/// The capsule stays consistently anchored in the top-right corner so it never drifts or
+/// jumps around the screen. Whenever any top-right UI inside the Mini-App would be
+/// occluded by the capsule, the overlay adaptively pushes the Mini-App's top layout
+/// downward:
+/// 1. First via seamless `MediaQuery.padding.top` augmentation so full-bleed backdrops
+///    (`ZStack ignoresSafeArea`, `NavigationStack`, `ScrollView`, `SafeArea`) keep a
+///    continuous edge-to-edge background with zero top seam.
+/// 2. Automatically falling back to smooth `AnimatedPadding(top: ...)` if the colliding
+///    top component ignores `MediaQuery.padding.top` (e.g. raw `Column`/`Row` layouts).
 class GbMiniAppFloatingOverlay extends StatefulWidget {
   const GbMiniAppFloatingOverlay({
     super.key,
@@ -416,9 +303,15 @@ class GbMiniAppFloatingOverlay extends StatefulWidget {
   final bool hasError;
 
   /// Increment whenever the Mini-App's page, tab, modal, or rendered tree changes
-  /// so the capsule immediately re-checks for UI overlap.
+  /// so the overlay immediately re-evaluates top-right capsule occlusion.
   final int layoutSignal;
   final GrassBagGlassTier tier;
+
+  /// Notifies the nearest ancestor [GbMiniAppFloatingOverlay] to re-check top-right
+  /// occlusion (e.g. after internal `NavigationLink` push/pop transitions).
+  static void requestAvoidanceRecheck(BuildContext context) {
+    context.findAncestorStateOfType<GbMiniAppFloatingOverlayState>()?.recheckAvoidance();
+  }
 
   @override
   State<GbMiniAppFloatingOverlay> createState() => GbMiniAppFloatingOverlayState();
@@ -428,19 +321,26 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
   final GlobalKey _contentKey = GlobalKey();
   final GlobalKey _stackKey = GlobalKey();
 
-  Offset? _position;
-  Offset? _userAnchor;
-  String? _currentSlotId;
-  bool _isDragging = false;
+  double _mediaQueryTopExtra = 0.0;
+  double _physicalTopShift = 0.0;
+  bool _pendingMediaQueryVerify = false;
   bool _isHovering = false;
   bool _isDimmed = false;
   bool _isScrolling = false;
   Timer? _scanDebounce;
   Timer? _idleDimTimer;
   Size _lastViewport = Size.zero;
+  EdgeInsets _lastSafePad = EdgeInsets.zero;
 
-  bool get _reserveMacTrafficLights =>
-      !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+  /// Total downward top avoidance currently applied to keep Mini-App content clear
+  /// of the fixed top-right capsule.
+  double get activeTopAvoidanceInset => _mediaQueryTopExtra + _physicalTopShift;
+
+  /// Seamless MediaQuery top inset portion currently active.
+  double get mediaQueryTopExtra => _mediaQueryTopExtra;
+
+  /// Physical padding top shift portion currently active.
+  double get physicalTopShift => _physicalTopShift;
 
   @override
   void initState() {
@@ -471,10 +371,19 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
       setState(() => _isDimmed = false);
     }
     _idleDimTimer = Timer(const Duration(milliseconds: 3600), () {
-      if (mounted && !_isDragging && !_isHovering && !widget.hasError) {
+      if (mounted && !_isHovering && !widget.hasError) {
         setState(() => _isDimmed = true);
       }
     });
+  }
+
+  void recheckAvoidance() {
+    _scheduleObstacleScan();
+  }
+
+  void resetPositionToAuto() {
+    _scheduleObstacleScan(immediate: true);
+    _resetIdleDimTimer();
   }
 
   void _scheduleObstacleScan({bool immediate = false}) {
@@ -486,7 +395,6 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
     }
     _scanDebounce = Timer(const Duration(milliseconds: 45), () {
       if (!mounted) return;
-      // Run immediately when idle so static screens dodge without waiting for user input!
       if (WidgetsBinding.instance.schedulerPhase.name == 'idle') {
         _runObstacleScan();
       } else {
@@ -497,7 +405,7 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
   }
 
   void _runObstacleScan() {
-    if (!mounted || _isDragging) return;
+    if (!mounted) return;
     final stackCtx = _stackKey.currentContext;
     if (stackCtx == null) return;
     final box = stackCtx.findRenderObject();
@@ -511,75 +419,174 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
       viewport: viewport,
     );
 
-    final solved = GbMiniAppCapsuleLayoutSolver.solveBestPosition(
+    final direct = GbMiniAppCapsuleLayoutSolver.solveTopContentInset(
       viewport: viewport,
       safePadding: safePadding,
       obstacles: obstacles,
-      capsuleSize: GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize,
-      reserveMacTrafficLights: _reserveMacTrafficLights,
-      userAnchor: _userAnchor,
-      currentSlotId: _currentSlotId,
     );
 
-    if (_position == null ||
-        (_position! - solved.offset).distance > 1.5 ||
-        _currentSlotId != solved.slotId) {
-      setState(() {
-        _position = solved.offset;
-        _currentSlotId = solved.slotId;
-      });
+    // Stage-1 verification frame: check whether increasing MediaQuery.padding.top cleared
+    // the top-right collision. If not, fall back to physical AnimatedPadding!
+    if (_pendingMediaQueryVerify) {
+      _pendingMediaQueryVerify = false;
+      if (!direct.occluded) {
+        // MediaQuery push succeeded seamlessly with zero top seam!
+        return;
+      }
+      // If MediaQuery didn't move the colliding widget at all, switch to physical top shift;
+      // if it moved it partially, keep MediaQuery and cover only the remaining delta physically.
+      final mqMovedPartially =
+          _mediaQueryTopExtra > 0.5 && direct.topInset < _mediaQueryTopExtra - 2.0;
+      final nextMq = mqMovedPartially ? _mediaQueryTopExtra : 0.0;
+      final nextPhys = direct.topInset;
+      if ((_mediaQueryTopExtra - nextMq).abs() > 0.5 ||
+          (_physicalTopShift - nextPhys).abs() > 0.5) {
+        setState(() {
+          _mediaQueryTopExtra = nextMq;
+          _physicalTopShift = nextPhys;
+        });
+      }
+      return;
     }
-  }
 
-  void resetPositionToAuto() {
-    _userAnchor = null;
-    _currentSlotId = null;
-    _scheduleObstacleScan(immediate: true);
-    _resetIdleDimTimer();
+    // Currently using MediaQuery top inset (Stage 1) with no physical shift:
+    if (_mediaQueryTopExtra > 0.5 && _physicalTopShift <= 0.5) {
+      if (direct.occluded) {
+        // New colliding element appeared that didn't consume MediaQuery.padding.top.
+        final mqMovedPartially = direct.topInset < _mediaQueryTopExtra - 2.0;
+        setState(() {
+          if (!mqMovedPartially) _mediaQueryTopExtra = 0.0;
+          _physicalTopShift = direct.topInset;
+        });
+        return;
+      }
+      // Check unshifted positions (subtracting `_mediaQueryTopExtra`) to see if the new page
+      // still needs top clearance or can relax cleanly back to 0!
+      final unshifted = <GbMiniAppObstacle>[
+        for (final obs in obstacles)
+          GbMiniAppObstacle(
+            rect: obs.rect.shift(Offset(0, -_mediaQueryTopExtra)),
+            weight: obs.weight,
+          ),
+      ];
+      final virtualResult = GbMiniAppCapsuleLayoutSolver.solveTopContentInset(
+        viewport: viewport,
+        safePadding: safePadding,
+        obstacles: unshifted,
+      );
+      final targetMq = virtualResult.occluded ? virtualResult.topInset : 0.0;
+      if ((_mediaQueryTopExtra - targetMq).abs() > 1.5) {
+        setState(() {
+          _mediaQueryTopExtra = targetMq;
+          _pendingMediaQueryVerify = targetMq > 0.5;
+        });
+        if (targetMq > 0.5) {
+          _scheduleObstacleScan(immediate: true);
+        }
+      }
+      return;
+    }
+
+    // Currently using physical AnimatedPadding (Stage 2) — contentKey is INSIDE AnimatedPadding,
+    // so `obstacles` are already strictly unshifted (zero oscillation!).
+    if (_physicalTopShift > 0.5) {
+      final unshifted = _mediaQueryTopExtra > 0.5
+          ? <GbMiniAppObstacle>[
+              for (final obs in obstacles)
+                GbMiniAppObstacle(
+                  rect: obs.rect.shift(Offset(0, -_mediaQueryTopExtra)),
+                  weight: obs.weight,
+                ),
+            ]
+          : obstacles;
+      final solved = GbMiniAppCapsuleLayoutSolver.solveTopContentInset(
+        viewport: viewport,
+        safePadding: safePadding,
+        obstacles: unshifted,
+      );
+      if (!solved.occluded) {
+        setState(() {
+          _mediaQueryTopExtra = 0.0;
+          _physicalTopShift = 0.0;
+        });
+        return;
+      }
+      final desiredTotal = solved.topInset;
+      final desiredPhys = (desiredTotal - _mediaQueryTopExtra).clamp(0.0, desiredTotal).toDouble();
+      if ((_physicalTopShift - desiredPhys).abs() > 1.5) {
+        setState(() {
+          _physicalTopShift = desiredPhys;
+        });
+      }
+      return;
+    }
+
+    // Currently unshifted (`_mediaQueryTopExtra == 0 && _physicalTopShift == 0`):
+    if (direct.occluded && direct.topInset > 0.5) {
+      // Try Stage 1 (seamless MediaQuery top inset) first and verify on the very next frame!
+      setState(() {
+        _mediaQueryTopExtra = direct.topInset;
+        _physicalTopShift = 0.0;
+        _pendingMediaQueryVerify = true;
+      });
+      _scheduleObstacleScan(immediate: true);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final safePad = MediaQuery.paddingOf(context);
+    final mq = MediaQuery.of(context);
+    final safePad = mq.padding;
     final capsuleSize = GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize;
 
     return LayoutBuilder(
       builder: (ctx, constraints) {
         final viewport = Size(
-          constraints.maxWidth.isFinite ? constraints.maxWidth : MediaQuery.sizeOf(ctx).width,
-          constraints.maxHeight.isFinite ? constraints.maxHeight : MediaQuery.sizeOf(ctx).height,
+          constraints.maxWidth.isFinite ? constraints.maxWidth : mq.size.width,
+          constraints.maxHeight.isFinite ? constraints.maxHeight : mq.size.height,
         );
         if ((viewport.width - _lastViewport.width).abs() > 1 ||
-            (viewport.height - _lastViewport.height).abs() > 1) {
+            (viewport.height - _lastViewport.height).abs() > 1 ||
+            (safePad.top - _lastSafePad.top).abs() > 1 ||
+            (safePad.right - _lastSafePad.right).abs() > 1) {
           _lastViewport = viewport;
+          _lastSafePad = safePad;
           _scheduleObstacleScan();
         }
 
-        final fallbackPos = Offset(
-          (viewport.width - safePad.right - capsuleSize.width - 12.0)
-              .clamp(8.0, math.max(8.0, viewport.width - capsuleSize.width - 8.0)),
-          (safePad.top + 8.0).clamp(8.0, math.max(8.0, viewport.height - capsuleSize.height - 8.0)),
-        );
-        final pos = _position ?? fallbackPos;
-        final clampedPos = Offset(
-          pos.dx.clamp(6.0, math.max(6.0, viewport.width - capsuleSize.width - 6.0)),
-          pos.dy.clamp(6.0, math.max(6.0, viewport.height - capsuleSize.height - 6.0)),
+        final capsuleRect = GbMiniAppCapsuleLayoutSolver.resolveTopRightRect(
+          viewport: viewport,
+          safePadding: safePad,
+          capsuleSize: capsuleSize,
         );
 
-        final targetOpacity = (_isDragging || _isHovering || widget.hasError)
+        final targetOpacity = (_isHovering || widget.hasError)
             ? 1.0
-            : (_isScrolling ? 0.42 : (_isDimmed ? 0.62 : 0.94));
+            : (_isScrolling ? 0.55 : (_isDimmed ? 0.72 : 0.94));
+
+        final effectiveMq = _mediaQueryTopExtra > 0.0
+            ? mq.copyWith(
+                padding: mq.padding.copyWith(top: mq.padding.top + _mediaQueryTopExtra),
+                viewPadding: mq.viewPadding.copyWith(
+                  top: mq.viewPadding.top + _mediaQueryTopExtra,
+                ),
+              )
+            : mq;
+        final Widget adaptedContent = MediaQuery(
+          data: effectiveMq,
+          child: KeyedSubtree(
+            key: _contentKey,
+            child: widget.child,
+          ),
+        );
 
         return NotificationListener<ScrollNotification>(
           onNotification: (n) {
             if (n is ScrollStartNotification && !_isScrolling) {
               setState(() => _isScrolling = true);
-            } else if (n is ScrollEndNotification) {
-              if (_isScrolling) {
-                setState(() => _isScrolling = false);
-              }
-              _scheduleObstacleScan();
+            } else if (n is ScrollEndNotification && _isScrolling) {
+              setState(() => _isScrolling = false);
             }
             return false;
           },
@@ -587,20 +594,20 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
             key: _stackKey,
             fit: StackFit.expand,
             children: [
-              // 100% Unobstructed Mini-App Content Canvas
-              KeyedSubtree(
-                key: _contentKey,
-                child: widget.child,
+              // Mini-App Content Canvas with Adaptive Top Avoidance when Top-Right is Occluded
+              AnimatedPadding(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                padding: EdgeInsets.only(top: _physicalTopShift),
+                child: adaptedContent,
               ),
 
-              // Ultra-minimal Auto-Dodging Liquid Glass Capsule
-              AnimatedPositioned(
-                duration: _isDragging ? Duration.zero : const Duration(milliseconds: 280),
-                curve: Curves.easeOutCubic,
-                left: clampedPos.dx,
-                top: clampedPos.dy,
-                width: capsuleSize.width,
-                height: capsuleSize.height,
+              // Fixed Top-Right Liquid Glass Control Capsule
+              Positioned(
+                left: capsuleRect.left,
+                top: capsuleRect.top,
+                width: capsuleRect.width,
+                height: capsuleRect.height,
                 child: MouseRegion(
                   onEnter: (_) {
                     setState(() {
@@ -613,50 +620,10 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
                     setState(() => _isHovering = false);
                     _resetIdleDimTimer();
                   },
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onPanStart: (_) {
-                      HapticFeedback.selectionClick();
-                      _idleDimTimer?.cancel();
-                      setState(() {
-                        _isDragging = true;
-                        _isDimmed = false;
-                      });
-                    },
-                    onPanUpdate: (details) {
-                      setState(() {
-                        final cur = _position ?? clampedPos;
-                        _position = Offset(
-                          (cur.dx + details.delta.dx)
-                              .clamp(6.0, math.max(6.0, viewport.width - capsuleSize.width - 6.0)),
-                          (cur.dy + details.delta.dy)
-                              .clamp(6.0, math.max(6.0, viewport.height - capsuleSize.height - 6.0)),
-                        );
-                      });
-                    },
-                    onPanEnd: (_) {
-                      final cur = _position ?? clampedPos;
-                      final snapped = GbMiniAppCapsuleLayoutSolver.snapToNearestEdge(
-                        rawOffset: cur,
-                        viewport: viewport,
-                        safePadding: safePad,
-                        capsuleSize: capsuleSize,
-                        reserveMacTrafficLights: _reserveMacTrafficLights,
-                      );
-                      setState(() {
-                        _isDragging = false;
-                        _userAnchor = snapped;
-                        _position = snapped;
-                        _currentSlotId = 'user_custom';
-                      });
-                      _scheduleObstacleScan(immediate: true);
-                      _resetIdleDimTimer();
-                    },
-                    child: AnimatedOpacity(
-                      duration: const Duration(milliseconds: 220),
-                      opacity: targetOpacity,
-                      child: _buildCapsulePill(context, t),
-                    ),
+                  child: AnimatedOpacity(
+                    duration: const Duration(milliseconds: 220),
+                    opacity: targetOpacity,
+                    child: _buildCapsulePill(context, t),
                   ),
                 ),
               ),
@@ -677,6 +644,7 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
     final iconColor = t.isDark ? Colors.white.withValues(alpha: 0.92) : const Color(0xFF1A2230);
 
     final pillContent = Container(
+      key: const ValueKey('mini_app_top_right_capsule'),
       decoration: BoxDecoration(
         color: bgColor,
         borderRadius: BorderRadius.circular(999),
@@ -697,7 +665,7 @@ class GbMiniAppFloatingOverlayState extends State<GbMiniAppFloatingOverlay> {
               button: true,
               label: '小程序菜单',
               child: Tooltip(
-                message: '更多操作（拖动可移动位置）',
+                message: '小程序菜单',
                 child: InkWell(
                   borderRadius: const BorderRadius.horizontal(left: Radius.circular(999)),
                   onTap: () {

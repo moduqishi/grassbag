@@ -2386,6 +2386,14 @@ export function registerWorkspaceDomain(router, { ctx, gateway, hub = null, ephe
     if (!agentId) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'sessionId is required to create a terminal when no session exists');
     }
+    const wdState = ephemeralSessions?.ensureWorkDir?.(String(agentId));
+    if (wdState?.expired) {
+      throw new GbridgeError(
+        410,
+        'gbridge/ephemeral_expired',
+        '临时终端所属会话已过期，请重新打开终端',
+      );
+    }
     const termReq = {
       id: body.id || randomUUID(),
       cols: parseIntClamped(body.cols ?? 80, 80, 10, 500),

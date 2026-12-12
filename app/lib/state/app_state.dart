@@ -2763,6 +2763,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   bool _restartingLocalEngine = false;
   bool _connectingLocalAndroid = false;
   bool _hadInitialWelcome = false;
+  String? _lastKnownBootId;
   bool _userNavigatedSinceHostBind = false;
   int? _connectingLocalGen;
   int _localConnectAttemptSeq = 0;
@@ -2836,6 +2837,72 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       sessionId.isNotEmpty &&
       (_ephemeralSessionIds.contains(sessionId) ||
           (state.isTemporaryChat && state.activeSessionId == sessionId));
+
+  static bool _isRecoverableEphemeralSessionError(Object error) {
+    if (error is GbridgeException) {
+      if (error.status == 410 ||
+          error.code == 'gbridge/ephemeral_expired' ||
+          error.code == 'WORKING_DIRECTORY_UNAVAILABLE') {
+        return true;
+      }
+    }
+    final raw = error.toString().toLowerCase();
+    return raw.contains('gbridge/ephemeral_expired') ||
+        raw.contains('working_directory_unavailable') ||
+        (raw.contains('working-directory') && raw.contains('directory does not exist')) ||
+        (raw.contains('grassbag-ephemeral') &&
+            (raw.contains('does not exist') ||
+                raw.contains('unavailable') ||
+                raw.contains('enoent')));
+  }
+
+  static bool _isEphemeralWorkDirFailureMessage(String? msg) {
+    if (msg == null || msg.isEmpty) return false;
+    final lower = msg.toLowerCase();
+    return lower.contains('gbridge/ephemeral_expired') ||
+        lower.contains('working_directory_unavailable') ||
+        (lower.contains('working-directory') &&
+            lower.contains('directory does not exist') &&
+            lower.contains('grassbag-ephemeral'));
+  }
+
+  /// Detaches a dead/expired temporary chat server session from local state while keeping
+  /// `isTemporaryChat: true` so the next send transparently creates a fresh ephemeral session.
+  void _resetExpiredEphemeralSessionLocally(
+    String deadSessionId, {
+    GbridgeClient? clientOverride,
+    bool clearTurns = true,
+  }) {
+    _disarmStreamWatchdog();
+    _ephemeralSessionIds.remove(deadSessionId);
+    _ephemeralClientBySessionId.remove(deadSessionId);
+    _ephemeralBootstrapBySessionId.remove(deadSessionId);
+    final client = clientOverride ?? _liveClient;
+    if (client != null && !deadSessionId.startsWith('pending-session-')) {
+      try {
+        client.stream.unsubscribe('session:$deadSessionId');
+      } catch (_) {}
+    }
+    if (clearTurns) {
+      _turnReducer.replaceAll(const []);
+    }
+    state = state.copyWith(
+      clearActiveSession: state.activeSessionId == deadSessionId,
+      clearParentSession: true,
+      clearTemporaryChatCwd: true,
+      turns: clearTurns ? const [] : state.turns,
+      isStreaming: false,
+      sendStage: SendStage.idle,
+      uploadDoneCount: 0,
+      uploadTotalCount: 0,
+      isStopping: false,
+      streamStalled: false,
+      queuedMessages: const [],
+      todos: const [],
+      subagents: const [],
+      streamTick: state.streamTick + 1,
+    );
+  }
 
   bool _isEphemeralDraftScope(String hostId, String? sessionId) {
     if (isEphemeralSessionId(sessionId)) return true;
@@ -18277,6 +18344,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     List<ComposerAttachment> attached, {
     required int gen,
     bool updateSendStage = true,
+    bool rethrowEphemeralExpired = false,
   }) async {
     const inlineImageMimes = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'};
     final validAttached = attached.where((a) => a.bytes != null && a.bytes!.isNotEmpty).toList(growable: false);
@@ -18355,6 +18423,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
 
     if (failedErr != null || results.any((r) => r == null)) {
+      if (failedErr != null &&
+          rethrowEphemeralExpired &&
+          _isRecoverableEphemeralSessionError(failedErr!)) {
+        throw failedErr!;
+      }
       if (_isStillLive(client, gen: gen)) {
         if (updateSendStage && state.activeSessionId == sessionId) {
           state = state.copyWith(
@@ -18384,6 +18457,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String? quoteSourceLabel,
     String? quoteTurnId,
     bool preserveClearedQueueToDraft = true,
+    bool allowEphemeralRecovery = true,
   }) async {
     final rawTrimmed = text.trim();
     // Normalize leading full-width Chinese slash `／` so `／plan` / `／compact` execute identically to `/plan`.
@@ -18705,7 +18779,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             return true;
           } catch (e) {
             if (!_isStillLive(slashClient, gen: slashGen)) return false;
-            if (state.sendStage != SendStage.idle) {
+            if (state.isTemporaryChat &&
+                sid.isNotEmpty &&
+                state.activeSessionId == sid &&
+                _isRecoverableEphemeralSessionError(e)) {
+              _resetExpiredEphemeralSessionLocally(sid, clientOverride: slashClient);
+            } else if (state.sendStage != SendStage.idle) {
               state = state.copyWith(
                 sendStage: SendStage.idle,
                 uploadDoneCount: 0,
@@ -18760,6 +18839,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
     final sendRunId = ++_sendRunSeq;
     var trackedSessionId = '';
+    var lockReleased = false;
 
     try {
       final liveTurnsBeforeSend = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
@@ -19285,12 +19365,49 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // 2. Prepare DSH V4 multimodal image payloads & upload binary files with real `sessionId`
       List<Map<String, dynamic>> uploadedRefs;
       if (sendClient != null && attached.isNotEmpty) {
-        final prepared = await _prepareAttachmentsForUpload(
-          sendClient,
-          sessionId,
-          attached,
-          gen: sendGen,
-        );
+        List<Map<String, dynamic>>? prepared;
+        try {
+          prepared = await _prepareAttachmentsForUpload(
+            sendClient,
+            sessionId,
+            attached,
+            gen: sendGen,
+            rethrowEphemeralExpired:
+                allowEphemeralRecovery && isEphemeralSend && !isBrandNewSession,
+          );
+        } catch (e) {
+          if (allowEphemeralRecovery &&
+              isEphemeralSend &&
+              !isBrandNewSession &&
+              _isStillLive(sendClient, gen: sendGen) &&
+              state.isTemporaryChat &&
+              state.activeSessionId == sessionId &&
+              _isRecoverableEphemeralSessionError(e)) {
+            _resetExpiredEphemeralSessionLocally(sessionId, clientOverride: sendClient);
+            if (trackedSessionId.isNotEmpty &&
+                _activeSendRunIdBySession[trackedSessionId] == sendRunId) {
+              _activeSendRunIdBySession.remove(trackedSessionId);
+            }
+            _cancelledSendRunIds.remove(sendRunId);
+            _inFlightSendKeys.remove(sendLockKey);
+            lockReleased = true;
+            showToast('临时会话已过期，已自动新建并续发', tone: ToastTone.info);
+            return sendPrompt(
+              text,
+              mode: mode == 'interrupt' ? 'auto' : mode,
+              references: references,
+              includePendingAttachments: false,
+              explicitAttachments: attached,
+              rawSerializedText: rawSerializedText,
+              quoteText: quoteText,
+              quoteSourceLabel: quoteSourceLabel,
+              quoteTurnId: quoteTurnId,
+              preserveClearedQueueToDraft: preserveClearedQueueToDraft,
+              allowEphemeralRecovery: false,
+            );
+          }
+          rethrow;
+        }
         if (!_isStillLive(sendClient, gen: sendGen)) return false;
         if (_cancelledSendRunIds.contains(sendRunId)) {
           return state.activeSessionId == sessionId &&
@@ -19421,14 +19538,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               }
             }
           }
-          _recordOutboxEntry(
-            id: turnId,
-            hostId: state.activeHostId,
-            sessionId: sessionId,
-            text: trimmed,
-            mode: mode,
-            status: 'sending',
-          );
+          if (!isEphemeralSend) {
+            _recordOutboxEntry(
+              id: turnId,
+              hostId: state.activeHostId,
+              sessionId: sessionId,
+              text: trimmed,
+              mode: mode,
+              status: 'sending',
+            );
+          }
           final sendResp = await sendClient.sendMessage(
             sessionId,
             text: trimmed,
@@ -19458,6 +19577,36 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
           return true;
         } catch (e) {
+          if (allowEphemeralRecovery &&
+              isEphemeralSend &&
+              !isBrandNewSession &&
+              _isStillLive(sendClient, gen: sendGen) &&
+              state.isTemporaryChat &&
+              state.activeSessionId == sessionId &&
+              _isRecoverableEphemeralSessionError(e)) {
+            _resetExpiredEphemeralSessionLocally(sessionId, clientOverride: sendClient);
+            if (trackedSessionId.isNotEmpty &&
+                _activeSendRunIdBySession[trackedSessionId] == sendRunId) {
+              _activeSendRunIdBySession.remove(trackedSessionId);
+            }
+            _cancelledSendRunIds.remove(sendRunId);
+            _inFlightSendKeys.remove(sendLockKey);
+            lockReleased = true;
+            showToast('临时会话已过期，已自动新建并续发', tone: ToastTone.info);
+            return sendPrompt(
+              text,
+              mode: mode == 'interrupt' ? 'auto' : mode,
+              references: references,
+              includePendingAttachments: false,
+              explicitAttachments: attached.isNotEmpty ? attached : null,
+              rawSerializedText: rawSerializedText,
+              quoteText: quoteText,
+              quoteSourceLabel: quoteSourceLabel,
+              quoteTurnId: quoteTurnId,
+              preserveClearedQueueToDraft: preserveClearedQueueToDraft,
+              allowEphemeralRecovery: false,
+            );
+          }
           final errDetail = formatReadableError(e);
           if (!isEphemeralSend && trimmed.isNotEmpty) {
             _recordOutboxEntry(
@@ -19536,14 +19685,16 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           return false;
         }
         try {
-          _recordOutboxEntry(
-            id: turnId,
-            hostId: state.activeHostId,
-            sessionId: sessionId,
-            text: trimmed,
-            mode: mode,
-            status: 'sending',
-          );
+          if (!isEphemeralSend) {
+            _recordOutboxEntry(
+              id: turnId,
+              hostId: state.activeHostId,
+              sessionId: sessionId,
+              text: trimmed,
+              mode: mode,
+              status: 'sending',
+            );
+          }
           await sendBootstrap.bootstrap.sendVanillaPrompt(sessionId, trimmed);
           _clearOutboxEntry(turnId);
           if (mounted &&
@@ -19554,6 +19705,38 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           }
           return true;
         } catch (e) {
+          if (allowEphemeralRecovery &&
+              isEphemeralSend &&
+              !isBrandNewSession &&
+              mounted &&
+              sendGen == _hostConnectGen &&
+              identical(_bootstrapClient, sendBootstrap) &&
+              state.isTemporaryChat &&
+              state.activeSessionId == sessionId &&
+              _isRecoverableEphemeralSessionError(e)) {
+            _resetExpiredEphemeralSessionLocally(sessionId);
+            if (trackedSessionId.isNotEmpty &&
+                _activeSendRunIdBySession[trackedSessionId] == sendRunId) {
+              _activeSendRunIdBySession.remove(trackedSessionId);
+            }
+            _cancelledSendRunIds.remove(sendRunId);
+            _inFlightSendKeys.remove(sendLockKey);
+            lockReleased = true;
+            showToast('临时会话已过期，已自动新建并续发', tone: ToastTone.info);
+            return sendPrompt(
+              text,
+              mode: mode == 'interrupt' ? 'auto' : mode,
+              references: references,
+              includePendingAttachments: false,
+              explicitAttachments: attached.isNotEmpty ? attached : null,
+              rawSerializedText: rawSerializedText,
+              quoteText: quoteText,
+              quoteSourceLabel: quoteSourceLabel,
+              quoteTurnId: quoteTurnId,
+              preserveClearedQueueToDraft: preserveClearedQueueToDraft,
+              allowEphemeralRecovery: false,
+            );
+          }
           if (!isEphemeralSend && trimmed.isNotEmpty) {
             _recordOutboxEntry(
               id: turnId,
@@ -19644,12 +19827,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('尚未连接 DSH 主机，已保留草稿并等待重连', tone: ToastTone.warn);
       return false;
     } finally {
-      if (trackedSessionId.isNotEmpty &&
-          _activeSendRunIdBySession[trackedSessionId] == sendRunId) {
-        _activeSendRunIdBySession.remove(trackedSessionId);
+      if (!lockReleased) {
+        if (trackedSessionId.isNotEmpty &&
+            _activeSendRunIdBySession[trackedSessionId] == sendRunId) {
+          _activeSendRunIdBySession.remove(trackedSessionId);
+        }
+        _cancelledSendRunIds.remove(sendRunId);
+        _inFlightSendKeys.remove(sendLockKey);
       }
-      _cancelledSendRunIds.remove(sendRunId);
-      _inFlightSendKeys.remove(sendLockKey);
     }
   }
 
@@ -21279,6 +21464,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _jobOutputClient = null;
     _activeSignInAttemptId = null;
     _hadInitialWelcome = false;
+    _lastKnownBootId = null;
     _inFlightSendKeys.clear();
     if (_activeSendRunIdBySession.isNotEmpty) {
       _cancelledSendRunIds.addAll(_activeSendRunIdBySession.values);
@@ -23094,6 +23280,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         client.stream.phase == ConnectionPhase.connected ||
         syncedWelcome != null;
     _hadInitialWelcome = syncedWelcome != null;
+    _lastKnownBootId =
+        (syncedWelcome != null && syncedWelcome.bootId.trim().isNotEmpty)
+            ? syncedWelcome.bootId.trim()
+            : null;
     if (syncedWelcome != null) {
       _interactionMutationSeq++;
       _pendingInteractionsById
@@ -23306,6 +23496,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!mounted || !identical(_liveClient, client)) return;
       final isReconnect = _hadInitialWelcome;
       _hadInitialWelcome = true;
+      final nextBootId = welcome.bootId.trim();
+      final bootChanged = nextBootId.isNotEmpty &&
+          _lastKnownBootId != null &&
+          _lastKnownBootId!.isNotEmpty &&
+          _lastKnownBootId != nextBootId;
+      if (nextBootId.isNotEmpty) {
+        _lastKnownBootId = nextBootId;
+      }
+      if (bootChanged &&
+          state.isTemporaryChat &&
+          state.activeSessionId != null &&
+          !state.activeSessionId!.startsWith('pending-session-')) {
+        // Host restarted (new `bootId`): `sweepOrphanedOnBoot()` already shredded old
+        // `/tmp/grassbag-ephemeral/ephem-*` workspaces, so detach the dead ephemeral ID now
+        // while preserving Temporary Chat mode and any unsent composer draft!
+        _resetExpiredEphemeralSessionLocally(
+          state.activeSessionId!,
+          clientOverride: client,
+        );
+      }
       _interactionMutationSeq++;
       _pendingInteractionsById
         ..clear()
@@ -25302,9 +25512,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       streamTick: (reduced && streaming) ? state.streamTick + 1 : state.streamTick,
     );
     if (endedStreaming && sid != null && _liveClient != null) {
+      // If an older remote DSH failed asynchronously with `WORKING_DIRECTORY_UNAVAILABLE` for an
+      // ephemeral scratch dir, immediately detach the poisoned ephemeral session ID (keeping
+      // `isTemporaryChat: true` & visible error) so Retry / next message spawns a fresh session!
+      final completedTurn = updated.isNotEmpty ? updated.last : null;
+      if (state.isTemporaryChat &&
+          completedTurn != null &&
+          completedTurn.status == 'error' &&
+          _isEphemeralWorkDirFailureMessage(completedTurn.errorMessage)) {
+        _resetExpiredEphemeralSessionLocally(
+          sid,
+          clientOverride: _liveClient,
+          clearTurns: false,
+        );
+        showToast('临时会话目录已失效，已自动重置，直接重发即可开启新会话', tone: ToastTone.warn);
+        return;
+      }
       // Sync updated auto-generated session title & real context usage WITHOUT forcing a scroll jump;
       // only fetch workspace file tree/diffs/jobs/commands/goals when the turn actually executed tools!
-      final completedTurn = updated.isNotEmpty ? updated.last : null;
       final ranAnyTool = completedTurn != null &&
           completedTurn.steps.any((s) => s is ToolStep);
       unawaited(

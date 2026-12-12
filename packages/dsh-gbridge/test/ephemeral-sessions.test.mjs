@@ -1432,3 +1432,395 @@ test('crash-recovery sweepOrphanedOnBoot harvests transcript attachment digests 
   assert.equal(existsSync(orphanSessDir), false, 'orphaned transcript dir must be swept on boot');
   assert.equal(existsSync(orphanAtt.objFile), false, 'orphaned transcript attachment blob must be harvested & shredded on boot');
 });
+
+test('working-directory/access guard & HTTP ensureWorkDir self-heal missing active ephemeral dirs, while purged sessions return 410 and never resurrect', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gbridge-ephem-wd-heal-'));
+  const dshHome = join(root, 'dsh');
+  const ephemRoot = join(root, 'grassbag-ephemeral');
+  mkdirSync(dshHome, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const wdListeners = [];
+  let promptCalls = 0;
+  let commandCalls = 0;
+  let scratchCwd = '';
+
+  const ctx = {
+    get: (name) => (name === 'connection' ? { admit: () => ({ peer: { id: 'peer' } }) } : undefined),
+    on: (event, fn) => {
+      if (event === 'working-directory/access') {
+        wdListeners.push(fn);
+        return () => {
+          const idx = wdListeners.indexOf(fn);
+          if (idx >= 0) wdListeners.splice(idx, 1);
+        };
+      }
+      return () => {};
+    },
+    workingDirectory: {
+      get: (session) => session?.header?.cwd ?? '',
+    },
+  };
+
+  const runWorkingDirectoryWaterfall = async (agent) => {
+    const dispatch = async (idx) => {
+      if (idx < wdListeners.length) {
+        return wdListeners[idx]({ agent, path: null, signal: new AbortController().signal }, () => dispatch(idx + 1));
+      }
+      const dir = agent.session.header.cwd;
+      if (!existsSync(dir)) {
+        throw new Error(`working-directory: directory does not exist: ${JSON.stringify(dir)}`);
+      }
+      return dir;
+    };
+    return dispatch(0);
+  };
+
+  const gateway = {
+    ready: true,
+    peerReady: true,
+    has: (ep) => ['session/create', 'session/prompt', 'commands/execute', 'session/delete', 'session/list'].includes(ep),
+    listEndpoints: () => ['session/create', 'session/prompt', 'commands/execute', 'session/delete', 'session/list'],
+    countEndpoints: () => 5,
+    resolvePeer: () => ({ id: 'peer' }),
+    openRemoteEvents: () => null,
+    call: async (ep, args) => {
+      if (ep === 'session/create') {
+        scratchCwd = args.cwd;
+        return { sessionId: 'ephem-heal-1', cwd: args.cwd };
+      }
+      if (ep === 'session/prompt') {
+        promptCalls += 1;
+        assert.equal(existsSync(scratchCwd), true, 'scratch workDir must exist before session/prompt executes');
+        return { accepted: true };
+      }
+      if (ep === 'commands/execute') {
+        commandCalls += 1;
+        return { result: { kind: 'ok', text: 'ok' } };
+      }
+      if (ep === 'session/list') return [];
+      return { ok: true };
+    },
+  };
+
+  const core = createGbridgeCore(ctx, {
+    gateway,
+    dshHome,
+    ephemeralRootDir: ephemRoot,
+    ephemeralOrphanTtlMs: 60_000,
+  });
+  t.after(() => core.dispose());
+
+  // 1. Create active ephemeral session
+  const createRes = createHttpRes();
+  await core.handleHttp(createHttpReq('POST', '/gbridge/v1/sessions', { body: { ephemeral: true } }), createRes);
+  assert.equal(createRes.statusCode, 201);
+  const sid = createRes.json.session.sessionId;
+  assert.equal(sid, 'ephem-heal-1');
+  assert.equal(existsSync(scratchCwd), true);
+
+  // 2. Simulate external `/tmp` wipe deleting the entire scratch root & dir while session is still active!
+  rmSync(ephemRoot, { recursive: true, force: true });
+  assert.equal(existsSync(scratchCwd), false);
+
+  // 3. DSH `working-directory/access` waterfall must synchronously recreate scratchCwd BEFORE stat!
+  const ensuredPath = await runWorkingDirectoryWaterfall({
+    session: { id: sid, header: { cwd: scratchCwd } },
+  });
+  assert.equal(ensuredPath, scratchCwd);
+  assert.equal(existsSync(scratchCwd), true, 'working-directory/access hook must recreate missing active scratch dir');
+
+  // 4. Delete scratch dir externally again -> HTTP POST /messages must also self-heal before calling session/prompt!
+  rmSync(scratchCwd, { recursive: true, force: true });
+  assert.equal(existsSync(scratchCwd), false);
+  const msgRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', `/gbridge/v1/sessions/${sid}/messages`, { body: { text: 'hello after /tmp wipe' } }),
+    msgRes,
+  );
+  assert.equal(msgRes.statusCode, 200);
+  assert.equal(promptCalls, 1);
+  assert.equal(existsSync(scratchCwd), true);
+
+  // 5. Explicitly close ephemeral session -> shreds scratch dir and rejects subsequent prompts/commands with 410!
+  const delRes = createHttpRes();
+  await core.handleHttp(createHttpReq('DELETE', `/gbridge/v1/sessions/${sid}?ephemeral=true`), delRes);
+  assert.equal(delRes.statusCode, 200);
+  assert.equal(existsSync(scratchCwd), false);
+
+  const expiredMsgRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', `/gbridge/v1/sessions/${sid}/messages`, { body: { text: 'late message' } }),
+    expiredMsgRes,
+  );
+  assert.equal(expiredMsgRes.statusCode, 410);
+  assert.equal(expiredMsgRes.json?.error?.code, 'gbridge/ephemeral_expired');
+  assert.equal(promptCalls, 1, 'purged ephemeral session must NOT reach session/prompt');
+  assert.equal(existsSync(scratchCwd), false, 'purged ephemeral session must NEVER recreate scratch dir');
+
+  const expiredCmdRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', `/gbridge/v1/sessions/${sid}/commands`, { body: { line: '/status' } }),
+    expiredCmdRes,
+  );
+  assert.equal(expiredCmdRes.statusCode, 410);
+  assert.equal(expiredCmdRes.json?.error?.code, 'gbridge/ephemeral_expired');
+  assert.equal(commandCalls, 0);
+
+  // Even direct working-directory/access on an explicitly purged session must NEVER resurrect its scratch dir!
+  await assert.rejects(
+    () => runWorkingDirectoryWaterfall({ session: { id: sid, header: { cwd: scratchCwd } } }),
+    /working-directory: directory does not exist/,
+  );
+  assert.equal(existsSync(scratchCwd), false);
+});
+
+test('delayed purgeSession on old forked ephemeral session NEVER destroys surviving forked workDir, and terminal:<sid>:<termId> keeps ephemeral session alive', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gbridge-ephem-fork-term-'));
+  const dshHome = join(root, 'dsh');
+  const ephemRoot = join(root, 'grassbag-ephemeral');
+  mkdirSync(dshHome, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  let createdCwd = '';
+  let createSeq = 0;
+  const gateway = {
+    ready: true,
+    peerReady: true,
+    has: (ep) => ['session/create', 'session/fork', 'session/list', 'session/delete', 'terminal/attach'].includes(ep),
+    listEndpoints: () => ['session/create', 'session/fork', 'session/list', 'session/delete', 'terminal/attach'],
+    countEndpoints: () => 5,
+    resolvePeer: () => ({ id: 'peer' }),
+    openRemoteEvents: () => null,
+    openStream: async () => (async function* () {})(),
+    call: async (ep, args) => {
+      if (ep === 'session/create') {
+        createSeq += 1;
+        createdCwd = args.cwd;
+        return { sessionId: `ephem-s-${createSeq}`, cwd: args.cwd };
+      }
+      if (ep === 'session/fork') {
+        return { sessionId: 'ephem-s-1-forked', cwd: createdCwd };
+      }
+      if (ep === 'session/list') {
+        return [
+          { sessionId: 'ephem-s-1', cwd: createdCwd },
+          { sessionId: 'ephem-s-1-forked', cwd: createdCwd },
+        ];
+      }
+      return { ok: true };
+    },
+  };
+
+  const core = createGbridgeCore(
+    { get: (name) => (name === 'connection' ? { admit: () => ({ peer: { id: 'peer' } }) } : undefined) },
+    {
+      gateway,
+      dshHome,
+      ephemeralRootDir: ephemRoot,
+      ephemeralOrphanTtlMs: 45,
+    },
+  );
+  t.after(() => core.dispose());
+
+  // 1. Create ephemeral session, attach terminal:<sid>:<termId> ONLY (no session:<sid> sub) -> must NOT purge!
+  const createRes = createHttpRes();
+  await core.handleHttp(createHttpReq('POST', '/gbridge/v1/sessions', { body: { ephemeral: true } }), createRes);
+  assert.equal(createRes.statusCode, 201);
+  const oldSid = createRes.json.session.sessionId;
+  const sharedWorkDir = createRes.json.session.cwd;
+
+  const fakeWs = {
+    closed: false,
+    socket: { writableLength: 0 },
+    on() {},
+    ping() {},
+    close() { this.closed = true; },
+    terminate() { this.closed = true; },
+    sendJson() {},
+    sendText() {},
+  };
+  core.hub.attachClient(fakeWs);
+  const clientRec = [...core.hub.clients.values()][0];
+  core.hub._onClientMessage(clientRec, {
+    op: 'hello',
+    v: 1,
+    clientId: 'term-ws-1',
+    coalesceMs: 0,
+    channels: [`terminal:${oldSid}:term-1`],
+  });
+
+  await new Promise((r) => setTimeout(r, 95));
+  assert.equal(existsSync(sharedWorkDir), true, 'terminal:<sid>:<termId> subscriber must keep ephemeral workDir alive');
+
+  // 2. Fork ephemeral session in-place -> oldSid replaced by ephem-s-1-forked sharing `sharedWorkDir`
+  const forkRes = createHttpRes();
+  await core.handleHttp(
+    createHttpReq('POST', `/gbridge/v1/sessions/${oldSid}/fork`, { body: { replaceEphemeral: true } }),
+    forkRes,
+  );
+  assert.equal(forkRes.statusCode, 200);
+  const newSid = forkRes.json.result.sessionId;
+  assert.equal(newSid, 'ephem-s-1-forked');
+  core.hub._onClientMessage(clientRec, {
+    op: 'subscribe',
+    channels: [`session:${newSid}`],
+  });
+
+  // 3. Delayed purge of oldSid (e.g. client race) MUST NOT delete `sharedWorkDir` or touch `newSid`!
+  await core.ephemeralSessions.purgeSession(oldSid);
+  assert.equal(existsSync(sharedWorkDir), true, 'purging old forked session must NOT delete surviving forked session workDir');
+  assert.equal(core.ephemeralSessions.records.has(newSid), true, 'surviving forked session must remain registered');
+
+  // 4. Unsubscribing `session:<newSid>` triggers clean orphan auto-purge after TTL!
+  core.hub._onClientMessage(clientRec, {
+    op: 'unsubscribe',
+    channels: [`session:${newSid}`, `terminal:${oldSid}:term-1`],
+  });
+  await new Promise((r) => setTimeout(r, 95));
+  assert.equal(existsSync(sharedWorkDir), false, 'ephemeral workDir must still auto-purge once all subscribers leave');
+});
+
+test('AI deleting its own ephemeral sandbox root mid-turn (rm -rf, file collision, strict Cordis proxy, header.id) is prevented by systemPrompt context and healed by working-directory/access', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'gbridge-ephem-ai-rm-'));
+  const dshHome = join(root, 'dsh');
+  const ephemRoot = join(root, 'grassbag-ephemeral');
+  mkdirSync(dshHome, { recursive: true });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const wdHooks = [];
+  const promptContexts = [];
+  let scratchCwd = '';
+
+  const workingDirectorySvc = {
+    get: (session) => session?.header?.cwd ?? '',
+  };
+  const systemPromptSvc = {
+    getContextOrder: () => 40,
+    context: (entry) => {
+      promptContexts.push(entry);
+      return () => {
+        const idx = promptContexts.indexOf(entry);
+        if (idx >= 0) promptContexts.splice(idx, 1);
+      };
+    },
+  };
+
+  // Strict Cordis Context Proxy that throws if bare `ctx.workingDirectory` is read without inject!
+  const rawCtx = {
+    get: (name) => {
+      if (name === 'connection') return { admit: () => ({ peer: { id: 'peer' } }) };
+      if (name === 'workingDirectory') return workingDirectorySvc;
+      if (name === 'systemPrompt') return systemPromptSvc;
+      return undefined;
+    },
+    on: (event, fn, opts) => {
+      if (event === 'working-directory/access') {
+        wdHooks.push({ fn, opts });
+        return () => {
+          const idx = wdHooks.findIndex((h) => h.fn === fn);
+          if (idx >= 0) wdHooks.splice(idx, 1);
+        };
+      }
+      return () => {};
+    },
+    inject: (deps, cb) => {
+      if (Array.isArray(deps) && deps.includes('workingDirectory')) {
+        cb({ workingDirectory: workingDirectorySvc, get: rawCtx.get });
+      }
+      if (Array.isArray(deps) && deps.includes('systemPrompt')) {
+        cb({ systemPrompt: systemPromptSvc, get: rawCtx.get });
+      }
+      return () => {};
+    },
+  };
+  const strictProxyCtx = new Proxy(rawCtx, {
+    get(target, prop, receiver) {
+      if (prop === 'workingDirectory' || prop === 'systemPrompt') {
+        throw new Error(`cannot get property ${String(prop)} without inject`);
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  const gateway = {
+    ready: true,
+    peerReady: true,
+    has: (ep) => ['session/create', 'session/delete', 'session/list'].includes(ep),
+    listEndpoints: () => ['session/create', 'session/delete', 'session/list'],
+    countEndpoints: () => 3,
+    resolvePeer: () => ({ id: 'peer' }),
+    openRemoteEvents: () => null,
+    call: async (ep, args) => {
+      if (ep === 'session/create') {
+        scratchCwd = args.cwd;
+        return { sessionId: 'ephem-ai-rm-1', cwd: args.cwd };
+      }
+      if (ep === 'session/list') return [];
+      return { ok: true };
+    },
+  };
+
+  const core = createGbridgeCore(strictProxyCtx, {
+    gateway,
+    dshHome,
+    ephemeralRootDir: ephemRoot,
+    ephemeralOrphanTtlMs: 60_000,
+  });
+  t.after(() => core.dispose());
+
+  // Listener must be registered with `{ prepend: true, global: true }`!
+  assert.equal(wdHooks.length, 1);
+  assert.equal(wdHooks[0].opts?.prepend, true);
+  assert.equal(wdHooks[0].opts?.global, true);
+
+  // Create ephemeral session
+  const createRes = createHttpRes();
+  await core.handleHttp(createHttpReq('POST', '/gbridge/v1/sessions', { body: { ephemeral: true } }), createRes);
+  assert.equal(createRes.statusCode, 201);
+  assert.equal(existsSync(scratchCwd), true);
+
+  // 1. systemPrompt.context injects sandbox-root deletion guard ONLY for ephemeral session, '' for normal!
+  const guardCtx = promptContexts.find((c) => c.name === 'grassbag:ephemeral-sandbox-guard');
+  assert.ok(guardCtx, 'ephemeral sandbox guard systemPrompt context must be registered');
+  const ephemPromptText = guardCtx.text({
+    agent: { session: { header: { id: 'ephem-ai-rm-1', cwd: scratchCwd } } },
+  });
+  assert.ok(ephemPromptText.includes(scratchCwd) && ephemPromptText.includes('NEVER remove'));
+  const normalPromptText = guardCtx.text({
+    agent: { session: { header: { id: 'normal-sess-1', cwd: '/Users/test/project' } } },
+  });
+  assert.equal(normalPromptText, '', 'normal sessions must receive zero extra prompt tokens');
+
+  // 2. Simulate AI creating a file, then running `rm -rf <scratchCwd>` (and even deleting `.registry`)!
+  writeFileSync(join(scratchCwd, 'created-by-ai.txt'), 'hello');
+  rmSync(ephemRoot, { recursive: true, force: true });
+  assert.equal(existsSync(scratchCwd), false);
+
+  // Immediately run DSH's `working-directory/access` waterfall with ONLY `agent.session.header.id`!
+  await wdHooks[0].fn(
+    { agent: { session: { header: { id: 'ephem-ai-rm-1', cwd: scratchCwd } } }, path: null },
+    async () => {
+      assert.equal(existsSync(scratchCwd), true, 'scratchCwd must be recreated before stat');
+      return scratchCwd;
+    },
+  );
+
+  // 3. Also heal if `<scratchCwd>` was replaced by a regular file collision!
+  rmSync(scratchCwd, { recursive: true, force: true });
+  writeFileSync(scratchCwd, 'not-a-directory');
+  await wdHooks[0].fn(
+    { agent: { session: { header: { id: 'ephem-ai-rm-1', cwd: scratchCwd } } }, path: null },
+    async () => {
+      const { statSync: fsStatSync } = await import('node:fs');
+      assert.equal(fsStatSync(scratchCwd).isDirectory(), true, 'file collision must be replaced with 0o700 directory');
+      return scratchCwd;
+    },
+  );
+
+  // 4. Explicit close STILL shreds everything cleanly!
+  const delRes = createHttpRes();
+  await core.handleHttp(createHttpReq('DELETE', '/gbridge/v1/sessions/ephem-ai-rm-1?ephemeral=true'), delRes);
+  assert.equal(delRes.statusCode, 200);
+  assert.equal(existsSync(scratchCwd), false);
+});

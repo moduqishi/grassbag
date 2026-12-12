@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -1021,21 +1022,6 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                   },
                 ),
                 GrassBagListTile(
-                  leading: Icon(CupertinoIcons.sparkles, size: 18, color: t.text2),
-                  title: Text(
-                    '复位浮窗自动避让位置',
-                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: t.text),
-                  ),
-                  subtitle: Text(
-                    '恢复由系统实时扫描并自动避开小程序按钮与导航栏',
-                    style: TextStyle(fontSize: 11.5, color: t.text3),
-                  ),
-                  onTap: () {
-                    Navigator.of(sheetCtx).pop();
-                    _overlayKey.currentState?.resetPositionToAuto();
-                  },
-                ),
-                GrassBagListTile(
                   leading: Icon(CupertinoIcons.xmark_circle_fill, size: 18, color: t.err),
                   title: Text(
                     '退出小程序',
@@ -1299,16 +1285,21 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
           } else if (ScriptingVNodeRenderer.prefersFullBleedViewport(vnode)) {
             canvasChild = buildTree(stageCtx);
           } else {
-            canvasChild = SingleChildScrollView(
-              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-              physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-              padding: EdgeInsets.fromLTRB(16, topPad + 20, 16, 40 + botPad),
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: isWide ? 760.0 : double.infinity),
-                  child: buildTree(stageCtx),
-                ),
-              ),
+            canvasChild = Builder(
+              builder: (innerCtx) {
+                final innerTopPad = math.max(topPad, MediaQuery.paddingOf(innerCtx).top);
+                return SingleChildScrollView(
+                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                  physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
+                  padding: EdgeInsets.fromLTRB(16, innerTopPad + 20, 16, 40 + botPad),
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: isWide ? 760.0 : double.infinity),
+                      child: buildTree(innerCtx),
+                    ),
+                  ),
+                );
+              },
             );
           }
 
@@ -1519,66 +1510,71 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                     ),
                     onBackOrClose: handleBack,
                     onForceClose: () => Navigator.of(ctx).maybePop(),
-                    child: SingleChildScrollView(
-                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                      physics: const BouncingScrollPhysics(
-                        parent: AlwaysScrollableScrollPhysics(),
-                      ),
-                      padding: EdgeInsets.fromLTRB(
-                        16,
-                        topPad + 20,
-                        16,
-                        44 + botPad,
-                      ),
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxWidth: isWide ? 760.0 : double.infinity,
+                    child: Builder(
+                      builder: (innerCtx) {
+                        final innerTopPad = math.max(topPad, MediaQuery.paddingOf(innerCtx).top);
+                        return SingleChildScrollView(
+                          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                          physics: const BouncingScrollPhysics(
+                            parent: AlwaysScrollableScrollPhysics(),
                           ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (pageTitle.trim().isNotEmpty)
-                                GbMiniAppAvoidanceRegion(
-                                  weight: 3.0,
-                                  label: 'json_page_title',
-                                  child: Padding(
-                                    padding: const EdgeInsets.only(bottom: 12, right: 86),
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text(
-                                          pageTitle,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 22,
-                                            fontWeight: FontWeight.w800,
-                                            letterSpacing: -0.4,
-                                            color: t.text,
-                                          ),
-                                        ),
-                                        if (pageSubtitle.isNotEmpty)
-                                          Padding(
-                                            padding: const EdgeInsets.only(top: 2),
-                                            child: Text(
-                                              pageSubtitle,
+                          padding: EdgeInsets.fromLTRB(
+                            16,
+                            innerTopPad + 20,
+                            16,
+                            44 + botPad,
+                          ),
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxWidth: isWide ? 760.0 : double.infinity,
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (pageTitle.trim().isNotEmpty)
+                                    GbMiniAppAvoidanceRegion(
+                                      weight: 3.0,
+                                      label: 'json_page_title',
+                                      child: Padding(
+                                        padding: const EdgeInsets.only(bottom: 12, right: 86),
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Text(
+                                              pageTitle,
                                               maxLines: 1,
                                               overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(fontSize: 12.5, color: t.text3),
+                                              style: TextStyle(
+                                                fontSize: 22,
+                                                fontWeight: FontWeight.w800,
+                                                letterSpacing: -0.4,
+                                                color: t.text,
+                                              ),
                                             ),
-                                          ),
-                                      ],
+                                            if (pageSubtitle.isNotEmpty)
+                                              Padding(
+                                                padding: const EdgeInsets.only(top: 2),
+                                                child: Text(
+                                                  pageSubtitle,
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: TextStyle(fontSize: 12.5, color: t.text3),
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                      ),
                                     ),
-                                  ),
-                                ),
-                              renderedBody,
-                            ],
+                                  renderedBody,
+                                ],
+                              ),
+                            ),
                           ),
-                        ),
-                      ),
+                        );
+                      },
                     ),
                   ),
                   const GrassBagToastOverlay(bottomOffset: 28),

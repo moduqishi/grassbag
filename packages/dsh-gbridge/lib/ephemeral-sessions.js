@@ -1,5 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -99,7 +102,7 @@ function decodeZstdSyncOnDemand(buffer) {
   return parts.length > 0 ? Buffer.concat(parts).toString('utf8') : '';
 }
 
-const DEFAULT_ORPHAN_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_ORPHAN_TTL_MS = 30 * 60 * 1000;
 const MAX_PURGED_IDS = 512;
 const MAX_DELETED_PERSISTENT_IDS = 4096;
 const HEX_64_RE = /^[a-f0-9]{64}$/i;
@@ -498,6 +501,7 @@ export class EphemeralSessionManager {
     this.inFlightPersistentPurges = new Map(); // sessionId -> Promise<PersistentPurgeSummary>
     this.cleanupHooks = []; // Array<(targetSids: Set<string>, opts: object) => Promise<void>>
     this._runtimeDeps = null;
+    this._guardDisposers = [];
     this._disposed = false;
 
     this._deletedStateFile = join(this.fallbackEphemeralRootDir, 'deleted-sessions.json');
@@ -513,6 +517,149 @@ export class EphemeralSessionManager {
   attachRuntimeDeps(deps) {
     this._runtimeDeps = deps ?? null;
     this._reconcileDeferredUnarchivesAsync();
+  }
+
+  _clearGuardDisposers() {
+    while (this._guardDisposers.length > 0) {
+      const fn = this._guardDisposers.pop();
+      if (typeof fn === 'function') {
+        try {
+          fn();
+        } catch (err) {
+          ignoreCleanupError(err);
+        }
+      }
+    }
+  }
+
+  /**
+   * Registers:
+   * 1. A global, prepended Cordis `working-directory/access` waterfall guard so that if an
+   *    active ephemeral session's `/tmp/grassbag-ephemeral/ephem-*` scratch directory is
+   *    deleted mid-turn (e.g. AI runs `rm -rf <cwd>` when asked to delete files it created,
+   *    or OS `/tmp` cleanup wipes it), it is recreated synchronously (`0o700`) right before
+   *    DSH's `WorkingDirectoryService.ensure()` runs `ctx.fs.stat(target)` — eliminating
+   *    `WORKING_DIRECTORY_UNAVAILABLE` errors while never resurrecting explicitly purged sessions.
+   * 2. A zero-overhead `systemPrompt.context` rule active ONLY for Temporary Chat sessions
+   *    instructing the AI to delete files *inside* the sandbox root rather than removing the
+   *    sandbox root directory itself.
+   */
+  attachWorkingDirectoryGuard(ctx) {
+    if (this._disposed || !ctx) return null;
+    this._clearGuardDisposers();
+
+    let injectedWorkingDir = null;
+    const readSessionId = (agent) =>
+      String(agent?.session?.id ?? agent?.session?.header?.id ?? agent?.id ?? '');
+    const readCurrentCwd = (agent) => {
+      try {
+        const wdSvc = injectedWorkingDir ?? (typeof ctx.get === 'function' ? ctx.get('workingDirectory') : null);
+        if (wdSvc && typeof wdSvc.get === 'function' && agent?.session) {
+          return String(wdSvc.get(agent.session) ?? '');
+        }
+      } catch {
+        // Strict Cordis Context Proxy without inject: fall back safely to header.cwd / path.
+      }
+      return '';
+    };
+
+    if (typeof ctx.on === 'function') {
+      const disposeWd = ctx.on(
+        'working-directory/access',
+        ({ agent, path } = {}, next) => {
+          if (!this._disposed) {
+            try {
+              const sid = readSessionId(agent);
+              const headerCwd = String(agent?.session?.header?.cwd ?? '');
+              const currentCwd = readCurrentCwd(agent);
+              const pathHint = typeof path === 'string' ? path : '';
+              const cwdHint = headerCwd || currentCwd || pathHint;
+              if (sid || cwdHint) {
+                this.ensureWorkDir(sid, { cwdHint, adoptLiveIfContained: true });
+              }
+            } catch (err) {
+              logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: 'working-directory/access guard error' });
+            }
+          }
+          return typeof next === 'function' ? next() : undefined;
+        },
+        { prepend: true, global: true },
+      );
+      if (typeof disposeWd === 'function') {
+        this._guardDisposers.push(disposeWd);
+      }
+    }
+
+    if (typeof ctx.inject === 'function') {
+      try {
+        const offWdInject = ctx.inject(['workingDirectory'], (wdCtx) => {
+          if (this._disposed) return;
+          const svc = wdCtx?.workingDirectory ?? wdCtx?.get?.('workingDirectory') ?? null;
+          injectedWorkingDir = svc;
+          if (typeof wdCtx?.effect === 'function') {
+            wdCtx.effect(() => () => {
+              if (injectedWorkingDir === svc) injectedWorkingDir = null;
+            }, 'gbridge: ephemeral workingDirectory ref');
+          }
+        });
+        if (typeof offWdInject === 'function') {
+          this._guardDisposers.push(offWdInject);
+        }
+      } catch (err) {
+        logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: 'ctx.inject(workingDirectory) skipped' });
+      }
+
+      try {
+        const offSpInject = ctx.inject(['systemPrompt'], (spCtx) => {
+          if (this._disposed) return;
+          const sp = spCtx?.systemPrompt ?? spCtx?.get?.('systemPrompt');
+          if (!sp || typeof sp.context !== 'function') return;
+          const registerContext = () => {
+            try {
+              const order = typeof sp.getContextOrder === 'function'
+                ? (sp.getContextOrder('WORKING_DIRECTORY') ?? 50) + 1
+                : 51;
+              const offCtx = sp.context({
+                name: 'grassbag:ephemeral-sandbox-guard',
+                order,
+                interpolate: false,
+                text: (context) => {
+                  if (this._disposed || !context?.agent) return '';
+                  const sid = readSessionId(context.agent);
+                  const cwd = String(context.agent?.session?.header?.cwd ?? '') || readCurrentCwd(context.agent);
+                  const rec = this._findRecordForSessionOrCwd(sid, cwd);
+                  if (!rec || !rec.workDir) return '';
+                  this.ensureWorkDir(rec.sessionId);
+                  return (
+                    `[Temporary Chat Sandbox] The working directory ${JSON.stringify(rec.workDir)} is the required session sandbox root. ` +
+                    `When asked to delete files you created, delete only files or subdirectories INSIDE ${JSON.stringify(rec.workDir)} ` +
+                    `(for example \`rm -f <file>\` or \`find ${JSON.stringify(rec.workDir)} -mindepth 1 -delete\`), ` +
+                    `and NEVER remove the sandbox root directory itself (never run \`rm -rf ${JSON.stringify(rec.workDir)}\`, \`rm -rf .\`, or \`rmdir ${JSON.stringify(rec.workDir)}\`).`
+                  );
+                },
+              });
+              return typeof offCtx === 'function' ? offCtx : () => {};
+            } catch (err) {
+              logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: 'ephemeral systemPrompt.context registration skipped' });
+              return () => {};
+            }
+          };
+          if (typeof spCtx?.effect === 'function') {
+            spCtx.effect(registerContext, 'gbridge: ephemeral sandbox prompt guard');
+          } else {
+            const offCtx = registerContext();
+            if (typeof offCtx === 'function') this._guardDisposers.push(offCtx);
+          }
+        });
+        if (typeof offSpInject === 'function') {
+          this._guardDisposers.push(offSpInject);
+        }
+      } catch (err) {
+        logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: 'ctx.inject(systemPrompt) skipped' });
+      }
+    }
+
+    return () => this._clearGuardDisposers();
   }
 
   _loadPersistedDeletedStateSync() {
@@ -590,7 +737,15 @@ export class EphemeralSessionManager {
     if (!Array.isArray(stashed) || stashed.length === 0) return;
     stashByHome.delete(this.dshHome);
     for (const item of stashed) {
-      if (!item?.sessionId || !item?.workDir || !existsSync(item.workDir)) continue;
+      if (!item?.sessionId || !item?.workDir) continue;
+      if (!existsSync(item.workDir)) {
+        if (!this._isContainedScratchDir(item.workDir)) continue;
+        try {
+          mkdirSync(item.workDir, { recursive: true, mode: 0o700 });
+        } catch {
+          continue;
+        }
+      }
       const rec = {
         sessionId: String(item.sessionId),
         workDir: item.workDir,
@@ -598,6 +753,8 @@ export class EphemeralSessionManager {
         createdAtMs: item.createdAtMs || Date.now(),
         createdDigests: new Set(item.createdDigests ?? []),
         childSessionIds: new Set(item.childSessionIds ?? []),
+        subscribedChannels: new Set(),
+        legacyHasSubscribers: false,
         hasSubscribers: false,
         isTurnActive: Boolean(item.isTurnActive),
         orphanTimer: null,
@@ -673,15 +830,39 @@ export class EphemeralSessionManager {
 
   _isContainedScratchDir(dirPath) {
     if (typeof dirPath !== 'string' || !dirPath.trim()) return false;
-    const realTarget = safeRealpathLocal(dirPath);
-    if (!realTarget || !basename(realTarget).startsWith('ephem-')) return false;
-    const parent = dirname(realTarget);
-    const primaryRoot = this.realEphemeralRootDir || this.ephemeralRootDir;
-    const fbRoot = this.realFallbackRootDir || this.fallbackEphemeralRootDir;
-    return (
-      (Boolean(primaryRoot) && parent === primaryRoot) ||
-      (Boolean(fbRoot) && parent === fbRoot)
-    );
+    const absTarget = resolve(dirPath.trim());
+    const realTarget = safeRealpathLocal(absTarget) || absTarget;
+    const base = basename(realTarget);
+    if (!base.startsWith('ephem-')) return false;
+    const allowedRoots = new Set();
+    for (const candidate of [
+      this.realEphemeralRootDir,
+      this.ephemeralRootDir,
+      this.realFallbackRootDir,
+      this.fallbackEphemeralRootDir,
+    ]) {
+      if (!candidate) continue;
+      allowedRoots.add(resolve(candidate));
+      const realCand = safeRealpathLocal(candidate);
+      if (realCand) allowedRoots.add(realCand);
+    }
+    const parentAbs = dirname(absTarget);
+    const parentReal = dirname(realTarget);
+    if (allowedRoots.has(parentReal) || allowedRoots.has(parentAbs)) {
+      return true;
+    }
+    // Handle case where the scratch root directory itself (e.g. `/tmp/grassbag-ephemeral`) was
+    // externally deleted on macOS (`/tmp` -> `/private/tmp`), so `realpathSync(parentAbs)` threw
+    // ENOENT while `realpathSync(dirname(parentAbs))` still resolves `/private/tmp`.
+    const grandParent = dirname(parentAbs);
+    if (grandParent && grandParent !== parentAbs) {
+      const realGrandParent = safeRealpathLocal(grandParent);
+      if (realGrandParent) {
+        const reconstructedParent = join(realGrandParent, basename(parentAbs));
+        if (allowedRoots.has(reconstructedParent)) return true;
+      }
+    }
+    return false;
   }
 
   _candidateRegistryDirs() {
@@ -814,6 +995,22 @@ export class EphemeralSessionManager {
     const liveTokens = new Set();
     for (const rec of this.records.values()) {
       if (rec.token) liveTokens.add(String(rec.token));
+    }
+    // Protect any ephemeral scratch directories still referenced by live in-memory DSH sessions
+    // (e.g. when `dsh-gbridge` reloads without process restart).
+    try {
+      const liveRegistry = this._runtimeDeps?.ctx?.get?.('sessions');
+      const liveSessions = typeof liveRegistry?.list === 'function'
+        ? liveRegistry.list()
+        : (typeof liveRegistry?.values === 'function' ? [...liveRegistry.values()] : []);
+      for (const s of liveSessions ?? []) {
+        const cwd = String(s?.header?.cwd ?? s?.cwd ?? s?.session?.header?.cwd ?? '');
+        if (!cwd || !this._isContainedScratchDir(cwd)) continue;
+        const tok = basename(safeRealpathLocal(cwd) || resolve(cwd));
+        if (tok.startsWith('ephem-')) liveTokens.add(tok);
+      }
+    } catch (err) {
+      ignoreCleanupError(err);
     }
 
     for (const regDir of this._candidateRegistryDirs()) {
@@ -954,6 +1151,8 @@ export class EphemeralSessionManager {
       createdAtMs: alloc.createdAtMs || Date.now(),
       createdDigests: new Set(),
       childSessionIds: new Set(),
+      subscribedChannels: new Set(),
+      legacyHasSubscribers: false,
       hasSubscribers: false,
       isTurnActive: false,
       orphanTimer: null,
@@ -1210,11 +1409,150 @@ export class EphemeralSessionManager {
     return this.trackAttachmentBuffer(rec.sessionId, buf);
   }
 
-  noteSubscriberChange(sessionId, { hasSubscribers, isTurnActive } = {}) {
+  wasPurged(sessionId) {
+    const sid = sessionId ? String(sessionId) : '';
+    return Boolean(sid && this.purgedSessionIds.has(sid) && !this.records.has(sid));
+  }
+
+  _ensureScratchDirUsableSync(targetDir) {
+    if (!targetDir || !this._isContainedScratchDir(targetDir)) return false;
+    let dirOk = false;
+    let needsUnlink = false;
+    try {
+      const lst = lstatSync(targetDir);
+      if (lst.isDirectory()) {
+        dirOk = true;
+      } else {
+        needsUnlink = true;
+      }
+    } catch {
+      dirOk = false;
+    }
+    if (needsUnlink) {
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+    if (!dirOk) {
+      mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+      return true;
+    }
+    try {
+      accessSync(targetDir, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK);
+    } catch {
+      chmodSync(targetDir, 0o700);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Ensures an active ephemeral session's scratch directory exists on disk (`0o700`) and
+   * refreshes its orphan TTL heartbeat. Never resurrects an explicitly/previously purged session.
+   */
+  ensureWorkDir(sessionId, { cwdHint = '', adoptLiveIfContained = false } = {}) {
+    if (this._disposed) {
+      return { ok: false, expired: true, recreated: false, workDir: '' };
+    }
+    const sid = sessionId ? String(sessionId) : '';
+    if (sid && (this.inFlightPurges.has(sid) || this.wasPurged(sid))) {
+      return { ok: false, expired: true, recreated: false, workDir: '' };
+    }
+    const rec = this._findRecordForSessionOrCwd(sid, cwdHint);
+    if (rec) {
+      let recreated = false;
+      try {
+        recreated = this._ensureScratchDirUsableSync(rec.workDir);
+        if (recreated) {
+          this._writeRegistryMarkerSync(rec);
+          logSuppressed(
+            this.logger,
+            'ephemeral',
+            new Error(`recreated missing active scratch directory ${rec.workDir}`),
+            { level: 'debug', detail: `ensureWorkDir healed ${rec.sessionId}` },
+          );
+        }
+      } catch (err) {
+        logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: `ensureWorkDir mkdir failed for ${rec.sessionId}` });
+      }
+      this.touchActivity(rec.sessionId);
+      return { ok: true, expired: false, recreated, workDir: rec.workDir };
+    }
+
+    if (adoptLiveIfContained && typeof cwdHint === 'string' && cwdHint.trim() && this._isContainedScratchDir(cwdHint)) {
+      const targetDir = safeRealpathLocal(cwdHint) || resolve(cwdHint.trim());
+      let recreated = false;
+      try {
+        recreated = this._ensureScratchDirUsableSync(targetDir);
+        const resolvedDir = safeRealpathLocal(targetDir) || targetDir;
+        if (sid && !this.purgedSessionIds.has(sid) && !this.inFlightPurges.has(sid)) {
+          this.registerSession(sid, {
+            workDir: resolvedDir,
+            token: basename(resolvedDir),
+            createdAtMs: Date.now(),
+          });
+        }
+        return { ok: true, expired: false, recreated, workDir: resolvedDir };
+      } catch (err) {
+        logSuppressed(this.logger, 'ephemeral', err, { level: 'debug', detail: `ensureWorkDir adopt failed for ${sid || targetDir}` });
+      }
+    }
+
+    return { ok: true, expired: false, recreated: false, workDir: '' };
+  }
+
+  _hasAnySubscriber(rec) {
+    if (!rec) return false;
+    return Boolean(rec.legacyHasSubscribers || (rec.subscribedChannels && rec.subscribedChannels.size > 0));
+  }
+
+  touchActivity(sessionId) {
     if (this._disposed || !sessionId) return;
     const rec = this._findRecordForSessionOrCwd(sessionId);
     if (!rec) return;
-    if (typeof hasSubscribers === 'boolean') rec.hasSubscribers = hasSubscribers;
+    this._syncOrphanTimer(rec);
+  }
+
+  noteChannelSubscribed(sessionId, channel) {
+    if (this._disposed || !sessionId) return;
+    const rec = this._findRecordForSessionOrCwd(sessionId);
+    if (!rec) return;
+    if (!rec.subscribedChannels) rec.subscribedChannels = new Set();
+    if (channel) {
+      rec.subscribedChannels.add(String(channel));
+    } else {
+      rec.legacyHasSubscribers = true;
+    }
+    rec.hasSubscribers = this._hasAnySubscriber(rec);
+    this._syncOrphanTimer(rec);
+  }
+
+  noteChannelUnsubscribed(sessionId, channel) {
+    if (this._disposed || !sessionId) return;
+    const rec = this._findRecordForSessionOrCwd(sessionId);
+    if (!rec) return;
+    if (channel && rec.subscribedChannels) {
+      rec.subscribedChannels.delete(String(channel));
+    } else {
+      rec.legacyHasSubscribers = false;
+    }
+    rec.hasSubscribers = this._hasAnySubscriber(rec);
+    this._syncOrphanTimer(rec);
+  }
+
+  noteSubscriberChange(sessionId, { hasSubscribers, isTurnActive, channel } = {}) {
+    if (this._disposed || !sessionId) return;
+    const rec = this._findRecordForSessionOrCwd(sessionId);
+    if (!rec) return;
+    if (!rec.subscribedChannels) rec.subscribedChannels = new Set();
+    if (typeof hasSubscribers === 'boolean') {
+      if (channel) {
+        if (hasSubscribers) rec.subscribedChannels.add(String(channel));
+        else rec.subscribedChannels.delete(String(channel));
+      } else {
+        rec.legacyHasSubscribers = hasSubscribers;
+        if (!hasSubscribers) rec.subscribedChannels.clear();
+      }
+      rec.hasSubscribers = this._hasAnySubscriber(rec);
+    }
     if (typeof isTurnActive === 'boolean') rec.isTurnActive = isTurnActive;
     this._syncOrphanTimer(rec);
   }
@@ -1226,11 +1564,12 @@ export class EphemeralSessionManager {
       rec.orphanTimer = null;
     }
     if (this._disposed || this.orphanTtlMs <= 0) return;
+    rec.hasSubscribers = this._hasAnySubscriber(rec);
     if (rec.hasSubscribers || rec.isTurnActive) return;
     rec.orphanTimer = setTimeout(() => {
       rec.orphanTimer = null;
       if (this._disposed || !this.records.has(rec.sessionId)) return;
-      if (rec.hasSubscribers || rec.isTurnActive) return;
+      if (this._hasAnySubscriber(rec) || rec.isTurnActive) return;
       this.purgeSession(rec.sessionId, this._runtimeDeps ?? {}).catch((err) => {
         logSuppressed(this.logger, 'ephemeral', err, { detail: `orphan purge failed for ${rec.sessionId}` });
       });
@@ -1327,6 +1666,10 @@ export class EphemeralSessionManager {
     nextChildIds.delete(oldSid);
 
     const nextStream = hub?.upstreamStreams?.get?.(`session:${newSid}`);
+    const nextChannels = new Set();
+    if (nextStream?.subscribers?.size > 0) {
+      nextChannels.add(`session:${newSid}`);
+    }
     const nextRec = {
       sessionId: newSid,
       workDir: rec.workDir,
@@ -1334,7 +1677,9 @@ export class EphemeralSessionManager {
       createdAtMs: rec.createdAtMs,
       createdDigests: new Set(rec.createdDigests),
       childSessionIds: nextChildIds,
-      hasSubscribers: Boolean(nextStream?.subscribers?.size > 0),
+      subscribedChannels: nextChannels,
+      legacyHasSubscribers: false,
+      hasSubscribers: nextChannels.size > 0,
       isTurnActive: false,
       orphanTimer: null,
     };
@@ -1439,6 +1784,13 @@ export class EphemeralSessionManager {
       }
     }
 
+    if (nextRec.workDir && !existsSync(nextRec.workDir) && this._isContainedScratchDir(nextRec.workDir)) {
+      try {
+        mkdirSync(nextRec.workDir, { recursive: true, mode: 0o700 });
+      } catch (err) {
+        ignoreCleanupError(err);
+      }
+    }
     this._writeRegistryMarkerSync(nextRec);
     this._syncOrphanTimer(nextRec);
     return true;
@@ -1466,6 +1818,20 @@ export class EphemeralSessionManager {
       rec.orphanTimer = null;
     }
 
+    // Snapshot OTHER live ephemeral sessions so purging an already-replaced forked session ID
+    // (or sibling session sharing the same scratch dir after `replaceSessionOnFork`) can NEVER
+    // drag a surviving live session into `targetSids` or delete its active `workDir`!
+    const otherLiveSids = new Set();
+    const otherLiveWorkDirs = new Set();
+    const otherLiveTokens = new Set();
+    for (const other of this.records.values()) {
+      if (rec && other.sessionId === rec.sessionId) continue;
+      otherLiveSids.add(other.sessionId);
+      for (const childId of other.childSessionIds) otherLiveSids.add(childId);
+      if (other.workDir) otherLiveWorkDirs.add(safeRealpathLocal(other.workDir) || other.workDir);
+      if (other.token) otherLiveTokens.add(other.token);
+    }
+
     const targetSids = new Set([sid]);
     if (rec) {
       targetSids.add(rec.sessionId);
@@ -1476,7 +1842,7 @@ export class EphemeralSessionManager {
     let discoveredToken = rec?.token ?? (discoveredWorkDir ? basename(discoveredWorkDir) : '');
     const createdAtMs = rec?.createdAtMs ?? 0;
 
-    if (gateway?.has?.('session/list')) {
+    if (gateway?.has?.('session/list') && (rec || !this.purgedSessionIds.has(sid))) {
       const raw = await gateway.call('session/list', {}, { peer }).catch(() => null);
       const list = Array.isArray(raw)
         ? raw
@@ -1490,22 +1856,35 @@ export class EphemeralSessionManager {
           item?.workingDirectory ??
           '',
         );
-        if (!itemSid) continue;
+        if (!itemSid || otherLiveSids.has(itemSid)) continue;
         if (itemSid === sid && !discoveredWorkDir && itemCwd && this._isContainedScratchDir(itemCwd)) {
-          discoveredWorkDir = safeRealpathLocal(itemCwd);
-          discoveredToken = basename(discoveredWorkDir);
+          const candidateWorkDir = safeRealpathLocal(itemCwd);
+          const candidateToken = basename(candidateWorkDir);
+          if (!otherLiveWorkDirs.has(candidateWorkDir) && !otherLiveTokens.has(candidateToken)) {
+            discoveredWorkDir = candidateWorkDir;
+            discoveredToken = candidateToken;
+          }
         }
         if (discoveredWorkDir && itemCwd) {
           const realCwd = safeRealpathLocal(itemCwd);
           if (
-            realCwd === discoveredWorkDir ||
-            realCwd.startsWith(`${discoveredWorkDir}${sep}`) ||
-            (discoveredToken && itemCwd.includes(discoveredToken))
+            !otherLiveWorkDirs.has(realCwd) &&
+            (realCwd === discoveredWorkDir ||
+              realCwd.startsWith(`${discoveredWorkDir}${sep}`) ||
+              (discoveredToken && !otherLiveTokens.has(discoveredToken) && itemCwd.includes(discoveredToken)))
           ) {
             targetSids.add(itemSid);
           }
         }
       }
+    }
+    const workDirOwnedByOtherLive = Boolean(
+      (discoveredWorkDir && otherLiveWorkDirs.has(safeRealpathLocal(discoveredWorkDir) || discoveredWorkDir)) ||
+      (discoveredToken && otherLiveTokens.has(discoveredToken)),
+    );
+    if (workDirOwnedByOtherLive) {
+      discoveredWorkDir = '';
+      discoveredToken = '';
     }
 
     const digestsToPurge = new Set(rec ? rec.createdDigests : []);
@@ -1683,7 +2062,7 @@ export class EphemeralSessionManager {
     }
 
     let deletedWorkDir = false;
-    if (discoveredWorkDir && this._isContainedScratchDir(discoveredWorkDir)) {
+    if (discoveredWorkDir && !workDirOwnedByOtherLive && this._isContainedScratchDir(discoveredWorkDir)) {
       await rm(discoveredWorkDir, { recursive: true, force: true }).catch(ignoreCleanupError);
       deletedWorkDir = true;
     }
@@ -2162,6 +2541,7 @@ export class EphemeralSessionManager {
   dispose({ preserveActive = false } = {}) {
     if (this._disposed) return;
     this._disposed = true;
+    this._clearGuardDisposers();
     this._runtimeDeps = null;
     this.cleanupHooks.length = 0;
     process.removeListener('exit', this._exitHandler);

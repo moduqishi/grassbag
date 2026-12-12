@@ -1219,6 +1219,7 @@ export function createGbridgeCore(ctx, options = {}) {
     waitForLegacyImageRepair,
   };
   ephemeralSessions.attachRuntimeDeps(deps);
+  ephemeralSessions.attachWorkingDirectoryGuard(ctx);
   ephemeralSessions.sweepOrphanedOnBoot();
 
   registerIsolated('meta', () => registerMetaDomain(router, deps), logger);

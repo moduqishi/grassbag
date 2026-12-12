@@ -534,6 +534,18 @@ export function registerChatAndInteractionsDomain(router, {
   phoneState = null,
   waitForLegacyImageRepair,
 }) {
+  const assertActiveEphemeralWorkDir = (sid) => {
+    if (!sid || !ephemeralSessions) return;
+    const wdState = ephemeralSessions.ensureWorkDir?.(String(sid));
+    if (wdState?.expired) {
+      throw new GbridgeError(
+        410,
+        'gbridge/ephemeral_expired',
+        '临时聊天会话已过期并自动清理，请重新发送以开启新的临时会话',
+      );
+    }
+  };
+
   // ---------------- Sessions ----------------
   router.get('/sessions', async (_req, res, { searchParams, peer }) => {
     // DSH 0.2.2-rc.5 `session/list` strictCodec accepts ONLY `{ cursor?: string }` — never pass
@@ -907,6 +919,7 @@ export function registerChatAndInteractionsDomain(router, {
 
   // Normalized paginated turns for mobile ChatList
   router.get('/sessions/:id/turns', async (_req, res, { params, searchParams, peer }) => {
+    ephemeralSessions?.touchActivity?.(params.id);
     const rawLimit = Number(searchParams.get('limit') || 40);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.round(rawLimit))) : 40;
     const before = searchParams.get('before') || undefined;
@@ -989,6 +1002,7 @@ export function registerChatAndInteractionsDomain(router, {
 
   // Unified send / steer / queue / interrupt
   router.post('/sessions/:id/messages', async (req, res, { params, peer }) => {
+    assertActiveEphemeralWorkDir(params.id);
     if (typeof waitForLegacyImageRepair === 'function') {
       await waitForLegacyImageRepair(2000);
     }
@@ -1137,7 +1151,9 @@ export function registerChatAndInteractionsDomain(router, {
         }
       }
     }
+    assertActiveEphemeralWorkDir(params.id);
     const result = await gateway.call('session/prompt', promptArgs, { peer });
+    ephemeralSessions?.touchActivity?.(params.id);
     const wantQueueLookup = mode === 'steer' || mode === 'queue' || mode === 'interrupt';
     const queue = wantQueueLookup
       ? await resolveAuthoritativeQueue(ctx, gateway, params.id, peer)
@@ -1241,6 +1257,7 @@ export function registerChatAndInteractionsDomain(router, {
     if (isEphemeral && body.replaceEphemeral !== true) {
       throw new GbridgeError(400, 'gbridge/ephemeral_unsupported', 'temporary chat sessions cannot be forked');
     }
+    assertActiveEphemeralWorkDir(params.id);
     const forkFields = inspectEndpointParamMeta(gateway, 'session/fork', 0)?.codecMeta?.fields;
     const supportsAllowMigration = Boolean(forkFields && Object.hasOwn(forkFields, 'allowMigration'));
     const forkArgs = {
@@ -1266,6 +1283,7 @@ export function registerChatAndInteractionsDomain(router, {
   }, { domain: 'chat' });
 
   router.post('/sessions/:id/commands', async (req, res, { params, peer }) => {
+    assertActiveEphemeralWorkDir(params.id);
     const body = await readJsonBody(req, Math.max(DEFAULT_MAX_UPLOAD_BYTES, 16 * 1024 * 1024));
     const rawLine = String(body.line ?? body.command ?? '').trim();
     const normalizedLine = rawLine && !rawLine.startsWith('/') ? `/${rawLine}` : rawLine;
@@ -1655,6 +1673,7 @@ export function registerChatAndInteractionsDomain(router, {
       if (!agentId) {
         throw new GbridgeError(400, 'gbridge/validation_error', 'sessionId is required for file upload');
       }
+      assertActiveEphemeralWorkDir(String(agentId));
       const uploadReq = body.request && typeof body.request === 'object'
         ? body.request
         : {
@@ -1686,6 +1705,7 @@ export function registerChatAndInteractionsDomain(router, {
     if (!sessionId) {
       throw new GbridgeError(400, 'gbridge/validation_error', 'query param sessionId is required for binary upload');
     }
+    assertActiveEphemeralWorkDir(String(sessionId));
     if (ephemeralSessions?.isEphemeralSession(sessionId)) {
       ephemeralSessions.trackAttachmentBuffer(String(sessionId), raw);
     }

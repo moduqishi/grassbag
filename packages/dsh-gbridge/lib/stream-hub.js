@@ -351,6 +351,7 @@ export class StreamHub {
         const statusSid = args[0] != null ? String(args[0]) : null;
         if (statusSid && args[1] === true) {
           this._clearPendingTurnEndTimer(statusSid);
+          this.ephemeralSessions?.ensureWorkDir?.(statusSid);
           this.ephemeralSessions?.noteSubscriberChange?.(statusSid, { isTurnActive: true });
           try {
             this._onTurnStarted?.({ sessionId: statusSid, turnId: this.activeTurns.get(statusSid) ?? null });
@@ -1206,10 +1207,34 @@ export class StreamHub {
     }
   }
 
+  _extractChannelSessionId(channel) {
+    if (typeof channel !== 'string' || !channel) return '';
+    if (channel.startsWith('session:')) {
+      return channel.slice(8);
+    }
+    if (channel.startsWith('terminal:')) {
+      const rest = channel.slice(9);
+      const sep = rest.indexOf(':');
+      return sep > 0 ? rest.slice(0, sep) : '';
+    }
+    if (channel.startsWith('job:')) {
+      const rest = channel.slice(4);
+      const sep = rest.indexOf(':');
+      return sep > 0 ? rest.slice(0, sep) : '';
+    }
+    return '';
+  }
+
   _retainUpstreamStream(channel, clientId, peer, { minSnapshotSeq = 0 } = {}) {
     this.tornDownChannels.delete(channel);
-    if (channel.startsWith('session:')) {
-      this.ephemeralSessions?.noteSubscriberChange?.(channel.slice(8), { hasSubscribers: true });
+    const channelSid = this._extractChannelSessionId(channel);
+    if (channelSid) {
+      this.ephemeralSessions?.ensureWorkDir?.(channelSid);
+      if (typeof this.ephemeralSessions?.noteChannelSubscribed === 'function') {
+        this.ephemeralSessions.noteChannelSubscribed(channelSid, channel);
+      } else {
+        this.ephemeralSessions?.noteSubscriberChange?.(channelSid, { hasSubscribers: true });
+      }
     }
     let entry = this.upstreamStreams.get(channel);
     if (entry) {
@@ -1651,6 +1676,7 @@ export class StreamHub {
         : (evData?.turnId || (evData?.turn !== undefined ? `turn-${evData.turn}` : currentActive));
       this.activeTurns.delete(targetId);
       this.activeTurnHasInput.delete(targetId);
+      this.ephemeralSessions?.noteSubscriberChange?.(targetId, { isTurnActive: false });
       const failCtx = this.normalizer?.getSessionFailureContext?.(targetId) ?? null;
       this.normalizer?.clearSessionStat(targetId);
       const fail = extractFailureInfo(evData?.reason, evData, failCtx);
@@ -1679,8 +1705,13 @@ export class StreamHub {
     if (!entry) return;
     entry.subscribers.delete(clientId);
     if (entry.subscribers.size === 0) {
-      if (channel.startsWith('session:')) {
-        this.ephemeralSessions?.noteSubscriberChange?.(channel.slice(8), { hasSubscribers: false });
+      const channelSid = this._extractChannelSessionId(channel);
+      if (channelSid) {
+        if (typeof this.ephemeralSessions?.noteChannelUnsubscribed === 'function') {
+          this.ephemeralSessions.noteChannelUnsubscribed(channelSid, channel);
+        } else {
+          this.ephemeralSessions?.noteSubscriberChange?.(channelSid, { hasSubscribers: false });
+        }
       }
       const teardown = () => {
         if (this.upstreamStreams.get(channel) !== entry || entry.subscribers.size > 0) return;

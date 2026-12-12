@@ -23,6 +23,10 @@ class _MockEphemeralHost {
   final List<Map<String, dynamic>> uploadedFiles = [];
   final List<String> readFileScopes = [];
   final List<Map<String, dynamic>> settingsWrites = [];
+  final List<String> sentMessageSessionIds = [];
+  final Set<String> expiredSessionIds = {};
+  String currentBootId = 'boot-ephem-test';
+  WebSocket? activeWs;
   int _ephemCounter = 0;
 
   Future<void> start() async {
@@ -38,6 +42,7 @@ class _MockEphemeralHost {
 
       if (path == '/gbridge/v1/stream' && WebSocketTransformer.isUpgradeRequest(req)) {
         final ws = await WebSocketTransformer.upgrade(req);
+        activeWs = ws;
         ws.listen((raw) {
           final msg = jsonDecode(raw as String) as Map<String, dynamic>;
           if (msg['op'] == 'hello') {
@@ -45,7 +50,7 @@ class _MockEphemeralHost {
               jsonEncode({
                 'op': 'welcome',
                 'v': 1,
-                'bootId': 'boot-ephem-test',
+                'bootId': currentBootId,
                 'serverSeq': 1,
                 'replayed': 0,
                 'gap': false,
@@ -232,6 +237,23 @@ class _MockEphemeralHost {
       }
 
       if (req.method == 'POST' && path.endsWith('/messages')) {
+        final segs = req.uri.pathSegments;
+        final sessIdx = segs.indexOf('sessions');
+        final sid = sessIdx >= 0 && sessIdx + 1 < segs.length ? segs[sessIdx + 1] : '';
+        sentMessageSessionIds.add(sid);
+        if (expiredSessionIds.contains(sid)) {
+          await resJson(
+            {
+              'v': 1,
+              'error': {
+                'code': 'gbridge/ephemeral_expired',
+                'message': '临时聊天会话已过期并自动清理',
+              },
+            },
+            status: 410,
+          );
+          return;
+        }
         await resJson({
           'v': 1,
           'result': {'accepted': true},
@@ -604,5 +626,96 @@ void main() {
     final ephemFile = await ctrl.readWorkspaceFileContent('scratch.md');
     expect(ephemFile, 'from-scope:ephem-live-1');
     expect(mockHost.readFileScopes, ['ephem-live-1']);
+  });
+
+  test('Temporary Chat transparently recovers on 410 ephemeral_expired, bootId restart, and async working-directory error', () async {
+    final mockHost = _MockEphemeralHost();
+    await mockHost.start();
+    addTearDown(mockHost.stop);
+
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final ctrl = container.read(appProvider.notifier);
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+
+    final addedHost = ctrl.addRemoteHost(
+      'http://127.0.0.1:${mockHost.port}/?token=test-tok',
+      name: 'MacStudio',
+      autoProbe: false,
+      silent: true,
+    )!;
+    await ctrl.switchHost(addedHost.id, awaitConnect: true);
+    await waitUntil(() => container.read(appProvider).sessions.any((s) => s.id == 'sess-saved-1'));
+
+    // 1. Start Temporary Chat & send Turn 1 (`ephem-live-1`)
+    ctrl.startTemporaryChat(announce: false);
+    final firstSent = await ctrl.sendPrompt('第一句临时消息');
+    expect(firstSent, isTrue);
+    expect(container.read(appProvider).activeSessionId, 'ephem-live-1');
+    expect(container.read(appProvider).pendingOutbox, isEmpty);
+
+    // Finish turn 1 cleanly so sendPrompt is not in streaming queue mode
+    mockHost.activeWs!.add(
+      jsonEncode({
+        'op': 'event',
+        'seq': 2,
+        'channel': 'session:ephem-live-1',
+        'type': 'turn.completed',
+        'data': {
+          'sessionId': 'ephem-live-1',
+          'turnId': 't-1',
+        },
+      }),
+    );
+    await waitUntil(() => !container.read(appProvider).isStreaming);
+
+    // 2. Expire `ephem-live-1` on the server (HTTP 410) -> sending Turn 2 transparently creates
+    //    `ephem-live-2` and delivers the prompt on the very first attempt!
+    mockHost.expiredSessionIds.add('ephem-live-1');
+    final recovered = await ctrl.sendPrompt('锁屏回来后的第二句');
+    expect(recovered, isTrue);
+    expect(container.read(appProvider).isTemporaryChat, isTrue);
+    expect(container.read(appProvider).activeSessionId, 'ephem-live-2');
+    expect(mockHost.sentMessageSessionIds, ['ephem-live-1', 'ephem-live-1', 'ephem-live-2']);
+    expect(container.read(appProvider).pendingOutbox, isEmpty);
+
+    // 3. Simulate async `working-directory: directory does not exist` error from an older remote server
+    //    -> immediately detaches poisoned `ephem-live-2` while preserving Temporary Chat mode!
+    mockHost.activeWs!.add(
+      jsonEncode({
+        'op': 'event',
+        'seq': 3,
+        'channel': 'session:ephem-live-2',
+        'type': 'turn.completed',
+        'data': {
+          'sessionId': 'ephem-live-2',
+          'turnId': 't-2',
+          'errorMessage':
+              '[UNKNOWN] working-directory: directory does not exist: "/tmp/grassbag-ephemeral/ephem-box-2"; the current working directory "/tmp/grassbag-ephemeral/ephem-box-2" is also unavailable',
+        },
+      }),
+    );
+    await waitUntil(() => container.read(appProvider).activeSessionId == null);
+    expect(container.read(appProvider).isTemporaryChat, isTrue);
+
+    // Sending again immediately spawns clean `ephem-live-3`
+    final thirdSent = await ctrl.sendPrompt('自动重置后再发一句');
+    expect(thirdSent, isTrue);
+    expect(container.read(appProvider).activeSessionId, 'ephem-live-3');
+
+    // 4. Simulate host restart (`bootId` change on WS welcome) -> detaches dead `ephem-live-3`
+    mockHost.currentBootId = 'boot-ephem-restarted-2';
+    mockHost.activeWs!.add(
+      jsonEncode({
+        'op': 'welcome',
+        'v': 1,
+        'bootId': mockHost.currentBootId,
+        'serverSeq': 1,
+        'replayed': 0,
+        'gap': false,
+      }),
+    );
+    await waitUntil(() => container.read(appProvider).activeSessionId == null);
+    expect(container.read(appProvider).isTemporaryChat, isTrue);
   });
 }

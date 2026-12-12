@@ -1188,7 +1188,9 @@ class _TerminalPageState extends ConsumerState<TerminalPage>
         );
         if (!mounted || tab.closed || !identical(ref.read(appProvider.notifier).liveClient, client)) {
           unawaited(
-            client.deleteSession(created.id).catchError((_) => const <String, dynamic>{}),
+            client
+                .deleteSession(created.id, ephemeral: true)
+                .catchError((_) => const <String, dynamic>{}),
           );
           return;
         }

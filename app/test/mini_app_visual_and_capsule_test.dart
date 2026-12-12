@@ -35,156 +35,149 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
-  group('GbMiniAppCapsuleLayoutSolver & Auto-Dodging Floating Overlay', () {
-    test('parks at top_right when clear, dodges occluded top_right & bottom bar, respects macOS traffic lights', () {
+  group('GbMiniAppCapsuleLayoutSolver & Fixed Top-Right Adaptive Avoidance Overlay', () {
+    test('always anchors capsule at top-right and computes exact downward shift only when top-right is occluded', () {
       const viewport = Size(390, 844);
       const safe = EdgeInsets.only(top: 20, bottom: 20);
-
-      // 1. Clear viewport -> ergonomic top_right
-      final clear = GbMiniAppCapsuleLayoutSolver.solveBestPosition(
+      final expectedCapsule = GbMiniAppCapsuleLayoutSolver.resolveTopRightRect(
         viewport: viewport,
         safePadding: safe,
-        obstacles: const [],
       );
-      expect(clear.slotId, 'top_right');
-      expect(clear.dodged, isFalse);
+      expect(expectedCapsule.right, closeTo(viewport.width - 12.0, 0.01));
+      expect(expectedCapsule.top, closeTo(safe.top + 8.0, 0.01));
+      expect(expectedCapsule.size, GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize);
 
-      // 2. Top-right button + bottom tab bar -> dodges with 0 collision
-      final obstacles = <GbMiniAppObstacle>[
-        const GbMiniAppObstacle(rect: Rect.fromLTRB(300, 20, 382, 64), weight: 4.0),
-        const GbMiniAppObstacle(rect: Rect.fromLTRB(0, 770, 390, 844), weight: 4.0),
-      ];
-      final dodged = GbMiniAppCapsuleLayoutSolver.solveBestPosition(
+      // 1. Clear top-right (or obstacles only on top-left & bottom bar) -> 0 downward shift!
+      final clear = GbMiniAppCapsuleLayoutSolver.solveTopContentInset(
         viewport: viewport,
         safePadding: safe,
-        obstacles: obstacles,
-      );
-      expect(dodged.dodged, isTrue);
-      expect(dodged.slotId, isNot('top_right'));
-      expect(
-        GbMiniAppCapsuleLayoutSolver.computeCollisionScore(
-          dodged.offset & GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize,
-          obstacles,
-        ),
-        closeTo(0.0, 0.1),
-      );
-
-      // 3. macOS traffic lights reserved on top-left
-      final macSlots = GbMiniAppCapsuleLayoutSolver.buildCandidateSlots(
-        viewport: const Size(1024, 720),
-        safePadding: EdgeInsets.zero,
-        reserveMacTrafficLights: true,
-      );
-      expect(macSlots.any((s) => s.id == 'top_left'), isFalse);
-      final snappedLeftTop = GbMiniAppCapsuleLayoutSolver.snapToNearestEdge(
-        rawOffset: const Offset(10, 6),
-        viewport: const Size(1024, 720),
-        safePadding: EdgeInsets.zero,
-        reserveMacTrafficLights: true,
-      );
-      expect(snappedLeftTop.dy, greaterThanOrEqualTo(50.0));
-
-      // 4. Manual drag anchor honored when clear, auto-dodged if new obstacle appears there
-      final manualClear = GbMiniAppCapsuleLayoutSolver.solveBestPosition(
-        viewport: viewport,
-        safePadding: safe,
-        obstacles: const [],
-        userAnchor: const Offset(300, 360),
-      );
-      expect(manualClear.slotId, 'user_custom');
-      expect(manualClear.dodged, isFalse);
-
-      final manualCollided = GbMiniAppCapsuleLayoutSolver.solveBestPosition(
-        viewport: viewport,
-        safePadding: safe,
-        obstacles: [
-          GbMiniAppObstacle(
-            rect: (manualClear.offset & GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize).inflate(10),
-            weight: 3.0,
-          ),
+        obstacles: const [
+          GbMiniAppObstacle(rect: Rect.fromLTRB(16, 28, 120, 64), weight: 3.0),
+          GbMiniAppObstacle(rect: Rect.fromLTRB(0, 770, 390, 844), weight: 4.0),
         ],
-        userAnchor: manualClear.offset,
       );
-      expect(manualCollided.dodged, isTrue);
+      expect(clear.capsuleRect, expectedCapsule);
+      expect(clear.occluded, isFalse);
+      expect(clear.topInset, 0.0);
+
+      // 2. Top-right button overlaps capsule -> capsule stays fixed at top-right and computes exact downward shift!
+      const topRightBtn = GbMiniAppObstacle(rect: Rect.fromLTRB(300, 28, 378, 64), weight: 4.0);
+      final shifted = GbMiniAppCapsuleLayoutSolver.solveTopContentInset(
+        viewport: viewport,
+        safePadding: safe,
+        obstacles: const [
+          topRightBtn,
+          GbMiniAppObstacle(rect: Rect.fromLTRB(0, 770, 390, 844), weight: 4.0),
+        ],
+      );
+      expect(shifted.capsuleRect, expectedCapsule);
+      expect(shifted.occluded, isTrue);
+      expect(shifted.topInset, closeTo(40.0, 0.01));
+      final shiftedBtnRect = topRightBtn.rect.shift(Offset(0, shifted.topInset));
+      expect(shiftedBtnRect.top, greaterThanOrEqualTo(expectedCapsule.bottom + 8.0));
       expect(
         GbMiniAppCapsuleLayoutSolver.computeCollisionScore(
-          manualCollided.offset & GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize,
-          [
-            GbMiniAppObstacle(
-              rect: (manualClear.offset & GbMiniAppCapsuleLayoutSolver.defaultCapsuleSize).inflate(10),
-              weight: 3.0,
-            ),
-          ],
+          expectedCapsule,
+          [GbMiniAppObstacle(rect: shiftedBtnRect, weight: 4.0)],
         ),
         closeTo(0.0, 0.1),
       );
     });
 
-    testWidgets('GbMiniAppFloatingOverlay live scanner dodges rendered top-right toolbar button & bottom bar',
-        (tester) async {
-      await tester.binding.setSurfaceSize(const Size(390, 844));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+    testWidgets(
+      'GbMiniAppFloatingOverlay keeps capsule fixed at top-right, shifts colliding raw top bar downward with zero oscillation, and relaxes when clear',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(390, 844));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
 
-      await tester.pumpWidget(
-        _wrapHostApp(
-          Scaffold(
-            body: GbMiniAppFloatingOverlay(
-              layoutSignal: 1,
-              onOpenMenu: () {},
-              onBackOrClose: () {},
-              child: Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                    child: Row(
-                      children: [
-                        const Text('页面标题'),
-                        const Spacer(),
-                        GbMiniAppAvoidanceRegion(
-                          weight: 4.2,
-                          label: 'trailing_save',
-                          child: Container(
-                            key: const Key('save_btn'),
-                            width: 72,
-                            height: 36,
-                            alignment: Alignment.center,
-                            child: const Text('保存'),
-                          ),
-                        ),
-                      ],
+        final overlayKey = GlobalKey<GbMiniAppFloatingOverlayState>();
+        Widget buildHarness({required bool showTopRightButton, required int signal}) {
+          return _wrapHostApp(
+            Scaffold(
+              body: GbMiniAppFloatingOverlay(
+                key: overlayKey,
+                layoutSignal: signal,
+                onOpenMenu: () {},
+                onBackOrClose: () {},
+                child: Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                      child: Row(
+                        children: [
+                          const Text('页面标题', key: Key('page_title')),
+                          const Spacer(),
+                          if (showTopRightButton)
+                            GbMiniAppAvoidanceRegion(
+                              weight: 4.2,
+                              label: 'trailing_save',
+                              child: Container(
+                                key: const Key('save_btn'),
+                                width: 72,
+                                height: 36,
+                                alignment: Alignment.center,
+                                child: const Text('保存'),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
-                  const Spacer(),
-                  GbMiniAppAvoidanceRegion(
-                    weight: 4.0,
-                    label: 'tab_bar',
-                    child: Container(
-                      key: const Key('bottom_bar'),
-                      height: 64,
-                      width: double.infinity,
-                      alignment: Alignment.center,
-                      child: const Text('底部标签栏'),
+                    const Spacer(),
+                    GbMiniAppAvoidanceRegion(
+                      weight: 4.0,
+                      label: 'tab_bar',
+                      child: Container(
+                        key: const Key('bottom_bar'),
+                        height: 64,
+                        width: double.infinity,
+                        alignment: Alignment.center,
+                        child: const Text('底部标签栏'),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
-          ),
-        ),
-      );
+          );
+        }
 
-      await tester.pump(const Duration(milliseconds: 100));
-      await tester.pump(const Duration(milliseconds: 350));
+        await tester.pumpWidget(buildHarness(showTopRightButton: true, signal: 1));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pump(const Duration(milliseconds: 350));
 
-      final menuRect = tester.getRect(find.bySemanticsLabel('小程序菜单'));
-      final closeRect = tester.getRect(find.bySemanticsLabel('关闭小程序'));
-      final capsuleRect = menuRect.expandToInclude(closeRect);
-      final saveRect = tester.getRect(find.byKey(const Key('save_btn')));
-      final tabRect = tester.getRect(find.byKey(const Key('bottom_bar')));
+        final expectedCapsule = GbMiniAppCapsuleLayoutSolver.resolveTopRightRect(
+          viewport: const Size(390, 844),
+          safePadding: EdgeInsets.zero,
+        );
+        final capsuleRect = tester.getRect(find.byKey(const ValueKey('mini_app_top_right_capsule')));
+        final saveRect = tester.getRect(find.byKey(const Key('save_btn')));
+        final titleRect = tester.getRect(find.byKey(const Key('page_title')));
 
-      expect(capsuleRect.overlaps(saveRect), isFalse, reason: 'Capsule must not overlap top-right button');
-      expect(capsuleRect.overlaps(tabRect), isFalse, reason: 'Capsule must not overlap bottom tab bar');
-    });
+        // 1. Capsule stays strictly fixed in the top-right corner!
+        expect(capsuleRect.left, closeTo(expectedCapsule.left, 0.1));
+        expect(capsuleRect.top, closeTo(expectedCapsule.top, 0.1));
+        expect(capsuleRect.right, closeTo(expectedCapsule.right, 0.1));
+        // 2. Top row shifts downward as a unit so the top-right Save button is completely clear!
+        expect(capsuleRect.overlaps(saveRect), isFalse, reason: 'Fixed top-right capsule must not overlap Save button');
+        expect(saveRect.top, greaterThanOrEqualTo(capsuleRect.bottom + 6.0));
+        expect(titleRect.top, greaterThanOrEqualTo(capsuleRect.bottom + 6.0));
+
+        // 3. Zero oscillation after waiting longer!
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(tester.getRect(find.byKey(const Key('save_btn'))).top, closeTo(saveRect.top, 0.5));
+
+        // 4. Navigating to a page with NO top-right obstacle relaxes the top shift back to 0!
+        await tester.pumpWidget(buildHarness(showTopRightButton: false, signal: 2));
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pump(const Duration(milliseconds: 350));
+        expect(overlayKey.currentState!.activeTopAvoidanceInset, closeTo(0.0, 0.5));
+        // Capsule STILL remains in exact top-right home!
+        final capsuleAfter = tester.getRect(find.byKey(const ValueKey('mini_app_top_right_capsule')));
+        expect(capsuleAfter.left, closeTo(expectedCapsule.left, 0.1));
+        expect(capsuleAfter.top, closeTo(expectedCapsule.top, 0.1));
+      },
+    );
   });
 
   group('SwiftUI Visual Fidelity, Dark PreferredColorScheme, Modifiers & Real-App Runtime Parity', () {
@@ -339,10 +332,30 @@ Navigation.present(<App />);
         final welcomeCtx = tester.element(find.text('欢迎回来'));
         expect(GrassBagTokens.of(welcomeCtx).isDark, isTrue);
 
-        // Bottom TabView switches cleanly to 设置 tab
+        // Fixed top-right capsule stays anchored in top-right while Emby's trailing "编辑" nav bar
+        // shifts cleanly below it via seamless MediaQuery.padding.top (zero top seam on dark backdrop)!
+        final embyOverlayState = tester.state<GbMiniAppFloatingOverlayState>(
+          find.byType(GbMiniAppFloatingOverlay),
+        );
+        final embyCapsule = tester.getRect(find.byKey(const ValueKey('mini_app_top_right_capsule')));
+        final editRect = tester.getRect(find.text('编辑'));
+        expect(embyCapsule.top, closeTo(8.0, 0.1));
+        expect(embyCapsule.right, closeTo(1024.0 - 12.0, 0.1));
+        expect(embyCapsule.overlaps(editRect), isFalse);
+        expect(editRect.top, greaterThanOrEqualTo(embyCapsule.bottom + 6.0));
+        expect(embyOverlayState.mediaQueryTopExtra, greaterThan(0.0));
+        expect(embyOverlayState.physicalTopShift, closeTo(0.0, 0.5));
+
+        // Bottom TabView switches cleanly to 设置 tab (no top-right button -> inset relaxes to 0,
+        // capsule remains fixed at top-right!)
         await tester.tap(find.text('设置'));
-        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pump(const Duration(milliseconds: 120));
+        await tester.pump(const Duration(milliseconds: 300));
         expect(find.text('播放器设置页'), findsOneWidget);
+        expect(embyOverlayState.activeTopAvoidanceInset, closeTo(0.0, 0.5));
+        final embyCapsuleAfter = tester.getRect(find.byKey(const ValueKey('mini_app_top_right_capsule')));
+        expect(embyCapsuleAfter.top, closeTo(8.0, 0.1));
+        expect(embyCapsuleAfter.right, closeTo(1024.0 - 12.0, 0.1));
         expect(tester.takeException(), isNull);
       },
     );

@@ -95,11 +95,13 @@ class _ScriptingVNodeRendererState extends State<ScriptingVNodeRenderer> {
     setState(() {
       _navStack.add(_NavPushedRoute(title: title, node: dest));
     });
+    GbMiniAppFloatingOverlay.requestAvoidanceRecheck(context);
   }
 
   void _popDestination() {
     if (_navStack.isEmpty) return;
     setState(() => _navStack.removeLast());
+    GbMiniAppFloatingOverlay.requestAvoidanceRecheck(context);
   }
 
   @override

@@ -80,14 +80,23 @@ emit('ready', {port: uds ? 0 : server.address().port});
 const commands = createInterface({input:process.stdin});
 commands.on('line', line => {
   if (line === 'reload') reload();
-  if (line === 'reply') {
+  if (line === 'startWithSnapshot') {
     core.hub.publish('session:' + sessionId, 'turn.start', {
       sessionId, turnId: 'fixture-turn', userMessage: { id: 'question', text: '离线测试' },
     });
+    core.hub.publish('session:' + sessionId, 'turn.snapshot', {
+      sessionId, turns: [], projections: {}, queue: [],
+    });
+    emit('started');
+  }
+  if (line === 'reply') {
     core.hub.publish('session:' + sessionId, 'turn.delta', {
       sessionId, turnId: 'fixture-turn', chunk: {type:'text', delta:'收到'},
     });
     core.hub.publish('session:' + sessionId, 'turn.completed', { sessionId, turnId: 'fixture-turn' });
+    core.hub.publish('session:' + sessionId, 'turn.snapshot', {
+      sessionId, turns: [], projections: {}, queue: [],
+    });
     emit('replied');
   }
   if (line === 'status') emit('status', {

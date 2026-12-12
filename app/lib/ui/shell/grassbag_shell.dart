@@ -455,7 +455,14 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     final pos = _scrollCtrl.position;
     final maxExt = pos.maxScrollExtent;
     final gap = maxExt - pos.pixels;
-    if (GrassBagGlassConfig.thermalReliefLevel >= 2) {
+    // The first IME frame may be smaller than the navigation-bar inset:
+    // layout has no tail delta yet, even though the keyboard is rising. End
+    // only a still-active post-reply chase, not live typing or history reading.
+    final finishBeforeLift = _composerFocus.hasFocus &&
+        _scrollCtrl.allowImeAnchor &&
+        !ref.read(appProvider).isStreaming &&
+        (View.maybeOf(context)?.viewInsets.bottom ?? 0) > 0;
+    if (GrassBagGlassConfig.thermalReliefLevel >= 2 || finishBeforeLift) {
       if (gap > 0.01) {
         _scrollCtrl.chaseTo(maxExt);
       }
@@ -4959,6 +4966,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           backgroundColor: Colors.transparent,
           resizeToAvoidBottomInset: false,
           body: _ImeMotionCoordinator(
+            protectMessages: !shellSlice.isEmptyChat,
             child: Stack(
               children: [
                 mainBody,
@@ -5371,7 +5379,13 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
     final currentPixels = hasPixels ? pixels : oldPosition.pixels;
 
     if (_pendingImeAnchorDelta.abs() > 0.05) {
-      final delta = _pendingImeAnchorDelta;
+      // Some windows both resize and report a residual inset in the same
+      // frame. The tail accounts only for the latter. Consume the viewport
+      // change here as well, exactly once, before returning from layout.
+      final viewportDelta = oldPosition.hasViewportDimension && newPosition.hasViewportDimension
+          ? oldPosition.viewportDimension - newPosition.viewportDimension
+          : 0.0;
+      final delta = _pendingImeAnchorDelta + viewportDelta;
       final closingToRest = _imeClosingToRest;
       _pendingImeAnchorDelta = 0.0;
       _imeClosingToRest = false;
@@ -5391,28 +5405,27 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
         final nearBottomStrict = prevMax <= 12.0 || distFromPrevBottom <= 72.0;
         final nearBottomAnchored =
             controller.allowImeAnchor && distFromPrevBottom <= 180.0;
+        // The user may tap while the final Markdown block is still growing,
+        // before the streaming chase catches up. In that case the previous
+        // bottom remains owned by the app, not a user reading older turns.
+        final followingLiveTail = controller.allowImeAnchor &&
+            controller.stickToBottom && activity is IdleScrollActivity;
         final wasBottomAnchored =
-            _imeAnchorLatched || nearBottomStrict || nearBottomAnchored;
+            _imeAnchorLatched || nearBottomStrict || nearBottomAnchored || followingLiveTail;
         if (wasBottomAnchored) {
           if (delta > 0.05 && newPosition.maxScrollExtent > prevMax + 0.1) {
             _imeAnchorLatched = true;
             final growth = newPosition.maxScrollExtent - prevMax;
-            final extraContentGrowth = growth - delta;
-            final double shift;
-            if (controller.stickToBottom &&
-                activity is! DrivenScrollActivity &&
-                distFromPrevBottom <= 48.0 &&
-                extraContentGrowth > 0.1 &&
-                extraContentGrowth <= 64.0) {
-              // Both IME lift and a simultaneous streamed line happened on this frame.
-              shift = growth;
-            } else {
-              shift = math.min(delta, growth);
-            }
-            final nextPixels = (currentPixels + shift).clamp(
-              newPosition.minScrollExtent,
-              newPosition.maxScrollExtent,
-            );
+            final pinned = followingLiveTail ||
+                (controller.allowImeAnchor &&
+                    distFromPrevBottom <= 1.5 &&
+                    activity is IdleScrollActivity);
+            final nextPixels = pinned
+                ? newPosition.maxScrollExtent
+                : (currentPixels + math.min(delta, growth)).clamp(
+                    newPosition.minScrollExtent,
+                    newPosition.maxScrollExtent,
+                  );
             if (controller.stickToBottom &&
                 activity is! DrivenScrollActivity &&
                 (newPosition.maxScrollExtent - nextPixels) > 1.5) {
@@ -5583,9 +5596,10 @@ class _ImeMotionScope extends InheritedWidget {
 /// stage. Translates noisy/snap Android IME transitions into silky 120Hz critically-damped
 /// springs while locking 1:1 onto native OS frame-by-frame IME animations with zero gap!
 class _ImeMotionCoordinator extends StatefulWidget {
-  const _ImeMotionCoordinator({required this.child});
+  const _ImeMotionCoordinator({required this.child, required this.protectMessages});
 
   final Widget child;
+  final bool protectMessages;
 
   @override
   State<_ImeMotionCoordinator> createState() => _ImeMotionCoordinatorState();
@@ -5715,7 +5729,10 @@ class _ImeMotionCoordinatorState extends State<_ImeMotionCoordinator>
     //      back to 1:1 tracking the instant continuous OS stream frames arrive.
     final reduceMotion = mounted && GrassBagMotion.reduceMotion(context);
     final isInstantSnap = _consecutiveStreamFrames == 0 && delta.abs() > 210.0;
-    if (reduceMotion || !isInstantSnap) {
+    // A snap-open keyboard already occupies the reported space. A synthetic
+    // chase would paint the last reply and the input behind it for many frames.
+    // Empty-stage choreography and the unobstructed closing spring stay intact.
+    if (reduceMotion || !isInstantSnap || (widget.protectMessages && delta > 0)) {
       if (_insetCtrl.isAnimating) {
         _insetCtrl.stop();
       }
@@ -6114,6 +6131,7 @@ class _ChatCanvasArea extends ConsumerWidget {
         (s) => (
           turnsCount: s.turns.length,
           lastTurnKey: s.turns.isEmpty ? '' : s.turns.last.stableKey,
+          temporary: s.isTemporaryChat,
           hasMoreTurns: s.hasMoreTurns,
           loadingOlderTurns: s.loadingOlderTurns,
           sessionLoadError: s.sessionLoadError,
@@ -6130,9 +6148,15 @@ class _ChatCanvasArea extends ConsumerWidget {
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
 
-    final showLoading = slice.loadingSession && slice.turnsCount == 0;
-    final showError = !showLoading && slice.sessionLoadError != null && slice.turnsCount == 0;
-    final showEmpty = !showLoading && !showError && slice.isEmptyChat;
+    // An ephemeral transport ID is not a selected history entry. After a
+    // rejected first post it can remain valid while the composer restores
+    // the private draft. Reuse the same temporary starter, never the ordinary
+    // "resync history" card or its outgoing AnimatedSwitcher transition.
+    final temporaryStarter = slice.temporary && slice.turnsCount == 0;
+    final showLoading = !temporaryStarter && slice.loadingSession && slice.turnsCount == 0;
+    final showError = !temporaryStarter && !showLoading &&
+        slice.sessionLoadError != null && slice.turnsCount == 0;
+    final showEmpty = temporaryStarter || (!showLoading && !showError && slice.isEmptyChat);
     final showEmptySelectedSession =
         !showLoading && !showError && !showEmpty && slice.turnsCount == 0 && slice.activeSessionId != null;
     final showActiveList = !showLoading && !showError && !showEmpty && !showEmptySelectedSession;

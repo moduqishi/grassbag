@@ -62,13 +62,19 @@ class GrassBagScrollBehavior extends MaterialScrollBehavior {
 
   @override
   Widget buildScrollbar(BuildContext context, Widget child, ScrollableDetails details) {
-    return MediaQuery.removePadding(
-      context: context,
-      removeTop: true,
-      removeBottom: true,
-      removeLeft: true,
-      removeRight: true,
-      child: super.buildScrollbar(context, child, details),
+    // ScrollableState supplies its own context here. Reading MediaQuery.of
+    // from that context would recreate the ScrollPosition on every IME tick
+    // and lose the previous dimensions needed for same-frame anchoring.
+    // Only the scrollbar subtree should depend on the stripped padding.
+    return Builder(
+      builder: (inner) => MediaQuery.removePadding(
+        context: inner,
+        removeTop: true,
+        removeBottom: true,
+        removeLeft: true,
+        removeRight: true,
+        child: super.buildScrollbar(inner, child, details),
+      ),
     );
   }
 }

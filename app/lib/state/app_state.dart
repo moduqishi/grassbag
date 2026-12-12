@@ -9651,7 +9651,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // Temporary hosts can legitimately expose no persisted page, even
       // immediately after delivering the complete turn over the live stream.
       // An empty history snapshot is NOT a deletion event for this private UI.
-      if (state.isTemporaryChat && page.turns.isEmpty && prevTurns.isNotEmpty && !prevTurns.last.isStreaming) {
+      if (state.isTemporaryChat && page.turns.isEmpty && prevTurns.isNotEmpty) {
         if (state.loadingSession) state = state.copyWith(loadingSession: false);
         return;
       }
@@ -18644,6 +18644,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String? quoteTurnId,
     bool preserveClearedQueueToDraft = true,
     bool allowEphemeralRecovery = true,
+    String? recoveredBubbleKey,
   }) async {
     final rawTrimmed = text.trim();
     // Normalize leading full-width Chinese slash `／` so `／plan` / `／compact` execute identically to `/plan`.
@@ -19082,7 +19083,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : const <SessionGoalRecord>[];
 
       final nowMs = DateTime.now().millisecondsSinceEpoch;
-      final turnId = 'client-turn-$nowMs';
+      final turnId = temporary && !allowEphemeralRecovery
+          ? 'client-turn-$nowMs-$sendRunId'
+          : 'client-turn-$nowMs';
       final previewRefs = [
         for (final a in attached)
           {
@@ -19098,6 +19101,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       ];
       final initialTurn = NormalizedTurn(
         turnId: turnId,
+        // A confirmed pre-dispatch expiry may recreate the transport once,
+        // not the visible bubble. Never reuse the previous request ID.
+        stableKey: temporary && !allowEphemeralRecovery ? recoveredBubbleKey : null,
         status: 'streaming',
         userMessage: NormalizedUserMessage(
           id: 'u-$turnId',
@@ -19638,6 +19644,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               quoteTurnId: quoteTurnId,
               preserveClearedQueueToDraft: preserveClearedQueueToDraft,
               allowEphemeralRecovery: false,
+              recoveredBubbleKey: initialTurn.stableKey,
             );
           }
           rethrow;
@@ -19833,6 +19840,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             }
             return true;
           }
+          // A first reply on the live stream can beat a lost POST response.
+          // Only use that evidence on a new, single-send private channel that
+          // lacks request proofs. Never override an owner's negative proof or
+          // infer delivery from matching text on an existing conversation.
+          if (isEphemeralSend && mayHaveReachedHost &&
+              isBrandNewSession && prevTurnsSnapshot.isEmpty &&
+              trimmed.isNotEmpty && attached.isEmpty &&
+              !_ephemeralLeases.containsKey(sessionId) &&
+              !_cancelledSendRunIds.contains(sendRunId) &&
+              _isStillLive(sendClient, gen: sendGen) &&
+              state.isTemporaryChat && state.activeSessionId == sessionId &&
+              state.sessionRenderGen == tempGeneration &&
+              _turnReducer.turns.any((turn) =>
+                  turn.stableKey == initialTurn.stableKey &&
+                  !turn.turnId.startsWith('client-turn-') &&
+                  turn.userMessage?.id != initialTurn.userMessage?.id &&
+                  turn.userMessage?.text == trimmed &&
+                  turn.assistantText.isNotEmpty)) {
+            return true;
+          }
           // Only this explicit pre-dispatch rejection authorizes one fresh
           // session. An arbitrary 410 or a transport failure does not.
           if (allowEphemeralRecovery &&
@@ -19863,6 +19890,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               quoteTurnId: quoteTurnId,
               preserveClearedQueueToDraft: preserveClearedQueueToDraft,
               allowEphemeralRecovery: false,
+              recoveredBubbleKey: initialTurn.stableKey,
             );
           }
           final errDetail = formatReadableError(e);
@@ -20010,6 +20038,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               quoteTurnId: quoteTurnId,
               preserveClearedQueueToDraft: preserveClearedQueueToDraft,
               allowEphemeralRecovery: false,
+              recoveredBubbleKey: initialTurn.stableKey,
             );
           }
           if (!isEphemeralSend && trimmed.isNotEmpty) {
@@ -26264,10 +26293,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         }
       }
 
-      // Record live stream activity for stall watchdog after stale-turn filtering.
-      _lastStreamActivityMs = DateTime.now().millisecondsSinceEpoch;
-      _stallProbeCount = 0;
-      _lastStallProbeMs = 0;
+      // A temporary session has no durable history. Subscription snapshots
+      // may therefore be empty even *after* turn.start has promoted the
+      // optimistic ID. Replacing the reducer here would erase the prompt,
+      // cancel the watchdog and remount a second bubble on the first delta.
+      // Keep queue/projection updates above, but never treat an empty page as
+      // deletion, progress or proof of delivery. Explicit exit still purges.
+      final snapshot = type == 'turn.snapshot' ? data['turns'] : null;
+      final emptyPrivateSnapshot = state.isTemporaryChat &&
+          snapshot is List && snapshot.isEmpty &&
+          (_turnReducer.turns.isNotEmpty || state.turns.isNotEmpty);
+      if (!emptyPrivateSnapshot) {
+        _lastStreamActivityMs = DateTime.now().millisecondsSinceEpoch;
+        _stallProbeCount = 0;
+        _lastStallProbeMs = 0;
+      }
 
       // Independent per-channel recovery: both `session.stream_end` and `session.stream_error`
       // trigger bounded re-subscription + authoritative HTTP state calibration instead of
@@ -26294,7 +26334,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
 
       final hadNoOutputBefore = state.sendStage != SendStage.idle || _turnReducer.isActiveTurnEmpty;
-      final reduced = _turnReducer.apply(frame);
+      final reduced = !emptyPrivateSnapshot && _turnReducer.apply(frame);
       final isTurnDone = (type == 'turn.completed' ||
               type == 'turn.end' ||
               type == 'turn.error' ||

@@ -25,6 +25,7 @@ class _MockEphemeralHost {
   final List<String> readFileScopes = [];
   final List<Map<String, dynamic>> settingsWrites = [];
   final List<String> sentMessageSessionIds = [];
+  final List<String> attemptIds = [];
   final Set<String> expiredSessionIds = {};
   bool acknowledgeIsolation = true;
   bool advertiseEphemeral = true;
@@ -38,6 +39,7 @@ class _MockEphemeralHost {
   String? lastReply;
   int temporaryPageRequests = 0;
   Completer<void>? holdFirstCreate;
+  Completer<void>? holdMessageResponse;
   String currentBootId = 'boot-ephem-test';
   WebSocket? activeWs;
   int _ephemCounter = 0;
@@ -278,6 +280,8 @@ class _MockEphemeralHost {
         final payload = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
         lastPrompt = payload['text'] as String?;
         sentMessageSessionIds.add(sid);
+        attemptIds.add(payload['clientRequestId']?.toString() ?? '');
+        await holdMessageResponse?.future;
         if (rejectOwner) {
           await resJson({'error': {'code': 'gbridge/ephemeral_owner_changed', 'message': 'stale'}}, status: 409);
           return;
@@ -383,7 +387,12 @@ class _MockEphemeralHost {
     });
   }
 
-  Future<void> stop() => server.close(force: true);
+  Future<void> stop() async {
+    for (final gate in [holdFirstCreate, holdMessageResponse]) {
+      if (gate != null && !gate.isCompleted) gate.complete();
+    }
+    await server.close(force: true);
+  }
 }
 
 void main() {
@@ -612,7 +621,36 @@ void main() {
     expect(mockHost.deletedEphemeralIds, ['ephem-live-1', 'ephem-live-2']);
   });
 
-  for (final scenario in ['success', 'emptyPage', 'first410', 'failedCreate', 'failedMessage', 'legacy', 'bootChange', 'reconnect', 'warmReload', 'ownerChanged']) {
+  testWidgets('Only ordinary selected sessions show the history-empty card', (tester) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final ctrl = container.read(appProvider.notifier);
+    final theme = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme();
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: MaterialApp(theme: theme, home: const GrassBagShell()),
+    ));
+    await tester.pump(const Duration(milliseconds: 450));
+    ctrl.state = ctrl.state.copyWith(
+      activeSessionId: 'empty-normal',
+      isTemporaryChat: false,
+      loadingSession: false,
+      turns: const [],
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    final card = find.byKey(const ValueKey('empty-selected-session-stage'));
+    expect(card, findsOneWidget);
+    ctrl.state = ctrl.state.copyWith(isTemporaryChat: true);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(card, findsNothing);
+    expect(find.byKey(const ValueKey('empty-temp-chat-toggle')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 20));
+  });
+
+  for (final scenario in ['success', 'emptyPage', 'first410', 'failedCreate', 'failedMessage', 'legacy', 'bootChange', 'reconnect', 'warmReload', 'ownerChanged', 'emptySnapshot', 'lateAck']) {
     testWidgets('Temporary shell tap Send: $scenario', (tester) async {
       await tester.binding.setSurfaceSize(const Size(430, 932));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -644,9 +682,16 @@ void main() {
       mockHost.retainOnReload = scenario == 'warmReload' || scenario == 'ownerChanged';
       mockHost.rejectOwner = scenario == 'ownerChanged';
       mockHost.rejectCreate = scenario == 'failedCreate';
-      mockHost.rejectMessage = scenario == 'failedMessage';
+      mockHost.rejectMessage = scenario == 'failedMessage' || scenario == 'lateAck';
       mockHost.acknowledgeIsolation = scenario != 'legacy';
       if (scenario == 'first410') mockHost.expiredSessionIds.add('ephem-live-1');
+      final transient = scenario == 'emptySnapshot' || scenario == 'warmReload' ||
+          scenario == 'first410' || scenario == 'lateAck';
+      if (transient) {
+        mockHost.holdFirstCreate = Completer<void>();
+        mockHost.replyPageEmpty = true;
+      }
+      if (scenario == 'lateAck') mockHost.holdMessageResponse = Completer<void>();
       final theme = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme();
       await tester.pumpWidget(UncontrolledProviderScope(
         container: container,
@@ -672,20 +717,46 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
       await tester.pump();
 
+      final active = find.byKey(const ValueKey('active-chat-stage'));
+      final firstStage = transient ? tester.element(active) : null;
+      final bubble = transient ? ctrl.state.turns.single.stableKey : null;
+      void checkFrame() {
+        // Also catch an outgoing AnimatedSwitcher child retained for the fade.
+        expect(find.byKey(const ValueKey('empty-selected-session-stage')), findsNothing);
+        expect(find.text('该对话尚无消息记录'), findsNothing);
+        expect(find.byKey(const ValueKey('loading-chat-stage')), findsNothing);
+        if (!transient) return;
+        expect(tester.element(active), same(firstStage));
+        expect(ctrl.state.turns.single.stableKey, bubble);
+        expect(ctrl.state.turns.single.userMessage?.text, prompt);
+        expect(find.textContaining(prompt), findsWidgets);
+        expect(ctrl.state.pendingOutbox, isEmpty);
+        expect(ctrl.state.isTemporaryChat, isTrue);
+      }
+      Future<void> tickFrame() async {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 16));
+        checkFrame();
+      }
+      if (transient) {
+        checkFrame();
+        await tickFrame();
+        mockHost.holdFirstCreate!.complete();
+      }
       Future<void> tickUntil(bool Function() ready) async {
-        for (var n = 0; n < 50; n++) {
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
-          await tester.pump(const Duration(milliseconds: 25));
+        for (var n = 0; n < 60; n++) {
+          await tickFrame();
           if (ready()) break;
         }
         await tester.pump(const Duration(milliseconds: 450));
+        checkFrame();
       }
       final rejected = scenario == 'failedCreate' || scenario == 'failedMessage' ||
           scenario == 'legacy' || scenario == 'ownerChanged';
       await tickUntil(() => rejected
           ? mockHost.createPayloads.isNotEmpty && !ctrl.state.isStreaming
           : ctrl.state.activeSessionId != null && mockHost.sentMessageSessionIds.isNotEmpty &&
-              ctrl.state.sendStage == SendStage.awaitingFirstToken);
+              (scenario == 'lateAck' || ctrl.state.sendStage == SendStage.awaitingFirstToken));
       expect(mockHost.createPayloads, isNotEmpty, reason: 'Send must reach the session creation route');
       expect(ctrl.state.isTemporaryChat, isTrue);
       expect(ctrl.state.sessions.map((s) => s.id), ['sess-saved-1']);
@@ -744,9 +815,41 @@ void main() {
               'data': {'sessionId': sid, 'turnId': 't-1', ...data},
             }));
           }
-          frame(2, 'turn.start', {'userMessage': {'id': 'u-1', 'text': prompt}});
-          frame(3, 'turn.delta', {'chunk': {'type': 'text', 'delta': reply}});
-          frame(4, 'turn.completed', {});
+          var seq = 2;
+          Future<void> staleSnapshot() async {
+            if (!transient) return;
+            frame(seq++, 'turn.snapshot', {'turns': [], 'queue': [], 'projections': {}});
+            for (var i = 0; i < 5; i++) {
+              await tickFrame();
+            }
+          }
+          await staleSnapshot();
+          frame(seq++, 'turn.start', {'userMessage': {'id': 'u-1', 'text': prompt}});
+          if (transient) {
+            await tickUntil(() => ctrl.state.turns.single.turnId == 't-1');
+            expect(ctrl.state.turns.single.turnId, 't-1');
+            await staleSnapshot();
+            if (scenario == 'emptySnapshot') {
+              unawaited(ctrl.retryLoadActiveSession());
+              await tickUntil(() => !ctrl.state.loadingSession);
+              expect(ctrl.state.isStreaming, isTrue);
+            }
+          }
+          frame(seq++, 'turn.delta', {'chunk': {'type': 'text', 'delta': reply}});
+          if (transient) {
+            await tickUntil(() => ctrl.state.turns.single.assistantText.contains(reply));
+            await staleSnapshot();
+            expect(ctrl.state.turns.single.assistantText, contains(reply));
+            if (scenario == 'lateAck') {
+              mockHost.holdMessageResponse!.complete();
+              for (var i = 0; i < 5; i++) {
+                await tickFrame();
+              }
+              expect(ctrl.state.offlineUnsentNotice, isNull);
+            }
+          }
+          frame(seq++, 'turn.completed', {});
+          await staleSnapshot();
           await tickUntil(() => !ctrl.state.isStreaming);
           await tickUntil(() => mockHost.temporaryPageRequests > 0);
           expect(mockHost.temporaryPageRequests, greaterThan(0));
@@ -754,6 +857,14 @@ void main() {
           await tester.pump(const Duration(milliseconds: 350));
           expect(ctrl.state.isTemporaryChat, isTrue);
           expect(ctrl.state.turns.single.userMessage?.text, prompt);
+          if (scenario == 'first410') {
+            expect(mockHost.attemptIds.toSet(), hasLength(2));
+            expect(mockHost.attemptIds, everyElement(isNotEmpty));
+          }
+          expect(mockHost.sentMessageSessionIds, scenario == 'first410'
+              ? ['ephem-live-1', 'ephem-live-2'] : [sid]);
+          expect(ctrl.state.offlineUnsentNotice, isNull);
+          checkFrame();
           expect(find.textContaining(prompt), findsWidgets);
           expect(find.textContaining(reply), findsWidgets);
           expect(ctrl.state.sessions.map((s) => s.id), ['sess-saved-1']);

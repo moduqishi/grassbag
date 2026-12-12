@@ -126,9 +126,20 @@ void main() {
         expect(hot['subscribed'], true);
         expect(ctrl.state.offlineUnsentNotice, isNull);
         expect(ctrl.state.turns.single.userMessage?.text, '离线测试');
+        final stableKey = ctrl.state.turns.single.stableKey;
+        node.stdin.writeln('startWithSnapshot');
+        await message('started');
+        await until(() => ctrl.state.turns.lastOrNull?.turnId == 'fixture-turn');
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(ctrl.state.isStreaming, isTrue);
+        expect(ctrl.state.turns.single.stableKey, stableKey);
+        expect(ctrl.state.turns.single.userMessage?.text, '离线测试');
         node.stdin.writeln('reply');
         await message('replied');
         await until(() => !ctrl.state.isStreaming);
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+        expect(ctrl.state.turns.single.stableKey, stableKey);
+        expect(ctrl.state.turns.single.userMessage?.text, '离线测试');
         expect(ctrl.state.turns.single.combinedAssistantProse, contains('收到'));
       }
       expect(ctrl.state.pendingOutbox, isEmpty);

@@ -145,9 +145,7 @@ class GbMiniAppTestReport {
     if (failedChecks.isNotEmpty) {
       sb.writeln('\n#### 待修复/待优化检查项');
       for (final c in failedChecks.take(12)) {
-        final loc = c.file != null
-            ? ' (${c.file}${c.line != null ? ":${c.line}" : ""})'
-            : '';
+        final loc = c.file != null ? ' (${c.file}${c.line != null ? ":${c.line}" : ""})' : '';
         sb.writeln('- [${c.isFail ? "FAIL" : "WARN"}] ${c.title}$loc：${c.detail}');
       }
     }
@@ -171,6 +169,79 @@ typedef MiniAppBuildReview = ({
   List<String> deleted,
 });
 typedef MiniAppBuildApproval = Future<bool> Function(MiniAppBuildReview proposal);
+
+/// The model receives only an opaque handle after preflight. Approval consumes
+/// one exact, already-tested candidate; a second request cannot replace code
+/// under the reviewer's feet. Drafts never enter SharedPreferences or DSH files.
+class MiniAppReviewQueue {
+  MiniAppReviewQueue({this.ttl = const Duration(minutes: 3)});
+
+  final Duration ttl;
+  final _pending = <String, ({MiniAppBuildReview review, bool Function()? current, Timer expiry})>{};
+
+  String remember(MiniAppBuildReview review, bool Function()? current) {
+    while (_pending.length >= 3) {
+      _pending.remove(_pending.keys.first)?.expiry.cancel();
+    }
+    final rng = math.Random.secure();
+    final id = base64UrlEncode(List<int>.generate(18, (_) => rng.nextInt(256)));
+    final expiry = Timer(ttl, () => _pending.remove(id));
+    _pending[id] = (review: review, current: current, expiry: expiry);
+    return id;
+  }
+
+  MiniAppBuildReview? take(String id) {
+    final entry = _pending.remove(id);
+    entry?.expiry.cancel();
+    return entry == null || entry.current?.call() == false ? null : entry.review;
+  }
+
+  void clear() {
+    for (final entry in _pending.values) {
+      entry.expiry.cancel();
+    }
+    _pending.clear();
+  }
+}
+
+/// Derived from the bridge's registered definitions, never from a generic HTTP OK.
+class MiniAppToolAccess {
+  const MiniAppToolAccess(this.message, {this.tools = const {}});
+  final Set<String> tools;
+  final String message;
+  bool get canBuild => tools.containsAll({'miniapp_list', 'miniapp_build', 'miniapp_inspect'});
+  bool get canInvoke => tools.containsAll({'miniapp_list', 'miniapp_call_skill'});
+
+  String get invocationMessage =>
+      !canInvoke && tools.isNotEmpty ? '当前连接未提供技能调用工具，请更新插件。' : message;
+
+  factory MiniAppToolAccess.fromResponse(Map<String, dynamic> response) {
+    final caps = response['capabilities'];
+    if (response['ok'] != true || caps is! Map || caps['protocol'] != 2) {
+      return const MiniAppToolAccess('未检测到新版工具。请更新 App 或电脑端插件，也可以先复制需求。');
+    }
+    if (caps['ready'] != true) {
+      return MiniAppToolAccess(switch (caps['reason']) {
+        'ambiguous' => '有多个窗口连接，请只保留要操作的设备或窗口。',
+        'offline' => '设备尚未就绪，请在前台重新连接。',
+        _ => '小程序工具未就绪，请更新 App 和插件后重试。',
+      });
+    }
+    final names = caps['tools'];
+    final tools = names is List ? names.whereType<String>().toSet() : <String>{};
+    return MiniAppToolAccess(
+      tools.containsAll({'miniapp_list', 'miniapp_build', 'miniapp_inspect'})
+          ? '可以在设备上试用草稿。只有你确认后才保存。'
+          : '当前连接未提供完整创作工具，请更新插件。',
+      tools: tools,
+    );
+  }
+}
+
+typedef MiniAppSkillApproval = Future<bool> Function(
+  GbMiniAppSkillSpec skill,
+  Map<String, dynamic> args,
+);
 
 class GbMiniAppTestRunner {
   const GbMiniAppTestRunner._();
@@ -202,6 +273,7 @@ class GbMiniAppTestRunner {
   static final RegExp _bannedDomApiRe = RegExp(
     r'\b(document\.(?:getElementById|querySelector|createElement|body)|window\.alert)\b',
   );
+
   /// Executes the full 3-stage headless test suite on [package] (optionally overriding [files]).
   static Future<GbMiniAppTestReport> runFullSuite(
     GbMiniAppPackage package, {
@@ -218,13 +290,11 @@ class GbMiniAppTestRunner {
     var interactiveCount = 0;
     var uiOutline = '';
 
-    final effectivePkg = overrideFiles != null
-        ? package.copyWith(files: Map<String, String>.from(overrideFiles))
-        : package;
+    final effectivePkg =
+        overrideFiles != null ? package.copyWith(files: Map<String, String>.from(overrideFiles)) : package;
     final files = effectivePkg.files;
     final discoveredSkills = GbMiniAppSkillSpec.extractFromPackage(effectivePkg);
-    if (effectivePkg.isScripting &&
-        ScriptingPackageImporter.isExtensionOnly(effectivePkg.entryFile)) {
+    if (effectivePkg.isScripting && ScriptingPackageImporter.isExtensionOnly(effectivePkg.entryFile)) {
       syntaxErrors.add('系统扩展入口不能在应用中执行，已保留静态诊断');
       checks.add(GbMiniAppTestCheck(
           id: 'source_only',
@@ -336,11 +406,10 @@ class GbMiniAppTestRunner {
             ));
           }
         } catch (e) {
-          final lineMatch = RegExp(r'第\s*(\d+)\s*行|line\s*(\d+)', caseSensitive: false)
-              .firstMatch(e.toString());
-          final line = lineMatch != null
-              ? int.tryParse(lineMatch.group(1) ?? lineMatch.group(2) ?? '')
-              : null;
+          final lineMatch =
+              RegExp(r'第\s*(\d+)\s*行|line\s*(\d+)', caseSensitive: false).firstMatch(e.toString());
+          final line =
+              lineMatch != null ? int.tryParse(lineMatch.group(1) ?? lineMatch.group(2) ?? '') : null;
           final msg = '$path: $e';
           syntaxErrors.add(msg);
           checks.add(GbMiniAppTestCheck(
@@ -568,10 +637,11 @@ class GbMiniAppTestRunner {
         final fn = exports['runTests'] ?? exports['__test__'];
         if (fn is! ScriptingCallable) continue;
         final res = await fn.callAsync(const []).timeout(const Duration(seconds: 4));
-        final resolved =
-            res is ScriptingPromise ? await res.future.timeout(const Duration(seconds: 4)) : res;
+        final resolved = res is ScriptingPromise ? await res.future.timeout(const Duration(seconds: 4)) : res;
         if (resolved == false || (resolved is Map && resolved['ok'] == false)) {
-          final reason = resolved is Map ? (resolved['error'] ?? resolved['message'] ?? '自定义测试返回失败').toString() : 'runTests() 返回 false';
+          final reason = resolved is Map
+              ? (resolved['error'] ?? resolved['message'] ?? '自定义测试返回失败').toString()
+              : 'runTests() 返回 false';
           runtimeErrors.add('$mod: $reason');
           checks.add(GbMiniAppTestCheck(
             id: 'custom_test_$mod',
@@ -582,9 +652,8 @@ class GbMiniAppTestRunner {
             file: mod,
           ));
         } else {
-          final summary = resolved is Map && resolved['summary'] != null
-              ? resolved['summary'].toString()
-              : '自定义测试函数执行通过';
+          final summary =
+              resolved is Map && resolved['summary'] != null ? resolved['summary'].toString() : '自定义测试函数执行通过';
           checks.add(GbMiniAppTestCheck(
             id: 'custom_test_$mod',
             stage: 'custom_test',
@@ -692,7 +761,10 @@ class GbMiniAppTestRunner {
     List<String> syntaxErrors,
   ) {
     for (final s in skills) {
-      if (pkg.isScripting && s.mode != 'foreground' && !pkg.files.containsKey(s.entryFile) && !pkg.files.containsKey(pkg.entryFile)) {
+      if (pkg.isScripting &&
+          s.mode != 'foreground' &&
+          !pkg.files.containsKey(s.entryFile) &&
+          !pkg.files.containsKey(pkg.entryFile)) {
         syntaxErrors.add('技能 "${s.id}" 引用的入口文件 ${s.entryFile} 不存在');
         checks.add(GbMiniAppTestCheck(
           id: 'skill_static_${s.id}',
@@ -827,6 +899,8 @@ class GbMiniAppTestRunner {
     GrassBagAppState? appState,
     GrassBagController? appController,
     MiniAppBuildApproval? approveBuild,
+    MiniAppReviewQueue? reviews,
+    MiniAppSkillApproval? approveSkill,
     bool Function()? stillCurrent,
   }) async {
     if (appState?.isTemporaryChat == true) {
@@ -838,12 +912,7 @@ class GbMiniAppTestRunner {
     }
     final targetId = (payload['appId'] ?? payload['id'] ?? '').toString().trim();
     if (op != 'list' && op != 'call_skill' && targetId.startsWith(GbMiniAppRegistry.importPrefix)) {
-      return {
-        'ok': false,
-        'saved': false,
-        'retryable': false,
-        'error': '外部副本需由你在工坊内预览；不会自动读取、修改或运行'
-      };
+      return {'ok': false, 'saved': false, 'retryable': false, 'error': '外部副本需由你在工坊内预览；不会自动读取、修改或运行'};
     }
     switch (op) {
       case 'list':
@@ -856,16 +925,27 @@ class GbMiniAppTestRunner {
         final appId = (payload['appId'] ?? '').toString().trim();
         final skillId = (payload['skillId'] ?? '').toString().trim();
         final rawArgs = payload['args'];
+        if (rawArgs != null && rawArgs is! Map) {
+          return {
+            'ok': false,
+            'retryable': false,
+            'error': 'args 必须为 JSON 对象，请按 miniapp_list 的 parameters 提交'
+          };
+        }
         final args = rawArgs is Map ? Map<String, dynamic>.from(rawArgs) : <String, dynamic>{};
         final res = await GbMiniAppSkillRegistry.instance.invokeSkill(
           appId: appId,
           skillId: skillId,
           args: args,
           caller: 'dsh_ai',
+          requireApproval: reviews != null,
+          approve: approveSkill,
+          stillCurrent: stillCurrent,
           appState: appState,
           appController: appController,
         );
-        return res.toJson();
+        final result = res.toJson()..remove('consoleLogs');
+        return {...result, 'retryable': false};
 
       case 'test':
         final appId = (payload['appId'] ?? '').toString().trim();
@@ -886,7 +966,40 @@ class GbMiniAppTestRunner {
         if (pkg == null) {
           return <String, dynamic>{'ok': false, 'error': '未找到小程序 "$appId"'};
         }
-        final includeFiles = payload['includeFiles'] != false;
+        final file = payload['file'];
+        if (file != null) {
+          if (file is! String || !pkg.files.containsKey(file)) {
+            return {'ok': false, 'error': '未找到文件，请先读取 fileNames 列表'};
+          }
+          final source = pkg.files[file]!;
+          final offset = payload['offset'] ?? 0;
+          if (offset is! int ||
+              offset < 0 ||
+              offset > source.length ||
+              (offset < source.length && _lowSurrogate(source.codeUnitAt(offset)))) {
+            return {'ok': false, 'error': '请直接使用上一页的 nextOffset'};
+          }
+          if ((offset != 0 || payload.containsKey('revision')) && payload['revision'] != pkg.updatedAtMs) {
+            return {'ok': false, 'retryable': false, 'error': '文件版本已变化，请从头重新读取'};
+          }
+          if (source.startsWith('data:') && source.length > 256) {
+            return {'ok': false, 'error': '该文件为二进制资源，请在工坊查看'};
+          }
+          // Leave enough room for JSON escaping in the 32 KiB tool projection.
+          var end = math.min(offset + 4608, source.length);
+          if (end < source.length && _lowSurrogate(source.codeUnitAt(end))) end--;
+          return {
+            'ok': true,
+            'appId': pkg.id,
+            'revision': pkg.updatedAtMs,
+            'file': file,
+            'offset': offset,
+            'source': source.substring(offset, end),
+            if (end < source.length) 'nextOffset': end,
+          };
+        }
+        final longFiles = jsonEncode(pkg.files).length > 20000;
+        final includeFiles = payload['includeFiles'] != false && !longFiles;
         final skills = GbMiniAppSkillRegistry.instance.skillsForApp(pkg.id);
         return <String, dynamic>{
           'ok': true,
@@ -902,6 +1015,8 @@ class GbMiniAppTestRunner {
             'builtIn': pkg.builtIn,
             'revision': pkg.updatedAtMs,
           },
+          'fileNames': pkg.files.keys.toList(),
+          if (longFiles) 'readFiles': '使用 miniapp_inspect 的 file、revision 和 nextOffset 分页读取源码。',
           'skills': [for (final s in skills) s.toJson()],
           if (includeFiles)
             'files': <String, String>{
@@ -922,19 +1037,16 @@ class GbMiniAppTestRunner {
         if (pkg.requiresSkillConsent && mode != 'ide' && mode != 'studio' && mode != 'edit') {
           return {'ok': false, 'retryable': false, 'error': '请在工坊点预览，不会由 AI 自动运行新代码'};
         }
-        if (mode == 'ide' || mode == 'studio' || mode == 'edit') {
-          appController?.requestLaunchMiniApp(pkg, openInStudioIde: true);
-        } else {
-          appController?.requestLaunchMiniApp(pkg);
+        if (appController == null || !const {'run', 'ide', 'studio', 'edit'}.contains(mode)) {
+          return {'ok': false, 'retryable': false, 'error': '请在前台使用 run 或 ide 模式打开项目'};
         }
-        return <String, dynamic>{
+        appController.requestLaunchMiniApp(pkg, openInStudioIde: mode != 'run');
+        return {
           'ok': true,
           'appId': pkg.id,
-          'name': pkg.name,
           'mode': mode,
-          'message': mode == 'ide' || mode == 'studio' || mode == 'edit'
-              ? '已在设备上打开小程序「${pkg.name}」的 Studio IDE'
-              : '已在设备上运行小程序「${pkg.name}」',
+          'requested': true,
+          'message': '已请求打开「${pkg.name}」，请在设备上确认实际显示。',
         };
 
       case 'build':
@@ -943,6 +1055,7 @@ class GbMiniAppTestRunner {
           appState: appState,
           appController: appController,
           approveBuild: approveBuild,
+          reviews: reviews,
           stillCurrent: stillCurrent,
         );
 
@@ -951,15 +1064,27 @@ class GbMiniAppTestRunner {
     }
   }
 
+  static bool _lowSurrogate(int c) => c >= 0xdc00 && c <= 0xdfff;
+
   static Future<Map<String, dynamic>> _handleBuildRpc({
     required Map<String, dynamic> payload,
     GrassBagAppState? appState,
     GrassBagController? appController,
     MiniAppBuildApproval? approveBuild,
+    MiniAppReviewQueue? reviews,
     bool Function()? stillCurrent,
   }) async {
     Map<String, dynamic> reject(String message, {bool retryable = false}) =>
         {'ok': false, 'saved': false, 'error': message, 'retryable': retryable};
+    final proposalId = payload['proposalId'];
+    if (proposalId != null) {
+      if (proposalId is! String || payload.keys.any((k) => k != 'proposalId' && k != 'openAfter')) {
+        return reject('提交审核时只传 proposalId，不可替换已预检的源码。');
+      }
+      final proposal = reviews?.take(proposalId);
+      if (proposal == null) return reject('草稿已过期、已使用或对话已变化，未保存。请确认后重新预检。');
+      return _applyReview(proposal, approveBuild, stillCurrent, appController, payload['openAfter'] == true);
+    }
     final rawId = (payload['appId'] ?? payload['id'] ?? '').toString().trim();
     final name = (payload['name'] ?? '').toString().trim();
     final description = (payload['description'] ?? payload['subtitle'] ?? '').toString().trim();
@@ -977,13 +1102,16 @@ class GbMiniAppTestRunner {
     if (existing != null && (existing.builtIn || !existing.isScripting || existing.importedCopy)) {
       return reject('原始项目不能由此工具覆盖，请使用新 ID 创建副本');
     }
+    if (reviews != null && existing != null && !payload.containsKey('baseRevision')) {
+      return reject('请先 miniapp_inspect，使用 app.revision 作为 baseRevision 修改已有项目。');
+    }
     if (payload.containsKey('baseRevision') && payload['baseRevision'] != existing?.updatedAtMs) {
       return reject('项目已变化，请先重新检查并确认修改');
     }
     if (rawFiles is! Map ||
         rawFiles.length > 256 ||
-        rawFiles.entries.any((e) =>
-            e.key is! String || !isSafeScriptingPath(e.key as String) || e.value is! String) ||
+        rawFiles.entries
+            .any((e) => e.key is! String || !isSafeScriptingPath(e.key as String) || e.value is! String) ||
         (rawDeletes != null &&
             (rawDeletes is! List ||
                 rawDeletes.length > 256 ||
@@ -1038,11 +1166,10 @@ class GbMiniAppTestRunner {
     if (declared != null && declared is! String) {
       return reject('script.json:1:1 入口必须是字符串', retryable: true);
     }
-    final resolvedEntry = (entryFile.isNotEmpty
-            ? entryFile
-            : (declared?.toString() ?? existing?.entryFile ?? 'index.tsx'))
-        .trim()
-        .replaceFirst(RegExp(r'^\./'), '');
+    final resolvedEntry =
+        (entryFile.isNotEmpty ? entryFile : (declared?.toString() ?? existing?.entryFile ?? 'index.tsx'))
+            .trim()
+            .replaceFirst(RegExp(r'^\./'), '');
     if (!isScriptModule(resolvedEntry) ||
         mergedFiles[resolvedEntry]?.trim().isNotEmpty != true ||
         ScriptingPackageImporter.isExtensionOnly(resolvedEntry)) {
@@ -1126,22 +1253,59 @@ class GbMiniAppTestRunner {
       for (final k in existing?.files.keys ?? const <String>[])
         if (!pkg.files.containsKey(k)) k
     ]..sort();
+    final proposal = (previous: existing, candidate: pkg, report: report, changed: changed, deleted: deleted);
+    if (stillCurrent?.call() == false) return reject('对话已变化，未保存。');
+    if (reviews != null || payload['previewOnly'] == true) {
+      return {
+        'ok': true,
+        'saved': false,
+        'preview': true,
+        if (reviews != null) 'proposalId': reviews.remember(proposal, stillCurrent),
+        'changedFiles': changed,
+        'deletedFiles': deleted,
+        'permissions': pkg.permissions,
+        if (existing != null) 'baseRevision': existing.updatedAtMs,
+        'next': reviews == null ? '只读预检，未保存。' : '说明变化后仅传 proposalId 调用 miniapp_build，在设备试用和确认。',
+        ...summary,
+      };
+    }
+    return _applyReview(proposal, approveBuild, stillCurrent, appController, openAfter);
+  }
+
+  static Future<Map<String, dynamic>> _applyReview(
+    MiniAppBuildReview proposal,
+    MiniAppBuildApproval? approveBuild,
+    bool Function()? stillCurrent,
+    GrassBagController? appController,
+    bool openAfter,
+  ) async {
+    final registry = GbMiniAppRegistry.instance;
+    final (:previous, :candidate, :report, :changed, :deleted) = proposal;
+    final pkg = candidate;
+    final existing = previous;
+    final summary = <String, dynamic>{
+      'appId': pkg.id,
+      'name': pkg.name,
+      'fileCount': pkg.files.length,
+      'testReport': report.toJson(),
+      'testMarkdown': report.toAiFeedbackMarkdown(),
+    };
+    Map<String, dynamic> reject(String message) =>
+        {'ok': false, 'saved': false, 'retryable': false, 'error': message};
+    if (registry.findById(pkg.id)?.updatedAtMs != existing?.updatedAtMs) {
+      return {...summary, ...reject('项目已变化，请重新检查后再修改。')};
+    }
     if (approveBuild == null || stillCurrent?.call() == false) {
       return {...summary, ...reject('没有可接受变更的前台页面，未保存')};
     }
-    final approved = await approveBuild((
-      previous: existing,
-      candidate: pkg,
-      report: report,
-      changed: changed,
-      deleted: deleted
-    )).timeout(const Duration(seconds: 40), onTimeout: () => false);
+    final approved =
+        await approveBuild(proposal).timeout(const Duration(seconds: 120), onTimeout: () => false);
     if (!approved || stillCurrent?.call() == false) {
       return {...summary, ...reject('未获确认或对话已变化，未保存。请勿自动重试。')};
     }
     try {
-      final saved = await registry.saveIfCurrent(pkg,
-          revision: existing?.updatedAtMs, stillCurrent: stillCurrent);
+      final saved =
+          await registry.saveIfCurrent(pkg, revision: existing?.updatedAtMs, stillCurrent: stillCurrent);
       if (!saved) return {...summary, ...reject('审批期间项目已被修改，保留最新版本，请重新读取。')};
     } catch (_) {
       return {...summary, ...reject('无法保存到设备，原项目已保留。请检查存储空间。')};

@@ -136,11 +136,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   late final GrassBagController _reviewController;
-  Future<bool> _confirmProject(MiniAppBuildReview proposal) async {
+  Future<bool> _confirmProject(MiniAppBuildReview proposal) =>
+      _reviewDeviceAction(() => reviewMiniAppBuild(context, ref, proposal));
+
+  Future<bool> _confirmSkill(GbMiniAppSkillSpec skill, Map<String, dynamic> args) =>
+      _reviewDeviceAction(() => reviewMiniAppSkillCall(context, ref, skill, args));
+
+  Future<bool> _reviewDeviceAction(Future<bool> Function() present) async {
     if (!mounted || widget.isSplashCovered || _reviewingMiniApp) return false;
     _reviewingMiniApp = true;
     try {
-      return await reviewMiniAppBuild(context, ref, proposal);
+      return await present();
     } finally {
       _reviewingMiniApp = false;
       if (mounted) unawaited(_reviewPendingMiniApps());
@@ -152,6 +158,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     super.initState();
     _reviewController = ref.read(appProvider.notifier);
     _reviewController.reviewMiniAppBuild = _confirmProject;
+    _reviewController.reviewMiniAppSkill = _confirmSkill;
     WidgetsBinding.instance.addObserver(this);
     _drawerCtrl = AnimationController(
       vsync: this,
@@ -241,7 +248,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           package: pkg,
           onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
           onEditSchema: () => _openImportedMiniApp(pkg, openInStudioIde: true),
-          onAiTune: (ctxPrompt) {
+          onAiTune: (ctxPrompt) async {
             if (!mounted) return;
             final hasError = ctxPrompt.contains('出现以下问题');
             final prompt = GbMiniAppAiSkill.buildMainChatPrompt(
@@ -249,14 +256,12 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               package: pkg,
               preferScripting: pkg.isScripting,
             );
-            unawaited(
-              ref.read(appProvider.notifier).handOffMiniAppToMainChat(
-                    prompt: prompt,
-                    package: pkg,
-                    autoSend: hasError,
-                  ),
-            );
-            Navigator.of(context).popUntil((r) => r.isFirst);
+            final accepted = await ref.read(appProvider.notifier).handOffMiniAppToMainChat(
+                  prompt: prompt,
+                  package: pkg,
+                  autoSend: false,
+                );
+            if (mounted && accepted) Navigator.of(context).popUntil((r) => r.isFirst);
           },
         ),
       ),
@@ -312,6 +317,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   void dispose() {
     if (_reviewController.reviewMiniAppBuild == _confirmProject) {
       _reviewController.reviewMiniAppBuild = null;
+    }
+    if (_reviewController.reviewMiniAppSkill == _confirmSkill) {
+      _reviewController.reviewMiniAppSkill = null;
     }
     WidgetsBinding.instance.removeObserver(this);
     _phoneDrawerPrewarmTimer?.cancel();

@@ -387,6 +387,15 @@ class _ScNodeWidget extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (engine.restrictedPreview && !node.isFragment && !const {
+      'Navigation', 'NavigationStack', 'NavigationView', 'ScrollView',
+      'VStack', 'HStack', 'ZStack', 'LazyVStack', 'LazyHStack', 'Group',
+      'Text', 'Button', 'Divider', 'Spacer', 'Toggle', 'Slider', 'ProgressView',
+      'List', 'Form', 'Section', 'TextField', 'TextEditor', 'Label', 'Picker',
+      'Stepper', 'Gauge', 'LabeledContent', 'RoundedRectangle', 'Rectangle', 'Circle',
+    }.contains(node.tag)) {
+      return Text('试用中已隔离：${node.tag}', style: TextStyle(color: GrassBagTokens.of(context).text3));
+    }
     if (_asBool(props['hidden'])) return const SizedBox.shrink();
 
     final rawScheme = props['preferredColorScheme']?.toString().trim().toLowerCase();

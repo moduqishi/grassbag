@@ -87,7 +87,7 @@ test('pinned Cordis + DSH tool pipeline + spill policy retain every miniapp resu
   const warnings = [];
   let fixture, bridge, dispatches = 0;
   const hub = {
-    clients: new Map([['demo', { welcomed: true, channels: new Set(['host']) }]]),
+    clients: new Map([['demo', { welcomed: true, channels: new Set(['host', 'miniapp:v2']) }]]),
     publish(channel, type, data) {
       assert.equal(channel, 'host');
       assert.equal(type, 'miniapp.rpc');
@@ -107,13 +107,15 @@ test('pinned Cordis + DSH tool pipeline + spill policy retain every miniapp resu
       });
       assert.equal(kind, 'dispatch');
       const dispatched = await pipeline.dispatch(exec);
-      assert.deepEqual(dispatched.result.value, value);
+      const result = name === 'miniapp_list'
+        ? { ...value, capabilities: bridge.capabilities(), cached: false } : value;
+      assert.deepEqual(dispatched.result.value, result);
       const final = await pipeline.complete(exec, dispatched);
       if (final.isError) {
         failures.push([name, final.content[0]?.text]);
         continue;
       }
-      assert.deepEqual(final.value, value);
+      assert.deepEqual(final.value, result);
       verify(final.content, expected);
     }
     assert.equal(dispatches, cases.length);

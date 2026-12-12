@@ -8265,7 +8265,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   void _scheduleMiniAppCatalogSync({GbridgeClient? clientOverride}) {
     final target = clientOverride ?? _liveClient;
-    if (target == null || target.isVanillaDirect) {
+    if (target == null || target.isVanillaDirect || state.isTemporaryChat) {
       _miniAppCatalogSyncTimer?.cancel();
       _miniAppCatalogSyncTimer = null;
       return;
@@ -8280,20 +8280,29 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     });
   }
 
-  /// Immediately pushes installed Mini-Apps & enabled AI Skills to `dsh-gbridge`
-  /// so DSH AI agents can invoke them directly as native `miniapp_*` tools.
-  Future<bool> syncMiniAppCatalogNow({GbridgeClient? clientOverride}) async {
+  Future<MiniAppToolAccess> checkMiniAppTools({GbridgeClient? clientOverride}) async {
+    if (state.isTemporaryChat) return const MiniAppToolAccess('临时聊天不传递小程序数据，请切回普通对话。');
     final client = clientOverride ?? _liveClient;
-    if (client == null || client.isVanillaDirect) return false;
+    if (client == null) return const MiniAppToolAccess('当前未连接。可以先写好需求，连接后再发送。');
+    if (client.isVanillaDirect) return const MiniAppToolAccess('直连模式只能生成草稿。设备试用需连接带插件的 DSH。');
+    final lifetime = _temporaryLifetime;
+    final host = state.activeHostId;
+    bool current() => mounted && identical(_liveClient, client) &&
+        host == state.activeHostId && !state.isTemporaryChat && lifetime == _temporaryLifetime;
+    const changed = MiniAppToolAccess('连接已变化，请重新检查。');
     try {
       await GbMiniAppSkillRegistry.instance.ensureLoaded();
+      if (!current()) return changed;
       final payload = GbMiniAppSkillRegistry.instance.buildCatalogPayload();
-      final res = await client.syncMiniAppCatalog(payload);
-      return res['ok'] == true;
+      final response = await client.syncMiniAppCatalog(payload).timeout(const Duration(seconds: 4));
+      return current() ? MiniAppToolAccess.fromResponse(response) : changed;
     } catch (_) {
-      return false;
+      return const MiniAppToolAccess('未能检查设备工具。请检查连接或复制需求。');
     }
   }
+
+  Future<bool> syncMiniAppCatalogNow({GbridgeClient? clientOverride}) async =>
+      (await checkMiniAppTools(clientOverride: clientOverride)).canInvoke;
 
   /// Hands off a Mini-App build, debug, or tuning task directly to GrassBag's Main AI Chat
   /// instead of duplicating a separate AI chat surface inside Studio IDE.
@@ -8379,15 +8388,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               : '已填入主对话输入框，连接 DSH 后即可发送'),
       tone: ToastTone.info,
     );
-    return false;
+    return true;
   }
 
   MiniAppBuildApproval? reviewMiniAppBuild;
+  MiniAppSkillApproval? reviewMiniAppSkill;
+  final _miniAppReviews = MiniAppReviewQueue();
+  final _recentMiniAppCalls = <String>{};
 
   Future<void> _handleIncomingMiniAppRpc(
     GbridgeClient client, {
     required String callId,
     required String op,
+    required bool compatible,
+    required String originSession,
     required Map<String, dynamic> payload,
   }) async {
     try {
@@ -8397,16 +8411,28 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       bool current() =>
           mounted &&
           identical(_liveClient, client) &&
+          client.stream.phase == ConnectionPhase.connected &&
           hostId == state.activeHostId &&
           session == state.activeSessionId &&
           !state.isTemporaryChat &&
           lifetime == _temporaryLifetime;
+      if (!compatible || !current() || (originSession.isNotEmpty && originSession != session)) {
+        await client.respondMiniAppRpc(
+          callId: callId,
+          ok: false,
+          result: const {'ok': false, 'retryable': false},
+          error: !compatible ? '请更新电脑端 GrassBag 插件以使用设备确认。未执行。' : '原对话不在前台或已切换。未执行。',
+        );
+        return;
+      }
       final result = await GbMiniAppTestRunner.handleDshMiniAppRpc(
         op: op,
         payload: payload,
         appState: state,
         appController: this,
         approveBuild: reviewMiniAppBuild,
+        approveSkill: reviewMiniAppSkill,
+        reviews: _miniAppReviews,
         stillCurrent: current,
       );
       if (!identical(_liveClient, client)) return;
@@ -8416,7 +8442,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         result: result,
         error: result['ok'] == false ? result['error']?.toString() : null,
       );
-      if (op == 'build') {
+      if (op == 'build' && result['saved'] == true) {
         _scheduleMiniAppCatalogSync(clientOverride: client);
       }
     } catch (e) {
@@ -9053,6 +9079,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     _temporaryLifetime++;
+    _miniAppReviews.clear();
     _ephemeralDraftByHost.remove(state.activeHostId);
     _turnReducer.replaceAll(const []);
     _userNavigatedSinceHostBind = true;
@@ -21873,6 +21900,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _welcomeSub = null;
     _phaseSub = null;
     _liveClient = null;
+    _miniAppReviews.clear();
     _bootstrapClient = null;
 
     if (streamSub != null) unawaited(streamSub.cancel().catchError((_) {}));
@@ -23851,6 +23879,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           _armLocalReconnectEscalation(client);
         }
         final isLost = phase == ConnectionPhase.disconnected || phase == ConnectionPhase.error;
+        if (isLost || phase == ConnectionPhase.reconnecting) _miniAppReviews.clear();
         state = state.copyWith(
           connectionPhase: phase,
           streamStalled: (isLost && state.isStreaming) ? true : state.streamStalled,
@@ -23980,6 +24009,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // Register desired subscriptions SYNCHRONOUSLY before awaiting `connect()` so the stream
     // client replays them immediately upon `welcome` with zero missed frames in the gap!
     client.stream.subscribe('host');
+    if (!client.isVanillaDirect) client.stream.subscribe('miniapp:v2');
     _scheduleMiniAppCatalogSync(clientOverride: client);
     final activeSid = state.activeSessionId;
     if (activeSid != null && !activeSid.startsWith('pending-session-')) {
@@ -26529,12 +26559,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final op = data['op']?.toString().trim() ?? '';
         final rawPayload = data['payload'];
         final payload = rawPayload is Map ? Map<String, dynamic>.from(rawPayload) : <String, dynamic>{};
-        if (callId.isNotEmpty && op.isNotEmpty) {
+        if (callId.isNotEmpty && callId.length <= 128 && op.isNotEmpty && _recentMiniAppCalls.add(callId)) {
+          if (_recentMiniAppCalls.length > 512) _recentMiniAppCalls.remove(_recentMiniAppCalls.first);
           unawaited(
             _handleIncomingMiniAppRpc(
               client,
               callId: callId,
               op: op,
+              compatible: data['protocol'] == 2 && rawPayload is Map,
+              originSession: data['sessionId']?.toString() ?? '',
               payload: payload,
             ),
           );
@@ -29237,6 +29270,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   void dispose() {
     GbMiniAppSkillRegistry.instance.removeListener(_onMiniAppSkillsChanged);
     _miniAppCatalogSyncTimer?.cancel();
+    _miniAppReviews.clear();
     _appUpdateMirrorProbeAbort?.call();
     _appUpdateMirrorProbeAbort = null;
     _toastTimer?.cancel();

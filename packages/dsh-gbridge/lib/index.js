@@ -1233,6 +1233,7 @@ export function createGbridgeCore(ctx, options = {}) {
       v: 1,
       active: miniAppToolsState.active,
       registeredTools: miniAppToolsState.registered,
+      capabilities: miniAppToolsState.capabilities(),
       ...miniAppToolsState.getCatalog(),
     });
   }, { domain: 'meta' });
@@ -1254,6 +1255,7 @@ export function createGbridgeCore(ctx, options = {}) {
       appCount: updated.apps.length,
       skillCount: updated.skills.length,
       registeredTools: miniAppToolsState.registered,
+      capabilities: miniAppToolsState.capabilities(),
     });
   }, { domain: 'meta' });
 
@@ -1272,7 +1274,7 @@ export function createGbridgeCore(ctx, options = {}) {
       throw new GbridgeError(400, 'gbridge/missing_call_id', 'callId is required');
     }
     const payload = body?.ok === false
-      ? { ok: false, error: String(body?.error ?? 'miniapp RPC failed'), ...(body?.result && typeof body.result === 'object' ? body.result : {}) }
+      ? { ...(body?.result && typeof body.result === 'object' ? body.result : {}), ok: false, error: String(body?.error ?? 'miniapp RPC failed') }
       : (body?.result && typeof body.result === 'object' ? body.result : { ok: true, result: body?.result ?? null });
     const resolved = miniAppToolsState.resolveRpcResult(callId, payload);
     sendJson(res, 200, { v: 1, ok: true, resolved });

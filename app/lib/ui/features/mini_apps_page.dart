@@ -63,7 +63,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     );
   }
 
-  void _handOffMiniAppToMainChat(GbMiniAppPackage pkg, String ctxPrompt) {
+  Future<void> _handOffMiniAppToMainChat(GbMiniAppPackage pkg, String ctxPrompt) async {
     if (pkg.importedCopy || ref.read(appProvider).isTemporaryChat) {
       ref
           .read(appProvider.notifier)
@@ -76,14 +76,9 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
       package: pkg,
       preferScripting: pkg.isScripting,
     );
-    unawaited(
-      ref.read(appProvider.notifier).handOffMiniAppToMainChat(
-            prompt: prompt,
-            package: pkg,
-            autoSend: false,
-          ),
-    );
-    if (mounted) {
+    final ready = await ref.read(appProvider.notifier).handOffMiniAppToMainChat(
+          prompt: prompt, package: pkg, autoSend: false);
+    if (mounted && ready) {
       Navigator.of(context).popUntil((r) => r.isFirst);
     }
   }
@@ -352,16 +347,20 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
         : (presets.isNotEmpty ? presets.first.id : 'standard');
     var modeIndex = 0; // 0 = Scripting TSX, 1 = 声明式 JSON
     var includeAiSkill = false;
+    var advanced = false;
+    var sending = false;
+    String? problem;
+    var access = appCtrl.checkMiniAppTools();
     const starterIdeas = <({String label, String prompt, String check})>[
       (
         label: '智能记账本',
         check: '新增 20 元支出再撤销，分类和月合计都要同步更新。',
-        prompt: '做一个手机端精致的个人记账本：支持快速记一笔支出/收入、分类图表统计、Storage 持久化，并接入 GrassBag.ai 一键分析本月消费建议',
+        prompt: '做一个离线记账本：快速记录收支，按月查看分类统计，重开后记录还在。',
       ),
       (
         label: '习惯打卡',
         check: '同一天重复打卡不会多算，撤销后统计能回退。',
-        prompt: '做一个每日习惯打卡与连续天数追踪小程序：带打卡热力/柱状图、Haptic 反馈与 AI 每日复盘总结',
+        prompt: '做一个每日习惯打卡小程序，能看到连续天数、每周进度和最近的记录。',
       ),
       (
         label: '番茄专注',
@@ -377,8 +376,8 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
 
     await showGrassBagSheet<void>(
       context,
-      title: '用 DSH 主对话构建小程序',
-      subtitle: '选个例子或写下想法。AI 先做可用版本，再根据自测结果修改。',
+      title: '用 AI 构建小程序',
+      subtitle: '写下想法，或选个例子。先试用，满意再保存。',
       icon: CupertinoIcons.sparkles,
       bodyBuilder: (sheetCtx) {
         final t = GrassBagTokens.of(sheetCtx);
@@ -397,32 +396,6 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: [
-                GrassBagSegmentedControl(
-                  labels: const ['Scripting TSX（推荐）', '声明式 JSON'],
-                  selectedIndex: modeIndex,
-                  tier: tier,
-                  onSelected: (i) => setSheetState(() => modeIndex = i),
-                ),
-                if (presets.isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    height: 34,
-                    child: ListView.separated(
-                      scrollDirection: Axis.horizontal,
-                      itemCount: presets.length,
-                      separatorBuilder: (_, __) => const SizedBox(width: 6),
-                      itemBuilder: (_, idx) {
-                        final p = presets[idx];
-                        return GrassBagFilterChip(
-                          label: p.name,
-                          selected: p.id == selectedPresetId,
-                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                          onTap: () => setSheetState(() => selectedPresetId = p.id),
-                        );
-                      },
-                    ),
-                  ),
-                ],
                 const SizedBox(height: 10),
                 SizedBox(
                   height: 32,
@@ -498,29 +471,82 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                       ),
                     ],
                     const SizedBox(height: 8),
-                    Text(
-                      connected
-                          ? '使用「$selectedPresetName」。先在主对话检查需求，再点发送。'
-                          : '当前未连接，可先准备需求，连接后再发送。',
-                      style: TextStyle(fontSize: 11.5, height: 1.45, color: t.text3),
+                    FutureBuilder<MiniAppToolAccess>(
+                      future: access,
+                      builder: (_, snapshot) {
+                        final tools = snapshot.data;
+                        final message = !preferScripting
+                            ? 'JSON 模式提供草案，需手动检查导入。'
+                            : tools?.message ?? '正在检查设备上的小程序工具…';
+                        return Row(children: [
+                          Expanded(child: Text(message,
+                              style: TextStyle(fontSize: 12, height: 1.45,
+                                  color: tools?.canBuild == true ? t.ok : t.text2))),
+                          if (preferScripting && tools != null && !tools.canBuild && connected)
+                            TextButton(onPressed: () => setSheetState(() {
+                              access = appCtrl.checkMiniAppTools();
+                            }), child: const Text('重试')),
+                        ]);
+                      },
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    icon: Icon(advanced ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down, size: 12),
+                    onPressed: () => setSheetState(() => advanced = !advanced),
+                    label: Text(advanced ? '收起设置' : '高级设置 · $selectedPresetName'),
+                  ),
+                ),
+                if (advanced) ...[
+                  GrassBagSegmentedControl(
+                    labels: const ['Scripting TSX（推荐）', '声明式 JSON'],
+                    selectedIndex: modeIndex,
+                    tier: tier,
+                    onSelected: (i) => setSheetState(() => modeIndex = i),
+                  ),
+                  if (presets.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      height: 34,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: presets.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 6),
+                        itemBuilder: (_, idx) {
+                          final p = presets[idx];
+                          return GrassBagFilterChip(
+                            label: p.name,
+                            selected: p.id == selectedPresetId,
+                            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                            onTap: () => setSheetState(() => selectedPresetId = p.id),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                ],
+                if (problem != null)
+                  Padding(padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(problem!, style: TextStyle(color: t.warn, fontSize: 13))),
                 GrassBagPrimaryGlassButton(
-                  label: connected ? '到主对话确认需求' : '填入主对话输入框',
+                  label: sending ? '准备中…' : (connected ? '到主对话确认需求' : '填入主对话输入框'),
                   icon: CupertinoIcons.sparkles,
-                  height: 44,
+                  height: 46,
                   tier: tier,
-                  onTap: () {
+                  onTap: () async {
+                    if (sending) return;
                     if (ideaCtrl.text.trim().isEmpty) {
-                      appCtrl.showToast('写下想法，或者点一个示例', tone: ToastTone.info);
+                      setSheetState(() => problem = '写下想法，或者点一个例子。');
                       return;
                     }
                     if (appCtrl.getComposerDraftForActiveHost().trim().isNotEmpty) {
-                      appCtrl.showToast('主对话中有未发送的草稿，请先处理，或复制需求', tone: ToastTone.warn);
+                      setSheetState(() => problem = '主对话有未发送的草稿。请先处理，或复制这份需求。');
                       return;
                     }
+                    setSheetState(() { sending = true; problem = null; });
                     final prompt = GbMiniAppAiSkill.buildMainChatPrompt(
                       userInstruction: ideaCtrl.text.trim(),
                       acceptance: acceptanceCtrl.text.trim(),
@@ -528,17 +554,26 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                       includeAiSkill: preferScripting && includeAiSkill,
                       isNewApp: true,
                     );
-                    Navigator.of(sheetCtx).pop();
-                    unawaited(
-                      appCtrl.handOffMiniAppToMainChat(
+                    var accepted = false;
+                    try {
+                      accepted = await appCtrl.handOffMiniAppToMainChat(
                         prompt: prompt,
                         presetId: selectedPresetId,
                         autoSend: false,
-                      ),
-                    );
-                    if (mounted) {
-                      Navigator.of(context).popUntil((r) => r.isFirst);
+                      );
+                    } catch (_) {
+                      // Keep the brief editable if applying the preset or routing fails.
+                    } finally {
+                      if (ctx.mounted && !accepted) {
+                        setSheetState(() {
+                          sending = false;
+                          problem = '没有切换对话，需求还在。请检查当前连接或复制需求。';
+                        });
+                      }
                     }
+                    if (!accepted || !sheetCtx.mounted || !mounted) return;
+                    Navigator.of(sheetCtx).pop();
+                    Navigator.of(context).popUntil((r) => r.isFirst);
                   },
                 ),
                 const SizedBox(height: 8),
@@ -546,36 +581,33 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                   children: [
                     Expanded(
                       child: GrassBagSecondaryGlassButton(
-                        label: '复制 Skill 提示词',
+                        label: '复制需求',
                         icon: CupertinoIcons.doc_on_doc,
-                        height: 40,
+                        height: 44,
                         tier: tier,
                         onTap: () async {
-                          final starter = preferScripting
-                              ? createBlankScriptingTemplate()
-                              : _createBlankDeclarativeTemplate();
-                          final prompt = GbMiniAppAiSkill.buildIdePrompt(
-                            userInstruction: ideaCtrl.text.trim().isEmpty
-                                ? '请从零构建一个完整精致的原生小程序'
-                                : ideaCtrl.text.trim(),
-                            package: starter,
-                            projectFiles: starter.files,
-                            activeFile: starter.entryFile,
-                            includeFullSkill: true,
-                            presetName: selectedPresetName,
+                          if (ideaCtrl.text.trim().isEmpty) {
+                            setSheetState(() => problem = '先写下想法或选择示例。');
+                            return;
+                          }
+                          final brief = GbMiniAppAiSkill.buildMainChatPrompt(
+                            userInstruction: ideaCtrl.text,
+                            acceptance: acceptanceCtrl.text,
+                            preferScripting: preferScripting,
+                            includeAiSkill: preferScripting && includeAiSkill,
+                            isNewApp: true,
                           );
-                          await Clipboard.setData(ClipboardData(text: prompt));
-                          if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
-                          appCtrl.showToast('已复制带内置 Skill 的提示词', tone: ToastTone.ok);
+                          await Clipboard.setData(ClipboardData(text: brief));
+                          if (ctx.mounted) setSheetState(() => problem = '已复制需求和验收条件。');
                         },
                       ),
                     ),
                     const SizedBox(width: 10),
                     Expanded(
                       child: GrassBagSecondaryGlassButton(
-                        label: '手动新建空白源码',
+                        label: '手动创建',
                         icon: CupertinoIcons.chevron_left_slash_chevron_right,
-                        height: 40,
+                        height: 44,
                         tier: tier,
                         onTap: () {
                           final starter = preferScripting
@@ -653,7 +685,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                     padding: const EdgeInsets.all(14),
                     children: [
                       Text(
-                        '暂无已注册的小程序 AI 技能。使用「用 AI 构建小程序」并开启“同时注册为 AI 技能”，即可打造可被 AI 直接调用的专属扩展能力！',
+                        '还没有小程序技能。创建时开启「生成可供 AI 调用的技能」，保存后再在这里选择启用。',
                         style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
                       ),
                     ],
@@ -783,11 +815,12 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                         height: 40,
                         tier: tier,
                         onTap: () async {
-                          final ok = await appCtrl.syncMiniAppCatalogNow();
+                          final status = await appCtrl.checkMiniAppTools();
+                          final ok = status.canInvoke;
                           appCtrl.showToast(
                             ok
-                                ? '已同步 ${GbMiniAppSkillRegistry.instance.enabledSkills.length} 项小程序技能到 DSH（主对话 AI 现可直接调用）'
-                                : '已更新本地 /miniapp 命令（连接 dsh-gbridge 后自动同步到主对话 AI）',
+                                ? '已同步 ${GbMiniAppSkillRegistry.instance.enabledSkills.length} 项小程序技能到 DSH（调用时需在设备确认）'
+                                : status.invocationMessage,
                             tone: ok ? ToastTone.ok : ToastTone.info,
                           );
                         },

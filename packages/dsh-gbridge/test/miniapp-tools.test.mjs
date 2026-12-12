@@ -49,7 +49,7 @@ test('mountMiniAppTools registers all 6 DSH tools, syncs dynamic SKILL.md & syst
     const { ctx, registeredTools, sections } = createMockCtx();
     const published = [];
     const mockHub = {
-      clients: new Map([['c1', { channels: new Set(['host']) }]]),
+      clients: new Map([['c1', { welcomed: true, channels: new Set(['host', 'miniapp:v2']) }]]),
       publish(channel, type, data) {
         published.push({ channel, type, data });
       },

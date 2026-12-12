@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -21,8 +22,8 @@ Future<void> reviewIncomingMiniApp(
   final ctrl = ref.read(appProvider.notifier);
   final registry = GbMiniAppRegistry.instance;
   final text = clipboard?.trim() ?? '';
-  final isLink = incoming?.isUrl == true ||
-      RegExp(r'^(?:https?|scripting)://', caseSensitive: false).hasMatch(text);
+  final isLink =
+      incoming?.isUrl == true || RegExp(r'^(?:https?|scripting)://', caseSensitive: false).hasMatch(text);
   final ScriptingImportResult result;
   if (isLink) {
     final url = incoming?.uri ?? text;
@@ -33,9 +34,8 @@ Future<void> reviewIncomingMiniApp(
       ctrl.showToast('请选择 1 至 8 个 HTTPS 脚本直链，或从本地导入', tone: ToastTone.warn);
       return;
     }
-    final hosts = sources
-        .map((s) => Uri.parse(ScriptingPackageImporter.normalizeRemoteDownloadUrl(s)).host)
-        .toSet();
+    final hosts =
+        sources.map((s) => Uri.parse(ScriptingPackageImporter.normalizeRemoteDownloadUrl(s)).host).toSet();
     final proceed = await showGrassBagConfirmDialog(
       context,
       title: '下载后先检查',
@@ -160,8 +160,8 @@ class _PackageReview extends StatelessWidget {
     final skills = GbMiniAppSkillSpec.extractFromPackage(pkg);
     final denied = permissions.where((p) => p.risk != GbPermissionRisk.low).toList();
     return Container(
-      decoration: BoxDecoration(
-          color: t.primary.withValues(alpha: .06), borderRadius: BorderRadius.circular(18)),
+      decoration:
+          BoxDecoration(color: t.primary.withValues(alpha: .06), borderRadius: BorderRadius.circular(18)),
       padding: const EdgeInsets.all(16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Row(children: [
@@ -192,19 +192,17 @@ class _PackageReview extends StatelessWidget {
   }
 }
 
-/// The bridge waits 60 s; the reviewer expires before that deadline. Removing
+/// The bridge waits up to 135 s; the reviewer expires before that deadline. Removing
 /// this exact route on timeout must never pop another dialog above it.
-Future<bool> reviewMiniAppBuild(
-    BuildContext context, WidgetRef ref, MiniAppBuildReview proposal) async {
+Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuildReview proposal) async {
   final tier = ref.read(appProvider).glassTier;
   final pkg = proposal.candidate;
   final oldPermissions = proposal.previous == null
       ? <GbMiniAppPermission>{}
       : GbMiniAppPermissionManager.detectPermissions(proposal.previous!).toSet();
-  final added =
-      GbMiniAppPermissionManager.detectPermissions(pkg).where((p) => !oldPermissions.contains(p));
+  final added = GbMiniAppPermissionManager.detectPermissions(pkg).where((p) => !oldPermissions.contains(p));
   ModalRoute<dynamic>? route;
-  final timeout = Timer(const Duration(seconds: 38), () {
+  final timeout = Timer(const Duration(seconds: 116), () {
     final target = route;
     if (target != null && target.isActive) target.navigator?.removeRoute(target);
   });
@@ -219,6 +217,8 @@ Future<bool> reviewMiniAppBuild(
           return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _PackageReview(pkg: pkg),
             const SizedBox(height: 12),
+            _ProposalTrial(package: pkg, tier: tier),
+            const SizedBox(height: 12),
             Text('变更 ${proposal.changed.length} 个文件，删除 ${proposal.deleted.length} 个',
                 style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: t.text)),
             if (added.isNotEmpty)
@@ -227,32 +227,22 @@ Future<bool> reviewMiniAppBuild(
             for (final key in proposal.changed)
               ExpansionTile(
                 tilePadding: EdgeInsets.zero,
-                title: Text(
-                    '${proposal.previous?.files.containsKey(key) == true ? '修改' : '新增'}：$key',
+                title: Text('${proposal.previous?.files.containsKey(key) == true ? '修改' : '新增'}：$key',
                     style: TextStyle(fontSize: 14, color: t.text)),
                 children: [
-                  for (final version in [
-                    ('原始', proposal.previous?.files[key]),
-                    ('候选', pkg.files[key])
-                  ])
+                  for (final version in [('原始', proposal.previous?.files[key]), ('候选', pkg.files[key])])
                     if (version.$2 != null)
                       Align(
                           alignment: Alignment.centerLeft,
                           child: SelectableText('${version.$1}：\n${_sourcePreview(version.$2!)}',
-                              style: TextStyle(
-                                  fontFamily: 'monospace', fontSize: 12, color: t.text2))),
+                              style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text2))),
                 ],
               ),
             if (proposal.report.checks.any((c) => c.isWarn))
-              Text(
-                  proposal.report.checks
-                      .where((c) => c.isWarn)
-                      .take(4)
-                      .map((c) => c.detail)
-                      .join('\n'),
+              Text(proposal.report.checks.where((c) => c.isWarn).take(4).map((c) => c.detail).join('\n'),
                   style: TextStyle(color: t.warn)),
             const SizedBox(height: 8),
-            Text('只保存文件，不会启动脚本或启用 AI 技能。此确认将在 38 秒后失效。',
+            Text('只保存文件，不会启动脚本或启用 AI 技能。请在两分钟内确认。',
                 style: TextStyle(color: t.text2, height: 1.45, fontSize: 13)),
             const SizedBox(height: 14),
             GrassBagPrimaryGlassButton(
@@ -273,3 +263,153 @@ String _sourcePreview(String value) => value.startsWith('data:')
     : value.length <= 4096
         ? value
         : '${value.substring(0, 4096)}\n…（仅显示前 4096 个字符）';
+
+/// Starts only after a user tap. Run the real interpreter, but with the same
+/// isolated, non-persistent bindings as automated validation; never mount the
+/// normal host, which can hydrate existing project data and has live services.
+class _ProposalTrial extends StatefulWidget {
+  const _ProposalTrial({required this.package, required this.tier});
+  final GbMiniAppPackage package;
+  final GrassBagGlassTier tier;
+
+  @override
+  State<_ProposalTrial> createState() => _ProposalTrialState();
+}
+
+class _ProposalTrialState extends State<_ProposalTrial> {
+  MiniAppHostBridge? _bridge;
+  ScriptingEngine? _engine;
+  bool _ready = false;
+  String? _error;
+
+  Future<void> _start() async {
+    if (_engine != null) return;
+    final pkg = widget.package;
+    final bridge = _bridge = MiniAppHostBridge(package: pkg, validationOnly: true, persistKv: false);
+    final engine = _engine = ScriptingEngine(
+      files: pkg.files,
+      entryFile: pkg.entryFile,
+      hostBindingsBuilder: bridge.buildBindings,
+      restrictedPreview: true,
+    );
+    setState(() {});
+    try {
+      await engine.start().timeout(const Duration(seconds: 5));
+      if (!mounted || !identical(engine, _engine)) return;
+      setState(() => _ready = true);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !identical(engine, _engine)) return;
+        unawaited(Scrollable.ensureVisible(context,
+            alignment: 0.06,
+            duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : const Duration(milliseconds: 220),
+            curve: Curves.easeOut));
+      });
+    } catch (_) {
+      if (mounted && identical(engine, _engine)) setState(() => _error = '试用失败。可以取消并让 AI 调整。');
+    }
+  }
+
+  void _stop() {
+    _engine?.dispose();
+    _engine = null;
+    _bridge?.dispose();
+    _bridge = null;
+    _error = null;
+    _ready = false;
+  }
+
+  @override
+  void dispose() {
+    _stop();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final engine = _engine;
+    final t = GrassBagTokens.of(context);
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      GrassBagSecondaryGlassButton(
+        label: engine == null ? '试用草稿' : '结束试用',
+        icon: engine == null ? CupertinoIcons.play_fill : CupertinoIcons.stop_fill,
+        tier: widget.tier,
+        height: 44,
+        onTap: () {
+          if (engine == null) {
+            unawaited(_start());
+          } else {
+            setState(_stop);
+          }
+        },
+      ),
+      if (engine != null) ...[
+        const SizedBox(height: 8),
+        Text('未保存 · 试用数据将在关闭后清空。联网、外部操作和部分组件不可用。',
+            style: TextStyle(color: t.text2, fontSize: 12, height: 1.4)),
+        const SizedBox(height: 8),
+        Container(
+          height: 260,
+          clipBehavior: Clip.antiAlias,
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(color: t.fill1, borderRadius: BorderRadius.circular(16)),
+          child: ListenableBuilder(
+            listenable: engine,
+            builder: (context, _) {
+              if (_error != null) return Text(_error!);
+              if (!_ready) return const Center(child: CupertinoActivityIndicator());
+              final tree = engine.renderResolvedTree();
+              if (tree == null || engine.lastError != null) {
+                return const Center(child: Text('无法试用此页面，请让 AI 检查后再保存。'));
+              }
+              final view = ScriptingVNodeRenderer(node: tree, engine: engine, tier: widget.tier);
+              return ScriptingVNodeRenderer.prefersFullBleedViewport(tree)
+                  ? view
+                  : SingleChildScrollView(child: view);
+            },
+          ),
+        ),
+      ],
+    ]);
+  }
+}
+
+Future<bool> reviewMiniAppSkillCall(
+    BuildContext context, WidgetRef ref, GbMiniAppSkillSpec skill, Map<String, dynamic> args) async {
+  final tier = ref.read(appProvider).glassTier;
+  final preview = const JsonEncoder.withIndent('  ').convert(args);
+  // Do not approve opaque arguments that cannot fit the review.
+  if (preview.length > 4096) {
+    ref.read(appProvider.notifier).showToast('参数太长，无法完整核对。请简化后再试。', tone: ToastTone.warn);
+    return false;
+  }
+  ModalRoute<dynamic>? route;
+  final timer = Timer(const Duration(seconds: 28), () {
+    final target = route;
+    if (target != null && target.isActive) target.navigator?.removeRoute(target);
+  });
+  try {
+    return await showGrassBagSheet<bool>(context,
+            title: '允许本次调用？',
+            subtitle: '${skill.appName} · ${skill.name}',
+            icon: CupertinoIcons.hand_raised_fill, bodyBuilder: (ctx) {
+          route = ModalRoute.of(ctx);
+          final t = GrassBagTokens.of(ctx);
+          return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Text(skill.mode == 'foreground' ? '只请求打开小程序。请在前台完成操作。' : '此操作可能修改小程序数据。确认后，执行结果将返回当前对话。',
+                style: TextStyle(color: t.text, height: 1.45)),
+            const SizedBox(height: 10),
+            Text('${skill.appId} / ${skill.id}', style: TextStyle(color: t.text3, fontSize: 12)),
+            if (args.isNotEmpty) SelectableText(preview, style: TextStyle(color: t.text2, fontSize: 13)),
+            const SizedBox(height: 14),
+            GrassBagPrimaryGlassButton(
+                label: '允许一次', tier: tier, height: 46, onTap: () => Navigator.of(ctx).pop(true)),
+            const SizedBox(height: 8),
+            GrassBagSecondaryGlassButton(
+                label: '取消调用', tier: tier, height: 44, onTap: () => Navigator.of(ctx).pop(false)),
+          ]);
+        }) ??
+        false;
+  } finally {
+    timer.cancel();
+  }
+}

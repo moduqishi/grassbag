@@ -1,3 +1,4 @@
+import { miniAppRoute } from './miniapp-protocol.js';
 import { randomUUID } from 'node:crypto';
 import { isPlainObject } from './http-util.js';
 import { inspectEndpointParamMeta } from './gateway.js';
@@ -700,6 +701,15 @@ export class StreamHub {
       ts: Date.now(),
       data,
     };
+    // A Mini-App request can change device state. It is a one-shot command,
+    // never a broadcast, replayable event, or durable snapshot.
+    if (channel === 'host' && type === 'miniapp.rpc') {
+      const { client, error } = miniAppRoute(this);
+      if (!client || this._disposed) throw new Error(error ?? 'Stream closed');
+      this._flushClientDeltas(client);
+      client.ws.sendText(JSON.stringify(frame));
+      return frame;
+    }
     // Avoid wasted JSON.stringify on coalesced high-rate deltas; serialize lazily only when sent directly.
     let serialized = null;
     const getSerialized = () => {

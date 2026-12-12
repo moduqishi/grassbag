@@ -632,6 +632,9 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
     required String skillId,
     Map<String, dynamic> args = const <String, dynamic>{},
     String caller = 'ai',
+    bool requireApproval = false,
+    Future<bool> Function(GbMiniAppSkillSpec, Map<String, dynamic>)? approve,
+    bool Function()? stillCurrent,
     GbMiniAppPackage? packageOverride,
     Map<String, String>? filesOverride,
     GrassBagAppState? appState,
@@ -686,20 +689,62 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
       );
     }
 
+    GbMiniAppSkillExecutionResult invalid(String error) => GbMiniAppSkillExecutionResult(
+          ok: false, appId: pkg.id, skillId: skillId, error: error, durationMs: sw.elapsedMilliseconds);
+    if (appState?.isTemporaryChat == true) return invalid('临时聊天不能调用小程序技能。');
+    if (spec != null) {
+      args = Map.of(args);
+      for (final param in spec.parameters) {
+        if (!args.containsKey(param.name)) {
+          if (param.required) return invalid('缺少必填参数 args.${param.name}（${param.type}），请先向用户确认。');
+          if (param.defaultValue == null) continue;
+          args[param.name] = param.defaultValue;
+        }
+        final v = args[param.name];
+        final valid = switch (param.type) {
+          'integer' => v is num && v.isFinite && v.truncateToDouble() == v,
+          'number' => v is num && v.isFinite,
+          'string' => v is String,
+          'boolean' => v is bool,
+          'object' => v is Map,
+          'array' => v is List,
+          _ => false,
+        };
+        if (!valid) return invalid('args.${param.name} 应为 ${param.type}，未执行技能。');
+        if (param.enumValues.isNotEmpty && !param.enumValues.contains(v.toString())) {
+          return invalid('args.${param.name} 只能是：${param.enumValues.join('、')}。未执行技能。');
+        }
+      }
+    }
+
+    if (requireApproval) {
+      if (spec == null || approve == null || stillCurrent?.call() == false) {
+        return invalid('请打开 GrassBag，在设备上确认操作。未执行。');
+      }
+      final granted = await approve(spec, Map.unmodifiable(args))
+          .timeout(const Duration(seconds: 30), onTimeout: () => false);
+      if (!granted || stillCurrent?.call() == false ||
+          GbMiniAppRegistry.instance.findById(appId)?.updatedAtMs != pkg.updatedAtMs ||
+          !_withConsent(pkg, spec).enabled) {
+        return invalid('未确认、项目或授权已变化。未执行，请勿自动重试。');
+      }
+    }
     final effectiveMode = spec?.mode ?? 'headless';
     if (effectiveMode == 'foreground') {
       if (onOpenForeground != null) {
         await onOpenForeground(pkg, args);
+      } else if (appController != null) {
+        appController.requestLaunchMiniApp(pkg);
       } else {
-        appController?.requestLaunchMiniApp(pkg);
+        return invalid('请在前台打开小程序，尚未执行该技能。');
       }
       final res = GbMiniAppSkillExecutionResult(
         ok: true,
         appId: pkg.id,
         skillId: skillId,
-        summary: '已打开小程序「${pkg.name}」执行「${spec?.name ?? skillId}」',
-        data: <String, dynamic>{'opened': true, 'args': args},
-        openedApp: true,
+        summary: '已请求打开「${pkg.name}」，请在前台继续「${spec?.name ?? skillId}」，未确认执行。',
+        data: <String, dynamic>{'requested': true, 'executed': false},
+        openedApp: onOpenForeground != null,
         durationMs: sw.elapsedMilliseconds,
       );
       _recordAudit(pkg, spec, caller, args, res);
@@ -842,6 +887,16 @@ class GbMiniAppSkillRegistry extends ChangeNotifier {
         }
       } else if (safeData != null) {
         summary = safeData.toString();
+      }
+      // A handler can complete normally while rejecting a business operation.
+      // Never turn its explicit failure into a successful tool acknowledgment.
+      if (safeData is Map && safeData['ok'] == false) {
+        final reason = safeData['error']?.toString().trim() ?? '';
+        return GbMiniAppSkillExecutionResult(
+          ok: false, appId: pkg.id, skillId: skillId,
+          error: reason.isNotEmpty ? reason : (summary.isNotEmpty ? summary : '技能返回失败，请在设备上核对结果'),
+          data: safeData, durationMs: stopwatch.elapsedMilliseconds,
+        );
       }
       if (summary.isEmpty) {
         summary = '已执行「${pkg.name} · ${spec?.name ?? skillId}」';

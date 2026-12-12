@@ -408,6 +408,7 @@ class ScriptingEngine extends ChangeNotifier {
     required Map<String, Object?> Function(ScriptingEngine engine) hostBindingsBuilder,
     this.colorSchemeProvider,
     this.onExitRequested,
+    this.restrictedPreview = false,
   }) : _hostBindingsBuilder = hostBindingsBuilder;
 
   final Map<String, String> files;
@@ -415,6 +416,10 @@ class ScriptingEngine extends ChangeNotifier {
   final Map<String, Object?> Function(ScriptingEngine engine) _hostBindingsBuilder;
   final String Function()? colorSchemeProvider;
   final VoidCallback? onExitRequested;
+
+  /// In a pre-install trial, the renderer must not open URLs, load remote
+  /// images or access platform UI, even when script bindings are isolated.
+  final bool restrictedPreview;
 
   static const int _maxSteps = 500000;
   int _steps = 0;

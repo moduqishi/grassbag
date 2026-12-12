@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -740,11 +741,21 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final pillRect = tester.getRect(find.byKey(const ValueKey('composer-model-pill')));
-        expect(pillRect.width, lessThan(240.0));
-        expect(pillRect.height, closeTo(36.0, 2.0));
+        final pill = find.byKey(const ValueKey('composer-model-pill'));
+        final hit = tester.getRect(pill);
+        final visual = tester.getRect(find.descendant(
+          of: pill,
+          matching: find.byType(GrassBagFresnelGlassSurface),
+        ));
+        final target = defaultTargetPlatform == TargetPlatform.android ? 48.0 : 44.0;
+        expect(hit.width, greaterThanOrEqualTo(target));
+        expect(hit.width, lessThan(240.0));
+        expect(hit.height, target);
+        expect(visual.height, 36.0);
+        expect(visual.center.dy, closeTo(hit.center.dy, 0.01));
         expect(tester.takeException(), isNull);
       },
+      variant: const TargetPlatformVariant(<TargetPlatform>{TargetPlatform.android, TargetPlatform.iOS}),
     );
 
     testWidgets('GrassBagGlass keeps constant tree depth across materialize 0.0 -> 1.0 (zero remount)', (tester) async {

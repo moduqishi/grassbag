@@ -480,7 +480,7 @@ void main() {
     );
 
     testWidgets(
-      'Composer splits Model Pill and Effort Pill into independent 36pt siblings and supports one-trip showModelSheet reasoning + effort pick',
+      'Composer keeps separate Android touch targets around 36dp controls and supports one-trip model and effort selection',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(412, 892));
         addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -658,11 +658,23 @@ void main() {
           expect(container.read(appProvider).modelEffortId, 'high');
           expect(find.text('模型与思考深度'), findsNothing);
 
-          // Verify composer-model-pill and composer-effort-chip are disjoint 36pt siblings!
-          final modelRect = tester.getRect(find.byKey(const ValueKey('composer-model-pill')));
-          final effortRect = tester.getRect(find.byKey(const ValueKey('composer-effort-chip')));
-          expect(modelRect.height, closeTo(36.0, 1.5));
-          expect(effortRect.height, closeTo(36.0, 1.5));
+          // The visible glass remains compact; its independent hit target is larger.
+          Rect checkPill(String key) {
+            final pill = find.byKey(ValueKey(key));
+            final hit = tester.getRect(pill);
+            final glass = tester.getRect(find.descendant(
+              of: pill,
+              matching: find.byType(GrassBagFresnelGlassSurface),
+            ));
+            expect(hit.height, 48.0);
+            expect(hit.width, greaterThanOrEqualTo(48.0));
+            expect(glass.height, 36.0);
+            expect(glass.center.dy, closeTo(hit.center.dy, 0.01));
+            return hit;
+          }
+
+          final modelRect = checkPill('composer-model-pill');
+          final effortRect = checkPill('composer-effort-chip');
           expect(effortRect.left, greaterThanOrEqualTo(modelRect.right + 4.0));
 
           await tester.pumpWidget(const SizedBox.shrink());

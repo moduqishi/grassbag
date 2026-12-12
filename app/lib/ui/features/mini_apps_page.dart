@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -12,6 +11,7 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
+import 'mini_app_studio_ide.dart';
 
 /// Native Mini-Apps & iOS Scripting Compatible App Center powered by GrassBag's UI Adapter Layer.
 ///
@@ -40,6 +40,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
   void initState() {
     super.initState();
     unawaited(_registry.ensureLoaded());
+    unawaited(GbMiniAppSkillRegistry.instance.ensureLoaded());
     unawaited(GbMiniAppPermissionManager.instance.ensureLoaded());
   }
 
@@ -50,9 +51,29 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
           package: pkg,
           onOpenHostSettings: widget.onOpenHostSettings,
           onEditSchema: () => _openEditor(pkg, replaceCurrent: false),
+          onAiTune: (ctxPrompt) => _handOffMiniAppToMainChat(pkg, ctxPrompt),
         ),
       ),
     );
+  }
+
+  void _handOffMiniAppToMainChat(GbMiniAppPackage pkg, String ctxPrompt) {
+    final hasError = ctxPrompt.contains('出现以下问题');
+    final prompt = GbMiniAppAiSkill.buildMainChatPrompt(
+      userInstruction: hasError ? ctxPrompt : '',
+      package: pkg,
+      preferScripting: pkg.isScripting,
+    );
+    unawaited(
+      ref.read(appProvider.notifier).handOffMiniAppToMainChat(
+            prompt: prompt,
+            package: pkg,
+            autoSend: hasError,
+          ),
+    );
+    if (mounted) {
+      Navigator.of(context).popUntil((r) => r.isFirst);
+    }
   }
 
   Future<void> _openEditor(
@@ -74,6 +95,32 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     }
   }
 
+  void _handleImportResult(ScriptingImportResult res, {bool launch = true}) {
+    final ctrl = ref.read(appProvider.notifier);
+    if (!res.ok || res.allPackages.isEmpty) {
+      ctrl.showToast(res.errors.firstOrNull ?? '导入校验失败', tone: ToastTone.error);
+      return;
+    }
+    final all = res.allPackages;
+    if (all.length > 1) {
+      final preview = all.take(3).map((e) => e.name).join('、');
+      final suffix = all.length > 3 ? '等' : '';
+      ctrl.showToast('已批量导入 ${all.length} 个小程序（$preview$suffix）', tone: ToastTone.ok);
+    } else {
+      final fmtLabel = switch (res.sourceFormat) {
+        'scripting_archive' => '.scripting 包',
+        'scripting_tsx' => 'Scripting TSX',
+        'scripting_url' => '远程脚本',
+        _ => 'JSON 小程序',
+      };
+      final warnHint = res.warnings.isNotEmpty ? '（含 ${res.warnings.length} 条提示）' : '';
+      ctrl.showToast('已导入 $fmtLabel「${all.first.name}」$warnHint', tone: ToastTone.ok);
+    }
+    if (launch && mounted) {
+      _launchApp(all.first);
+    }
+  }
+
   Future<void> _importFromClipboard() async {
     final ctrl = ref.read(appProvider.notifier);
     final clip = await Clipboard.getData(Clipboard.kTextPlain);
@@ -84,18 +131,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     }
     final res = await _registry.importSmartText(raw);
     if (!mounted) return;
-    if (!res.ok || res.package == null) {
-      ctrl.showToast(res.errors.firstOrNull ?? '导入校验失败', tone: ToastTone.error);
-      return;
-    }
-    final fmtLabel = switch (res.sourceFormat) {
-      'scripting_archive' => '.scripting 包',
-      'scripting_tsx' => 'Scripting TSX',
-      'scripting_url' => '远程脚本',
-      _ => 'JSON 小程序',
-    };
-    ctrl.showToast('已导入 $fmtLabel「${res.package!.name}」', tone: ToastTone.ok);
-    _launchApp(res.package!);
+    _handleImportResult(res);
   }
 
   Future<void> _importFromFile() async {
@@ -115,12 +151,161 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
       fileName: picked.name,
     );
     if (!mounted) return;
-    if (!res.ok || res.package == null) {
-      ctrl.showToast(res.errors.firstOrNull ?? '无法解析所选脚本包', tone: ToastTone.error);
-      return;
-    }
-    ctrl.showToast('已导入文件「${res.package!.name}」', tone: ToastTone.ok);
-    _launchApp(res.package!);
+    _handleImportResult(res);
+  }
+
+  Future<void> _showImportHubSheet() async {
+    final urlCtrl = TextEditingController();
+    var busy = false;
+    String? inlineError;
+
+    await showGrassBagSheet<void>(
+      context,
+      title: '导入 iOS Scripting / 小程序包',
+      subtitle: '支持官方 .scripting / .zip（单包或多脚本合集）、.tsx、scripting:// 与 GitHub 链接',
+      icon: CupertinoIcons.tray_arrow_down_fill,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        final tier = ref.read(appProvider).glassTier;
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            Future<void> runUrlImport() async {
+              final raw = urlCtrl.text.trim();
+              if (raw.isEmpty) {
+                setSheetState(() => inlineError = '请先输入或粘贴 scripting://、https:// 或 GitHub 链接');
+                return;
+              }
+              setSheetState(() {
+                busy = true;
+                inlineError = null;
+              });
+              final res = await _registry.importFromUrl(raw);
+              if (!sheetCtx.mounted) return;
+              if (!res.ok || res.allPackages.isEmpty) {
+                setSheetState(() {
+                  busy = false;
+                  inlineError = res.errors.firstOrNull ?? '下载或解析脚本包失败';
+                });
+                return;
+              }
+              Navigator.of(sheetCtx).pop();
+              if (mounted) _handleImportResult(res);
+            }
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                GrassBagSheetSection(
+                  dividerIndent: 52,
+                  children: [
+                    GrassBagListTile(
+                      leading: GrassBagSquircleIcon(
+                        icon: CupertinoIcons.archivebox_fill,
+                        color: t.primary,
+                        size: 34,
+                        iconSize: 17,
+                        filled: true,
+                      ),
+                      title: const Text('选择本地 .scripting / .zip / .tsx 文件'),
+                      subtitle: const Text('自动解包 script.json、多模块源码、widget.tsx 与图片资源'),
+                      showChevron: true,
+                      onTap: busy
+                          ? null
+                          : () {
+                              Navigator.of(sheetCtx).pop();
+                              unawaited(_importFromFile());
+                            },
+                    ),
+                    GrassBagListTile(
+                      leading: GrassBagSquircleIcon(
+                        icon: CupertinoIcons.doc_on_clipboard_fill,
+                        color: t.ok,
+                        size: 34,
+                        iconSize: 17,
+                        filled: true,
+                      ),
+                      title: const Text('从剪贴板智能导入'),
+                      subtitle: const Text('自动识别 TSX 代码、JSON 配置、scripting:// 或直链'),
+                      showChevron: true,
+                      onTap: busy
+                          ? null
+                          : () {
+                              Navigator.of(sheetCtx).pop();
+                              unawaited(_importFromClipboard());
+                            },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                GrassBagSheetSection(
+                  padding: const EdgeInsets.all(14),
+                  children: [
+                    Text(
+                      '通过链接直接下载导入',
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: t.text,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    GrassBagTextField(
+                      controller: urlCtrl,
+                      placeholder: '粘贴 scripting://import_scripts?urls=[...] 或 .scripting / GitHub 链接',
+                      maxLines: 2,
+                      minLines: 1,
+                      onSubmitted: (_) => unawaited(runUrlImport()),
+                    ),
+                    if (inlineError != null && inlineError!.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        inlineError!,
+                        style: TextStyle(fontSize: 12, color: t.err, height: 1.35),
+                      ),
+                    ],
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        GrassBagSecondaryGlassButton(
+                          label: '粘贴',
+                          icon: CupertinoIcons.doc_on_clipboard,
+                          height: 38,
+                          tier: tier,
+                          onTap: busy
+                              ? null
+                              : () async {
+                                  final clip = await Clipboard.getData(Clipboard.kTextPlain);
+                                  final text = clip?.text?.trim() ?? '';
+                                  if (text.isNotEmpty) {
+                                    urlCtrl.text = text;
+                                    setSheetState(() => inlineError = null);
+                                  }
+                                },
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: GrassBagPrimaryGlassButton(
+                            label: busy ? '正在下载并校验…' : '下载并导入',
+                            icon: busy
+                                ? CupertinoIcons.arrow_2_circlepath
+                                : CupertinoIcons.cloud_download_fill,
+                            height: 38,
+                            tier: tier,
+                            onTap: busy ? null : () => unawaited(runUrlImport()),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    urlCtrl.dispose();
   }
 
   Future<void> _showCreatePickerSheet() async {
@@ -175,13 +360,37 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
   Future<void> _showAiBuilderSheet() async {
     final ideaCtrl = TextEditingController();
     final appCtrl = ref.read(appProvider.notifier);
-    final connected = ref.read(appProvider).connectionPhase == ConnectionPhase.connected;
+    final appState = ref.read(appProvider);
+    final connected = appState.connectionPhase == ConnectionPhase.connected;
+    final presets = appState.presets;
+    var selectedPresetId = appState.activePresetId.isNotEmpty
+        ? appState.activePresetId
+        : (presets.isNotEmpty ? presets.first.id : 'standard');
     var modeIndex = 0; // 0 = Scripting TSX, 1 = 声明式 JSON
+    var includeAiSkill = true;
+    const starterIdeas = <({String label, String prompt})>[
+      (
+        label: '智能记账本',
+        prompt: '做一个手机端精致的个人记账本：支持快速记一笔支出/收入、分类图表统计、Storage 持久化，并接入 GrassBag.ai 一键分析本月消费建议',
+      ),
+      (
+        label: '习惯打卡',
+        prompt: '做一个每日习惯打卡与连续天数追踪小程序：带打卡热力/柱状图、Haptic 反馈与 AI 每日复盘总结',
+      ),
+      (
+        label: '番茄专注',
+        prompt: '做一个 Liquid Glass 风格番茄专注计时器：支持自定义专注时长、历史记录统计与休息提醒',
+      ),
+      (
+        label: '倒数日看板',
+        prompt: '做一个重要日子倒数日小程序：支持分类标签、置顶高亮卡片、新增/编辑/删除与百分比进度',
+      ),
+    ];
 
     await showGrassBagSheet<void>(
       context,
-      title: '用 AI 构建原生小程序',
-      subtitle: '描述需求，一键生成 Scripting TSX 或 GbUiProtocol v2 原生应用',
+      title: '用 DSH 主对话构建小程序',
+      subtitle: '直接复用主界面 DSH 对话、任意预设与原生 miniapp_* 工具闭环',
       icon: CupertinoIcons.sparkles,
       bodyBuilder: (sheetCtx) {
         final t = GrassBagTokens.of(sheetCtx);
@@ -189,6 +398,13 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
         return StatefulBuilder(
           builder: (ctx, setSheetState) {
             final preferScripting = modeIndex == 0;
+            String selectedPresetName = selectedPresetId;
+            for (final p in presets) {
+              if (p.id == selectedPresetId) {
+                selectedPresetName = p.name;
+                break;
+              }
+            }
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
@@ -199,6 +415,49 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                   tier: tier,
                   onSelected: (i) => setSheetState(() => modeIndex = i),
                 ),
+                if (presets.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    height: 34,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: presets.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 6),
+                      itemBuilder: (_, idx) {
+                        final p = presets[idx];
+                        return GrassBagFilterChip(
+                          label: p.name,
+                          selected: p.id == selectedPresetId,
+                          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                          onTap: () => setSheetState(() => selectedPresetId = p.id),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                SizedBox(
+                  height: 32,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: starterIdeas.length,
+                    separatorBuilder: (_, __) => const SizedBox(width: 6),
+                    itemBuilder: (_, idx) {
+                      final ideaItem = starterIdeas[idx];
+                      return GrassBagFilterChip(
+                        label: ideaItem.label,
+                        icon: CupertinoIcons.sparkles,
+                        selected: ideaCtrl.text.trim() == ideaItem.prompt,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        fontSize: 11.5,
+                        onTap: () {
+                          ideaCtrl.text = ideaItem.prompt;
+                          setSheetState(() {});
+                        },
+                      );
+                    },
+                  ),
+                ),
                 const SizedBox(height: 10),
                 GrassBagSheetSection(
                   padding: const EdgeInsets.all(14),
@@ -206,62 +465,122 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                     GrassBagTextField(
                       controller: ideaCtrl,
                       autofocus: true,
-                      placeholder: '例如：帮我做一个带图表、二维码与语音播报的番茄钟习惯追踪器…',
+                      placeholder: '一句话描述你的想法，DSH 主对话 AI 将自动编码、沙箱自测并直接打开预览…',
                       maxLines: 4,
                       minLines: 3,
                     ),
-                    const SizedBox(height: 10),
+                    if (preferScripting) ...[
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Icon(CupertinoIcons.bolt_circle_fill, size: 16, color: t.primary),
+                          const SizedBox(width: 7),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '同时注册为 AI 技能 (Skill)',
+                                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text),
+                                ),
+                                Text(
+                                  '主对话 AI 可直接调用该小程序读写数据与执行任务',
+                                  style: TextStyle(fontSize: 11, color: t.text3),
+                                ),
+                              ],
+                            ),
+                          ),
+                          GrassBagGlassSwitch(
+                            value: includeAiSkill,
+                            tier: tier,
+                            onChanged: (v) => setSheetState(() => includeAiSkill = v),
+                          ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 8),
                     Text(
-                      preferScripting
-                          ? '提示：AI 输出 TSX 代码块后，复制再点「从剪贴板导入」即可运行，支持所有 Scripting API 与 GrassBag AI/权限扩展。'
-                          : '提示：AI 输出 JSON 代码块后，复制再点「从剪贴板导入」即可立即作为原生小程序运行。',
-                      style: TextStyle(fontSize: 12, height: 1.45, color: t.text3),
+                      connected
+                          ? '将使用「$selectedPresetName」在主对话直接调用 miniapp_build 完成构建、自测与实时预览。'
+                          : '当前未连接 DSH，将自动把完整需求填入主对话输入框，连接后即可一键发送。',
+                      style: TextStyle(fontSize: 11.5, height: 1.45, color: t.text3),
                     ),
                   ],
                 ),
                 const SizedBox(height: 12),
+                GrassBagPrimaryGlassButton(
+                  label: connected ? '在主对话中用 AI 构建（推荐）' : '填入主对话输入框',
+                  icon: CupertinoIcons.sparkles,
+                  height: 44,
+                  tier: tier,
+                  onTap: () {
+                    final prompt = GbMiniAppAiSkill.buildMainChatPrompt(
+                      userInstruction: ideaCtrl.text.trim(),
+                      preferScripting: preferScripting,
+                      includeAiSkill: preferScripting && includeAiSkill,
+                      isNewApp: true,
+                    );
+                    Navigator.of(sheetCtx).pop();
+                    unawaited(
+                      appCtrl.handOffMiniAppToMainChat(
+                        prompt: prompt,
+                        presetId: selectedPresetId,
+                        autoSend: true,
+                        toastMessage: connected
+                            ? '已在主对话发起小程序构建，DSH 将自动完成编码与自测'
+                            : '已将构建需求填入主对话输入框，连接 DSH 后即可发送',
+                      ),
+                    );
+                    if (mounted) {
+                      Navigator.of(context).popUntil((r) => r.isFirst);
+                    }
+                  },
+                ),
+                const SizedBox(height: 8),
                 Row(
                   children: [
                     Expanded(
                       child: GrassBagSecondaryGlassButton(
-                        label: '复制生成提示词',
+                        label: '复制 Skill 提示词',
                         icon: CupertinoIcons.doc_on_doc,
-                        height: 42,
+                        height: 40,
                         tier: tier,
                         onTap: () async {
-                          final prompt = GbMiniAppRegistry.buildAiMiniAppGeneratorPrompt(
-                            ideaCtrl.text,
-                            preferScripting: preferScripting,
+                          final starter = preferScripting
+                              ? createBlankScriptingTemplate()
+                              : _createBlankDeclarativeTemplate();
+                          final prompt = GbMiniAppAiSkill.buildIdePrompt(
+                            userInstruction: ideaCtrl.text.trim().isEmpty
+                                ? '请从零构建一个完整精致的原生小程序'
+                                : ideaCtrl.text.trim(),
+                            package: starter,
+                            projectFiles: starter.files,
+                            activeFile: starter.entryFile,
+                            includeFullSkill: true,
+                            presetName: selectedPresetName,
                           );
                           await Clipboard.setData(ClipboardData(text: prompt));
                           if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
-                          appCtrl.showToast('已复制 AI 构建提示词', tone: ToastTone.ok);
+                          appCtrl.showToast('已复制带内置 Skill 的提示词', tone: ToastTone.ok);
                         },
                       ),
                     ),
-                    if (connected) ...[
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: GrassBagPrimaryGlassButton(
-                          label: '发送给 DSH 生成',
-                          icon: CupertinoIcons.paperplane_fill,
-                          height: 42,
-                          tier: tier,
-                          onTap: () {
-                            final prompt = GbMiniAppRegistry.buildAiMiniAppGeneratorPrompt(
-                              ideaCtrl.text,
-                              preferScripting: preferScripting,
-                            );
-                            Navigator.of(sheetCtx).pop();
-                            unawaited(appCtrl.sendPrompt(prompt));
-                            appCtrl.showToast('已发送构建请求到对话', tone: ToastTone.ok);
-                            if (mounted) {
-                              Navigator.of(context).popUntil((r) => r.isFirst);
-                            }
-                          },
-                        ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: GrassBagSecondaryGlassButton(
+                        label: '手动新建空白源码',
+                        icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                        height: 40,
+                        tier: tier,
+                        onTap: () {
+                          final starter = preferScripting
+                              ? createBlankScriptingTemplate()
+                              : _createBlankDeclarativeTemplate();
+                          Navigator.of(sheetCtx).pop();
+                          unawaited(_openEditor(starter));
+                        },
                       ),
-                    ],
+                    ),
                   ],
                 ),
               ],
@@ -271,6 +590,278 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
       },
     );
     ideaCtrl.dispose();
+  }
+
+  GbMiniAppPackage _createBlankDeclarativeTemplate() {
+    return GbMiniAppPackage(
+      id: 'custom-json-${DateTime.now().millisecondsSinceEpoch}',
+      name: '新建声明式小程序',
+      subtitle: 'GbUiProtocol v$kGbUiProtocolVersion 声明式应用',
+      icon: 'sparkles',
+      accent: 'teal',
+      version: '1.0.0',
+      author: '我',
+      builtIn: false,
+      runtimeKind: GbMiniAppRuntimeKind.declarative,
+      initialPage: 'home',
+      pages: const <String, GbMiniAppPageSpec>{
+        'home': GbMiniAppPageSpec(
+          id: 'home',
+          title: '新建声明式小程序',
+          body: <String, dynamic>{
+            'type': 'column',
+            'children': [
+              <String, dynamic>{'type': 'text', 'text': '欢迎使用 GrassBag Studio IDE'},
+            ],
+          },
+        ),
+      },
+    );
+  }
+
+  Future<void> _showAiSkillsCenterSheet() async {
+    final appCtrl = ref.read(appProvider.notifier);
+    final appState = ref.read(appProvider);
+    final tier = appState.glassTier;
+    await GbMiniAppSkillRegistry.instance.ensureLoaded();
+    if (!mounted) return;
+
+    await showGrassBagSheet<void>(
+      context,
+      title: '小程序 AI 技能中心',
+      subtitle: '让 GrassBag 主对话 AI 直接调用各小程序扩展能力完成任务',
+      icon: CupertinoIcons.bolt_fill,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        return ListenableBuilder(
+          listenable: GbMiniAppSkillRegistry.instance,
+          builder: (_, __) {
+            final allSkills = GbMiniAppSkillRegistry.instance.allSkills;
+            final audit = GbMiniAppSkillRegistry.instance.auditLog;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (allSkills.isEmpty)
+                  GrassBagSheetSection(
+                    padding: const EdgeInsets.all(14),
+                    children: [
+                      Text(
+                        '暂无已注册的小程序 AI 技能。使用「用 AI 构建小程序」并开启“同时注册为 AI 技能”，即可打造可被 AI 直接调用的专属扩展能力！',
+                        style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
+                      ),
+                    ],
+                  )
+                else
+                  GrassBagSheetSection(
+                    dividerIndent: 14,
+                    children: [
+                      for (final s in allSkills)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(CupertinoIcons.bolt_circle_fill, size: 17, color: s.enabled ? t.primary : t.text3),
+                                  const SizedBox(width: 7),
+                                  Expanded(
+                                    child: Text(
+                                      '${s.appName} · ${s.name}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: t.text),
+                                    ),
+                                  ),
+                                  GrassBagGlassSwitch(
+                                    value: s.enabled,
+                                    tier: tier,
+                                    onChanged: (v) => unawaited(
+                                      GbMiniAppSkillRegistry.instance.setSkillEnabled(s.appId, s.id, v),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                s.description,
+                                style: TextStyle(fontSize: 12, color: t.text2, height: 1.38),
+                              ),
+                              const SizedBox(height: 6),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '${s.slashCommand} · ${s.mode == "foreground" ? "前台界面" : "后台无痕"}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: 'SF Mono',
+                                        fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                                        fontSize: 10.5,
+                                        color: t.text3,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  GrassBagFilterChip(
+                                    label: '测试调用',
+                                    icon: CupertinoIcons.play_fill,
+                                    selected: s.enabled,
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                    fontSize: 11.5,
+                                    onTap: () async {
+                                      if (!s.enabled) return;
+                                      final res = await GbMiniAppSkillRegistry.instance.invokeSkill(
+                                        appId: s.appId,
+                                        skillId: s.id,
+                                        caller: 'skills_center',
+                                        appState: appState,
+                                        appController: appCtrl,
+                                        contextGetter: () => mounted ? context : null,
+                                      );
+                                      appCtrl.showToast(
+                                        res.ok ? res.summary : (res.error ?? '技能调用失败'),
+                                        tone: res.ok ? ToastTone.ok : ToastTone.error,
+                                      );
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                if (audit.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Text('最近 AI 调用记录', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: t.text3)),
+                  const SizedBox(height: 6),
+                  GrassBagSheetSection(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    children: [
+                      for (final log in audit.take(4))
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 4),
+                          child: Row(
+                            children: [
+                              Icon(
+                                log.ok ? CupertinoIcons.checkmark_circle_fill : CupertinoIcons.xmark_circle_fill,
+                                size: 13,
+                                color: log.ok ? t.ok : t.err,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  '${log.appName}·${log.skillName}: ${log.summary}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11.5, color: t.text2),
+                                ),
+                              ),
+                              Text('${log.durationMs}ms', style: TextStyle(fontSize: 10.5, color: t.text3)),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GrassBagPrimaryGlassButton(
+                        label: '同步全部技能到 DSH 主对话',
+                        icon: CupertinoIcons.arrow_2_circlepath,
+                        height: 40,
+                        tier: tier,
+                        onTap: () async {
+                          final ok = await appCtrl.syncMiniAppCatalogNow();
+                          appCtrl.showToast(
+                            ok
+                                ? '已同步 ${GbMiniAppSkillRegistry.instance.enabledSkills.length} 项小程序技能到 DSH（主对话 AI 现可直接调用）'
+                                : '已更新本地 /miniapp 命令（连接 dsh-gbridge 后自动同步到主对话 AI）',
+                            tone: ok ? ToastTone.ok : ToastTone.info,
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _showBuiltInSkillSheet() async {
+    final appCtrl = ref.read(appProvider.notifier);
+    final tier = ref.read(appProvider).glassTier;
+    await showGrassBagSheet<void>(
+      context,
+      title: GbMiniAppAiSkill.skillTitle,
+      subtitle: '内置 Skill · ${GbMiniAppAiSkill.skillName} v${GbMiniAppAiSkill.skillVersion}',
+      icon: CupertinoIcons.sparkles,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            GrassBagSheetSection(
+              padding: const EdgeInsets.all(14),
+              children: [
+                Text(
+                  '已内置官方 Scripting 文档规范与 GrassBag 扩展组件 Skill。同步到本机 DSH 后，标准预设、小码酱与任何自定义预设均可直接在主对话通过 /skill:${GbMiniAppAiSkill.skillName} 与原生 miniapp_* 工具构建和修改小程序。',
+                  style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: '复制 SKILL.md',
+                    icon: CupertinoIcons.doc_on_doc,
+                    height: 40,
+                    tier: tier,
+                    onTap: () async {
+                      await Clipboard.setData(
+                        const ClipboardData(text: GbMiniAppAiSkill.skillMarkdown),
+                      );
+                      if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
+                      appCtrl.showToast('已复制完整 SKILL.md', tone: ToastTone.ok);
+                    },
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: GrassBagPrimaryGlassButton(
+                    label: '一键同步到本机 DSH',
+                    icon: CupertinoIcons.arrow_down_doc_fill,
+                    height: 40,
+                    tier: tier,
+                    onTap: () async {
+                      final res = await GbMiniAppAiSkill.installToLocalDsh();
+                      if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
+                      if (res.ok) {
+                        appCtrl.showToast('已安装 Skill 到 ${res.path}', tone: ToastTone.ok);
+                      } else {
+                        appCtrl.showToast(res.error ?? '当前平台请直接复制 SKILL.md', tone: ToastTone.info);
+                      }
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
   }
 
   Future<void> _showAppMenu(GbMiniAppPackage pkg) async {
@@ -322,12 +913,26 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
             ),
             GrassBagListTile(
               leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.sparkles,
+                color: t.primary,
+                size: 32,
+                iconSize: 15,
+              ),
+              title: const Text('交给 DSH 主对话 AI 修改'),
+              subtitle: const Text('携带当前小程序上下文返回主对话，用任意预设继续迭代'),
+              onTap: () {
+                Navigator.of(sheetCtx).pop();
+                _handOffMiniAppToMainChat(pkg, '');
+              },
+            ),
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(
                 icon: CupertinoIcons.pencil,
                 color: t.dusk,
                 size: 32,
                 iconSize: 15,
               ),
-              title: Text(pkg.builtIn ? '在工坊中编辑（存为自定义）' : '在工坊中编辑源码'),
+              title: Text(pkg.builtIn ? '在源码工坊中编辑（存为自定义）' : '在源码工坊中编辑源码'),
               onTap: () {
                 Navigator.of(sheetCtx).pop();
                 unawaited(_openEditor(pkg));
@@ -583,11 +1188,11 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                           onTap: _showAiBuilderSheet,
                                         ),
                                         GrassBagSecondaryGlassButton(
-                                          label: '导入 .scripting / .tsx',
-                                          icon: CupertinoIcons.folder_badge_plus,
+                                          label: '导入 .scripting / 链接',
+                                          icon: CupertinoIcons.tray_arrow_down_fill,
                                           height: 38,
                                           tier: tier,
-                                          onTap: _importFromFile,
+                                          onTap: _showImportHubSheet,
                                         ),
                                         GrassBagSecondaryGlassButton(
                                           label: '新建 Scripting TSX',
@@ -602,6 +1207,26 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                           height: 38,
                                           tier: tier,
                                           onTap: _importFromClipboard,
+                                        ),
+                                        ListenableBuilder(
+                                          listenable: GbMiniAppSkillRegistry.instance,
+                                          builder: (_, __) {
+                                            final cnt = GbMiniAppSkillRegistry.instance.enabledSkills.length;
+                                            return GrassBagSecondaryGlassButton(
+                                              label: cnt > 0 ? 'AI 技能中心 ($cnt)' : 'AI 技能中心',
+                                              icon: CupertinoIcons.bolt_fill,
+                                              height: 38,
+                                              tier: tier,
+                                              onTap: _showAiSkillsCenterSheet,
+                                            );
+                                          },
+                                        ),
+                                        GrassBagSecondaryGlassButton(
+                                          label: '内置 AI Skill',
+                                          icon: CupertinoIcons.book_fill,
+                                          height: 38,
+                                          tier: tier,
+                                          onTap: _showBuiltInSkillSheet,
                                         ),
                                       ],
                                     ),
@@ -816,11 +1441,12 @@ class _MiniAppCard extends StatelessWidget {
   }
 }
 
-/// Multi-File Mini-App Studio IDE:
-/// - For Scripting TSX apps: multi-file tab editor (`index.tsx`, `utils.ts`, `script.json`, `+ 文件`),
-///   live AST syntax checking, quick API snippet bar, hot-reload preview, live console & permissions!
-/// - For Declarative JSON apps: live JSON schema validator & instant interactive Impeller preview!
-class MiniAppEditorPage extends ConsumerStatefulWidget {
+/// Full-featured Multi-File Mini-App Studio IDE entry point.
+///
+/// Delegates to [MiniAppStudioIdePage] with hierarchical file/folder explorer,
+/// multi-tab syntax-highlighted TS/TSX/JSON editor, Find & Replace, Diagnostics,
+/// automated self-test, live Preview, and seamless DSH Main Chat collaboration.
+class MiniAppEditorPage extends StatelessWidget {
   const MiniAppEditorPage({
     super.key,
     required this.initialPackage,
@@ -831,632 +1457,10 @@ class MiniAppEditorPage extends ConsumerStatefulWidget {
   final VoidCallback? onOpenHostSettings;
 
   @override
-  ConsumerState<MiniAppEditorPage> createState() => _MiniAppEditorPageState();
-}
-
-class _MiniAppEditorPageState extends ConsumerState<MiniAppEditorPage> {
-  late final TextEditingController _codeCtrl;
-  late GbMiniAppPackage _previewPkg;
-  late Map<String, String> _files;
-  late String _activeFile;
-  List<String> _errors = const [];
-  List<ScriptingConsoleEntry> _consoleLogs = const [];
-  int _mobileTab = 0; // 0 = Live Preview, 1 = Source Code, 2 = Console (scripting)
-
-  static const List<({String label, String code})> _apiSnippets = [
-    (label: 'useState', code: '\nconst [val, setVal] = useState<number>(0);\n'),
-    (label: 'Section', code: '\n<Section header="新分组">\n  <Text>内容</Text>\n</Section>\n'),
-    (label: 'Dialog', code: '\nconst ans = await Dialog.prompt({ title: "输入", placeholder: "…" });\n'),
-    (label: 'Storage', code: '\nStorage.set("key", val);\n'),
-    (label: 'Crypto', code: '\nconst hash = Crypto.sha256("grassbag");\n'),
-    (label: 'QrCode', code: '\n<QrCode data="https://grassbag.dev" size={160} />\n'),
-    (label: 'Chart', code: '\n<Chart title="统计" kind="bar"><BarMark x="A" y={40} /><BarMark x="B" y={80} /></Chart>\n'),
-    (label: 'GrassBag.ai', code: '\nawait GrassBag.ai.sendToChat("请帮我分析当前工作区");\n'),
-    (label: 'GrassBag.phone', code: '\nconst perms = await GrassBag.phone.getPermissions();\n'),
-  ];
-
-  bool get _isScripting => _previewPkg.isScripting;
-
-  @override
-  void initState() {
-    super.initState();
-    final editable = widget.initialPackage.builtIn
-        ? widget.initialPackage.copyWith(
-            id: '${widget.initialPackage.id}-custom',
-            name: '${widget.initialPackage.name}（定制版）',
-            author: '我',
-            builtIn: false,
-          )
-        : widget.initialPackage;
-    _previewPkg = editable;
-    if (editable.isScripting) {
-      _files = Map<String, String>.from(editable.files);
-      if (!_files.containsKey(editable.entryFile)) {
-        _files[editable.entryFile] = '';
-      }
-      if (!_files.keys.any((k) => k.toLowerCase() == 'script.json')) {
-        _files['script.json'] = const JsonEncoder.withIndent('  ')
-            .convert(ScriptingPackageImporter.buildScriptJson(editable));
-      }
-      _activeFile = editable.entryFile;
-      _codeCtrl = TextEditingController(text: _files[_activeFile] ?? '');
-    } else {
-      _files = const <String, String>{};
-      _activeFile = 'schema.json';
-      _codeCtrl = TextEditingController(text: editable.toPrettyJson());
-    }
-  }
-
-  @override
-  void dispose() {
-    _codeCtrl.dispose();
-    super.dispose();
-  }
-
-  void _selectFile(String fileName) {
-    if (_activeFile == fileName) return;
-    _files[_activeFile] = _codeCtrl.text;
-    setState(() {
-      _activeFile = fileName;
-      _codeCtrl.text = _files[fileName] ?? '';
-    });
-  }
-
-  Future<void> _addNewFile() async {
-    final nameCtrl = TextEditingController(text: 'helper.ts');
-    final created = await showGrassBagSheet<String?>(
-      context,
-      title: '新建模块文件',
-      subtitle: '支持 .tsx / .ts / .jsx / .js / .json 相对路径 import',
-      icon: CupertinoIcons.doc_text,
-      bodyBuilder: (sheetCtx) {
-        final tier = ref.read(appProvider).glassTier;
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            GrassBagSheetSection(
-              padding: const EdgeInsets.all(12),
-              children: [
-                GrassBagTextField(
-                  controller: nameCtrl,
-                  autofocus: true,
-                  placeholder: '例如：components/Row.tsx 或 utils.ts',
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            GrassBagPrimaryGlassButton(
-              label: '创建文件',
-              height: 40,
-              tier: tier,
-              onTap: () => Navigator.of(sheetCtx).pop(nameCtrl.text.trim()),
-            ),
-          ],
-        );
-      },
-    );
-    nameCtrl.dispose();
-    if (created == null || created.isEmpty || !mounted) return;
-    final clean = created.replaceFirst(RegExp(r'^/+'), '');
-    if (_files.containsKey(clean)) {
-      _selectFile(clean);
-      return;
-    }
-    _files[_activeFile] = _codeCtrl.text;
-    final starter = clean.endsWith('.json')
-        ? '{\n  "key": "value"\n}\n'
-        : 'export function helper(): string {\n  return "ok";\n}\n';
-    setState(() {
-      _files[clean] = starter;
-      _activeFile = clean;
-      _codeCtrl.text = starter;
-    });
-    _validateAndApplyScripting();
-  }
-
-  void _insertSnippet(String snippet) {
-    final text = _codeCtrl.text;
-    final sel = _codeCtrl.selection;
-    final start = sel.isValid ? sel.start : text.length;
-    final end = sel.isValid ? sel.end : text.length;
-    final next = text.replaceRange(start, end, snippet);
-    _codeCtrl.value = TextEditingValue(
-      text: next,
-      selection: TextSelection.collapsed(offset: start + snippet.length),
-    );
-    _onCodeChanged(next);
-  }
-
-  void _onCodeChanged(String raw) {
-    if (_isScripting) {
-      _files[_activeFile] = raw;
-      _validateAndApplyScripting();
-    } else {
-      final res = GbMiniAppValidationResult.parseAndValidateJson(raw);
-      setState(() {
-        if (res.ok && res.package != null) {
-          _previewPkg = res.package!;
-          _errors = const [];
-        } else {
-          _errors = res.errors;
-        }
-      });
-    }
-  }
-
-  void _validateAndApplyScripting() {
-    final errs = <String>[];
-    var nextName = _previewPkg.name;
-    var nextSub = _previewPkg.subtitle;
-    var nextIcon = _previewPkg.icon;
-    var nextAccent = _previewPkg.accent;
-    var nextMeta = _previewPkg.scriptingMeta;
-
-    for (final entry in _files.entries) {
-      final lower = entry.key.toLowerCase();
-      if (lower == 'script.json') {
-        try {
-          final decoded = jsonDecode(entry.value);
-          if (decoded is Map) {
-            nextMeta = Map<String, dynamic>.from(decoded);
-            if (decoded['name']?.toString().trim().isNotEmpty == true) {
-              nextName = decoded['name'].toString().trim();
-            }
-            if (decoded['description']?.toString().trim().isNotEmpty == true) {
-              nextSub = decoded['description'].toString().trim();
-            }
-            if (decoded['icon']?.toString().trim().isNotEmpty == true) {
-              nextIcon = decoded['icon'].toString().trim();
-            }
-            if (decoded['color']?.toString().trim().isNotEmpty == true) {
-              nextAccent = decoded['color'].toString().trim();
-            }
-          }
-        } catch (e) {
-          errs.add('script.json: JSON 格式错误 ($e)');
-        }
-      } else if (lower.endsWith('.tsx') ||
-          lower.endsWith('.ts') ||
-          lower.endsWith('.jsx') ||
-          lower.endsWith('.js')) {
-        try {
-          ScriptingParser.parse(entry.value);
-        } on ScriptingSyntaxError catch (e) {
-          errs.add('${entry.key}: $e');
-        } catch (e) {
-          errs.add('${entry.key}: $e');
-        }
-      }
-    }
-
-    setState(() {
-      _errors = errs;
-      if (errs.isEmpty) {
-        final draft = _previewPkg.copyWith(
-          name: nextName,
-          subtitle: nextSub,
-          icon: nextIcon,
-          accent: nextAccent,
-          files: Map<String, String>.from(_files),
-          scriptingMeta: nextMeta,
-        );
-        final perms = GbMiniAppPermissionManager.detectPermissions(draft)
-            .map((p) => p.id)
-            .toList(growable: false);
-        _previewPkg = draft.copyWith(permissions: perms);
-      }
-    });
-  }
-
-  Future<void> _saveAndClose() async {
-    if (_isScripting) {
-      _files[_activeFile] = _codeCtrl.text;
-      _validateAndApplyScripting();
-      if (_errors.isNotEmpty) {
-        ref
-            .read(appProvider.notifier)
-            .showToast(_errors.first, tone: ToastTone.error);
-        return;
-      }
-      await GbMiniAppRegistry.instance.upsertCustomApp(_previewPkg);
-      if (mounted) Navigator.of(context).pop(_previewPkg);
-      return;
-    }
-
-    final res = GbMiniAppValidationResult.parseAndValidateJson(_codeCtrl.text);
-    if (!res.ok || res.package == null) {
-      setState(() => _errors = res.errors);
-      ref
-          .read(appProvider.notifier)
-          .showToast(res.errors.firstOrNull ?? '请先修复 JSON 配置错误', tone: ToastTone.error);
-      return;
-    }
-    await GbMiniAppRegistry.instance.upsertCustomApp(res.package!);
-    if (mounted) {
-      Navigator.of(context).pop(res.package!);
-    }
-  }
-
-  Future<void> _pasteSource() async {
-    final clip = await Clipboard.getData(Clipboard.kTextPlain);
-    final raw = clip?.text?.trim() ?? '';
-    if (raw.isEmpty) return;
-    _codeCtrl.text = raw;
-    _onCodeChanged(raw);
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final tier = ref.watch(appProvider.select((s) => s.glassTier));
-    final t = GrassBagTokens.of(context);
-    final metrics = GbViewportMetrics.of(context);
-    final topPad = metrics.effectiveTopInset;
-    final botPad = metrics.bottomSafeInset;
-    final isSplit = metrics.size.width >= 860.0;
-
-    final fileKeys = _isScripting ? _files.keys.toList(growable: false) : const <String>[];
-
-    final editorPane = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        if (_errors.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: GrassBagStatusBanner(
-              tone: GrassBagBannerTone.error,
-              icon: CupertinoIcons.exclamationmark_triangle_fill,
-              title: _isScripting ? 'Scripting 语法校验未通过' : 'Schema 校验未通过',
-              message: _errors.join('\n'),
-              borderRadius: 16,
-              padding: const EdgeInsets.all(11),
-            ),
-          )
-        else
-          Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: GrassBagStatusBanner(
-              tone: GrassBagBannerTone.ok,
-              icon: CupertinoIcons.checkmark_seal_fill,
-              title: _isScripting ? 'TSX AST 校验通过 · 热更新运行中' : 'Schema 校验通过 · 实时渲染中',
-              message: _isScripting
-                  ? 'id: ${_previewPkg.id} · ${_files.length} 个文件 · ${_previewPkg.permissions.length} 项权限'
-                  : 'id: ${_previewPkg.id} · ${_previewPkg.pages.length} 个页面',
-              borderRadius: 16,
-              padding: const EdgeInsets.all(11),
-            ),
-          ),
-
-        if (_isScripting) ...[
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            physics: const BouncingScrollPhysics(),
-            child: Row(
-              children: [
-                for (final f in fileKeys) ...[
-                  GestureDetector(
-                    onTap: () => _selectFile(f),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-                      decoration: ShapeDecoration(
-                        color: f == _activeFile ? t.primary : t.fill2,
-                        shape: const StadiumBorder(),
-                      ),
-                      child: Text(
-                        f,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: f == _activeFile ? Colors.white : t.text2,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                ],
-                GestureDetector(
-                  onTap: _addNewFile,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: ShapeDecoration(
-                      color: t.primarySoft,
-                      shape: const StadiumBorder(),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(CupertinoIcons.plus, size: 12, color: t.primary),
-                        const SizedBox(width: 3),
-                        Text(
-                          '新建文件',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: t.primary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 8),
-        ],
-
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            GrassBagSecondaryGlassButton(
-              label: _isScripting ? '粘贴源码' : '粘贴 JSON',
-              icon: CupertinoIcons.doc_on_clipboard,
-              height: 34,
-              tier: tier,
-              onTap: _pasteSource,
-            ),
-            if (!_isScripting)
-              GrassBagSecondaryGlassButton(
-                label: '格式化',
-                icon: CupertinoIcons.text_alignleft,
-                height: 34,
-                tier: tier,
-                onTap: () {
-                  if (_errors.isEmpty) {
-                    _codeCtrl.text = _previewPkg.toPrettyJson();
-                  }
-                },
-              ),
-            GrassBagSecondaryGlassButton(
-              label: '权限设置',
-              icon: CupertinoIcons.lock_shield,
-              height: 34,
-              tier: tier,
-              onTap: () => unawaited(
-                showMiniAppPermissionsSheet(context, _previewPkg, tier: tier),
-              ),
-            ),
-          ],
-        ),
-
-        if (_isScripting && _activeFile != 'script.json') ...[
-          const SizedBox(height: 8),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            physics: const BouncingScrollPhysics(),
-            child: Row(
-              children: [
-                for (final snip in _apiSnippets) ...[
-                  GestureDetector(
-                    onTap: () => _insertSnippet(snip.code),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                      decoration: ShapeDecoration(
-                        color: t.fill1,
-                        shape: StadiumBorder(side: BorderSide(color: t.sep, width: 0.7)),
-                      ),
-                      child: Text(
-                        '+ ${snip.label}',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                          fontFamily: 'SF Mono',
-                          color: t.text2,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                ],
-              ],
-            ),
-          ),
-        ],
-
-        const SizedBox(height: 10),
-        GrassBagCard(
-          borderRadius: 18,
-          padding: const EdgeInsets.all(12),
-          child: TextField(
-            controller: _codeCtrl,
-            onChanged: _onCodeChanged,
-            maxLines: isSplit ? 28 : 20,
-            minLines: 14,
-            style: TextStyle(
-              fontSize: 12.5,
-              height: 1.45,
-              fontFamily: 'SF Mono',
-              fontFamilyFallback: const ['Menlo', 'monospace'],
-              color: t.text,
-            ),
-            decoration: InputDecoration.collapsed(
-              hintText: _isScripting
-                  ? '在此编写 Scripting TSX / TypeScript 代码…'
-                  : '在此编辑 GbUiProtocol v2 JSON…',
-            ),
-          ),
-        ),
-      ],
-    );
-
-    final consolePane = GrassBagCard(
-      borderRadius: 18,
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              Icon(CupertinoIcons.chevron_left_slash_chevron_right, size: 14, color: t.primary),
-              const SizedBox(width: 6),
-              Text(
-                '控制台输出（${_consoleLogs.length}）',
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          if (_consoleLogs.isEmpty)
-            Text(
-              '暂无日志输出。脚本中调用 console.log / warn / error 将在此显示。',
-              style: TextStyle(fontSize: 12, color: t.text3),
-            )
-          else
-            for (final entry in _consoleLogs.reversed.take(30))
-              Padding(
-                padding: const EdgeInsets.only(bottom: 4),
-                child: Text(
-                  '[${entry.level.toUpperCase()}] ${entry.message}',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontFamily: 'SF Mono',
-                    color: entry.level == 'error'
-                        ? t.err
-                        : (entry.level == 'warn' ? t.warn : t.text2),
-                  ),
-                ),
-              ),
-        ],
-      ),
-    );
-
-    final previewPane = Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
-          child: Row(
-            children: [
-              Text(
-                _isScripting ? '实时原生预览（Scripting TSX 引擎）' : '实时原生预览（Impeller UI 转接层）',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w600,
-                  color: t.text3,
-                ),
-              ),
-              const Spacer(),
-              GrassBagUiAdapter.of(context).buildBadge(
-                context,
-                label: _previewPkg.name,
-                tone: GbSemanticTone.accent,
-              ),
-            ],
-          ),
-        ),
-        GbMiniAppHostRunner(
-          key: ValueKey('preview-${_previewPkg.id}'),
-          package: _previewPkg,
-          embedded: true,
-          onOpenHostSettings: widget.onOpenHostSettings,
-          onConsoleChanged: _isScripting
-              ? (logs) {
-                  if (mounted) {
-                    setState(() => _consoleLogs = logs);
-                  }
-                }
-              : null,
-        ),
-        if (_isScripting && isSplit) ...[
-          const SizedBox(height: 12),
-          consolePane,
-        ],
-      ],
-    );
-
-    return GrassBagGlassPage(
-      child: Scaffold(
-        backgroundColor: Colors.transparent,
-        body: GrassBagScrollProgressHost(
-          builder: (scrollCtx, scrollProgress) => Stack(
-            children: [
-              Positioned.fill(
-                child: isSplit
-                    ? Padding(
-                        padding: EdgeInsets.fromLTRB(16, topPad + 76, 16, 20 + botPad),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                              flex: 5,
-                              child: SingleChildScrollView(
-                                physics: const BouncingScrollPhysics(),
-                                child: editorPane,
-                              ),
-                            ),
-                            const SizedBox(width: 16),
-                            Expanded(
-                              flex: 6,
-                              child: SingleChildScrollView(
-                                physics: const BouncingScrollPhysics(),
-                                child: previewPane,
-                              ),
-                            ),
-                          ],
-                        ),
-                      )
-                    : SingleChildScrollView(
-                        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                        physics: const BouncingScrollPhysics(
-                          parent: AlwaysScrollableScrollPhysics(),
-                        ),
-                        padding: EdgeInsets.fromLTRB(16, topPad + 78, 16, 44 + botPad),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            GrassBagSegmentedControl(
-                              labels: _isScripting
-                                  ? const ['实时预览', 'TSX 源码', '控制台']
-                                  : const ['实时原生预览', 'JSON 源码'],
-                              selectedIndex: _mobileTab.clamp(0, _isScripting ? 2 : 1),
-                              tier: tier,
-                              onSelected: (i) => setState(() => _mobileTab = i),
-                            ),
-                            const SizedBox(height: 14),
-                            if (_mobileTab == 0)
-                              previewPane
-                            else if (_mobileTab == 1)
-                              editorPane
-                            else
-                              consolePane,
-                          ],
-                        ),
-                      ),
-              ),
-              Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                child: GrassBagUnifiedHeader(
-                  title: '小程序实时工坊',
-                  subtitle: _previewPkg.name,
-                  tier: tier,
-                  scrollProgressListenable: scrollProgress,
-                  onBack: () => Navigator.of(scrollCtx).pop(),
-                  trailing: GrassBagGlassPillButton(
-                    tier: tier,
-                    height: 38,
-                    useOwnLayer: false,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    onTap: _saveAndClose,
-                    child: Text(
-                      '保存安装',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: t.primary,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              const GrassBagToastOverlay(bottomOffset: 28),
-            ],
-          ),
-        ),
-      ),
+    return MiniAppStudioIdePage(
+      initialPackage: initialPackage,
+      onOpenHostSettings: onOpenHostSettings,
     );
   }
 }

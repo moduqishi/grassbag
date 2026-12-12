@@ -114,13 +114,16 @@ class GbMiniAppRegistry extends ChangeNotifier {
       trimmed,
       suggestedName: suggestedName,
     );
-    if (res.ok && res.package != null) {
-      await upsertCustomApp(res.package!);
+    if (res.ok) {
+      for (final pkg in res.allPackages) {
+        await upsertCustomApp(pkg);
+      }
     }
     return res;
   }
 
-  /// Imports a real iOS `.scripting` / `.zip` archive or `.tsx`/`.ts`/`.js`/`.json` file bytes!
+  /// Imports a real iOS `.scripting` / `.zip` archive (single OR multi-script bundle)
+  /// or `.tsx`/`.ts`/`.js`/`.json` file bytes!
   Future<ScriptingImportResult> importArchiveBytes(
     Uint8List bytes, {
     String? fileName,
@@ -140,16 +143,20 @@ class GbMiniAppRegistry extends ChangeNotifier {
         suggestedName: fileName,
       );
     }
-    if (res.ok && res.package != null) {
-      await upsertCustomApp(res.package!);
+    if (res.ok) {
+      for (final pkg in res.allPackages) {
+        await upsertCustomApp(pkg);
+      }
     }
     return res;
   }
 
   Future<ScriptingImportResult> importFromUrl(String rawUrl) async {
     final res = await ScriptingPackageImporter.importFromUrl(rawUrl);
-    if (res.ok && res.package != null) {
-      await upsertCustomApp(res.package!);
+    if (res.ok) {
+      for (final pkg in res.allPackages) {
+        await upsertCustomApp(pkg);
+      }
     }
     return res;
   }
@@ -199,11 +206,13 @@ class GbMiniAppRegistry extends ChangeNotifier {
    // @description 一句话简介
    // @icon sparkles
    // @color indigo
-2. 入口与 Hooks：
-   - import { Navigation, NavigationStack, List, Section, VStack, HStack, Text, Button, Toggle, Slider, Stepper, Picker, DatePicker, ColorPicker, TextField, Gauge, Chart, BarMark, LineMark, Sparkline, Timeline, QrCode, CodeBlock, HeroCard, MetricCard, Badge, DisclosureGroup, TabView, Tab, Storage, Dialog, Crypto, FileManager, Pasteboard, Speech, Notification, Device, HapticFeedback, fetch, useState, useEffect, useMemo, GrassBag } from "scripting"
+2. 入口与 Hooks / 语言特性：
+   - 完整支持 ES2022 + TS（`class`/`extends`/`super`/`static`/`get`/`set`、`URL`/`URLSearchParams`/`Map`/`Set`/`Uint8Array`/`TextEncoder`/`Intl`/`RegExp`/`Promise`）。
+   - import { Navigation, NavigationStack, List, Section, VStack, HStack, ZStack, GeometryReader, GlassEffectContainer, LabeledContent, Text, TimerText, Button, ShareLink, Toggle, Slider, Stepper, Picker, DatePicker, ColorPicker, RatingStars, TextField, Gauge, Chart, BarMark, LineMark, AreaMark, SectorMark, PointMark, RuleMark, Canvas, Table, LinearGradient, RadialGradient, LiveActivityUI, WidgetPreview, Sparkline, Timeline, QrCode, CodeBlock, HeroCard, MetricCard, Badge, DisclosureGroup, TabView, Tab, Storage, Database, Zip, Network, Calendar, Reminder, LiveActivity, Assistant, Dialog, Crypto, FileManager, Pasteboard, Speech, Notification, Device, HapticFeedback, fetch, useState, useEffect, useMemo, useDismiss, useWindowDimensions, GrassBag } from "scripting"
+   - 修饰器支持：`padding`、`frame`、`background`（颜色/渐变/glass材质/VNode）、`overlay`、`glassEffect`、`cornerRadius`、`clipShape`、`border`、`shadow`、`opacity`、`blur`、`scaleEffect`、`rotationEffect`、`offset`、`aspectRatio`、`badge`、`swipeActions`、`contextMenu`、`onTapGesture`、`onLongPressGesture`、`refreshable`、`searchable`、`sheet`、`alert`。
    - 使用 `Navigation.present(<App />)` 或 `export default function App()` 均可。
 3. 标准 Scripting API：
-   - Storage.get/set/remove、FileManager.readAsString/writeAsString/listContents、fetch(url, opts)、Pasteboard.getString/setString、HapticFeedback.lightImpact/selection、Notification.schedule、Dialog.alert/confirm/prompt/actionSheet、Crypto.sha256/md5/randomUUID/base64Encode、Speech.speak、ShareSheet.presentText、Safari.openURL、Device。
+   - Storage、Database/SQLite（表级持久化 CRUD）、FileManager、Zip（archive/extract/list）、Network、Calendar、Reminder、LiveActivity、Widget、Assistant、fetch、Pasteboard、HapticFeedback、Notification、Dialog、Crypto、Speech/AudioPlayer、ShareSheet、Safari、Device。
 4. GrassBag 专属扩展能力（超越 iOS Scripting）：
    - GrassBag.ai.sendToChat(prompt) / activeModel() / listSessions()
    - GrassBag.workspace.current() / listFiles() / getDiffs()
@@ -349,10 +358,30 @@ Navigation.present(<App />);
 }
 ''';
 
+  const skillsTs = '''import { Storage } from "scripting";
+
+export async function addCounter(args: { delta?: number }) {
+  const delta = typeof args?.delta === "number" ? args.delta : 1;
+  const prev = Number(Storage.get("starter_count") ?? 1);
+  const next = Math.max(0, prev + delta);
+  Storage.set("starter_count", next);
+  return {
+    ok: true,
+    count: next,
+    summary: `已更新计数为 \${next}（变动 \${delta >= 0 ? "+" : ""}\${delta}）`,
+  };
+}
+
+export async function getCounter() {
+  const count = Number(Storage.get("starter_count") ?? 1);
+  return { ok: true, count, summary: `当前计数为 \${count}` };
+}
+''';
+
   final pkg = GbMiniAppPackage(
     id: 'my-scripting-$ts',
     name: '我的 Scripting TSX 小程序',
-    subtitle: '支持 React Hooks、SwiftUI 组件与 GrassBag 超级能力',
+    subtitle: '支持 React Hooks、SwiftUI 组件与 AI 技能注册',
     icon: 'sparkles',
     accent: 'indigo',
     version: '1.0.0',
@@ -364,6 +393,32 @@ Navigation.present(<App />);
     files: const <String, String>{
       'index.tsx': indexTsx,
       'utils.ts': utilsTs,
+      'skills.ts': skillsTs,
+    },
+    scriptingMeta: const <String, dynamic>{
+      'skills': [
+        {
+          'id': 'add_counter',
+          'name': '增减计数',
+          'description': '调整小程序计数器并持久化到 Storage',
+          'entry': 'skills.ts',
+          'handler': 'addCounter',
+          'mode': 'headless',
+          'parameters': {
+            'delta': {'type': 'number', 'description': '变化量（默认 +1）'},
+          },
+          'examples': ['把我的小程序计数加 2'],
+        },
+        {
+          'id': 'get_counter',
+          'name': '查询当前计数',
+          'description': '读取当前小程序保存的计数值',
+          'entry': 'skills.ts',
+          'handler': 'getCounter',
+          'mode': 'headless',
+          'examples': ['查询我的小程序当前计数'],
+        },
+      ],
     },
     permissions: const <String>['storage', 'haptics', 'device', 'ai', 'host_rpc'],
   );
@@ -373,6 +428,7 @@ Navigation.present(<App />);
     files: <String, String>{
       'index.tsx': indexTsx,
       'utils.ts': utilsTs,
+      'skills.ts': skillsTs,
       'script.json': scriptJson,
     },
   );
@@ -491,7 +547,64 @@ final List<GbMiniAppPackage> kBuiltInMiniApps = <GbMiniAppPackage>[
     runtimeKind: GbMiniAppRuntimeKind.scripting,
     entryFile: 'index.tsx',
     permissions: const <String>['storage', 'haptics', 'device'],
+    scriptingMeta: const <String, dynamic>{
+      'skills': [
+        {
+          'id': 'get_sprint_summary',
+          'name': '获取周冲刺评分汇总',
+          'description': '计算并返回 Scripting 全组件体验馆的本周冲刺平均分与最高分',
+          'entry': 'skills.ts',
+          'handler': 'getSprintSummary',
+          'mode': 'headless',
+          'examples': ['查一下体验馆本周冲刺平均分'],
+        },
+        {
+          'id': 'record_sprint_note',
+          'name': '记录冲刺备忘',
+          'description': '向体验馆 Storage 保存一条冲刺备忘笔记',
+          'entry': 'skills.ts',
+          'handler': 'recordSprintNote',
+          'mode': 'headless',
+          'parameters': {
+            'note': {'type': 'string', 'description': '要记录的备忘内容', 'required': true},
+          },
+          'examples': ['给体验馆记一条备忘：今晚优化动画'],
+        },
+      ],
+    },
     files: const <String, String>{
+      'skills.ts': '''import { Storage } from "scripting";
+import { WEEKLY_DATA, computeAvg } from "./metrics";
+
+export async function getSprintSummary() {
+  const avg = computeAvg(WEEKLY_DATA);
+  const top = WEEKLY_DATA.reduce((a, b) => (b.score > a.score ? b : a), WEEKLY_DATA[0]);
+  const notes = Storage.get("sprint_notes") ?? [];
+  return {
+    ok: true,
+    averageScore: avg,
+    bestDay: top.day,
+    bestScore: top.score,
+    noteCount: Array.isArray(notes) ? notes.length : 0,
+    summary: `本周平均分 \${avg}，最高分 \${top.day}（\${top.score} 分），已保存 \${Array.isArray(notes) ? notes.length : 0} 条备忘`,
+  };
+}
+
+export async function recordSprintNote(args: { note?: string }) {
+  const text = String(args?.note ?? "").trim();
+  if (!text) return { ok: false, summary: "请提供 note 内容" };
+  const prev = Storage.get("sprint_notes");
+  const list = Array.isArray(prev) ? prev : [];
+  const next = [{ text, createdAt: Date.now() }, ...list];
+  Storage.set("sprint_notes", next);
+  return {
+    ok: true,
+    note: text,
+    totalNotes: next.length,
+    summary: `已记录冲刺备忘：「\${text}」（共 \${next.length} 条）`,
+  };
+}
+''',
       'metrics.ts': '''export interface SprintDay {
   day: string;
   score: number;
@@ -536,6 +649,15 @@ export function computeAvg(items: SprintDay[]): number {
   Gauge,
   Chart,
   BarMark,
+  RuleMark,
+  Canvas,
+  Table,
+  LinearGradient,
+  GlassEffectContainer,
+  LabeledContent,
+  LiveActivityUI,
+  RatingStars,
+  ShareLink,
   Sparkline,
   Timeline,
   DisclosureGroup,
@@ -578,6 +700,7 @@ function ShowcaseApp() {
   const [chartKind, setChartKind] = useState<string>("bar");
   const [accentHex, setAccentHex] = useState<string>("#5856D6");
   const [deadline, setDeadline] = useState<string>("2026-12-31T09:00:00.000Z");
+  const [rating, setRating] = useState<number>(5);
 
   const avgScore = useMemo(() => computeAvg(WEEKLY_DATA), []);
 
@@ -706,11 +829,12 @@ function ShowcaseApp() {
 
         <Tab title="图表与时间线">
           <VStack spacing={12}>
-            <Section header="SwiftUI Charts / Mark 原生渲染">
-              <Chart title="本周专注效率趋势" kind={chartKind} tint={accentHex}>
+            <Section header="SwiftUI Charts / Mark 交互图表（点击柱子/数据点查看详情）">
+              <Chart title="本周专注效率趋势（目标线 80）" kind={chartKind} tint={accentHex}>
                 {WEEKLY_DATA.map((d) => (
                   <BarMark x={d.day} y={d.score} />
                 ))}
+                <RuleMark y={80} label="目标 80" />
               </Chart>
             </Section>
 
@@ -737,12 +861,83 @@ function ShowcaseApp() {
             <DisclosureGroup title="里程碑时间线（点击展开）" systemImage="clock.fill" isExpanded={true}>
               <Timeline
                 entries={[
-                  { title: "完成 TSX / TypeScript 语法解析器", subtitle: "支持泛型、解构、JSX、Hooks", timestamp: "阶段 1", completed: true },
-                  { title: "接入全量 Scripting API 与权限管理", subtitle: "Storage / FileManager / Crypto / fetch", timestamp: "阶段 2", completed: true },
+                  { title: "完成 TSX / TypeScript 语法解析器", subtitle: "支持 class/extends、泛型、解构、JSX、Hooks", timestamp: "阶段 1", completed: true },
+                  { title: "接入全量 Scripting API 与权限管理", subtitle: "Storage / Database / Zip / FileManager / Crypto / fetch", timestamp: "阶段 2", completed: true },
                   { title: "融合 GrassBag AI 与本机设备超级能力", subtitle: "GrassBag.ai / workspace / host / phone", timestamp: "阶段 3", completed: true },
                 ]}
               />
             </DisclosureGroup>
+          </VStack>
+        </Tab>
+
+        <Tab title="画布与高级视图">
+          <VStack spacing={12}>
+            <LiveActivityUI
+              title="GrassBag 灵动岛实时活动"
+              subtitle="LiveActivityUI + Liquid Glass 原生渲染"
+              trailing={`\${energy}%`}
+              progress={energy / 100}
+              icon="bolt.fill"
+              tint={accentHex}
+            />
+
+            <Section header="2D 矢量画布（Canvas）">
+              <Canvas
+                height={124}
+                draw={(ctx, size) => {
+                  ctx.setFill(accentHex);
+                  ctx.fillRoundedRect(14, 18, Math.max(40, (size.width - 28) * (energy / 100)), 22, 11);
+                  ctx.setStroke("#14B8A6");
+                  ctx.setLineWidth(2.5);
+                  ctx.beginPath();
+                  ctx.moveTo(14, 88);
+                  ctx.quadTo(size.width * 0.35, 42, size.width * 0.65, 84);
+                  ctx.lineTo(size.width - 18, 56);
+                  ctx.strokePath();
+                  ctx.fillCircle(size.width - 18, 56, 5.5, "#14B8A6");
+                  ctx.drawText(`实时画布能量：\${energy}% · 宽度 \${Math.round(size.width)}pt`, 14, 98, 12);
+                }}
+              />
+            </Section>
+
+            <Section header="可排序数据表（Table，点击表头排序）">
+              <Table
+                columns={[
+                  { key: "day", title: "日期" },
+                  { key: "score", title: "效率分", align: "right" },
+                  { key: "tier", title: "评级", align: "right" },
+                ]}
+                rows={WEEKLY_DATA.map((d) => ({
+                  day: d.day,
+                  score: d.score,
+                  tier: d.score >= 85 ? "极佳" : (d.score >= 75 ? "良好" : "稳健"),
+                }))}
+                onRowTap={(row) => GrassBag.ui.toast(`\${row.day}：\${row.score} 分（\${row.tier}）`, "info")}
+              />
+            </Section>
+
+            <GlassEffectContainer spacing={10} tint={accentHex}>
+              <LinearGradient
+                colors={[accentHex, "#14B8A6"]}
+                height={42}
+                cornerRadius={12}
+              >
+                <Text font="subheadline" bold foregroundStyle="white" padding={10}>
+                  LinearGradient + GlassEffectContainer 液态玻璃
+                </Text>
+              </LinearGradient>
+              <LabeledContent title="运行平台" value={Device.systemName} systemImage="desktopcomputer" />
+              <LabeledContent title="组件打分" systemImage="star.fill">
+                <RatingStars value={rating} onChanged={(v: number) => setRating(v)} />
+              </LabeledContent>
+              <HStack spacing={8}>
+                <ShareLink
+                  title="分享当前指标"
+                  item={`GrassBag Scripting 均值 \${avgScore} · 能量 \${energy}% · 评分 \${rating}★`}
+                />
+                <Badge label={`\${rating}★ 好评`} tone="ok" />
+              </HStack>
+            </GlassEffectContainer>
           </VStack>
         </Tab>
       </TabView>

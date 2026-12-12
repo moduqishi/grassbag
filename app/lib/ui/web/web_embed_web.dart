@@ -291,3 +291,189 @@ Future<Uint8List?> fetchRemoteBytes(
     return null;
   }
 }
+
+JSObject? _webAudioEl;
+
+/// Real browser HTML5 Audio playback for Web Mini-Apps (`AudioPlayer`).
+bool webAudioPlay(String source, {double volume = 1.0}) {
+  final clean = source.trim();
+  if (clean.isEmpty) return false;
+  try {
+    webAudioStop();
+    final audioCtor = _window.getProperty<JSFunction>('Audio'.toJS);
+    final el = audioCtor.callAsConstructor<JSObject>(clean.toJS);
+    el.setProperty('volume'.toJS, volume.clamp(0.0, 1.0).toJS);
+    el.callMethod<JSAny?>('play'.toJS);
+    _webAudioEl = el;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+bool webAudioPause() {
+  final el = _webAudioEl;
+  if (el == null) return false;
+  try {
+    el.callMethod<JSAny?>('pause'.toJS);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+bool webAudioResume() {
+  final el = _webAudioEl;
+  if (el == null) return false;
+  try {
+    el.callMethod<JSAny?>('play'.toJS);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+void webAudioStop() {
+  final el = _webAudioEl;
+  if (el == null) return;
+  _webAudioEl = null;
+  try {
+    el.callMethod<JSAny?>('pause'.toJS);
+    el.setProperty('currentTime'.toJS, 0.toJS);
+  } catch (_) {}
+}
+
+void webAudioSetVolume(double volume) {
+  final el = _webAudioEl;
+  if (el == null) return;
+  try {
+    el.setProperty('volume'.toJS, volume.clamp(0.0, 1.0).toJS);
+  } catch (_) {}
+}
+
+/// Real browser Web Speech Synthesis (`window.speechSynthesis`) for Web TTS.
+bool webSpeakTts(String text) {
+  final clean = text.trim();
+  if (clean.isEmpty) return false;
+  try {
+    final synth = _window.getProperty<JSObject?>('speechSynthesis'.toJS);
+    final uttCtor = _window.getProperty<JSFunction?>('SpeechSynthesisUtterance'.toJS);
+    if (synth == null || uttCtor == null) return false;
+    synth.callMethod<JSAny?>('cancel'.toJS);
+    final utt = uttCtor.callAsConstructor<JSObject>(clean.toJS);
+    synth.callMethod<JSAny?>('speak'.toJS, utt);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+void webStopTts() {
+  try {
+    final synth = _window.getProperty<JSObject?>('speechSynthesis'.toJS);
+    synth?.callMethod<JSAny?>('cancel'.toJS);
+  } catch (_) {}
+}
+
+/// Real browser Geolocation API (`navigator.geolocation.getCurrentPosition`).
+Future<Map<String, Object?>> webGetCurrentLocation() {
+  final completer = Completer<Map<String, Object?>>();
+  try {
+    final nav = _window.getProperty<JSObject?>('navigator'.toJS);
+    final geo = nav?.getProperty<JSObject?>('geolocation'.toJS);
+    if (geo == null) {
+      return Future.value(<String, Object?>{
+        'available': false,
+        'latitude': 0.0,
+        'longitude': 0.0,
+        'accuracy': 0.0,
+        'message': '当前浏览器不支持 Geolocation 定位接口',
+      });
+    }
+    final onSuccess = ((JSObject pos) {
+      if (completer.isCompleted) return;
+      final coords = pos.getProperty<JSObject?>('coords'.toJS);
+      final lat = coords?.getProperty<JSNumber?>('latitude'.toJS)?.toDartDouble ?? 0.0;
+      final lng = coords?.getProperty<JSNumber?>('longitude'.toJS)?.toDartDouble ?? 0.0;
+      final alt = coords?.getProperty<JSNumber?>('altitude'.toJS)?.toDartDouble ?? 0.0;
+      final acc = coords?.getProperty<JSNumber?>('accuracy'.toJS)?.toDartDouble ?? 0.0;
+      final spd = coords?.getProperty<JSNumber?>('speed'.toJS)?.toDartDouble ?? 0.0;
+      final ts = pos.getProperty<JSNumber?>('timestamp'.toJS)?.toDartInt ??
+          DateTime.now().millisecondsSinceEpoch;
+      completer.complete(<String, Object?>{
+        'available': true,
+        'latitude': lat,
+        'longitude': lng,
+        'altitude': alt,
+        'accuracy': acc,
+        'speed': spd,
+        'timestamp': ts,
+      });
+    }).toJS;
+    final onErr = ((JSObject err) {
+      if (completer.isCompleted) return;
+      final code = err.getProperty<JSNumber?>('code'.toJS)?.toDartInt ?? 0;
+      final msg = err.getProperty<JSAny?>('message'.toJS)?.dartify()?.toString() ?? '浏览器定位失败';
+      completer.complete(<String, Object?>{
+        'available': false,
+        'permissionDenied': code == 1,
+        'latitude': 0.0,
+        'longitude': 0.0,
+        'accuracy': 0.0,
+        'message': msg,
+      });
+    }).toJS;
+    final opts = JSObject()
+      ..setProperty('enableHighAccuracy'.toJS, false.toJS)
+      ..setProperty('timeout'.toJS, 8000.toJS);
+    geo.callMethod<JSAny?>('getCurrentPosition'.toJS, onSuccess, onErr, opts);
+  } catch (e) {
+    if (!completer.isCompleted) {
+      completer.complete(<String, Object?>{
+        'available': false,
+        'latitude': 0.0,
+        'longitude': 0.0,
+        'accuracy': 0.0,
+        'message': e.toString(),
+      });
+    }
+  }
+  return completer.future;
+}
+
+/// Checks if the Web page URL carries `?scripting=...` or `?import_scripts=...` deep-import link.
+String? readBrowserScriptingImportUrl() {
+  final direct = readBrowserQueryParam('scripting') ?? readBrowserQueryParam('import_scripts');
+  if (direct != null && direct.trim().isNotEmpty) return direct.trim();
+  final urls = readBrowserQueryParam('urls');
+  if (urls != null && urls.trim().isNotEmpty) {
+    return 'scripting://import_scripts?urls=${Uri.encodeQueryComponent(urls.trim())}';
+  }
+  return null;
+}
+
+/// Renders raw HTML inside a real browser `<iframe>` via `srcdoc` on Flutter Web.
+Widget buildWebHtmlIframeView({
+  required String viewType,
+  required String html,
+}) {
+  if (_registeredViews.add(viewType)) {
+    ui_web.platformViewRegistry.registerViewFactory(viewType, (int viewId) {
+      final iframe = _document.callMethod<JSObject>('createElement'.toJS, 'iframe'.toJS);
+      iframe.setProperty('srcdoc'.toJS, html.toJS);
+      iframe.setProperty('sandbox'.toJS, 'allow-scripts allow-same-origin allow-forms allow-popups'.toJS);
+      final style = iframe.getProperty<JSObject>('style'.toJS);
+      style.setProperty('border'.toJS, '0'.toJS);
+      style.setProperty('width'.toJS, '100%'.toJS);
+      style.setProperty('height'.toJS, '100%'.toJS);
+      style.setProperty('display'.toJS, 'block'.toJS);
+      style.setProperty('background'.toJS, 'transparent'.toJS);
+      _iframes[viewType] = iframe;
+      return iframe;
+    });
+  } else {
+    final iframe = _iframes[viewType];
+    iframe?.setProperty('srcdoc'.toJS, html.toJS);
+  }
+  return HtmlElementView(viewType: viewType);
+}

@@ -687,6 +687,7 @@ class RuntimeController private constructor(
             runCatching {
                 if (isContainerExtracted()) {
                     ensureContainerAdbOverlaySync()
+                    ensureContainerAgentCliOverlaySync()
                 }
             }
             runCatching {
@@ -1716,6 +1717,60 @@ class RuntimeController private constructor(
         }
     }
 
+    fun isContainerAgentCliReady(): Boolean {
+        if (!isContainerExtracted()) return false
+        val marker = File(ubuntuRoot, "usr/share/grassbag/agent-cli-release")
+        if (!marker.isFile) return false
+        return containerEntryExists("usr/bin/zstd") &&
+            containerEntryExists("usr/bin/rg") &&
+            containerEntryExists("usr/bin/jq") &&
+            containerEntryExists("usr/bin/curl") &&
+            containerEntryExists("usr/bin/git") &&
+            (containerEntryExists("usr/bin/fd") || containerEntryExists("usr/bin/fdfind"))
+    }
+
+    /**
+     * Atomically overlays pre-installed Ubuntu 24.04 ARM64 Agent CLI tools (`runtime/agent-cli-arm64.gbag`:
+     * zstd, xz, bzip2, lz4, zip/unzip, rg, fd, git, jq, sqlite3, curl, wget, ssh, nc, netstat, ip/ss,
+     * lsof, file, tree, patch, less, xxd, bc, rsync, nano, pstree, ping, etc.) into `ubuntuRoot` on
+     * fresh deployments and APK updates without re-downloading `base-arm64.gbag` or running apt.
+     */
+    fun ensureContainerAgentCliOverlaySync(): Boolean {
+        if (!isContainerExtracted()) return false
+        val manifest = bundled.loadManifest() ?: return isContainerAgentCliReady()
+        val art = manifest.optJSONObject("artifacts")?.optJSONObject("agentCliToolkit")
+            ?: return isContainerAgentCliReady()
+        val assetPath = art.optString("asset", "")
+        if (assetPath.isBlank() || !bundled.hasAsset(assetPath)) return isContainerAgentCliReady()
+        val wantSha = art.optString("sha256", "")
+        synchronized(bootstrapLock) {
+            if (!isContainerExtracted()) return false
+            val st = readMeta()
+            val prevSha = st.optString("agentCliToolkitSha256", "")
+            val needOverlay = !isContainerAgentCliReady() || (wantSha.isNotEmpty() && wantSha != prevSha)
+            if (!needOverlay) return true
+            return runCatching {
+                bundled.openStream(assetPath)?.use { ins ->
+                    TarGzExtractor.extractStream(
+                        compressedStream = ins,
+                        destDir = ubuntuRoot,
+                        expectedSha256 = wantSha,
+                        totalCompressedBytes = art.optLong("bytes", 0L),
+                        freshDir = false
+                    )
+                } ?: error("无法读取 $assetPath")
+                if (wantSha.isNotEmpty()) {
+                    updateMeta { it.put("agentCliToolkitSha256", wantSha) }
+                }
+                cachedInstalledToolkits = null
+                appendLog("[runtime] pre-installed container Agent CLI overlay synced (sha=${wantSha.take(12)})")
+                true
+            }.onFailure { err ->
+                Log.w(TAG, "ensureContainerAgentCliOverlaySync failed: ${err.message}", err)
+            }.getOrDefault(isContainerAgentCliReady())
+        }
+    }
+
     data class ContainerExecResult(
         val ok: Boolean,
         val exitCode: Int,
@@ -1863,6 +1918,16 @@ class RuntimeController private constructor(
         val binEntries = File(ubuntuRoot, "usr/bin").list()?.toHashSet() ?: emptySet()
         if (binEntries.contains("adb") || isContainerAdbReady()) {
             found.add("android-adb")
+        }
+        if (isContainerAgentCliReady() ||
+            (binEntries.contains("zstd") &&
+                binEntries.contains("rg") &&
+                (binEntries.contains("fd") || binEntries.contains("fdfind")) &&
+                binEntries.contains("jq") &&
+                binEntries.contains("sqlite3") &&
+                binEntries.contains("curl"))
+        ) {
+            found.add("agent-cli")
         }
         if (binEntries.contains("python3") && binEntries.contains("pip3")) {
             found.add("python-uv")
@@ -2096,6 +2161,7 @@ class RuntimeController private constructor(
             }
             if (isContainerExtracted()) {
                 ensureContainerAdbOverlaySync()
+                ensureContainerAgentCliOverlaySync()
             }
         }
         return shimsUpdated || bridgeUpdated
@@ -3255,6 +3321,8 @@ class RuntimeController private constructor(
                         updateRelativeSymlink(File(containersRoot, "current"), ubuntuRoot.name)
                         ensureContainerEtcFiles(force = true)
                         ensureContainerAdbOverlaySync()
+                        sendProgress("toolkits", 89, "部署预装 Agent 常用命令行工具链（zstd / rg / fd / jq / git / curl / ssh…）…")
+                        ensureContainerAgentCliOverlaySync()
 
                         // 3b. Always apply tiny ~102KB APK-bundled dsh-gbridge overlay on top of target slot
                         arts.optJSONObject("gbridge")?.let { art ->
@@ -4128,7 +4196,10 @@ class RuntimeController private constructor(
                         }
                     }
                     appendLog("[runtime] adopted existing healthy DSH on :$LOCAL_DSH_PORT (version=$lastCapabilitiesDshVersion)")
-                    worker.execute { runCatching { ensureContainerAdbOverlaySync() } }
+                    worker.execute {
+                        runCatching { ensureContainerAdbOverlaySync() }
+                        runCatching { ensureContainerAgentCliOverlaySync() }
+                    }
                     emit("engine_ready", currentEngineReadyEvent() + ("capabilities" to existingCaps.toString()))
                     return mapOf("ok" to true, "alreadyRunning" to true, "capabilities" to existingCaps.toString(), "status" to getStatus())
                 }
@@ -4975,6 +5046,7 @@ class RuntimeController private constructor(
                     updateMeta {
                         it.remove("baseRootfsSha256")
                         it.remove("adbToolkitSha256")
+                        it.remove("agentCliToolkitSha256")
                     }
                     TarGzExtractor.deleteTreeNoFollow(File(containersRoot, "tawcroot"))
                     etcPrepared = false

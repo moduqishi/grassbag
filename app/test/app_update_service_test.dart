@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,6 +12,8 @@ import 'package:grassbag/services/app_update_transport.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/settings/app_update_sheet.dart';
+
+class _RealHttpOverrides extends HttpOverrides {}
 
 void main() {
   group('SemVer & build comparison', () {
@@ -183,13 +188,16 @@ void main() {
       expect(limitedRes.error, contains('受限'));
     });
 
-    test('APK download prioritizes China mirrors (gh-proxy -> ghfast -> GitHub) and fails over automatically', () async {
+    test('APK download prioritizes China mirrors (5 mirrors -> GitHub) and fails over automatically', () async {
       const rawApkUrl =
           'https://github.com/moduqishi/grassbag/releases/download/v0.2.2/grassbag-v0.2.2+13-arm64-v8a.apk';
       final candidates = buildAppUpdateDownloadCandidateUris(rawApkUrl);
       expect(candidates.map((u) => u.toString()).toList(), [
         'https://gh-proxy.com/$rawApkUrl',
         'https://ghfast.top/$rawApkUrl',
+        'https://cdn.gh-proxy.org/$rawApkUrl',
+        'https://hk.gh-proxy.org/$rawApkUrl',
+        'https://edgeone.gh-proxy.org/$rawApkUrl',
         rawApkUrl,
       ]);
 
@@ -230,6 +238,233 @@ void main() {
         'https://ghfast.top/$rawApkUrl',
       ]);
       expect(sources, ['国内镜像 1', '国内镜像 2']);
+    });
+
+    test('auto speed-test ranks routes by real throughput, picks fastest winner, and fails over to #2', () async {
+      const rawApkUrl =
+          'https://github.com/moduqishi/grassbag/releases/download/v0.5.1/grassbag-v0.5.1+42-arm64-v8a.apk';
+      final triedDownloads = <String>[];
+      final sourceEvents = <String>[];
+      List<AppUpdateMirrorProbeResult>? observedRanking;
+
+      final service = AppUpdateService(
+        prober: (
+          uri, {
+          required label,
+          timeout = const Duration(milliseconds: 4500),
+          maxSampleBytes = 256 * 1024,
+          maxStreamDuration = const Duration(milliseconds: 1800),
+          isCancelled,
+          onAbortReady,
+        }) async {
+          final host = uri.host.toLowerCase();
+          if (host == 'gh-proxy.com') {
+            // Low TTFB edge proxy, but severely throttled throughput!
+            return AppUpdateMirrorProbeResult(
+              uri: uri,
+              label: label,
+              ok: true,
+              latencyMs: 35,
+              bytesPerSecond: 120 * 1024,
+              bytesSampled: 120 * 1024,
+            );
+          }
+          if (host == 'cdn.gh-proxy.org') {
+            // Fastest real throughput (#1 winner)
+            return AppUpdateMirrorProbeResult(
+              uri: uri,
+              label: label,
+              ok: true,
+              latencyMs: 140,
+              bytesPerSecond: 8.5 * 1024 * 1024,
+              bytesSampled: 256 * 1024,
+            );
+          }
+          if (host == 'github.com') {
+            // 2nd fastest throughput (#2 failover)
+            return AppUpdateMirrorProbeResult(
+              uri: uri,
+              label: label,
+              ok: true,
+              latencyMs: 260,
+              bytesPerSecond: 4.2 * 1024 * 1024,
+              bytesSampled: 256 * 1024,
+            );
+          }
+          if (host == 'ghfast.top') {
+            return AppUpdateMirrorProbeResult(
+              uri: uri,
+              label: label,
+              ok: false,
+              latencyMs: 4500,
+              error: '超时',
+            );
+          }
+          return AppUpdateMirrorProbeResult(
+            uri: uri,
+            label: label,
+            ok: true,
+            latencyMs: 180,
+            bytesPerSecond: 900 * 1024,
+            bytesSampled: 256 * 1024,
+          );
+        },
+        downloader: (
+          uri,
+          dest, {
+          onProgress,
+          isCancelled,
+          expectedSizeBytes,
+          expectedSha256,
+          onAbortReady,
+        }) async {
+          triedDownloads.add(uri.host);
+          // Simulate #1 winner dropping mid-stream -> must fail over directly to #2 (github.com)
+          if (uri.host == 'cdn.gh-proxy.org') {
+            throw const AppUpdateSlowRouteException(20 * 1024);
+          }
+          return dest;
+        },
+      );
+
+      final saved = await service.downloadApk(
+        downloadUrl: rawApkUrl,
+        destinationPath: '/tmp/test-ranked.apk',
+        expectedSizeBytes: 45 * 1024 * 1024,
+        onSourceChanged: sourceEvents.add,
+        onBenchmarkComplete: (r) => observedRanking = r,
+      );
+
+      expect(saved, '/tmp/test-ranked.apk');
+      expect(observedRanking, isNotNull);
+      expect(observedRanking!.first.uri.host, 'cdn.gh-proxy.org');
+      expect(observedRanking![1].uri.host, 'github.com');
+      expect(observedRanking!.last.ok, isFalse);
+      expect(triedDownloads, ['cdn.gh-proxy.org', 'github.com']);
+      expect(sourceEvents.first, '正在测速优选最快线路…');
+      expect(sourceEvents[1], contains('CDN 镜像'));
+      expect(sourceEvents[2], contains('GitHub 直连'));
+
+      // Manual route override puts chosen mirror first while retaining fast failover
+      triedDownloads.clear();
+      await service.downloadApk(
+        downloadUrl: rawApkUrl,
+        destinationPath: '/tmp/test-preferred.apk',
+        preRankedResults: observedRanking,
+        preferredRouteUri: 'https://hk.gh-proxy.org/$rawApkUrl',
+      );
+      expect(triedDownloads, ['hk.gh-proxy.org']);
+    });
+
+    test('benchmarkDownloadRoutes aborts hanging mirrors promptly via early-winner cutoff', () async {
+      const rawApkUrl =
+          'https://github.com/moduqishi/grassbag/releases/download/v0.5.1/grassbag-v0.5.1+42-arm64-v8a.apk';
+      var abortedCount = 0;
+
+      final service = AppUpdateService(
+        prober: (
+          uri, {
+          required label,
+          timeout = const Duration(milliseconds: 4500),
+          maxSampleBytes = 256 * 1024,
+          maxStreamDuration = const Duration(milliseconds: 1800),
+          isCancelled,
+          onAbortReady,
+        }) async {
+          if (uri.host == 'cdn.gh-proxy.org') {
+            return AppUpdateMirrorProbeResult(
+              uri: uri,
+              label: label,
+              ok: true,
+              latencyMs: 60,
+              bytesPerSecond: 6.0 * 1024 * 1024,
+              bytesSampled: 256 * 1024,
+            );
+          }
+          // All other mirrors simulate hanging sockets that listen to abort
+          final done = Completer<AppUpdateMirrorProbeResult>();
+          onAbortReady?.call(() {
+            abortedCount++;
+            if (!done.isCompleted) {
+              done.complete(
+                AppUpdateMirrorProbeResult(uri: uri, label: label, ok: false, error: '已取消'),
+              );
+            }
+          });
+          return done.future;
+        },
+      );
+
+      final sw = Stopwatch()..start();
+      final ranked = await service.benchmarkDownloadRoutes(
+        downloadUrl: rawApkUrl,
+        probeTimeout: const Duration(seconds: 5),
+        earlyCutoffGrace: const Duration(milliseconds: 80),
+      );
+      sw.stop();
+
+      expect(ranked.first.uri.host, 'cdn.gh-proxy.org');
+      expect(ranked.first.ok, isTrue);
+      expect(abortedCount, greaterThanOrEqualTo(4));
+      expect(sw.elapsedMilliseconds, lessThan(1500));
+    });
+
+    test('probeAppUpdateMirror validates Range APK magic and rejects HTML/corrupt payloads over real HTTP', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+
+        final validApkChunk = Uint8List(32 * 1024);
+        validApkChunk[0] = 0x50; // P
+        validApkChunk[1] = 0x4B; // K
+        validApkChunk[2] = 0x03;
+        validApkChunk[3] = 0x04;
+        String? seenRangeHeader;
+
+        server.listen((req) async {
+          if (req.uri.path == '/valid.apk') {
+            seenRangeHeader = req.headers.value(HttpHeaders.rangeHeader);
+            req.response.statusCode = HttpStatus.partialContent;
+            req.response.headers.contentType = ContentType('application', 'vnd.android.package-archive');
+            req.response.add(validApkChunk);
+            await req.response.close();
+          } else if (req.uri.path == '/html-block') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.html;
+            req.response.write('<html><body>Access Denied</body></html>');
+            await req.response.close();
+          } else {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.binary;
+            req.response.add(Uint8List.fromList(List<int>.filled(4096, 0x41)));
+            await req.response.close();
+          }
+        });
+
+        final base = 'http://${server.address.address}:${server.port}';
+        final okRes = await probeAppUpdateMirror(
+          Uri.parse('$base/valid.apk'),
+          label: '本地测试镜像',
+          maxSampleBytes: 32 * 1024,
+        );
+        expect(okRes.ok, isTrue);
+        expect(seenRangeHeader, 'bytes=0-32767');
+        expect(okRes.bytesSampled, 32 * 1024);
+        expect(okRes.bytesPerSecond, greaterThan(0));
+
+        final htmlRes = await probeAppUpdateMirror(
+          Uri.parse('$base/html-block'),
+          label: 'HTML 异常页',
+        );
+        expect(htmlRes.ok, isFalse);
+
+        final corruptRes = await probeAppUpdateMirror(
+          Uri.parse('$base/not-apk'),
+          label: '损坏载荷',
+        );
+        expect(corruptRes.ok, isFalse);
+        expect(corruptRes.error, contains('APK'));
+      }, _RealHttpOverrides());
     });
   });
 
@@ -298,6 +533,70 @@ void main() {
 
       // Pump past toast & prefs debounce timers before widget tree teardown.
       await tester.pump(const Duration(seconds: 3));
+    });
+
+    test('GrassBagController.probeAppUpdateMirrors ranks routes and selectAppUpdateMirror overrides route', () async {
+      GrassBagController.disableAutoAppUpdateCheck = true;
+      addTearDown(() => GrassBagController.disableAutoAppUpdateCheck = false);
+
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+
+      final ctrl = container.read(appProvider.notifier);
+      const rawApkUrl =
+          'https://github.com/moduqishi/grassbag/releases/download/v0.5.1/grassbag-v0.5.1+42-arm64-v8a.apk';
+      ctrl.configureAppUpdateServiceForTest(
+        AppUpdateService(
+          repoSlug: 'moduqishi/grassbag',
+          fetcher: (_, {timeout = const Duration(seconds: 12)}) async => AppUpdateHttpResponse(
+            statusCode: 200,
+            body: jsonEncode({
+              'tag_name': 'v0.5.1',
+              'name': 'v0.5.1',
+              'body': '- 自动测速优选镜像',
+              'assets': [
+                {
+                  'name': 'grassbag-v0.5.1+42-arm64-v8a.apk',
+                  'size': 45 * 1024 * 1024,
+                  'browser_download_url': rawApkUrl,
+                },
+              ],
+            }),
+          ),
+          prober: (
+            uri, {
+            required label,
+            timeout = const Duration(milliseconds: 4500),
+            maxSampleBytes = 256 * 1024,
+            maxStreamDuration = const Duration(milliseconds: 1800),
+            isCancelled,
+            onAbortReady,
+          }) async {
+            final bps = uri.host == 'hk.gh-proxy.org' ? 9.2 * 1024 * 1024 : 1.0 * 1024 * 1024;
+            return AppUpdateMirrorProbeResult(
+              uri: uri,
+              label: label,
+              ok: true,
+              latencyMs: 90,
+              bytesPerSecond: bps,
+              bytesSampled: 256 * 1024,
+            );
+          },
+        ),
+      );
+
+      await ctrl.checkForAppUpdate(manual: true);
+      final ranked = await ctrl.probeAppUpdateMirrors(force: true);
+      expect(ranked, isNotEmpty);
+      expect(ranked.first.uri.host, 'hk.gh-proxy.org');
+      expect(container.read(appProvider).appUpdateMirrorResults.first.label, '香港镜像');
+      expect(container.read(appProvider).appUpdatePreferredMirrorUri, isNull);
+
+      ctrl.selectAppUpdateMirror('https://ghfast.top/$rawApkUrl');
+      expect(container.read(appProvider).appUpdatePreferredMirrorUri, 'https://ghfast.top/$rawApkUrl');
+
+      ctrl.selectAppUpdateMirror(null);
+      expect(container.read(appProvider).appUpdatePreferredMirrorUri, isNull);
     });
   });
 }

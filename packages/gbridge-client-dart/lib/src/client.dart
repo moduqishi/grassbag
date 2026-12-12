@@ -2061,6 +2061,41 @@ class GbridgeClient {
     );
   }
 
+  /// Pushes the device's installed Mini-Apps & enabled AI Skills catalog to `dsh-gbridge`
+  /// so DSH agents can discover and invoke Mini-App Skills directly via `miniapp_*` tools.
+  Future<Map<String, dynamic>> syncMiniAppCatalog(Map<String, dynamic> catalog) async {
+    if (_vanilla != null) {
+      return const <String, dynamic>{'ok': false, 'unsupported': true};
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/miniapps/catalog',
+      body: catalog,
+    );
+  }
+
+  /// Returns the local execution result for a `host` channel `miniapp.rpc` call initiated by DSH AI.
+  Future<Map<String, dynamic>> respondMiniAppRpc({
+    required String callId,
+    required bool ok,
+    Map<String, dynamic>? result,
+    String? error,
+  }) async {
+    if (_vanilla != null) {
+      return const <String, dynamic>{'ok': false, 'unsupported': true};
+    }
+    return _transport.requestJson(
+      'POST',
+      '$prefix/miniapps/rpc-result',
+      body: <String, dynamic>{
+        'callId': callId,
+        'ok': ok,
+        if (result != null) 'result': result,
+        if (error != null && error.isNotEmpty) 'error': error,
+      },
+    );
+  }
+
   Future<void> dispose() async {
     // Close HTTP transport immediately so in-flight RPCs abort cleanly on host switch.
     _transport.close(force: true);

@@ -146,6 +146,13 @@ ADB_SHA="$(sha256_file "$ADB_TAR")"
 ADB_BYTES="$(file_bytes "$ADB_TAR")"
 echo "[GrassBag Runtime] adb-arm64.gbag: $ADB_BYTES bytes"
 
+# 1c. Always package pre-installed Ubuntu 24.04 ARM64 Agent CLI toolkit overlay (zstd, rg, fd, jq, git, curl, sqlite3, ssh, etc.)
+AGENT_CLI_TAR="$OUT_DIR/agent-cli-arm64.gbag"
+bash "$ROOT_DIR/runtime/scripts/build-agent-cli-overlay.sh" "$AGENT_CLI_TAR" "$STAGING_DIR/dl/agent-cli-noble-arm64"
+AGENT_CLI_SHA="$(sha256_file "$AGENT_CLI_TAR")"
+AGENT_CLI_BYTES="$(file_bytes "$AGENT_CLI_TAR")"
+echo "[GrassBag Runtime] agent-cli-arm64.gbag: $AGENT_CLI_BYTES bytes"
+
 # 2. Always package tiny APK-coupled dsh-gbridge zero-patch bridge (~100 KB, production files only)
 BRIDGE_STAGE="$WORK_DIR/dsh-gbridge"
 mkdir -p "$BRIDGE_STAGE"
@@ -289,6 +296,9 @@ EOF
   echo "[GrassBag Runtime] Pre-installing Android Platform Tools ADB (ARM64) into base rootfs..."
   tar ${TAR_EXTRACT_FLAGS[@]+"${TAR_EXTRACT_FLAGS[@]}"} -xzf "$ADB_TAR" -C "$BASE_STAGE"
 
+  echo "[GrassBag Runtime] Pre-installing Agent CLI toolkit (zstd/rg/fd/jq/git/curl/sqlite3/ssh/...) into base rootfs..."
+  tar ${TAR_EXTRACT_FLAGS[@]+"${TAR_EXTRACT_FLAGS[@]}"} -xzf "$AGENT_CLI_TAR" -C "$BASE_STAGE"
+
   mkdir -p "$BASE_STAGE/dev" "$BASE_STAGE/proc" "$BASE_STAGE/sys" "$BASE_STAGE/tmp" \
            "$BASE_STAGE/root" "$BASE_STAGE/opt/dsh-slots" "$BASE_STAGE/opt/shims" \
            "$BASE_STAGE/run/grassbag" "$BASE_STAGE/etc/profile.d"
@@ -431,8 +441,8 @@ node -e "
   const [
     manifestOut, lockFile, arch, runtimeTag, githubRepo, containerVersion,
     nodeVersion, dshVersion, dshSpec, bridgeVersion, delivery,
-    shimsSha, shimsBytes, adbSha, adbBytes, gbridgeSha, gbridgeBytes,
-    baseSha, baseBytes, engineSha, engineBytes,
+    shimsSha, shimsBytes, adbSha, adbBytes, agentCliSha, agentCliBytes,
+    gbridgeSha, gbridgeBytes, baseSha, baseBytes, engineSha, engineBytes,
   ] = process.argv.slice(1);
 
   let mirrorPrefixes = ['https://gh-proxy.com/', 'https://ghfast.top/'];
@@ -478,6 +488,13 @@ node -e "
         sha256: adbSha,
         bytes: Number(adbBytes),
       },
+      agentCliToolkit: {
+        asset: 'runtime/agent-cli-arm64.gbag',
+        filename: 'agent-cli-arm64.gbag',
+        delivery: 'bundled',
+        sha256: agentCliSha,
+        bytes: Number(agentCliBytes),
+      },
       gbridge: {
         asset: 'runtime/gbridge.gbag',
         filename: 'gbridge.gbag',
@@ -507,7 +524,8 @@ node -e "
   fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
 " "$OUT_DIR/runtime-manifest.json" "$LOCK_FILE" "$ARCH" "$RUNTIME_TAG" "$GITHUB_REPO" \
   "$CONTAINER_VERSION" "$NODE_VERSION" "$DSH_VERSION" "$DSH_SPEC" "$BRIDGE_VERSION" \
-  "$DELIVERY_MODE" "$SHIMS_SHA" "$SHIMS_BYTES" "$ADB_SHA" "$ADB_BYTES" "$GBRIDGE_SHA" "$GBRIDGE_BYTES" \
+  "$DELIVERY_MODE" "$SHIMS_SHA" "$SHIMS_BYTES" "$ADB_SHA" "$ADB_BYTES" \
+  "$AGENT_CLI_SHA" "$AGENT_CLI_BYTES" "$GBRIDGE_SHA" "$GBRIDGE_BYTES" \
   "$BASE_SHA" "$BASE_BYTES" "$ENGINE_SHA" "$ENGINE_BYTES"
 
 echo "[GrassBag Runtime] Manifest written to $OUT_DIR/runtime-manifest.json"

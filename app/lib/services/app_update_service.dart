@@ -1,10 +1,15 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
 import 'app_update_transport.dart';
 
-export 'app_update_transport.dart' show AppUpdateDownloadCancelledException;
+export 'app_update_transport.dart'
+    show
+        AppUpdateDownloadCancelledException,
+        AppUpdateMirrorProbeResult,
+        AppUpdateSlowRouteException;
 
 /// Default GitHub repository slug for in-app update checks.
 /// Overridable at compile time via `--dart-define=GRASSBAG_GITHUB_REPO=owner/repo`.
@@ -414,10 +419,13 @@ const List<String> kAppUpdateApiMirrorPrefixes = [
   'https://gh-proxy.com/',
 ];
 
-/// Ordered China mirror prefixes tried BEFORE direct GitHub Releases when downloading APKs.
+/// Ordered China mirror prefixes tried alongside direct GitHub Releases when benchmarking / downloading APKs.
 const List<String> kAppUpdateDownloadMirrorPrefixes = [
   'https://gh-proxy.com/',
   'https://ghfast.top/',
+  'https://cdn.gh-proxy.org/',
+  'https://hk.gh-proxy.org/',
+  'https://edgeone.gh-proxy.org/',
 ];
 
 bool _looksLikeGitHubProxyPrefix(String rawUrl) {
@@ -508,6 +516,9 @@ List<Uri> buildAppUpdateDownloadCandidateUris(
 /// Human-readable short label describing the active update mirror/direct source.
 String formatAppUpdateSourceLabel(Uri uri) {
   final host = uri.host.toLowerCase();
+  if (host == 'cdn.gh-proxy.org') return 'CDN 镜像';
+  if (host == 'hk.gh-proxy.org') return '香港镜像';
+  if (host == 'edgeone.gh-proxy.org') return 'EdgeOne 镜像';
   if (host.contains('gh-proxy')) return '国内镜像 1';
   if (host.contains('ghfast')) return '国内镜像 2';
   if (host == 'github.com' ||
@@ -517,6 +528,33 @@ String formatAppUpdateSourceLabel(Uri uri) {
     return 'GitHub 直连';
   }
   return host.isNotEmpty ? host : '在线源';
+}
+
+/// Sorts mirror probe results so the fastest reachable APK route comes first.
+/// Healthy routes are ranked by predicted total download time (`TTFB + payload / throughput`),
+/// while failed routes stay at the end in their original fallback order.
+List<AppUpdateMirrorProbeResult> rankMirrorProbeResults(
+  List<AppUpdateMirrorProbeResult> results, {
+  int referenceBytes = 35 * 1024 * 1024,
+}) {
+  final indexed = <(int idx, AppUpdateMirrorProbeResult item)>[
+    for (var i = 0; i < results.length; i++) (i, results[i]),
+  ];
+  indexed.sort((a, b) {
+    final ra = a.$2;
+    final rb = b.$2;
+    if (ra.ok != rb.ok) return ra.ok ? -1 : 1;
+    if (ra.ok && rb.ok) {
+      final estA = ra.estimatedSecondsForBytes(referenceBytes);
+      final estB = rb.estimatedSecondsForBytes(referenceBytes);
+      final cmp = estA.compareTo(estB);
+      if (cmp != 0) return cmp;
+      final latCmp = ra.latencyMs.compareTo(rb.latencyMs);
+      if (latCmp != 0) return latCmp;
+    }
+    return a.$1.compareTo(b.$1);
+  });
+  return [for (final e in indexed) e.$2];
 }
 
 typedef AppUpdateFetcher = Future<AppUpdateHttpResponse> Function(
@@ -566,17 +604,32 @@ typedef AppUpdateApkDownloader = Future<String> Function(
   void Function(void Function() abort)? onAbortReady,
 });
 
+typedef AppUpdateMirrorProber = Future<AppUpdateMirrorProbeResult> Function(
+  Uri uri, {
+  required String label,
+  Duration timeout,
+  int maxSampleBytes,
+  Duration maxStreamDuration,
+  bool Function()? isCancelled,
+  void Function(void Function() abort)? onAbortReady,
+});
+
 class AppUpdateService {
   const AppUpdateService({
     this.repoSlug = kGrassBagGitHubRepo,
     AppUpdateFetcher? fetcher,
     AppUpdateApkDownloader? downloader,
+    AppUpdateMirrorProber? prober,
   })  : _fetcher = fetcher ?? fetchAppUpdateJson,
-        _downloader = downloader ?? downloadAppUpdateApk;
+        _customDownloader = downloader,
+        _customProber = prober;
 
   final String repoSlug;
   final AppUpdateFetcher _fetcher;
-  final AppUpdateApkDownloader _downloader;
+  final AppUpdateApkDownloader? _customDownloader;
+  final AppUpdateMirrorProber? _customProber;
+
+  AppUpdateMirrorProber get _effectiveProber => _customProber ?? probeAppUpdateMirror;
 
   Future<({AppUpdateHttpResponse? response, Object? error, bool sawNotFound, bool sawRateLimit})>
       _fetchFirstValidJson(
@@ -792,6 +845,105 @@ class AppUpdateService {
     throw Exception('无法获取可信 APK SHA-256 校验清单：${_friendlyNetworkError(lastError ?? '网络异常')}');
   }
 
+  /// Benchmarks all candidate download routes (mirrors + direct GitHub) in parallel using a
+  /// lightweight HTTP Range sample (`256 KB`) with APK magic verification and smart early-winner cutoff.
+  Future<List<AppUpdateMirrorProbeResult>> benchmarkDownloadRoutes({
+    required String downloadUrl,
+    String? customMirrorUrl,
+    int? expectedSizeBytes,
+    Duration probeTimeout = const Duration(milliseconds: 4500),
+    Duration earlyCutoffGrace = const Duration(milliseconds: 1200),
+    double fastThresholdBytesPerSec = 1.2 * 1024 * 1024,
+    bool Function()? isCancelled,
+    void Function(void Function() abort)? onAbortReady,
+  }) async {
+    final candidates = buildAppUpdateDownloadCandidateUris(
+      downloadUrl,
+      customMirrorUrl: customMirrorUrl,
+    );
+    if (candidates.isEmpty) return const [];
+    if (isCancelled?.call() == true) {
+      throw const AppUpdateDownloadCancelledException();
+    }
+
+    final prober = _effectiveProber;
+    final refBytes = (expectedSizeBytes != null && expectedSizeBytes > 0)
+        ? expectedSizeBytes
+        : 35 * 1024 * 1024;
+    final completed = List<bool>.filled(candidates.length, false);
+    final aborters = List<void Function()?>.filled(candidates.length, null);
+    var userAborted = false;
+    var healthyCount = 0;
+    Timer? earlyCutoffTimer;
+    Timer? hardCapTimer;
+
+    void abortUnfinished({required bool byUser}) {
+      if (byUser) userAborted = true;
+      for (var i = 0; i < aborters.length; i++) {
+        if (!completed[i]) {
+          try {
+            aborters[i]?.call();
+          } catch (_) {}
+        }
+      }
+    }
+
+    onAbortReady?.call(() => abortUnfinished(byUser: true));
+
+    hardCapTimer = Timer(
+      probeTimeout + const Duration(milliseconds: 2200),
+      () => abortUnfinished(byUser: false),
+    );
+
+    final futures = <Future<AppUpdateMirrorProbeResult>>[];
+    for (var i = 0; i < candidates.length; i++) {
+      final idx = i;
+      final candidate = candidates[idx];
+      final label = formatAppUpdateSourceLabel(candidate);
+      futures.add(
+        prober(
+          candidate,
+          label: label,
+          timeout: probeTimeout,
+          isCancelled: () => userAborted || isCancelled?.call() == true,
+          onAbortReady: (abort) => aborters[idx] = abort,
+        ).then((res) {
+          completed[idx] = true;
+          if (res.ok) {
+            healthyCount++;
+            final hasFastWinner = res.bytesPerSecond >= fastThresholdBytesPerSec;
+            if ((hasFastWinner || healthyCount >= 3) && earlyCutoffTimer == null) {
+              earlyCutoffTimer = Timer(
+                earlyCutoffGrace,
+                () => abortUnfinished(byUser: false),
+              );
+            }
+          }
+          return res;
+        }).catchError((Object err) {
+          completed[idx] = true;
+          return AppUpdateMirrorProbeResult(
+            uri: candidate,
+            label: label,
+            ok: false,
+            error: _friendlyNetworkError(err),
+          );
+        }),
+      );
+    }
+
+    try {
+      final results = await Future.wait(futures);
+      if (userAborted || isCancelled?.call() == true) {
+        throw const AppUpdateDownloadCancelledException();
+      }
+      return rankMirrorProbeResults(results, referenceBytes: refBytes);
+    } finally {
+      earlyCutoffTimer?.cancel();
+      hardCapTimer.cancel();
+    }
+  }
+
   Future<String> downloadApk({
     required String downloadUrl,
     required String destinationPath,
@@ -802,6 +954,10 @@ class AppUpdateService {
     void Function(void Function() abort)? onAbortReady,
     String? customMirrorUrl,
     void Function(String sourceLabel)? onSourceChanged,
+    bool? enableSpeedTest,
+    List<AppUpdateMirrorProbeResult>? preRankedResults,
+    String? preferredRouteUri,
+    void Function(List<AppUpdateMirrorProbeResult> results)? onBenchmarkComplete,
   }) async {
     final candidates = buildAppUpdateDownloadCandidateUris(
       downloadUrl,
@@ -811,14 +967,95 @@ class AppUpdateService {
       throw ArgumentError('无效的 APK 下载地址');
     }
 
+    final shouldSpeedTest =
+        enableSpeedTest ?? (_customProber != null || _customDownloader == null);
+    final probeByUri = <String, AppUpdateMirrorProbeResult>{};
+    List<Uri> orderedCandidates = candidates;
+
+    if (candidates.length > 1) {
+      List<AppUpdateMirrorProbeResult>? ranked = preRankedResults;
+      final candidateKeys = {for (final c in candidates) c.toString()};
+      final hasMatchingPreRanked = ranked != null &&
+          ranked.isNotEmpty &&
+          ranked.any((r) => candidateKeys.contains(r.uri.toString()));
+
+      if (!hasMatchingPreRanked && shouldSpeedTest && preferredRouteUri == null) {
+        if (isCancelled?.call() == true) {
+          throw const AppUpdateDownloadCancelledException();
+        }
+        onSourceChanged?.call('正在测速优选最快线路…');
+        ranked = await benchmarkDownloadRoutes(
+          downloadUrl: downloadUrl,
+          customMirrorUrl: customMirrorUrl,
+          expectedSizeBytes: expectedSizeBytes,
+          isCancelled: isCancelled,
+          onAbortReady: onAbortReady,
+        );
+        onBenchmarkComplete?.call(ranked);
+      }
+
+      if (ranked != null && ranked.isNotEmpty) {
+        for (final r in ranked) {
+          probeByUri[r.uri.toString()] = r;
+        }
+        final seen = <String>{};
+        final nextOrder = <Uri>[];
+        for (final r in ranked) {
+          final k = r.uri.toString();
+          if (candidateKeys.contains(k) && seen.add(k)) {
+            nextOrder.add(r.uri);
+          }
+        }
+        for (final c in candidates) {
+          if (seen.add(c.toString())) {
+            nextOrder.add(c);
+          }
+        }
+        orderedCandidates = nextOrder;
+      }
+
+      final cleanPreferred = preferredRouteUri?.trim() ?? '';
+      if (cleanPreferred.isNotEmpty) {
+        final matchIdx =
+            orderedCandidates.indexWhere((u) => u.toString() == cleanPreferred);
+        if (matchIdx > 0) {
+          final picked = orderedCandidates[matchIdx];
+          orderedCandidates = [
+            picked,
+            for (var i = 0; i < orderedCandidates.length; i++)
+              if (i != matchIdx) orderedCandidates[i],
+          ];
+        }
+      }
+    }
+
     Object? lastError;
-    for (final candidate in candidates) {
+    for (var i = 0; i < orderedCandidates.length; i++) {
+      final candidate = orderedCandidates[i];
       if (isCancelled?.call() == true) {
         throw const AppUpdateDownloadCancelledException();
       }
-      onSourceChanged?.call(formatAppUpdateSourceLabel(candidate));
+      final baseLabel = formatAppUpdateSourceLabel(candidate);
+      final probe = probeByUri[candidate.toString()];
+      final displayLabel = (probe != null && probe.ok)
+          ? '$baseLabel（测速 ${probe.formattedSpeed}）'
+          : baseLabel;
+      onSourceChanged?.call(displayLabel);
+      final hasMoreFallbacks = i < orderedCandidates.length - 1;
       try {
-        return await _downloader(
+        final customDl = _customDownloader;
+        if (customDl != null) {
+          return await customDl(
+            candidate,
+            destinationPath,
+            onProgress: onProgress,
+            isCancelled: isCancelled,
+            expectedSizeBytes: expectedSizeBytes,
+            expectedSha256: expectedSha256,
+            onAbortReady: onAbortReady,
+          );
+        }
+        return await downloadAppUpdateApk(
           candidate,
           destinationPath,
           onProgress: onProgress,
@@ -826,6 +1063,7 @@ class AppUpdateService {
           expectedSizeBytes: expectedSizeBytes,
           expectedSha256: expectedSha256,
           onAbortReady: onAbortReady,
+          allowSlowFailover: hasMoreFallbacks,
         );
       } on AppUpdateDownloadCancelledException {
         rethrow;

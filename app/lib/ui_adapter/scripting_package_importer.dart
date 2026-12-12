@@ -9,10 +9,14 @@ import 'ui_protocol.dart';
 
 /// Result of importing a `.scripting` archive, `.zip` bundle, `.tsx`/`.ts`/`.js` script,
 /// `scripting://` URL, or GrassBag declarative JSON Mini-App.
+///
+/// For multi-script `.scripting` / `.zip` collections or `scripting://import_scripts?urls=[...]`,
+/// [packages] holds every imported script (with [package] pointing to the first one).
 class ScriptingImportResult {
   const ScriptingImportResult({
     required this.ok,
     this.package,
+    this.packages = const [],
     this.errors = const [],
     this.warnings = const [],
     this.sourceFormat = 'unknown',
@@ -20,19 +24,25 @@ class ScriptingImportResult {
 
   final bool ok;
   final GbMiniAppPackage? package;
+  final List<GbMiniAppPackage> packages;
   final List<String> errors;
   final List<String> warnings;
   final String sourceFormat; // scripting_archive | scripting_tsx | grassbag_json | scripting_url
+
+  List<GbMiniAppPackage> get allPackages =>
+      packages.isNotEmpty ? packages : (package != null ? [package!] : const []);
 }
 
 /// Universal Mini-App & iOS `.scripting` Package Importer / Exporter.
 ///
 /// Supports:
-/// - Real iOS Scripting `.scripting` / `.zip` archives (`script.json` + `index.tsx` + multi-file modules + `widget.tsx`)
+/// - Real iOS Scripting `.scripting` / `.zip` archives — both single-script AND multi-script
+///   exported bundles (`script.json`, `index.tsx`, `widget.tsx`, `live_activity.tsx`, `intent.tsx`,
+///   nested modules, AND binary image/audio/font assets!)
 /// - Standalone `.tsx` / `.ts` / `.jsx` / `.js` scripts (including fenced markdown blocks from AI replies)
-/// - `scripting://` & `https://scripting.fun/import_scripts?...` import links
+/// - `scripting://` & `https://scripting.fun/import_scripts?urls=[...]` (single & multi-URL) & GitHub blob links
 /// - GrassBag declarative `GbUiProtocol v1/v2` JSON packages
-/// - Exporting any Scripting Mini-App back into a valid `.scripting` ZIP archive (pure-Dart, zero dependencies!)
+/// - Exporting any Scripting Mini-App (with binary assets preserved!) back into a valid `.scripting` ZIP archive
 abstract final class ScriptingPackageImporter {
   static const _codeExtensions = <String>{'.tsx', '.ts', '.jsx', '.js', '.mjs', '.cjs'};
   static const _textExtensions = <String>{
@@ -48,12 +58,130 @@ abstract final class ScriptingPackageImporter {
     '.css',
     '.svg',
     '.html',
+    '.xml',
+    '.yaml',
+    '.yml',
+    '.csv',
+    '.sql',
   };
+  static const _binaryAssetMimes = <String, String>{
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.ico': 'image/x-icon',
+    '.bmp': 'image/bmp',
+    '.pdf': 'application/pdf',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.m4a': 'audio/mp4',
+    '.ogg': 'audio/ogg',
+    '.ttf': 'font/ttf',
+    '.otf': 'font/otf',
+    '.woff': 'font/woff',
+    '.woff2': 'font/woff2',
+    '.bin': 'application/octet-stream',
+  };
+  static const int _maxBinaryAssetBytes = 2 * 1024 * 1024;
 
-  /// Unpacks a real `.scripting` or `.zip` archive into a runnable [GbMiniAppPackage].
+  static String _stripBom(String raw) =>
+      raw.startsWith('\uFEFF') ? raw.substring(1) : raw;
+
+  static bool _looksLikeHtmlPage(String raw) {
+    final s = _stripBom(raw).trimLeft().toLowerCase();
+    return s.startsWith('<!doctype html') ||
+        s.startsWith('<html') ||
+        s.startsWith('<!--') && s.contains('<html');
+  }
+
+  static List<String> _extractEmbeddedScriptLinksFromHtml(String html) {
+    final out = <String>[];
+    final seen = <String>{};
+    void addCandidate(String raw) {
+      final clean = raw.replaceAll('&amp;', '&').trim();
+      if (clean.isEmpty) return;
+      for (final u in extractDownloadUrlsFromScriptingLink(clean)) {
+        if (seen.add(u)) out.add(u);
+      }
+    }
+
+    for (final m in RegExp(
+      r'''(?:scripting://import_scripts[^\s"'<>]+|https?://(?:www\.)?scripting\.fun/import_scripts[^\s"'<>]+)''',
+      caseSensitive: false,
+    ).allMatches(html)) {
+      addCandidate(m.group(0)!);
+    }
+    for (final m in RegExp(
+      r'''https?://[^\s"'<>]+\.(?:scripting|zip)(?:\?[^\s"'<>]*)?''',
+      caseSensitive: false,
+    ).allMatches(html)) {
+      final u = m.group(0)!.replaceAll('&amp;', '&').trim();
+      if (seen.add(u)) out.add(u);
+    }
+    return out;
+  }
+
+  static ({String downloadUrl, String? subdirFilter, String? fallbackZipUrl}) _resolveRemoteTarget(
+    String raw,
+  ) {
+    final trimmed = raw.trim();
+
+    // 1. GitHub `blob` or `raw` single-file URL -> raw.githubusercontent.com
+    final ghBlob = RegExp(
+      r'^https?://github\.com/([^/]+)/([^/]+)/(?:blob|raw)/([^/]+)/(.+)$',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (ghBlob != null) {
+      return (
+        downloadUrl:
+            'https://raw.githubusercontent.com/${ghBlob.group(1)}/${ghBlob.group(2)}/${ghBlob.group(3)}/${ghBlob.group(4)}',
+        subdirFilter: null,
+        fallbackZipUrl: null,
+      );
+    }
+
+    // 2. GitHub `tree/<ref>` or `tree/<ref>/<subdir>` -> codeload ZIP + optional subdir filter
+    final ghTree = RegExp(
+      r'^https?://github\.com/([^/]+)/([^/]+)/tree/([^/?#]+)(?:/([^?#]+))?/?(?:[?#].*)?$',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (ghTree != null) {
+      final owner = ghTree.group(1)!;
+      final repo = ghTree.group(2)!.replaceAll(RegExp(r'\.git$'), '');
+      final ref = ghTree.group(3)!;
+      final subdir = ghTree.group(4)?.replaceAll(RegExp(r'^/+|/+$'), '');
+      return (
+        downloadUrl: 'https://codeload.github.com/$owner/$repo/zip/$ref',
+        subdirFilter: (subdir != null && subdir.isNotEmpty) ? subdir : null,
+        fallbackZipUrl: 'https://github.com/$owner/$repo/archive/refs/heads/$ref.zip',
+      );
+    }
+
+    // 3. GitHub bare repository URL `https://github.com/<owner>/<repo>` -> ZIP archive
+    final ghRepo = RegExp(
+      r'^https?://github\.com/([^/]+)/([^/?#]+?)(?:\.git)?/?(?:[?#].*)?$',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (ghRepo != null) {
+      final owner = ghRepo.group(1)!;
+      final repo = ghRepo.group(2)!;
+      return (
+        downloadUrl: 'https://codeload.github.com/$owner/$repo/zip/HEAD',
+        subdirFilter: null,
+        fallbackZipUrl: 'https://codeload.github.com/$owner/$repo/zip/main',
+      );
+    }
+
+    return (downloadUrl: trimmed, subdirFilter: null, fallbackZipUrl: null);
+  }
+
+  /// Unpacks a real `.scripting` or `.zip` archive (single OR multi-script bundle) into
+  /// one or more runnable [GbMiniAppPackage] instances.
   static ScriptingImportResult importFromArchiveBytes(
     Uint8List bytes, {
     String? fileName,
+    String? subdirFilter,
   }) {
     if (bytes.isEmpty) {
       return const ScriptingImportResult(
@@ -66,8 +194,8 @@ abstract final class ScriptingPackageImporter {
     final listing = parseArchiveBytes(bytes, filename: fileName);
     if (!listing.isSupported || listing.entries.isEmpty) {
       // Maybe the user picked a plain text `.tsx` / `.json` file with a `.scripting` extension?
-      final maybeText = utf8.decode(bytes, allowMalformed: true).trim();
-      if (maybeText.isNotEmpty && !maybeText.contains('\x00')) {
+      final maybeText = _stripBom(utf8.decode(bytes, allowMalformed: true)).trim();
+      if (maybeText.isNotEmpty && !maybeText.contains('\x00') && !_looksLikeHtmlPage(maybeText)) {
         return importFromText(maybeText, suggestedName: fileName);
       }
       return ScriptingImportResult(
@@ -77,12 +205,14 @@ abstract final class ScriptingPackageImporter {
       );
     }
 
-    // Filter out macOS metadata entries (__MACOSX, .DS_Store)
+    // Filter out macOS metadata entries (__MACOSX, .DS_Store) & hidden VCS dirs (.git)
     final realFiles = listing.entries
         .where((e) =>
             !e.isDir &&
             !e.path.startsWith('__MACOSX/') &&
             !e.path.contains('/__MACOSX/') &&
+            !e.path.startsWith('.git/') &&
+            !e.path.contains('/.git/') &&
             !e.name.startsWith('._') &&
             e.name != '.DS_Store')
         .toList(growable: false);
@@ -95,7 +225,8 @@ abstract final class ScriptingPackageImporter {
       );
     }
 
-    // Detect single top-level wrapper folder (standard iOS Scripting exports `<Name>/script.json` + `<Name>/index.tsx`)
+    // Detect single top-level wrapper folder (standard iOS Scripting exports `<Name>/script.json` + `<Name>/index.tsx`,
+    // and GitHub repo zips export `<repo>-main/<ScriptA>/script.json`, `<repo>-main/<ScriptB>/script.json`).
     String stripPrefix = '';
     final topFolders = <String>{};
     var allNested = true;
@@ -111,30 +242,163 @@ abstract final class ScriptingPackageImporter {
       stripPrefix = '${topFolders.first}/';
     }
 
+    // Check whether this archive contains MULTIPLE independent scripts (each with its own `script.json`),
+    // e.g. iOS Scripting multi-script export or a GitHub collection repository ZIP!
+    var normalizedEntries = <({String relPath, String origPath})>[
+      for (final e in realFiles)
+        (
+          relPath: stripPrefix.isNotEmpty && e.path.startsWith(stripPrefix)
+              ? e.path.substring(stripPrefix.length)
+              : e.path,
+          origPath: e.path,
+        ),
+    ].where((e) => e.relPath.isNotEmpty).toList(growable: false);
+
+    if (subdirFilter != null && subdirFilter.trim().isNotEmpty) {
+      final normSub = subdirFilter.trim().replaceAll(RegExp(r'^/+|/+$'), '');
+      final subPrefix = '$normSub/';
+      final filtered = normalizedEntries
+          .where((e) => e.relPath.startsWith(subPrefix))
+          .map((e) => (relPath: e.relPath.substring(subPrefix.length), origPath: e.origPath))
+          .where((e) => e.relPath.isNotEmpty)
+          .toList(growable: false);
+      if (filtered.isNotEmpty) {
+        normalizedEntries = filtered;
+      }
+    }
+
+    final manifestDirs = <String>{};
+    for (final item in normalizedEntries) {
+      final parts = item.relPath.split('/');
+      if (parts.length >= 2 && parts.last.toLowerCase() == 'script.json') {
+        manifestDirs.add(parts.sublist(0, parts.length - 1).join('/'));
+      }
+    }
+    final hasRootManifest = normalizedEntries.any((e) => e.relPath.toLowerCase() == 'script.json');
+    final hasRootEntry = normalizedEntries.any(
+      (e) => !e.relPath.contains('/') && _codeExtensions.contains(_extensionOf(e.relPath.toLowerCase())),
+    );
+
+    if (!hasRootManifest && !hasRootEntry && manifestDirs.length >= 2) {
+      final importedPkgs = <GbMiniAppPackage>[];
+      final allErrors = <String>[];
+      final allWarnings = <String>[];
+      final sortedDirs = manifestDirs.toList()..sort();
+      for (final dir in sortedDirs) {
+        final dirPrefix = '$dir/';
+        final subset = normalizedEntries
+            .where((e) => e.relPath.startsWith(dirPrefix))
+            .map((e) => (relPath: e.relPath.substring(dirPrefix.length), origPath: e.origPath))
+            .where((e) => e.relPath.isNotEmpty)
+            .toList(growable: false);
+        final subRes = _buildSingleScriptFromEntries(
+          bytes: bytes,
+          entries: subset,
+          fileName: fileName,
+          fallbackName: _cleanBaseName(dir.split('/').last),
+        );
+        allWarnings.addAll(subRes.warnings);
+        if (subRes.ok && subRes.package != null) {
+          importedPkgs.add(subRes.package!);
+        } else {
+          allErrors.addAll(subRes.errors.map((err) => '[$dir] $err'));
+        }
+      }
+      if (importedPkgs.isNotEmpty) {
+        return ScriptingImportResult(
+          ok: true,
+          package: importedPkgs.first,
+          packages: importedPkgs,
+          warnings: [...allWarnings, ...allErrors],
+          sourceFormat: 'scripting_archive',
+        );
+      }
+      return ScriptingImportResult(
+        ok: false,
+        errors: allErrors.isNotEmpty ? allErrors : const ['批量导入压缩包中的脚本均解析失败'],
+        warnings: allWarnings,
+        sourceFormat: 'scripting_archive',
+      );
+    }
+
+    // Also handle single nested subdirectory containing `script.json` (e.g. `dist/my-script/script.json`)
+    if (!hasRootManifest && !hasRootEntry && manifestDirs.length == 1) {
+      final dir = manifestDirs.first;
+      final dirPrefix = '$dir/';
+      final subset = normalizedEntries
+          .where((e) => e.relPath.startsWith(dirPrefix))
+          .map((e) => (relPath: e.relPath.substring(dirPrefix.length), origPath: e.origPath))
+          .where((e) => e.relPath.isNotEmpty)
+          .toList(growable: false);
+      return _buildSingleScriptFromEntries(
+        bytes: bytes,
+        entries: subset,
+        fileName: fileName,
+        fallbackName: _cleanBaseName(dir.split('/').last),
+      );
+    }
+
+    return _buildSingleScriptFromEntries(
+      bytes: bytes,
+      entries: normalizedEntries,
+      fileName: fileName,
+      fallbackName: _cleanBaseName(
+        stripPrefix.isNotEmpty
+            ? stripPrefix.replaceAll('/', '')
+            : (fileName ?? 'Imported Script'),
+      ),
+    );
+  }
+
+  static ScriptingImportResult _buildSingleScriptFromEntries({
+    required Uint8List bytes,
+    required List<({String relPath, String origPath})> entries,
+    required String? fileName,
+    required String fallbackName,
+  }) {
     final extractedFiles = <String, String>{};
     final warnings = <String>[];
-    for (final entry in realFiles) {
-      final relPath = stripPrefix.isNotEmpty && entry.path.startsWith(stripPrefix)
-          ? entry.path.substring(stripPrefix.length)
-          : entry.path;
-      if (relPath.isEmpty) continue;
+
+    for (final entry in entries) {
+      final relPath = entry.relPath;
       final lower = relPath.toLowerCase();
       final ext = _extensionOf(lower);
-      if (!_textExtensions.contains(ext)) {
+      final isText = _textExtensions.contains(ext);
+      final binaryMime = _binaryAssetMimes[ext];
+      if (!isText && binaryMime == null) {
         continue;
       }
-      final raw = extractArchiveEntryBytes(bytes, entry.path, filename: fileName);
+      final raw = extractArchiveEntryBytes(bytes, entry.origPath, filename: fileName);
       if (raw == null) {
         warnings.add('跳过无法解压的文件: $relPath');
         continue;
       }
-      extractedFiles[relPath] = utf8.decode(raw, allowMalformed: true);
+      if (isText) {
+        extractedFiles[relPath] = _stripBom(utf8.decode(raw, allowMalformed: true));
+      } else if (binaryMime != null) {
+        if (raw.length > _maxBinaryAssetBytes) {
+          warnings.add('跳过超过 2 MB 的二进制资源: $relPath');
+          continue;
+        }
+        extractedFiles[relPath] = 'data:$binaryMime;base64,${base64Encode(raw)}';
+      }
     }
 
     if (extractedFiles.isEmpty) {
-      return const ScriptingImportResult(
+      final hasEncrypted = entries.any((e) {
+        final l = e.relPath.toLowerCase();
+        return l.endsWith('.enc') ||
+            l.endsWith('.protected') ||
+            l.contains('protected') ||
+            l.endsWith('.sjs');
+      });
+      return ScriptingImportResult(
         ok: false,
-        errors: ['压缩包中未包含 .tsx / .ts / .js / .json 脚本源码'],
+        errors: [
+          hasEncrypted
+              ? '该 .scripting 包为 iOS Scripting 加密/受保护脚本，未包含可读的 .tsx/.ts/.js 源码，暂无法跨平台解包运行'
+              : '压缩包中未包含 .tsx / .ts / .js / .json 脚本源码',
+        ],
         sourceFormat: 'scripting_archive',
       );
     }
@@ -147,6 +411,7 @@ abstract final class ScriptingPackageImporter {
         return ScriptingImportResult(
           ok: true,
           package: jsonCheck.package,
+          packages: [jsonCheck.package!],
           sourceFormat: 'grassbag_json',
         );
       }
@@ -179,12 +444,14 @@ abstract final class ScriptingPackageImporter {
     }
     final widgetFile = _pickWidgetFile(extractedFiles);
 
-    // Validate syntax of entry file & report actionable parser errors
-    final syntaxErrors = _validateCodeFiles(extractedFiles, entryFile);
-    if (syntaxErrors.isNotEmpty) {
+    // Validate entry file strictly; collect non-fatal warnings for auxiliary files so real
+    // exported `.scripting` bundles with helper/.d.ts/intent files import cleanly!
+    final validation = _validateCodeFilesSplit(extractedFiles, entryFile);
+    warnings.addAll(validation.warnings);
+    if (validation.fatalErrors.isNotEmpty) {
       return ScriptingImportResult(
         ok: false,
-        errors: syntaxErrors,
+        errors: validation.fatalErrors,
         warnings: warnings,
         sourceFormat: 'scripting_archive',
       );
@@ -195,16 +462,13 @@ abstract final class ScriptingPackageImporter {
       entryFile: entryFile,
       widgetFile: widgetFile,
       scriptMeta: scriptMeta,
-      fallbackName: _cleanBaseName(
-        stripPrefix.isNotEmpty
-            ? stripPrefix.replaceAll('/', '')
-            : (fileName ?? 'Imported Script'),
-      ),
+      fallbackName: fallbackName,
     );
 
     return ScriptingImportResult(
       ok: true,
       package: pkg,
+      packages: [pkg],
       warnings: warnings,
       sourceFormat: 'scripting_archive',
     );
@@ -218,11 +482,19 @@ abstract final class ScriptingPackageImporter {
     String rawInput, {
     String? suggestedName,
   }) {
-    final cleaned = _stripMarkdownCodeFences(rawInput.trim());
+    final cleaned = _stripMarkdownCodeFences(_stripBom(rawInput).trim());
     if (cleaned.isEmpty) {
       return const ScriptingImportResult(
         ok: false,
         errors: ['输入内容为空'],
+      );
+    }
+
+    if (_looksLikeHtmlPage(cleaned)) {
+      return const ScriptingImportResult(
+        ok: false,
+        errors: ['检测到输入内容是网页 HTML（如未转换的页面链接或 404 页），请粘贴脚本源码、.scripting 包直链或 GitHub 仓库/文件链接'],
+        sourceFormat: 'scripting_tsx',
       );
     }
 
@@ -327,8 +599,8 @@ abstract final class ScriptingPackageImporter {
     );
   }
 
-  /// Imports a script or `.scripting` package from a `scripting://`, `https://scripting.fun/import_scripts?urls=...`,
-  /// or direct HTTP(S) `.scripting` / `.zip` / `.tsx` / `.json` URL!
+  /// Imports one or more scripts / `.scripting` packages from a `scripting://`,
+  /// `https://scripting.fun/import_scripts?urls=[...]`, GitHub raw/blob URL, or direct `.scripting`/`.zip`/`.tsx` URL!
   static Future<ScriptingImportResult> importFromUrl(String rawUrl) async {
     final trimmed = rawUrl.trim();
     final downloadUrls = extractDownloadUrlsFromScriptingLink(trimmed);
@@ -339,38 +611,90 @@ abstract final class ScriptingPackageImporter {
         sourceFormat: 'scripting_url',
       );
     }
-    final targetUrl = downloadUrls.first;
-    try {
-      final resp = await miniAppHttpFetch(targetUrl);
-      if (!resp.ok) {
-        return ScriptingImportResult(
-          ok: false,
-          errors: ['下载脚本失败（HTTP ${resp.status}）：$targetUrl'],
-          sourceFormat: 'scripting_url',
-        );
+
+    final collected = <GbMiniAppPackage>[];
+    final errors = <String>[];
+    final warnings = <String>[];
+
+    final queue = List<String>.of(downloadUrls);
+    final visited = <String>{};
+
+    while (queue.isNotEmpty) {
+      final rawTarget = queue.removeAt(0);
+      final resolved = _resolveRemoteTarget(rawTarget);
+      final targetUrl = resolved.downloadUrl;
+      if (!visited.add('$targetUrl#${resolved.subdirFilter ?? ""}')) continue;
+
+      try {
+        var resp = await miniAppHttpFetch(targetUrl);
+        if (!resp.ok && resolved.fallbackZipUrl != null) {
+          resp = await miniAppHttpFetch(resolved.fallbackZipUrl!);
+        }
+        if (!resp.ok) {
+          errors.add('下载脚本失败（HTTP ${resp.status}）：$targetUrl');
+          continue;
+        }
+        final uri = Uri.tryParse(targetUrl);
+        final nameHint = resolved.subdirFilter != null && resolved.subdirFilter!.isNotEmpty
+            ? resolved.subdirFilter!.split('/').last
+            : (uri != null && uri.pathSegments.isNotEmpty
+                ? Uri.decodeComponent(uri.pathSegments.last)
+                : 'remote.scripting');
+        final bytes = resp.bodyBytes;
+        final isZip = bytes.length >= 4 &&
+            bytes[0] == 0x50 &&
+            bytes[1] == 0x4B &&
+            (bytes[2] == 0x03 || bytes[2] == 0x05 || bytes[2] == 0x07);
+
+        if (!isZip && _looksLikeHtmlPage(resp.bodyText)) {
+          final embedded = _extractEmbeddedScriptLinksFromHtml(resp.bodyText);
+          if (embedded.isNotEmpty) {
+            for (final link in embedded) {
+              if (!visited.contains('$link#')) queue.add(link);
+            }
+            continue;
+          }
+          errors.add('链接返回的是网页 HTML 而非脚本包或源码：$targetUrl');
+          continue;
+        }
+
+        final subRes = isZip
+            ? importFromArchiveBytes(
+                bytes,
+                fileName: nameHint,
+                subdirFilter: resolved.subdirFilter,
+              )
+            : importFromText(resp.bodyText, suggestedName: nameHint);
+        warnings.addAll(subRes.warnings);
+        if (subRes.ok) {
+          collected.addAll(subRes.allPackages);
+        } else {
+          errors.addAll(subRes.errors);
+        }
+      } catch (e) {
+        errors.add('网络导入失败（$targetUrl）：$e');
       }
-      final uri = Uri.tryParse(targetUrl);
-      final nameHint = uri != null && uri.pathSegments.isNotEmpty
-          ? Uri.decodeComponent(uri.pathSegments.last)
-          : 'remote.scripting';
-      final bytes = resp.bodyBytes;
-      // Check PK ZIP signature (0x50 0x4B 0x03 0x04)
-      if (bytes.length >= 4 &&
-          bytes[0] == 0x50 &&
-          bytes[1] == 0x4B &&
-          bytes[2] == 0x03 &&
-          bytes[3] == 0x04) {
-        return importFromArchiveBytes(bytes, fileName: nameHint);
-      }
-      return importFromText(resp.bodyText, suggestedName: nameHint);
-    } catch (e) {
+    }
+
+    if (collected.isEmpty) {
       return ScriptingImportResult(
         ok: false,
-        errors: ['网络导入失败：$e'],
+        errors: errors.isNotEmpty ? errors : const ['未能从链接导入有效脚本'],
+        warnings: warnings,
         sourceFormat: 'scripting_url',
       );
     }
+    return ScriptingImportResult(
+      ok: true,
+      package: collected.first,
+      packages: collected,
+      warnings: [...warnings, ...errors],
+      sourceFormat: 'scripting_url',
+    );
   }
+
+  /// Normalizes GitHub `blob` / `raw` / `tree` / repo URLs into direct download URLs.
+  static String normalizeRemoteDownloadUrl(String raw) => _resolveRemoteTarget(raw).downloadUrl;
 
   /// Extracts target download URLs from `scripting://import_scripts?urls=...`,
   /// `https://scripting.fun/import_scripts?urls=...`, or direct `.scripting`/`.tsx`/`.json` URLs.
@@ -381,10 +705,17 @@ abstract final class ScriptingPackageImporter {
 
     if (uri.scheme == 'scripting' ||
         (uri.host.toLowerCase().contains('scripting.fun') &&
-            uri.path.contains('import_scripts'))) {
-      final rawUrls = uri.queryParameters['urls'] ?? uri.queryParameters['url'];
+            (uri.path.contains('import_scripts') || uri.path.contains('import')))) {
+      final rawUrls = uri.queryParameters['urls'] ??
+          uri.queryParameters['url'] ??
+          uri.queryParameters['script'];
       if (rawUrls != null && rawUrls.trim().isNotEmpty) {
-        final decoded = rawUrls.trim();
+        var decoded = rawUrls.trim();
+        if (decoded.startsWith('%5B') || decoded.startsWith('%5b') || decoded.startsWith('http%3A') || decoded.startsWith('https%3A')) {
+          try {
+            decoded = Uri.decodeComponent(decoded).trim();
+          } catch (_) {}
+        }
         if (decoded.startsWith('[')) {
           try {
             final parsed = jsonDecode(decoded);
@@ -424,7 +755,8 @@ abstract final class ScriptingPackageImporter {
   }
 
   /// Exports a Scripting Mini-App as a valid pure-Dart uncompressed `.scripting` ZIP archive
-  /// containing `<id>/script.json` + all source files — directly importable back into GrassBag or iOS Scripting!
+  /// containing `<id>/script.json` + all source files AND raw binary assets — directly importable
+  /// back into GrassBag or official iOS Scripting!
   static Uint8List exportAsScriptingZipBytes(GbMiniAppPackage pkg) {
     final folder = pkg.id.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
     final entries = <String, Uint8List>{};
@@ -436,7 +768,15 @@ abstract final class ScriptingPackageImporter {
         : <String, String>{'index.tsx': pkg.toPrettyJson()};
     for (final e in files.entries) {
       if (e.key.toLowerCase() == 'script.json') continue;
-      entries['$folder/${e.key}'] = Uint8List.fromList(utf8.encode(e.value));
+      final val = e.value;
+      if (val.startsWith('data:') && val.contains(';base64,')) {
+        try {
+          final b64 = val.substring(val.indexOf(';base64,') + 8);
+          entries['$folder/${e.key}'] = base64Decode(b64);
+          continue;
+        } catch (_) {}
+      }
+      entries['$folder/${e.key}'] = Uint8List.fromList(utf8.encode(val));
     }
     return _buildStoredZip(entries);
   }
@@ -585,24 +925,43 @@ abstract final class ScriptingPackageImporter {
   }
 
   static List<String> _validateCodeFiles(Map<String, String> files, String entryFile) {
-    final errors = <String>[];
+    return _validateCodeFilesSplit(files, entryFile).fatalErrors;
+  }
+
+  static ({List<String> fatalErrors, List<String> warnings}) _validateCodeFilesSplit(
+    Map<String, String> files,
+    String entryFile,
+  ) {
+    final fatal = <String>[];
+    final warnings = <String>[];
     final entrySrc = files[entryFile];
     if (entrySrc == null || entrySrc.trim().isEmpty) {
-      errors.add('入口文件 $entryFile 为空');
-      return errors;
+      fatal.add('入口文件 $entryFile 为空');
+      return (fatalErrors: fatal, warnings: warnings);
     }
     for (final entry in files.entries) {
-      final ext = _extensionOf(entry.key.toLowerCase());
+      final lower = entry.key.toLowerCase();
+      // Ambient TypeScript declaration files (`*.d.ts`) contain type-only syntax and no runtime code.
+      if (lower.endsWith('.d.ts')) continue;
+      final ext = _extensionOf(lower);
       if (!_codeExtensions.contains(ext)) continue;
       try {
         ScriptingParser.parse(entry.value);
       } on ScriptingSyntaxError catch (e) {
-        errors.add('${entry.key}: $e');
+        if (entry.key == entryFile) {
+          fatal.add('${entry.key}: $e');
+        } else {
+          warnings.add('辅助文件 ${entry.key} 存在高级 TS 语法提示（不影响主入口运行）: $e');
+        }
       } catch (e) {
-        errors.add('${entry.key}: $e');
+        if (entry.key == entryFile) {
+          fatal.add('${entry.key}: $e');
+        } else {
+          warnings.add('辅助文件 ${entry.key} 校验提示: $e');
+        }
       }
     }
-    return errors;
+    return (fatalErrors: fatal, warnings: warnings);
   }
 
   static String _stripMarkdownCodeFences(String raw) {
@@ -669,6 +1028,8 @@ abstract final class ScriptingPackageImporter {
   }
 
   /// Minimal pure-Dart PKZIP (STORE method 0) archive writer with standard IEEE 802.3 CRC-32.
+  static Uint8List buildStoredZip(Map<String, Uint8List> files) => _buildStoredZip(files);
+
   static Uint8List _buildStoredZip(Map<String, Uint8List> files) {
     final out = BytesBuilder(copy: false);
     final centralDir = BytesBuilder(copy: false);

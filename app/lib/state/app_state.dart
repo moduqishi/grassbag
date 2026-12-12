@@ -18,6 +18,12 @@ import '../theme/grassbag_glass.dart' show GrassBagGlassConfig, GrassBagHaptics;
 import '../theme/grassbag_theme.dart';
 import '../ui/chat/turn_process_widget.dart' show clearTurnProcessCaches;
 import '../ui/web/web_embed.dart';
+import '../ui_adapter/mini_app_ai_skill.dart';
+import '../ui_adapter/mini_app_registry.dart';
+import '../ui_adapter/mini_app_skill_registry.dart';
+import '../ui_adapter/mini_app_test_runner.dart';
+import '../ui_adapter/scripting_package_importer.dart';
+import '../ui_adapter/ui_protocol.dart';
 import 'default_fixtures.dart';
 import 'domain_models.dart';
 import 'dsh_catalog.dart';
@@ -1245,7 +1251,11 @@ class GrassBagAppState {
     this.appUpdateDownloadProgress,
     this.appUpdateDownloadBytes = 0,
     this.appUpdateTotalBytes = 0,
+    this.appUpdateDownloadSpeedBytesPerSec = 0,
     this.appUpdateDownloadSource = '',
+    this.appUpdateMirrorProbing = false,
+    this.appUpdateMirrorResults = const [],
+    this.appUpdatePreferredMirrorUri,
     this.appUpdateLocalApkPath,
     this.recentErrors = const [],
     this.providerCredentials = const [],
@@ -1292,6 +1302,10 @@ class GrassBagAppState {
     this.phoneAutoReturn = true,
     this.phoneShowEdgeAurora = true,
     this.phoneShowGestureFx = true,
+    this.phoneVirtualDisplayEnabled = false,
+    this.virtualDisplayActive = false,
+    this.virtualDisplayId = -1,
+    this.virtualDisplayAppLabel = '',
     this.phoneLiveActive = false,
     this.phoneLivePaused = false,
     this.phoneHandoffReason = '',
@@ -1337,6 +1351,8 @@ class GrassBagAppState {
     this.pendingOutbox = const [],
     this.offlineUnsentNotice,
     this.pendingPairDeepLinkUri,
+    this.pendingLaunchMiniApp,
+    this.pendingLaunchMiniAppOpenIde = false,
     this.pendingComposerInsert,
     this.isDragOverActive = false,
     this.pendingBranchAnchorTurnIndex,
@@ -1445,7 +1461,11 @@ class GrassBagAppState {
   final double? appUpdateDownloadProgress;
   final int appUpdateDownloadBytes;
   final int appUpdateTotalBytes;
+  final int appUpdateDownloadSpeedBytesPerSec;
   final String appUpdateDownloadSource;
+  final bool appUpdateMirrorProbing;
+  final List<AppUpdateMirrorProbeResult> appUpdateMirrorResults;
+  final String? appUpdatePreferredMirrorUri;
   final String? appUpdateLocalApkPath;
   final List<AppErrorRecord> recentErrors;
   final List<ProviderCredentialItem> providerCredentials;
@@ -1492,6 +1512,10 @@ class GrassBagAppState {
   final bool phoneAutoReturn;
   final bool phoneShowEdgeAurora;
   final bool phoneShowGestureFx;
+  final bool phoneVirtualDisplayEnabled;
+  final bool virtualDisplayActive;
+  final int virtualDisplayId;
+  final String virtualDisplayAppLabel;
   final bool phoneLiveActive;
   final bool phoneLivePaused;
   final String phoneHandoffReason;
@@ -1570,6 +1594,8 @@ class GrassBagAppState {
   final List<PendingOutboxItem> pendingOutbox;
   final String? offlineUnsentNotice;
   final String? pendingPairDeepLinkUri;
+  final GbMiniAppPackage? pendingLaunchMiniApp;
+  final bool pendingLaunchMiniAppOpenIde;
   final ComposerExternalInsert? pendingComposerInsert;
   final bool isDragOverActive;
   final int? pendingBranchAnchorTurnIndex;
@@ -2225,7 +2251,12 @@ class GrassBagAppState {
     bool clearAppUpdateDownloadProgress = false,
     int? appUpdateDownloadBytes,
     int? appUpdateTotalBytes,
+    int? appUpdateDownloadSpeedBytesPerSec,
     String? appUpdateDownloadSource,
+    bool? appUpdateMirrorProbing,
+    List<AppUpdateMirrorProbeResult>? appUpdateMirrorResults,
+    String? appUpdatePreferredMirrorUri,
+    bool clearAppUpdatePreferredMirrorUri = false,
     String? appUpdateLocalApkPath,
     bool clearAppUpdateLocalApkPath = false,
     List<AppErrorRecord>? recentErrors,
@@ -2282,6 +2313,10 @@ class GrassBagAppState {
     bool? phoneAutoReturn,
     bool? phoneShowEdgeAurora,
     bool? phoneShowGestureFx,
+    bool? phoneVirtualDisplayEnabled,
+    bool? virtualDisplayActive,
+    int? virtualDisplayId,
+    String? virtualDisplayAppLabel,
     bool? phoneLiveActive,
     bool? phoneLivePaused,
     String? phoneHandoffReason,
@@ -2333,6 +2368,9 @@ class GrassBagAppState {
     bool clearOfflineUnsentNotice = false,
     String? pendingPairDeepLinkUri,
     bool clearPendingPairDeepLinkUri = false,
+    GbMiniAppPackage? pendingLaunchMiniApp,
+    bool? pendingLaunchMiniAppOpenIde,
+    bool clearPendingLaunchMiniApp = false,
     ComposerExternalInsert? pendingComposerInsert,
     bool clearPendingComposerInsert = false,
     bool? isDragOverActive,
@@ -2464,7 +2502,14 @@ class GrassBagAppState {
           : (appUpdateDownloadProgress ?? this.appUpdateDownloadProgress),
       appUpdateDownloadBytes: appUpdateDownloadBytes ?? this.appUpdateDownloadBytes,
       appUpdateTotalBytes: appUpdateTotalBytes ?? this.appUpdateTotalBytes,
+      appUpdateDownloadSpeedBytesPerSec:
+          appUpdateDownloadSpeedBytesPerSec ?? this.appUpdateDownloadSpeedBytesPerSec,
       appUpdateDownloadSource: appUpdateDownloadSource ?? this.appUpdateDownloadSource,
+      appUpdateMirrorProbing: appUpdateMirrorProbing ?? this.appUpdateMirrorProbing,
+      appUpdateMirrorResults: appUpdateMirrorResults ?? this.appUpdateMirrorResults,
+      appUpdatePreferredMirrorUri: clearAppUpdatePreferredMirrorUri
+          ? null
+          : (appUpdatePreferredMirrorUri ?? this.appUpdatePreferredMirrorUri),
       appUpdateLocalApkPath: clearAppUpdateLocalApkPath
           ? null
           : (appUpdateLocalApkPath ?? this.appUpdateLocalApkPath),
@@ -2522,6 +2567,10 @@ class GrassBagAppState {
       phoneAutoReturn: phoneAutoReturn ?? this.phoneAutoReturn,
       phoneShowEdgeAurora: phoneShowEdgeAurora ?? this.phoneShowEdgeAurora,
       phoneShowGestureFx: phoneShowGestureFx ?? this.phoneShowGestureFx,
+      phoneVirtualDisplayEnabled: phoneVirtualDisplayEnabled ?? this.phoneVirtualDisplayEnabled,
+      virtualDisplayActive: virtualDisplayActive ?? this.virtualDisplayActive,
+      virtualDisplayId: virtualDisplayId ?? this.virtualDisplayId,
+      virtualDisplayAppLabel: virtualDisplayAppLabel ?? this.virtualDisplayAppLabel,
       phoneLiveActive: phoneLiveActive ?? this.phoneLiveActive,
       phoneLivePaused: phoneLivePaused ?? this.phoneLivePaused,
       phoneHandoffReason: phoneHandoffReason ?? this.phoneHandoffReason,
@@ -2580,6 +2629,12 @@ class GrassBagAppState {
       pendingPairDeepLinkUri: clearPendingPairDeepLinkUri
           ? null
           : (pendingPairDeepLinkUri ?? this.pendingPairDeepLinkUri),
+      pendingLaunchMiniApp: clearPendingLaunchMiniApp
+          ? null
+          : (pendingLaunchMiniApp ?? this.pendingLaunchMiniApp),
+      pendingLaunchMiniAppOpenIde: clearPendingLaunchMiniApp
+          ? false
+          : (pendingLaunchMiniAppOpenIde ?? this.pendingLaunchMiniAppOpenIde),
       pendingComposerInsert: clearPendingComposerInsert
           ? null
           : (pendingComposerInsert ?? this.pendingComposerInsert),
@@ -2603,6 +2658,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         _hostContexts[entry.key] = Map<String, dynamic>.from(entry.value);
       }
     }
+    GbMiniAppSkillRegistry.instance.addListener(_onMiniAppSkillsChanged);
+    unawaited(
+      GbMiniAppSkillRegistry.instance.ensureLoaded().then((_) {
+        if (mounted) _mergeMiniAppSlashCommands();
+      }).catchError((_) {}),
+    );
     unawaited(_hydrateFromStorageAndNative());
   }
 
@@ -2641,6 +2702,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Timer? _persistPrefsTimer;
   Timer? _persistHostsTimer;
   Timer? _persistHostContextsTimer;
+  Timer? _miniAppCatalogSyncTimer;
   Timer? _appUpdateTimer;
   AppUpdateService _appUpdateService = const AppUpdateService();
   bool _appUpdateDownloadCancelled = false;
@@ -4040,6 +4102,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   String? _preferredInteractionId;
   int _interactionMutationSeq = 0;
   void Function()? _appUpdateDownloadAbort;
+  void Function()? _appUpdateMirrorProbeAbort;
+  String? _appUpdateMirrorProbedUrl;
+  DateTime? _appUpdateMirrorProbedAt;
+  int _appUpdateSpeedSampleBytes = 0;
+  DateTime? _appUpdateSpeedSampleAt;
+  double _appUpdateSmoothedBps = 0.0;
   final Map<String, Future<void>> _nsWriteTails = {};
   final Set<String> _locallyCancelledTurnIds = {};
   final Map<String, Future<void>> _inFlightCancelBySession = {};
@@ -5995,6 +6063,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             phoneLivePaused: isPaused,
             phoneHandoffReason: isPaused ? state.phoneHandoffReason : '',
           );
+        } else if (evt.type == 'virtual_display_state') {
+          state = state.copyWith(
+            phoneVirtualDisplayEnabled: evt.data['enabled'] is bool
+                ? evt.data['enabled'] as bool
+                : state.phoneVirtualDisplayEnabled,
+            virtualDisplayActive: evt.data['active'] == true,
+            virtualDisplayId: (evt.data['displayId'] as num?)?.toInt() ?? -1,
+            virtualDisplayAppLabel: evt.data['appLabel']?.toString() ?? '',
+          );
         } else if (evt.type == 'phone_turn_end') {
           final endedSid = evt.data['sessionId']?.toString().trim() ?? '';
           if (endedSid.isEmpty || endedSid == _activePhoneSessionId) {
@@ -6086,6 +6163,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (uri.isNotEmpty) {
             enqueuePairDeepLink(uri);
           }
+        } else if (evt.type == 'scripting.incoming') {
+          unawaited(() async {
+            final parsed = await GrassBagNativeBridge.instance.decodeIncomingScriptingPayload(evt.data);
+            if (parsed != null && mounted) {
+              await handleIncomingScriptingImport(parsed);
+            }
+          }());
         }
       },
         onError: (Object _) {},
@@ -6217,6 +6301,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         final launchPairLink = await native.takePendingPairLink();
         if (launchPairLink != null && launchPairLink.isNotEmpty && mounted) {
           enqueuePairDeepLink(launchPairLink);
+        }
+        final scriptingPayloads = await native.takePendingScriptingImports();
+        for (final item in scriptingPayloads) {
+          if (!mounted) break;
+          await handleIncomingScriptingImport(item);
+        }
+      }());
+    } else if (kIsWeb) {
+      unawaited(() async {
+        final scriptingPayloads = await native.takePendingScriptingImports();
+        for (final item in scriptingPayloads) {
+          if (!mounted) break;
+          await handleIncomingScriptingImport(item);
         }
       }());
     }
@@ -6532,6 +6629,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         phoneShowGestureFx: prefs?['phoneShowGestureFx'] is bool
             ? prefs!['phoneShowGestureFx'] as bool
             : state.phoneShowGestureFx,
+        phoneVirtualDisplayEnabled: prefs?['phoneVirtualDisplayEnabled'] is bool
+            ? prefs!['phoneVirtualDisplayEnabled'] as bool
+            : state.phoneVirtualDisplayEnabled,
         onboardingCompleted: prefs?['onboardingCompleted'] is bool
             ? prefs!['onboardingCompleted'] as bool
             : state.onboardingCompleted,
@@ -6737,6 +6837,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final nextGestureFx = safety?['showGestureFx'] is bool
         ? safety!['showGestureFx'] as bool
         : state.phoneShowGestureFx;
+    final nextVirtualDisplayEnabled = safety?['virtualDisplayEnabled'] is bool
+        ? safety!['virtualDisplayEnabled'] as bool
+        : state.phoneVirtualDisplayEnabled;
+    final nextVirtualDisplayActive = safety?['virtualDisplayActive'] is bool
+        ? safety!['virtualDisplayActive'] as bool
+        : state.virtualDisplayActive;
+    final nextVirtualDisplayId = safety?['virtualDisplayId'] is num
+        ? (safety!['virtualDisplayId'] as num).toInt()
+        : state.virtualDisplayId;
     final nextPaused = safety?['paused'] is bool ? safety!['paused'] as bool : state.phoneLivePaused;
     final nextEmergency = safety?['emergencyStopped'] is bool
         ? safety!['emergencyStopped'] as bool
@@ -6763,6 +6872,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         nextAutoReturn != state.phoneAutoReturn ||
         nextEdgeAurora != state.phoneShowEdgeAurora ||
         nextGestureFx != state.phoneShowGestureFx ||
+        nextVirtualDisplayEnabled != state.phoneVirtualDisplayEnabled ||
+        nextVirtualDisplayActive != state.virtualDisplayActive ||
+        nextVirtualDisplayId != state.virtualDisplayId ||
         nextPaused != state.phoneLivePaused ||
         nextEmergency != state.emergencyStopped ||
         nextPolicy != state.safetyPolicy ||
@@ -6778,6 +6890,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         phoneAutoReturn: nextAutoReturn,
         phoneShowEdgeAurora: nextEdgeAurora,
         phoneShowGestureFx: nextGestureFx,
+        phoneVirtualDisplayEnabled: nextVirtualDisplayEnabled,
+        virtualDisplayActive: nextVirtualDisplayActive,
+        virtualDisplayId: nextVirtualDisplayId,
         phoneLiveActive: shouldClearStalePhoneLive ? false : state.phoneLiveActive,
         phoneLivePaused: shouldClearStalePhoneLive ? false : nextPaused,
         phoneLiveAction: shouldClearStalePhoneLive ? '' : state.phoneLiveAction,
@@ -7059,6 +7174,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           'phoneAutoReturn': state.phoneAutoReturn,
           'phoneShowEdgeAurora': state.phoneShowEdgeAurora,
           'phoneShowGestureFx': state.phoneShowGestureFx,
+          'phoneVirtualDisplayEnabled': state.phoneVirtualDisplayEnabled,
           'onboardingCompleted': state.onboardingCompleted,
           'sessionGroupMode': state.sessionGroupMode.name,
           'activeHostId': state.activeHostId,
@@ -7182,7 +7298,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         for (final tk in state.containerToolkits)
           tk.copyWith(
             installed: installedSet.contains(tk.id) ||
-                ((tk.id == 'core-node' || tk.id == 'android-adb') && rt.containerExtracted),
+                ((tk.id == 'core-node' || tk.id == 'android-adb' || tk.id == 'agent-cli') &&
+                    rt.containerExtracted),
           ),
       ];
       nextHosts = [
@@ -7816,12 +7933,231 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(discoveredLanHosts: const []);
   }
 
-  /// Queues an incoming `grassbag://pair?...` deep link so the UI opens the unified
-  /// Connect Computer pairing sheet showing target computer details BEFORE connecting.
+  /// Queues an incoming `grassbag://pair?...` deep link (or transparently routes incoming
+  /// `scripting://...` / `.scripting` URLs into the Mini-App importer!).
   void enqueuePairDeepLink(String rawUri) {
     final trimmed = rawUri.trim();
     if (!mounted || trimmed.isEmpty) return;
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('scripting://') ||
+        (lower.contains('scripting.fun') && lower.contains('import_scripts')) ||
+        lower.endsWith('.scripting')) {
+      unawaited(
+        handleIncomingScriptingImport(
+          IncomingScriptingPayload(kind: 'url', uri: trimmed),
+        ),
+      );
+      return;
+    }
     state = state.copyWith(pendingPairDeepLinkUri: trimmed);
+  }
+
+  /// Imports an OS-opened `.scripting`/`.zip`/`.tsx` file or `scripting://` link and queues it to launch.
+  Future<void> handleIncomingScriptingImport(IncomingScriptingPayload payload) async {
+    if (!mounted) return;
+    await GbMiniAppRegistry.instance.ensureLoaded();
+    if (!mounted) return;
+    ScriptingImportResult res;
+    if (payload.isFile) {
+      res = await GbMiniAppRegistry.instance.importArchiveBytes(
+        payload.bytes!,
+        fileName: payload.name,
+      );
+    } else if (payload.isUrl) {
+      showToast('正在下载并解析 Scripting 脚本包…', tone: ToastTone.info);
+      res = await GbMiniAppRegistry.instance.importFromUrl(payload.uri);
+    } else {
+      return;
+    }
+    if (!mounted) return;
+    if (!res.ok || res.allPackages.isEmpty) {
+      showToast(res.errors.firstOrNull ?? '导入 Scripting 包失败', tone: ToastTone.error);
+      return;
+    }
+    final all = res.allPackages;
+    if (all.length > 1) {
+      showToast('已批量导入 ${all.length} 个小程序，正在打开「${all.first.name}」', tone: ToastTone.ok);
+    } else {
+      showToast('已导入小程序「${all.first.name}」', tone: ToastTone.ok);
+    }
+    state = state.copyWith(pendingLaunchMiniApp: all.first);
+  }
+
+  GbMiniAppPackage? consumePendingLaunchMiniApp() {
+    final cur = state.pendingLaunchMiniApp;
+    if (cur == null) return null;
+    if (mounted) {
+      state = state.copyWith(clearPendingLaunchMiniApp: true);
+    }
+    return cur;
+  }
+
+  ({GbMiniAppPackage package, bool openInStudioIde})? consumePendingLaunchMiniAppWithMode() {
+    final cur = state.pendingLaunchMiniApp;
+    if (cur == null) return null;
+    final openIde = state.pendingLaunchMiniAppOpenIde;
+    if (mounted) {
+      state = state.copyWith(clearPendingLaunchMiniApp: true);
+    }
+    return (package: cur, openInStudioIde: openIde);
+  }
+
+  /// Requests the shell to launch [package] (either running it or opening Studio IDE).
+  void requestLaunchMiniApp(GbMiniAppPackage package, {bool openInStudioIde = false}) {
+    if (!mounted) return;
+    state = state.copyWith(
+      pendingLaunchMiniApp: package,
+      pendingLaunchMiniAppOpenIde: openInStudioIde,
+    );
+  }
+
+  void _onMiniAppSkillsChanged() {
+    if (!mounted) return;
+    _mergeMiniAppSlashCommands();
+    _scheduleMiniAppCatalogSync();
+  }
+
+  void _mergeMiniAppSlashCommands() {
+    if (!mounted) return;
+    final enabledSkills = GbMiniAppSkillRegistry.instance.enabledSkills;
+    final filtered = state.slashCommands
+        .where((c) => !c.command.toLowerCase().startsWith('/miniapp:'))
+        .toList();
+    for (final s in enabledSkills) {
+      filtered.add(
+        SlashCommandItem(
+          command: s.slashCommand,
+          title: '${s.appName} · ${s.name}',
+          desc: s.description,
+          category: '小程序技能',
+        ),
+      );
+    }
+    if (!_slashCommandsEqual(filtered, state.slashCommands)) {
+      state = state.copyWith(slashCommands: filtered);
+    }
+  }
+
+  void _scheduleMiniAppCatalogSync({GbridgeClient? clientOverride}) {
+    final target = clientOverride ?? _liveClient;
+    if (target == null || target.isVanillaDirect) {
+      _miniAppCatalogSyncTimer?.cancel();
+      _miniAppCatalogSyncTimer = null;
+      return;
+    }
+    _miniAppCatalogSyncTimer?.cancel();
+    _miniAppCatalogSyncTimer = Timer(const Duration(milliseconds: 240), () {
+      _miniAppCatalogSyncTimer = null;
+      if (!mounted) return;
+      final client = clientOverride ?? _liveClient;
+      if (client == null || client.isVanillaDirect) return;
+      unawaited(syncMiniAppCatalogNow(clientOverride: client));
+    });
+  }
+
+  /// Immediately pushes installed Mini-Apps & enabled AI Skills to `dsh-gbridge`
+  /// so DSH AI agents can invoke them directly as native `miniapp_*` tools.
+  Future<bool> syncMiniAppCatalogNow({GbridgeClient? clientOverride}) async {
+    final client = clientOverride ?? _liveClient;
+    if (client == null || client.isVanillaDirect) return false;
+    try {
+      await GbMiniAppSkillRegistry.instance.ensureLoaded();
+      final payload = GbMiniAppSkillRegistry.instance.buildCatalogPayload();
+      final res = await client.syncMiniAppCatalog(payload);
+      return res['ok'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Hands off a Mini-App build, debug, or tuning task directly to GrassBag's Main AI Chat
+  /// instead of duplicating a separate AI chat surface inside Studio IDE.
+  ///
+  /// - Persists any latest [package] snapshot into [GbMiniAppRegistry] and syncs the catalog
+  ///   to `dsh-gbridge` so Main AI immediately sees fresh files via `miniapp_inspect`.
+  /// - Optionally switches preset if [presetId] differs from the active preset.
+  /// - Sends directly when connected and [autoSend] is true; otherwise prefills the Main Chat
+  ///   composer with keyboard focus so the user can edit, attach files, or pick any model.
+  Future<bool> handOffMiniAppToMainChat({
+    required String prompt,
+    GbMiniAppPackage? package,
+    String? presetId,
+    bool autoSend = true,
+    String? toastMessage,
+  }) async {
+    final trimmed = prompt.trim();
+    if (trimmed.isEmpty) return false;
+
+    if (package != null) {
+      await GbMiniAppRegistry.instance.upsertCustomApp(package);
+      if (state.connectionPhase == ConnectionPhase.connected) {
+        await syncMiniAppCatalogNow();
+      }
+    }
+
+    unawaited(GbMiniAppAiSkill.installToLocalDsh());
+
+    final connected = state.connectionPhase == ConnectionPhase.connected;
+    if (connected &&
+        presetId != null &&
+        presetId.trim().isNotEmpty &&
+        presetId != state.activePresetId &&
+        state.presets.any((p) => p.id == presetId)) {
+      await setPreset(presetId, alsoSetDefault: false);
+    }
+
+    if (autoSend && connected) {
+      final ok = await sendPrompt(trimmed);
+      if (ok) {
+        showToast(toastMessage ?? '已在主对话中发起小程序 AI 协作', tone: ToastTone.ok);
+      }
+      return ok;
+    }
+
+    prefillComposerPrompt(trimmed, focus: true);
+    showToast(
+      toastMessage ??
+          (connected
+              ? '已填入主对话输入框，补充需求后直接发送'
+              : '已填入主对话输入框，连接 DSH 后即可发送'),
+      tone: ToastTone.info,
+    );
+    return false;
+  }
+
+  Future<void> _handleIncomingMiniAppRpc(
+    GbridgeClient client, {
+    required String callId,
+    required String op,
+    required Map<String, dynamic> payload,
+  }) async {
+    try {
+      final result = await GbMiniAppTestRunner.handleDshMiniAppRpc(
+        op: op,
+        payload: payload,
+        appState: state,
+        appController: this,
+      );
+      if (!identical(_liveClient, client)) return;
+      await client.respondMiniAppRpc(
+        callId: callId,
+        ok: result['ok'] != false,
+        result: result,
+        error: result['ok'] == false ? result['error']?.toString() : null,
+      );
+      if (op == 'build') {
+        _scheduleMiniAppCatalogSync(clientOverride: client);
+      }
+    } catch (e) {
+      if (!identical(_liveClient, client)) return;
+      try {
+        await client.respondMiniAppRpc(
+          callId: callId,
+          ok: false,
+          error: e.toString(),
+        );
+      } catch (_) {}
+    }
   }
 
   /// Consumes and clears any queued `grassbag://pair?...` deep link.
@@ -18138,6 +18474,44 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       return true;
     }
+    // Direct Mini-App Skill invocation from `/` composer command: `/miniapp:<appId>:<skillId> [args]`
+    if (trimmed.toLowerCase().startsWith('/miniapp:')) {
+      final spaceIdx = trimmed.indexOf(' ');
+      final cmdPart = spaceIdx > 0 ? trimmed.substring(0, spaceIdx) : trimmed;
+      final rest = spaceIdx > 0 ? trimmed.substring(spaceIdx + 1).trim() : '';
+      final segs = cmdPart.substring('/miniapp:'.length).split(':');
+      if (segs.length >= 2 && segs[0].isNotEmpty && segs[1].isNotEmpty) {
+        final appId = segs[0];
+        final skillId = segs.sublist(1).join(':');
+        Map<String, dynamic> args = <String, dynamic>{};
+        if (rest.isNotEmpty) {
+          if (rest.startsWith('{') && rest.endsWith('}')) {
+            try {
+              final parsed = jsonDecode(rest);
+              if (parsed is Map) args = Map<String, dynamic>.from(parsed);
+            } catch (_) {
+              args = <String, dynamic>{'text': rest, 'input': rest, 'note': rest, 'query': rest};
+            }
+          } else {
+            args = <String, dynamic>{'text': rest, 'input': rest, 'note': rest, 'query': rest};
+          }
+        }
+        final res = await GbMiniAppSkillRegistry.instance.invokeSkill(
+          appId: appId,
+          skillId: skillId,
+          args: args,
+          caller: 'slash_command',
+          appState: state,
+          appController: this,
+        );
+        if (res.ok) {
+          showToast(res.summary, tone: ToastTone.ok);
+        } else {
+          showToast(res.error ?? '小程序技能执行失败', tone: ToastTone.error);
+        }
+        return true;
+      }
+    }
     // Route known `/...` slash commands & `/skill:...` directly through DSH `commands/execute`
     // when connected, without hijacking Unix paths like `/README.md please review`.
     final slashClient = _liveClient;
@@ -23016,6 +23390,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     // Register desired subscriptions SYNCHRONOUSLY before awaiting `connect()` so the stream
     // client replays them immediately upon `welcome` with zero missed frames in the gap!
     client.stream.subscribe('host');
+    _scheduleMiniAppCatalogSync(clientOverride: client);
     final activeSid = state.activeSessionId;
     if (activeSid != null && !activeSid.startsWith('pending-session-')) {
       client.stream.subscribe('session:$activeSid');
@@ -25532,7 +25907,22 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       _recomputeVisibleInteractions();
     } else if (ch == 'host') {
-      if (type == 'session.error') {
+      if (type == 'miniapp.rpc') {
+        final callId = data['callId']?.toString().trim() ?? '';
+        final op = data['op']?.toString().trim() ?? '';
+        final rawPayload = data['payload'];
+        final payload = rawPayload is Map ? Map<String, dynamic>.from(rawPayload) : <String, dynamic>{};
+        if (callId.isNotEmpty && op.isNotEmpty) {
+          unawaited(
+            _handleIncomingMiniAppRpc(
+              client,
+              callId: callId,
+              op: op,
+              payload: payload,
+            ),
+          );
+        }
+      } else if (type == 'session.error') {
         final args = data['args'];
         if (args is List && args.isNotEmpty) {
           final targetSid = args[0]?.toString() ?? '';
@@ -26906,6 +27296,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     bool? autoReturn,
     bool? showEdgeAurora,
     bool? showGestureFx,
+    bool? virtualDisplayEnabled,
   }) {
     state = state.copyWith(
       phoneAccessibility: accessibility,
@@ -26915,11 +27306,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       phoneAutoReturn: autoReturn,
       phoneShowEdgeAurora: showEdgeAurora,
       phoneShowGestureFx: showGestureFx,
+      phoneVirtualDisplayEnabled: virtualDisplayEnabled,
     );
     if (confirmHighRisk != null ||
         autoReturn != null ||
         showEdgeAurora != null ||
-        showGestureFx != null) {
+        showGestureFx != null ||
+        virtualDisplayEnabled != null) {
       _persistPrefs();
       if (GrassBagNativeBridge.instance.isAndroidNative) {
         if (confirmHighRisk != null) {
@@ -26934,8 +27327,41 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (showGestureFx != null) {
           unawaited(GrassBagNativeBridge.instance.setSafetyShowGestureFx(showGestureFx));
         }
+        if (virtualDisplayEnabled != null) {
+          unawaited(GrassBagNativeBridge.instance.setSafetyVirtualDisplayEnabled(virtualDisplayEnabled));
+        }
       }
     }
+  }
+
+  Future<void> startVirtualDisplayMonitor() async {
+    if (!GrassBagNativeBridge.instance.isAndroidNative) return;
+    _syncNativeThemePalette();
+    final res = await GrassBagNativeBridge.instance.startVirtualDisplay(showMonitor: true);
+    if (res['ok'] == true || res['active'] == true) {
+      state = state.copyWith(
+        virtualDisplayActive: true,
+        virtualDisplayId: (res['displayId'] as num?)?.toInt() ?? state.virtualDisplayId,
+      );
+      showToast('虚拟屏监看悬浮窗已开启（可拖动、缩放或点击接管）', tone: ToastTone.ok);
+    } else {
+      final err = res['error']?.toString().trim();
+      showToast(
+        (err != null && err.isNotEmpty) ? '启动虚拟屏失败：$err' : '当前设备暂不支持启动虚拟屏',
+        tone: ToastTone.warn,
+      );
+    }
+  }
+
+  Future<void> stopVirtualDisplayMonitor() async {
+    if (!GrassBagNativeBridge.instance.isAndroidNative) return;
+    await GrassBagNativeBridge.instance.stopVirtualDisplay();
+    state = state.copyWith(
+      virtualDisplayActive: false,
+      virtualDisplayId: -1,
+      virtualDisplayAppLabel: '',
+    );
+    showToast('已关闭后台虚拟屏与监看悬浮窗');
   }
 
   Future<void> setPhonePaused(bool paused) async {
@@ -27799,6 +28225,61 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   Future<void> openExternalUrl(String url) => _openExternalLink(url);
 
+  void selectAppUpdateMirror(String? routeUri) {
+    final clean = routeUri?.trim() ?? '';
+    if (clean.isEmpty) {
+      state = state.copyWith(clearAppUpdatePreferredMirrorUri: true);
+    } else {
+      state = state.copyWith(appUpdatePreferredMirrorUri: clean);
+    }
+  }
+
+  Future<List<AppUpdateMirrorProbeResult>> probeAppUpdateMirrors({bool force = false}) async {
+    if (kIsWeb) return const [];
+    final release = state.appUpdateInfo;
+    final downloadUrl = release?.apkDownloadUrl?.trim() ?? '';
+    if (downloadUrl.isEmpty) return const [];
+    final now = DateTime.now();
+    if (!force &&
+        _appUpdateMirrorProbedUrl == downloadUrl &&
+        _appUpdateMirrorProbedAt != null &&
+        now.difference(_appUpdateMirrorProbedAt!) < const Duration(seconds: 90) &&
+        state.appUpdateMirrorResults.isNotEmpty) {
+      return state.appUpdateMirrorResults;
+    }
+    if (state.appUpdateMirrorProbing && !force) {
+      return state.appUpdateMirrorResults;
+    }
+    _appUpdateMirrorProbeAbort?.call();
+    _appUpdateMirrorProbeAbort = null;
+    state = state.copyWith(appUpdateMirrorProbing: true);
+    final customMirror = state.nativeRuntimeStatus.customRuntimeMirrorUrl;
+    try {
+      final ranked = await _appUpdateService.benchmarkDownloadRoutes(
+        downloadUrl: downloadUrl,
+        customMirrorUrl: customMirror.isNotEmpty ? customMirror : null,
+        expectedSizeBytes: release?.apkSizeBytes,
+        isCancelled: () => !mounted,
+        onAbortReady: (abort) => _appUpdateMirrorProbeAbort = abort,
+      );
+      _appUpdateMirrorProbeAbort = null;
+      if (!mounted) return const [];
+      _appUpdateMirrorProbedUrl = downloadUrl;
+      _appUpdateMirrorProbedAt = DateTime.now();
+      state = state.copyWith(
+        appUpdateMirrorProbing: false,
+        appUpdateMirrorResults: ranked,
+      );
+      return ranked;
+    } catch (_) {
+      _appUpdateMirrorProbeAbort = null;
+      if (mounted) {
+        state = state.copyWith(appUpdateMirrorProbing: false);
+      }
+      return state.appUpdateMirrorResults;
+    }
+  }
+
   Future<void> downloadAndInstallAppUpdate({bool forceRedownload = false}) async {
     final release = state.appUpdateInfo;
     if (release == null) {
@@ -27820,7 +28301,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       await openAppReleasePage();
       return;
     }
-    final preferredBrowserUrl = candidates.first.toString();
+    final cachedFastest = state.appUpdateMirrorResults.where((r) => r.ok).firstOrNull;
+    final preferredBrowserUrl = (state.appUpdatePreferredMirrorUri?.isNotEmpty == true)
+        ? state.appUpdatePreferredMirrorUri!
+        : (cachedFastest != null ? cachedFastest.uri.toString() : candidates.first.toString());
     final safeKey = release.versionKey.replaceAll(RegExp(r'[^0-9A-Za-z._-]+'), '_');
 
     // Web or non-Android hosts open the China-mirror accelerated APK download in browser.
@@ -27959,12 +28443,35 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
     final destPath = '$updatesDir/grassbag-$safeKey.apk';
     _lastDownloadProgressEmit = null;
+    _appUpdateSpeedSampleBytes = 0;
+    _appUpdateSpeedSampleAt = null;
+    _appUpdateSmoothedBps = 0.0;
+    _appUpdateMirrorProbeAbort?.call();
+    _appUpdateMirrorProbeAbort = null;
+
+    final hasFreshProbe = _appUpdateMirrorProbedUrl == downloadUrl &&
+        _appUpdateMirrorProbedAt != null &&
+        DateTime.now().difference(_appUpdateMirrorProbedAt!) < const Duration(seconds: 90) &&
+        state.appUpdateMirrorResults.isNotEmpty;
+    final preRanked = hasFreshProbe ? state.appUpdateMirrorResults : null;
+    final initialSourceLabel = state.appUpdatePreferredMirrorUri?.isNotEmpty == true
+        ? formatAppUpdateSourceLabel(
+            Uri.tryParse(state.appUpdatePreferredMirrorUri!) ?? candidates.first,
+          )
+        : (preRanked != null && preRanked.first.ok
+            ? '${preRanked.first.label}（测速 ${preRanked.first.formattedSpeed}）'
+            : '正在测速优选最快线路…');
+
     state = state.copyWith(
       appUpdateDownloading: true,
-      appUpdateDownloadProgress: 0.0,
+      appUpdateDownloadProgress: preRanked == null && state.appUpdatePreferredMirrorUri == null
+          ? -1.0
+          : 0.0,
       appUpdateDownloadBytes: 0,
       appUpdateTotalBytes: release.apkSizeBytes ?? 0,
-      appUpdateDownloadSource: '国内镜像 1',
+      appUpdateDownloadSpeedBytesPerSec: 0,
+      appUpdateDownloadSource: initialSourceLabel,
+      appUpdateMirrorProbing: preRanked == null && state.appUpdatePreferredMirrorUri == null,
       clearAppUpdateError: true,
     );
 
@@ -27975,10 +28482,29 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         expectedSizeBytes: release.apkSizeBytes,
         expectedSha256: expectedSha256,
         customMirrorUrl: customMirror.isNotEmpty ? customMirror : null,
+        preRankedResults: preRanked,
+        preferredRouteUri: state.appUpdatePreferredMirrorUri,
+        onBenchmarkComplete: (ranked) {
+          if (!mounted) return;
+          _appUpdateMirrorProbedUrl = downloadUrl;
+          _appUpdateMirrorProbedAt = DateTime.now();
+          state = state.copyWith(
+            appUpdateMirrorProbing: false,
+            appUpdateMirrorResults: ranked,
+          );
+        },
         onSourceChanged: (sourceLabel) {
           if (!mounted) return;
-          if (state.appUpdateDownloadSource != sourceLabel) {
-            state = state.copyWith(appUpdateDownloadSource: sourceLabel);
+          _appUpdateSpeedSampleBytes = 0;
+          _appUpdateSpeedSampleAt = null;
+          _appUpdateSmoothedBps = 0.0;
+          if (state.appUpdateDownloadSource != sourceLabel ||
+              state.appUpdateDownloadSpeedBytesPerSec != 0) {
+            state = state.copyWith(
+              appUpdateDownloadSource: sourceLabel,
+              appUpdateDownloadSpeedBytesPerSec: 0,
+              appUpdateMirrorProbing: sourceLabel.startsWith('正在测速'),
+            );
           }
         },
         onAbortReady: (abort) => _appUpdateDownloadAbort = abort,
@@ -27993,6 +28519,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             return;
           }
           _lastDownloadProgressEmit = now;
+
+          if (_appUpdateSpeedSampleAt == null || received < _appUpdateSpeedSampleBytes) {
+            _appUpdateSpeedSampleAt = now;
+            _appUpdateSpeedSampleBytes = received;
+            _appUpdateSmoothedBps = 0.0;
+          } else {
+            final elapsedMs = now.difference(_appUpdateSpeedSampleAt!).inMilliseconds;
+            if (elapsedMs >= 350) {
+              final deltaBytes = received - _appUpdateSpeedSampleBytes;
+              final instantBps = deltaBytes * 1000.0 / elapsedMs;
+              _appUpdateSmoothedBps = _appUpdateSmoothedBps <= 0
+                  ? instantBps
+                  : (_appUpdateSmoothedBps * 0.65 + instantBps * 0.35);
+              _appUpdateSpeedSampleAt = now;
+              _appUpdateSpeedSampleBytes = received;
+            }
+          }
+
           final effectiveTotal = total > 0 ? total : (release.apkSizeBytes ?? -1);
           final progress = effectiveTotal > 0
               ? (received / effectiveTotal).clamp(0.0, 1.0)
@@ -28001,6 +28545,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             appUpdateDownloadProgress: progress,
             appUpdateDownloadBytes: received,
             appUpdateTotalBytes: effectiveTotal > 0 ? effectiveTotal : 0,
+            appUpdateDownloadSpeedBytesPerSec: _appUpdateSmoothedBps.round(),
+            appUpdateMirrorProbing: false,
           );
         },
       );
@@ -28011,7 +28557,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       state = state.copyWith(
         appUpdateDownloading: false,
         appUpdateDownloadProgress: 1.0,
+        appUpdateDownloadSpeedBytesPerSec: 0,
         appUpdateDownloadSource: '',
+        appUpdateMirrorProbing: false,
         appUpdateLocalApkPath: stillMatchesLatest ? savedPath : null,
         clearAppUpdateLocalApkPath: !stillMatchesLatest,
       );
@@ -28047,7 +28595,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!mounted) return;
       state = state.copyWith(
         appUpdateDownloading: false,
+        appUpdateDownloadSpeedBytesPerSec: 0,
         appUpdateDownloadSource: '',
+        appUpdateMirrorProbing: false,
         clearAppUpdateDownloadProgress: true,
       );
       showToast('已取消安装包下载', tone: ToastTone.info);
@@ -28056,7 +28606,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (!mounted) return;
       state = state.copyWith(
         appUpdateDownloading: false,
+        appUpdateDownloadSpeedBytesPerSec: 0,
         appUpdateDownloadSource: '',
+        appUpdateMirrorProbing: false,
         clearAppUpdateDownloadProgress: true,
         appUpdateError: 'APK 下载失败：$e',
       );
@@ -28066,6 +28618,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   @override
   void dispose() {
+    GbMiniAppSkillRegistry.instance.removeListener(_onMiniAppSkillsChanged);
+    _miniAppCatalogSyncTimer?.cancel();
+    _appUpdateMirrorProbeAbort?.call();
+    _appUpdateMirrorProbeAbort = null;
     _toastTimer?.cancel();
     _streamCoalesceTimer?.cancel();
     _streamWatchdogTimer?.cancel();

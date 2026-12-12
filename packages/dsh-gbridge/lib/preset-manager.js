@@ -312,6 +312,105 @@ const BUNDLED_STATE_SCHEMA = 1;
 
 let bundledPresetsSeeded = false;
 let bundledPresetsSeedPromise = null;
+let bundledSkillsSeeded = false;
+let bundledSkillsSeedPromise = null;
+
+function getDshSkillsRoot(ctx) {
+  const fromCtx = ctx?.config?.dshHome || ctx?.dshHome;
+  if (fromCtx && typeof fromCtx === 'string') return join(fromCtx, 'skills');
+  const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+  return join(dshHome, 'skills');
+}
+
+export function getBundledSkillsDir() {
+  const override = String(process.env.GB_BUNDLED_SKILLS_DIR || '').trim();
+  if (override) return override;
+  try {
+    return fileURLToPath(new URL('../skills/', import.meta.url));
+  } catch (err) {
+    ignoreCleanupError(err);
+    return '';
+  }
+}
+
+async function seedBundledSkills({ ctx, logger = null }) {
+  const summary = { seeded: [], upgraded: [], kept: [], errors: [] };
+  const bundledRoot = getBundledSkillsDir();
+  if (!bundledRoot || !existsSync(bundledRoot)) return summary;
+  const targetRoot = getDshSkillsRoot(ctx);
+  let entries = [];
+  try {
+    entries = await readdir(bundledRoot, { withFileTypes: true });
+  } catch (err) {
+    logSuppressed(logger, 'preset-manager', err, { detail: 'failed to read bundled skills dir' });
+    return summary;
+  }
+
+  for (const dirent of entries) {
+    if (!dirent.isDirectory()) continue;
+    const skillName = dirent.name;
+    const srcSkillFile = join(bundledRoot, skillName, 'SKILL.md');
+    if (!existsSync(srcSkillFile)) continue;
+    try {
+      const content = await readFile(srcSkillFile, 'utf8');
+      const contentHash = sha256OfText(content);
+      const dstDir = join(targetRoot, skillName);
+      const dstFile = join(dstDir, 'SKILL.md');
+      const metaFile = join(dstDir, '.grassbag-skill-seed.json');
+
+      if (existsSync(dstFile)) {
+        const existing = await readFile(dstFile, 'utf8');
+        const existingHash = sha256OfText(existing);
+        if (existingHash === contentHash) {
+          summary.kept.push(skillName);
+          continue;
+        }
+        let seededHash = '';
+        if (existsSync(metaFile)) {
+          try {
+            seededHash = String(JSON.parse(await readFile(metaFile, 'utf8'))?.hash || '');
+          } catch (_) {}
+        }
+        if (seededHash && seededHash === existingHash) {
+          await writeFile(dstFile, content, 'utf8');
+          await writeFile(metaFile, JSON.stringify({ hash: contentHash, updatedAt: new Date().toISOString() }, null, 2), 'utf8');
+          summary.upgraded.push(skillName);
+        } else {
+          summary.kept.push(skillName);
+        }
+      } else {
+        await mkdir(dstDir, { recursive: true });
+        await writeFile(dstFile, content, 'utf8');
+        await writeFile(metaFile, JSON.stringify({ hash: contentHash, seededAt: new Date().toISOString() }, null, 2), 'utf8');
+        summary.seeded.push(skillName);
+      }
+    } catch (err) {
+      summary.errors.push({ id: skillName, error: String(err?.message || err) });
+      logSuppressed(logger, 'preset-manager', err, { level: 'warn', detail: `bundled skill seeding failed (${skillName})` });
+    }
+  }
+  return summary;
+}
+
+export async function ensureBundledSkillsSeeded({ ctx, logger = null, force = false } = {}) {
+  const empty = { seeded: [], upgraded: [], kept: [], errors: [] };
+  const targetRoot = getDshSkillsRoot(ctx);
+  if (!force && bundledSkillsSeeded === targetRoot) return empty;
+  if (bundledSkillsSeedPromise) return bundledSkillsSeedPromise;
+  bundledSkillsSeedPromise = seedBundledSkills({ ctx, logger: logger ?? ctx?.logger ?? null })
+    .then((summary) => {
+      if (summary.errors.length === 0) bundledSkillsSeeded = targetRoot;
+      return summary;
+    })
+    .catch((err) => {
+      logSuppressed(logger ?? ctx?.logger, 'preset-manager', err, { level: 'warn', detail: 'bundled skills seeding failed' });
+      return empty;
+    })
+    .finally(() => {
+      bundledSkillsSeedPromise = null;
+    });
+  return bundledSkillsSeedPromise;
+}
 
 function sha256OfText(text) {
   return createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex');
@@ -668,6 +767,9 @@ async function seedBundledPresets({ ctx, gateway = null, hub = null, peer = null
  */
 export async function ensureBundledPresetsSeeded({ ctx, gateway = null, hub = null, peer = null, logger = null } = {}) {
   const empty = { seeded: [], upgraded: [], adopted: [], kept: [], skipped: [], errors: [], incomplete: false };
+  // Also ensure built-in GrassBag Skills (e.g. grassbag-miniapp-builder) are seeded into `<dshHome>/skills/`
+  // so every Agent Preset (standard, 小码酱, custom presets) can invoke them natively.
+  await ensureBundledSkillsSeeded({ ctx, logger: logger ?? ctx?.logger ?? null }).catch(() => {});
   if (bundledPresetsSeeded) return empty;
   if (!ctx) return empty;
   if (bundledPresetsSeedPromise) return bundledPresetsSeedPromise;

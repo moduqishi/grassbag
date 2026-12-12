@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CoreLocation
 import Darwin
 import Flutter
 import Foundation
@@ -430,7 +431,8 @@ final class GrassBagIosBridge: NSObject,
   UIImagePickerControllerDelegate,
   UINavigationControllerDelegate,
   AVSpeechSynthesizerDelegate,
-  UNUserNotificationCenterDelegate
+  UNUserNotificationCenterDelegate,
+  CLLocationManagerDelegate
 {
   static let shared = GrassBagIosBridge()
 
@@ -440,8 +442,15 @@ final class GrassBagIosBridge: NSObject,
 
   private var pendingPairingLink: String?
   private var pendingNotificationPayload: [String: String]?
+  private var pendingScriptingImports: [[String: Any]] = []
   private var pendingPickerResult: FlutterResult?
   private weak var activeMenuAnchor: IosAnchorMenuButton?
+
+  // Native Audio Player & CoreLocation
+  private var mediaPlayer: AVPlayer?
+  private var locationManager: CLLocationManager?
+  private var pendingLocationResults: [FlutterResult] = []
+  private var locationTimeoutWork: DispatchWorkItem?
 
   // PDFKit cache
   private var pdfDocs: [String: PDFDocument] = [:]
@@ -498,10 +507,51 @@ final class GrassBagIosBridge: NSObject,
   func handleIncomingURL(_ url: URL) {
     let raw = url.absoluteString
     guard !raw.isEmpty else { return }
+    let scheme = url.scheme?.lowercased() ?? ""
+    if scheme == "scripting" ||
+        (url.host?.lowercased().contains("scripting.fun") == true && url.path.contains("import_scripts")) {
+      enqueueScriptingImport(["kind": "url", "uri": raw])
+      return
+    }
+    if url.isFileURL {
+      let ext = url.pathExtension.lowercased()
+      if ["scripting", "zip", "tsx", "ts", "jsx", "js"].contains(ext) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+          let accessed = url.startAccessingSecurityScopedResource()
+          defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+          }
+          guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 24 * 1024 * 1024 else {
+            return
+          }
+          let payload: [String: Any] = [
+            "kind": "file",
+            "name": url.lastPathComponent,
+            "uri": raw,
+            "bytes": FlutterStandardTypedData(bytes: data),
+          ]
+          DispatchQueue.main.async {
+            self?.enqueueScriptingImport(payload)
+          }
+        }
+        return
+      }
+    }
     if eventSink != nil {
       emitEvent("pairing.deeplink", data: ["uri": raw])
     } else {
       pendingPairingLink = raw
+    }
+  }
+
+  private func enqueueScriptingImport(_ payload: [String: Any]) {
+    if eventSink != nil {
+      emitEvent("scripting.incoming", data: payload)
+    } else {
+      if pendingScriptingImports.count >= 8 {
+        pendingScriptingImports.removeFirst()
+      }
+      pendingScriptingImports.append(payload)
     }
   }
 
@@ -699,6 +749,28 @@ final class GrassBagIosBridge: NSObject,
     case "tts.stop":
       ttsSynth.stopSpeaking(at: .immediate)
       result(true)
+    case "audio.play":
+      playAudioIos(args: args, result: result)
+    case "audio.pause":
+      mediaPlayer?.pause()
+      result(true)
+    case "audio.resume":
+      mediaPlayer?.play()
+      result(mediaPlayer != nil)
+    case "audio.stop":
+      mediaPlayer?.pause()
+      mediaPlayer = nil
+      result(true)
+    case "audio.setVolume":
+      let vol = Float((args["volume"] as? NSNumber)?.doubleValue ?? 1.0)
+      mediaPlayer?.volume = max(0.0, min(1.0, vol))
+      result(true)
+    case "device.getLocation":
+      requestCurrentLocationIos(result: result)
+    case "scripting.takePending":
+      let items = pendingScriptingImports
+      pendingScriptingImports.removeAll()
+      result(items)
 
     // 9. Notifications, Deep Links, Power/Thermal & Permissions
     case "service.notify":
@@ -1916,8 +1988,143 @@ final class GrassBagIosBridge: NSObject,
           result(["granted": granted, "permanentlyDenied": !granted])
         }
       }
+    case "location":
+      let mgr = ensureLocationManager()
+      let st = mgr.authorizationStatus
+      if st == .authorizedWhenInUse || st == .authorizedAlways {
+        result(["granted": true, "permanentlyDenied": false])
+      } else if st == .denied || st == .restricted {
+        result(["granted": false, "permanentlyDenied": true])
+      } else {
+        mgr.requestWhenInUseAuthorization()
+        result(["granted": false, "permanentlyDenied": false])
+      }
     default:
       result(["granted": true, "permanentlyDenied": false])
     }
+  }
+
+  // MARK: - Native Audio Player & CoreLocation (iOS / iPadOS)
+
+  private func playAudioIos(args: [String: Any], result: @escaping FlutterResult) {
+    let raw = ((args["source"] as? String) ?? (args["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty else {
+      result(["ok": false, "error": "音频路径或 URL 为空"])
+      return
+    }
+    let resolvedUrl: URL?
+    if raw.hasPrefix("http://") || raw.hasPrefix("https://") || raw.hasPrefix("file://") {
+      resolvedUrl = URL(string: raw)
+    } else {
+      resolvedUrl = URL(fileURLWithPath: raw)
+    }
+    guard let url = resolvedUrl else {
+      result(["ok": false, "error": "无效的音频地址"])
+      return
+    }
+    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+    try? AVAudioSession.sharedInstance().setActive(true)
+    mediaPlayer?.pause()
+    let player = AVPlayer(url: url)
+    if let vol = (args["volume"] as? NSNumber)?.floatValue {
+      player.volume = max(0.0, min(1.0, vol))
+    }
+    player.play()
+    mediaPlayer = player
+    result(["ok": true, "source": url.absoluteString])
+  }
+
+  private func ensureLocationManager() -> CLLocationManager {
+    if let existing = locationManager { return existing }
+    let mgr = CLLocationManager()
+    mgr.delegate = self
+    mgr.desiredAccuracy = kCLLocationAccuracyHundredMeters
+    locationManager = mgr
+    return mgr
+  }
+
+  private func resolvePendingLocations(_ payload: [String: Any]) {
+    locationTimeoutWork?.cancel()
+    locationTimeoutWork = nil
+    let waiters = pendingLocationResults
+    pendingLocationResults.removeAll()
+    for cb in waiters {
+      cb(payload)
+    }
+  }
+
+  private func requestCurrentLocationIos(result: @escaping FlutterResult) {
+    let mgr = ensureLocationManager()
+    let st = mgr.authorizationStatus
+    if st == .denied || st == .restricted {
+      result([
+        "available": false,
+        "permissionDenied": true,
+        "latitude": 0.0,
+        "longitude": 0.0,
+        "accuracy": 0.0,
+        "message": "iOS 定位权限未开启，请在系统设置中允许 GrassBag 使用位置信息",
+      ])
+      return
+    }
+    pendingLocationResults.append(result)
+    if locationTimeoutWork == nil {
+      let work = DispatchWorkItem { [weak self] in
+        self?.resolvePendingLocations([
+          "available": false,
+          "latitude": 0.0,
+          "longitude": 0.0,
+          "accuracy": 0.0,
+          "message": "定位请求超时，请检查定位服务与网络连接",
+        ])
+      }
+      locationTimeoutWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: work)
+    }
+    if st == .notDetermined {
+      mgr.requestWhenInUseAuthorization()
+    } else {
+      mgr.requestLocation()
+    }
+  }
+
+  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    guard !pendingLocationResults.isEmpty else { return }
+    let st = manager.authorizationStatus
+    if st == .authorizedWhenInUse || st == .authorizedAlways {
+      manager.requestLocation()
+    } else if st == .denied || st == .restricted {
+      resolvePendingLocations([
+        "available": false,
+        "permissionDenied": true,
+        "latitude": 0.0,
+        "longitude": 0.0,
+        "accuracy": 0.0,
+        "message": "用户拒绝了 iOS 定位权限",
+      ])
+    }
+  }
+
+  func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    guard let loc = locations.last else { return }
+    resolvePendingLocations([
+      "available": true,
+      "latitude": loc.coordinate.latitude,
+      "longitude": loc.coordinate.longitude,
+      "altitude": loc.altitude,
+      "accuracy": loc.horizontalAccuracy,
+      "speed": max(0.0, loc.speed),
+      "timestamp": Int64(loc.timestamp.timeIntervalSince1970 * 1000.0),
+    ])
+  }
+
+  func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    resolvePendingLocations([
+      "available": false,
+      "latitude": 0.0,
+      "longitude": 0.0,
+      "accuracy": 0.0,
+      "message": error.localizedDescription,
+    ])
   }
 }

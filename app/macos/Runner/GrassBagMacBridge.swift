@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CoreGraphics
+import CoreLocation
 import CryptoKit
 import Darwin
 import FlutterMacOS
@@ -507,7 +508,7 @@ private final class MacLocalPtySession {
 
 // MARK: - Main macOS Native Bridge Plugin
 
-final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesizerDelegate, UNUserNotificationCenterDelegate {
+final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesizerDelegate, UNUserNotificationCenterDelegate, CLLocationManagerDelegate {
   static let shared = GrassBagMacBridge()
 
   private weak var mainWindow: NSWindow?
@@ -518,6 +519,13 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
 
   private var pendingPairingLink: String?
   private var pendingNotificationPayload: [String: String]?
+  private var pendingScriptingImports: [[String: Any]] = []
+
+  // Native Audio Player & CoreLocation
+  private var mediaPlayer: AVPlayer?
+  private var locationManager: CLLocationManager?
+  private var pendingLocationResults: [FlutterResult] = []
+  private var locationTimeoutWork: DispatchWorkItem?
 
   // PDFKit cache
   private var pdfDocs: [String: PDFDocument] = [:]
@@ -610,10 +618,51 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
   func handleIncomingURL(_ url: URL) {
     let raw = url.absoluteString
     guard !raw.isEmpty else { return }
+    let scheme = url.scheme?.lowercased() ?? ""
+    if scheme == "scripting" ||
+        (url.host?.lowercased().contains("scripting.fun") == true && url.path.contains("import_scripts")) {
+      enqueueScriptingImport(["kind": "url", "uri": raw])
+      return
+    }
+    if url.isFileURL {
+      let ext = url.pathExtension.lowercased()
+      if ["scripting", "zip", "tsx", "ts", "jsx", "js"].contains(ext) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+          let accessed = url.startAccessingSecurityScopedResource()
+          defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+          }
+          guard let data = try? Data(contentsOf: url), !data.isEmpty, data.count <= 24 * 1024 * 1024 else {
+            return
+          }
+          let payload: [String: Any] = [
+            "kind": "file",
+            "name": url.lastPathComponent,
+            "uri": raw,
+            "bytes": FlutterStandardTypedData(bytes: data),
+          ]
+          DispatchQueue.main.async {
+            self?.enqueueScriptingImport(payload)
+          }
+        }
+        return
+      }
+    }
     if eventSink != nil {
       emitEvent("pairing.deeplink", data: ["uri": raw])
     } else {
       pendingPairingLink = raw
+    }
+  }
+
+  private func enqueueScriptingImport(_ payload: [String: Any]) {
+    if eventSink != nil {
+      emitEvent("scripting.incoming", data: payload)
+    } else {
+      if pendingScriptingImports.count >= 8 {
+        pendingScriptingImports.removeFirst()
+      }
+      pendingScriptingImports.append(payload)
     }
   }
 
@@ -907,6 +956,28 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     case "tts.stop":
       ttsSynth.stopSpeaking(at: .immediate)
       result(true)
+    case "audio.play":
+      playAudioMac(args: args, result: result)
+    case "audio.pause":
+      mediaPlayer?.pause()
+      result(true)
+    case "audio.resume":
+      mediaPlayer?.play()
+      result(mediaPlayer != nil)
+    case "audio.stop":
+      mediaPlayer?.pause()
+      mediaPlayer = nil
+      result(true)
+    case "audio.setVolume":
+      let vol = Float((args["volume"] as? NSNumber)?.doubleValue ?? 1.0)
+      mediaPlayer?.volume = max(0.0, min(1.0, vol))
+      result(true)
+    case "device.getLocation":
+      requestCurrentLocationMac(result: result)
+    case "scripting.takePending":
+      let items = pendingScriptingImports
+      pendingScriptingImports.removeAll()
+      result(items)
 
     // 10. Notifications, Deep Links, Power/Thermal & Permissions
     case "service.notify":
@@ -2182,6 +2253,11 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
       let localCookie = self.vaultGet(key: "host_cookie_local")
       let livePorts = self.discoverLocalListeningDshPorts()
       let hostInfo = self.collectMacHostInfo(dshProcessRunningOverride: livePorts.dshProcessRunning ? true : nil)
+      let anyHealthyCore = (catalog["anyHealthy"] as? Bool) == true
+
+      // When user explicitly pinned managed Desktop/CLI mode, skip external port/Bonjour scanning
+      // so GrassBag boots the requested managed core immediately without artificial discovery delay.
+      let skipExternalProbe = (configuredMode == "desktop" || configuredMode == "cli") && anyHealthyCore
 
       var candidatePorts: [Int] = []
       func appendPort(_ p: Int) {
@@ -2189,12 +2265,23 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
           candidatePorts.append(p)
         }
       }
-      if let rtPort = (runtimeInfo?["port"] as? NSNumber)?.intValue {
-        appendPort(rtPort)
-      }
-      for p in livePorts.lanPorts { appendPort(p) }
-      for p in [3081, 3080, 3082, 3083, 3084, 3085, 3086, 3087, 3088, 3089] {
-        appendPort(p)
+      if !skipExternalProbe {
+        if let rtPort = (runtimeInfo?["port"] as? NSNumber)?.intValue {
+          appendPort(rtPort)
+        }
+        for p in livePorts.lanPorts { appendPort(p) }
+        // In `auto` mode with a healthy managed core ready to boot, only probe active listening ports
+        // plus standard 3081/3080 so we fall through to zero-config managed boot in <100ms instead of
+        // waiting on 10 closed ports + Bonjour timeout.
+        if configuredMode == "external" || !anyHealthyCore {
+          for p in [3081, 3080, 3082, 3083, 3084, 3085, 3086, 3087, 3088, 3089] {
+            appendPort(p)
+          }
+        } else {
+          for p in [3081, 3080] {
+            appendPort(p)
+          }
+        }
       }
 
       var bestHit: [String: Any]?
@@ -2220,9 +2307,9 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
         }
       }
 
-      // If no immediately-authorized endpoint was found yet, also check Bonjour `_grassbag._tcp.`
-      // AND any internal loopback ports owned by DSH Desktop.
-      if bestRank < 100 {
+      // Only spend 550ms on Bonjour `_grassbag._tcp.` when explicitly connecting to external instances
+      // or when no local managed core is available to auto-boot.
+      if !skipExternalProbe && bestRank < 100 && (configuredMode == "external" || !anyHealthyCore) {
         let localIps = Set(self.getLocalIPv4Addresses() + ["127.0.0.1"])
         for svc in self.discoverBonjourServicesSync(timeoutSec: 0.55) {
           if localIps.contains(svc.host) || svc.host.hasSuffix(".local") {
@@ -3621,9 +3708,142 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
           result(["granted": granted, "permanentlyDenied": !granted])
         }
       }
+    case "location":
+      let mgr = ensureLocationManager()
+      let st = mgr.authorizationStatus
+      if st == .authorizedAlways || st == .authorized {
+        result(["granted": true, "permanentlyDenied": false])
+      } else if st == .denied || st == .restricted {
+        result(["granted": false, "permanentlyDenied": true])
+      } else {
+        mgr.requestWhenInUseAuthorization()
+        result(["granted": false, "permanentlyDenied": false])
+      }
     default:
       result(["granted": true, "permanentlyDenied": false])
     }
+  }
+
+  // MARK: - Native Audio Player & CoreLocation (macOS)
+
+  private func playAudioMac(args: [String: Any], result: @escaping FlutterResult) {
+    let raw = ((args["source"] as? String) ?? (args["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty else {
+      result(["ok": false, "error": "音频路径或 URL 为空"])
+      return
+    }
+    let resolvedUrl: URL?
+    if raw.hasPrefix("http://") || raw.hasPrefix("https://") || raw.hasPrefix("file://") {
+      resolvedUrl = URL(string: raw)
+    } else {
+      resolvedUrl = URL(fileURLWithPath: raw)
+    }
+    guard let url = resolvedUrl else {
+      result(["ok": false, "error": "无效的音频地址"])
+      return
+    }
+    mediaPlayer?.pause()
+    let player = AVPlayer(url: url)
+    if let vol = (args["volume"] as? NSNumber)?.floatValue {
+      player.volume = max(0.0, min(1.0, vol))
+    }
+    player.play()
+    mediaPlayer = player
+    result(["ok": true, "source": url.absoluteString])
+  }
+
+  private func ensureLocationManager() -> CLLocationManager {
+    if let existing = locationManager { return existing }
+    let mgr = CLLocationManager()
+    mgr.delegate = self
+    mgr.desiredAccuracy = kCLLocationAccuracyHundredMeters
+    locationManager = mgr
+    return mgr
+  }
+
+  private func resolvePendingLocations(_ payload: [String: Any]) {
+    locationTimeoutWork?.cancel()
+    locationTimeoutWork = nil
+    let waiters = pendingLocationResults
+    pendingLocationResults.removeAll()
+    for cb in waiters {
+      cb(payload)
+    }
+  }
+
+  private func requestCurrentLocationMac(result: @escaping FlutterResult) {
+    let mgr = ensureLocationManager()
+    let st = mgr.authorizationStatus
+    if st == .denied || st == .restricted {
+      result([
+        "available": false,
+        "permissionDenied": true,
+        "latitude": 0.0,
+        "longitude": 0.0,
+        "accuracy": 0.0,
+        "message": "macOS 系统定位权限未开启，请在系统设置 → 隐私与安全性 → 定位服务中允许 GrassBag",
+      ])
+      return
+    }
+    pendingLocationResults.append(result)
+    if locationTimeoutWork == nil {
+      let work = DispatchWorkItem { [weak self] in
+        self?.resolvePendingLocations([
+          "available": false,
+          "latitude": 0.0,
+          "longitude": 0.0,
+          "accuracy": 0.0,
+          "message": "定位请求超时，请检查 macOS 定位服务与网络连接",
+        ])
+      }
+      locationTimeoutWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: work)
+    }
+    if st == .notDetermined {
+      mgr.requestWhenInUseAuthorization()
+    } else {
+      mgr.requestLocation()
+    }
+  }
+
+  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    guard !pendingLocationResults.isEmpty else { return }
+    let st = manager.authorizationStatus
+    if st == .authorizedAlways || st == .authorized {
+      manager.requestLocation()
+    } else if st == .denied || st == .restricted {
+      resolvePendingLocations([
+        "available": false,
+        "permissionDenied": true,
+        "latitude": 0.0,
+        "longitude": 0.0,
+        "accuracy": 0.0,
+        "message": "用户拒绝了 macOS 定位权限",
+      ])
+    }
+  }
+
+  func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    guard let loc = locations.last else { return }
+    resolvePendingLocations([
+      "available": true,
+      "latitude": loc.coordinate.latitude,
+      "longitude": loc.coordinate.longitude,
+      "altitude": loc.altitude,
+      "accuracy": loc.horizontalAccuracy,
+      "speed": max(0.0, loc.speed),
+      "timestamp": Int64(loc.timestamp.timeIntervalSince1970 * 1000.0),
+    ])
+  }
+
+  func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    resolvePendingLocations([
+      "available": false,
+      "latitude": 0.0,
+      "longitude": 0.0,
+      "accuracy": 0.0,
+      "message": error.localizedDescription,
+    ])
   }
 
   private func openSystemPrivacySettings(target: String) {
@@ -3632,6 +3852,7 @@ final class GrassBagMacBridge: NSObject, FlutterStreamHandler, AVSpeechSynthesiz
     case "microphone": pane = "Privacy_Microphone"
     case "camera": pane = "Privacy_Camera"
     case "speech": pane = "Privacy_SpeechRecognition"
+    case "location": pane = "Privacy_LocationServices"
     case "notifications":
       if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
         NSWorkspace.shared.open(url)

@@ -53,7 +53,19 @@ class GrassBagAccessibilityService : AccessibilityService() {
         val cy: Float,
         val editable: Boolean,
         val sensitive: Boolean,
-        val packageName: String
+        val packageName: String,
+        val bounds: Rect = Rect(),
+        val clickable: Boolean = false,
+        val scrollable: Boolean = false,
+        val viewId: String? = null,
+        val displayId: Int = Display.DEFAULT_DISPLAY,
+        val capturedAtMs: Long = System.currentTimeMillis()
+    )
+
+    private data class TreeSnapshot(
+        val packageName: String,
+        val lines: List<String>,
+        val capturedAtMs: Long
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -61,8 +73,14 @@ class GrassBagAccessibilityService : AccessibilityService() {
         Thread(r, "gb-a11y-shot").apply { isDaemon = true }
     }
     private val lastScreenNodes = ConcurrentHashMap<String, CachedScreenNode>()
+    private val lastTreeSnapshotByDisplay = ConcurrentHashMap<Int, TreeSnapshot>()
+    private val lastUiEventAtByDisplay = ConcurrentHashMap<Int, Long>()
+    private val lastWindowStateAtByDisplay = ConcurrentHashMap<Int, Long>()
+    private val lastForegroundPkgByDisplay = ConcurrentHashMap<Int, String>()
     private val appLabelCache = ConcurrentHashMap<String, String>()
     private var screenOffRegistered = false
+    @Volatile
+    private var lastMainScreenshotAtMs: Long = 0L
 
     private class ExposedByteArrayOutputStream(initialCapacity: Int) : ByteArrayOutputStream(initialCapacity) {
         fun rawBuffer(): ByteArray = buf
@@ -72,6 +90,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
                 PhoneOverlayController.getInstance(applicationContext).dismissAll()
+                VirtualDisplayController.stop(hideMonitor = true)
                 SafetyGate.endTurn(null)
             }
         }
@@ -104,14 +123,34 @@ class GrassBagAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         runCatching {
-            if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-            val pkg = event.packageName?.toString()
-            if (!pkg.isNullOrBlank() &&
-                pkg != "com.android.systemui" &&
-                !pkg.contains("inputmethod", ignoreCase = true) &&
-                (pkg != applicationContext.packageName || MainActivity.isMainActivityResumed)
+            val ev = event ?: return
+            val type = ev.eventType
+            if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
             ) {
-                lastForegroundPackage = pkg
+                return
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            val dispId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { ev.displayId }.getOrDefault(Display.DEFAULT_DISPLAY)
+            } else {
+                Display.DEFAULT_DISPLAY
+            }
+            val safeDispId = if (dispId >= 0) dispId else Display.DEFAULT_DISPLAY
+            lastUiEventAtByDisplay[safeDispId] = now
+            if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                lastWindowStateAtByDisplay[safeDispId] = now
+                val pkg = ev.packageName?.toString()
+                if (!pkg.isNullOrBlank() &&
+                    pkg != "com.android.systemui" &&
+                    !pkg.contains("inputmethod", ignoreCase = true) &&
+                    (pkg != applicationContext.packageName || MainActivity.isMainActivityResumed)
+                ) {
+                    lastForegroundPkgByDisplay[safeDispId] = pkg
+                    if (safeDispId == Display.DEFAULT_DISPLAY) {
+                        lastForegroundPackage = pkg
+                    }
+                }
             }
         }
     }
@@ -123,6 +162,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         PhoneOverlayController.getInstance(applicationContext).onConfigurationChanged()
+        VirtualDisplayMonitorOverlay.peekInstance()?.refreshTheme()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -143,6 +183,10 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }
         PhoneOverlayController.getInstance(applicationContext).detachService(this)
         lastScreenNodes.clear()
+        lastTreeSnapshotByDisplay.clear()
+        lastUiEventAtByDisplay.clear()
+        lastWindowStateAtByDisplay.clear()
+        lastForegroundPkgByDisplay.clear()
         if (activeInstance === this) {
             activeInstance = null
             lastForegroundPackage = null
@@ -153,13 +197,72 @@ class GrassBagAccessibilityService : AccessibilityService() {
 
     fun getCachedNode(nodeId: String): CachedScreenNode? = lastScreenNodes[nodeId]
 
-    fun currentForegroundPackage(): String? {
+    fun clearDiffBaseline(displayId: Int? = null) {
+        if (displayId == null) {
+            lastTreeSnapshotByDisplay.clear()
+        } else {
+            lastTreeSnapshotByDisplay.remove(displayId)
+        }
+    }
+
+    /**
+     * Codex-style event-driven UI ActionSettler: waits until accessibility window/content events
+     * on [displayId] go quiet for [quietMs] (and optionally until [expectedPackage] appears),
+     * bounded tightly by [minWaitMs]..[maxWaitMs] so fast transitions settle in ~120-260ms instead
+     * of wasting an entire LLM round-trip on blind `phone_wait`.
+     */
+    fun awaitUiSettled(
+        displayId: Int = Display.DEFAULT_DISPLAY,
+        expectedPackage: String? = null,
+        minWaitMs: Long = 90L,
+        quietMs: Long = 120L,
+        maxWaitMs: Long = 600L
+    ): Long {
+        val start = android.os.SystemClock.elapsedRealtime()
+        val deadline = start + maxWaitMs.coerceIn(minWaitMs, 3_000L)
+        if (minWaitMs > 0L) {
+            runCatching { Thread.sleep(minWaitMs) }
+        }
+        while (true) {
+            if (SafetyGate.isEmergencyStopped()) break
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now >= deadline) break
+            val lastEv = lastUiEventAtByDisplay[displayId] ?: 0L
+            val quietFor = if (lastEv > 0L) (now - lastEv) else (now - start)
+            val pkgMatches = if (expectedPackage.isNullOrBlank()) {
+                true
+            } else {
+                val cur = lastForegroundPkgByDisplay[displayId] ?: currentForegroundPackage(displayId)
+                cur == expectedPackage
+            }
+            if (pkgMatches && quietFor >= quietMs) {
+                break
+            }
+            val sleepMs = minOf(30L, (deadline - now).coerceAtLeast(10L))
+            runCatching { Thread.sleep(sleepMs) }
+        }
+        return (android.os.SystemClock.elapsedRealtime() - start).coerceAtLeast(0L)
+    }
+
+    private fun windowsForDisplay(displayId: Int = Display.DEFAULT_DISPLAY): List<AccessibilityWindowInfo>? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val all = runCatching { windowsOnAllDisplays }.getOrNull()
+            if (all != null) {
+                val specific = all.get(displayId)
+                if (specific != null) return specific
+                if (displayId != Display.DEFAULT_DISPLAY) return emptyList()
+            }
+        }
+        return if (displayId == Display.DEFAULT_DISPLAY) runCatching { windows }.getOrNull() else emptyList()
+    }
+
+    fun currentForegroundPackage(displayId: Int = Display.DEFAULT_DISPLAY): String? {
         // Inspect AccessibilityWindows by type so ALL IMEs (WeType, Baidu, Samsung Honeyboard, Gboard)
         // and our own Accessibility overlays are excluded cleanly, while active interactive SystemUI
         // surfaces (Notification Shade, Quick Settings, Lock Screen, SystemUI dialogs) ARE returned
         // so SafetyGate.systemWriteBlockedPackages cannot be bypassed!
         val activeFromWindows = runCatching {
-            val allWindows = windows ?: return@runCatching null
+            val allWindows = windowsForDisplay(displayId) ?: return@runCatching null
             var bestActivePkg: String? = null
             var bestActiveLayer = Int.MIN_VALUE
             var bestAppPkg: String? = null
@@ -197,6 +300,11 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }.getOrNull()
         if (activeFromWindows != null) {
             return activeFromWindows
+        }
+
+        if (displayId != Display.DEFAULT_DISPLAY) {
+            return lastForegroundPkgByDisplay[displayId]
+                ?: VirtualDisplayController.currentAppPackage().takeIf { it.isNotBlank() }
         }
 
         val root = waitForActiveRoot(retries = 2)
@@ -289,10 +397,13 @@ class GrassBagAccessibilityService : AccessibilityService() {
      * Accessibility overlays (`TYPE_ACCESSIBILITY_OVERLAY`), and passive system bars so soft keyboards
      * and GrassBag's own HUD never shadow target app UI trees or focused input fields.
      */
-    private fun findActiveAppRoot(retries: Int = 2): AccessibilityNodeInfo? {
+    private fun findActiveAppRoot(
+        retries: Int = 2,
+        displayId: Int = Display.DEFAULT_DISPLAY
+    ): AccessibilityNodeInfo? {
         for (attempt in 0 until retries) {
             val fromWindows = runCatching {
-                val allWindows = windows ?: return@runCatching null
+                val allWindows = windowsForDisplay(displayId) ?: return@runCatching null
                 var bestActiveRoot: AccessibilityNodeInfo? = null
                 var bestActiveLayer = Int.MIN_VALUE
                 var bestAppRoot: AccessibilityNodeInfo? = null
@@ -349,20 +460,22 @@ class GrassBagAccessibilityService : AccessibilityService() {
             }.getOrNull()
             if (fromWindows != null) return fromWindows
 
-            val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
-            if (activeRoot != null) {
-                val winType = runCatching { activeRoot.window?.type }.getOrNull()
-                val pkg = activeRoot.packageName?.toString()
-                val isFiltered = winType == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
-                    winType == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
-                    (!pkg.isNullOrBlank() && pkg.contains("inputmethod", ignoreCase = true))
-                if (!isFiltered) {
-                    return activeRoot
+            if (displayId == Display.DEFAULT_DISPLAY) {
+                val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+                if (activeRoot != null) {
+                    val winType = runCatching { activeRoot.window?.type }.getOrNull()
+                    val pkg = activeRoot.packageName?.toString()
+                    val isFiltered = winType == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+                        winType == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                        (!pkg.isNullOrBlank() && pkg.contains("inputmethod", ignoreCase = true))
+                    if (!isFiltered) {
+                        return activeRoot
+                    }
+                    recycleCompat(activeRoot)
                 }
-                recycleCompat(activeRoot)
             }
             if (attempt + 1 < retries) {
-                runCatching { Thread.sleep(110L) }
+                runCatching { Thread.sleep(90L) }
             }
         }
         return null
@@ -418,9 +531,12 @@ class GrassBagAccessibilityService : AccessibilityService() {
      * Checks ONLY visible `TYPE_APPLICATION` windows (ignoring background OEM `TYPE_SYSTEM` daemons
      * and our own `TYPE_ACCESSIBILITY_OVERLAY` HUD/cards).
      */
-    fun findBlockedVisibleWindowPackage(ignoreSelf: Boolean = false): String? {
+    fun findBlockedVisibleWindowPackage(
+        ignoreSelf: Boolean = false,
+        displayId: Int = Display.DEFAULT_DISPLAY
+    ): String? {
         return runCatching {
-            val allWindows = windows ?: return@runCatching null
+            val allWindows = windowsForDisplay(displayId) ?: return@runCatching null
             for (win in allWindows) {
                 if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
                 val r = win.root ?: continue
@@ -435,6 +551,13 @@ class GrassBagAccessibilityService : AccessibilityService() {
             }
             null
         }.getOrNull()
+    }
+
+    private fun displaySizeFor(displayId: Int = Display.DEFAULT_DISPLAY): Pair<Int, Int> {
+        if (displayId != Display.DEFAULT_DISPLAY && displayId == VirtualDisplayController.activeDisplayId()) {
+            return VirtualDisplayController.displaySize()
+        }
+        return physicalScreenSize()
     }
 
     private fun physicalScreenSize(): Pair<Int, Int> {
@@ -456,17 +579,17 @@ class GrassBagAccessibilityService : AccessibilityService() {
         return fallback.widthPixels.coerceAtLeast(1) to fallback.heightPixels.coerceAtLeast(1)
     }
 
-    private fun clampPoint(x: Float, y: Float): Pair<Float, Float> {
-        val (w, h) = physicalScreenSize()
+    private fun clampPoint(x: Float, y: Float, displayId: Int = Display.DEFAULT_DISPLAY): Pair<Float, Float> {
+        val (w, h) = displaySizeFor(displayId)
         val maxW = (w - 1).coerceAtLeast(1).toFloat()
         val maxH = (h - 1).coerceAtLeast(1).toFloat()
         return x.coerceIn(0f, maxW) to y.coerceIn(0f, maxH)
     }
 
-    /** Inspects the visible leaf node at `(x, y)` to find its label & whether it is a password/OTP input. */
-    fun inspectPointTarget(x: Float, y: Float): Pair<String?, Boolean> {
-        val (cx, cy) = clampPoint(x, y)
-        val root = findActiveAppRoot(retries = 2) ?: return Pair(null, false)
+    /** Inspects the visible leaf node at `(x, y)` on [displayId] to find its label & whether it is a password/OTP input. */
+    fun inspectPointTarget(x: Float, y: Float, displayId: Int = Display.DEFAULT_DISPLAY): Pair<String?, Boolean> {
+        val (cx, cy) = clampPoint(x, y, displayId)
+        val root = findActiveAppRoot(retries = 2, displayId = displayId) ?: return Pair(null, false)
         try {
             val rect = Rect()
             var bestLabel: String? = null
@@ -519,20 +642,54 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun captureScreenTree(maxNodes: Int = 140): JSONObject {
-        val safeMax = maxNodes.coerceIn(10, 300)
-        val root = findActiveAppRoot(retries = 3)
+    private fun normalizeShortRole(rawClass: String?, clickable: Boolean, editable: Boolean, scrollable: Boolean): String {
+        val simple = rawClass?.substringAfterLast('.')?.lowercase() ?: ""
+        return when {
+            editable || simple.contains("edittext") || simple.contains("autocompletetext") -> "input"
+            simple.contains("checkbox") -> "chk"
+            simple.contains("switch") || simple.contains("toggle") -> "switch"
+            simple.contains("radiobutton") -> "radio"
+            simple.contains("seekbar") || simple.contains("slider") -> "slider"
+            simple.contains("tab") -> "tab"
+            simple.contains("webview") -> "web"
+            scrollable || simple.contains("recycler") || simple.contains("listview") || simple.contains("scrollview") -> "list"
+            simple.contains("imagebutton") || (clickable && simple.contains("image")) -> "imgbtn"
+            simple.contains("button") || clickable -> "btn"
+            simple.contains("imageview") || simple.contains("icon") -> "img"
+            simple.contains("textview") -> "txt"
+            else -> "view"
+        }
+    }
+
+    /**
+     * Captures the screen accessibility tree on [displayId] using Codex-inspired compact pruned
+     * indented lines + incremental diffing (70-85% fewer tokens than raw JSON) while retaining
+     * full backward compatibility when `format == "json"`.
+     */
+    fun captureScreenTree(
+        maxNodes: Int = 120,
+        displayId: Int = Display.DEFAULT_DISPLAY,
+        disableDiff: Boolean = false,
+        format: String = "compact"
+    ): JSONObject {
+        val safeMax = maxNodes.coerceIn(10, 260)
+        val root = findActiveAppRoot(retries = 3, displayId = displayId)
         try {
-            val pkg = root?.packageName?.toString() ?: currentForegroundPackage() ?: lastForegroundPackage ?: "unknown"
-            if (pkg == "dev.grassbag.grassbag") {
+            val pkg = root?.packageName?.toString()
+                ?: currentForegroundPackage(displayId)
+                ?: (if (displayId == Display.DEFAULT_DISPLAY) lastForegroundPackage else lastForegroundPkgByDisplay[displayId])
+                ?: "unknown"
+            if (displayId == Display.DEFAULT_DISPLAY && pkg == "dev.grassbag.grassbag") {
                 return JSONObject()
                     .put("ok", true)
                     .put("package", pkg)
+                    .put("display", "main")
+                    .put("displayId", displayId)
                     .put("inGrassBag", true)
                     .put("message", "当前前台为 GrassBag 本身（安全隔离）。请先调用 phone_open(appName/package) 打开目标应用，或 phone_apps 查看已安装应用，或 phone_key(action=home) 返回桌面。")
                     .put("elements", JSONArray())
             }
-            val blockedMultiWin = findBlockedVisibleWindowPackage(ignoreSelf = true)
+            val blockedMultiWin = findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
             if (blockedMultiWin != null) {
                 return JSONObject()
                     .put("ok", false)
@@ -548,24 +705,37 @@ class GrassBagAccessibilityService : AccessibilityService() {
                     .put("reason", "blocked_sensitive_package")
             }
 
-            lastScreenNodes.clear()
-            val (sw, sh) = physicalScreenSize()
-            val elements = JSONArray()
+            // Clear only cached nodes belonging to this displayId so main & virtual IDs stay coherent
+            lastScreenNodes.entries.removeIf { it.value.displayId == displayId }
+            val (sw, sh) = displaySizeFor(displayId)
+            val elements = if (format == "json") JSONArray() else null
+            val compactLines = ArrayList<String>(96)
+            val nowMs = System.currentTimeMillis()
+            val idPrefix = if (displayId == Display.DEFAULT_DISPLAY) "n" else "v"
+            var emittedCount = 0
+            var visited = 0
+
             if (root != null) {
                 val rect = Rect()
-                var count = 0
-                var visited = 0
-                fun walk(node: AccessibilityNodeInfo?, depth: Int, parentSensitive: Boolean) {
-                    if (node == null || count >= safeMax || depth > 48 || visited >= 1600) return
+                fun walk(
+                    node: AccessibilityNodeInfo?,
+                    depth: Int,
+                    indentLevel: Int,
+                    parentSensitive: Boolean,
+                    ancestorInteractiveText: String?
+                ) {
+                    if (node == null || emittedCount >= safeMax || depth > 48 || visited >= 1400) return
                     val visible = runCatching { node.isVisibleToUser }.getOrDefault(false)
                     if (depth > 0 && !visible) return
                     visited++
                     val editable = runCatching { node.isEditable }.getOrDefault(false)
                     val clickable = runCatching { node.isClickable }.getOrDefault(false)
-                    val text = runCatching { node.text?.toString() }.getOrNull()
-                    val desc = runCatching { node.contentDescription?.toString() }.getOrNull()
-                    val hint = runCatching { nodeHintCompat(node) }.getOrNull()
+                    val scrollable = runCatching { node.isScrollable }.getOrDefault(false)
+                    val text = runCatching { node.text?.toString() }.getOrNull()?.trim()
+                    val desc = runCatching { node.contentDescription?.toString() }.getOrNull()?.trim()
+                    val hint = runCatching { nodeHintCompat(node) }.getOrNull()?.trim()
                     val viewId = runCatching { node.viewIdResourceName }.getOrNull()
+                    val shortViewId = viewId?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
                     val sensitive = if (parentSensitive) {
                         true
                     } else {
@@ -573,17 +743,27 @@ class GrassBagAccessibilityService : AccessibilityService() {
                         if (isPwd) {
                             true
                         } else {
-                            val combinedHint = when {
-                                !desc.isNullOrBlank() && !hint.isNullOrBlank() -> "$desc $hint"
-                                !desc.isNullOrBlank() -> desc
-                                !hint.isNullOrBlank() -> hint
-                                else -> null
-                            }
+                            val combinedHint = listOfNotNull(desc, hint).joinToString(" ").ifBlank { null }
                             SafetyGate.isSensitiveNode(false, if (editable) text else null, combinedHint, viewId)
                         }
                     }
 
-                    if (visible && (clickable || editable || !text.isNullOrBlank() || !desc.isNullOrBlank())) {
+                    val interactive = clickable || editable || scrollable
+                    val primaryText = text?.takeIf { it.isNotEmpty() }
+                        ?: desc?.takeIf { it.isNotEmpty() }
+                        ?: hint?.takeIf { it.isNotEmpty() }
+
+                    // Codex pruning rule #1: drop non-interactive static child text already subsumed
+                    // by an interactive parent's label/contentDescription!
+                    val isRedundantChildText = !interactive && !sensitive &&
+                        !primaryText.isNullOrEmpty() &&
+                        !ancestorInteractiveText.isNullOrEmpty() &&
+                        ancestorInteractiveText.contains(primaryText)
+
+                    var nextIndent = indentLevel
+                    var nextAncestorText = ancestorInteractiveText
+
+                    if (visible && !isRedundantChildText && (interactive || !primaryText.isNullOrEmpty())) {
                         rect.setEmpty()
                         runCatching { node.getBoundsInScreen(rect) }
                         val onScreen = !rect.isEmpty &&
@@ -592,80 +772,194 @@ class GrassBagAccessibilityService : AccessibilityService() {
                             rect.left < sw &&
                             rect.top < sh
                         if (onScreen) {
-                            val scrollable = runCatching { node.isScrollable }.getOrDefault(false)
                             val checked = runCatching { node.isChecked }.getOrDefault(false)
+                            val selected = runCatching { node.isSelected }.getOrDefault(false)
                             val focused = runCatching { node.isFocused }.getOrDefault(false)
-                            val nodeId = "n$count"
-                            val item = JSONObject()
-                                .put("id", nodeId)
-                                .put("class", runCatching { node.className?.toString()?.substringAfterLast('.') }.getOrNull() ?: "View")
-                                .put("clickable", clickable)
-                                .put("editable", editable)
-                                .put("sensitive", sensitive)
-                            if (scrollable) item.put("scrollable", true)
-                            if (checked) item.put("checked", true)
-                            if (focused) item.put("focused", true)
-                            if (sensitive) {
-                                item.put("text", "[REDACTED_BY_SAFETY_GATE]")
+                            val enabled = runCatching { node.isEnabled }.getOrDefault(true)
+                            val rawClass = runCatching { node.className?.toString() }.getOrNull()
+                            val shortRole = normalizeShortRole(rawClass, clickable, editable, scrollable)
+                            val nodeId = "$idPrefix$emittedCount"
+                            val cx = (rect.left + rect.right) / 2f
+                            val cy = (rect.top + rect.bottom) / 2f
+
+                            val states = ArrayList<String>(4)
+                            if (focused) states.add("focused")
+                            if (editable) states.add("settable")
+                            if (selected) states.add("selected")
+                            if (checked) states.add("checked")
+                            if (scrollable && shortRole != "list") states.add("scroll")
+                            if (!enabled && interactive) states.add("disabled")
+
+                            val displayLabel = if (sensitive) {
+                                "[REDACTED_BY_SAFETY_GATE]"
                             } else {
-                                val cx = (rect.left + rect.right) / 2f
-                                val cy = (rect.top + rect.bottom) / 2f
-                                item.put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
-                                item.put("center", JSONArray().put(cx.toInt()).put(cy.toInt()))
-                                if (!text.isNullOrBlank()) item.put("text", text.take(160))
-                                if (!desc.isNullOrBlank()) item.put("desc", desc.take(160))
-                                val label = text?.trim()?.takeIf { it.isNotEmpty() }
-                                    ?: desc?.trim()?.takeIf { it.isNotEmpty() }
-                                    ?: hint?.trim()?.takeIf { it.isNotEmpty() }
-                                    ?: (viewId?.substringAfterLast('/') ?: "元素")
+                                buildString {
+                                    if (!text.isNullOrEmpty()) append(text.replace('\n', ' ').take(100))
+                                    if (!desc.isNullOrEmpty() && desc != text) {
+                                        if (isNotEmpty()) append(" | ")
+                                        append(desc.replace('\n', ' ').take(80))
+                                    }
+                                    if (isEmpty() && !hint.isNullOrEmpty()) {
+                                        append("hint:").append(hint.replace('\n', ' ').take(60))
+                                    }
+                                }
+                            }
+
+                            val line = buildString {
+                                repeat(indentLevel.coerceAtMost(4)) { append("  ") }
+                                append(nodeId).append(' ').append(shortRole)
+                                if (states.isNotEmpty()) {
+                                    append(" (").append(states.joinToString(",")).append(')')
+                                }
+                                if (displayLabel.isNotEmpty()) {
+                                    append(" \"").append(displayLabel.replace("\"", "'")).append('"')
+                                } else if (!shortViewId.isNullOrEmpty()) {
+                                    append(" #").append(shortViewId.take(36))
+                                }
+                                if (!sensitive && (clickable || editable || primaryText == null)) {
+                                    append(" [").append(cx.toInt()).append(',').append(cy.toInt()).append(']')
+                                }
+                            }
+                            compactLines.add(line)
+
+                            if (!sensitive) {
+                                val cachedLabel = primaryText ?: (shortViewId ?: "元素")
                                 lastScreenNodes[nodeId] = CachedScreenNode(
                                     id = nodeId,
-                                    label = label.take(40),
+                                    label = cachedLabel.take(40),
                                     cx = cx,
                                     cy = cy,
                                     editable = editable,
                                     sensitive = false,
-                                    packageName = pkg
+                                    packageName = pkg,
+                                    bounds = Rect(rect),
+                                    clickable = clickable,
+                                    scrollable = scrollable,
+                                    viewId = shortViewId,
+                                    displayId = displayId,
+                                    capturedAtMs = nowMs
                                 )
                             }
-                            if (!viewId.isNullOrBlank()) {
-                                item.put("viewId", viewId.substringAfterLast('/'))
+
+                            if (elements != null) {
+                                val item = JSONObject()
+                                    .put("id", nodeId)
+                                    .put("class", rawClass?.substringAfterLast('.') ?: "View")
+                                    .put("clickable", clickable)
+                                    .put("editable", editable)
+                                    .put("sensitive", sensitive)
+                                if (scrollable) item.put("scrollable", true)
+                                if (checked) item.put("checked", true)
+                                if (focused) item.put("focused", true)
+                                if (sensitive) {
+                                    item.put("text", "[REDACTED_BY_SAFETY_GATE]")
+                                } else {
+                                    item.put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
+                                    item.put("center", JSONArray().put(cx.toInt()).put(cy.toInt()))
+                                    if (!text.isNullOrEmpty()) item.put("text", text.take(160))
+                                    if (!desc.isNullOrEmpty()) item.put("desc", desc.take(160))
+                                }
+                                if (!shortViewId.isNullOrEmpty()) item.put("viewId", shortViewId)
+                                elements.put(item)
                             }
-                            elements.put(item)
-                            count++
+
+                            emittedCount++
+                            nextIndent = (indentLevel + 1).coerceAtMost(4)
+                            if (interactive && !displayLabel.isEmpty()) {
+                                nextAncestorText = displayLabel
+                            }
                         }
                     }
+
                     val childCount = runCatching { node.childCount }.getOrDefault(0)
                     for (i in 0 until childCount) {
-                        if (count >= safeMax || visited >= 1600) break
+                        if (emittedCount >= safeMax || visited >= 1400) break
                         val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
                         try {
-                            walk(child, depth + 1, sensitive)
+                            walk(child, depth + 1, nextIndent, sensitive, nextAncestorText)
                         } finally {
                             recycleCompat(child)
                         }
                     }
                 }
-                walk(root, 0, false)
+                walk(root, 0, 0, false, null)
             }
 
             val rootClass = runCatching { root?.className?.toString().orEmpty() }.getOrDefault("")
-            val isCanvasBlindSpot = elements.length() <= 2 &&
+            val isCanvasBlindSpot = emittedCount <= 2 &&
                 (rootClass.contains("Flutter", ignoreCase = true) ||
                     rootClass.contains("SurfaceView", ignoreCase = true) ||
                     rootClass.contains("WebView", ignoreCase = true) ||
-                    elements.length() == 0)
+                    emittedCount == 0)
+
+            val appLabel = resolveAppLabel(pkg) ?: pkg
+            val dispTag = if (displayId == Display.DEFAULT_DISPLAY) "main" else "virtual#$displayId"
+            val headerLine = "pkg: $pkg ($appLabel) display=$dispTag(${sw}x${sh}) nodes=$emittedCount"
+
+            // Codex-style incremental AX tree diffing: when the same app & display are observed
+            // again and <55% of lines changed, emit ONLY the diff to cut prompt tokens dramatically!
+            val prevSnap = lastTreeSnapshotByDisplay[displayId]
+            val canDiff = !disableDiff &&
+                format != "json" &&
+                prevSnap != null &&
+                prevSnap.packageName == pkg &&
+                (nowMs - prevSnap.capturedAtMs) < 45_000L &&
+                prevSnap.lines.isNotEmpty()
+
+            lastTreeSnapshotByDisplay[displayId] = TreeSnapshot(pkg, compactLines, nowMs)
+
+            var usedDiff = false
+            var unchanged = false
+            val renderedTree = if (canDiff) {
+                val prevNormalized = prevSnap!!.lines.map { stripNodeIdPrefix(it) }
+                val currNormalized = compactLines.map { stripNodeIdPrefix(it) }
+                if (prevNormalized == currNormalized) {
+                    usedDiff = true
+                    unchanged = true
+                    "$headerLine\n(UI unchanged; existing nodeIds remain valid)"
+                } else {
+                    val prevSet = prevNormalized.toHashSet()
+                    val currSet = currNormalized.toHashSet()
+                    val removed = prevSnap.lines.filterIndexed { idx, _ -> !currSet.contains(prevNormalized[idx]) }
+                    val added = compactLines.filterIndexed { idx, _ -> !prevSet.contains(currNormalized[idx]) }
+                    val totalDelta = removed.size + added.size
+                    if (totalDelta > 0 && totalDelta < (compactLines.size * 0.55f).toInt().coerceAtLeast(6)) {
+                        usedDiff = true
+                        buildString {
+                            append(headerLine).append(" [diff]\n")
+                            for (r in removed.take(20)) append("- ").append(r.trimStart()).append('\n')
+                            for (a in added) append("+ ").append(a).append('\n')
+                        }.trimEnd()
+                    } else {
+                        buildString {
+                            append(headerLine).append('\n')
+                            for (l in compactLines) append(l).append('\n')
+                        }.trimEnd()
+                    }
+                }
+            } else {
+                buildString {
+                    append(headerLine).append('\n')
+                    for (l in compactLines) append(l).append('\n')
+                }.trimEnd()
+            }
 
             return JSONObject()
                 .put("ok", true)
                 .put("package", pkg)
-                .put("appLabel", resolveAppLabel(pkg) ?: pkg)
+                .put("appLabel", appLabel)
+                .put("display", if (displayId == Display.DEFAULT_DISPLAY) "main" else "virtual")
+                .put("displayId", displayId)
+                .put("nodeCount", emittedCount)
+                .put("diff", usedDiff)
+                .apply { if (unchanged) put("unchanged", true) }
                 .put("screen", JSONObject()
                     .put("width", sw)
                     .put("height", sh)
                     .put("density", resources.displayMetrics.density.toDouble()))
-                .put("elements", elements)
+                .put("tree", renderedTree)
                 .apply {
+                    if (elements != null) put("elements", elements)
                     if (isCanvasBlindSpot) {
                         put("canvasBlindSpot", true)
                         put("recommendedTool", "phone_screenshot")
@@ -676,31 +970,58 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun stripNodeIdPrefix(line: String): String {
+        val trimmed = line.trimStart()
+        val sp = trimmed.indexOf(' ')
+        return if (sp > 0) trimmed.substring(sp + 1) else trimmed
+    }
+
     /**
      * Captures a compact JPEG screenshot via Android 11+ `AccessibilityService.takeScreenshot`,
      * cleanly hiding GrassBag's own HUD & Edge Beam during capture.
      */
-    fun captureScreenshotBase64(maxWidth: Int = 720, quality: Int = 68): JSONObject {
+    fun captureScreenshotBase64(
+        maxWidth: Int = 720,
+        quality: Int = 68,
+        displayId: Int = Display.DEFAULT_DISPLAY
+    ): JSONObject {
+        if (displayId != Display.DEFAULT_DISPLAY && displayId == VirtualDisplayController.activeDisplayId()) {
+            val vPkg = currentForegroundPackage(displayId)
+            val blockedMultiWin = findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
+            if (SafetyGate.isPackageBlocked(vPkg) || blockedMultiWin != null) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("blocked", true)
+                    .put("reason", "blocked_sensitive_package")
+                    .apply { if (blockedMultiWin != null) put("blockedPackage", blockedMultiWin) }
+            }
+            return VirtualDisplayController.captureScreenshotBase64(maxWidth = maxWidth, quality = quality)
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return JSONObject()
                 .put("ok", false)
                 .put("reason", "screenshot_requires_android_11")
                 .put("hint", "截屏需要 Android 11 及以上，请改用 phone_screen 读取无障碍界面树。")
         }
-        val pkg = currentForegroundPackage()
-        val blockedMultiWin = findBlockedVisibleWindowPackage(ignoreSelf = true)
-        if (SafetyGate.isPackageBlocked(pkg) || pkg == "dev.grassbag.grassbag" || blockedMultiWin != null) {
+        val pkg = currentForegroundPackage(displayId)
+        val blockedMultiWin = findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
+        if (SafetyGate.isPackageBlocked(pkg) || (displayId == Display.DEFAULT_DISPLAY && pkg == "dev.grassbag.grassbag") || blockedMultiWin != null) {
             return JSONObject()
                 .put("ok", false)
                 .put("blocked", true)
                 .put("reason", "blocked_sensitive_package")
                 .apply { if (blockedMultiWin != null) put("blockedPackage", blockedMultiWin) }
         }
+        // Respect Android's 1000ms AccessibilityService.takeScreenshot cooldown gracefully instead of failing with code 3
+        val elapsedSinceLast = android.os.SystemClock.elapsedRealtime() - lastMainScreenshotAtMs
+        if (lastMainScreenshotAtMs > 0L && elapsedSinceLast in 0L..1020L) {
+            runCatching { Thread.sleep(1030L - elapsedSinceLast) }
+        }
         val overlay = PhoneOverlayController.getInstance(applicationContext)
-        val hidVisibleOverlay = overlay.hideForCapture(true)
+        val hidVisibleOverlay = if (displayId == Display.DEFAULT_DISPLAY) overlay.hideForCapture(true) else false
         val overlayRestored = AtomicBoolean(false)
         fun restoreOverlayOnce() {
-            if (overlayRestored.compareAndSet(false, true)) {
+            if (displayId == Display.DEFAULT_DISPLAY && overlayRestored.compareAndSet(false, true)) {
                 overlay.hideForCapture(false)
             }
         }
@@ -716,7 +1037,7 @@ class GrassBagAccessibilityService : AccessibilityService() {
             val resultRef = AtomicReference<JSONObject?>()
             val submitted = runCatching {
                 takeScreenshot(
-                    Display.DEFAULT_DISPLAY,
+                    displayId,
                     screenshotExecutor,
                     object : TakeScreenshotCallback {
                         override fun onSuccess(screenshot: ScreenshotResult) {
@@ -793,10 +1114,13 @@ class GrassBagAccessibilityService : AccessibilityService() {
             val done = runCatching { latch.await(4500L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
             val result = resultRef.get() ?: JSONObject().put("ok", false).put("reason", if (!done) "screenshot_timeout" else "screenshot_failed")
             captureSucceeded = result.optBoolean("ok", false)
+            if (captureSucceeded && displayId == Display.DEFAULT_DISPLAY) {
+                lastMainScreenshotAtMs = android.os.SystemClock.elapsedRealtime()
+            }
             return result
         } finally {
             restoreOverlayOnce()
-            if (captureSucceeded) {
+            if (captureSucceeded && displayId == Display.DEFAULT_DISPLAY) {
                 overlay.showScreenshotPulse()
             }
         }
@@ -805,39 +1129,94 @@ class GrassBagAccessibilityService : AccessibilityService() {
     fun executeTapGesture(
         x: Float,
         y: Float,
-        durationMs: Long = 65L,
-        targetLabel: String? = null
+        durationMs: Long = 35L,
+        targetLabel: String? = null,
+        displayId: Int = Display.DEFAULT_DISPLAY
     ): JSONObject {
-        val (cx, cy) = clampPoint(x, y)
-        val clampedDur = durationMs.coerceIn(40L, 1800L)
-        val overlay = PhoneOverlayController.getInstance(applicationContext)
-        overlay.showTapFx(cx, cy, label = targetLabel, isLongPress = clampedDur >= 350L, durationMs = clampedDur)
+        val (cx, cy) = clampPoint(x, y, displayId)
+        val clampedDur = durationMs.coerceIn(28L, 1800L)
+        if (displayId == Display.DEFAULT_DISPLAY) {
+            val overlay = PhoneOverlayController.getInstance(applicationContext)
+            overlay.showTapFx(cx, cy, label = targetLabel, isLongPress = clampedDur >= 350L, durationMs = clampedDur)
+        }
         val path = Path().apply { moveTo(cx, cy) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, clampedDur)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        return dispatchSafeGesture(gesture, clampedDur + 1500L, cx, cy, cx, cy).put("x", cx).put("y", cy)
+        val builder = GestureDescription.Builder().addStroke(stroke)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && displayId != Display.DEFAULT_DISPLAY) {
+            builder.setDisplayId(displayId)
+        }
+        val gesture = builder.build()
+        return dispatchSafeGesture(gesture, clampedDur + 1500L, cx, cy, cx, cy, displayId).put("x", cx).put("y", cy)
     }
 
-    fun executeSwipeGesture(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 300L): JSONObject {
-        val (cx1, cy1) = clampPoint(x1, y1)
-        val (cx2, cy2) = clampPoint(x2, y2)
+    fun executeSwipeGesture(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = 240L,
+        displayId: Int = Display.DEFAULT_DISPLAY
+    ): JSONObject {
+        val (cx1, cy1) = clampPoint(x1, y1, displayId)
+        val (cx2, cy2) = clampPoint(x2, y2, displayId)
         val dur = durationMs.coerceIn(80L, 2000L)
-        val overlay = PhoneOverlayController.getInstance(applicationContext)
-        overlay.showSwipeFx(cx1, cy1, cx2, cy2, durationMs = dur)
+        if (displayId == Display.DEFAULT_DISPLAY) {
+            val overlay = PhoneOverlayController.getInstance(applicationContext)
+            overlay.showSwipeFx(cx1, cy1, cx2, cy2, durationMs = dur)
+        }
         val path = Path().apply {
             moveTo(cx1, cy1)
             lineTo(cx2, cy2)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, dur)
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val builder = GestureDescription.Builder().addStroke(stroke)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && displayId != Display.DEFAULT_DISPLAY) {
+            builder.setDisplayId(displayId)
+        }
+        val gesture = builder.build()
         return dispatchSafeGesture(
             gesture,
             dur + 1500L,
             minOf(cx1, cx2),
             minOf(cy1, cy2),
             maxOf(cx1, cx2),
-            maxOf(cy1, cy2)
+            maxOf(cy1, cy2),
+            displayId
         ).put("x1", cx1).put("y1", cy1).put("x2", cx2).put("y2", cy2)
+    }
+
+    /**
+     * Semantic viewport/container scroll (Codex `scroll(target, direction, pages)` equivalent).
+     * Computes clean swipe vectors scoped to the target node's bounds or full display viewport.
+     */
+    fun computeScrollVectors(
+        direction: String,
+        pages: Double = 0.75,
+        nodeId: String? = null,
+        displayId: Int = Display.DEFAULT_DISPLAY
+    ): FloatArray {
+        val (sw, sh) = displaySizeFor(displayId)
+        val cached = nodeId?.takeIf { it.isNotBlank() }?.let { lastScreenNodes[it] }
+        val b = if (cached != null && !cached.bounds.isEmpty && cached.displayId == displayId) {
+            cached.bounds
+        } else {
+            Rect(0, 0, sw, sh)
+        }
+        val bw = b.width().coerceAtLeast(sw / 3).toFloat()
+        val bh = b.height().coerceAtLeast(sh / 3).toFloat()
+        val cx = (b.left + b.right) / 2f
+        val cy = (b.top + b.bottom) / 2f
+        val frac = pages.coerceIn(0.25, 2.5).toFloat().coerceAtMost(1.0f)
+        val spanY = (bh * 0.62f * frac).coerceIn(120f, sh * 0.72f)
+        val spanX = (bw * 0.66f * frac).coerceIn(120f, sw * 0.76f)
+        return when (direction.lowercase()) {
+            // "down" scrolls content down (finger drags upward)
+            "down", "d" -> floatArrayOf(cx, (cy + spanY * 0.5f).coerceIn(80f, sh - 80f), cx, (cy - spanY * 0.5f).coerceIn(80f, sh - 80f))
+            "up", "u" -> floatArrayOf(cx, (cy - spanY * 0.5f).coerceIn(80f, sh - 80f), cx, (cy + spanY * 0.5f).coerceIn(80f, sh - 80f))
+            "right", "r" -> floatArrayOf((cx + spanX * 0.5f).coerceIn(60f, sw - 60f), cy, (cx - spanX * 0.5f).coerceIn(60f, sw - 60f), cy)
+            "left", "l" -> floatArrayOf((cx - spanX * 0.5f).coerceIn(60f, sw - 60f), cy, (cx + spanX * 0.5f).coerceIn(60f, sw - 60f), cy)
+            else -> floatArrayOf(cx, (cy + spanY * 0.5f).coerceIn(80f, sh - 80f), cx, (cy - spanY * 0.5f).coerceIn(80f, sh - 80f))
+        }
     }
 
     private fun dispatchSafeGesture(
@@ -846,10 +1225,11 @@ class GrassBagAccessibilityService : AccessibilityService() {
         minX: Float = 0f,
         minY: Float = 0f,
         maxX: Float = 9999f,
-        maxY: Float = 9999f
+        maxY: Float = 9999f,
+        displayId: Int = Display.DEFAULT_DISPLAY
     ): JSONObject {
         val overlay = PhoneOverlayController.getInstance(applicationContext)
-        val toggleHud = overlay.gestureIntersectsHud(minX, minY, maxX, maxY)
+        val toggleHud = displayId == Display.DEFAULT_DISPLAY && overlay.gestureIntersectsHud(minX, minY, maxX, maxY)
         if (toggleHud) {
             overlay.setInjectingGesture(true)
         }
@@ -888,7 +1268,10 @@ class GrassBagAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun executeSystemAction(action: String): JSONObject {
+    fun executeSystemAction(action: String, displayId: Int = Display.DEFAULT_DISPLAY): JSONObject {
+        if (displayId != Display.DEFAULT_DISPLAY && displayId == VirtualDisplayController.activeDisplayId()) {
+            return VirtualDisplayController.injectSystemKey(action)
+        }
         val normAction = action.lowercase()
         val globalAction = when (normAction) {
             "back" -> GLOBAL_ACTION_BACK
@@ -906,32 +1289,85 @@ class GrassBagAccessibilityService : AccessibilityService() {
         return JSONObject().put("ok", ok).put("action", normAction)
     }
 
-    fun inspectFocusedInput(): Triple<Boolean, Boolean, String?> {
-        val root = findActiveAppRoot(retries = 2) ?: return Triple(false, false, null)
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+    private fun findEditableNodeMatching(root: AccessibilityNodeInfo, target: CachedScreenNode): AccessibilityNodeInfo? {
+        val rect = Rect()
+        var best: AccessibilityNodeInfo? = null
+        var bestDist = Float.MAX_VALUE
+        var visited = 0
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 42 || visited >= 1200) return
+            if (!runCatching { node.isVisibleToUser }.getOrDefault(true)) return
+            visited++
+            val editable = runCatching { node.isEditable }.getOrDefault(false)
+            if (editable) {
+                rect.setEmpty()
+                runCatching { node.getBoundsInScreen(rect) }
+                if (!rect.isEmpty) {
+                    val cx = (rect.left + rect.right) / 2f
+                    val cy = (rect.top + rect.bottom) / 2f
+                    val d = kotlin.math.hypot((cx - target.cx).toDouble(), (cy - target.cy).toDouble()).toFloat()
+                    val vidMatch = !target.viewId.isNullOrBlank() &&
+                        runCatching { node.viewIdResourceName?.substringAfterLast('/') }.getOrNull() == target.viewId
+                    val score = if (vidMatch) d * 0.25f else d
+                    if (score < bestDist && d < 160f) {
+                        if (best != null && best !== root) recycleCompat(best)
+                        best = AccessibilityNodeInfo.obtain(node)
+                        bestDist = score
+                    }
+                }
+            }
+            val count = runCatching { node.childCount }.getOrDefault(0)
+            for (i in 0 until count) {
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                try {
+                    walk(child, depth + 1)
+                } finally {
+                    recycleCompat(child)
+                }
+            }
+        }
+        walk(root, 0)
+        return best
+    }
+
+    fun inspectFocusedInput(displayId: Int = Display.DEFAULT_DISPLAY, nodeId: String? = null): Triple<Boolean, Boolean, String?> {
+        val root = findActiveAppRoot(retries = 2, displayId = displayId) ?: return Triple(false, false, null)
+        val cached = nodeId?.takeIf { it.isNotBlank() }?.let { lastScreenNodes[it] }
+        val targetNode = (if (cached != null) findEditableNodeMatching(root, cached) else null)
+            ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         try {
-            if (focused == null) return Triple(false, false, null)
-            val editable = runCatching { focused.isEditable }.getOrDefault(false)
-            val sensitive = isNodeOrAncestorsSensitive(focused)
-            val label = runCatching { nodeHintCompat(focused) ?: focused.contentDescription?.toString() }.getOrNull()
+            if (targetNode == null) return Triple(false, false, null)
+            val editable = runCatching { targetNode.isEditable }.getOrDefault(false)
+            val sensitive = isNodeOrAncestorsSensitive(targetNode)
+            val label = runCatching { nodeHintCompat(targetNode) ?: targetNode.contentDescription?.toString() }.getOrNull()
             return Triple(editable, sensitive, label)
         } finally {
-            if (focused != null && focused !== root) recycleCompat(focused)
+            if (targetNode != null && targetNode !== root) recycleCompat(targetNode)
             recycleCompat(root)
         }
     }
 
-    fun executeType(text: String, submit: Boolean = false): JSONObject {
-        val root = findActiveAppRoot(retries = 3)
+    fun executeType(
+        text: String,
+        submit: Boolean = false,
+        nodeId: String? = null,
+        displayId: Int = Display.DEFAULT_DISPLAY
+    ): JSONObject {
+        val root = findActiveAppRoot(retries = 3, displayId = displayId)
             ?: return JSONObject().put("ok", false).put("reason", "active_window_unavailable")
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val cached = nodeId?.takeIf { it.isNotBlank() }?.let { lastScreenNodes[it] }
+        var focused = (if (cached != null) findEditableNodeMatching(root, cached) else null)
+            ?: root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         try {
             if (focused == null || !focused.isEditable) {
                 return JSONObject().put("ok", false).put("reason", "no_editable_field_focused")
-                    .put("hint", "当前没有聚焦的输入框，请先用 phone_tap 点击目标输入框后再输入。")
+                    .put("hint", "当前没有聚焦的输入框，请先传入输入框 nodeId 或先点击目标输入框后再输入。")
             }
             if (isNodeOrAncestorsSensitive(focused)) {
                 return JSONObject().put("ok", false).put("blocked", true).put("reason", "blocked_sensitive_input_field")
+            }
+            if (!runCatching { focused.isFocused }.getOrDefault(false)) {
+                runCatching { focused.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
             }
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -969,12 +1405,17 @@ class GrassBagAccessibilityService : AccessibilityService() {
                 }
             }
             var submitted = false
-            if (ok && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching { Thread.sleep(80L) }
-                runCatching { focused.refresh() }
-                submitted = runCatching {
-                    focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-                }.getOrDefault(false)
+            if (ok && submit) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { Thread.sleep(60L) }
+                    runCatching { focused.refresh() }
+                    submitted = runCatching {
+                        focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    }.getOrDefault(false)
+                }
+                if (!submitted && displayId != Display.DEFAULT_DISPLAY) {
+                    submitted = VirtualDisplayController.injectSystemKey("enter").optBoolean("ok", false)
+                }
             }
             return JSONObject().put("ok", ok).put("length", text.length).put("submitted", submitted)
         } finally {

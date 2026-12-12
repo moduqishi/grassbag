@@ -165,7 +165,97 @@ class MiniAppFileSandbox {
     await remove(src);
   }
 
-  Future<Map<String, Object?>> stat(String path) async {
+  bool existsSync(String path) {
+    final k = _norm(path);
+    return _files.containsKey(k) || _dirs.contains(k);
+  }
+
+  bool isDirectorySync(String path) => _dirs.contains(_norm(path));
+
+  String readAsStringSync(String path) => utf8.decode(readAsBytesSync(path), allowMalformed: true);
+
+  Uint8List readAsBytesSync(String path) {
+    final k = _norm(path);
+    final data = _files[k];
+    if (data == null) throw StateError('文件不存在: $path');
+    return Uint8List.fromList(data);
+  }
+
+  void writeAsStringSync(String path, String content) =>
+      writeAsBytesSync(path, Uint8List.fromList(utf8.encode(content)));
+
+  void appendTextSync(String path, String content) {
+    final k = _norm(path);
+    final prev = _files[k];
+    final add = utf8.encode(content);
+    if (prev == null) {
+      writeAsBytesSync(path, Uint8List.fromList(add));
+    } else {
+      final merged = Uint8List(prev.length + add.length)
+        ..setAll(0, prev)
+        ..setAll(prev.length, add);
+      writeAsBytesSync(path, merged);
+    }
+  }
+
+  void writeAsBytesSync(String path, Uint8List bytes) {
+    final k = _norm(path);
+    final slash = k.lastIndexOf('/');
+    if (slash > 0) createDirectorySync(k.substring(0, slash));
+    _files[k] = Uint8List.fromList(bytes);
+  }
+
+  void createDirectorySync(String path) {
+    final k = _norm(path);
+    if (k.isEmpty) return;
+    final parts = k.split('/');
+    var acc = '';
+    for (final p in parts) {
+      acc = acc.isEmpty ? p : '$acc/$p';
+      _dirs.add(acc);
+    }
+  }
+
+  List<String> listContentsSync(String path) {
+    final prefix = _norm(path);
+    final result = <String>{};
+    void collect(String key) {
+      if (key.isEmpty || key == prefix) return;
+      if (prefix.isEmpty) {
+        result.add(key.split('/').first);
+      } else if (key.startsWith('$prefix/')) {
+        final rest = key.substring(prefix.length + 1);
+        if (rest.isNotEmpty) result.add(rest.split('/').first);
+      }
+    }
+
+    for (final f in _files.keys) {
+      collect(f);
+    }
+    for (final d in _dirs) {
+      collect(d);
+    }
+    return result.toList()..sort();
+  }
+
+  void removeSync(String path) {
+    final k = _norm(path);
+    _files.remove(k);
+    _dirs.remove(k);
+    if (k.isNotEmpty) {
+      _files.removeWhere((fk, _) => fk.startsWith('$k/'));
+      _dirs.removeWhere((dk) => dk.startsWith('$k/'));
+    }
+  }
+
+  void copyFileSync(String src, String dst) => writeAsBytesSync(dst, readAsBytesSync(src));
+
+  void moveFileSync(String src, String dst) {
+    copyFileSync(src, dst);
+    removeSync(src);
+  }
+
+  Map<String, Object?> statSync(String path) {
     final k = _norm(path);
     if (_files.containsKey(k)) {
       return <String, Object?>{
@@ -187,4 +277,68 @@ class MiniAppFileSandbox {
     }
     return <String, Object?>{'exists': false, 'isDirectory': false, 'isFile': false, 'size': 0};
   }
+
+  Future<void> syncPackageFiles(Map<String, String> packageFiles) async {
+    for (final entry in packageFiles.entries) {
+      final rel = entry.key.trim();
+      if (rel.isEmpty) continue;
+      final val = entry.value;
+      final target = '$rootPath/$rel';
+      if (val.startsWith('data:') && val.contains(';base64,')) {
+        try {
+          final b64 = val.substring(val.indexOf(';base64,') + 8);
+          writeAsBytesSync(target, base64Decode(b64));
+          continue;
+        } catch (_) {}
+      }
+      writeAsStringSync(target, val);
+    }
+  }
+
+  Future<Map<String, Object?>> stat(String path) async => statSync(path);
+}
+
+Uint8List? miniAppReadLocalFileBytesSync(String path) => null;
+
+class MiniAppWebSocketHandle {
+  MiniAppWebSocketHandle.connect(
+    String url, {
+    List<String>? protocols,
+    this.onOpen,
+    this.onMessage,
+    this.onError,
+    this.onClose,
+  }) {
+    Future<void>.microtask(() {
+      onError?.call('当前平台未提供 WebSocket 传输通道');
+      onClose?.call(1006, 'unsupported');
+    });
+  }
+
+  final void Function()? onOpen;
+  final void Function(Object data)? onMessage;
+  final void Function(String error)? onError;
+  final void Function(int code, String reason)? onClose;
+
+  int get readyState => 3;
+  void send(Object data) {}
+  void close([int code = 1000, String reason = '']) {}
+}
+
+Future<({bool ok, int exitCode, String stdout, String stderr})> miniAppRunSshCommand({
+  required String host,
+  int port = 22,
+  required String username,
+  required String command,
+  String? identityFile,
+  Duration timeout = const Duration(seconds: 20),
+}) async {
+  return (ok: false, exitCode: -1, stdout: '', stderr: '当前平台不支持原生 SSH 进程');
+}
+
+Future<({bool ok, String path, String? error})> miniAppInstallLocalDshSkill({
+  required String skillName,
+  required String markdown,
+}) async {
+  return (ok: false, path: '', error: '当前平台不支持写入本地 ~/.dsh/skills 目录');
 }

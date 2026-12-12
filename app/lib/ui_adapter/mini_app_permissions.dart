@@ -93,6 +93,14 @@ enum GbMiniAppPermission {
     risk: GbPermissionRisk.medium,
     nativeRuntimeTarget: 'microphone',
   ),
+  location(
+    id: 'location',
+    label: '位置信息（GPS / 定位）',
+    description: '获取设备当前经纬度与精度信息（Location）',
+    icon: CupertinoIcons.location_fill,
+    risk: GbPermissionRisk.medium,
+    nativeRuntimeTarget: 'location',
+  ),
   browser(
     id: 'browser',
     label: '外部浏览器跳转',
@@ -183,12 +191,13 @@ enum GbMiniAppPermission {
       if (p.id == norm || p.name.toLowerCase() == norm) return p;
     }
     return switch (norm) {
-      'http' || 'internet' || 'fetch' => GbMiniAppPermission.network,
+      'http' || 'internet' || 'fetch' || 'websocket' => GbMiniAppPermission.network,
       'pasteboard' => GbMiniAppPermission.clipboard,
       'notification' || 'notify' => GbMiniAppPermission.notifications,
       'file' || 'filemanager' || 'fs' || 'document' => GbMiniAppPermission.files,
       'photo' || 'photos' || 'gallery' => GbMiniAppPermission.media,
       'mic' || 'microphone' || 'tts' => GbMiniAppPermission.speech,
+      'gps' || 'geo' || 'geolocation' => GbMiniAppPermission.location,
       'safari' || 'url' => GbMiniAppPermission.browser,
       'secret' || 'secrets' || 'vault' => GbMiniAppPermission.keychain,
       'host' || 'rpc' || 'dsh' => GbMiniAppPermission.hostRpc,
@@ -490,13 +499,14 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
       match(RegExp(r'\bStorage\b'), GbMiniAppPermission.storage);
       match(RegExp(r'\bHapticFeedback\b|\bhaptic\b'), GbMiniAppPermission.haptics);
       match(RegExp(r'\bDevice\b'), GbMiniAppPermission.device);
-      match(RegExp(r'\bfetch\s*\('), GbMiniAppPermission.network);
+      match(RegExp(r'\bfetch\s*\(|\bnew\s+WebSocket\b'), GbMiniAppPermission.network);
       match(RegExp(r'\b(Pasteboard|Clipboard)\b'), GbMiniAppPermission.clipboard);
       match(RegExp(r'\bNotification\b'), GbMiniAppPermission.notifications);
       match(RegExp(r'\b(FileManager|DocumentPicker)\b'), GbMiniAppPermission.files);
       match(RegExp(r'\b(Photo|Photos)\b'), GbMiniAppPermission.media);
       match(RegExp(r'\bCamera\b'), GbMiniAppPermission.camera);
       match(RegExp(r'\bSpeech\b'), GbMiniAppPermission.speech);
+      match(RegExp(r'\bLocation\.'), GbMiniAppPermission.location);
       match(RegExp(r'\b(Safari|Browser)\b'), GbMiniAppPermission.browser);
       match(RegExp(r'\bShareSheet\b'), GbMiniAppPermission.share);
       match(RegExp(r'\bKeychain\b'), GbMiniAppPermission.keychain);
@@ -625,9 +635,10 @@ Future<void> showMiniAppPermissionsSheet(
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
-                      trailing: CupertinoSwitch(
+                      trailing: GrassBagGlassSwitch(
                         value: mgr.isEffectiveGranted(pkg.id, perm),
-                        activeTrackColor: perm.risk == GbPermissionRisk.high ? t.err : t.primary,
+                        tier: tier,
+                        activeColor: perm.risk == GbPermissionRisk.high ? t.err : t.primary,
                         onChanged: (next) => unawaited(
                           mgr.setGrant(
                             pkg.id,

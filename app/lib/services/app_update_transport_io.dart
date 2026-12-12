@@ -68,6 +68,209 @@ Future<AppUpdateHttpResponse> fetchAppUpdateJson(
   }
 }
 
+Future<AppUpdateMirrorProbeResult> probeAppUpdateMirror(
+  Uri uri, {
+  required String label,
+  Duration timeout = const Duration(milliseconds: 4500),
+  int maxSampleBytes = 256 * 1024,
+  Duration maxStreamDuration = const Duration(milliseconds: 1800),
+  bool Function()? isCancelled,
+  void Function(void Function() abort)? onAbortReady,
+}) async {
+  final sw = Stopwatch()..start();
+  final client = HttpClient()..connectionTimeout = timeout;
+  var aborted = false;
+  void abortNow() {
+    aborted = true;
+    try {
+      client.close(force: true);
+    } catch (_) {}
+  }
+
+  onAbortReady?.call(abortNow);
+  try {
+    if (aborted || isCancelled?.call() == true) {
+      return AppUpdateMirrorProbeResult(uri: uri, label: label, ok: false, error: '已取消');
+    }
+    final deadline = DateTime.now().add(timeout);
+    Duration remainingBudget() {
+      final rem = deadline.difference(DateTime.now());
+      return rem > const Duration(milliseconds: 150) ? rem : const Duration(milliseconds: 150);
+    }
+
+    var currentUri = uri;
+    HttpClientResponse? resp;
+    for (var hop = 0; hop <= 8; hop++) {
+      if (aborted || isCancelled?.call() == true) {
+        return AppUpdateMirrorProbeResult(uri: uri, label: label, ok: false, error: '已取消');
+      }
+      final req = await client.getUrl(currentUri).timeout(remainingBudget());
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.userAgentHeader, 'GrassBag-App');
+      req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+      req.headers.set(HttpHeaders.cacheControlHeader, 'no-cache');
+      req.headers.set('Pragma', 'no-cache');
+      if (maxSampleBytes > 0) {
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-${maxSampleBytes - 1}');
+      }
+      final candidateResp = await req.close().timeout(remainingBudget());
+      final sc = candidateResp.statusCode;
+      if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
+        final loc = candidateResp.headers.value(HttpHeaders.locationHeader)?.trim() ?? '';
+        unawaited(candidateResp.drain<void>().catchError((_) {}));
+        if (loc.isEmpty || hop == 8) {
+          return AppUpdateMirrorProbeResult(
+            uri: uri,
+            label: label,
+            ok: false,
+            latencyMs: sw.elapsedMilliseconds,
+            error: 'HTTP $sc 重定向异常',
+          );
+        }
+        final nextUri = currentUri.resolve(loc);
+        if (currentUri.scheme == 'https' && nextUri.scheme != 'https') {
+          return AppUpdateMirrorProbeResult(
+            uri: uri,
+            label: label,
+            ok: false,
+            latencyMs: sw.elapsedMilliseconds,
+            error: '拒绝降级重定向',
+          );
+        }
+        currentUri = nextUri;
+        continue;
+      }
+      resp = candidateResp;
+      break;
+    }
+
+    if (resp == null || (resp.statusCode != 200 && resp.statusCode != 206)) {
+      final sc = resp?.statusCode ?? 0;
+      if (resp != null) {
+        unawaited(resp.drain<void>().catchError((_) {}));
+      }
+      return AppUpdateMirrorProbeResult(
+        uri: uri,
+        label: label,
+        ok: false,
+        latencyMs: sw.elapsedMilliseconds,
+        error: sc > 0 ? 'HTTP $sc' : '连接失败',
+      );
+    }
+
+    final mime = resp.headers.contentType?.mimeType.toLowerCase() ?? '';
+    if (mime == 'text/html' || mime == 'application/xhtml+xml') {
+      unawaited(resp.drain<void>().catchError((_) {}));
+      return AppUpdateMirrorProbeResult(
+        uri: uri,
+        label: label,
+        ok: false,
+        latencyMs: sw.elapsedMilliseconds,
+        error: '返回异常网页',
+      );
+    }
+
+    final latencyMs = sw.elapsedMilliseconds;
+    final transferSw = Stopwatch();
+    final magic = <int>[];
+    var sampledBytes = 0;
+    final done = Completer<void>();
+    late StreamSubscription<List<int>> sub;
+
+    void finishProbe() {
+      if (!done.isCompleted) {
+        done.complete();
+      }
+      unawaited(sub.cancel().catchError((_) {}));
+    }
+
+    Timer? streamCapTimer;
+    sub = resp.listen(
+      (chunk) {
+        if (aborted || isCancelled?.call() == true) {
+          finishProbe();
+          return;
+        }
+        if (!transferSw.isRunning) {
+          transferSw.start();
+          streamCapTimer = Timer(maxStreamDuration, finishProbe);
+        }
+        if (magic.length < 4) {
+          final need = 4 - magic.length;
+          magic.addAll(chunk.length <= need ? chunk : chunk.sublist(0, need));
+          if (magic.length == 4 &&
+              (magic[0] != 0x50 || magic[1] != 0x4B || magic[2] != 0x03 || magic[3] != 0x04)) {
+            finishProbe();
+            return;
+          }
+        }
+        sampledBytes += chunk.length;
+        if (sampledBytes >= maxSampleBytes) {
+          finishProbe();
+        }
+      },
+      onError: (_) => finishProbe(),
+      onDone: finishProbe,
+      cancelOnError: true,
+    );
+
+    final streamWaitBudget = remainingBudget() > maxStreamDuration + const Duration(milliseconds: 400)
+        ? remainingBudget()
+        : maxStreamDuration + const Duration(milliseconds: 400);
+    await done.future.timeout(
+      streamWaitBudget,
+      onTimeout: () {
+        finishProbe();
+      },
+    );
+    streamCapTimer?.cancel();
+    transferSw.stop();
+
+    if (aborted || isCancelled?.call() == true) {
+      return AppUpdateMirrorProbeResult(uri: uri, label: label, ok: false, error: '已取消');
+    }
+    final validApkMagic = magic.length == 4 &&
+        magic[0] == 0x50 &&
+        magic[1] == 0x4B &&
+        magic[2] == 0x03 &&
+        magic[3] == 0x04;
+    if (!validApkMagic || sampledBytes < 1024) {
+      return AppUpdateMirrorProbeResult(
+        uri: uri,
+        label: label,
+        ok: false,
+        latencyMs: latencyMs,
+        bytesSampled: sampledBytes,
+        error: validApkMagic ? '样本不足' : '非有效 APK 载荷',
+      );
+    }
+
+    // Use real payload transfer duration (floored at 15ms to avoid zero-division noise on cached LAN)
+    // blended lightly with a small response setup fraction when transfer is ultra-short.
+    final transferSec = transferSw.elapsedMicroseconds / 1000000.0;
+    final effectiveSec = transferSec < 0.015 ? 0.015 : transferSec;
+    final bps = sampledBytes / effectiveSec;
+    return AppUpdateMirrorProbeResult(
+      uri: uri,
+      label: label,
+      ok: true,
+      latencyMs: latencyMs,
+      bytesPerSecond: bps,
+      bytesSampled: sampledBytes,
+    );
+  } catch (e) {
+    return AppUpdateMirrorProbeResult(
+      uri: uri,
+      label: label,
+      ok: false,
+      latencyMs: sw.elapsedMilliseconds,
+      error: e is TimeoutException ? '超时' : '不可达',
+    );
+  } finally {
+    client.close(force: true);
+  }
+}
+
 Future<String> downloadAppUpdateApk(
   Uri uri,
   String destinationPath, {
@@ -76,6 +279,9 @@ Future<String> downloadAppUpdateApk(
   int? expectedSizeBytes,
   String? expectedSha256,
   void Function(void Function() abort)? onAbortReady,
+  bool allowSlowFailover = false,
+  double minSustainedBytesPerSecond = 48 * 1024,
+  Duration slowStallWindow = const Duration(seconds: 10),
 }) async {
   final destFile = File(destinationPath);
   await destFile.parent.create(recursive: true);
@@ -169,6 +375,11 @@ Future<String> downloadAppUpdateApk(
     sink = partFile.openWrite();
     onProgress?.call(0, totalBytes);
 
+    final downloadSw = Stopwatch()..start();
+    var slowWindowStartMs = 0;
+    var slowWindowStartBytes = 0;
+    const warmUpMs = 6000;
+
     await for (final chunk in resp.timeout(const Duration(seconds: 30))) {
       if (aborted || isCancelled?.call() == true) {
         throw const AppUpdateDownloadCancelledException();
@@ -185,6 +396,26 @@ Future<String> downloadAppUpdateApk(
         await sink.flush();
       }
       onProgress?.call(receivedBytes, totalBytes);
+
+      if (allowSlowFailover &&
+          minSustainedBytesPerSecond > 0 &&
+          (totalBytes <= 0 || receivedBytes < totalBytes)) {
+        final elapsedMs = downloadSw.elapsedMilliseconds;
+        if (elapsedMs >= warmUpMs) {
+          if (slowWindowStartMs == 0) {
+            slowWindowStartMs = elapsedMs;
+            slowWindowStartBytes = receivedBytes;
+          } else if (elapsedMs - slowWindowStartMs >= slowStallWindow.inMilliseconds) {
+            final windowSec = (elapsedMs - slowWindowStartMs) / 1000.0;
+            final windowBps = (receivedBytes - slowWindowStartBytes) / windowSec;
+            if (windowBps < minSustainedBytesPerSecond) {
+              throw AppUpdateSlowRouteException(windowBps);
+            }
+            slowWindowStartMs = elapsedMs;
+            slowWindowStartBytes = receivedBytes;
+          }
+        }
+      }
     }
     await sink.flush();
     await sink.close();
@@ -269,4 +500,49 @@ class AppUpdateDownloadCancelledException implements Exception {
 
   @override
   String toString() => '已取消下载';
+}
+
+class AppUpdateSlowRouteException implements Exception {
+  const AppUpdateSlowRouteException(this.bytesPerSecond);
+  final double bytesPerSecond;
+
+  @override
+  String toString() => '当前线路下载速度过慢，正在切换更快镜像';
+}
+
+class AppUpdateMirrorProbeResult {
+  const AppUpdateMirrorProbeResult({
+    required this.uri,
+    required this.label,
+    required this.ok,
+    this.latencyMs = 0,
+    this.bytesPerSecond = 0.0,
+    this.bytesSampled = 0,
+    this.error,
+  });
+
+  final Uri uri;
+  final String label;
+  final bool ok;
+  final int latencyMs;
+  final double bytesPerSecond;
+  final int bytesSampled;
+  final String? error;
+
+  double estimatedSecondsForBytes(int referenceBytes) {
+    if (!ok || bytesPerSecond <= 1.0) return double.infinity;
+    final ref = referenceBytes > 0 ? referenceBytes : 35 * 1024 * 1024;
+    return (latencyMs / 1000.0) + (ref / bytesPerSecond);
+  }
+
+  String get formattedSpeed {
+    if (!ok || bytesPerSecond <= 0) return '不可用';
+    if (bytesPerSecond >= 1024 * 1024) {
+      return '${(bytesPerSecond / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    if (bytesPerSecond >= 1024) {
+      return '${(bytesPerSecond / 1024).toStringAsFixed(0)} KB/s';
+    }
+    return '${bytesPerSecond.round()} B/s';
+  }
 }

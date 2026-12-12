@@ -76,9 +76,20 @@ class ScExportDefaultDecl extends ScStmt {
 }
 
 class ScExportNamedDecl extends ScStmt {
-  const ScExportNamedDecl({this.declaration, this.specifiers = const []});
+  const ScExportNamedDecl({
+    this.declaration,
+    this.specifiers = const [],
+    this.source,
+  });
   final ScStmt? declaration;
   final List<ScImportSpecifier> specifiers;
+  final String? source;
+}
+
+class ScExportAllDecl extends ScStmt {
+  const ScExportAllDecl({required this.source, this.alias});
+  final String source;
+  final String? alias;
 }
 
 sealed class ScPattern {
@@ -124,9 +135,14 @@ class ScVarDecl extends ScStmt {
 }
 
 class ScFuncParam {
-  const ScFuncParam({required this.pattern, this.isRest = false});
+  const ScFuncParam({
+    required this.pattern,
+    this.isRest = false,
+    this.isParameterProperty = false,
+  });
   final ScPattern pattern;
   final bool isRest;
+  final bool isParameterProperty;
 }
 
 class ScFuncDecl extends ScStmt {
@@ -152,6 +168,47 @@ class ScEnumDecl extends ScStmt {
   const ScEnumDecl({required this.name, required this.members});
   final String name;
   final List<ScEnumMember> members;
+}
+
+class ScClassField {
+  const ScClassField({
+    required this.name,
+    this.init,
+    this.isStatic = false,
+  });
+  final String name;
+  final ScExpr? init;
+  final bool isStatic;
+}
+
+class ScClassMethod {
+  const ScClassMethod({
+    required this.name,
+    required this.params,
+    required this.body,
+    this.isStatic = false,
+    this.isAsync = false,
+    this.kind = 'method', // constructor | method | get | set
+  });
+  final String name;
+  final List<ScFuncParam> params;
+  final ScBlockStmt body;
+  final bool isStatic;
+  final bool isAsync;
+  final String kind;
+}
+
+class ScClassDecl extends ScStmt {
+  const ScClassDecl({
+    required this.name,
+    this.superClass,
+    this.fields = const [],
+    this.methods = const [],
+  });
+  final String name;
+  final ScExpr? superClass;
+  final List<ScClassField> fields;
+  final List<ScClassMethod> methods;
 }
 
 class ScReturnStmt extends ScStmt {
@@ -214,11 +271,19 @@ class ScSwitchStmt extends ScStmt {
 }
 
 class ScBreakStmt extends ScStmt {
-  const ScBreakStmt();
+  const ScBreakStmt([this.label]);
+  final String? label;
 }
 
 class ScContinueStmt extends ScStmt {
-  const ScContinueStmt();
+  const ScContinueStmt([this.label]);
+  final String? label;
+}
+
+class ScLabeledStmt extends ScStmt {
+  const ScLabeledStmt(this.label, this.body);
+  final String label;
+  final ScStmt body;
 }
 
 class ScThrowStmt extends ScStmt {
@@ -230,11 +295,13 @@ class ScTryStmt extends ScStmt {
   const ScTryStmt({
     required this.block,
     this.catchParam,
+    this.catchPattern,
     this.catchBlock,
     this.finallyBlock,
   });
   final ScBlockStmt block;
   final String? catchParam;
+  final ScPattern? catchPattern;
   final ScBlockStmt? catchBlock;
   final ScBlockStmt? finallyBlock;
 }
@@ -280,11 +347,18 @@ class ScArrayExpr extends ScExpr {
 }
 
 class ScObjectEntry {
-  const ScObjectEntry({this.keyExpr, this.staticKey, required this.value, this.isSpread = false});
+  const ScObjectEntry({
+    this.keyExpr,
+    this.staticKey,
+    required this.value,
+    this.isSpread = false,
+    this.kind = 'value', // value | get | set
+  });
   final ScExpr? keyExpr;
   final String? staticKey;
   final ScExpr value;
   final bool isSpread;
+  final String kind;
 }
 
 class ScObjectExpr extends ScExpr {
@@ -380,6 +454,16 @@ class ScAwaitExpr extends ScExpr {
   final ScExpr argument;
 }
 
+class ScSequenceExpr extends ScExpr {
+  const ScSequenceExpr(this.expressions);
+  final List<ScExpr> expressions;
+}
+
+class ScClassExpr extends ScExpr {
+  const ScClassExpr(this.decl);
+  final ScClassDecl decl;
+}
+
 class ScJsxAttr {
   const ScJsxAttr({this.name, this.value, this.spreadExpr});
   final String? name;
@@ -459,6 +543,11 @@ class ScriptingParser {
   bool _isSpace(int c) => c == 0x20 || c == 0x09 || c == 0x0D || c == 0x0A || c == 0xFEFF;
 
   void _skipWs() {
+    if (_pos == 0 && _startsWith('#!')) {
+      while (_pos < _len && _src.codeUnitAt(_pos) != 0x0A) {
+        _pos++;
+      }
+    }
     while (_pos < _len) {
       final c = _src.codeUnitAt(_pos);
       if (_isSpace(c)) {
@@ -564,19 +653,75 @@ class ScriptingParser {
   // TypeScript Type Skipping Helpers
   // -------------------------------------------------------------------------
 
-  void _skipTypeAnnotation() {
-    _skipWs();
-    if (!_matchSym(':')) return;
-    _skipTypeExpr();
+  static const Set<String> _tsPrimitiveTypeNames = <String>{
+    'string',
+    'number',
+    'boolean',
+    'any',
+    'unknown',
+    'never',
+    'void',
+    'null',
+    'undefined',
+    'object',
+    'symbol',
+    'bigint',
+    'const',
+  };
+
+  void _skipTemplateLiteralText() {
+    if (_peek() != 0x60 /* ` */) return;
+    _pos++;
+    while (!_eof) {
+      final c = _src.codeUnitAt(_pos++);
+      if (c == 0x5C /* \ */ && !_eof) {
+        _pos++;
+        continue;
+      }
+      if (c == 0x60 /* ` */) return;
+      if (c == 0x24 /* $ */ && !_eof && _src.codeUnitAt(_pos) == 0x7B /* { */) {
+        _pos++;
+        var depth = 1;
+        while (!_eof && depth > 0) {
+          final ic = _src.codeUnitAt(_pos);
+          if (ic == 0x27 || ic == 0x22) {
+            _parseStringLiteral();
+            continue;
+          }
+          if (ic == 0x60) {
+            _skipTemplateLiteralText();
+            continue;
+          }
+          if (ic == 0x7B) depth++;
+          if (ic == 0x7D) depth--;
+          _pos++;
+        }
+      }
+    }
   }
 
-  void _skipTypeExpr({bool stopAtComma = true, bool stopAtAssign = true}) {
+  void _skipTypeAnnotation({bool stopAtArrow = false}) {
+    _skipWs();
+    if (!_matchSym(':')) return;
+    _skipTypeExpr(stopAtArrow: stopAtArrow);
+  }
+
+  void _skipTypeExpr({
+    bool stopAtComma = true,
+    bool stopAtAssign = true,
+    bool stopAtArrow = false,
+    bool stopAtExprOp = false,
+  }) {
     _skipWs();
     var angle = 0;
     var paren = 0;
     var brace = 0;
     var bracket = 0;
     var expectTypeAtom = true;
+    String? lastIdent;
+    var lastClosedGroup = false;
+    var lastClosedAngle = false;
+
     while (!_eof) {
       _skipWs();
       if (_eof) break;
@@ -584,32 +729,87 @@ class ScriptingParser {
 
       // Terminate type expression at depth 0
       if (angle == 0 && paren == 0 && brace == 0 && bracket == 0) {
-        if (c == 0x3B /* ; */ || c == 0x29 /* ) */ || c == 0x5D /* ] */) break;
-        if (stopAtComma && c == 0x2C /* , */) break;
-        if (stopAtAssign && c == 0x3D /* = */ && _peek(1) != 0x3E /* => */) break;
-        if (!expectTypeAtom && c == 0x7B /* { */) break; // function body `{`
-        if (!expectTypeAtom && _startsWith('=>')) break;
-        if (!expectTypeAtom && _isIdentStart(c)) {
-          final saved = _pos;
-          final w = _parseIdent();
-          if (w == 'is' || w == 'extends' || w == 'keyof' || w == 'typeof' || w == 'readonly') {
-            expectTypeAtom = true;
-            continue;
-          }
-          _pos = saved;
+        if (c == 0x3B /* ; */ || c == 0x29 /* ) */ || c == 0x5D /* ] */ || c == 0x7D /* } */) {
           break;
+        }
+        if (stopAtComma && c == 0x2C /* , */) break;
+        // Logical / equality operators ALWAYS terminate a type at depth 0
+        if (_startsWith('&&') ||
+            _startsWith('||') ||
+            _startsWith('??') ||
+            _startsWith('===') ||
+            _startsWith('!==') ||
+            _startsWith('==') ||
+            _startsWith('!=')) {
+          break;
+        }
+        if (stopAtAssign && c == 0x3D /* = */ && _peek(1) != 0x3E /* => */) break;
+        if (!expectTypeAtom) {
+          if (c == 0x7B /* { */) break; // function / block body `{`
+          if (c == 0x28 /* ( */ && !lastClosedAngle) break; // parens continue generic fn type `<T>(...) => ...`
+          if (c == 0x27 || c == 0x22 || c == 0x60 || _isDigit(c)) break;
+          if (stopAtArrow && _startsWith('=>')) break;
+          // Expression operators NEVER continue a type when an atom was already parsed
+          if (c == 0x2B /* + */ ||
+              c == 0x2D /* - */ ||
+              c == 0x2A /* * */ ||
+              c == 0x2F /* / */ ||
+              c == 0x25 /* % */ ||
+              c == 0x5E /* ^ */ ||
+              c == 0x7E /* ~ */ ||
+              c == 0x21 /* ! */) {
+            break;
+          }
+          if (stopAtExprOp && (c == 0x3F /* ? */ || c == 0x3A /* : */)) {
+            break;
+          }
+          if (stopAtExprOp && c == 0x3C /* < */) {
+            if (lastClosedGroup || (lastIdent != null && _tsPrimitiveTypeNames.contains(lastIdent))) {
+              break;
+            }
+          }
+          if (_isIdentStart(c)) {
+            final saved = _pos;
+            final w = _parseIdent();
+            if (w == 'is' ||
+                w == 'extends' ||
+                w == 'keyof' ||
+                w == 'typeof' ||
+                w == 'readonly' ||
+                w == 'asserts' ||
+                w == 'infer' ||
+                w == 'unique') {
+              expectTypeAtom = true;
+              lastIdent = null;
+              lastClosedGroup = false;
+              continue;
+            }
+            _pos = saved;
+            break;
+          }
         }
       }
 
       if (c == 0x27 || c == 0x22) {
         _parseStringLiteral();
         expectTypeAtom = false;
+        lastIdent = null;
+        lastClosedGroup = true;
+        continue;
+      }
+      if (c == 0x60 /* `template literal type` */) {
+        _skipTemplateLiteralText();
+        expectTypeAtom = false;
+        lastIdent = null;
+        lastClosedGroup = true;
         continue;
       }
       if (c == 0x3C /* < */) {
         angle++;
         _pos++;
         expectTypeAtom = true;
+        lastIdent = null;
+        lastClosedGroup = false;
         continue;
       }
       if (c == 0x3E /* > */) {
@@ -617,6 +817,9 @@ class ScriptingParser {
           angle--;
           _pos++;
           expectTypeAtom = false;
+          lastIdent = null;
+          lastClosedGroup = true;
+          lastClosedAngle = angle == 0;
           continue;
         }
         break;
@@ -625,6 +828,9 @@ class ScriptingParser {
         paren++;
         _pos++;
         expectTypeAtom = true;
+        lastIdent = null;
+        lastClosedGroup = false;
+        lastClosedAngle = false;
         continue;
       }
       if (c == 0x29 /* ) */) {
@@ -632,6 +838,8 @@ class ScriptingParser {
           paren--;
           _pos++;
           expectTypeAtom = false;
+          lastIdent = null;
+          lastClosedGroup = true;
           continue;
         }
         break;
@@ -640,6 +848,8 @@ class ScriptingParser {
         brace++;
         _pos++;
         expectTypeAtom = true;
+        lastIdent = null;
+        lastClosedGroup = false;
         continue;
       }
       if (c == 0x7D /* } */) {
@@ -647,6 +857,8 @@ class ScriptingParser {
           brace--;
           _pos++;
           expectTypeAtom = false;
+          lastIdent = null;
+          lastClosedGroup = true;
           continue;
         }
         break;
@@ -655,6 +867,8 @@ class ScriptingParser {
         bracket++;
         _pos++;
         expectTypeAtom = true;
+        lastIdent = null;
+        lastClosedGroup = false;
         continue;
       }
       if (c == 0x5D /* ] */) {
@@ -662,6 +876,8 @@ class ScriptingParser {
           bracket--;
           _pos++;
           expectTypeAtom = false;
+          lastIdent = null;
+          lastClosedGroup = true;
           continue;
         }
         break;
@@ -669,24 +885,59 @@ class ScriptingParser {
       if (_startsWith('=>')) {
         _pos += 2;
         expectTypeAtom = true;
+        lastIdent = null;
+        lastClosedGroup = false;
         continue;
       }
       if (c == 0x7C /* | */ || c == 0x26 /* & */ || c == 0x2E /* . */) {
-        _pos++;
+        if (c == 0x2E && _startsWith('...')) {
+          _pos += 3;
+        } else {
+          _pos++;
+        }
         expectTypeAtom = true;
+        lastIdent = null;
+        lastClosedGroup = false;
         continue;
       }
       if (c == 0x3F /* ? */ || c == 0x3A /* : */ || c == 0x2C /* , */) {
         _pos++;
         expectTypeAtom = true;
+        lastIdent = null;
+        lastClosedGroup = false;
         continue;
       }
-      if (_isIdentStart(c) || _isDigit(c)) {
+      if (_isIdentStart(c)) {
+        final start = _pos;
         _pos++;
         while (!_eof && _isIdentPart(_peek())) {
           _pos++;
         }
+        final word = _src.substring(start, _pos);
+        if (word == 'keyof' ||
+            word == 'typeof' ||
+            word == 'readonly' ||
+            word == 'infer' ||
+            word == 'unique' ||
+            word == 'asserts' ||
+            word == 'new') {
+          expectTypeAtom = true;
+          lastIdent = null;
+        } else {
+          expectTypeAtom = false;
+          lastIdent = word;
+        }
+        lastClosedGroup = false;
+        continue;
+      }
+      if (_isDigit(c)) {
+        _pos++;
+        while (!_eof && (_isIdentPart(_peek()) || _peek() == 0x2E)) {
+          _pos++;
+        }
         expectTypeAtom = false;
+        lastIdent = null;
+        lastClosedGroup = true;
         continue;
       }
       _pos++;
@@ -698,23 +949,66 @@ class ScriptingParser {
     if (_peek() != 0x3C /* < */) return;
     final saved = _pos;
     _pos++;
-    var depth = 1;
-    while (!_eof && depth > 0) {
+    var angle = 1;
+    var paren = 0;
+    var brace = 0;
+    var bracket = 0;
+    while (!_eof && angle > 0) {
+      _skipWs();
+      if (_eof) break;
       final c = _peek();
-      if (c == 0x3C) {
-        depth++;
-      } else if (c == 0x3E) {
-        depth--;
-      } else if (c == 0x3B || c == 0x7B) {
+      if (c == 0x27 || c == 0x22) {
+        _parseStringLiteral();
+        continue;
+      }
+      if (c == 0x60) {
+        _skipTemplateLiteralText();
+        continue;
+      }
+      if (c == 0x3B && brace == 0 && paren == 0 && bracket == 0) {
         _pos = saved;
         return;
       }
+      if (c == 0x3C) {
+        angle++;
+      } else if (c == 0x3E) {
+        if (_pos > 0 && _src.codeUnitAt(_pos - 1) == 0x3D) {
+          _pos++;
+          continue;
+        }
+        angle--;
+      } else if (c == 0x28) {
+        paren++;
+      } else if (c == 0x29) {
+        paren--;
+        if (paren < 0) {
+          _pos = saved;
+          return;
+        }
+      } else if (c == 0x7B) {
+        brace++;
+      } else if (c == 0x7D) {
+        brace--;
+        if (brace < 0) {
+          _pos = saved;
+          return;
+        }
+      } else if (c == 0x5B) {
+        bracket++;
+      } else if (c == 0x5D) {
+        bracket--;
+        if (bracket < 0) {
+          _pos = saved;
+          return;
+        }
+      }
       _pos++;
     }
-    if (depth != 0) _pos = saved;
+    if (angle != 0) _pos = saved;
   }
 
-  /// Speculatively skips TS generic call arguments (`useState<Todo[]>([])`) ONLY when followed by `(`.
+  /// Speculatively skips TS generic call arguments (`useState<Todo[]>([])`, multi-line,
+  /// or tagged templates `` fn<T>`...` ``) ONLY when followed by `(` or `` ` ``.
   bool _trySkipGenericCallTypeArgs() {
     _skipWs();
     if (_peek() != 0x3C) return false;
@@ -724,16 +1018,47 @@ class ScriptingParser {
     var paren = 0;
     var brace = 0;
     var bracket = 0;
+    var ternaryDepth = 0;
     while (!_eof && angle > 0) {
+      _skipWs();
+      if (_eof) break;
       final c = _peek();
       if (c == 0x27 || c == 0x22) {
         _parseStringLiteral();
         continue;
       }
-      if (c == 0x3B || c == 0x0A) {
-        if (brace == 0 && paren == 0 && bracket == 0) {
+      if (c == 0x60) {
+        _skipTemplateLiteralText();
+        continue;
+      }
+      if (brace == 0 && paren == 0 && bracket == 0) {
+        if (c == 0x3B /* ; */ ||
+            c == 0x2B /* + */ ||
+            c == 0x2A /* * */ ||
+            c == 0x2F /* / */ ||
+            c == 0x25 /* % */ ||
+            c == 0x7E /* ~ */ ||
+            c == 0x5E /* ^ */ ||
+            c == 0x21 /* ! */ ||
+            _startsWith('&&') ||
+            _startsWith('||') ||
+            _startsWith('==') ||
+            _startsWith('!=') ||
+            _startsWith('+=') ||
+            _startsWith('-=') ||
+            _startsWith('*=') ||
+            _startsWith('/=')) {
           _pos = saved;
           return false;
+        }
+        if (c == 0x3F /* ? */) {
+          ternaryDepth++;
+        } else if (c == 0x3A /* : */) {
+          ternaryDepth--;
+          if (ternaryDepth < 0) {
+            _pos = saved;
+            return false;
+          }
         }
       }
       if (c == 0x3C) {
@@ -772,20 +1097,24 @@ class ScriptingParser {
       }
       _pos++;
     }
-    if (angle != 0) {
+    if (angle != 0 || ternaryDepth != 0) {
       _pos = saved;
       return false;
     }
     _skipWs();
-    if (_peek() == 0x28 /* ( */) {
+    if (_peek() == 0x28 /* ( */ || _peek() == 0x60 /* tagged template ` */) {
       return true;
     }
     _pos = saved;
     return false;
   }
 
-  void _skipBalancedBraces() {
-    _expectSym('{');
+  void _skipBalancedBraces() => _skipBalanced('{', '}');
+
+  void _skipBalanced(String open, String close) {
+    final openCode = open.codeUnitAt(0);
+    final closeCode = close.codeUnitAt(0);
+    _expectSym(open);
     var depth = 1;
     while (!_eof && depth > 0) {
       _skipWs();
@@ -795,9 +1124,28 @@ class ScriptingParser {
         _parseStringLiteral();
         continue;
       }
-      if (c == 0x7B) depth++;
-      if (c == 0x7D) depth--;
+      if (c == 0x60) {
+        _skipTemplateLiteralText();
+        continue;
+      }
+      if (c == openCode) depth++;
+      if (c == closeCode) depth--;
       _pos++;
+    }
+  }
+
+  void _skipDecorators() {
+    _skipWs();
+    while (_peek() == 0x40 /* @ */) {
+      _pos++;
+      _parseIdent();
+      while (_matchSym('.')) {
+        _parseIdent();
+      }
+      if (_peek() == 0x28) {
+        _parseCallArgs();
+      }
+      _skipWs();
     }
   }
 
@@ -806,6 +1154,12 @@ class ScriptingParser {
   // -------------------------------------------------------------------------
 
   ScProgram _parseProgram() {
+    // Skip optional Unix shebang (`#!/usr/bin/env tsx`)
+    if (_pos == 0 && _startsWith('#!')) {
+      while (!_eof && _src.codeUnitAt(_pos) != 0x0A) {
+        _pos++;
+      }
+    }
     final stmts = <ScStmt>[];
     while (true) {
       _skipWs();
@@ -824,43 +1178,155 @@ class ScriptingParser {
       return const ScEmptyStmt();
     }
     if (_peek() == 0x7B) return _parseBlockStmt();
-    if (_peekKeyword('import')) return _parseImportDecl();
-    if (_peekKeyword('export')) return _parseExportDecl();
-    if (_peekKeyword('interface')) {
-      _matchKeyword('interface');
-      _parseIdent();
-      _skipOptionalGenericParams();
-      if (_matchKeyword('extends')) {
-        while (!_eof && _peek() != 0x7B) {
-          _pos++;
-        }
-      }
-      _skipBalancedBraces();
-      return const ScEmptyStmt();
+    if (_peek() == 0x40 /* TS decorator @foo or @foo(...) */) {
+      _skipDecorators();
+      return _parseStmt();
     }
-    if (_peekKeyword('type')) {
+    if (_peekKeyword('declare')) {
       final saved = _pos;
-      _matchKeyword('type');
-      _skipWs();
-      if (!_eof && _isIdentStart(_peek())) {
-        _parseIdent();
-        _skipOptionalGenericParams();
-        if (_matchSym('=')) {
-          _skipTypeExpr(stopAtComma: false, stopAtAssign: false);
-          _consumeOptionalSemicolon();
+      _matchKeyword('declare');
+      if (!_hasLineBreakBeforeNextToken()) {
+        _skipWs();
+        if (!_eof && _isIdentStart(_peek())) {
+          _pos = saved;
+          _skipDeclareStmt();
           return const ScEmptyStmt();
         }
       }
       _pos = saved;
     }
+    if (_peekKeyword('namespace')) {
+      final saved = _pos;
+      _matchKeyword('namespace');
+      if (!_hasLineBreakBeforeNextToken()) {
+        _skipWs();
+        if (!_eof && _isIdentStart(_peek())) {
+          _parseIdent();
+          while (_matchSym('.')) {
+            _parseIdent();
+          }
+          _skipWs();
+          if (_peek() == 0x7B) {
+            _skipBalancedBraces();
+            _consumeOptionalSemicolon();
+            return const ScEmptyStmt();
+          }
+        }
+      }
+      _pos = saved;
+    }
+    if (_peekKeyword('import')) {
+      final saved = _pos;
+      _matchKeyword('import');
+      _skipWs();
+      if (_peek() == 0x2E /* import.meta */ || _peek() == 0x28 /* dynamic import(...) */) {
+        _pos = saved;
+      } else {
+        _pos = saved;
+        return _parseImportDecl();
+      }
+    }
+    if (_peekKeyword('export')) return _parseExportDecl();
+    if (_peekKeyword('interface')) {
+      final saved = _pos;
+      _matchKeyword('interface');
+      if (!_hasLineBreakBeforeNextToken()) {
+        _skipWs();
+        if (!_eof && _isIdentStart(_peek())) {
+          _parseIdent();
+          _skipOptionalGenericParams();
+          if (_matchKeyword('extends')) {
+            var angle = 0;
+            var paren = 0;
+            var bracket = 0;
+            while (!_eof) {
+              _skipWs();
+              if (_eof) break;
+              final ch = _peek();
+              if (ch == 0x27 || ch == 0x22) {
+                _parseStringLiteral();
+                continue;
+              }
+              if (ch == 0x60) {
+                _skipTemplateLiteralText();
+                continue;
+              }
+              if (ch == 0x7B && angle == 0 && paren == 0 && bracket == 0) break;
+              if (ch == 0x3C) angle++;
+              if (ch == 0x3E && angle > 0) angle--;
+              if (ch == 0x28) paren++;
+              if (ch == 0x29 && paren > 0) paren--;
+              if (ch == 0x5B) bracket++;
+              if (ch == 0x5D && bracket > 0) bracket--;
+              _pos++;
+            }
+          }
+          if (_peek() == 0x7B) {
+            _skipBalancedBraces();
+            return const ScEmptyStmt();
+          }
+        }
+      }
+      _pos = saved;
+    }
+    if (_peekKeyword('type')) {
+      final saved = _pos;
+      _matchKeyword('type');
+      if (!_hasLineBreakBeforeNextToken()) {
+        _skipWs();
+        if (!_eof && _isIdentStart(_peek())) {
+          _parseIdent();
+          _skipOptionalGenericParams();
+          if (_matchSym('=')) {
+            _skipTypeExpr(stopAtComma: false, stopAtAssign: false);
+            _consumeOptionalSemicolon();
+            return const ScEmptyStmt();
+          }
+        }
+      }
+      _pos = saved;
+    }
+    if (_peekKeyword('const')) {
+      final saved = _pos;
+      _matchKeyword('const');
+      if (!_hasLineBreakBeforeNextToken() && _peekKeyword('enum')) {
+        return _parseEnumDecl();
+      }
+      _pos = saved;
+    }
     if (_peekKeyword('enum')) return _parseEnumDecl();
+    // Skip TypeScript / ES decorators (`@decorator` / `@decorator(...)`)
+    while (_peek() == 0x40 /* @ */) {
+      _pos++;
+      _skipWs();
+      if (!_eof && _isIdentStart(_peek())) {
+        _parseIdent();
+        while (_matchSym('.')) {
+          if (!_eof && _isIdentStart(_peek())) _parseIdent();
+        }
+        _skipWs();
+        if (_peek() == 0x28 /* ( */) {
+          _skipBalanced('(', ')');
+        }
+      }
+      _skipWs();
+    }
+    if (_peekKeyword('abstract')) {
+      final saved = _pos;
+      _matchKeyword('abstract');
+      if (!_hasLineBreakBeforeNextToken() && _peekKeyword('class')) {
+        return _parseClassDecl();
+      }
+      _pos = saved;
+    }
+    if (_peekKeyword('class')) return _parseClassDecl();
     if (_peekKeyword('const') || _peekKeyword('let') || _peekKeyword('var')) {
       return _parseVarDecl();
     }
     if (_peekKeyword('async')) {
       final saved = _pos;
       _matchKeyword('async');
-      if (_peekKeyword('function')) {
+      if (!_hasLineBreakBeforeNextToken() && _peekKeyword('function')) {
         return _parseFuncDecl(isAsync: true);
       }
       _pos = saved;
@@ -874,23 +1340,49 @@ class ScriptingParser {
     if (_peekKeyword('return')) return _parseReturnStmt();
     if (_peekKeyword('break')) {
       _matchKeyword('break');
+      String? label;
+      if (!_hasLineBreakBeforeNextToken()) {
+        _skipWs();
+        if (!_eof && _isIdentStart(_peek())) {
+          label = _parseIdent();
+        }
+      }
       _consumeOptionalSemicolon();
-      return const ScBreakStmt();
+      return ScBreakStmt(label);
     }
     if (_peekKeyword('continue')) {
       _matchKeyword('continue');
+      String? label;
+      if (!_hasLineBreakBeforeNextToken()) {
+        _skipWs();
+        if (!_eof && _isIdentStart(_peek())) {
+          label = _parseIdent();
+        }
+      }
       _consumeOptionalSemicolon();
-      return const ScContinueStmt();
+      return ScContinueStmt(label);
     }
     if (_peekKeyword('throw')) {
       _matchKeyword('throw');
-      final arg = _parseExpr();
+      final arg = _parseSequenceExpr();
       _consumeOptionalSemicolon();
       return ScThrowStmt(arg);
     }
     if (_peekKeyword('try')) return _parseTryStmt();
 
-    final expr = _parseExpr();
+    // Optional labeled statement (`outer: for (...)`)
+    if (_isIdentStart(_peek())) {
+      final saved = _pos;
+      final label = _parseIdent();
+      _skipWs();
+      if (_peek() == 0x3A /* : */) {
+        _pos++;
+        return ScLabeledStmt(label, _parseStmt());
+      }
+      _pos = saved;
+    }
+
+    final expr = _parseSequenceExpr();
     _consumeOptionalSemicolon();
     return ScExprStmt(expr);
   }
@@ -913,8 +1405,18 @@ class ScriptingParser {
 
   ScStmt _parseImportDecl() {
     _matchKeyword('import');
-    // Skip `import type ...`
-    final isTypeOnly = _matchKeyword('type');
+    // Skip `import type ...` (but NOT `import type from './mod'` or `import type, { x } from './mod'`)
+    var isTypeOnly = false;
+    if (_peekKeyword('type')) {
+      final saved = _pos;
+      _matchKeyword('type');
+      _skipWs();
+      if (!_peekKeyword('from') && _peek() != 0x2C /* , */) {
+        isTypeOnly = true;
+      } else {
+        _pos = saved;
+      }
+    }
     _skipWs();
     if (_peek() == 0x27 || _peek() == 0x22) {
       final src = _parseStringLiteral();
@@ -944,6 +1446,10 @@ class ScriptingParser {
     }
     _matchKeyword('from');
     final source = _parseStringLiteral();
+    if (_matchKeyword('with') || _matchKeyword('assert')) {
+      _skipWs();
+      if (_peek() == 0x7B) _skipBalancedBraces();
+    }
     _consumeOptionalSemicolon();
     if (isTypeOnly) return const ScEmptyStmt();
     return ScImportDecl(
@@ -963,7 +1469,31 @@ class ScriptingParser {
         _matchSym('}');
         break;
       }
-      final isTypeItem = _matchKeyword('type');
+      // `import { type Foo }` vs `import { type, value }` vs `import { type as kind }`
+      var isTypeItem = false;
+      if (_peekKeyword('type')) {
+        final saved = _pos;
+        _matchKeyword('type');
+        _skipWs();
+        if (!_eof && _isIdentStart(_peek())) {
+          if (_peekKeyword('as')) {
+            final afterAs = _pos;
+            _matchKeyword('as');
+            if (_peekKeyword('as')) {
+              // `type as as local`
+              isTypeItem = true;
+              _pos = afterAs;
+            } else {
+              // `type as local` (value named `type` aliased to `local`)
+              _pos = saved;
+            }
+          } else {
+            isTypeItem = true;
+          }
+        } else {
+          _pos = saved;
+        }
+      }
       final imported = _parseIdent();
       var local = imported;
       if (_matchKeyword('as')) {
@@ -983,8 +1513,14 @@ class ScriptingParser {
   ScStmt _parseExportDecl() {
     _matchKeyword('export');
     if (_matchKeyword('type')) {
-      // Skip `export type Foo = ...` or `export type { ... }`
+      // Skip `export type Foo = ...`, `export type { ... }`, `export type * from '...'`
       _skipWs();
+      if (_matchSym('*')) {
+        if (_matchKeyword('as')) _parseIdent();
+        if (_matchKeyword('from')) _parseStringLiteral();
+        _consumeOptionalSemicolon();
+        return const ScEmptyStmt();
+      }
       if (_peek() == 0x7B) {
         _skipBalancedBraces();
         if (_matchKeyword('from')) _parseStringLiteral();
@@ -998,6 +1534,7 @@ class ScriptingParser {
       return const ScEmptyStmt();
     }
     if (_matchKeyword('default')) {
+      _skipDecorators();
       if (_peekKeyword('async')) {
         final saved = _pos;
         _matchKeyword('async');
@@ -1009,19 +1546,157 @@ class ScriptingParser {
       if (_peekKeyword('function')) {
         return ScExportDefaultDecl(_parseFuncDecl(isAsync: false, allowAnonymous: true));
       }
+      if (_peekKeyword('interface')) {
+        _matchKeyword('interface');
+        if (!_eof && _isIdentStart(_peek())) _parseIdent();
+        _skipOptionalGenericParams();
+        if (_matchKeyword('extends')) {
+          var angle = 0;
+          var paren = 0;
+          var bracket = 0;
+          while (!_eof) {
+            _skipWs();
+            if (_eof) break;
+            final ch = _peek();
+            if (ch == 0x27 || ch == 0x22) {
+              _parseStringLiteral();
+              continue;
+            }
+            if (ch == 0x7B && angle == 0 && paren == 0 && bracket == 0) break;
+            if (ch == 0x3C) angle++;
+            if (ch == 0x3E && angle > 0) angle--;
+            if (ch == 0x28) paren++;
+            if (ch == 0x29 && paren > 0) paren--;
+            if (ch == 0x5B) bracket++;
+            if (ch == 0x5D && bracket > 0) bracket--;
+            _pos++;
+          }
+        }
+        if (_peek() == 0x7B) _skipBalancedBraces();
+        return const ScEmptyStmt();
+      }
+      // Skip TypeScript / ES decorators (`@decorator` / `@decorator(...)`)
+    while (_peek() == 0x40 /* @ */) {
+      _pos++;
+      _skipWs();
+      if (!_eof && _isIdentStart(_peek())) {
+        _parseIdent();
+        while (_matchSym('.')) {
+          if (!_eof && _isIdentStart(_peek())) _parseIdent();
+        }
+        _skipWs();
+        if (_peek() == 0x28 /* ( */) {
+          _skipBalanced('(', ')');
+        }
+      }
+      _skipWs();
+    }
+    if (_peekKeyword('abstract')) {
+        final saved = _pos;
+        _matchKeyword('abstract');
+        if (_peekKeyword('class')) {
+          return ScExportDefaultDecl(_parseClassDecl(allowAnonymous: true));
+        }
+        _pos = saved;
+      }
+      if (_peekKeyword('class')) {
+        return ScExportDefaultDecl(_parseClassDecl(allowAnonymous: true));
+      }
       final expr = _parseExpr();
       _consumeOptionalSemicolon();
       return ScExportDefaultDecl(expr);
     }
+    if (_matchSym('*')) {
+      String? alias;
+      if (_matchKeyword('as')) {
+        alias = _parseIdent();
+      }
+      _matchKeyword('from');
+      final source = _parseStringLiteral();
+      _consumeOptionalSemicolon();
+      return ScExportAllDecl(source: source, alias: alias);
+    }
     if (_peek() == 0x7B) {
       final specs = _parseImportSpecifiers();
-      if (_matchKeyword('from')) _parseStringLiteral();
+      String? source;
+      if (_matchKeyword('from')) source = _parseStringLiteral();
       _consumeOptionalSemicolon();
-      return ScExportNamedDecl(specifiers: specs);
+      return ScExportNamedDecl(specifiers: specs, source: source);
     }
     final inner = _parseStmt();
     if (inner is ScEmptyStmt) return const ScEmptyStmt();
     return ScExportNamedDecl(declaration: inner);
+  }
+
+  void _skipDeclareStmt() {
+    _matchKeyword('declare');
+    _skipWs();
+    if (_matchKeyword('global') || _matchKeyword('module') || _matchKeyword('namespace')) {
+      _skipWs();
+      if (_peek() == 0x27 || _peek() == 0x22) {
+        _parseStringLiteral();
+      } else if (!_eof && _isIdentStart(_peek())) {
+        _parseIdent();
+        while (_matchSym('.')) {
+          _parseIdent();
+        }
+      }
+      _skipWs();
+      if (_peek() == 0x7B) _skipBalancedBraces();
+      _consumeOptionalSemicolon();
+      return;
+    }
+    if (_peekKeyword('interface') ||
+        _peekKeyword('type') ||
+        _peekKeyword('enum') ||
+        _peekKeyword('class') ||
+        _peekKeyword('abstract') ||
+        _peekKeyword('function') ||
+        _peekKeyword('async')) {
+      _parseStmt();
+      return;
+    }
+    if (_matchKeyword('const')) {
+      if (_peekKeyword('enum')) {
+        _parseEnumDecl();
+        _consumeOptionalSemicolon();
+        return;
+      }
+      if (!_eof && _isIdentStart(_peek())) {
+        _parseIdent();
+        _skipTypeAnnotation();
+        _consumeOptionalSemicolon();
+        return;
+      }
+    }
+    if (_matchKeyword('let') || _matchKeyword('var')) {
+      if (!_eof && _isIdentStart(_peek())) {
+        _parseIdent();
+        _skipTypeAnnotation();
+        _consumeOptionalSemicolon();
+        return;
+      }
+    }
+    while (!_eof) {
+      if (_hasLineBreakBeforeNextToken()) break;
+      _skipWs();
+      if (_eof) break;
+      final c = _peek();
+      if (c == 0x3B /* ; */) {
+        _pos++;
+        break;
+      }
+      if (c == 0x7B /* { */) {
+        _skipBalancedBraces();
+        _consumeOptionalSemicolon();
+        break;
+      }
+      if (c == 0x27 || c == 0x22) {
+        _parseStringLiteral();
+        continue;
+      }
+      _pos++;
+    }
   }
 
   ScEnumDecl _parseEnumDecl() {
@@ -1047,6 +1722,250 @@ class ScriptingParser {
       }
     }
     return ScEnumDecl(name: name, members: members);
+  }
+
+  ScClassDecl _parseClassDecl({bool allowAnonymous = false}) {
+    _matchKeyword('class');
+    _skipWs();
+    final name = (!_eof &&
+            _isIdentStart(_peek()) &&
+            !_peekKeyword('extends') &&
+            !_peekKeyword('implements'))
+        ? _parseIdent()
+        : (allowAnonymous ? 'default' : _fail('缺少类名'));
+    _skipOptionalGenericParams();
+
+    ScExpr? superClass;
+    if (_matchKeyword('extends')) {
+      ScExpr expr = ScIdentExpr(_parseIdent());
+      while (_matchSym('.')) {
+        expr = ScMemberExpr(object: expr, property: ScLiteralExpr(_parseIdent()));
+      }
+      _skipOptionalGenericParams();
+      superClass = expr;
+    }
+
+    if (_matchKeyword('implements')) {
+      var angle = 0;
+      var paren = 0;
+      var bracket = 0;
+      while (!_eof) {
+        _skipWs();
+        if (_eof) break;
+        final ch = _peek();
+        if (ch == 0x27 || ch == 0x22) {
+          _parseStringLiteral();
+          continue;
+        }
+        if (ch == 0x60) {
+          _skipTemplateLiteralText();
+          continue;
+        }
+        if (ch == 0x7B && angle == 0 && paren == 0 && bracket == 0) break;
+        if (ch == 0x3C) angle++;
+        if (ch == 0x3E && angle > 0) angle--;
+        if (ch == 0x28) paren++;
+        if (ch == 0x29 && paren > 0) paren--;
+        if (ch == 0x5B) bracket++;
+        if (ch == 0x5D && bracket > 0) bracket--;
+        _pos++;
+      }
+    }
+
+    _expectSym('{');
+    final fields = <ScClassField>[];
+    final methods = <ScClassMethod>[];
+    while (true) {
+      _skipWs();
+      if (_eof || _peek() == 0x7D) {
+        _expectSym('}');
+        break;
+      }
+      if (_peek() == 0x3B) {
+        _pos++;
+        continue;
+      }
+      _skipDecorators();
+      if (_peek() == 0x7D) {
+        _expectSym('}');
+        break;
+      }
+
+      var isStatic = false;
+      var isAsync = false;
+      var kind = 'method';
+
+      // Skip TS visibility & modifier keywords (only when followed by a member name/token)
+      bool matchClassModifier(String kw, {bool allowBrace = false}) {
+        if (!_peekKeyword(kw)) return false;
+        final s = _pos;
+        _matchKeyword(kw);
+        _skipWs();
+        final next = _peek();
+        if (next == 0x28 /* ( */ ||
+            next == 0x3C /* < generic method literally named get<T>() / set<T>() */ ||
+            next == 0x3D /* = */ ||
+            next == 0x3A /* : */ ||
+            next == 0x3B /* ; */ ||
+            next == 0x3F /* ? */ ||
+            next == 0x21 /* ! */ ||
+            next == 0x7D /* } */ ||
+            (!allowBrace && next == 0x7B)) {
+          _pos = s;
+          return false;
+        }
+        return true;
+      }
+
+      while (true) {
+        if (matchClassModifier('public') ||
+            matchClassModifier('private') ||
+            matchClassModifier('protected') ||
+            matchClassModifier('readonly') ||
+            matchClassModifier('override') ||
+            matchClassModifier('declare') ||
+            matchClassModifier('abstract')) {
+          continue;
+        }
+        if (matchClassModifier('static', allowBrace: true)) {
+          isStatic = true;
+          continue;
+        }
+        if (matchClassModifier('async')) {
+          isAsync = true;
+          continue;
+        }
+        if (matchClassModifier('get')) {
+          kind = 'get';
+          continue;
+        }
+        if (matchClassModifier('set')) {
+          kind = 'set';
+          continue;
+        }
+        break;
+      }
+
+      _skipWs();
+      // ES2022 `static { ... }` block
+      if (isStatic && _peek() == 0x7B) {
+        _skipBalancedBraces();
+        continue;
+      }
+      if (_peek() == 0x2A /* generator method `*foo()` */) {
+        _pos++;
+        _skipWs();
+      }
+      if (_peek() == 0x23 /* private `#field` */) {
+        _pos++;
+      }
+      String memberName;
+      if (_peek() == 0x5B /* computed `[expr]` member/method OR TS index signature `[k: string]: T` */) {
+        final bracketStart = _pos;
+        _pos++;
+        _skipWs();
+        // Check for TS index signature `[key: string]: ValueType;`
+        var isIndexSig = false;
+        if (!_eof && _isIdentStart(_peek())) {
+          final afterBracket = _pos;
+          _parseIdent();
+          _skipWs();
+          if (_peek() == 0x3A /* : */) {
+            isIndexSig = true;
+            _skipTypeAnnotation();
+            _expectSym(']');
+            _skipTypeAnnotation();
+            _consumeOptionalSemicolon();
+          } else {
+            _pos = afterBracket;
+          }
+        }
+        if (isIndexSig) continue;
+        _pos = bracketStart + 1;
+        _parseSequenceExpr();
+        _expectSym(']');
+        memberName = '__computed__';
+      } else {
+        memberName = _parsePropertyName();
+      }
+      _skipWs();
+      if (_peek() == 0x3F || _peek() == 0x21 /* TS optional `?` or definite `!` */) {
+        _pos++;
+      }
+      _skipOptionalGenericParams();
+      _skipWs();
+
+      if (_peek() == 0x28 /* method / constructor / get / set */) {
+        final params = _parseClassFuncParams();
+        _skipTypeAnnotation();
+        if (_peek() == 0x7B) {
+          final body = _parseBlockStmt();
+          final resolvedKind = memberName == 'constructor' ? 'constructor' : kind;
+          methods.add(
+            ScClassMethod(
+              name: memberName,
+              params: params,
+              body: body,
+              isStatic: isStatic,
+              isAsync: isAsync,
+              kind: resolvedKind,
+            ),
+          );
+        } else {
+          // Ambient / overload signature without body
+          _consumeOptionalSemicolon();
+        }
+      } else {
+        _skipTypeAnnotation();
+        ScExpr? init;
+        if (_matchSym('=')) {
+          init = _parseAssignment();
+        }
+        _consumeOptionalSemicolon();
+        fields.add(ScClassField(name: memberName, init: init, isStatic: isStatic));
+      }
+    }
+
+    return ScClassDecl(
+      name: name,
+      superClass: superClass,
+      fields: fields,
+      methods: methods,
+    );
+  }
+
+  /// Like [_parseFuncParams], also handles TS constructor parameter properties (`public`/`private`/`readonly`).
+  List<ScFuncParam> _parseClassFuncParams() {
+    _expectSym('(');
+    final params = <ScFuncParam>[];
+    while (true) {
+      _skipWs();
+      if (_eof || _peek() == 0x29) {
+        _expectSym(')');
+        break;
+      }
+      _skipDecorators();
+      var isParamProp = false;
+      while (_matchKeyword('public') ||
+          _matchKeyword('private') ||
+          _matchKeyword('protected') ||
+          _matchKeyword('readonly') ||
+          _matchKeyword('override')) {
+        isParamProp = true;
+      }
+      final isRest = _matchSym('...');
+      final pat = _parsePattern(allowDefault: !isRest);
+      _skipTypeAnnotation();
+      final isExplicitThis = params.isEmpty && !isRest && pat is ScIdentPattern && pat.name == 'this';
+      if (!isExplicitThis) {
+        params.add(ScFuncParam(pattern: pat, isRest: isRest, isParameterProperty: isParamProp));
+      }
+      if (!_matchSym(',')) {
+        _expectSym(')');
+        break;
+      }
+    }
+    return params;
   }
 
   ScVarDecl _parseVarDecl({bool consumeSemi = true}) {
@@ -1098,6 +2017,9 @@ class ScriptingParser {
           break;
         }
       }
+      _skipWs();
+      if (_peek() == 0x3F || _peek() == 0x21 /* optional `?` or definite `!` */) _pos++;
+      _skipTypeAnnotation();
       ScExpr? def;
       if (allowDefault && _matchSym('=')) def = _parseAssignment();
       base = ScArrayPattern(els, restName: restName, defaultValue: def);
@@ -1118,7 +2040,15 @@ class ScriptingParser {
           _expectSym('}');
           break;
         }
-        final key = _parsePropertyName();
+        String key;
+        if (_peek() == 0x5B /* computed `[k]: v` */) {
+          _pos++;
+          final kExpr = _parseExpr();
+          _expectSym(']');
+          key = kExpr is ScLiteralExpr ? kExpr.value.toString() : '';
+        } else {
+          key = _parsePropertyName();
+        }
         ScPattern inner;
         if (_matchSym(':')) {
           inner = _parsePattern();
@@ -1133,13 +2063,16 @@ class ScriptingParser {
           break;
         }
       }
+      _skipWs();
+      if (_peek() == 0x3F || _peek() == 0x21 /* optional `?` or definite `!` */) _pos++;
+      _skipTypeAnnotation();
       ScExpr? def;
       if (allowDefault && _matchSym('=')) def = _parseAssignment();
       base = ScObjectPattern(props, restName: restName, defaultValue: def);
     } else {
       final name = _parseIdent();
       _skipWs();
-      if (_peek() == 0x3F /* optional param `?` */) _pos++;
+      if (_peek() == 0x3F || _peek() == 0x21 /* optional `?` or definite `!` */) _pos++;
       _skipTypeAnnotation();
       ScExpr? def;
       if (allowDefault && _matchSym('=')) def = _parseAssignment();
@@ -1157,10 +2090,14 @@ class ScriptingParser {
         _expectSym(')');
         break;
       }
+      _skipDecorators();
       final isRest = _matchSym('...');
       final pat = _parsePattern(allowDefault: !isRest);
       _skipTypeAnnotation();
-      params.add(ScFuncParam(pattern: pat, isRest: isRest));
+      final isExplicitThis = params.isEmpty && !isRest && pat is ScIdentPattern && pat.name == 'this';
+      if (!isExplicitThis) {
+        params.add(ScFuncParam(pattern: pat, isRest: isRest));
+      }
       if (!_matchSym(',')) {
         _expectSym(')');
         break;
@@ -1169,15 +2106,25 @@ class ScriptingParser {
     return params;
   }
 
-  ScFuncDecl _parseFuncDecl({required bool isAsync, bool allowAnonymous = false}) {
+  ScStmt _parseFuncDecl({required bool isAsync, bool allowAnonymous = false}) {
     _matchKeyword('function');
     _skipWs();
+    if (_peek() == 0x2A /* generator `function*` */) {
+      _pos++;
+      _skipWs();
+    }
     final name = (!_eof && _isIdentStart(_peek()))
         ? _parseIdent()
         : (allowAnonymous ? 'default' : _fail('缺少函数名'));
     _skipOptionalGenericParams();
     final params = _parseFuncParams();
     _skipTypeAnnotation();
+    _skipWs();
+    if (_peek() != 0x7B) {
+      // TypeScript function overload signature without body
+      _consumeOptionalSemicolon();
+      return const ScEmptyStmt();
+    }
     final body = _parseBlockStmt();
     return ScFuncDecl(name: name, params: params, body: body, isAsync: isAsync);
   }
@@ -1185,7 +2132,7 @@ class ScriptingParser {
   ScIfStmt _parseIfStmt() {
     _matchKeyword('if');
     _expectSym('(');
-    final test = _parseExpr();
+    final test = _parseSequenceExpr();
     _expectSym(')');
     final cons = _parseStmt();
     ScStmt? alt;
@@ -1198,7 +2145,7 @@ class ScriptingParser {
   ScWhileStmt _parseWhileStmt() {
     _matchKeyword('while');
     _expectSym('(');
-    final test = _parseExpr();
+    final test = _parseSequenceExpr();
     _expectSym(')');
     final body = _parseStmt();
     return ScWhileStmt(test: test, body: body);
@@ -1209,7 +2156,7 @@ class ScriptingParser {
     final body = _parseStmt();
     _matchKeyword('while');
     _expectSym('(');
-    final test = _parseExpr();
+    final test = _parseSequenceExpr();
     _expectSym(')');
     _consumeOptionalSemicolon();
     return ScDoWhileStmt(body: body, test: test);
@@ -1217,18 +2164,21 @@ class ScriptingParser {
 
   ScStmt _parseForStmt() {
     _matchKeyword('for');
+    _matchKeyword('await'); // ES2018 `for await (const x of ...)`
     _expectSym('(');
     _skipWs();
     if (_peekKeyword('const') || _peekKeyword('let') || _peekKeyword('var')) {
       final saved = _pos;
       final kind = _matchKeyword('const')
           ? 'const'
-          : (_matchKeyword('let') ? 'let' : 'var');
+          : (_matchKeyword('let')
+              ? 'let'
+              : (_matchKeyword('var') ? 'var' : 'var'));
       final pat = _parsePattern(allowDefault: false);
       _skipTypeAnnotation();
       if (_matchKeyword('of') || _matchKeyword('in')) {
         final isIn = _src.substring(_pos - 2, _pos) == 'in';
-        final right = _parseExpr();
+        final right = _parseSequenceExpr();
         _expectSym(')');
         final body = _parseStmt();
         return ScForOfInStmt(
@@ -1240,6 +2190,26 @@ class ScriptingParser {
         );
       }
       _pos = saved;
+    } else if (_peek() != 0x3B) {
+      // Bare `for (x of list)` / `for (k in obj)` without decl keyword
+      final saved = _pos;
+      try {
+        final pat = _parsePattern(allowDefault: false);
+        if (_matchKeyword('of') || _matchKeyword('in')) {
+          final isIn = _src.substring(_pos - 2, _pos) == 'in';
+          final right = _parseSequenceExpr();
+          _expectSym(')');
+          final body = _parseStmt();
+          return ScForOfInStmt(
+            isIn: isIn,
+            declKind: null,
+            left: pat,
+            right: right,
+            body: body,
+          );
+        }
+      } catch (_) {}
+      _pos = saved;
     }
 
     ScNode? init;
@@ -1247,17 +2217,17 @@ class ScriptingParser {
       if (_peekKeyword('const') || _peekKeyword('let') || _peekKeyword('var')) {
         init = _parseVarDecl(consumeSemi: false);
       } else {
-        init = _parseExpr();
+        init = _parseSequenceExpr();
       }
     }
     _expectSym(';');
     ScExpr? test;
     _skipWs();
-    if (_peek() != 0x3B) test = _parseExpr();
+    if (_peek() != 0x3B) test = _parseSequenceExpr();
     _expectSym(';');
     ScExpr? update;
     _skipWs();
-    if (_peek() != 0x29) update = _parseExpr();
+    if (_peek() != 0x29) update = _parseSequenceExpr();
     _expectSym(')');
     final body = _parseStmt();
     return ScForStmt(init: init, test: test, update: update, body: body);
@@ -1266,7 +2236,7 @@ class ScriptingParser {
   ScSwitchStmt _parseSwitchStmt() {
     _matchKeyword('switch');
     _expectSym('(');
-    final disc = _parseExpr();
+    final disc = _parseSequenceExpr();
     _expectSym(')');
     _expectSym('{');
     final cases = <ScSwitchCase>[];
@@ -1278,7 +2248,7 @@ class ScriptingParser {
       }
       ScExpr? test;
       if (_matchKeyword('case')) {
-        test = _parseExpr();
+        test = _parseSequenceExpr();
         _expectSym(':');
       } else if (_matchKeyword('default')) {
         _expectSym(':');
@@ -1310,7 +2280,7 @@ class ScriptingParser {
       _consumeOptionalSemicolon();
       return const ScReturnStmt(null);
     }
-    final expr = _parseExpr();
+    final expr = _parseSequenceExpr();
     _consumeOptionalSemicolon();
     return ScReturnStmt(expr);
   }
@@ -1319,13 +2289,19 @@ class ScriptingParser {
     _matchKeyword('try');
     final block = _parseBlockStmt();
     String? catchParam;
+    ScPattern? catchPattern;
     ScBlockStmt? catchBlock;
     ScBlockStmt? finallyBlock;
     if (_matchKeyword('catch')) {
       if (_matchSym('(')) {
-        catchParam = _parseIdent();
+        final pat = _parsePattern(allowDefault: false);
         _skipTypeAnnotation();
         _expectSym(')');
+        if (pat is ScIdentPattern) {
+          catchParam = pat.name;
+        } else {
+          catchPattern = pat;
+        }
       }
       catchBlock = _parseBlockStmt();
     }
@@ -1335,6 +2311,7 @@ class ScriptingParser {
     return ScTryStmt(
       block: block,
       catchParam: catchParam,
+      catchPattern: catchPattern,
       catchBlock: catchBlock,
       finallyBlock: finallyBlock,
     );
@@ -1346,13 +2323,41 @@ class ScriptingParser {
 
   ScExpr _parseExpr() => _parseAssignment();
 
+  ScExpr _parseSequenceExpr() {
+    final first = _parseAssignment();
+    _skipWs();
+    if (_peek() != 0x2C /* , */) return first;
+    final list = <ScExpr>[first];
+    while (_matchSym(',')) {
+      list.add(_parseAssignment());
+    }
+    return ScSequenceExpr(list);
+  }
+
   ScExpr _parseAssignment() {
     final arrow = _tryParseArrowFunction();
     if (arrow != null) return arrow;
 
     final left = _parseConditional();
     _skipWs();
-    for (final op in const ['??=', '||=', '&&=', '+=', '-=', '*=', '/=', '%=', '=']) {
+    for (final op in const [
+      '>>>=',
+      '??=',
+      '||=',
+      '&&=',
+      '**=',
+      '<<=',
+      '>>=',
+      '+=',
+      '-=',
+      '*=',
+      '/=',
+      '%=',
+      '&=',
+      '|=',
+      '^=',
+      '=',
+    ]) {
       if (_startsWith(op)) {
         // Guard against `==`, `===`, `=>`
         if (op == '=' && (_startsWith('==') || _startsWith('=>'))) continue;
@@ -1368,15 +2373,32 @@ class ScriptingParser {
     final saved = _pos;
     _skipWs();
     var isAsync = false;
-    if (_matchKeyword('async')) {
-      isAsync = true;
-      _skipWs();
+    if (_peekKeyword('async')) {
+      final afterAsyncSave = _pos;
+      _matchKeyword('async');
+      if (!_hasLineBreakBeforeNextToken()) {
+        _skipWs();
+        if (!_startsWith('=>')) {
+          isAsync = true;
+        } else {
+          _pos = afterAsyncSave;
+        }
+      } else {
+        _pos = afterAsyncSave;
+      }
     }
+    List<ScFuncParam> params;
     try {
-      List<ScFuncParam> params;
+      // Support TS generic arrow function `<T,>(x: T) => ...` or `<T extends Foo>(x: T) => ...`
+      if (_peek() == 0x3C /* < */) {
+        if (!_trySkipGenericCallTypeArgs()) {
+          _pos = saved;
+          return null;
+        }
+      }
       if (_peek() == 0x28 /* ( */) {
         params = _parseFuncParams();
-        _skipTypeAnnotation();
+        _skipTypeAnnotation(stopAtArrow: true);
       } else if (!_eof && _isIdentStart(_peek())) {
         final name = _parseIdent();
         params = [ScFuncParam(pattern: ScIdentPattern(name))];
@@ -1388,13 +2410,15 @@ class ScriptingParser {
         _pos = saved;
         return null;
       }
-      _skipWs();
-      final ScNode body = _peek() == 0x7B ? _parseBlockStmt() : _parseAssignment();
-      return ScFuncExpr(params: params, body: body, isAsync: isAsync);
     } catch (_) {
       _pos = saved;
       return null;
     }
+    // Committed past `=>`: parse body OUTSIDE speculative try/catch so real errors in
+    // arrow bodies are NEVER swallowed or misreported as `缺少符号 ")"` on the arrow header!
+    _skipWs();
+    final ScNode body = _peek() == 0x7B ? _parseBlockStmt() : _parseAssignment();
+    return ScFuncExpr(params: params, body: body, isAsync: isAsync);
   }
 
   ScExpr _parseConditional() {
@@ -1428,12 +2452,54 @@ class ScriptingParser {
   }
 
   ScExpr _parseLogicalAnd() {
-    var left = _parseEquality();
+    var left = _parseBitwiseOr();
     while (true) {
       _skipWs();
       if (_startsWith('&&') && !_startsWith('&&=')) {
         _pos += 2;
-        left = ScBinaryExpr('&&', left, _parseEquality());
+        left = ScBinaryExpr('&&', left, _parseBitwiseOr());
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  ScExpr _parseBitwiseOr() {
+    var left = _parseBitwiseXor();
+    while (true) {
+      _skipWs();
+      if (_peek() == 0x7C /* | */ && _peek(1) != 0x7C && _peek(1) != 0x3D) {
+        _pos++;
+        left = ScBinaryExpr('|', left, _parseBitwiseXor());
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  ScExpr _parseBitwiseXor() {
+    var left = _parseBitwiseAnd();
+    while (true) {
+      _skipWs();
+      if (_peek() == 0x5E /* ^ */ && _peek(1) != 0x3D) {
+        _pos++;
+        left = ScBinaryExpr('^', left, _parseBitwiseAnd());
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  ScExpr _parseBitwiseAnd() {
+    var left = _parseEquality();
+    while (true) {
+      _skipWs();
+      if (_peek() == 0x26 /* & */ && _peek(1) != 0x26 && _peek(1) != 0x3D) {
+        _pos++;
+        left = ScBinaryExpr('&', left, _parseEquality());
       } else {
         break;
       }
@@ -1465,27 +2531,52 @@ class ScriptingParser {
   }
 
   ScExpr _parseRelational() {
-    var left = _parseAdditive();
+    var left = _parseShift();
     while (true) {
       _skipWs();
       if (_startsWith('<=')) {
         _pos += 2;
-        left = ScBinaryExpr('<=', left, _parseAdditive());
+        left = ScBinaryExpr('<=', left, _parseShift());
       } else if (_startsWith('>=')) {
         _pos += 2;
-        left = ScBinaryExpr('>=', left, _parseAdditive());
-      } else if (_peek() == 0x3C /* < */) {
+        left = ScBinaryExpr('>=', left, _parseShift());
+      } else if (_peek() == 0x3C /* < */ && _peek(1) != 0x3C) {
         _pos++;
-        left = ScBinaryExpr('<', left, _parseAdditive());
-      } else if (_peek() == 0x3E /* > */) {
+        left = ScBinaryExpr('<', left, _parseShift());
+      } else if (_peek() == 0x3E /* > */ && _peek(1) != 0x3E) {
         _pos++;
-        left = ScBinaryExpr('>', left, _parseAdditive());
+        left = ScBinaryExpr('>', left, _parseShift());
       } else if (_matchKeyword('in')) {
-        left = ScBinaryExpr('in', left, _parseAdditive());
+        left = ScBinaryExpr('in', left, _parseShift());
       } else if (_matchKeyword('instanceof')) {
-        left = ScBinaryExpr('instanceof', left, _parseAdditive());
+        left = ScBinaryExpr('instanceof', left, _parseShift());
       } else if (_matchKeyword('as') || _matchKeyword('satisfies')) {
-        _skipTypeExpr();
+        _skipTypeExpr(
+          stopAtComma: true,
+          stopAtAssign: true,
+          stopAtArrow: false,
+          stopAtExprOp: true,
+        );
+      } else {
+        break;
+      }
+    }
+    return left;
+  }
+
+  ScExpr _parseShift() {
+    var left = _parseAdditive();
+    while (true) {
+      _skipWs();
+      if (_startsWith('>>>') && !_startsWith('>>>=')) {
+        _pos += 3;
+        left = ScBinaryExpr('>>>', left, _parseAdditive());
+      } else if (_startsWith('>>') && !_startsWith('>>=') && !_startsWith('>>>')) {
+        _pos += 2;
+        left = ScBinaryExpr('>>', left, _parseAdditive());
+      } else if (_startsWith('<<') && !_startsWith('<<=')) {
+        _pos += 2;
+        left = ScBinaryExpr('<<', left, _parseAdditive());
       } else {
         break;
       }
@@ -1535,7 +2626,7 @@ class ScriptingParser {
   ScExpr _parseExponent() {
     final left = _parseUnary();
     _skipWs();
-    if (_startsWith('**')) {
+    if (_startsWith('**') && !_startsWith('**=')) {
       _pos += 2;
       return ScBinaryExpr('**', left, _parseExponent());
     }
@@ -1546,6 +2637,13 @@ class ScriptingParser {
     _skipWs();
     if (_matchKeyword('await')) {
       return ScAwaitExpr(_parseUnary());
+    }
+    if (_matchKeyword('yield')) {
+      _matchSym('*');
+      if (_hasLineBreakBeforeNextToken() || _peek() == 0x3B || _peek() == 0x7D || _peek() == 0x29) {
+        return const ScLiteralExpr(null);
+      }
+      return _parseAssignment();
     }
     if (_matchKeyword('typeof')) {
       return ScUnaryExpr('typeof', _parseUnary());
@@ -1587,6 +2685,8 @@ class ScriptingParser {
   ScExpr _parsePostfix() {
     var expr = _parseCallOrMember();
     while (true) {
+      if (_hasLineBreakBeforeNextToken()) break;
+      final beforeWs = _pos;
       _skipWs();
       if (_startsWith('++')) {
         _pos += 2;
@@ -1597,6 +2697,7 @@ class ScriptingParser {
       } else if (_peek() == 0x21 /* TS non-null `!` */ && _peek(1) != 0x3D) {
         _pos++;
       } else {
+        _pos = beforeWs;
         break;
       }
     }
@@ -1613,6 +2714,13 @@ class ScriptingParser {
         if (_matchSym('.')) {
           final prop = _parseIdent();
           target = ScMemberExpr(object: target, property: ScLiteralExpr(prop));
+        } else if (_peek() == 0x5B /* new obj[key](...) */) {
+          _pos++;
+          final prop = _parseSequenceExpr();
+          _expectSym(']');
+          target = ScMemberExpr(object: target, property: prop, computed: true);
+        } else if (_peek() == 0x21 && _peek(1) != 0x3D) {
+          _pos++;
         } else {
           break;
         }
@@ -1628,39 +2736,77 @@ class ScriptingParser {
   ScExpr _parseMemberAndCallSuffix(ScExpr initial) {
     var expr = initial;
     while (true) {
+      final beforeWs = _pos;
+      final hadLineBreak = _hasLineBreakBeforeNextToken();
       _skipWs();
-      if (_startsWith('?.')) {
+      if (!hadLineBreak &&
+          _peek() == 0x21 /* TS non-null `!` in chain: `user!.name`, `ref.current!.focus()` */ &&
+          _peek(1) != 0x3D) {
+        _pos++;
+      } else if (_startsWith('?.')) {
         _pos += 2;
         _skipWs();
-        if (_peek() == 0x28 /* ?.( */) {
+        if (_peek() == 0x3C && _trySkipGenericCallTypeArgs()) {
+          expr = ScCallExpr(callee: expr, args: _parseCallArgs(), optional: true);
+        } else if (_peek() == 0x28 /* ?.( */) {
           expr = ScCallExpr(callee: expr, args: _parseCallArgs(), optional: true);
         } else if (_peek() == 0x5B /* ?.[ */) {
           _pos++;
-          final prop = _parseExpr();
+          final prop = _parseSequenceExpr();
           _expectSym(']');
           expr = ScMemberExpr(object: expr, property: prop, computed: true, optional: true);
         } else {
+          if (_peek() == 0x23 /* private `#field` */) _pos++;
           final prop = _parseIdent();
           expr = ScMemberExpr(object: expr, property: ScLiteralExpr(prop), optional: true);
         }
       } else if (_peek() == 0x2E /* . */ && !_startsWith('...')) {
         _pos++;
+        _skipWs();
+        if (_peek() == 0x23 /* private `#field` */) _pos++;
         final prop = _parseIdent();
         expr = ScMemberExpr(object: expr, property: ScLiteralExpr(prop));
       } else if (_peek() == 0x5B /* [ */) {
         _pos++;
-        final prop = _parseExpr();
+        final prop = _parseSequenceExpr();
         _expectSym(']');
         expr = ScMemberExpr(object: expr, property: prop, computed: true);
       } else if (_peek() == 0x3C && _trySkipGenericCallTypeArgs()) {
-        expr = ScCallExpr(callee: expr, args: _parseCallArgs());
+        if (_peek() == 0x60) {
+          expr = _desugarTaggedTemplate(expr, _parseTemplateLiteral());
+        } else {
+          expr = ScCallExpr(callee: expr, args: _parseCallArgs());
+        }
       } else if (_peek() == 0x28 /* ( */) {
         expr = ScCallExpr(callee: expr, args: _parseCallArgs());
+      } else if (_peek() == 0x60 /* tagged template literal tag`...` */) {
+        expr = _desugarTaggedTemplate(expr, _parseTemplateLiteral());
       } else {
+        _pos = beforeWs;
         break;
       }
     }
     return expr;
+  }
+
+  ScCallExpr _desugarTaggedTemplate(ScExpr tag, ScTemplateLiteralExpr tpl) {
+    final quasis = <ScArrayEntry>[];
+    final values = <ScCallArg>[];
+    var pendingText = '';
+    for (final part in tpl.parts) {
+      if (part.expr != null) {
+        quasis.add(ScArrayEntry(ScLiteralExpr(pendingText)));
+        pendingText = '';
+        values.add(ScCallArg(part.expr!));
+      } else {
+        pendingText += part.text ?? '';
+      }
+    }
+    quasis.add(ScArrayEntry(ScLiteralExpr(pendingText)));
+    return ScCallExpr(
+      callee: tag,
+      args: <ScCallArg>[ScCallArg(ScArrayExpr(quasis)), ...values],
+    );
   }
 
   List<ScCallArg> _parseCallArgs() {
@@ -1689,14 +2835,14 @@ class ScriptingParser {
 
     final c = _peek();
 
-    // JSX Element or Fragment
+    // JSX Element/Fragment OR legacy TS `<Type>expr` assertion
     if (c == 0x3C /* < */) {
-      return _parseJsxElement();
+      return _parseJsxOrAngleTypeCast();
     }
-    // Grouping `(expr)`
+    // Grouping `(expr)` or sequence `(a, b)`
     if (c == 0x28 /* ( */) {
       _pos++;
-      final inner = _parseExpr();
+      final inner = _parseSequenceExpr();
       _expectSym(')');
       return inner;
     }
@@ -1707,6 +2853,10 @@ class ScriptingParser {
     // Object literal `{...}`
     if (c == 0x7B /* { */) {
       return _parseObjectLiteral();
+    }
+    // Class expression `class extends Foo { ... }`
+    if (_peekKeyword('class')) {
+      return ScClassExpr(_parseClassDecl(allowAnonymous: true));
     }
     // String literal
     if (c == 0x27 || c == 0x22) {
@@ -1753,6 +2903,10 @@ class ScriptingParser {
   ScFuncExpr _parseFuncExpr({required bool isAsync}) {
     _matchKeyword('function');
     _skipWs();
+    if (_peek() == 0x2A /* generator `function*` */) {
+      _pos++;
+      _skipWs();
+    }
     String? name;
     if (!_eof && _isIdentStart(_peek())) {
       name = _parseIdent();
@@ -1800,41 +2954,110 @@ class ScriptingParser {
       if (_matchSym('...')) {
         final spread = _parseAssignment();
         entries.add(ScObjectEntry(value: spread, isSpread: true));
-      } else if (_peek() == 0x5B /* computed [key]: val */) {
-        _pos++;
-        final keyExpr = _parseExpr();
-        _expectSym(']');
-        _expectSym(':');
-        final val = _parseAssignment();
-        entries.add(ScObjectEntry(keyExpr: keyExpr, value: val));
       } else {
-        final isAsyncMethod = _peekKeyword('async') && () {
+        var isAsyncMethod = false;
+        var entryKind = 'value';
+        var isGenerator = false;
+        bool looksLikePropModifier(String kw) {
+          if (!_peekKeyword(kw)) return false;
           final s = _pos;
-          _matchKeyword('async');
+          _matchKeyword(kw);
           _skipWs();
-          final looksLikeMethod = _isIdentStart(_peek());
+          final next = _peek();
           _pos = s;
-          return looksLikeMethod;
-        }();
-        if (isAsyncMethod) _matchKeyword('async');
-        final key = _parsePropertyName();
-        _skipWs();
-        if (_peek() == 0x28 /* shorthand method foo() {} */) {
-          final params = _parseFuncParams();
-          _skipTypeAnnotation();
-          final body = _parseBlockStmt();
-          entries.add(
-            ScObjectEntry(
-              staticKey: key,
-              value: ScFuncExpr(name: key, params: params, body: body, isAsync: isAsyncMethod),
-            ),
-          );
-        } else if (_matchSym(':')) {
-          final val = _parseAssignment();
-          entries.add(ScObjectEntry(staticKey: key, value: val));
+          return next != 0x3A /* : */ &&
+              next != 0x2C /* , */ &&
+              next != 0x7D /* } */ &&
+              next != 0x28 /* ( */ &&
+              next != 0x3D /* = */ &&
+              (_isIdentStart(next) ||
+                  next == 0x5B /* [ */ ||
+                  next == 0x27 ||
+                  next == 0x22 ||
+                  next == 0x2A ||
+                  _isDigit(next));
+        }
+
+        if (looksLikePropModifier('async')) {
+          _matchKeyword('async');
+          isAsyncMethod = true;
+          _skipWs();
+        } else if (looksLikePropModifier('get')) {
+          _matchKeyword('get');
+          entryKind = 'get';
+          _skipWs();
+        } else if (looksLikePropModifier('set')) {
+          _matchKeyword('set');
+          entryKind = 'set';
+          _skipWs();
+        }
+        if (_peek() == 0x2A /* generator method `*foo()` */) {
+          _pos++;
+          isGenerator = true;
+          _skipWs();
+        }
+
+        if (_peek() == 0x5B /* computed `[key]: val` or `[key]() {}` */) {
+          _pos++;
+          final keyExpr = _parseSequenceExpr();
+          _expectSym(']');
+          _skipOptionalGenericParams();
+          _skipWs();
+          if (_peek() == 0x28) {
+            final params = _parseFuncParams();
+            _skipTypeAnnotation();
+            final body = _parseBlockStmt();
+            entries.add(
+              ScObjectEntry(
+                keyExpr: keyExpr,
+                kind: entryKind,
+                value: ScFuncExpr(
+                  params: params,
+                  body: body,
+                  isAsync: isAsyncMethod && entryKind == 'value' && !isGenerator,
+                ),
+              ),
+            );
+          } else {
+            _expectSym(':');
+            final val = _parseAssignment();
+            entries.add(ScObjectEntry(keyExpr: keyExpr, value: val));
+          }
         } else {
-          // Shorthand `{ count }` -> `{ count: count }`
-          entries.add(ScObjectEntry(staticKey: key, value: ScIdentExpr(key)));
+          final key = _parsePropertyName();
+          _skipOptionalGenericParams();
+          _skipWs();
+          if (_peek() == 0x28 /* shorthand/getter/setter/generator method `foo() {}` */) {
+            final params = _parseFuncParams();
+            _skipTypeAnnotation();
+            final body = _parseBlockStmt();
+            entries.add(
+              ScObjectEntry(
+                staticKey: key,
+                kind: entryKind,
+                value: ScFuncExpr(
+                  name: key,
+                  params: params,
+                  body: body,
+                  isAsync: isAsyncMethod && entryKind == 'value' && !isGenerator,
+                ),
+              ),
+            );
+          } else if (_matchSym(':')) {
+            final val = _parseAssignment();
+            entries.add(ScObjectEntry(staticKey: key, value: val));
+          } else if (_matchSym('=') /* destructuring assignment default `{ a = 1 } = obj` */) {
+            final defVal = _parseAssignment();
+            entries.add(
+              ScObjectEntry(
+                staticKey: key,
+                value: ScAssignExpr('=', ScIdentExpr(key), defVal),
+              ),
+            );
+          } else {
+            // Shorthand `{ count }` -> `{ count: count }`
+            entries.add(ScObjectEntry(staticKey: key, value: ScIdentExpr(key)));
+          }
         }
       }
       if (!_matchSym(',')) {
@@ -1882,6 +3105,23 @@ class ScriptingParser {
         return '`';
       case 0x24: // $
         return r'$';
+      case 0x30: // \0
+        return '\x00';
+      case 0x0A: // line continuation \\\n
+        return '';
+      case 0x0D: // line continuation \\\r\n
+        if (!_eof && _peek() == 0x0A) _pos++;
+        return '';
+      case 0x78: // \xNN
+        if (_pos + 2 <= _len) {
+          final hex = _src.substring(_pos, _pos + 2);
+          final code = int.tryParse(hex, radix: 16);
+          if (code != null) {
+            _pos += 2;
+            return String.fromCharCode(code);
+          }
+        }
+        return 'x';
       case 0x75: // u
         if (_peek() == 0x7B) {
           _pos++;
@@ -1928,7 +3168,7 @@ class ScriptingParser {
           sb.clear();
         }
         _pos += 2;
-        final expr = _parseExpr();
+        final expr = _parseSequenceExpr();
         _expectSym('}');
         parts.add(ScTemplatePart(expr: expr));
         continue;
@@ -1971,28 +3211,51 @@ class ScriptingParser {
         _pos++;
       }
       final raw = _src.substring(start + 2, _pos).replaceAll('_', '');
+      if (!_eof && _peek() == 0x6E /* BigInt `0xffn` */) _pos++;
       return int.tryParse(raw, radix: 16) ?? 0;
+    }
+    if (_startsWith('0b') || _startsWith('0B')) {
+      _pos += 2;
+      while (!_eof && (_peek() == 0x30 || _peek() == 0x31 || _peek() == 0x5F)) {
+        _pos++;
+      }
+      final raw = _src.substring(start + 2, _pos).replaceAll('_', '');
+      if (!_eof && _peek() == 0x6E) _pos++;
+      return int.tryParse(raw, radix: 2) ?? 0;
+    }
+    if (_startsWith('0o') || _startsWith('0O')) {
+      _pos += 2;
+      while (!_eof && ((_peek() >= 0x30 && _peek() <= 0x37) || _peek() == 0x5F)) {
+        _pos++;
+      }
+      final raw = _src.substring(start + 2, _pos).replaceAll('_', '');
+      if (!_eof && _peek() == 0x6E) _pos++;
+      return int.tryParse(raw, radix: 8) ?? 0;
     }
     while (!_eof && (_isDigit(_peek()) || _peek() == 0x5F)) {
       _pos++;
     }
     var isFloat = false;
-    if (_peek() == 0x2E && _isDigit(_peek(1))) {
-      isFloat = true;
-      _pos++;
-      while (!_eof && (_isDigit(_peek()) || _peek() == 0x5F)) {
+    if (_peek() == 0x2E && _peek(1) != 0x2E) {
+      // Allow `.5` and `1.5` and trailing-dot `1.` (unless followed by an identifier like `(1).toFixed()`)
+      if (_isDigit(_peek(1)) || !_isIdentStart(_peek(1))) {
+        isFloat = true;
         _pos++;
+        while (!_eof && (_isDigit(_peek()) || _peek() == 0x5F)) {
+          _pos++;
+        }
       }
     }
     if (_peek() == 0x65 || _peek() == 0x45) {
       isFloat = true;
       _pos++;
       if (_peek() == 0x2B || _peek() == 0x2D) _pos++;
-      while (!_eof && _isDigit(_peek())) {
+      while (!_eof && (_isDigit(_peek()) || _peek() == 0x5F)) {
         _pos++;
       }
     }
     final clean = _src.substring(start, _pos).replaceAll('_', '');
+    if (!_eof && _peek() == 0x6E /* BigInt `123n` */) _pos++;
     if (!isFloat) {
       final iv = int.tryParse(clean);
       if (iv != null) return iv;
@@ -2003,6 +3266,42 @@ class ScriptingParser {
   // -------------------------------------------------------------------------
   // JSX / TSX Parsing
   // -------------------------------------------------------------------------
+
+  ScExpr _parseJsxOrAngleTypeCast() {
+    final saved = _pos;
+    // Fast-path: legacy TS primitive angle-bracket cast `<any>x`, `<string>x`, `<number>x`
+    _expectSym('<');
+    if (_peek() != 0x3E && _isIdentStart(_peek())) {
+      final wStart = _pos;
+      final word = _parseIdent();
+      _skipWs();
+      if (_tsPrimitiveTypeNames.contains(word) && _peek() == 0x3E) {
+        _pos++;
+        return _parseUnary();
+      }
+      _pos = wStart;
+    }
+    _pos = saved;
+    try {
+      return _parseJsxElement();
+    } on ScriptingSyntaxError {
+      // Fallback for non-JSX `.ts` files using `<MyType>expr` angle-bracket assertions,
+      // ONLY if the leading `<...>` has no JSX attributes and is followed by a valid unary expr.
+      final errPos = _pos;
+      _pos = saved;
+      _skipOptionalGenericParams();
+      if (_pos > saved && !_src.substring(saved, _pos).contains('=') && !_src.substring(saved, _pos).endsWith('/>')) {
+        final afterCast = _pos;
+        try {
+          return _parseUnary();
+        } catch (_) {
+          _pos = afterCast;
+        }
+      }
+      _pos = errPos;
+      rethrow;
+    }
+  }
 
   ScJsxElementExpr _parseJsxElement() {
     _expectSym('<');
@@ -2025,6 +3324,8 @@ class ScriptingParser {
       tagBuf.write(_parseIdent());
     }
     final tagName = tagBuf.toString();
+    // Support TS generic JSX components: `<Picker<string> ...>`, `<List<Item> ...>`
+    _skipOptionalGenericParams();
 
     final attrs = <ScJsxAttr>[];
     while (true) {
@@ -2038,9 +3339,13 @@ class ScriptingParser {
         _pos++;
         break;
       }
-      if (_peek() == 0x7B /* {...spread} */) {
+      if (_peek() == 0x7B /* {...spread} or {/* comment */} */) {
         _pos++;
         _skipWs();
+        if (_peek() == 0x7D) {
+          _pos++;
+          continue;
+        }
         if (_matchSym('...')) {
           final spread = _parseExpr();
           _expectSym('}');
@@ -2064,7 +3369,7 @@ class ScriptingParser {
           val = ScLiteralExpr(_parseStringLiteral());
         } else if (vc == 0x7B /* {expr} */) {
           _pos++;
-          val = _parseExpr();
+          val = _parseSequenceExpr();
           _expectSym('}');
         } else if (vc == 0x3C /* <Jsx /> */) {
           val = _parseJsxElement();
@@ -2126,7 +3431,7 @@ class ScriptingParser {
           _pos++;
           continue;
         }
-        children.add(_parseExpr());
+        children.add(_parseSequenceExpr());
         _expectSym('}');
         continue;
       }
@@ -2137,8 +3442,16 @@ class ScriptingParser {
   }
 
   static String _cleanJsxText(String raw) {
+    String unescape(String s) => s
+        .replaceAll('&nbsp;', ' ')
+        .replaceAll('&lt;', '<')
+        .replaceAll('&gt;', '>')
+        .replaceAll('&quot;', '"')
+        .replaceAll('&apos;', "'")
+        .replaceAll('&amp;', '&');
+
     if (!raw.contains('\n') && !raw.contains('\r')) {
-      return raw.replaceAll('&nbsp;', ' ').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+      return unescape(raw);
     }
     final lines = raw.replaceAll('\r\n', '\n').split('\n');
     final out = <String>[];
@@ -2148,11 +3461,6 @@ class ScriptingParser {
       if (i < lines.length - 1) line = line.trimRight();
       if (line.isNotEmpty) out.add(line);
     }
-    return out
-        .join(' ')
-        .replaceAll('&nbsp;', ' ')
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&amp;', '&');
+    return unescape(out.join(' '));
   }
 }

@@ -259,6 +259,12 @@ Map<String, dynamic>? _tryParseJsonMap(String raw) {
 String _humanizeToolName(String name) {
   final n = name.toLowerCase().trim();
   switch (n) {
+    case 'phone_batch':
+      return '批量操控手机';
+    case 'phone_scroll':
+      return '滚动屏幕';
+    case 'phone_virtual_display':
+      return '虚拟屏控制';
     case 'phone_open':
       return '打开应用';
     case 'phone_tap':
@@ -365,6 +371,12 @@ String _humanizeToolDisplayTitle(ToolStep step) {
     if (pkg.isNotEmpty) return pkg;
   }
   switch (n) {
+    case 'phone_batch':
+      return '连续动作';
+    case 'phone_scroll':
+      return '页面滚动';
+    case 'phone_virtual_display':
+      return '后台虚拟屏';
     case 'phone_open':
       return '目标应用';
     case 'phone_screen':
@@ -409,6 +421,15 @@ String _humanizeSummaryPill(ToolStep step) {
     return err.toString().trim();
   }
   final n = step.name.toLowerCase().trim();
+  if (n == 'phone_batch') {
+    final done = parsed['completedSteps'];
+    final total = parsed['totalSteps'];
+    if (done is num && total is num) return '完成 ${done.round()}/${total.round()} 步';
+    return parsed['ok'] == true ? '批量完成' : '';
+  }
+  if (n == 'phone_virtual_display') {
+    return parsed['active'] == true ? '虚拟屏运行中' : '已完成';
+  }
   if (n == 'phone_open') {
     final opened = (parsed['opened'] ?? parsed['label'] ?? '').toString().trim();
     return opened.isNotEmpty ? '已打开 $opened' : '已打开';
@@ -6830,6 +6851,18 @@ class _ToolStepRowState extends ConsumerState<_ToolStepRow> {
     final String verb;
     if (isPhone) {
       switch (n) {
+        case 'phone_batch':
+          icon = CupertinoIcons.bolt_horizontal_circle_fill;
+          verb = '批控';
+          break;
+        case 'phone_scroll':
+          icon = CupertinoIcons.arrow_up_arrow_down_circle;
+          verb = '滚动';
+          break;
+        case 'phone_virtual_display':
+          icon = CupertinoIcons.rectangle_on_rectangle_angled;
+          verb = '虚屏';
+          break;
         case 'phone_tap':
           icon = CupertinoIcons.hand_point_right_fill;
           verb = '点按';

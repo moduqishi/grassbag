@@ -236,6 +236,8 @@ abstract class GbUiRenderBackend {
     String? title,
     double height = 170.0,
     Color? accent,
+    double? ruleValue,
+    String? ruleLabel,
   });
 
   Widget buildTimeline(
@@ -303,6 +305,67 @@ abstract class GbUiRenderBackend {
     BuildContext context, {
     required String svgMarkup,
     double height = 180.0,
+  });
+
+  Widget buildCanvas(
+    BuildContext context, {
+    required List<Map<String, dynamic>> commands,
+    double? width,
+    double height = 180.0,
+    Color? backgroundColor,
+    double cornerRadius = 16.0,
+  });
+
+  Widget buildDataTable(
+    BuildContext context, {
+    required List<GbTableColumn> columns,
+    required List<Map<String, Object?>> rows,
+    bool sortable = true,
+    bool striped = true,
+    String emptyText = '暂无数据',
+    void Function(Map<String, Object?> row, int index)? onRowTap,
+  });
+
+  Widget buildLiveActivity(
+    BuildContext context, {
+    required String title,
+    String? subtitle,
+    String? leadingText,
+    String? trailingText,
+    String? badge,
+    double? progress,
+    Color? accent,
+    IconData icon = const IconData(0),
+    bool compact = false,
+  });
+
+  Widget buildGradient(
+    BuildContext context, {
+    required List<Color> colors,
+    String kind = 'linear',
+    AlignmentGeometry begin = Alignment.topLeft,
+    AlignmentGeometry end = Alignment.bottomRight,
+    double? width,
+    double? height,
+    double cornerRadius = 14.0,
+    Widget? child,
+  });
+
+  Widget buildTimerText(
+    BuildContext context, {
+    required DateTime targetDate,
+    String mode = 'countdown',
+    TextStyle? style,
+    VoidCallback? onComplete,
+  });
+
+  Widget buildRatingStars(
+    BuildContext context, {
+    required int value,
+    int max = 5,
+    double size = 24.0,
+    Color? color,
+    ValueChanged<int>? onChanged,
   });
 }
 

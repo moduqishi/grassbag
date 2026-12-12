@@ -19,6 +19,7 @@
     "cordis.patch.yml",
     "lib/**/*.js",
     "presets/**/*",
+    "skills/**/*",
     "test/*.test.mjs",
     "README.md"
   ],

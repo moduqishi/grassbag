@@ -74,6 +74,7 @@ object SafetyGate {
     private val autoReturnOnComplete = AtomicBoolean(true)
     private val showEdgeAurora = AtomicBoolean(true)
     private val showGestureFx = AtomicBoolean(true)
+    private val virtualDisplayEnabled = AtomicBoolean(false)
     private val auditLog = CopyOnWriteArrayList<AuditRecord>()
     private val auditLock = Any()
     private val turnPolicyLock = Any()
@@ -81,10 +82,10 @@ object SafetyGate {
     private val pauseListeners = CopyOnWriteArraySet<(Boolean) -> Unit>()
 
     private val interactiveWriteTools = setOf(
-        "phone_tap", "phone_long_press", "phone_swipe", "phone_type", "phone_open", "phone_intent"
+        "phone_tap", "phone_long_press", "phone_swipe", "phone_scroll", "phone_type", "phone_open", "phone_intent"
     )
     private val packageRequiredTools = setOf(
-        "phone_screen", "phone_screenshot", "phone_tap", "phone_long_press", "phone_swipe", "phone_type"
+        "phone_screen", "phone_screenshot", "phone_tap", "phone_long_press", "phone_swipe", "phone_scroll", "phone_type"
     )
     @Volatile
     private var allowTurnSetAtMs: Long = 0L
@@ -167,6 +168,7 @@ object SafetyGate {
             autoReturnOnComplete.set(p.getBoolean("autoReturnOnComplete", true))
             showEdgeAurora.set(p.getBoolean("showEdgeAurora", true))
             showGestureFx.set(p.getBoolean("showGestureFx", true))
+            virtualDisplayEnabled.set(p.getBoolean("virtualDisplayEnabled", false))
             initialized = true
         }
     }
@@ -252,6 +254,14 @@ object SafetyGate {
     }
 
     fun isShowGestureFx(): Boolean = showGestureFx.get()
+
+    fun setVirtualDisplayEnabled(enabled: Boolean) {
+        virtualDisplayEnabled.set(enabled)
+        prefs?.edit()?.putBoolean("virtualDisplayEnabled", enabled)?.apply()
+        record("virtual_display_pref", if (enabled) "enabled" else "disabled", true, "pref_updated")
+    }
+
+    fun isVirtualDisplayEnabled(): Boolean = virtualDisplayEnabled.get()
 
     fun getPolicy(): PolicyTier = policy.get()
 
@@ -606,7 +616,8 @@ object SafetyGate {
 
         // Read-only & safe navigation tools always run cleanly
         if (tool == "phone_screen" || tool == "phone_screenshot" || tool == "phone_apps" ||
-            tool == "phone_wait" || tool == "phone_key" || tool == "phone_return_app"
+            tool == "phone_wait" || tool == "phone_key" || tool == "phone_return_app" ||
+            tool == "phone_virtual_display"
         ) {
             record(tool, targetPackage ?: "screen", true, "allowed:safe_tool")
             return ActionVerdict.Allow("allowed:safe_tool")
@@ -637,8 +648,8 @@ object SafetyGate {
             )
         }
 
-        // Swiping on ordinary apps does not need repetitive popups
-        if (tool == "phone_swipe") {
+        // Swiping / scrolling on ordinary apps does not need repetitive popups
+        if (tool == "phone_swipe" || tool == "phone_scroll") {
             record(tool, targetPackage ?: "screen", true, "allowed:scroll")
             return ActionVerdict.Allow("allowed:scroll")
         }
@@ -700,6 +711,9 @@ object SafetyGate {
         "autoReturnOnComplete" to autoReturnOnComplete.get(),
         "showEdgeAurora" to showEdgeAurora.get(),
         "showGestureFx" to showGestureFx.get(),
+        "virtualDisplayEnabled" to virtualDisplayEnabled.get(),
+        "virtualDisplayActive" to VirtualDisplayController.isActive(),
+        "virtualDisplayId" to VirtualDisplayController.activeDisplayId(),
         "activeTurnLocked" to isTurnLockedNow(),
         "emergencyStopped" to emergencyStopped.get(),
         "paused" to paused.get(),

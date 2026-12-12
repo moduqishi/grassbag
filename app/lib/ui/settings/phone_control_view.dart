@@ -148,6 +148,10 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
           phoneAutoReturn: s.phoneAutoReturn,
           phoneShowEdgeAurora: s.phoneShowEdgeAurora,
           phoneShowGestureFx: s.phoneShowGestureFx,
+          phoneVirtualDisplayEnabled: s.phoneVirtualDisplayEnabled,
+          virtualDisplayActive: s.virtualDisplayActive,
+          virtualDisplayId: s.virtualDisplayId,
+          virtualDisplayAppLabel: s.virtualDisplayAppLabel,
           phoneLiveActive: s.phoneLiveActive,
           phoneLivePaused: s.phoneLivePaused,
           phoneLiveAction: s.phoneLiveAction,
@@ -540,6 +544,95 @@ class _PhoneControlViewState extends ConsumerState<PhoneControlView> {
                 ),
             ],
           ),
+        ),
+
+        const SizedBox(height: 14),
+
+        // 1.5. Isolated Virtual Display & Floating Monitor Window
+        GrassBagGroupedSection(
+          header: '后台虚拟屏与悬浮监看',
+          footer: slice.adb.privilegeReady || perms.adbPrivilegeReady
+              ? '开启后 AI 将在独立虚拟屏幕中打开并操控应用，完全不占用你的主屏幕；你可通过液态玻璃小窗实时监看、缩放、贴边收起或一键接管触控。'
+              : '开启后 AI 优先在独立虚拟屏幕上操控应用并用悬浮小窗监看；授权 Shizuku 或无线 ADB 可获得更完整的跨应用启动与虚拟屏按键支持。',
+          dividerIndent: 56,
+          children: [
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(
+                icon: CupertinoIcons.rectangle_on_rectangle_angled,
+                color: slice.virtualDisplayActive
+                    ? t.ok
+                    : (t.isDark ? const Color(0xFF64D2FF) : const Color(0xFF0A84FF)),
+                size: 32,
+                iconSize: 16,
+                filled: slice.phoneVirtualDisplayEnabled || slice.virtualDisplayActive,
+              ),
+              title: Row(
+                children: [
+                  const Flexible(
+                    child: Text(
+                      '虚拟屏后台操控（不占用主屏）',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (slice.virtualDisplayActive) ...[
+                    const SizedBox(width: 6),
+                    _StatusChip(
+                      label: slice.virtualDisplayId > 0
+                          ? '运行中 #${slice.virtualDisplayId}'
+                          : '运行中',
+                      fg: t.ok,
+                      bg: t.okSoft,
+                    ),
+                  ],
+                ],
+              ),
+              subtitle: Text(
+                slice.virtualDisplayActive
+                    ? (slice.virtualDisplayAppLabel.isNotEmpty
+                        ? '正在独立虚拟屏运行「${slice.virtualDisplayAppLabel}」· 支持浮窗监看与接管'
+                        : '虚拟屏与液态玻璃监看浮窗运行中 · 主屏幕完全自由')
+                    : '使用独立虚拟屏执行任务并弹出漂亮的小窗监看，不打断当前使用',
+              ),
+              trailing: GrassBagGlassSwitch(
+                value: slice.phoneVirtualDisplayEnabled,
+                tier: slice.glassTier,
+                onChanged: (v) {
+                  ctrl.setPhoneSetting(virtualDisplayEnabled: v);
+                  if (v && (perms.accessibilityEnabled || perms.overlayGranted)) {
+                    unawaited(ctrl.startVirtualDisplayMonitor());
+                  }
+                },
+              ),
+            ),
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(
+                icon: slice.virtualDisplayActive
+                    ? CupertinoIcons.xmark_circle_fill
+                    : CupertinoIcons.play_rectangle_fill,
+                color: slice.virtualDisplayActive ? t.err : t.primary,
+                size: 32,
+                iconSize: 16,
+              ),
+              title: Text(slice.virtualDisplayActive ? '关闭虚拟屏与监看悬浮窗' : '打开虚拟屏监看悬浮窗'),
+              subtitle: Text(
+                slice.virtualDisplayActive
+                    ? '停止后台虚拟屏幕并释放显存资源'
+                    : '立刻拉起液态玻璃虚拟屏监控窗（支持小/中/大缩放、贴边胶囊与直接点击接管）',
+              ),
+              showChevron: true,
+              onTap: () {
+                if (slice.virtualDisplayActive) {
+                  unawaited(ctrl.stopVirtualDisplayMonitor());
+                } else {
+                  if (!perms.accessibilityEnabled && !perms.overlayGranted) {
+                    ctrl.showToast('请先开启无障碍服务或悬浮窗权限以展示监看浮窗', tone: ToastTone.warn);
+                    return;
+                  }
+                  unawaited(ctrl.startVirtualDisplayMonitor());
+                }
+              },
+            ),
+          ],
         ),
 
         const SizedBox(height: 14),
@@ -966,6 +1059,9 @@ class _AuditRowTile extends StatelessWidget {
 
   static (IconData, String) _describeTool(String tool) {
     return switch (tool) {
+      'phone_batch' => (CupertinoIcons.bolt_horizontal_circle_fill, '连续批量操控'),
+      'phone_scroll' => (CupertinoIcons.arrow_up_arrow_down_circle, '智能滚动屏幕'),
+      'phone_virtual_display' => (CupertinoIcons.rectangle_on_rectangle_angled, '后台虚拟屏'),
       'phone_tap' => (CupertinoIcons.hand_point_right_fill, '点击屏幕元素'),
       'phone_long_press' => (CupertinoIcons.hand_draw_fill, '长按屏幕元素'),
       'phone_swipe' => (CupertinoIcons.arrow_up_arrow_down, '滑动屏幕'),

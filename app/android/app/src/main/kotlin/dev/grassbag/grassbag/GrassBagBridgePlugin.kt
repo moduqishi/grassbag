@@ -19,9 +19,13 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.drawable.ColorDrawable
 import android.graphics.pdf.PdfRenderer
+import android.location.Location
+import android.location.LocationManager
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.ExifInterface
+import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.Network
@@ -144,6 +148,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     @Volatile
     private var pendingPairLinkUri: String? = null
     private val pendingSharedPayloads = ArrayList<Map<String, Any?>>()
+    private val pendingScriptingImports = ArrayList<Map<String, Any?>>()
+    private var mediaPlayer: MediaPlayer? = null
+    private val audioLock = Any()
     @Volatile
     private var cachedVersionInfo: Map<String, Any>? = null
     @Volatile
@@ -177,6 +184,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     }
     private val adbPrivilegeListener: (Map<String, Any?>) -> Unit = { payload ->
         sendEvent("adb_privilege_state", payload)
+    }
+    private val virtualDisplayListener: (Map<String, Any?>) -> Unit = { payload ->
+        sendEvent("virtual_display_state", payload)
     }
 
     private fun sanitizeCacheFileName(raw: String?): String? {
@@ -309,6 +319,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         activePlugin = this
         AdbPrivilegeController.init(activity.applicationContext)
         AdbPrivilegeController.addListener(adbPrivilegeListener)
+        VirtualDisplayController.addStateListener(virtualDisplayListener)
         GrassBagAccessibilityService.addStateListener(a11yStateListener)
         SafetyGate.addEmergencyStopListener(emergencyStopListener)
         SafetyGate.addPauseListener(pauseStateListener)
@@ -378,7 +389,9 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         unregisterWindowDragAndDropListener()
         unregisterPowerThermalMonitors()
         teardownSpeechAndTts()
+        stopAudioPlayer()
         AdbPrivilegeController.removeListener(adbPrivilegeListener)
+        VirtualDisplayController.removeStateListener(virtualDisplayListener)
         GrassBagAccessibilityService.removeStateListener(a11yStateListener)
         SafetyGate.removeEmergencyStopListener(emergencyStopListener)
         SafetyGate.removePauseListener(pauseStateListener)
@@ -416,6 +429,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         runBg {
             if (!detached) {
                 sendEvent("adb_privilege_state", AdbPrivilegeController.getStatusSync())
+                sendEvent("virtual_display_state", VirtualDisplayController.statusMap())
             }
         }
         flushPendingNotificationActions()
@@ -433,6 +447,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         runBg {
             if (!detached) {
                 sendEvent("adb_privilege_state", AdbPrivilegeController.getStatusSync())
+                sendEvent("virtual_display_state", VirtualDisplayController.statusMap())
             }
         }
         flushPendingNotificationActions()
@@ -463,20 +478,55 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             handleIncomingShareOrProcessText(intent, act)
             return
         }
-        // Handle `grassbag://pair?...` deep links from system camera / chat apps FIRST.
+        // Handle `scripting://...`, `grassbag://pair?...`, and opened `.scripting`/`.tsx` files FIRST.
         val dataUri = intent.data
-        if (dataUri != null &&
-            dataUri.scheme.equals("grassbag", ignoreCase = true) &&
-            dataUri.host.equals("pair", ignoreCase = true)
-        ) {
-            val rawUri = dataUri.toString().trim()
-            intent.data = null
-            if (rawUri.isNotEmpty()) {
-                if (eventSink != null && !detached) {
-                    sendEvent("pairing.deeplink", mapOf("uri" to rawUri))
-                } else {
-                    synchronized(lifecycleLock) {
-                        pendingPairLinkUri = rawUri
+        if (dataUri != null) {
+            val scheme = dataUri.scheme?.lowercase(Locale.ROOT) ?: ""
+            val host = dataUri.host?.lowercase(Locale.ROOT) ?: ""
+            if (scheme == "scripting" ||
+                (host.contains("scripting.fun") && (dataUri.path ?: "").contains("import_scripts"))
+            ) {
+                val rawUri = dataUri.toString().trim()
+                intent.data = null
+                if (rawUri.isNotEmpty()) {
+                    enqueueScriptingImport(mapOf("kind" to "url", "uri" to rawUri))
+                }
+                return
+            }
+            if (act == Intent.ACTION_VIEW && (scheme == "content" || scheme == "file")) {
+                intent.data = null
+                runBg {
+                    val picked = runCatching { readPickedUri(dataUri) }.getOrNull()
+                    val name = picked?.get("name")?.toString()?.lowercase(Locale.ROOT) ?: ""
+                    if (picked != null && picked["error"] == null &&
+                        (name.endsWith(".scripting") ||
+                            name.endsWith(".zip") ||
+                            name.endsWith(".tsx") ||
+                            name.endsWith(".ts") ||
+                            name.endsWith(".js"))
+                    ) {
+                        enqueueScriptingImport(
+                            mapOf(
+                                "kind" to "file",
+                                "name" to picked["name"],
+                                "uri" to dataUri.toString(),
+                                "bytes" to picked["bytes"],
+                            )
+                        )
+                    }
+                }
+                return
+            }
+            if (scheme == "grassbag" && host == "pair") {
+                val rawUri = dataUri.toString().trim()
+                intent.data = null
+                if (rawUri.isNotEmpty()) {
+                    if (eventSink != null && !detached) {
+                        sendEvent("pairing.deeplink", mapOf("uri" to rawUri))
+                    } else {
+                        synchronized(lifecycleLock) {
+                            pendingPairLinkUri = rawUri
+                        }
                     }
                 }
             }
@@ -897,6 +947,62 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     replySafe(result) { it.success(true) }
                 }
             }
+            "safety.setVirtualDisplayEnabled" -> {
+                val enabled = call.argument<Boolean>("enabled") ?: false
+                runBg(result) {
+                    SafetyGate.setVirtualDisplayEnabled(enabled)
+                    if (!enabled && VirtualDisplayController.isActive()) {
+                        VirtualDisplayController.stop(hideMonitor = true)
+                    }
+                    sendEvent("virtual_display_state", VirtualDisplayController.statusMap())
+                    replySafe(result) { it.success(true) }
+                }
+            }
+            "virtualDisplay.status" -> {
+                runBg(result) {
+                    replySafe(result) { it.success(VirtualDisplayController.statusMap()) }
+                }
+            }
+            "virtualDisplay.start" -> {
+                val showMonitor = call.argument<Boolean>("showMonitor") ?: true
+                runBg(result) {
+                    val res = VirtualDisplayController.ensureStarted(activity.applicationContext, showMonitor = showMonitor)
+                    val out = VirtualDisplayController.statusMap().toMutableMap()
+                    out["ok"] = res.ok
+                    if (res.error != null) out["error"] = res.error
+                    replySafe(result) { it.success(out) }
+                }
+            }
+            "virtualDisplay.stop" -> {
+                runBg(result) {
+                    VirtualDisplayController.stop(hideMonitor = true)
+                    replySafe(result) { it.success(VirtualDisplayController.statusMap()) }
+                }
+            }
+            "virtualDisplay.toggleMonitor" -> {
+                val expand = call.argument<Boolean>("expand") ?: true
+                runBg(result) {
+                    if (expand) {
+                        val started = VirtualDisplayController.ensureStarted(activity.applicationContext, showMonitor = true)
+                        if (started.ok) {
+                            VirtualDisplayMonitorOverlay.getInstance(activity.applicationContext).show(
+                                width = started.width,
+                                height = started.height,
+                                expandFromDock = true
+                            )
+                        }
+                    } else {
+                        VirtualDisplayMonitorOverlay.peekInstance()?.dock(toRight = true)
+                    }
+                    replySafe(result) { it.success(VirtualDisplayController.statusMap()) }
+                }
+            }
+            "virtualDisplay.bringToMain" -> {
+                runBg(result) {
+                    val moved = VirtualDisplayController.bringCurrentAppToMainDisplay(activity.applicationContext)
+                    replySafe(result) { it.success(moved) }
+                }
+            }
             "safety.setPaused" -> {
                 val paused = call.argument<Boolean>("paused") ?: false
                 runBg(result) {
@@ -1026,6 +1132,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                         editor.apply()
                     }
                     PhoneOverlayController.peekInstance()?.refreshVisualPreferences()
+                    VirtualDisplayMonitorOverlay.peekInstance()?.refreshTheme()
                 }
                 replySafe(result) { it.success(true) }
             }
@@ -1821,6 +1928,61 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             "clipboard.readItem" -> {
                 readClipboardBinaryItem(result)
             }
+            "scripting.takePending" -> {
+                val list = synchronized(lifecycleLock) {
+                    if (pendingScriptingImports.isEmpty()) {
+                        emptyList<Map<String, Any?>>()
+                    } else {
+                        val copy = ArrayList(pendingScriptingImports)
+                        pendingScriptingImports.clear()
+                        copy
+                    }
+                }
+                replySafe(result) { it.success(list) }
+            }
+            "audio.play" -> {
+                val src = (call.argument<String>("source") ?: call.argument<String>("url") ?: "").trim()
+                val vol = (call.argument<Number>("volume")?.toFloat() ?: 1.0f).coerceIn(0f, 1f)
+                playAudioAndroid(src, vol, result)
+            }
+            "audio.pause" -> {
+                val ok = synchronized(audioLock) {
+                    runCatching {
+                        val mp = mediaPlayer
+                        if (mp != null && mp.isPlaying) {
+                            mp.pause()
+                            true
+                        } else false
+                    }.getOrDefault(false)
+                }
+                replySafe(result) { it.success(ok) }
+            }
+            "audio.resume" -> {
+                val ok = synchronized(audioLock) {
+                    runCatching {
+                        val mp = mediaPlayer
+                        if (mp != null && !mp.isPlaying) {
+                            mp.start()
+                            true
+                        } else false
+                    }.getOrDefault(false)
+                }
+                replySafe(result) { it.success(ok) }
+            }
+            "audio.stop" -> {
+                stopAudioPlayer()
+                replySafe(result) { it.success(true) }
+            }
+            "audio.setVolume" -> {
+                val vol = (call.argument<Number>("volume")?.toFloat() ?: 1.0f).coerceIn(0f, 1f)
+                synchronized(audioLock) {
+                    runCatching { mediaPlayer?.setVolume(vol, vol) }
+                }
+                replySafe(result) { it.success(true) }
+            }
+            "device.getLocation" -> {
+                getCurrentLocationAndroid(result)
+            }
             else -> replySafe(result) { it.notImplemented() }
         }
     }
@@ -1971,6 +2133,10 @@ class GrassBagBridgePlugin(private val activity: Activity) :
             } else emptyArray()
             "microphone" -> arrayOf(Manifest.permission.RECORD_AUDIO)
             "camera" -> arrayOf(Manifest.permission.CAMERA)
+            "location" -> arrayOf(
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+            )
             "storage" -> if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                 arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE)
             } else emptyArray()
@@ -3193,6 +3359,222 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         }
     }
 
+    private fun enqueueScriptingImport(payload: Map<String, Any?>) {
+        if (eventSink != null && !detached) {
+            sendEvent("scripting.incoming", payload)
+        } else {
+            synchronized(lifecycleLock) {
+                while (pendingScriptingImports.size >= 8) {
+                    pendingScriptingImports.removeAt(0)
+                }
+                pendingScriptingImports.add(payload)
+            }
+        }
+    }
+
+    private fun stopAudioPlayer() {
+        synchronized(audioLock) {
+            mediaPlayer?.let { mp ->
+                runCatching { if (mp.isPlaying) mp.stop() }
+                runCatching { mp.reset() }
+                runCatching { mp.release() }
+            }
+            mediaPlayer = null
+        }
+    }
+
+    private fun playAudioAndroid(source: String, volume: Float, result: MethodChannel.Result) {
+        if (source.isEmpty()) {
+            replySafe(result) { it.success(mapOf("ok" to false, "error" to "音频路径或 URL 为空")) }
+            return
+        }
+        runBg {
+            try {
+                stopAudioPlayer()
+                val mp = MediaPlayer().apply {
+                    setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    if (source.startsWith("file://")) {
+                        setDataSource(Uri.parse(source).path ?: source)
+                    } else {
+                        setDataSource(source)
+                    }
+                    setVolume(volume, volume)
+                    setOnPreparedListener { player ->
+                        runCatching { player.start() }
+                    }
+                    setOnCompletionListener {
+                        stopAudioPlayer()
+                    }
+                    setOnErrorListener { _, _, _ ->
+                        stopAudioPlayer()
+                        true
+                    }
+                    prepareAsync()
+                }
+                synchronized(audioLock) {
+                    mediaPlayer = mp
+                }
+                replySafe(result) { it.success(mapOf("ok" to true, "source" to source)) }
+            } catch (e: Throwable) {
+                stopAudioPlayer()
+                replySafe(result) {
+                    it.success(mapOf("ok" to false, "error" to (e.message ?: "音频播放失败")))
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun getCurrentLocationAndroid(result: MethodChannel.Result) {
+        val ctx = activity.applicationContext
+        val hasFine = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) {
+            replySafe(result) {
+                it.success(
+                    mapOf(
+                        "available" to false,
+                        "permissionDenied" to true,
+                        "latitude" to 0.0,
+                        "longitude" to 0.0,
+                        "accuracy" to 0.0,
+                        "message" to "Android 定位权限未授予，请先授权位置信息权限",
+                    )
+                )
+            }
+            return
+        }
+        val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        if (lm == null) {
+            replySafe(result) {
+                it.success(
+                    mapOf(
+                        "available" to false,
+                        "latitude" to 0.0,
+                        "longitude" to 0.0,
+                        "accuracy" to 0.0,
+                        "message" to "系统定位服务不可用",
+                    )
+                )
+            }
+            return
+        }
+
+        fun formatLoc(loc: Location): Map<String, Any> = mapOf(
+            "available" to true,
+            "latitude" to loc.latitude,
+            "longitude" to loc.longitude,
+            "altitude" to loc.altitude,
+            "accuracy" to loc.accuracy.toDouble(),
+            "speed" to loc.speed.toDouble(),
+            "timestamp" to loc.time,
+        )
+
+        val providers = listOfNotNull(
+            if (hasFine && runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false))
+                LocationManager.GPS_PROVIDER else null,
+            if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false))
+                LocationManager.NETWORK_PROVIDER else null,
+            LocationManager.PASSIVE_PROVIDER,
+        )
+
+        var bestLast: Location? = null
+        for (p in providers) {
+            val cand = runCatching { lm.getLastKnownLocation(p) }.getOrNull() ?: continue
+            if (bestLast == null || cand.time > bestLast.time) {
+                bestLast = cand
+            }
+        }
+        if (bestLast != null && (System.currentTimeMillis() - bestLast.time) < 120_000L) {
+            replySafe(result) { it.success(formatLoc(bestLast)) }
+            return
+        }
+
+        val activeProvider = providers.firstOrNull { it != LocationManager.PASSIVE_PROVIDER }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && activeProvider != null) {
+            val guarded = wrapOnce(result)
+            val fallbackLoc = bestLast
+            mainHandler.postDelayed({
+                replySafe(guarded) {
+                    if (fallbackLoc != null) {
+                        it.success(formatLoc(fallbackLoc))
+                    } else {
+                        it.success(
+                            mapOf(
+                                "available" to false,
+                                "latitude" to 0.0,
+                                "longitude" to 0.0,
+                                "accuracy" to 0.0,
+                                "message" to "定位请求超时，请检查 GPS 或网络定位是否开启",
+                            )
+                        )
+                    }
+                }
+            }, 6000L)
+            runCatching {
+                lm.getCurrentLocation(activeProvider, null, activity.mainExecutor) { loc ->
+                    replySafe(guarded) {
+                        if (loc != null) {
+                            it.success(formatLoc(loc))
+                        } else if (fallbackLoc != null) {
+                            it.success(formatLoc(fallbackLoc))
+                        } else {
+                            it.success(
+                                mapOf(
+                                    "available" to false,
+                                    "latitude" to 0.0,
+                                    "longitude" to 0.0,
+                                    "accuracy" to 0.0,
+                                    "message" to "未能获取当前定位",
+                                )
+                            )
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                replySafe(guarded) {
+                    if (fallbackLoc != null) {
+                        it.success(formatLoc(fallbackLoc))
+                    } else {
+                        it.success(
+                            mapOf(
+                                "available" to false,
+                                "latitude" to 0.0,
+                                "longitude" to 0.0,
+                                "accuracy" to 0.0,
+                                "message" to (err.message ?: "获取定位失败"),
+                            )
+                        )
+                    }
+                }
+            }
+            return
+        }
+
+        if (bestLast != null) {
+            replySafe(result) { it.success(formatLoc(bestLast)) }
+        } else {
+            replySafe(result) {
+                it.success(
+                    mapOf(
+                        "available" to false,
+                        "latitude" to 0.0,
+                        "longitude" to 0.0,
+                        "accuracy" to 0.0,
+                        "message" to "暂无可用定位，请开启系统定位服务后重试",
+                    )
+                )
+            }
+        }
+    }
+
     private fun handleIncomingShareOrProcessText(intent: Intent, action: String) {
         val textParts = ArrayList<String>()
         if (action == Intent.ACTION_PROCESS_TEXT && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -3266,6 +3648,19 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                 }
             }
             if (joinedText.isEmpty() && files.isEmpty()) return@runBg
+            if (joinedText.isEmpty() && files.size == 1) {
+                val onlyName = files[0]["name"]?.toString()?.lowercase(Locale.ROOT) ?: ""
+                if (onlyName.endsWith(".scripting")) {
+                    enqueueScriptingImport(
+                        mapOf(
+                            "kind" to "file",
+                            "name" to files[0]["name"],
+                            "bytes" to files[0]["bytes"],
+                        )
+                    )
+                    return@runBg
+                }
+            }
             val payload = mapOf<String, Any?>(
                 "kind" to if (action == Intent.ACTION_PROCESS_TEXT) "process_text" else "share",
                 "text" to joinedText,

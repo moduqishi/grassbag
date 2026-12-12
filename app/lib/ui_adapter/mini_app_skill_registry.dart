@@ -1,0 +1,1058 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/widgets.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../data/grassbag_storage.dart';
+import '../state/app_state.dart';
+import 'mini_app_capabilities.dart';
+import 'mini_app_registry.dart';
+import 'mini_app_runtime.dart';
+import 'scripting_runtime.dart';
+import 'ui_protocol.dart';
+
+/// Single typed input parameter of a Mini-App registered AI Skill.
+@immutable
+class GbMiniAppSkillParam {
+  const GbMiniAppSkillParam({
+    required this.name,
+    this.type = 'string',
+    this.description = '',
+    this.required = false,
+    this.enumValues = const <String>[],
+    this.defaultValue,
+  });
+
+  final String name;
+
+  /// `'string'` | `'number'` | `'integer'` | `'boolean'` | `'object'` | `'array'`
+  final String type;
+  final String description;
+  final bool required;
+  final List<String> enumValues;
+  final Object? defaultValue;
+
+  Map<String, dynamic> toJsonSchema() => <String, dynamic>{
+        'type': type,
+        if (description.isNotEmpty) 'description': description,
+        if (enumValues.isNotEmpty) 'enum': enumValues,
+        if (defaultValue != null) 'default': defaultValue,
+      };
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'name': name,
+        'type': type,
+        if (description.isNotEmpty) 'description': description,
+        if (required) 'required': true,
+        if (enumValues.isNotEmpty) 'enum': enumValues,
+        if (defaultValue != null) 'default': defaultValue,
+      };
+
+  static List<GbMiniAppSkillParam> parseListOrMap(Object? raw) {
+    final out = <GbMiniAppSkillParam>[];
+    if (raw is Map) {
+      // Support both JSON Schema `{ type: "object", properties: {...}, required: [...] }`
+      // and shorthand `{ amount: { type: "number", required: true, description: "..." } }`!
+      final isJsonSchemaObj = raw['properties'] is Map;
+      final propsMap = isJsonSchemaObj ? (raw['properties'] as Map) : raw;
+      final reqList = raw['required'] is List
+          ? {for (final r in (raw['required'] as List)) r.toString()}
+          : const <String>{};
+      for (final entry in propsMap.entries) {
+        final key = entry.key.toString().trim();
+        if (key.isEmpty) continue;
+        final val = entry.value;
+        if (val is Map) {
+          final rawEnum = val['enum'];
+          out.add(
+            GbMiniAppSkillParam(
+              name: key,
+              type: _normalizeParamType(val['type']?.toString()),
+              description: val['description']?.toString().trim() ?? '',
+              required: val['required'] == true || reqList.contains(key),
+              enumValues: rawEnum is List
+                  ? [for (final e in rawEnum) e.toString()]
+                  : const <String>[],
+              defaultValue: val['default'],
+            ),
+          );
+        } else if (val is String) {
+          out.add(GbMiniAppSkillParam(name: key, description: val));
+        }
+      }
+    } else if (raw is List) {
+      for (final item in raw) {
+        if (item is! Map) continue;
+        final key = item['name']?.toString().trim() ?? '';
+        if (key.isEmpty) continue;
+        final rawEnum = item['enum'];
+        out.add(
+          GbMiniAppSkillParam(
+            name: key,
+            type: _normalizeParamType(item['type']?.toString()),
+            description: item['description']?.toString().trim() ?? '',
+            required: item['required'] == true,
+            enumValues: rawEnum is List
+                ? [for (final e in rawEnum) e.toString()]
+                : const <String>[],
+            defaultValue: item['default'],
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
+  static String _normalizeParamType(String? raw) {
+    final t = (raw ?? 'string').trim().toLowerCase();
+    return switch (t) {
+      'number' || 'float' || 'double' => 'number',
+      'int' || 'integer' => 'integer',
+      'bool' || 'boolean' => 'boolean',
+      'object' || 'map' || 'record' => 'object',
+      'array' || 'list' => 'array',
+      _ => 'string',
+    };
+  }
+}
+
+/// Declarative or code-registered AI Skill exposed by a GrassBag Mini-App so DSH AI
+/// (main chat, automations, slash commands, or other Mini-Apps) can invoke it directly!
+@immutable
+class GbMiniAppSkillSpec {
+  const GbMiniAppSkillSpec({
+    required this.appId,
+    required this.appName,
+    required this.id,
+    required this.name,
+    required this.description,
+    this.entryFile = 'skills.ts',
+    this.handlerName = '',
+    this.mode = 'headless',
+    this.requiresConfirmation = false,
+    this.parameters = const <GbMiniAppSkillParam>[],
+    this.examples = const <String>[],
+    this.declarativeAction,
+    this.source = 'manifest',
+    this.enabled = true,
+  });
+
+  final String appId;
+  final String appName;
+  final String id;
+  final String name;
+  final String description;
+  final String entryFile;
+  final String handlerName;
+
+  /// `'headless'` | `'foreground'` | `'card'`
+  final String mode;
+  final bool requiresConfirmation;
+  final List<GbMiniAppSkillParam> parameters;
+  final List<String> examples;
+  final Map<String, dynamic>? declarativeAction;
+
+  /// `'manifest'` | `'code'` | `'runtime'` | `'declarative'`
+  final String source;
+  final bool enabled;
+
+  String get qualifiedId => '$appId.$id';
+  String get slashCommand => '/miniapp:$appId:$id';
+  String get effectiveHandlerName => handlerName.trim().isNotEmpty ? handlerName.trim() : id;
+
+  GbMiniAppSkillSpec copyWith({
+    String? appName,
+    String? name,
+    String? description,
+    String? entryFile,
+    String? handlerName,
+    String? mode,
+    bool? requiresConfirmation,
+    List<GbMiniAppSkillParam>? parameters,
+    List<String>? examples,
+    Map<String, dynamic>? declarativeAction,
+    String? source,
+    bool? enabled,
+  }) {
+    return GbMiniAppSkillSpec(
+      appId: appId,
+      appName: appName ?? this.appName,
+      id: id,
+      name: name ?? this.name,
+      description: description ?? this.description,
+      entryFile: entryFile ?? this.entryFile,
+      handlerName: handlerName ?? this.handlerName,
+      mode: mode ?? this.mode,
+      requiresConfirmation: requiresConfirmation ?? this.requiresConfirmation,
+      parameters: parameters ?? this.parameters,
+      examples: examples ?? this.examples,
+      declarativeAction: declarativeAction ?? this.declarativeAction,
+      source: source ?? this.source,
+      enabled: enabled ?? this.enabled,
+    );
+  }
+
+  Map<String, dynamic> toParametersSchema() {
+    final props = <String, dynamic>{};
+    final req = <String>[];
+    for (final p in parameters) {
+      props[p.name] = p.toJsonSchema();
+      if (p.required) req.add(p.name);
+    }
+    return <String, dynamic>{
+      'type': 'object',
+      'properties': props,
+      if (req.isNotEmpty) 'required': req,
+      'additionalProperties': true,
+    };
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'appId': appId,
+        'appName': appName,
+        'id': id,
+        'qualifiedId': qualifiedId,
+        'slashCommand': slashCommand,
+        'name': name,
+        'description': description,
+        'entry': entryFile,
+        'handler': effectiveHandlerName,
+        'mode': mode,
+        'requiresConfirmation': requiresConfirmation,
+        'parameters': toParametersSchema(),
+        'paramList': [for (final p in parameters) p.toJson()],
+        if (examples.isNotEmpty) 'examples': examples,
+        'source': source,
+        'enabled': enabled,
+      };
+
+  static GbMiniAppSkillSpec? tryParse(
+    Object? raw, {
+    required String appId,
+    required String appName,
+    String defaultEntryFile = 'skills.ts',
+    String source = 'manifest',
+  }) {
+    if (raw is! Map) return null;
+    final map = Map<String, dynamic>.from(raw);
+    final rawId = (map['id'] ?? map['skillId'] ?? map['handler'] ?? map['name'] ?? '')
+        .toString()
+        .trim();
+    final safeId = _sanitizeSkillId(rawId);
+    if (safeId.isEmpty) return null;
+    final title = (map['name'] ?? map['title'] ?? safeId).toString().trim();
+    final desc = (map['description'] ?? map['desc'] ?? '').toString().trim();
+    final entry = (map['entry'] ?? map['entryFile'] ?? map['file'] ?? defaultEntryFile)
+        .toString()
+        .trim();
+    final handler = (map['handler'] ?? map['fn'] ?? map['function'] ?? safeId)
+        .toString()
+        .trim();
+    final rawMode = (map['mode'] ?? map['executionMode'] ?? 'headless').toString().trim().toLowerCase();
+    final mode = switch (rawMode) {
+      'foreground' || 'open' || 'ui' => 'foreground',
+      'card' || 'sdui' => 'card',
+      _ => 'headless',
+    };
+    final rawExamples = map['examples'];
+    final examples = <String>[
+      if (rawExamples is List)
+        for (final ex in rawExamples)
+          if (ex.toString().trim().isNotEmpty) ex.toString().trim(),
+    ];
+    final rawAction = map['action'];
+    return GbMiniAppSkillSpec(
+      appId: appId,
+      appName: appName,
+      id: safeId,
+      name: title.isNotEmpty ? title : safeId,
+      description: desc.isNotEmpty ? desc : '调用小程序「$appName」的 $title 能力',
+      entryFile: entry.isNotEmpty ? entry : defaultEntryFile,
+      handlerName: handler.isNotEmpty ? handler : safeId,
+      mode: mode,
+      requiresConfirmation: map['requiresConfirmation'] == true || map['confirm'] == true,
+      parameters: GbMiniAppSkillParam.parseListOrMap(map['parameters'] ?? map['params']),
+      examples: examples,
+      declarativeAction: rawAction is Map ? Map<String, dynamic>.from(rawAction) : null,
+      source: source,
+      enabled: map['enabled'] != false,
+    );
+  }
+
+  static String _sanitizeSkillId(String raw) {
+    final cleaned = raw
+        .trim()
+        .replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    return cleaned;
+  }
+
+  /// Extracts all declared & statically registered AI Skills from a [GbMiniAppPackage].
+  static List<GbMiniAppSkillSpec> extractFromPackage(
+    GbMiniAppPackage pkg, {
+    Map<String, String>? overrideFiles,
+  }) {
+    final files = overrideFiles ?? pkg.files;
+    final byId = <String, GbMiniAppSkillSpec>{};
+    final defaultEntry = files.containsKey('skills.ts')
+        ? 'skills.ts'
+        : (files.containsKey('skills.tsx') ? 'skills.tsx' : pkg.entryFile);
+
+    void addRawList(Object? rawList, {required String source}) {
+      if (rawList is! List) return;
+      for (final item in rawList) {
+        final spec = GbMiniAppSkillSpec.tryParse(
+          item,
+          appId: pkg.id,
+          appName: pkg.name,
+          defaultEntryFile: defaultEntry,
+          source: source,
+        );
+        if (spec != null) {
+          byId[spec.id] = spec;
+        }
+      }
+    }
+
+    // 1. `script.json` inside files (highest priority for live Studio edits!)
+    final rawScriptJson = files['script.json'];
+    if (rawScriptJson != null && rawScriptJson.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawScriptJson);
+        if (decoded is Map) {
+          addRawList(decoded['skills'] ?? decoded['aiSkills'], source: 'manifest');
+        }
+      } catch (_) {}
+    }
+
+    // 2. Package `scriptingMeta['skills']` / `scriptingMeta['aiSkills']` (for built-in / imported pkgs)
+    if (byId.isEmpty) {
+      addRawList(
+        pkg.scriptingMeta['skills'] ?? pkg.scriptingMeta['aiSkills'],
+        source: pkg.isScripting ? 'manifest' : 'declarative',
+      );
+    }
+
+    // 3. Static scan of `GrassBag.skills.register({ ... })` / `GrassBag.skill.register({ ... })`
+    if (pkg.isScripting) {
+      final regRe = RegExp(
+        r'GrassBag\.skills?\.register\s*\(\s*\{([\s\S]{1,1400}?)\}\s*\)',
+        multiLine: true,
+      );
+      for (final entry in files.entries) {
+        final lower = entry.key.toLowerCase();
+        if (!(lower.endsWith('.tsx') ||
+            lower.endsWith('.ts') ||
+            lower.endsWith('.jsx') ||
+            lower.endsWith('.js'))) {
+          continue;
+        }
+        for (final m in regRe.allMatches(entry.value)) {
+          final body = m.group(1) ?? '';
+          final id = _extractJsStringField(body, 'id');
+          if (id == null || id.isEmpty) continue;
+          final safeId = _sanitizeSkillId(id);
+          if (safeId.isEmpty || byId.containsKey(safeId)) continue;
+          final title = _extractJsStringField(body, 'name') ?? safeId;
+          final desc = _extractJsStringField(body, 'description') ?? '';
+          final mode = _extractJsStringField(body, 'mode') ?? 'headless';
+          final confirm = RegExp(r'requiresConfirmation\s*:\s*true').hasMatch(body);
+          byId[safeId] = GbMiniAppSkillSpec(
+            appId: pkg.id,
+            appName: pkg.name,
+            id: safeId,
+            name: title,
+            description: desc.isNotEmpty ? desc : '调用小程序「${pkg.name}」的 $title 能力',
+            entryFile: entry.key,
+            handlerName: safeId,
+            mode: mode,
+            requiresConfirmation: confirm,
+            source: 'code',
+          );
+        }
+      }
+    }
+
+    return byId.values.toList(growable: false);
+  }
+
+  static String? _extractJsStringField(String objectBody, String fieldName) {
+    final re = RegExp(
+      '(?:["\']?)$fieldName(?:["\']?)\\s*:\\s*(?:"([^"\\\\]*(?:\\\\.[^"\\\\]*)*)"|\'([^\'\\\\]*(?:\\\\.[^\'\\\\]*)*)\')',
+    );
+    final m = re.firstMatch(objectBody);
+    if (m == null) return null;
+    final raw = m.group(1) ?? m.group(2);
+    return raw?.replaceAll(r'\"', '"').replaceAll(r"\'", "'").trim();
+  }
+}
+
+/// Result returned when invoking a Mini-App Skill (from DSH AI, slash command, Studio tester, or another Mini-App).
+@immutable
+class GbMiniAppSkillExecutionResult {
+  const GbMiniAppSkillExecutionResult({
+    required this.ok,
+    required this.appId,
+    required this.skillId,
+    this.summary = '',
+    this.data,
+    this.card,
+    this.error,
+    this.consoleLogs = const <String>[],
+    this.durationMs = 0,
+    this.openedApp = false,
+  });
+
+  final bool ok;
+  final String appId;
+  final String skillId;
+  final String summary;
+  final Object? data;
+  final Map<String, dynamic>? card;
+  final String? error;
+  final List<String> consoleLogs;
+  final int durationMs;
+  final bool openedApp;
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'ok': ok,
+        'appId': appId,
+        'skillId': skillId,
+        if (summary.isNotEmpty) 'summary': summary,
+        if (data != null) 'data': data,
+        if (card != null) 'card': card,
+        if (error != null && error!.isNotEmpty) 'error': error,
+        if (consoleLogs.isNotEmpty) 'consoleLogs': consoleLogs,
+        'durationMs': durationMs,
+        if (openedApp) 'openedApp': true,
+      };
+}
+
+/// Audit log record for Mini-App Skill executions.
+@immutable
+class GbMiniAppSkillAuditEntry {
+  const GbMiniAppSkillAuditEntry({
+    required this.timestampMs,
+    required this.appId,
+    required this.appName,
+    required this.skillId,
+    required this.skillName,
+    required this.caller,
+    required this.args,
+    required this.ok,
+    required this.summary,
+    required this.durationMs,
+  });
+
+  final int timestampMs;
+  final String appId;
+  final String appName;
+  final String skillId;
+  final String skillName;
+  final String caller;
+  final Map<String, dynamic> args;
+  final bool ok;
+  final String summary;
+  final int durationMs;
+}
+
+/// Central registry & execution engine for Mini-App registered AI Skills.
+///
+/// Discovers Skills across all installed custom & built-in Mini-Apps, manages enable/disable
+/// toggles, runs Scripting/Declarative handlers with real persisted storage, and syncs live
+/// Skill definitions to DSH (`dsh-gbridge`) so AI can invoke Mini-Apps as native tools!
+class GbMiniAppSkillRegistry extends ChangeNotifier {
+  GbMiniAppSkillRegistry._() {
+    GbMiniAppRegistry.instance.addListener(_onMiniAppsChanged);
+    _bindHostBridgeHooks();
+  }
+
+  static final GbMiniAppSkillRegistry instance = GbMiniAppSkillRegistry._();
+  static const String _prefsEnabledKey = 'gb_miniapp_skills_enabled_v1';
+
+  bool _loaded = false;
+  final Map<String, bool> _enabledOverrides = <String, bool>{};
+  final Map<String, List<GbMiniAppSkillSpec>> _runtimeDiscoveredByApp =
+      <String, List<GbMiniAppSkillSpec>>{};
+  final List<GbMiniAppSkillAuditEntry> _auditLog = <GbMiniAppSkillAuditEntry>[];
+  List<GbMiniAppSkillSpec> _cachedAllSkills = const <GbMiniAppSkillSpec>[];
+
+  bool get loaded => _loaded;
+  List<GbMiniAppSkillSpec> get allSkills => List<GbMiniAppSkillSpec>.unmodifiable(_cachedAllSkills);
+  List<GbMiniAppSkillSpec> get enabledSkills =>
+      _cachedAllSkills.where((s) => s.enabled).toList(growable: false);
+  List<GbMiniAppSkillAuditEntry> get auditLog =>
+      List<GbMiniAppSkillAuditEntry>.unmodifiable(_auditLog);
+
+  void _bindHostBridgeHooks() {
+    MiniAppHostBridge.onRuntimeSkillRegistered = (appId, appName, specMap) {
+      final parsed = GbMiniAppSkillSpec.tryParse(
+        specMap,
+        appId: appId,
+        appName: appName,
+        source: 'runtime',
+      );
+      if (parsed == null) return;
+      final existing = List<GbMiniAppSkillSpec>.of(
+        _runtimeDiscoveredByApp[appId] ?? const <GbMiniAppSkillSpec>[],
+      );
+      existing.removeWhere((e) => e.id == parsed.id);
+      existing.add(parsed);
+      _runtimeDiscoveredByApp[appId] = existing;
+      _rebuildCache();
+    };
+    MiniAppHostBridge.onListAllSkills = () => [
+          for (final s in enabledSkills) s.toJson(),
+        ];
+    MiniAppHostBridge.onCrossAppSkillInvoke = (appId, skillId, args) async {
+      final res = await invokeSkill(
+        appId: appId,
+        skillId: skillId,
+        args: args,
+        caller: 'miniapp',
+      );
+      return res.toJson();
+    };
+  }
+
+  void _onMiniAppsChanged() {
+    _rebuildCache();
+  }
+
+  Future<void> ensureLoaded({bool force = false}) async {
+    await GbMiniAppRegistry.instance.ensureLoaded(force: force);
+    if (_loaded && !force) {
+      _rebuildCache(notify: false);
+      return;
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefsEnabledKey);
+      if (raw != null && raw.trim().isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          _enabledOverrides
+            ..clear()
+            ..addEntries(
+              decoded.entries.map((e) => MapEntry(e.key.toString(), e.value == true)),
+            );
+        }
+      }
+    } catch (_) {}
+    _loaded = true;
+    _rebuildCache();
+  }
+
+  void _rebuildCache({bool notify = true}) {
+    final out = <GbMiniAppSkillSpec>[];
+    for (final pkg in GbMiniAppRegistry.instance.allApps) {
+      final byId = <String, GbMiniAppSkillSpec>{};
+      for (final s in GbMiniAppSkillSpec.extractFromPackage(pkg)) {
+        byId[s.id] = s;
+      }
+      final rt = _runtimeDiscoveredByApp[pkg.id];
+      if (rt != null) {
+        for (final s in rt) {
+          byId.putIfAbsent(s.id, () => s);
+        }
+      }
+      for (final s in byId.values) {
+        final override = _enabledOverrides[s.qualifiedId];
+        out.add(override != null ? s.copyWith(enabled: override) : s);
+      }
+    }
+    _cachedAllSkills = out;
+    if (notify) notifyListeners();
+  }
+
+  List<GbMiniAppSkillSpec> skillsForApp(String appId, {Map<String, String>? overrideFiles}) {
+    final pkg = GbMiniAppRegistry.instance.findById(appId);
+    if (pkg == null) return const <GbMiniAppSkillSpec>[];
+    final raw = GbMiniAppSkillSpec.extractFromPackage(pkg, overrideFiles: overrideFiles);
+    return [
+      for (final s in raw)
+        _enabledOverrides.containsKey(s.qualifiedId)
+            ? s.copyWith(enabled: _enabledOverrides[s.qualifiedId]!)
+            : s,
+    ];
+  }
+
+  GbMiniAppSkillSpec? findSkill(String appId, String skillId) {
+    final cleanApp = appId.trim();
+    final cleanSkill = skillId.trim();
+    if (cleanSkill.isEmpty) return null;
+    for (final s in _cachedAllSkills) {
+      if (s.appId == cleanApp && s.id == cleanSkill) return s;
+    }
+    // Also support qualifiedId lookup (e.g. `appId == ""` and `skillId == "habit-tracker.add_habit"`).
+    if (cleanApp.isEmpty && cleanSkill.contains('.')) {
+      for (final s in _cachedAllSkills) {
+        if (s.qualifiedId == cleanSkill) return s;
+      }
+    }
+    return null;
+  }
+
+  Future<void> setSkillEnabled(String appId, String skillId, bool enabled) async {
+    final key = '$appId.$skillId';
+    _enabledOverrides[key] = enabled;
+    _rebuildCache();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefsEnabledKey, jsonEncode(_enabledOverrides));
+    } catch (_) {}
+  }
+
+  /// Resets in-memory caches for tests.
+  void resetForTest() {
+    _loaded = false;
+    _enabledOverrides.clear();
+    _runtimeDiscoveredByApp.clear();
+    _auditLog.clear();
+    _cachedAllSkills = const <GbMiniAppSkillSpec>[];
+    _bindHostBridgeHooks();
+  }
+
+  /// Invokes a registered Mini-App Skill (Scripting TSX/TS handler, Declarative JSON action,
+  /// or foreground launch) using the app's real persisted Storage/State!
+  Future<GbMiniAppSkillExecutionResult> invokeSkill({
+    required String appId,
+    required String skillId,
+    Map<String, dynamic> args = const <String, dynamic>{},
+    String caller = 'ai',
+    GbMiniAppPackage? packageOverride,
+    Map<String, String>? filesOverride,
+    GrassBagAppState? appState,
+    GrassBagController? appController,
+    BuildContext? Function()? contextGetter,
+    FutureOr<void> Function(GbMiniAppPackage pkg, Map<String, dynamic> params)? onOpenForeground,
+    bool persistStorage = true,
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    final sw = Stopwatch()..start();
+    await ensureLoaded();
+
+    final pkg = packageOverride ?? GbMiniAppRegistry.instance.findById(appId);
+    if (pkg == null) {
+      return GbMiniAppSkillExecutionResult(
+        ok: false,
+        appId: appId,
+        skillId: skillId,
+        error: '未找到小程序 "$appId"',
+        durationMs: sw.elapsedMilliseconds,
+      );
+    }
+
+    final pkgSkills = GbMiniAppSkillSpec.extractFromPackage(pkg, overrideFiles: filesOverride);
+    GbMiniAppSkillSpec? spec;
+    for (final s in pkgSkills) {
+      if (s.id == skillId) {
+        final ov = _enabledOverrides[s.qualifiedId];
+        spec = ov != null ? s.copyWith(enabled: ov) : s;
+        break;
+      }
+    }
+    spec ??= findSkill(pkg.id, skillId);
+
+    if (spec != null && !spec.enabled) {
+      return GbMiniAppSkillExecutionResult(
+        ok: false,
+        appId: pkg.id,
+        skillId: skillId,
+        error: '技能「${spec.name}」已被用户停用，请在小程序技能中心启用后再调用。',
+        durationMs: sw.elapsedMilliseconds,
+      );
+    }
+
+    final effectiveMode = spec?.mode ?? 'headless';
+    if (effectiveMode == 'foreground') {
+      if (onOpenForeground != null) {
+        await onOpenForeground(pkg, args);
+      } else {
+        appController?.requestLaunchMiniApp(pkg);
+      }
+      final res = GbMiniAppSkillExecutionResult(
+        ok: true,
+        appId: pkg.id,
+        skillId: skillId,
+        summary: '已打开小程序「${pkg.name}」执行「${spec?.name ?? skillId}」',
+        data: <String, dynamic>{'opened': true, 'args': args},
+        openedApp: true,
+        durationMs: sw.elapsedMilliseconds,
+      );
+      _recordAudit(pkg, spec, caller, args, res);
+      return res;
+    }
+
+    if (!pkg.isScripting) {
+      final res = await _invokeDeclarativeSkill(
+        pkg: pkg,
+        spec: spec,
+        skillId: skillId,
+        args: args,
+        persistStorage: persistStorage,
+        stopwatch: sw,
+      );
+      _recordAudit(pkg, spec, caller, args, res);
+      return res;
+    }
+
+    final res = await _invokeScriptingSkill(
+      pkg: pkg,
+      spec: spec,
+      skillId: skillId,
+      args: args,
+      filesOverride: filesOverride,
+      appState: appState,
+      appController: appController,
+      contextGetter: contextGetter,
+      persistStorage: persistStorage,
+      timeout: timeout,
+      stopwatch: sw,
+    );
+    _recordAudit(pkg, spec, caller, args, res);
+    return res;
+  }
+
+  Future<GbMiniAppSkillExecutionResult> _invokeScriptingSkill({
+    required GbMiniAppPackage pkg,
+    required GbMiniAppSkillSpec? spec,
+    required String skillId,
+    required Map<String, dynamic> args,
+    Map<String, String>? filesOverride,
+    GrassBagAppState? appState,
+    GrassBagController? appController,
+    BuildContext? Function()? contextGetter,
+    required bool persistStorage,
+    required Duration timeout,
+    required Stopwatch stopwatch,
+  }) async {
+    final files = filesOverride ?? pkg.files;
+    final bridge = MiniAppHostBridge(
+      package: pkg,
+      contextGetter: contextGetter,
+      readAppState: () => appState,
+      readAppController: () => appController,
+      persistKv: persistStorage,
+    );
+    final targetModule = (spec != null && files.containsKey(spec.entryFile))
+        ? spec.entryFile
+        : (files.containsKey('skills.ts')
+            ? 'skills.ts'
+            : (files.containsKey('skills.tsx') ? 'skills.tsx' : pkg.entryFile));
+    final engine = ScriptingEngine(
+      files: files,
+      entryFile: targetModule,
+      hostBindingsBuilder: bridge.buildBindings,
+    );
+
+    try {
+      await bridge.hydrate();
+
+      final handlerName = spec?.effectiveHandlerName ?? skillId;
+      final callContext = <String, Object?>{
+        'appId': pkg.id,
+        'appName': pkg.name,
+        'skillId': skillId,
+        'timestamp': DateTime.now().millisecondsSinceEpoch,
+      };
+
+      Future<Object?> execute() async {
+        final exports = await engine.loadModuleExports(targetModule);
+
+        // 1. Named export matching `handlerName` (or `default[handlerName]`)
+        Object? fn = exports[handlerName];
+        if (fn == null && exports['default'] is Map) {
+          fn = (exports['default'] as Map)[handlerName];
+        }
+        if (fn is ScriptingCallable) {
+          final raw = await fn.callAsync([args, callContext]);
+          return raw is ScriptingPromise ? await raw.future : raw;
+        }
+
+        // 2. Runtime-registered skill via `GrassBag.skills.register({ id, handler })`
+        final rtHandler = bridge.runtimeSkills[skillId] ?? bridge.runtimeSkills[handlerName];
+        if (rtHandler != null) {
+          final raw = await rtHandler.handler.callAsync([args, callContext]);
+          return raw is ScriptingPromise ? await raw.future : raw;
+        }
+
+        // 3. Fallback: try entryFile if `targetModule != pkg.entryFile` (e.g. register called in index.tsx)
+        if (targetModule != pkg.entryFile && files.containsKey(pkg.entryFile)) {
+          final entryExports = await engine.loadModuleExports(pkg.entryFile);
+          final entryFn = entryExports[handlerName];
+          if (entryFn is ScriptingCallable) {
+            final raw = await entryFn.callAsync([args, callContext]);
+            return raw is ScriptingPromise ? await raw.future : raw;
+          }
+          final rtAfterEntry = bridge.runtimeSkills[skillId] ?? bridge.runtimeSkills[handlerName];
+          if (rtAfterEntry != null) {
+            final raw = await rtAfterEntry.handler.callAsync([args, callContext]);
+            return raw is ScriptingPromise ? await raw.future : raw;
+          }
+        }
+
+        // 4. Generic `runSkill(skillId, args)` dispatcher export
+        final dispatcher = exports['runSkill'] ?? exports['handleSkill'];
+        if (dispatcher is ScriptingCallable) {
+          final raw = await dispatcher.callAsync([skillId, args, callContext]);
+          return raw is ScriptingPromise ? await raw.future : raw;
+        }
+
+        throw StateError(
+          '未在 $targetModule 找到技能处理函数 "$handlerName"（请导出 export async function $handlerName(args) 或调用 GrassBag.skills.register）',
+        );
+      }
+
+      final rawResult = await execute().timeout(timeout);
+      if (persistStorage) {
+        await bridge.flushStorageNow();
+      }
+      final safeData = _sanitizeJsonSafe(rawResult);
+      String summary = '';
+      Map<String, dynamic>? card;
+      if (safeData is Map) {
+        summary = (safeData['summary'] ?? safeData['message'] ?? safeData['text'] ?? '')
+            .toString()
+            .trim();
+        if (safeData['card'] is Map) {
+          card = Map<String, dynamic>.from(safeData['card'] as Map);
+        }
+      } else if (safeData != null) {
+        summary = safeData.toString();
+      }
+      if (summary.isEmpty) {
+        summary = '已执行「${pkg.name} · ${spec?.name ?? skillId}」';
+      }
+
+      return GbMiniAppSkillExecutionResult(
+        ok: true,
+        appId: pkg.id,
+        skillId: skillId,
+        summary: summary,
+        data: safeData,
+        card: card,
+        consoleLogs: [
+          for (final c in engine.consoleEntries.take(20)) '[${c.level}] ${c.message}',
+        ],
+        durationMs: stopwatch.elapsedMilliseconds,
+      );
+    } catch (e) {
+      return GbMiniAppSkillExecutionResult(
+        ok: false,
+        appId: pkg.id,
+        skillId: skillId,
+        error: e.toString(),
+        consoleLogs: [
+          for (final c in engine.consoleEntries.take(20)) '[${c.level}] ${c.message}',
+        ],
+        durationMs: stopwatch.elapsedMilliseconds,
+      );
+    } finally {
+      engine.dispose();
+      bridge.dispose();
+    }
+  }
+
+  Future<GbMiniAppSkillExecutionResult> _invokeDeclarativeSkill({
+    required GbMiniAppPackage pkg,
+    required GbMiniAppSkillSpec? spec,
+    required String skillId,
+    required Map<String, dynamic> args,
+    required bool persistStorage,
+    required Stopwatch stopwatch,
+  }) async {
+    final ctrl = GbMiniAppController(package: pkg, persistState: persistStorage);
+    try {
+      await ctrl.hydrate();
+      final actionMap = spec?.declarativeAction;
+      if (actionMap != null) {
+        final interpolated = _interpolateArgsDeep(actionMap, args);
+        final action = GbUiAction.tryParse(interpolated);
+        if (action != null) {
+          final msg = await ctrl.executeAction(action);
+          if (persistStorage) {
+            await GrassBagStorage.instance.saveMiniAppState(
+              pkg.id,
+              Map<String, dynamic>.from(ctrl.state),
+            );
+          }
+          return GbMiniAppSkillExecutionResult(
+            ok: true,
+            appId: pkg.id,
+            skillId: skillId,
+            summary: (msg != null && msg.trim().isNotEmpty)
+                ? msg
+                : '已执行「${pkg.name} · ${spec?.name ?? skillId}」',
+            data: <String, dynamic>{'state': ctrl.state},
+            durationMs: stopwatch.elapsedMilliseconds,
+          );
+        }
+      }
+
+      // Built-in fallback for declarative state inspection (`read_state` / `get_state`)
+      if (skillId == 'read_state' || skillId == 'get_state' || skillId == 'summary') {
+        return GbMiniAppSkillExecutionResult(
+          ok: true,
+          appId: pkg.id,
+          skillId: skillId,
+          summary: '已读取「${pkg.name}」当前状态',
+          data: <String, dynamic>{'state': ctrl.state},
+          durationMs: stopwatch.elapsedMilliseconds,
+        );
+      }
+
+      return GbMiniAppSkillExecutionResult(
+        ok: false,
+        appId: pkg.id,
+        skillId: skillId,
+        error: '声明式小程序技能 "$skillId" 缺少有效的 action 定义',
+        durationMs: stopwatch.elapsedMilliseconds,
+      );
+    } finally {
+      ctrl.dispose();
+    }
+  }
+
+  Object? _interpolateArgsDeep(Object? node, Map<String, dynamic> args) {
+    if (node is String) {
+      // Exact token `{{args.foo}}` preserves non-string types (num/bool/list/map)
+      final exact = RegExp(r'^\{\{\s*args\.([a-zA-Z0-9_]+)\s*\}\}$').firstMatch(node.trim());
+      if (exact != null) {
+        return args[exact.group(1)!];
+      }
+      return node.replaceAllMapped(
+        RegExp(r'\{\{\s*args\.([a-zA-Z0-9_]+)\s*\}\}'),
+        (m) => (args[m.group(1)!] ?? '').toString(),
+      );
+    }
+    if (node is List) {
+      return [for (final item in node) _interpolateArgsDeep(item, args)];
+    }
+    if (node is Map) {
+      return <String, dynamic>{
+        for (final e in node.entries) e.key.toString(): _interpolateArgsDeep(e.value, args),
+      };
+    }
+    return node;
+  }
+
+  void _recordAudit(
+    GbMiniAppPackage pkg,
+    GbMiniAppSkillSpec? spec,
+    String caller,
+    Map<String, dynamic> args,
+    GbMiniAppSkillExecutionResult res,
+  ) {
+    _auditLog.insert(
+      0,
+      GbMiniAppSkillAuditEntry(
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+        appId: pkg.id,
+        appName: pkg.name,
+        skillId: res.skillId,
+        skillName: spec?.name ?? res.skillId,
+        caller: caller,
+        args: Map<String, dynamic>.from(args),
+        ok: res.ok,
+        summary: res.ok ? res.summary : (res.error ?? '执行失败'),
+        durationMs: res.durationMs,
+      ),
+    );
+    if (_auditLog.length > 40) {
+      _auditLog.removeRange(40, _auditLog.length);
+    }
+    notifyListeners();
+  }
+
+  /// Builds the live Mini-Apps + Skills catalog payload pushed to `dsh-gbridge` so DSH AI
+  /// agents can discover and call every enabled Mini-App Skill directly as native tools!
+  Map<String, dynamic> buildCatalogPayload() {
+    final apps = GbMiniAppRegistry.instance.allApps;
+    return <String, dynamic>{
+      'v': 1,
+      'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
+      'apps': [
+        for (final a in apps)
+          <String, dynamic>{
+            'id': a.id,
+            'name': a.name,
+            'subtitle': a.subtitle,
+            'icon': a.icon,
+            'runtimeKind': a.runtimeKind.name,
+            'builtIn': a.builtIn,
+            'entryFile': a.entryFile,
+            'fileCount': a.files.length,
+            'skillCount': skillsForApp(a.id).where((s) => s.enabled).length,
+          },
+      ],
+      'skills': [
+        for (final s in enabledSkills) s.toJson(),
+      ],
+    };
+  }
+
+  /// Generates a human- and LLM-readable `SKILL.md` summarizing all currently enabled Mini-App Skills.
+  String buildDynamicSkillsMarkdown() {
+    final active = enabledSkills;
+    final sb = StringBuffer('''---
+name: grassbag-miniapp-skills
+description: 调用用户在 GrassBag 手机/电脑端小程序中注册的扩展技能（Mini-App Skills），以及创建、自动测试并运行新的 GrassBag 小程序。
+whenToUse: 当用户希望调用已安装小程序提供的能力（如记账、打卡、查询、工具脚本）或在对话中直接开发、测试、打开 GrassBag 小程序时使用。
+---
+
+# GrassBag 小程序扩展技能清单 (`grassbag-miniapp-skills`)
+
+你可以直接调用以下原生工具与用户的 GrassBag 小程序协作：
+- `miniapp_list`：查看已安装的小程序及全部已启用技能
+- `miniapp_call_skill`：直接调用下方任意小程序技能（支持后台无界面执行并返回结果，或打开小程序界面）
+- `miniapp_build`：根据想法创建或修改小程序工程，并自动运行语法 + 沙箱渲染自测
+- `miniapp_test`：对指定小程序运行全套自动测试与诊断
+- `miniapp_open`：在用户设备上直接打开运行小程序或打开 Studio IDE 调优
+- `miniapp_inspect`：读取小程序源码、清单、已注册技能与当前状态
+
+''');
+    if (active.isEmpty) {
+      sb.writeln('当前暂无已启用的小程序扩展技能。你可以使用 `miniapp_build` 为用户新建带 `skills` 的小程序！');
+    } else {
+      sb.writeln('## 当前已启用的小程序技能（共 ${active.length} 项）');
+      for (final s in active) {
+        sb.writeln();
+        sb.writeln('### `${s.appId}` · `${s.id}` — ${s.appName} / ${s.name}');
+        sb.writeln('- 描述：${s.description}');
+        sb.writeln('- 模式：`${s.mode}`${s.requiresConfirmation ? "（需用户确认）" : ""}');
+        if (s.parameters.isNotEmpty) {
+          final pStr = s.parameters
+              .map((p) => '`${p.name}` (${p.type}${p.required ? ", 必填" : ""}): ${p.description}')
+              .join('；');
+          sb.writeln('- 参数：$pStr');
+        }
+        if (s.examples.isNotEmpty) {
+          sb.writeln('- 示例用法：${s.examples.join(" / ")}');
+        }
+      }
+    }
+    return sb.toString();
+  }
+
+  static Object? _sanitizeJsonSafe(Object? value, {int depth = 0}) {
+    if (depth > 10 || value == null || value is bool || value is num || value is String) {
+      return value;
+    }
+    if (value is List) {
+      return [for (final item in value) _sanitizeJsonSafe(item, depth: depth + 1)];
+    }
+    if (value is Map) {
+      final out = <String, dynamic>{};
+      for (final e in value.entries) {
+        final k = e.key.toString();
+        if (k.startsWith('__gb_') || e.value is ScriptingCallable) continue;
+        out[k] = _sanitizeJsonSafe(e.value, depth: depth + 1);
+      }
+      return out;
+    }
+    return value.toString();
+  }
+}

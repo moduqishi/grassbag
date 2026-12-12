@@ -42,3 +42,20 @@ Future<Uint8List?> fetchRemoteBytes(
   Duration timeout = const Duration(seconds: 15),
 }) async =>
     null;
+
+bool webAudioPlay(String source, {double volume = 1.0}) => false;
+bool webAudioPause() => false;
+bool webAudioResume() => false;
+void webAudioStop() {}
+void webAudioSetVolume(double volume) {}
+bool webSpeakTts(String text) => false;
+void webStopTts() {}
+Future<Map<String, Object?>> webGetCurrentLocation() async => const <String, Object?>{
+      'available': false,
+      'latitude': 0.0,
+      'longitude': 0.0,
+      'accuracy': 0.0,
+    };
+String? readBrowserScriptingImportUrl() => null;
+Widget buildWebHtmlIframeView({required String viewType, required String html}) =>
+    const SizedBox.shrink();

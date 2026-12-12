@@ -4,6 +4,7 @@ import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../services/app_update_service.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
@@ -17,17 +18,38 @@ Future<void> showAppUpdateSheet(BuildContext context, WidgetRef ref) {
   return showGrassBagSheet<void>(
     context,
     title: '应用版本与更新',
-    subtitle: '优先国内镜像加速 · 自动回退 GitHub Releases',
+    subtitle: '自动测速优选最快镜像 · 失败自动切换备用源',
     icon: CupertinoIcons.arrow_down_circle_fill,
     bodyBuilder: (_) => const _AppUpdateSheetBody(),
   );
 }
 
-class _AppUpdateSheetBody extends ConsumerWidget {
+class _AppUpdateSheetBody extends ConsumerStatefulWidget {
   const _AppUpdateSheetBody();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_AppUpdateSheetBody> createState() => _AppUpdateSheetBodyState();
+}
+
+class _AppUpdateSheetBodyState extends ConsumerState<_AppUpdateSheetBody> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final st = ref.read(appProvider);
+      final hasLocalApk = st.appUpdateLocalApkPath != null && st.appUpdateLocalApkPath!.isNotEmpty;
+      if (st.hasAppUpdate &&
+          st.appUpdateInfo?.apkDownloadUrl != null &&
+          !st.appUpdateDownloading &&
+          !hasLocalApk) {
+        unawaited(ref.read(appProvider.notifier).probeAppUpdateMirrors());
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final s = ref.watch(
       appProvider.select(
         (st) => (
@@ -43,7 +65,11 @@ class _AppUpdateSheetBody extends ConsumerWidget {
           appUpdateDownloadProgress: st.appUpdateDownloadProgress,
           appUpdateDownloadBytes: st.appUpdateDownloadBytes,
           appUpdateTotalBytes: st.appUpdateTotalBytes,
+          appUpdateDownloadSpeedBytesPerSec: st.appUpdateDownloadSpeedBytesPerSec,
           appUpdateDownloadSource: st.appUpdateDownloadSource,
+          appUpdateMirrorProbing: st.appUpdateMirrorProbing,
+          appUpdateMirrorResults: st.appUpdateMirrorResults,
+          appUpdatePreferredMirrorUri: st.appUpdatePreferredMirrorUri,
           appUpdateLocalApkPath: st.appUpdateLocalApkPath,
         ),
       ),
@@ -191,12 +217,28 @@ class _AppUpdateSheetBody extends ConsumerWidget {
             ],
           ),
         ],
+        if (release != null &&
+            s.hasAppUpdate &&
+            release.apkDownloadUrl != null &&
+            !hasLocalApk &&
+            !kIsWeb) ...[
+          const SizedBox(height: 12),
+          _MirrorRouteSelectorCard(
+            probing: s.appUpdateMirrorProbing,
+            results: s.appUpdateMirrorResults,
+            preferredUri: s.appUpdatePreferredMirrorUri,
+            disabled: s.appUpdateDownloading,
+            onRetest: () => unawaited(ctrl.probeAppUpdateMirrors(force: true)),
+            onSelectRoute: ctrl.selectAppUpdateMirror,
+          ),
+        ],
         if (s.appUpdateDownloading) ...[
           const SizedBox(height: 14),
           _DownloadProgressCard(
             progress: s.appUpdateDownloadProgress,
             receivedBytes: s.appUpdateDownloadBytes,
             totalBytes: s.appUpdateTotalBytes,
+            speedBytesPerSec: s.appUpdateDownloadSpeedBytesPerSec,
             sourceLabel: s.appUpdateDownloadSource,
             insideSheet: true,
           ),
@@ -350,6 +392,7 @@ class AppAboutAndUpdateView extends ConsumerWidget {
           appUpdateDownloadProgress: st.appUpdateDownloadProgress,
           appUpdateDownloadBytes: st.appUpdateDownloadBytes,
           appUpdateTotalBytes: st.appUpdateTotalBytes,
+          appUpdateDownloadSpeedBytesPerSec: st.appUpdateDownloadSpeedBytesPerSec,
           appUpdateDownloadSource: st.appUpdateDownloadSource,
           appUpdateLocalApkPath: st.appUpdateLocalApkPath,
         ),
@@ -367,7 +410,7 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                 ? s.appUpdateError!
                 : (s.lastAppUpdateCheckedAt != null
                     ? '已是最新版本 · 上次检测 ${_formatTime(s.lastAppUpdateCheckedAt!.toLocal())}'
-                    : '优先通过国内镜像自动检测并加速下载新版本，失败自动回退 GitHub 官方源');
+                    : '下载前自动并行测速优选最快镜像线路，失败自动切换备用源与 GitHub 官方源');
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -597,6 +640,7 @@ class AppAboutAndUpdateView extends ConsumerWidget {
                       progress: s.appUpdateDownloadProgress,
                       receivedBytes: s.appUpdateDownloadBytes,
                       totalBytes: s.appUpdateTotalBytes,
+                      speedBytesPerSec: s.appUpdateDownloadSpeedBytesPerSec,
                       sourceLabel: s.appUpdateDownloadSource,
                       insideSheet: true,
                     ),
@@ -673,11 +717,242 @@ class AppAboutAndUpdateView extends ConsumerWidget {
   }
 }
 
+class _MirrorRouteSelectorCard extends StatelessWidget {
+  const _MirrorRouteSelectorCard({
+    required this.probing,
+    required this.results,
+    required this.preferredUri,
+    required this.disabled,
+    required this.onRetest,
+    required this.onSelectRoute,
+  });
+
+  final bool probing;
+  final List<AppUpdateMirrorProbeResult> results;
+  final String? preferredUri;
+  final bool disabled;
+  final VoidCallback onRetest;
+  final ValueChanged<String?> onSelectRoute;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final fastestOk = results.where((r) => r.ok).firstOrNull;
+    final activeUri = (preferredUri != null && preferredUri!.isNotEmpty)
+        ? preferredUri
+        : fastestOk?.uri.toString();
+    final isAutoMode = preferredUri == null || preferredUri!.isEmpty;
+
+    return GrassBagSheetSection(
+      borderRadius: 16,
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 11),
+      children: [
+        Row(
+          children: [
+            Icon(CupertinoIcons.speedometer, size: 14.5, color: t.primary),
+            const SizedBox(width: 6),
+            Text(
+              '下载线路',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: t.text,
+              ),
+            ),
+            const SizedBox(width: 7),
+            GrassBagFresnelGlassSurface(
+              isPill: true,
+              innerWell: true,
+              tintColor: probing
+                  ? t.primarySoft
+                  : (isAutoMode ? t.okSoft : t.primarySoft),
+              padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 2),
+              child: Text(
+                probing ? '测速中…' : (isAutoMode ? '自动优选' : '手动指定'),
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: probing ? t.primary : (isAutoMode ? t.ok : t.primary),
+                ),
+              ),
+            ),
+            const Spacer(),
+            if (!isAutoMode && !disabled) ...[
+              GrassBagSpringTap(
+                enablePointerGlow: false,
+                onTap: () => onSelectRoute(null),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  child: Text(
+                    '恢复自动',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                      color: t.text2,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 4),
+            ],
+            GrassBagSpringTap(
+              enablePointerGlow: false,
+              enabled: !(probing || disabled),
+              onTap: onRetest,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (probing)
+                      GrassBagActivityIndicator(radius: 6, color: t.primary)
+                    else
+                      Icon(
+                        CupertinoIcons.arrow_2_circlepath,
+                        size: 12.5,
+                        color: disabled ? t.text3 : t.primary,
+                      ),
+                    const SizedBox(width: 4),
+                    Text(
+                      probing ? '测速中' : '重新测速',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: (probing || disabled) ? t.text3 : t.primary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (results.isEmpty)
+          Text(
+            probing ? '正在并行测速多条镜像与直连线路，自动挑选最快通道…' : '点击下载时将自动并行测速并选择最快镜像线路',
+            style: TextStyle(fontSize: 11.5, color: t.text3),
+          )
+        else
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            physics: const BouncingScrollPhysics(),
+            child: Row(
+              children: [
+                for (var i = 0; i < results.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 7),
+                  _MirrorRouteChip(
+                    result: results[i],
+                    isFastest: fastestOk != null &&
+                        results[i].uri.toString() == fastestOk.uri.toString(),
+                    isSelected: activeUri != null &&
+                        results[i].uri.toString() == activeUri,
+                    disabled: disabled || !results[i].ok,
+                    onTap: () {
+                      final uriStr = results[i].uri.toString();
+                      if (fastestOk != null && uriStr == fastestOk.uri.toString()) {
+                        onSelectRoute(null);
+                      } else {
+                        onSelectRoute(uriStr);
+                      }
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _MirrorRouteChip extends StatelessWidget {
+  const _MirrorRouteChip({
+    required this.result,
+    required this.isFastest,
+    required this.isSelected,
+    required this.disabled,
+    required this.onTap,
+  });
+
+  final AppUpdateMirrorProbeResult result;
+  final bool isFastest;
+  final bool isSelected;
+  final bool disabled;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final metricText = result.ok
+        ? '${result.formattedSpeed}${result.latencyMs > 0 ? ' · ${result.latencyMs}ms' : ''}'
+        : (result.error?.isNotEmpty == true ? result.error! : '不可用');
+    return GrassBagSpringTap(
+      enablePointerGlow: false,
+      haptic: true,
+      enabled: !disabled,
+      onTap: onTap,
+      child: GrassBagFresnelGlassSurface(
+        borderRadius: 12,
+        innerWell: true,
+        tintColor: isSelected
+            ? t.primarySoft
+            : (result.ok ? t.fill1 : t.fill1.withValues(alpha: 0.45)),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isSelected) ...[
+                  Icon(CupertinoIcons.checkmark_circle_fill, size: 12, color: t.primary),
+                  const SizedBox(width: 4),
+                ],
+                Text(
+                  result.label,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
+                    color: result.ok ? (isSelected ? t.primary : t.text) : t.text3,
+                  ),
+                ),
+                if (isFastest) ...[
+                  const SizedBox(width: 5),
+                  Text(
+                    '最快',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: t.ok,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 2),
+            Text(
+              metricText,
+              style: TextStyle(
+                fontSize: 10.5,
+                fontFeatures: const [FontFeature.tabularFigures()],
+                color: result.ok ? (isSelected ? t.primary : t.text2) : t.text3,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _DownloadProgressCard extends StatelessWidget {
   const _DownloadProgressCard({
     required this.progress,
     required this.receivedBytes,
     required this.totalBytes,
+    this.speedBytesPerSec = 0,
     this.sourceLabel = '',
     this.insideSheet = false,
   });
@@ -685,6 +960,7 @@ class _DownloadProgressCard extends StatelessWidget {
   final double? progress;
   final int receivedBytes;
   final int totalBytes;
+  final int speedBytesPerSec;
   final String sourceLabel;
   final bool insideSheet;
 
@@ -696,9 +972,12 @@ class _DownloadProgressCard extends StatelessWidget {
     final bytesLabel = totalBytes > 0
         ? '${_formatBytes(receivedBytes)} / ${_formatBytes(totalBytes)}'
         : '已下载 ${_formatBytes(receivedBytes)}';
-    final titleText = sourceLabel.isNotEmpty
-        ? '正在通过 $sourceLabel 下载安装包…'
-        : '正在下载 APK 安装包…';
+    final speedLabel = speedBytesPerSec > 0 ? ' · ${_formatSpeed(speedBytesPerSec)}' : '';
+    final titleText = sourceLabel.isEmpty
+        ? '正在下载 APK 安装包…'
+        : (sourceLabel.startsWith('正在')
+            ? sourceLabel
+            : '正在通过 $sourceLabel 下载安装包…');
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -714,7 +993,7 @@ class _DownloadProgressCard extends StatelessWidget {
             ),
             const SizedBox(width: 8),
             Text(
-              pct != null ? '$pct%' : '下载中',
+              pct != null ? '$pct%' : (sourceLabel.startsWith('正在测速') ? '测速中' : '准备中'),
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
@@ -733,7 +1012,7 @@ class _DownloadProgressCard extends StatelessWidget {
         ),
         const SizedBox(height: 5),
         Text(
-          bytesLabel,
+          '$bytesLabel$speedLabel',
           style: TextStyle(
             fontSize: 11,
             fontFeatures: const [FontFeature.tabularFigures()],
@@ -921,6 +1200,16 @@ String _formatBytes(int bytes) {
     return '${(bytes / 1024).toStringAsFixed(0)} KB';
   }
   return '$bytes B';
+}
+
+String _formatSpeed(int bytesPerSec) {
+  if (bytesPerSec >= 1024 * 1024) {
+    return '${(bytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+  }
+  if (bytesPerSec >= 1024) {
+    return '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
+  }
+  return '$bytesPerSec B/s';
 }
 
 String _formatDate(DateTime dt) {

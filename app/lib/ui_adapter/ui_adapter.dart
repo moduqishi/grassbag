@@ -1,12 +1,17 @@
 export 'flutter_impeller_backend.dart';
 export 'gb_rich_components.dart';
+export 'mini_app_ai_skill.dart';
 export 'mini_app_capabilities.dart';
+export 'mini_app_floating_capsule.dart';
 export 'mini_app_permissions.dart';
 export 'mini_app_registry.dart';
 export 'mini_app_runtime.dart';
+export 'mini_app_skill_registry.dart';
+export 'mini_app_test_runner.dart';
 export 'scripting_package_importer.dart';
 export 'scripting_parser.dart';
 export 'scripting_runtime.dart';
+export 'scripting_webview_bridge.dart';
 export 'scripting_widget_renderer.dart';
 export 'ui_adapter_renderer.dart';
 export 'ui_backend.dart';

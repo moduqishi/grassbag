@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
@@ -126,10 +125,91 @@ abstract final class GrassBagUiAdapter {
       'cart' || 'cart.fill' || 'bag' || 'bag.fill' => CupertinoIcons.bag_fill,
       'creditcard' || 'creditcard.fill' => CupertinoIcons.creditcard_fill,
       'compass' || 'safari.fill' => CupertinoIcons.compass_fill,
+      // Real-world SF Symbols audited across production Scripting apps
+      'play.tv' || 'play.tv.fill' || 'sparkles.tv' || 'tv' || 'tv.fill' => CupertinoIcons.tv_fill,
+      'film' || 'film.fill' || 'film.stack' => CupertinoIcons.film_fill,
+      'server.rack' || 'rectangle.stack' || 'square.stack' || 'square.stack.3d.up.fill' =>
+        CupertinoIcons.square_stack_3d_up_fill,
+      'captions.bubble' || 'captions.bubble.fill' => CupertinoIcons.captions_bubble_fill,
+      'speaker.slash' || 'speaker.slash.fill' => CupertinoIcons.speaker_slash_fill,
+      'gobackward.10' || 'gobackward.15' => CupertinoIcons.gobackward_10,
+      'goforward.10' || 'goforward.15' => CupertinoIcons.goforward_10,
+      'pip.enter' || 'pip' || 'rectangle.bottomthird.inset.filled' => CupertinoIcons.rectangle_on_rectangle,
+      'dpad' || 'dpad.fill' => CupertinoIcons.gamecontroller_fill,
+      'line.3.horizontal.decrease' || 'line.3.horizontal.decrease.circle' => CupertinoIcons.line_horizontal_3_decrease,
+      'mappin.and.ellipse' || 'mappin.circle.fill' => CupertinoIcons.placemark_fill,
+      'location.slash' || 'location.slash.fill' => CupertinoIcons.location_slash_fill,
+      'stethoscope' || 'stethoscope.circle' => CupertinoIcons.waveform_path_ecg,
+      'battery.75percent' || 'battery.50percent' || 'battery.25percent' || 'battery.100percent' =>
+        CupertinoIcons.battery_75_percent,
+      'figure.walk' || 'figure.run' || 'figure.outdoor.cycle' => CupertinoIcons.person_fill,
+      'car' || 'car.fill' => CupertinoIcons.car_detailed,
+      'hand.tap' || 'hand.tap.fill' => CupertinoIcons.hand_point_right_fill,
+      'hand.thumbsup' || 'hand.thumbsup.fill' => CupertinoIcons.hand_thumbsup_fill,
+      'moon.zzz' || 'moon.zzz.fill' => CupertinoIcons.moon_zzz_fill,
+      'archivebox' || 'archivebox.fill' => CupertinoIcons.archivebox_fill,
+      'arrow.uturn.backward' || 'arrow.counterclockwise' => CupertinoIcons.arrow_counterclockwise,
+      'arrow.up' => CupertinoIcons.arrow_up,
+      'arrow.down' => CupertinoIcons.arrow_down,
+      'arrow.up.left' => CupertinoIcons.arrow_up_left,
+      'arrow.down.left' => CupertinoIcons.arrow_down_left,
+      'arrow.down.right' => CupertinoIcons.arrow_down_right,
+      'arrow.up.arrow.down' => CupertinoIcons.arrow_up_arrow_down,
+      'arrow.up.circle.fill' => CupertinoIcons.arrow_up_circle_fill,
+      'arrow.right.circle' => CupertinoIcons.arrow_right_circle_fill,
+      'arrow.up.forward.app' || 'arrow.up.right.square' => CupertinoIcons.arrow_up_right_square,
+      'arrow.up.left.and.arrow.down.right' => CupertinoIcons.arrow_up_left_arrow_down_right,
+      'bolt.horizontal.circle' || 'bolt.horizontal.circle.fill' => CupertinoIcons.bolt_horizontal_circle_fill,
+      'ellipsis' || 'ellipsis.circle' || 'ellipsis.circle.fill' => CupertinoIcons.ellipsis_circle,
+      'textformat.size' || 'textformat.abc' => CupertinoIcons.textformat_size,
+      'heart.slash' || 'heart.slash.fill' => CupertinoIcons.heart_slash_fill,
+      'star.slash' || 'star.slash.fill' => CupertinoIcons.star_slash_fill,
+      'antenna.radiowaves.left.and.right' || 'personalhotspot' => CupertinoIcons.antenna_radiowaves_left_right,
+      'building.2' || 'building.2.crop.circle' => CupertinoIcons.building_2_fill,
+      'checkmark.seal' || 'checkmark.seal.fill' => CupertinoIcons.checkmark_seal_fill,
+      'clock.arrow.circlepath' || 'clock.badge.exclamationmark' => CupertinoIcons.clock_fill,
+      'cloud.sun' || 'cloud.sun.fill' => CupertinoIcons.cloud_sun_fill,
+      'doc.badge.arrow.up' || 'doc.badge.gearshape' || 'doc.badge.plus' => CupertinoIcons.doc_text_fill,
+      'doc.text.magnifyingglass' => CupertinoIcons.doc_text_search,
+      'eraser' || 'eraser.fill' => CupertinoIcons.clear_fill,
+      'exclamationmark.bubble' => CupertinoIcons.exclamationmark_bubble_fill,
+      'exclamationmark.shield.fill' => CupertinoIcons.exclamationmark_shield_fill,
+      'externaldrive' || 'externaldrive.fill' => CupertinoIcons.tray_2_fill,
+      'gearshape.2' => CupertinoIcons.gear_alt_fill,
+      'hourglass' => CupertinoIcons.hourglass,
+      'list.bullet.indent' || 'list.bullet.rectangle' || 'list.bullet.rectangle.portrait' =>
+        CupertinoIcons.list_bullet_below_rectangle,
+      'list.star' => CupertinoIcons.star_fill,
+      'magnet' => CupertinoIcons.bolt_fill,
+      'number' => CupertinoIcons.number,
+      '1.circle' => CupertinoIcons.number_circle_fill,
+      '2.circle' => CupertinoIcons.number_circle_fill,
+      'platter.filled.top.iphone' => CupertinoIcons.device_phone_portrait,
+      'point.3.connected.trianglepath.dotted' ||
+      'point.topleft.down.to.point.bottomright.curvepath' ||
+      'point.topleft.filled.down.to.point.bottomright.curvepath' =>
+        CupertinoIcons.arrow_branch,
+      'power' => CupertinoIcons.power,
+      'rectangle.portrait.and.arrow.right' => CupertinoIcons.square_arrow_right,
+      'scope' => CupertinoIcons.scope,
+      'scribble.variable' || 'signature' => CupertinoIcons.signature,
+      'smallcircle.filled.circle' => CupertinoIcons.smallcircle_fill_circle,
+      'speedometer' => CupertinoIcons.speedometer,
+      'square.grid.3x3.fill' => CupertinoIcons.square_grid_3x2_fill,
+      'stop.circle.fill' => CupertinoIcons.stop_circle_fill,
+      'theatermasks' || 'theatermasks.fill' => CupertinoIcons.sparkles,
+      'trophy' || 'trophy.fill' => CupertinoIcons.rosette,
       _ => null,
     };
     if (direct != null) return direct;
     // Fuzzy prefix fallback for unseen SF Symbols (e.g. `arrow.up.circle.fill`, `doc.badge.plus`)
+    if (key.contains('tv') || key.contains('film') || key.contains('video')) return CupertinoIcons.film_fill;
+    if (key.contains('play')) return CupertinoIcons.play_fill;
+    if (key.contains('pause')) return CupertinoIcons.pause_fill;
+    if (key.contains('stop')) return CupertinoIcons.stop_fill;
+    if (key.contains('search') || key.contains('magnifying')) return CupertinoIcons.search;
+    if (key.contains('heart')) return CupertinoIcons.heart_fill;
+    if (key.contains('star')) return CupertinoIcons.star_fill;
     if (key.contains('arrow.up') || key.contains('send')) return CupertinoIcons.arrow_up_circle_fill;
     if (key.contains('arrow.down')) return CupertinoIcons.arrow_down_circle_fill;
     if (key.contains('check')) return CupertinoIcons.checkmark_circle_fill;
@@ -159,45 +239,98 @@ abstract final class GrassBagUiAdapter {
     if (raw == null) return null;
     if (raw is Color) return raw;
     if (raw is Map) {
-      final pick = t.isDark ? (raw['dark'] ?? raw['light']) : (raw['light'] ?? raw['dark']);
-      return resolveColor(pick, t);
+      if (raw.containsKey('dark') || raw.containsKey('light')) {
+        final pick = t.isDark ? (raw['dark'] ?? raw['light']) : (raw['light'] ?? raw['dark']);
+        return resolveColor(pick, t);
+      }
+      if (raw.containsKey('color') || raw.containsKey('style')) {
+        final base = resolveColor(raw['color'] ?? raw['style'], t);
+        if (base != null && raw['opacity'] is num) {
+          return base.withValues(alpha: (raw['opacity'] as num).toDouble().clamp(0.0, 1.0));
+        }
+        return base;
+      }
+      return null;
     }
     final s = raw.toString().trim();
     if (s.isEmpty) return null;
-    final lower = s.toLowerCase().replaceFirst('system', '');
-    switch (lower) {
+    final exact = s.toLowerCase();
+    // Exact semantic UIKit / SwiftUI colors FIRST (before stripping `system` prefix, which
+    // previously broke `secondarySystemBackground`, `systemGray2`, `systemGroupedBackground`, etc.)
+    switch (exact) {
       case 'primary' || 'label':
         return t.text;
       case 'secondary' || 'secondarylabel':
         return t.text2;
       case 'tertiary' || 'tertiarylabel' || 'muted':
         return t.text3;
+      case 'quaternary' || 'quaternarylabel' || 'placeholdertext':
+        return t.text3.withValues(alpha: 0.62);
       case 'accent' || 'accentcolor' || 'tint':
         return t.primary;
+      case 'background' || 'systembackground':
+        return t.bgSolid;
+      case 'secondarysystembackground' || 'card' || 'surface':
+        return t.cardSolid;
+      case 'tertiarysystembackground':
+        return t.isDark ? const Color(0xFF2C2C2E) : const Color(0xFFFFFFFF);
+      case 'systemgroupedbackground' || 'groupedbackground':
+        return t.bgGrouped;
+      case 'secondarysystemgroupedbackground':
+        return t.cardSolid;
+      case 'tertiarysystemgroupedbackground':
+        return t.isDark ? const Color(0xFF2C2C2E) : const Color(0xFFF2F2F7);
+      case 'fill' || 'systemfill':
+        return t.fill1;
+      case 'secondarysystemfill':
+        return t.fill2;
+      case 'tertiarysystemfill':
+        return t.fill1.withValues(alpha: 0.72);
+      case 'quaternarysystemfill':
+        return t.fill1.withValues(alpha: 0.45);
+      case 'separator':
+        return t.sep;
+      case 'opaqueseparator':
+        return t.sepStrong;
+      case 'systemgray2':
+        return t.isDark ? const Color(0xFF636366) : const Color(0xFFAEAEB2);
+      case 'systemgray3':
+        return t.isDark ? const Color(0xFF48484A) : const Color(0xFFC7C7CC);
+      case 'systemgray4':
+        return t.isDark ? const Color(0xFF3A3A3C) : const Color(0xFFD1D1D6);
+      case 'systemgray5':
+        return t.isDark ? const Color(0xFF2C2C2E) : const Color(0xFFE5E5EA);
+      case 'systemgray6':
+        return t.isDark ? const Color(0xFF1C1C1E) : const Color(0xFFF2F2F7);
+      case 'link':
+        return t.isDark ? const Color(0xFF0A84FF) : const Color(0xFF007AFF);
+    }
+    final base = exact.startsWith('system') ? exact.substring(6) : exact;
+    switch (base) {
       case 'ok' || 'good' || 'success' || 'green':
-        return const Color(0xFF34C759);
+        return t.isDark ? const Color(0xFF30D158) : const Color(0xFF34C759);
       case 'warn' || 'warning' || 'orange':
-        return const Color(0xFFFF9500);
+        return t.isDark ? const Color(0xFFFF9F0A) : const Color(0xFFFF9500);
       case 'bad' || 'error' || 'danger' || 'destructive' || 'red':
-        return const Color(0xFFFF3B30);
+        return t.isDark ? const Color(0xFFFF453A) : const Color(0xFFFF3B30);
       case 'blue':
-        return const Color(0xFF007AFF);
+        return t.isDark ? const Color(0xFF0A84FF) : const Color(0xFF007AFF);
       case 'indigo':
-        return const Color(0xFF5856D6);
+        return t.isDark ? const Color(0xFF5E5CE6) : const Color(0xFF5856D6);
       case 'purple':
-        return const Color(0xFFAF52DE);
+        return t.isDark ? const Color(0xFFBF5AF2) : const Color(0xFFAF52DE);
       case 'pink' || 'rose':
-        return const Color(0xFFFF2D55);
+        return t.isDark ? const Color(0xFFFF375F) : const Color(0xFFFF2D55);
       case 'teal':
-        return const Color(0xFF14B8A6);
+        return t.isDark ? const Color(0xFF40CBE0) : const Color(0xFF14B8A6);
       case 'mint':
-        return const Color(0xFF00C7BE);
+        return t.isDark ? const Color(0xFF63E6E2) : const Color(0xFF00C7BE);
       case 'cyan':
-        return const Color(0xFF32ADE6);
+        return t.isDark ? const Color(0xFF64D2FF) : const Color(0xFF32ADE6);
       case 'yellow':
-        return const Color(0xFFFFCC00);
+        return t.isDark ? const Color(0xFFFFD60A) : const Color(0xFFFFCC00);
       case 'brown':
-        return const Color(0xFFA2845E);
+        return t.isDark ? const Color(0xFFAC8E68) : const Color(0xFFA2845E);
       case 'gray' || 'grey':
         return const Color(0xFF8E8E93);
       case 'white':
@@ -206,26 +339,18 @@ abstract final class GrassBagUiAdapter {
         return Colors.black;
       case 'clear' || 'transparent':
         return Colors.transparent;
-      case 'background' || 'systembackground':
-        return t.bgSolid;
-      case 'secondarysystembackground' || 'card' || 'surface':
-        return t.cardSolid;
-      case 'fill' || 'systemfill':
-        return t.fill1;
-      case 'separator':
-        return t.sep;
     }
     if (s.startsWith('#')) {
       return GbColorPickerControl.parseHex(s, fallback: t.primary);
     }
     final rgbaMatch = RegExp(
-      r'^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$',
+      r'^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)(?:\s*,\s*([0-9.]+))?\s*\)$',
       caseSensitive: false,
     ).firstMatch(s);
     if (rgbaMatch != null) {
-      final r = int.tryParse(rgbaMatch.group(1)!)?.clamp(0, 255) ?? 0;
-      final g = int.tryParse(rgbaMatch.group(2)!)?.clamp(0, 255) ?? 0;
-      final b = int.tryParse(rgbaMatch.group(3)!)?.clamp(0, 255) ?? 0;
+      final r = (double.tryParse(rgbaMatch.group(1)!)?.round() ?? 0).clamp(0, 255);
+      final g = (double.tryParse(rgbaMatch.group(2)!)?.round() ?? 0).clamp(0, 255);
+      final b = (double.tryParse(rgbaMatch.group(3)!)?.round() ?? 0).clamp(0, 255);
       final a = double.tryParse(rgbaMatch.group(4) ?? '1.0')?.clamp(0.0, 1.0) ?? 1.0;
       return Color.fromRGBO(r, g, b, a);
     }
@@ -833,6 +958,8 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     String? title,
     double height = 170.0,
     Color? accent,
+    double? ruleValue,
+    String? ruleLabel,
   }) {
     return GbMiniChartView(
       data: data,
@@ -840,6 +967,8 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
       title: title,
       height: height,
       accent: accent,
+      ruleValue: ruleValue,
+      ruleLabel: ruleLabel,
     );
   }
 
@@ -942,14 +1071,15 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
     bool isUrl = false,
   }) {
     final t = GrassBagTokens.of(context);
-    final html = isUrl
-        ? '<!doctype html><html><body style="margin:0;padding:0;height:100vh"><iframe src="${const HtmlEscape().convert(htmlOrUrl)}" style="border:0;width:100%;height:100%"></iframe></body></html>'
-        : htmlOrUrl;
     return ClipRRect(
       borderRadius: BorderRadius.circular(16),
       child: SizedBox(
         height: height.clamp(120.0, 640.0),
-        child: HtmlWebPreviewPane(html: html, isDark: t.isDark),
+        child: HtmlWebPreviewPane(
+          html: isUrl ? '' : htmlOrUrl,
+          url: isUrl ? htmlOrUrl : null,
+          isDark: t.isDark,
+        ),
       ),
     );
   }
@@ -982,6 +1112,128 @@ class FlutterImpellerUiBackend extends GbUiRenderBackend {
         height: height.clamp(80.0, 480.0),
         child: SvgVectorPreviewPane(svgMarkup: svgMarkup, isDark: t.isDark),
       ),
+    );
+  }
+
+  @override
+  Widget buildCanvas(
+    BuildContext context, {
+    required List<Map<String, dynamic>> commands,
+    double? width,
+    double height = 180.0,
+    Color? backgroundColor,
+    double cornerRadius = 16.0,
+  }) {
+    return GbCanvasView(
+      commands: commands,
+      width: width,
+      height: height,
+      backgroundColor: backgroundColor,
+      cornerRadius: cornerRadius,
+    );
+  }
+
+  @override
+  Widget buildDataTable(
+    BuildContext context, {
+    required List<GbTableColumn> columns,
+    required List<Map<String, Object?>> rows,
+    bool sortable = true,
+    bool striped = true,
+    String emptyText = '暂无数据',
+    void Function(Map<String, Object?> row, int index)? onRowTap,
+  }) {
+    return GbDataTableView(
+      columns: columns,
+      rows: rows,
+      sortable: sortable,
+      striped: striped,
+      emptyText: emptyText,
+      onRowTap: onRowTap,
+    );
+  }
+
+  @override
+  Widget buildLiveActivity(
+    BuildContext context, {
+    required String title,
+    String? subtitle,
+    String? leadingText,
+    String? trailingText,
+    String? badge,
+    double? progress,
+    Color? accent,
+    IconData icon = CupertinoIcons.sparkles,
+    bool compact = false,
+  }) {
+    return GbLiveActivityCard(
+      title: title,
+      subtitle: subtitle,
+      leadingText: leadingText,
+      trailingText: trailingText,
+      badge: badge,
+      progress: progress,
+      accent: accent,
+      icon: icon.codePoint == 0 ? CupertinoIcons.sparkles : icon,
+      compact: compact,
+    );
+  }
+
+  @override
+  Widget buildGradient(
+    BuildContext context, {
+    required List<Color> colors,
+    String kind = 'linear',
+    AlignmentGeometry begin = Alignment.topLeft,
+    AlignmentGeometry end = Alignment.bottomRight,
+    double? width,
+    double? height,
+    double cornerRadius = 14.0,
+    Widget? child,
+  }) {
+    return GbGradientBox(
+      colors: colors,
+      kind: kind,
+      begin: begin,
+      end: end,
+      width: width,
+      height: height,
+      cornerRadius: cornerRadius,
+      child: child,
+    );
+  }
+
+  @override
+  Widget buildTimerText(
+    BuildContext context, {
+    required DateTime targetDate,
+    String mode = 'countdown',
+    TextStyle? style,
+    VoidCallback? onComplete,
+  }) {
+    return GbCountdownTimerText(
+      targetDate: targetDate,
+      mode: mode,
+      style: style,
+      onComplete: onComplete,
+    );
+  }
+
+  @override
+  Widget buildRatingStars(
+    BuildContext context, {
+    required int value,
+    int max = 5,
+    double size = 24.0,
+    Color? color,
+    ValueChanged<int>? onChanged,
+  }) {
+    return GbRatingStars(
+      value: value,
+      max: max,
+      size: size,
+      color: color,
+      onChanged: onChanged,
     );
   }
 }
@@ -1028,9 +1280,9 @@ class _GbAppleHigSwitchState extends State<GbAppleHigSwitch> {
   @override
   Widget build(BuildContext context) {
     final enabled = widget.onChanged != null;
-    final trackW = widget.compactDesktop ? 42.0 : 52.0;
-    final trackH = widget.compactDesktop ? 24.0 : 30.0;
-    final pad = 2.0;
+    final trackW = widget.compactDesktop ? 40.0 : 51.0;
+    final trackH = widget.compactDesktop ? 22.0 : 31.0;
+    const pad = 2.0;
     final baseThumbH = trackH - pad * 2;
     final thumbW = _pressed ? baseThumbH + (widget.compactDesktop ? 4.0 : 6.0) : baseThumbH;
     final bg = Color.lerp(
@@ -1115,9 +1367,14 @@ class _GbAppleHigSwitchState extends State<GbAppleHigSwitch> {
                     shape: const StadiumBorder(),
                     shadows: const [
                       BoxShadow(
+                        color: Color(0x14000000),
+                        blurRadius: 1.5,
+                        offset: Offset(0, 0.5),
+                      ),
+                      BoxShadow(
                         color: Color(0x28000000),
-                        blurRadius: 5,
-                        offset: Offset(0, 1.5),
+                        blurRadius: 7,
+                        offset: Offset(0, 3),
                       ),
                     ],
                   ),
@@ -1193,12 +1450,12 @@ class _GbAppleHigSliderState extends State<GbAppleHigSlider> {
     final norm = ((widget.value.clamp(widget.min, _safeMax) - widget.min) /
             (_safeMax - widget.min))
         .clamp(0.0, 1.0);
-    final height = widget.compactDesktop ? 32.0 : 38.0;
-    final trackH = widget.compactDesktop ? 4.5 : 5.5;
+    final height = widget.compactDesktop ? 30.0 : 38.0;
+    final trackH = widget.compactDesktop ? 4.0 : 4.5;
     final thumbD = widget.compactDesktop
         ? (_dragging ? 20.0 : (_hovered ? 18.5 : 17.5))
-        : (_dragging ? 26.0 : 23.0);
-    final thumbR = widget.compactDesktop ? 9.5 : 12.0;
+        : (_dragging ? 29.0 : 26.5);
+    final thumbR = widget.compactDesktop ? 10.0 : 14.0;
 
     return Semantics(
       slider: true,
@@ -1319,10 +1576,15 @@ class _GbAppleHigSliderState extends State<GbAppleHigSlider> {
                               ),
                             ),
                             shadows: [
+                              const BoxShadow(
+                                color: Color(0x14000000),
+                                blurRadius: 1.5,
+                                offset: Offset(0, 0.5),
+                              ),
                               BoxShadow(
-                                color: Colors.black.withValues(alpha: _dragging ? 0.28 : 0.18),
-                                blurRadius: _dragging ? 8 : 5,
-                                offset: const Offset(0, 1.5),
+                                color: Colors.black.withValues(alpha: _dragging ? 0.28 : 0.20),
+                                blurRadius: _dragging ? 10 : 7,
+                                offset: const Offset(0, 2.5),
                               ),
                             ],
                           ),
@@ -1467,15 +1729,58 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
         final alignX = labels.length <= 1
             ? 0.0
             : (-1.0 + (2.0 * safeIdx) / (labels.length - 1));
+        final useRoundedRect = resolvedH < 36.0;
+        final ShapeBorder outerShape = useRoundedRect
+            ? RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(9.5))
+            : const StadiumBorder();
+        final ShapeBorder thumbShape = useRoundedRect
+            ? RoundedSuperellipseBorder(
+                borderRadius: BorderRadius.circular(7.5),
+                side: BorderSide(
+                  color: t.isDark
+                      ? Colors.white.withValues(alpha: 0.10)
+                      : Colors.black.withValues(alpha: 0.05),
+                  width: 0.5,
+                ),
+              )
+            : StadiumBorder(
+                side: BorderSide(
+                  color: t.isDark
+                      ? Colors.white.withValues(alpha: 0.10)
+                      : Colors.black.withValues(alpha: 0.05),
+                  width: 0.5,
+                ),
+              );
         return Container(
           height: resolvedH,
           padding: const EdgeInsets.all(2.5),
           decoration: ShapeDecoration(
             color: bg,
-            shape: const StadiumBorder(),
+            shape: outerShape,
           ),
           child: Stack(
             children: [
+              // Apple iOS subtle vertical inter-segment dividers (auto-hidden next to active thumb!)
+              if (labels.length >= 3)
+                Row(
+                  children: [
+                    for (var i = 0; i < labels.length; i++) ...[
+                      const Expanded(child: SizedBox.shrink()),
+                      if (i < labels.length - 1)
+                        AnimatedOpacity(
+                          duration: const Duration(milliseconds: 160),
+                          opacity: (i == safeIdx || i + 1 == safeIdx) ? 0.0 : 1.0,
+                          child: Container(
+                            width: 0.6,
+                            height: resolvedH * 0.44,
+                            color: t.isDark
+                                ? Colors.white.withValues(alpha: 0.16)
+                                : Colors.black.withValues(alpha: 0.14),
+                          ),
+                        ),
+                    ],
+                  ],
+                ),
               // Sliding active pill thumb
               AnimatedAlign(
                 duration: const Duration(milliseconds: 210),
@@ -1487,20 +1792,25 @@ class GbAppleHigSegmentedControl extends StatelessWidget {
                   child: DecoratedBox(
                     decoration: ShapeDecoration(
                       color: thumbBg,
-                      shape: const StadiumBorder(),
+                      shape: thumbShape,
                       shadows: t.isDark
                           ? const [
                               BoxShadow(
-                                color: Color(0x2A000000),
-                                blurRadius: 4,
-                                offset: Offset(0, 1),
+                                color: Color(0x30000000),
+                                blurRadius: 5,
+                                offset: Offset(0, 1.5),
                               ),
                             ]
                           : const [
                               BoxShadow(
-                                color: Color(0x18000000),
-                                blurRadius: 6,
-                                offset: Offset(0, 1.5),
+                                color: Color(0x14000000),
+                                blurRadius: 1.5,
+                                offset: Offset(0, 0.5),
+                              ),
+                              BoxShadow(
+                                color: Color(0x1C000000),
+                                blurRadius: 7,
+                                offset: Offset(0, 2),
                               ),
                             ],
                     ),

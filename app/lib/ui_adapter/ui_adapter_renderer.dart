@@ -184,6 +184,74 @@ class GbUiNodeRenderer extends StatelessWidget {
           svgMarkup: exprContext.resolveString(node['svg'] ?? node['markup'] ?? node['value']),
           height: exprContext.resolveDouble(node['height'], fallback: 180.0),
         ),
+      'canvas' => backend.buildCanvas(
+          context,
+          commands: [
+            if (node['commands'] is List)
+              for (final cmd in node['commands'] as List)
+                if (cmd is Map) Map<String, dynamic>.from(cmd),
+          ],
+          height: exprContext.resolveDouble(node['height'], fallback: 180.0),
+          backgroundColor: GrassBagUiAdapter.resolveColor(node['background'], GrassBagTokens.of(context)),
+        ),
+      'data_table' => backend.buildDataTable(
+          context,
+          columns: [
+            if (node['columns'] is List)
+              for (final c in node['columns'] as List)
+                if (c is Map)
+                  GbTableColumn(
+                    key: (c['key'] ?? c['title'] ?? '').toString(),
+                    title: (c['title'] ?? c['label'] ?? c['key'] ?? '').toString(),
+                  ),
+          ],
+          rows: [
+            if (node['rows'] is List)
+              for (final r in node['rows'] as List)
+                if (r is Map) Map<String, Object?>.from(r),
+          ],
+          sortable: node['sortable'] != false,
+        ),
+      'live_activity' => backend.buildLiveActivity(
+          context,
+          title: exprContext.resolveString(node['title'], fallback: '实时活动'),
+          subtitle: node['subtitle'] != null ? exprContext.resolveString(node['subtitle']) : null,
+          leadingText: node['leading'] != null ? exprContext.resolveString(node['leading']) : null,
+          trailingText: node['trailing'] != null ? exprContext.resolveString(node['trailing']) : null,
+          badge: node['badge'] != null ? exprContext.resolveString(node['badge']) : null,
+          progress: node['progress'] != null ? exprContext.resolveDouble(node['progress']) : null,
+          accent: GrassBagUiAdapter.resolveColor(node['color'] ?? node['accent'], GrassBagTokens.of(context)),
+          icon: GrassBagUiAdapter.resolveIcon(exprContext.resolveString(node['icon']), fallback: CupertinoIcons.sparkles),
+          compact: node['compact'] == true,
+        ),
+      'gradient' => backend.buildGradient(
+          context,
+          colors: [
+            if (node['colors'] is List)
+              for (final c in node['colors'] as List)
+                if (GrassBagUiAdapter.resolveColor(c, GrassBagTokens.of(context)) != null)
+                  GrassBagUiAdapter.resolveColor(c, GrassBagTokens.of(context))!,
+          ],
+          kind: exprContext.resolveString(node['kind'], fallback: 'linear'),
+          begin: GbGradientBox.parseUnitPoint(node['startPoint']),
+          end: GbGradientBox.parseUnitPoint(node['endPoint'], fallback: Alignment.bottomRight),
+          height: exprContext.resolveDouble(node['height'], fallback: 64.0),
+          cornerRadius: exprContext.resolveDouble(node['cornerRadius'], fallback: 14.0),
+        ),
+      'timer_text' => backend.buildTimerText(
+          context,
+          targetDate: DateTime.tryParse(exprContext.resolveString(node['targetDate'])) ??
+              DateTime.now().add(const Duration(minutes: 5)),
+          mode: exprContext.resolveString(node['mode'], fallback: 'countdown'),
+        ),
+      'rating_stars' => backend.buildRatingStars(
+          context,
+          value: exprContext.resolveDouble(node['value'], fallback: 0).round(),
+          max: exprContext.resolveDouble(node['max'], fallback: 5).round(),
+          onChanged: node['bind'] != null
+              ? (next) => onStateChange?.call(node['bind'].toString(), next)
+              : null,
+        ),
       'alert' || 'status_banner' => backend.buildAlert(
           context,
           title: node['title'] != null ? exprContext.resolveString(node['title']) : null,

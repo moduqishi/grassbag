@@ -33,6 +33,7 @@ import '../detail/session_detail_page.dart';
 import '../drawer/sessions_drawer.dart';
 import '../features/all_features_page.dart';
 import '../features/jobs_page.dart';
+import '../features/mini_app_studio_ide.dart';
 import '../features/plugins_center_page.dart';
 import '../features/schedules_page.dart';
 import '../features/sdui_extensions_page.dart';
@@ -178,7 +179,56 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
           onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
         );
       }
+      final pendingApp = ref.read(appProvider.notifier).consumePendingLaunchMiniAppWithMode();
+      if (pendingApp != null) {
+        _openImportedMiniApp(
+          pendingApp.package,
+          openInStudioIde: pendingApp.openInStudioIde,
+        );
+      }
     });
+  }
+
+  void _openImportedMiniApp(GbMiniAppPackage pkg, {bool openInStudioIde = false}) {
+    if (!mounted) return;
+    _dismissKeyboardAndPopovers();
+    if (openInStudioIde) {
+      Navigator.of(context).push(
+        GrassBagPageRoute<void>(
+          builder: (_) => MiniAppStudioIdePage(
+            initialPackage: pkg,
+            onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
+          ),
+        ),
+      );
+      return;
+    }
+    Navigator.of(context).push(
+      GrassBagPageRoute<void>(
+        builder: (_) => GbMiniAppHostRunner(
+          package: pkg,
+          onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
+          onEditSchema: () => _openImportedMiniApp(pkg, openInStudioIde: true),
+          onAiTune: (ctxPrompt) {
+            if (!mounted) return;
+            final hasError = ctxPrompt.contains('出现以下问题');
+            final prompt = GbMiniAppAiSkill.buildMainChatPrompt(
+              userInstruction: hasError ? ctxPrompt : '',
+              package: pkg,
+              preferScripting: pkg.isScripting,
+            );
+            unawaited(
+              ref.read(appProvider.notifier).handOffMiniAppToMainChat(
+                    prompt: prompt,
+                    package: pkg,
+                    autoSend: hasError,
+                  ),
+            );
+            Navigator.of(context).popUntil((r) => r.isFirst);
+          },
+        ),
+      ),
+    );
   }
 
   void _schedulePhoneDrawerPrewarm() {
@@ -303,13 +353,41 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   /// Arms bottom pinning while live tokens stream or during a brief post-send / post-typewriter settle.
-  void _armStreamBottomPin({int settleWindowMs = 360}) {
+  void _armStreamBottomPin({int settleWindowMs = 360, int extensionsLeft = 6}) {
     if (_userScrolledAway) return;
     _streamStickWindowActive = true;
     _streamSettleTimer?.cancel();
     _streamSettleTimer = Timer(Duration(milliseconds: settleWindowMs), () {
+      if (!mounted) {
+        _streamStickWindowActive = false;
+        return;
+      }
+      // Never cut off an active post-reply catch-up chase mid-flight (e.g. final paragraph,
+      // code block, or 220ms `_ReplyActionStripReveal` still landing) — finish settling cleanly
+      // to `maxScrollExtent` so the bottom of the reply is never stranded with a residual gap!
+      if (!_userScrolledAway &&
+          !_userDraggingList &&
+          !_selectionAutoScrolling &&
+          !_isProgrammaticScroll &&
+          !_scrollCtrl.isUserDrivenScroll &&
+          _scrollCtrl.hasClients &&
+          _scrollCtrl.positions.length == 1) {
+        final pos = _scrollCtrl.position;
+        final gap = pos.maxScrollExtent - pos.pixels;
+        if (gap > 1.0) {
+          if (extensionsLeft > 0) {
+            _ensureStreamChaseRunning();
+            _armStreamBottomPin(
+              settleWindowMs: 180,
+              extensionsLeft: extensionsLeft - 1,
+            );
+            return;
+          }
+          _scrollCtrl.chaseTo(pos.maxScrollExtent);
+        }
+      }
       _streamStickWindowActive = false;
-      if (mounted) _syncStickToBottomLock();
+      _syncStickToBottomLock();
     });
     _syncStickToBottomLock();
   }
@@ -423,8 +501,23 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       if (_plusOpenNotifier.value) {
         _plusOpenNotifier.value = false;
       }
-      // Keyboard inset sync is now handled smoothly frame-by-frame inside `_KeyboardScrollTail`
-      // without any delayed 220ms jolt!
+      // If the user is visually at/near the bottom of the conversation when tapping the
+      // composer, ensure IME keyboard avoidance is armed even if a slight earlier brush or
+      // post-reply layout slack left `_userScrolledAway` set or a residual gap below bottom.
+      // Never imperatively scroll here so Desktop focus (`viewInsets == 0`) stays 100% still!
+      if (!_userDraggingList &&
+          _scrollCtrl.hasClients &&
+          _scrollCtrl.positions.length == 1) {
+        final pos = _scrollCtrl.position;
+        final distFromBottom =
+            (pos.maxScrollExtent - pos.pixels).clamp(0.0, double.infinity);
+        if (pos.maxScrollExtent <= 12.0 || distFromBottom <= 180.0) {
+          _scrollCtrl.allowImeAnchor = true;
+          if (_userScrolledAway && distFromBottom <= 72.0) {
+            _userScrolledAway = false;
+          }
+        }
+      }
     }
   }
 
@@ -1464,8 +1557,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       if (notification.direction == ScrollDirection.forward) {
         _isProgrammaticScroll = false;
         _userScrolledAway = true;
+        _scrollCtrl.clearPendingImeAnchor();
         _disarmStreamBottomPin();
-      } else if (notification.direction == ScrollDirection.reverse && distFromBottom <= 16.0) {
+      } else if (notification.direction == ScrollDirection.reverse && distFromBottom <= 24.0) {
         _userScrolledAway = false;
         _upwardScrollAccum = 0.0;
         _syncStickToBottomLock();
@@ -1499,8 +1593,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         // Requiring `pixels <= maxExtent - 6.0` prevents iOS/macOS bottom overscroll
         // rubber-band bounce-back from falsely detaching auto-follow!
         _userScrolledAway = true;
+        _scrollCtrl.clearPendingImeAnchor();
         _disarmStreamBottomPin();
-      } else if (!_isProgrammaticScroll && delta > 0.5 && distFromBottom <= 16.0) {
+      } else if (!_isProgrammaticScroll && delta > 0.5 && distFromBottom <= 24.0) {
         // User explicitly scrolled DOWN back to the bottom dock -> re-pin seamlessly!
         _userScrolledAway = false;
         _upwardScrollAccum = 0.0;
@@ -2485,7 +2580,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         _refreshScrollToBottomVisibility();
       } else if (prev == true && next == false) {
         if (!_userScrolledAway) {
-          _armStreamBottomPin(settleWindowMs: 360);
+          _armStreamBottomPin(settleWindowMs: 420);
+          _handleLargeStreamGrowth();
         } else {
           if (!_hasNewBelowNotifier.value) {
             _hasNewBelowNotifier.value = true;
@@ -2509,6 +2605,20 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               initialInput: uri,
               confirmBeforeConnect: true,
               onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
+            );
+          });
+        }
+      }
+    });
+
+    ref.listen<GbMiniAppPackage?>(appProvider.select((s) => s.pendingLaunchMiniApp), (prev, next) {
+      if (next != null && next != prev) {
+        final pending = ref.read(appProvider.notifier).consumePendingLaunchMiniAppWithMode();
+        if (pending != null) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            _openImportedMiniApp(
+              pending.package,
+              openInStudioIde: pending.openInStudioIde,
             );
           });
         }
@@ -2712,6 +2822,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
               onUserUpwardWheel: () {
                 if (!_userScrolledAway) {
                   _userScrolledAway = true;
+                  _scrollCtrl.clearPendingImeAnchor();
                   _disarmStreamBottomPin();
                 }
               },
@@ -5057,12 +5168,21 @@ class _ImeLockStepScrollController extends ScrollController {
   /// shell can perform one smooth glide instead of an abrupt jump.
   VoidCallback? onLargeStreamGrowth;
 
-  void queueImeAnchorDelta(double delta) {
-    if (delta.abs() <= 0.05 || !allowImeAnchor) return;
+  void queueImeAnchorDelta(double delta, {bool keyboardAtRest = false}) {
+    if (delta.abs() <= 0.05) return;
     if (!hasClients || positions.length != 1) return;
     final pos = position;
     if (pos is _ImeLockStepScrollPosition) {
-      pos.queueImeAnchorDelta(delta);
+      pos.queueImeAnchorDelta(delta, keyboardAtRest: keyboardAtRest);
+    }
+  }
+
+  void notifyImeAtRest() {
+    if (!hasClients) return;
+    for (final pos in positions) {
+      if (pos is _ImeLockStepScrollPosition) {
+        pos.notifyImeAtRest();
+      }
     }
   }
 
@@ -5134,13 +5254,46 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
 
   final _ImeLockStepScrollController controller;
   double _pendingImeAnchorDelta = 0.0;
+  bool _imeAnchorLatched = false;
+  bool _imeClosingToRest = false;
 
-  void queueImeAnchorDelta(double delta) {
-    _pendingImeAnchorDelta += delta;
+  void queueImeAnchorDelta(double delta, {bool keyboardAtRest = false}) {
+    // On short conversations where `maxScrollExtent` is already 0, never accumulate stale
+    // negative closing deltas that would cancel out the next keyboard-open cycle!
+    if (delta < 0 && hasContentDimensions && maxScrollExtent <= minScrollExtent + 0.1) {
+      _pendingImeAnchorDelta = 0.0;
+      if (keyboardAtRest) {
+        _imeAnchorLatched = false;
+        _imeClosingToRest = false;
+      }
+      return;
+    }
+    if (_pendingImeAnchorDelta != 0.0 && (_pendingImeAnchorDelta > 0) != (delta > 0)) {
+      _pendingImeAnchorDelta = delta;
+    } else {
+      _pendingImeAnchorDelta += delta;
+    }
+    if (keyboardAtRest) {
+      _imeClosingToRest = true;
+    } else if (delta > 0.05) {
+      _imeClosingToRest = false;
+    }
+  }
+
+  void notifyImeAtRest() {
+    _imeAnchorLatched = false;
+    _imeClosingToRest = false;
+    if (_pendingImeAnchorDelta < 0 &&
+        hasContentDimensions &&
+        maxScrollExtent <= minScrollExtent + 0.1) {
+      _pendingImeAnchorDelta = 0.0;
+    }
   }
 
   void clearPendingImeAnchor() {
     _pendingImeAnchorDelta = 0.0;
+    _imeAnchorLatched = false;
+    _imeClosingToRest = false;
   }
 
   bool get isUserDrivenActivity =>
@@ -5172,25 +5325,59 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
     ScrollMetrics oldPosition,
     ScrollMetrics newPosition,
   ) {
+    // Always use live `this.pixels` (NOT `oldPosition.pixels`!): `ScrollPosition._lastMetrics`
+    // is not updated by `forcePixels()` (`chaseTo`), so `oldPosition.pixels` can lag behind
+    // live scroll progress after streaming auto-follow and falsely fail bottom-anchor checks!
+    final currentPixels = hasPixels ? pixels : oldPosition.pixels;
+
     if (_pendingImeAnchorDelta.abs() > 0.05) {
       final delta = _pendingImeAnchorDelta;
+      final closingToRest = _imeClosingToRest;
       _pendingImeAnchorDelta = 0.0;
-      if (controller.allowImeAnchor &&
-          !isUserDrivenActivity &&
+      _imeClosingToRest = false;
+      if (!isUserDrivenActivity &&
           oldPosition.hasContentDimensions &&
           oldPosition.hasPixels) {
         final prevMax = oldPosition.maxScrollExtent;
         final distFromPrevBottom =
-            (prevMax - oldPosition.pixels).clamp(0.0, double.infinity);
-        final wasBottomAnchored = prevMax <= 12.0 || distFromPrevBottom <= 76.0;
+            (prevMax - currentPixels).clamp(0.0, double.infinity);
+        // Visually at/near the bottom:
+        // - Always avoid covering the bottom reply when already tight at bottom (`<= 72px`)
+        //   or on short chats (`prevMax <= 12px`), even if a slight earlier brush toggled
+        //   `_userScrolledAway` or Android reopened an already-focused field.
+        // - When `allowImeAnchor` is armed (normal at-bottom / post-reply state), cover the
+        //   full bottom-dock clearance band (`<= 180px`, exceeding the 120px "scroll to bottom"
+        //   button threshold) and latch across the entire IME flight so mid-rise frames never drop!
+        final nearBottomStrict = prevMax <= 12.0 || distFromPrevBottom <= 72.0;
+        final nearBottomAnchored =
+            controller.allowImeAnchor && distFromPrevBottom <= 180.0;
+        final wasBottomAnchored =
+            _imeAnchorLatched || nearBottomStrict || nearBottomAnchored;
         if (wasBottomAnchored) {
           if (delta > 0.05 && newPosition.maxScrollExtent > prevMax + 0.1) {
+            _imeAnchorLatched = true;
             final growth = newPosition.maxScrollExtent - prevMax;
-            final shift = math.min(delta, growth);
-            final nextPixels = (oldPosition.pixels + shift).clamp(
+            final extraContentGrowth = growth - delta;
+            final double shift;
+            if (controller.stickToBottom &&
+                activity is! DrivenScrollActivity &&
+                distFromPrevBottom <= 48.0 &&
+                extraContentGrowth > 0.1 &&
+                extraContentGrowth <= 64.0) {
+              // Both IME lift and a simultaneous streamed line happened on this frame.
+              shift = growth;
+            } else {
+              shift = math.min(delta, growth);
+            }
+            final nextPixels = (currentPixels + shift).clamp(
               newPosition.minScrollExtent,
               newPosition.maxScrollExtent,
             );
+            if (controller.stickToBottom &&
+                activity is! DrivenScrollActivity &&
+                (newPosition.maxScrollExtent - nextPixels) > 1.5) {
+              controller.onLargeStreamGrowth?.call();
+            }
             if ((nextPixels - pixels).abs() > 0.1) {
               correctPixels(nextPixels);
               // Returning `false` tells `RenderViewport.performLayout()` to re-run
@@ -5200,14 +5387,53 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
           } else if (delta < -0.05 && newPosition.maxScrollExtent < prevMax - 0.1) {
             final shrink = prevMax - newPosition.maxScrollExtent;
             final shift = math.min(-delta, shrink);
-            final nextPixels = (oldPosition.pixels - shift).clamp(
+            final nextPixels = (currentPixels - shift).clamp(
               newPosition.minScrollExtent,
               newPosition.maxScrollExtent,
             );
+            if (closingToRest) {
+              _imeAnchorLatched = false;
+            }
             if ((nextPixels - pixels).abs() > 0.1) {
               correctPixels(nextPixels);
               return false;
             }
+          } else if (closingToRest) {
+            _imeAnchorLatched = false;
+          }
+        } else if (closingToRest) {
+          _imeAnchorLatched = false;
+        }
+      } else if (closingToRest) {
+        _imeAnchorLatched = false;
+      }
+    }
+    // Also keep bottom messages clear when the viewport itself shrinks vertically (e.g.
+    // split-screen, foldables, mobile Web virtual keyboard, or non-edge-to-edge adjustResize).
+    if (!isUserDrivenActivity &&
+        oldPosition.hasContentDimensions &&
+        oldPosition.hasPixels &&
+        oldPosition.hasViewportDimension &&
+        newPosition.hasViewportDimension) {
+      final viewportShrink =
+          oldPosition.viewportDimension - newPosition.viewportDimension;
+      final prevMax = oldPosition.maxScrollExtent;
+      if (viewportShrink > 0.5 && newPosition.maxScrollExtent > prevMax + 0.1) {
+        final distFromPrevBottom =
+            (prevMax - currentPixels).clamp(0.0, double.infinity);
+        final nearBottomStrict = prevMax <= 12.0 || distFromPrevBottom <= 72.0;
+        final nearBottomAnchored =
+            controller.allowImeAnchor && distFromPrevBottom <= 180.0;
+        if (_imeAnchorLatched || nearBottomStrict || nearBottomAnchored) {
+          final growth = newPosition.maxScrollExtent - prevMax;
+          final shift = math.min(viewportShrink, growth);
+          final nextPixels = (currentPixels + shift).clamp(
+            newPosition.minScrollExtent,
+            newPosition.maxScrollExtent,
+          );
+          if ((nextPixels - pixels).abs() > 0.1) {
+            correctPixels(nextPixels);
+            return false;
           }
         }
       }
@@ -5233,7 +5459,7 @@ class _ImeLockStepScrollPosition extends ScrollPositionWithSingleContext {
       final nextMax = newPosition.maxScrollExtent;
       final growth = nextMax - prevMax;
       final distFromPrevBottom =
-          (prevMax - oldPosition.pixels).clamp(0.0, double.infinity);
+          (prevMax - currentPixels).clamp(0.0, double.infinity);
       if (growth > 0.1) {
         final tightAtBottom = prevMax <= 12.0 || distFromPrevBottom <= 48.0;
         if (tightAtBottom && growth <= 64.0) {
@@ -5699,19 +5925,21 @@ class _KeyboardScrollTailState extends State<_KeyboardScrollTail> {
   double _lastBottomGap = 0.0;
   bool _initialized = false;
 
-  void _syncGapDelta(double bottomGap) {
+  void _syncGapDelta(double bottomGap, {required bool keyboardAtRest}) {
     if (!_initialized) {
       _initialized = true;
       _lastBottomGap = bottomGap;
       return;
     }
     final delta = bottomGap - _lastBottomGap;
+    final ctrl = widget.scrollCtrl;
     if (delta.abs() > 0.1) {
       _lastBottomGap = bottomGap;
-      final ctrl = widget.scrollCtrl;
       if (ctrl is _ImeLockStepScrollController) {
-        ctrl.queueImeAnchorDelta(delta);
+        ctrl.queueImeAnchorDelta(delta, keyboardAtRest: keyboardAtRest);
       }
+    } else if (keyboardAtRest && ctrl is _ImeLockStepScrollController) {
+      ctrl.notifyImeAtRest();
     }
   }
 
@@ -5721,11 +5949,12 @@ class _KeyboardScrollTailState extends State<_KeyboardScrollTail> {
 
     Widget buildSpacer(double kbInset) {
       final bottomGap = math.max(widget.baseComposerBottom, kbInset + 8.0);
+      final atRest = kbInset <= 0.5;
       return ValueListenableBuilder<double>(
         valueListenable: widget.composerHeightNotifier,
         builder: (_, compH, __) {
           final totalTail = bottomGap + compH;
-          _syncGapDelta(totalTail);
+          _syncGapDelta(totalTail, keyboardAtRest: atRest);
           return SizedBox(height: totalTail + 10.0);
         },
       );
@@ -6096,15 +6325,12 @@ class _ChatCanvasArea extends ConsumerWidget {
                         sliver: SliverList.builder(
                           addAutomaticKeepAlives: true,
                           addRepaintBoundaries: true,
-                          itemCount: forwardOffset + forwardCount + 1,
+                          itemCount: forwardOffset + forwardCount,
                           findChildIndexCallback: (Key key) {
                             if (key is! ValueKey<String>) return null;
                             final v = key.value;
                             if (v == 'load-older-header' || v == 'older-history-divider') {
                               return forwardHeaderSlot ? 0 : null;
-                            }
-                            if (v == 'chat-scroll-tail') {
-                              return forwardOffset + forwardCount;
                             }
                             return forwardIndexByKey[v];
                           },
@@ -6140,16 +6366,19 @@ class _ChatCanvasArea extends ConsumerWidget {
                               );
                             }
                             final relIdx = rawIdx - forwardOffset;
-                            if (relIdx == forwardCount) {
-                              return _KeyboardScrollTail(
-                                key: const ValueKey('chat-scroll-tail'),
-                                scrollCtrl: scrollCtrl,
-                                baseComposerBottom: baseComposerBottom,
-                                composerHeightNotifier: composerHeightNotifier,
-                              );
-                            }
                             return buildTurnItem(prepended + relIdx);
                           },
+                        ),
+                      ),
+                      // Always-mounted bottom tail sliver (never recycled by SliverList cacheExtent
+                      // or distorted by lazy height estimation) so IME keyboard rise/close always
+                      // updates `maxScrollExtent` and shifts bottom-anchored chat in 0-frame lockstep!
+                      SliverToBoxAdapter(
+                        child: _KeyboardScrollTail(
+                          key: const ValueKey('chat-scroll-tail'),
+                          scrollCtrl: scrollCtrl,
+                          baseComposerBottom: baseComposerBottom,
+                          composerHeightNotifier: composerHeightNotifier,
                         ),
                       ),
                     ],

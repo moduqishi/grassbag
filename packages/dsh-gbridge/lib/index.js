@@ -24,6 +24,7 @@ import { SessionNormalizer } from './normalizer.js';
 import { StreamHub } from './stream-hub.js';
 import { SduiRegistry } from './sdui.js';
 import { mountPhoneTools } from './phone-tools.js';
+import { mountMiniAppTools } from './miniapp-tools.js';
 import { buildQrPathData, encodeQrMatrix } from './qr-svg.js';
 import { detectDshVersion, registerMetaDomain, resolveLocalWebServerInfo } from './domains/meta.js';
 import {
@@ -1146,10 +1147,13 @@ export function createGbridgeCore(ctx, options = {}) {
 
   if (process.env.GBRIDGE_TOKEN) latchedAndroidEnv.token = process.env.GBRIDGE_TOKEN;
   if (process.env.GBRIDGE_PHONE_TOKEN) latchedAndroidEnv.phoneToken = process.env.GBRIDGE_PHONE_TOKEN;
+  if (process.env.GBRIDGE_PHONE_SOCKET && latchedAndroidEnv.isLocalAndroid) {
+    latchedAndroidEnv.phoneSocket = process.env.GBRIDGE_PHONE_SOCKET;
+  }
 
-  const capturedUnixSocket = options.unixSocket ?? process.env.GBRIDGE_UNIX_SOCKET ?? undefined;
-  const capturedPhoneSocket = options.phoneSocket ?? process.env.GBRIDGE_PHONE_SOCKET ?? undefined;
-  const capturedPidFile = options.pidFile ?? process.env.GBRIDGE_PID_FILE ?? undefined;
+  const capturedUnixSocket = options.unixSocket ?? process.env.GBRIDGE_UNIX_SOCKET ?? (latchedAndroidEnv.isLocalAndroid ? latchedAndroidEnv.unixSocket : undefined);
+  const capturedPhoneSocket = options.phoneSocket ?? process.env.GBRIDGE_PHONE_SOCKET ?? (latchedAndroidEnv.isLocalAndroid ? latchedAndroidEnv.phoneSocket : undefined);
+  const capturedPidFile = options.pidFile ?? process.env.GBRIDGE_PID_FILE ?? (latchedAndroidEnv.isLocalAndroid ? latchedAndroidEnv.pidFile : undefined);
   const capturedBridgeToken =
     options.unixToken ??
     options.token ??
@@ -1167,6 +1171,11 @@ export function createGbridgeCore(ctx, options = {}) {
     onContractViolation: (violation) => {
       normalizer.recordContractViolation(null, violation);
     },
+  });
+  const miniAppToolsState = mountMiniAppTools(ctx, {
+    hub,
+    logger,
+    dshHome: options.dshHome,
   });
   if (typeof phoneState.notifyTurnStart === 'function') {
     hub.setOnTurnStarted(({ sessionId, turnId }) => {
@@ -1205,6 +1214,7 @@ export function createGbridgeCore(ctx, options = {}) {
     bridgeVersion: PKG_VERSION,
     bootId,
     phoneState,
+    miniAppToolsState,
     isLocalAndroid,
     waitForLegacyImageRepair,
   };
@@ -1215,6 +1225,57 @@ export function createGbridgeCore(ctx, options = {}) {
   registerIsolated('chat', () => registerChatAndInteractionsDomain(router, deps), logger);
   registerIsolated('workspace', () => registerWorkspaceDomain(router, deps), logger);
   registerIsolated('system', () => registerSystemDomain(router, deps), logger);
+
+  // Bidirectional Mini-App Catalog & Skill RPC endpoints under `/gbridge/v1/miniapps/*`
+  router.get('/miniapps/catalog', async (_req, res) => {
+    sendJson(res, 200, {
+      v: 1,
+      active: miniAppToolsState.active,
+      registeredTools: miniAppToolsState.registered,
+      ...miniAppToolsState.getCatalog(),
+    });
+  }, { domain: 'meta' });
+
+  router.post('/miniapps/catalog', async (req, res) => {
+    const raw = await readRawBody(req, 512 * 1024);
+    let body = {};
+    if (raw.length > 0) {
+      try {
+        body = JSON.parse(raw.toString('utf8'));
+      } catch {
+        throw new GbridgeError(400, 'gbridge/invalid_json', 'invalid miniapps catalog payload');
+      }
+    }
+    const updated = miniAppToolsState.updateCatalog(body);
+    sendJson(res, 200, {
+      v: 1,
+      ok: true,
+      appCount: updated.apps.length,
+      skillCount: updated.skills.length,
+      registeredTools: miniAppToolsState.registered,
+    });
+  }, { domain: 'meta' });
+
+  router.post('/miniapps/rpc-result', async (req, res) => {
+    const raw = await readRawBody(req, 2 * 1024 * 1024);
+    let body = {};
+    if (raw.length > 0) {
+      try {
+        body = JSON.parse(raw.toString('utf8'));
+      } catch {
+        throw new GbridgeError(400, 'gbridge/invalid_json', 'invalid miniapps rpc-result payload');
+      }
+    }
+    const callId = String(body?.callId ?? '').trim();
+    if (!callId) {
+      throw new GbridgeError(400, 'gbridge/missing_call_id', 'callId is required');
+    }
+    const payload = body?.ok === false
+      ? { ok: false, error: String(body?.error ?? 'miniapp RPC failed'), ...(body?.result && typeof body.result === 'object' ? body.result : {}) }
+      : (body?.result && typeof body.result === 'object' ? body.result : { ok: true, result: body?.result ?? null });
+    const resolved = miniAppToolsState.resolveRpcResult(callId, payload);
+    sendJson(res, 200, { v: 1, ok: true, resolved });
+  }, { domain: 'meta' });
 
   // Pairing snapshot & live control endpoints under `/gbridge/v1/pairing`
   router.get('/pairing', async (_req, res) => {
@@ -1373,6 +1434,7 @@ export function createGbridgeCore(ctx, options = {}) {
     ephemeralSessions.dispose({ preserveActive: Boolean(preserveActiveEphemeral) });
     hub.dispose();
     phoneState.dispose();
+    miniAppToolsState.dispose();
     gateway.dispose?.();
     // Do NOT unlink `capturedPidFile` synchronously on Cordis plugin reload while the DSH Node
     // process itself is still alive — `process.once('exit')` handles final PID cleanup cleanly!

@@ -162,6 +162,31 @@ class VanillaDshNormalizer {
               a['url'] ??
               parsedOut?['package'];
           return app is String ? previewLine(app, maxChars: 60) : '';
+        case 'phone_batch':
+          final actions = a['actions'];
+          if (actions is List && actions.isNotEmpty) {
+            return '连续执行 ${actions.length} 步';
+          }
+          return '批量操控';
+        case 'phone_scroll':
+          const dirMap = {'up': '向上滚动', 'down': '向下滚动', 'left': '向左滚动', 'right': '向右滚动'};
+          final dir = a['direction']?.toString().toLowerCase() ?? '';
+          final dirLabel = dirMap[dir] ?? '滚动屏幕';
+          if (a['pages'] is num && (a['pages'] as num) != 1) {
+            return '$dirLabel (${a['pages']}页)';
+          }
+          return dirLabel;
+        case 'phone_virtual_display':
+          const actMap = {
+            'status': '查看虚拟屏状态',
+            'start': '启动后台虚拟屏',
+            'stop': '关闭虚拟屏',
+            'show_monitor': '显示虚拟屏监看窗',
+            'hide_monitor': '收起虚拟屏监看窗',
+            'bring_to_main': '切回主屏显示',
+          };
+          final act = a['action']?.toString().toLowerCase() ?? '';
+          return actMap[act] ?? '管理虚拟屏';
         case 'phone_tap':
         case 'phone_long_press':
           final lbl = a['label'] ?? a['text'] ?? a['desc'] ?? a['description'] ?? parsedOut?['label'];
@@ -262,6 +287,25 @@ class VanillaDshNormalizer {
     }
     final n = tool.toLowerCase();
     if (n.startsWith('phone_')) {
+      if (n == 'phone_batch') {
+        final done = parsedOut['completedSteps'];
+        final total = parsedOut['totalSteps'];
+        final app = (parsedOut['appLabel'] ?? parsedOut['package'] ?? '').toString().trim();
+        if (done is num && total is num) {
+          return app.isNotEmpty
+              ? '${previewLine(app, maxChars: 28)} · 完成 ${done.round()}/${total.round()} 步'
+              : '完成 ${done.round()}/${total.round()} 步';
+        }
+        return parsedOut['ok'] == true ? '批量操控完成' : '';
+      }
+      if (n == 'phone_virtual_display') {
+        if (parsedOut['active'] == true) {
+          final id = parsedOut['displayId'];
+          return id != null ? '虚拟屏运行中 (#$id)' : '虚拟屏运行中';
+        }
+        if (parsedOut['active'] == false) return '虚拟屏已关闭';
+        return parsedOut['ok'] == true ? '已完成' : '';
+      }
       if (n == 'phone_open') {
         final opened = parsedOut['opened'] ?? parsedOut['label'] ?? parsedOut['appName'];
         if (opened != null && opened.toString().trim().isNotEmpty) {

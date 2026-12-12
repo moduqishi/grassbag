@@ -11,18 +11,71 @@ import { ignoreCleanupError, logSuppressed } from './diagnostics.js';
 
 const PHONE_TOOL_DEFS = [
   {
-    name: 'phone_screen',
-    description: 'Read current Android screen accessibility tree through SafetyGate. Returns element nodeIds (n0, n1...) with labels and centers; sensitive fields are redacted.',
+    name: 'phone_batch',
+    description:
+      'Execute a sequence of up to 12 deterministic Android UI actions in ONE turn (e.g. open -> tap -> type -> submit -> scroll), auto-settling between steps and returning the final compact screen tree (or screenshot) at the end. Preferred over single-step loops to minimize latency; every step is still guarded by native SafetyGate.',
     properties: {
-      maxNodes: { type: 'integer', description: 'Maximum UI nodes to return (default 140).' },
+      actions: {
+        type: 'array',
+        description:
+          'Ordered list of actions (max 12). Each item has `type`: "open" | "tap" | "long_press" | "type" | "swipe" | "scroll" | "key" | "wait" plus its fields (e.g. {type:"tap", nodeId:"n4"}, {type:"type", nodeId:"n5", text:"hello", submit:true}, {type:"scroll", direction:"down", pages:1}, {type:"key", action:"back"}).',
+        items: { type: 'object', additionalProperties: true },
+      },
+      observe: {
+        type: 'string',
+        enum: ['diff', 'full', 'both', 'screenshot', 'none'],
+        description:
+          'Observation appended after the batch settles: "diff" (default compact AX tree or diff), "full" (force full AX tree), "both" (AX tree + screenshot), "screenshot", or "none".',
+      },
+      display: {
+        type: 'string',
+        enum: ['auto', 'virtual', 'main'],
+        description: 'Target display: "auto" (uses virtual screen when enabled, else main), "virtual", or "main".',
+      },
+      stopOnError: {
+        type: 'boolean',
+        description: 'Stop executing remaining steps if one fails or is blocked (default true).',
+      },
+    },
+    required: ['actions'],
+  },
+  {
+    name: 'phone_screen',
+    description:
+      'Read current Android screen accessibility tree through SafetyGate in compact Codex-style indented text with clickable nodeIds (n0, n1...). Defaults to incremental diff when unchanged app/display to minimize tokens; pass full=true for a complete tree or includeScreenshot=true to attach a visual frame in the same call.',
+    properties: {
+      maxNodes: { type: 'integer', description: 'Maximum UI nodes to return (default 120).' },
+      full: { type: 'boolean', description: 'Return full tree instead of incremental diff (default false).' },
+      disableDiff: { type: 'boolean', description: 'Alias for full=true.' },
+      includeScreenshot: {
+        type: 'boolean',
+        description: 'Also capture and attach a compact JPEG screenshot in the same call (default false; auto-enabled on canvas/WebView blind spots).',
+      },
+      format: {
+        type: 'string',
+        enum: ['compact', 'json'],
+        description: 'Output format: "compact" indented text (default, 75% fewer tokens) or legacy "json" elements array.',
+      },
+      display: {
+        type: 'string',
+        enum: ['auto', 'virtual', 'main'],
+        description: 'Target display: "auto" (default), "virtual", or "main".',
+      },
     },
   },
   {
     name: 'phone_screenshot',
-    description: 'Capture a compact JPEG screenshot of the current Android screen (Android 11+, hides GrassBag HUD automatically).',
+    description:
+      'Capture a compact JPEG screenshot of the target Android screen (sub-15ms zero-throttle capture on virtual display; Android 11+ auto-hides HUD on main display). Set includeScreen=true to also receive the compact AX tree.',
     properties: {
       maxWidth: { type: 'integer', description: 'Max image width in pixels (default 720).' },
       quality: { type: 'integer', description: 'JPEG quality 35-90 (default 68).' },
+      includeScreen: { type: 'boolean', description: 'Also return compact AX tree with nodeIds alongside the screenshot (default false).' },
+      display: {
+        type: 'string',
+        enum: ['auto', 'virtual', 'main'],
+        description: 'Target display: "auto" (default), "virtual", or "main".',
+      },
     },
   },
   {
@@ -34,60 +87,113 @@ const PHONE_TOOL_DEFS = [
   },
   {
     name: 'phone_tap',
-    description: 'Tap an element by nodeId from phone_screen (preferred) or screen coordinates (x, y) through native SafetyGate.',
+    description:
+      'Tap an element by nodeId from phone_screen (preferred) or screen coordinates (x, y) through native SafetyGate. Automatically waits for UI to settle and returns updated compact screen state unless observe=false.',
     properties: {
       nodeId: { type: 'string', description: 'Element nodeId from latest phone_screen (e.g. "n5").' },
       x: { type: 'number', description: 'Horizontal screen coordinate in pixels.' },
       y: { type: 'number', description: 'Vertical screen coordinate in pixels.' },
+      observe: { type: 'boolean', description: 'Auto-settle and include updated compact screen state/diff (default true).' },
+      includeScreenshot: { type: 'boolean', description: 'Include screenshot in the post-action observation (default false).' },
+      display: { type: 'string', enum: ['auto', 'virtual', 'main'] },
     },
   },
   {
     name: 'phone_long_press',
-    description: 'Long-press an element by nodeId or screen coordinates (x, y) through native SafetyGate.',
+    description:
+      'Long-press an element by nodeId or screen coordinates (x, y) through native SafetyGate. Auto-settles and returns updated screen state unless observe=false.',
     properties: {
       nodeId: { type: 'string', description: 'Element nodeId from latest phone_screen.' },
       x: { type: 'number', description: 'Horizontal screen coordinate in pixels.' },
       y: { type: 'number', description: 'Vertical screen coordinate in pixels.' },
       durationMs: { type: 'integer', description: 'Hold duration in ms (default 650).' },
+      observe: { type: 'boolean', description: 'Auto-settle and include updated compact screen state/diff (default true).' },
+      display: { type: 'string', enum: ['auto', 'virtual', 'main'] },
     },
   },
   {
+    name: 'phone_scroll',
+    description:
+      'Semantically scroll the current Android screen or a scrollable container (up/down/left/right) by page fraction. Auto-settles and returns updated compact screen state.',
+    properties: {
+      direction: {
+        type: 'string',
+        enum: ['up', 'down', 'left', 'right'],
+        description: 'Content scroll direction ("down" reveals lower items, "up" reveals upper items).',
+      },
+      pages: { type: 'number', description: 'Scroll distance in screen pages (0.25-2.5, default 0.75).' },
+      nodeId: { type: 'string', description: 'Optional scrollable container nodeId from phone_screen.' },
+      observe: { type: 'boolean', description: 'Auto-settle and include updated compact screen state/diff (default true).' },
+      display: { type: 'string', enum: ['auto', 'virtual', 'main'] },
+    },
+    required: ['direction'],
+  },
+  {
     name: 'phone_swipe',
-    description: 'Swipe from (x1, y1) to (x2, y2) on the Android display through SafetyGate.',
+    description:
+      'Swipe from (x1, y1) to (x2, y2) on the Android display through SafetyGate. Auto-settles and returns updated compact screen state unless observe=false.',
     properties: {
       x1: { type: 'number', description: 'Start X coordinate in pixels.' },
       y1: { type: 'number', description: 'Start Y coordinate in pixels.' },
       x2: { type: 'number', description: 'End X coordinate in pixels.' },
       y2: { type: 'number', description: 'End Y coordinate in pixels.' },
-      durationMs: { type: 'integer', description: 'Swipe duration in milliseconds (default 300).' },
+      durationMs: { type: 'integer', description: 'Swipe duration in milliseconds (default 260).' },
+      observe: { type: 'boolean', description: 'Auto-settle and include updated compact screen state/diff (default true).' },
+      display: { type: 'string', enum: ['auto', 'virtual', 'main'] },
     },
     required: ['x1', 'y1', 'x2', 'y2'],
   },
   {
     name: 'phone_key',
-    description: 'Press an Android system navigation action (back, home, recents, notifications).',
+    description:
+      'Press an Android system navigation action (back, home, recents, notifications). On virtual display, back/home stay isolated to the virtual screen without disturbing the user.',
     properties: {
       action: { type: 'string', enum: ['back', 'home', 'recents', 'notifications'] },
+      observe: { type: 'boolean', description: 'Auto-settle and include updated compact screen state/diff (default true).' },
+      display: { type: 'string', enum: ['auto', 'virtual', 'main'] },
     },
     required: ['action'],
   },
   {
     name: 'phone_type',
-    description: 'Type text into the currently focused Android input field (password/OTP fields blocked by SafetyGate). Set submit=true to press IME Enter/Search immediately after typing.',
+    description:
+      'Type text into a targeted input field (pass nodeId or x/y to tap+focus+type in ONE step, or omit to use currently focused field; password/OTP fields blocked by SafetyGate). Set submit=true to press IME Enter/Search immediately and auto-return updated screen state.',
     properties: {
-      text: { type: 'string', description: 'Text to enter into the focused editable field.' },
+      text: { type: 'string', description: 'Text to enter into the editable field.' },
+      nodeId: { type: 'string', description: 'Optional input field nodeId from latest phone_screen to target directly without a separate phone_tap.' },
+      x: { type: 'number', description: 'Optional horizontal coordinate to focus before typing.' },
+      y: { type: 'number', description: 'Optional vertical coordinate to focus before typing.' },
       submit: { type: 'boolean', description: 'Optional: press IME Enter/Search action after typing (default false).' },
+      observe: { type: 'boolean', description: 'Auto-settle and include updated compact screen state/diff (default true).' },
+      display: { type: 'string', enum: ['auto', 'virtual', 'main'] },
     },
     required: ['text'],
   },
   {
     name: 'phone_open',
-    description: 'Open an Android app by display name (appName, e.g. "计算器"/"微信"), package name, or http(s) URL through SafetyGate.',
+    description:
+      'Open an Android app by display name (appName, e.g. "计算器"/"微信"), package name, or http(s) URL through SafetyGate. Automatically waits for the app window to appear and returns its initial compact screen tree (runs on isolated virtual display automatically when virtual screen mode is enabled).',
     properties: {
       appName: { type: 'string', description: 'Human-readable app name (fuzzy matched against installed apps).' },
       package: { type: 'string', description: 'Android application package name (e.g. com.android.chrome).' },
       url: { type: 'string', description: 'HTTP or HTTPS URL to open.' },
+      observe: { type: 'boolean', description: 'Auto-wait for target window and return initial compact screen tree (default true).' },
+      includeScreenshot: { type: 'boolean', description: 'Also include an initial screenshot (default false).' },
+      display: { type: 'string', enum: ['auto', 'virtual', 'main'] },
     },
+  },
+  {
+    name: 'phone_virtual_display',
+    description:
+      'Manage GrassBag isolated background virtual display and its floating Liquid Glass monitor window (run apps without occupying the user physical screen).',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['status', 'start', 'stop', 'show_monitor', 'hide_monitor', 'bring_to_main'],
+        description: 'Virtual display action: query status, start/stop virtual display, toggle floating monitor, or move current virtual-screen app to the main display.',
+      },
+    },
+    required: ['action'],
   },
   {
     name: 'phone_intent',
@@ -107,9 +213,12 @@ const PHONE_TOOL_DEFS = [
   },
   {
     name: 'phone_wait',
-    description: 'Wait briefly (100-10000ms) for UI transitions or animations to settle before reading the screen again.',
+    description:
+      'Wait briefly (100-10000ms) ONLY for long network loads or animations. Ordinary UI transitions already auto-settle inside phone_open/phone_tap/phone_batch — do not call phone_wait between normal actions.',
     properties: {
       ms: { type: 'integer', description: 'Wait duration in milliseconds (default 1000).' },
+      observe: { type: 'boolean', description: 'Return updated compact screen state after waiting (default true).' },
+      display: { type: 'string', enum: ['auto', 'virtual', 'main'] },
     },
   },
   {
@@ -121,12 +230,21 @@ const PHONE_TOOL_DEFS = [
   },
   {
     name: 'phone_return_app',
-    description: 'Bring GrassBag app back to the foreground immediately (Note: GrassBag also returns automatically when the turn finishes).',
+    description: 'Bring GrassBag app back to the foreground immediately (Note: GrassBag also returns automatically when the turn finishes; unnecessary when operating on the virtual display).',
     properties: {
       summary: { type: 'string', description: 'Optional brief Chinese completion summary shown on the floating island.' },
     },
   },
 ];
+
+const PHONE_CONTROL_SYSTEM_GUIDANCE = [
+  '## Android Phone Control (Fast Codex-Style Loop)',
+  '- Minimize round trips: use `phone_batch` to chain deterministic steps (e.g. open/tap/type/submit/scroll) in ONE call whenever the next steps are predictable.',
+  '- Zero blind waits: `phone_open`, `phone_tap`, `phone_type`, `phone_scroll`, `phone_key`, and `phone_batch` already auto-settle via native UI events and return the fresh compact AX tree/diff. Do NOT insert `phone_wait` or a separate `phone_screen` call after them unless waiting for a slow network load.',
+  '- Prefer element `nodeId` (`n0`, `n1`...) and `phone_type(nodeId, text, submit)` over coordinate tapping. Use `phone_screen(full: true)` only when you need a complete refresh after a diff, and request screenshots (`includeScreenshot: true` or `phone_screenshot`) only when visual layout, images, or canvas/WebView content is needed.',
+  '- Virtual Display: when virtual display mode is active (`display: "auto"`), apps open and run on an isolated background virtual screen with a floating monitor window so the user physical screen stays free. Use `phone_virtual_display` only if you need to inspect status or bring a virtual app to the main screen.',
+  '- Resilience: if a phone tool ever returns a transient reload error, retry the same call once before diagnosing.',
+].join('\n');
 
 /**
  * Render and strictly contract-validate a phone tool's structured execution result into
@@ -134,6 +252,17 @@ const PHONE_TOOL_DEFS = [
  * Exported so unit & round-trip tests can verify fail-closed payload validation directly.
  */
 export function renderPhoneToolOutput(toolName, value, { logger, onViolation } = {}) {
+  const formatTextSummary = (meta) => {
+    if (!meta || typeof meta !== 'object') return JSON.stringify(meta ?? {});
+    const rawTree = typeof meta.tree === 'string' && meta.tree.trim().length > 0
+      ? meta.tree
+      : (typeof meta.screenTree === 'string' && meta.screenTree.trim().length > 0 ? meta.screenTree : null);
+    if (!rawTree) return JSON.stringify(meta);
+    const { tree: _t, screenTree: _st, ...rest } = meta;
+    const header = JSON.stringify(rest);
+    return `${header}\n${rawTree}`;
+  };
+
   let candidateBlocks;
   if (value && typeof value === 'object') {
     const rawAttachment = value.image ?? value.attachment;
@@ -148,14 +277,14 @@ export function renderPhoneToolOutput(toolName, value, { logger, onViolation } =
         bytes: attachment.bytes,
       };
       candidateBlocks = [
-        { type: 'text', text: JSON.stringify(summary) },
+        { type: 'text', text: formatTextSummary(summary) },
         { type: 'image', attachment },
       ];
     } else if (rawAttachment && typeof rawAttachment === 'object') {
       // Malformed attachment object without valid attachmentId — let contract guard log & block cleanly.
       const { image: _img, attachment: _att, base64: _b64, ...meta } = value;
       candidateBlocks = [
-        { type: 'text', text: JSON.stringify(meta) },
+        { type: 'text', text: formatTextSummary(meta) },
         { type: 'image', attachment: rawAttachment },
       ];
     } else if (typeof value.base64 === 'string') {
@@ -166,11 +295,11 @@ export function renderPhoneToolOutput(toolName, value, { logger, onViolation } =
         `[gbridge:phone-tools] ${toolName} stripped unpersisted inline base64 payload before DSH render`,
       );
       candidateBlocks = [
-        { type: 'text', text: JSON.stringify(meta) },
+        { type: 'text', text: formatTextSummary(meta) },
       ];
     } else {
       candidateBlocks = [
-        { type: 'text', text: JSON.stringify(value) },
+        { type: 'text', text: formatTextSummary(value) },
       ];
     }
   } else {
@@ -635,9 +764,64 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
     }
   }
 
+  // Process-wide active ownership map keyed by underlying tools registry identity (`tools.layers ?? tools`).
+  // Prevents Cordis hot-reload duplicate-name collisions ("already registered") and ensures a delayed
+  // `dispose()` from an older gbridge instance can NEVER unregister a newer instance's live `phone_*` tools!
+  const ACTIVE_OWNERS_SYM = Symbol.for('grassbag.phone.activeToolsOwners');
+  const activeOwners = (globalThis[ACTIVE_OWNERS_SYM] ??= new WeakMap());
+  const mountOwnerId = Symbol('gbridge.phone.mountOwner');
+  const ownedToolSets = new Map(); // registryKey -> { disposers: Function[], count: number }
+
+  const registryIdentityOf = (tools) => {
+    if (!tools || typeof tools !== 'object') return null;
+    return (tools.layers && typeof tools.layers === 'object') ? tools.layers : tools;
+  };
+
   let registered = 0;
-  const registerAllOn = (tools) => {
-    if (!tools || typeof tools.register !== 'function') return;
+  const recomputeRegisteredCount = () => {
+    let total = 0;
+    for (const entry of ownedToolSets.values()) {
+      total += entry.count;
+    }
+    registered = total;
+  };
+
+  const releaseRegistryIfOwned = (regKey, expectedOwnerId = mountOwnerId) => {
+    if (!regKey) return;
+    const current = activeOwners.get(regKey);
+    if (current && current.ownerId === expectedOwnerId) {
+      activeOwners.delete(regKey);
+      for (const fn of current.disposers) {
+        try { fn(); } catch (err) { ignoreCleanupError(err); }
+      }
+      if (typeof current.onEvicted === 'function') {
+        try { current.onEvicted(); } catch (err) { ignoreCleanupError(err); }
+      }
+    }
+  };
+
+  const attachToolsTo = (tools) => {
+    if (phoneStateDisposed || !tools || typeof tools.register !== 'function') return () => {};
+    const regKey = registryIdentityOf(tools);
+    if (!regKey) return () => {};
+
+    // Atomically evict any prior GrassBag phone-tool registration on this exact registry
+    // (including our own earlier fallback registration or an overlapping Cordis hot-reload)
+    // BEFORE registering fresh handlers so `layer.tools.insert` never throws "already registered"
+    // and an old instance's late `dispose()` can never leave `tools` empty (`UNKNOWN_TOOL`)!
+    const prior = activeOwners.get(regKey);
+    if (prior) {
+      activeOwners.delete(regKey);
+      for (const fn of prior.disposers) {
+        try { fn(); } catch (err) { ignoreCleanupError(err); }
+      }
+      if (typeof prior.onEvicted === 'function') {
+        try { prior.onEvicted(); } catch (err) { ignoreCleanupError(err); }
+      }
+    }
+
+    const localDisposers = [];
+    let localCount = 0;
     for (const def of PHONE_TOOL_DEFS) {
       try {
         const off = tools.register({
@@ -734,39 +918,100 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
             return result;
           },
         });
-        if (typeof off === 'function') disposers.push(off);
-        registered++;
+        if (typeof off === 'function') localDisposers.push(off);
+        localCount++;
       } catch (err) {
         logger?.warn?.(`[gbridge] phone tool ${def.name} skipped:`, err?.message || err);
       }
     }
+
+    const myEntry = {
+      ownerId: mountOwnerId,
+      disposers: localDisposers,
+      count: localCount,
+      onEvicted: () => {
+        if (ownedToolSets.get(regKey) === myEntry) {
+          ownedToolSets.delete(regKey);
+          recomputeRegisteredCount();
+        }
+      },
+    };
+    activeOwners.set(regKey, myEntry);
+    ownedToolSets.set(regKey, myEntry);
+    recomputeRegisteredCount();
+
+    return () => {
+      if (ownedToolSets.get(regKey) === myEntry) {
+        releaseRegistryIfOwned(regKey, mountOwnerId);
+      }
+    };
   };
 
-  const immediateTools = ctx.get?.('tools');
-  if (immediateTools && typeof immediateTools.register === 'function') {
-    registerAllOn(immediateTools);
-  } else if (typeof ctx.inject === 'function') {
+  // ALWAYS subscribe reactively via `ctx.inject(['tools'], ...)` whenever available so Cordis
+  // service reloads (e.g. `cordis.patch.yml` profile recomposition or preset sync) automatically
+  // re-mount all `phone_*` tools onto the new `ToolRuntime` instance with zero `UNKNOWN_TOOL` window!
+  if (typeof ctx.inject === 'function') {
     const offInject = ctx.inject(['tools'], (toolCtx) => {
       if (phoneStateDisposed) return;
-      const targetTools = toolCtx.tools ?? toolCtx.get?.('tools');
+      const targetTools = toolCtx?.tools ?? toolCtx?.get?.('tools');
+      if (!targetTools || typeof targetTools.register !== 'function') return;
       if (typeof toolCtx.effect === 'function') {
         toolCtx.effect(() => {
           if (phoneStateDisposed) return () => {};
-          const before = disposers.length;
-          registerAllOn(targetTools);
-          const added = disposers.splice(before);
-          return () => {
-            for (const fn of added) {
-              try { fn(); } catch (err) { ignoreCleanupError(err); }
-            }
-            registered = Math.max(0, registered - added.length);
-          };
+          return attachToolsTo(targetTools);
         }, 'gbridge: phone tools');
       } else {
-        registerAllOn(targetTools);
+        const detach = attachToolsTo(targetTools);
+        disposers.push(detach);
       }
     });
     if (typeof offInject === 'function') disposers.push(offInject);
+
+    // Also inject concise Codex-style phone-control workflow guidance into `systemPrompt` when available.
+    try {
+      const offPrompt = ctx.inject(['systemPrompt'], (spCtx) => {
+        if (phoneStateDisposed) return;
+        const sp = spCtx?.systemPrompt ?? spCtx?.get?.('systemPrompt');
+        if (!sp || typeof sp.section !== 'function') return;
+        const registerSection = () => {
+          try {
+            const order = typeof sp.getSectionOrder === 'function'
+              ? (sp.getSectionOrder('TOOLS') ?? 65) + 1
+              : 66;
+            const offSec = sp.section({
+              name: 'grassbag:phone-control',
+              order,
+              text: () => (registered > 0 ? PHONE_CONTROL_SYSTEM_GUIDANCE : ''),
+            });
+            return typeof offSec === 'function' ? offSec : () => {};
+          } catch (err) {
+            logSuppressed(logger, 'phone-tools', err, { level: 'debug', detail: 'systemPrompt.section registration skipped' });
+            return () => {};
+          }
+        };
+        if (typeof spCtx.effect === 'function') {
+          spCtx.effect(registerSection, 'gbridge: phone control system guidance');
+        } else {
+          const offSec = registerSection();
+          if (typeof offSec === 'function') disposers.push(offSec);
+        }
+      });
+      if (typeof offPrompt === 'function') disposers.push(offPrompt);
+    } catch (err) {
+      logSuppressed(logger, 'phone-tools', err, { level: 'debug', detail: 'ctx.inject(systemPrompt) skipped' });
+    }
+  }
+
+  // Synchronous safety net: if `ctx.inject` is absent or deferred/no-op (e.g. unit-test mocks or
+  // async inject scheduling while `tools` is already live), attach immediately to `ctx.get('tools')`
+  // so there is ZERO gap between mount and first tool dispatch. If `ctx.inject(['tools'])` later
+  // fires for the same underlying registry, `attachToolsTo` atomically hands off ownership.
+  if (registered === 0) {
+    const immediateTools = ctx.get?.('tools');
+    if (immediateTools && typeof immediateTools.register === 'function') {
+      const detach = attachToolsTo(immediateTools);
+      disposers.push(detach);
+    }
   }
 
   return {
@@ -814,9 +1059,13 @@ export function mountPhoneTools(ctx, { socketPath, token, logger, onContractViol
         pendingMap.set(socketPath, timer);
       }
       phoneActiveSessions.clear();
+      for (const regKey of [...ownedToolSets.keys()]) {
+        releaseRegistryIfOwned(regKey, mountOwnerId);
+      }
       for (const fn of disposers) {
         try { fn(); } catch (err) { ignoreCleanupError(err); }
       }
+      disposers.length = 0;
     },
   };
 }

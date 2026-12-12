@@ -108,6 +108,29 @@ function extractToolTarget(tool, args, parsedOut) {
   const a = args && typeof args === 'object' ? args : {};
   if (n.startsWith('phone_')) {
     switch (n) {
+      case 'phone_batch': {
+        const actions = Array.isArray(a.actions) ? a.actions : [];
+        return actions.length > 0 ? `连续执行 ${actions.length} 步` : '批量操控';
+      }
+      case 'phone_scroll': {
+        const dirMap = { up: '向上滚动', down: '向下滚动', left: '向左滚动', right: '向右滚动' };
+        const dirLabel = typeof a.direction === 'string' && dirMap[a.direction.toLowerCase()]
+          ? dirMap[a.direction.toLowerCase()]
+          : '滚动屏幕';
+        return typeof a.pages === 'number' && a.pages !== 1 ? `${dirLabel} (${a.pages}页)` : dirLabel;
+      }
+      case 'phone_virtual_display': {
+        const actMap = {
+          status: '查看虚拟屏状态',
+          start: '启动后台虚拟屏',
+          stop: '关闭虚拟屏',
+          show_monitor: '显示虚拟屏监看窗',
+          hide_monitor: '收起虚拟屏监看窗',
+          bring_to_main: '切回主屏显示',
+        };
+        const act = String(a.action ?? '').toLowerCase();
+        return actMap[act] || '管理虚拟屏';
+      }
       case 'phone_open': {
         const app = a.appName ?? a.app ?? parsedOut?.opened ?? parsedOut?.label ?? a.package ?? a.packageName ?? a.url ?? parsedOut?.package;
         return typeof app === 'string' ? previewLine(app, 60) : '';
@@ -200,6 +223,22 @@ function summarizeHumanToolOutput(tool, outStr, parsedOut) {
   }
   const n = tool.toLowerCase();
   if (n.startsWith('phone_')) {
+    if (n === 'phone_batch') {
+      const done = typeof parsedOut.completedSteps === 'number' ? parsedOut.completedSteps : null;
+      const total = typeof parsedOut.totalSteps === 'number' ? parsedOut.totalSteps : null;
+      const app = parsedOut.appLabel ?? parsedOut.package ?? '';
+      if (done !== null && total !== null) {
+        return app ? `${previewLine(String(app), 28)} · 完成 ${done}/${total} 步` : `完成 ${done}/${total} 步`;
+      }
+      return parsedOut.ok ? '批量操控完成' : '';
+    }
+    if (n === 'phone_virtual_display') {
+      if (parsedOut.active === true) {
+        return parsedOut.displayId ? `虚拟屏运行中 (#${parsedOut.displayId})` : '虚拟屏运行中';
+      }
+      if (parsedOut.active === false) return '虚拟屏已关闭';
+      return parsedOut.ok ? '已完成' : '';
+    }
     if (n === 'phone_open') {
       const opened = parsedOut.opened ?? parsedOut.label ?? parsedOut.appName;
       return opened ? `已打开 ${previewLine(String(opened), 40)}` : (parsedOut.ok ? '已打开应用' : '');

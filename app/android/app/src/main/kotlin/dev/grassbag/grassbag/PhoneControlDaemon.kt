@@ -8,6 +8,7 @@ import android.net.LocalSocketAddress
 import android.net.Uri
 import android.os.Process
 import android.provider.AlarmClock
+import android.view.Display
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -58,6 +59,103 @@ class PhoneControlDaemon(
     private var lastReportedActiveTurns: Int = 0
     @Volatile
     private var lastToolDoneAtMs: Long = 0L
+    @Volatile
+    private var usedMainDisplayInTurn: Boolean = false
+    @Volatile
+    private var usedVirtualDisplayInTurn: Boolean = false
+
+    private fun resolveTargetDisplayId(args: JSONObject, ensureVirtualIfAuto: Boolean = false): Int {
+        val requested = args.optCleanString("display", "auto").trim().lowercase()
+        return when (requested) {
+            "main", "primary", "0" -> Display.DEFAULT_DISPLAY
+            "virtual", "v", "background" -> {
+                val res = VirtualDisplayController.ensureStarted(context, showMonitor = true)
+                if (res.ok) res.displayId else Display.DEFAULT_DISPLAY
+            }
+            else -> {
+                val existing = VirtualDisplayController.activeDisplayId()
+                if (existing > Display.DEFAULT_DISPLAY) {
+                    existing
+                } else if (SafetyGate.isVirtualDisplayEnabled() && ensureVirtualIfAuto) {
+                    val res = VirtualDisplayController.ensureStarted(context, showMonitor = true)
+                    if (res.ok) res.displayId else Display.DEFAULT_DISPLAY
+                } else {
+                    Display.DEFAULT_DISPLAY
+                }
+            }
+        }
+    }
+
+    private fun noteDisplayUsed(displayId: Int, actionLabel: String, appLabel: String?, incrementStep: Boolean = true) {
+        if (displayId != Display.DEFAULT_DISPLAY) {
+            usedVirtualDisplayInTurn = true
+            VirtualDisplayMonitorOverlay.getInstance(context).updateStatus(
+                actionLabel = actionLabel,
+                appLabel = appLabel,
+                incrementStep = incrementStep
+            )
+        } else {
+            usedMainDisplayInTurn = true
+        }
+    }
+
+    private fun attachPostActionObservation(
+        target: JSONObject,
+        svc: GrassBagAccessibilityService,
+        displayId: Int,
+        expectedPackage: String? = null,
+        minWaitMs: Long = 90L,
+        quietMs: Long = 120L,
+        maxWaitMs: Long = 580L,
+        disableDiff: Boolean = false,
+        includeScreenshot: Boolean = false,
+        autoScreenshotOnBlindSpot: Boolean = true
+    ): JSONObject {
+        if (!target.optBoolean("ok", false)) return target
+        val settledMs = svc.awaitUiSettled(
+            displayId = displayId,
+            expectedPackage = expectedPackage,
+            minWaitMs = minWaitMs,
+            quietMs = quietMs,
+            maxWaitMs = maxWaitMs
+        )
+        target.put("settledMs", settledMs)
+        target.put("display", if (displayId == Display.DEFAULT_DISPLAY) "main" else "virtual")
+        target.put("displayId", displayId)
+
+        val treeRes = svc.captureScreenTree(
+            maxNodes = 110,
+            displayId = displayId,
+            disableDiff = disableDiff,
+            format = "compact"
+        )
+        if (treeRes.optBoolean("ok", false)) {
+            if (treeRes.has("package")) target.put("package", treeRes.optString("package"))
+            if (treeRes.has("appLabel")) target.put("appLabel", treeRes.optString("appLabel"))
+            if (treeRes.has("nodeCount")) target.put("nodeCount", treeRes.optInt("nodeCount"))
+            if (treeRes.has("diff")) target.put("diff", treeRes.optBoolean("diff"))
+            if (treeRes.optBoolean("unchanged", false)) target.put("unchanged", true)
+            if (treeRes.has("screen")) target.put("screen", treeRes.optJSONObject("screen"))
+            if (treeRes.has("tree")) target.put("tree", treeRes.optString("tree"))
+            if (treeRes.optBoolean("canvasBlindSpot", false)) {
+                target.put("canvasBlindSpot", true)
+            }
+            val wantShot = includeScreenshot || (autoScreenshotOnBlindSpot && treeRes.optBoolean("canvasBlindSpot", false))
+            if (wantShot) {
+                val shot = svc.captureScreenshotBase64(maxWidth = 720, quality = 66, displayId = displayId)
+                if (shot.optBoolean("ok", false) && shot.has("base64")) {
+                    target.put("base64", shot.optString("base64"))
+                    target.put("mimeType", shot.optString("mimeType", "image/jpeg"))
+                    target.put("width", shot.optInt("width"))
+                    target.put("height", shot.optInt("height"))
+                }
+            }
+        } else if (treeRes.optBoolean("blocked", false)) {
+            target.put("screenBlocked", true)
+            target.put("screenBlockReason", treeRes.optString("reason", "blocked_sensitive_package"))
+        }
+        return target
+    }
 
     private fun requireAccessibilityOrAutoHeal(toolName: String): GrassBagAccessibilityService? {
         GrassBagAccessibilityService.current()?.let { return it }
@@ -82,12 +180,23 @@ class PhoneControlDaemon(
         val lastApp = overlay.currentAppLabel()
         SafetyGate.endAllTurns()
         val isStopped = SafetyGate.isNonSuccessTurnEndReason(reason)
-        val shouldAutoReturn = !isStopped && SafetyGate.isAutoReturnEnabled()
-        overlay.showCompletionAndReturn(
-            summary = "",
-            reason = reason,
-            autoReturn = shouldAutoReturn
-        )
+        val virtualOnlyTurn = usedVirtualDisplayInTurn && !usedMainDisplayInTurn
+        usedMainDisplayInTurn = false
+        usedVirtualDisplayInTurn = false
+        val shouldAutoReturn = !isStopped && !virtualOnlyTurn && SafetyGate.isAutoReturnEnabled()
+        if (virtualOnlyTurn) {
+            VirtualDisplayMonitorOverlay.peekInstance()?.updateStatus(
+                actionLabel = if (isStopped) "已停止" else "后台任务已完成",
+                completed = !isStopped
+            )
+            overlay.hideHud()
+        } else {
+            overlay.showCompletionAndReturn(
+                summary = "",
+                reason = reason,
+                autoReturn = shouldAutoReturn
+            )
+        }
         if (GrassBagEngineService.isServiceActive()) {
             GrassBagEngineService.startOrUpdate(
                 ctx = context,
@@ -254,15 +363,26 @@ class PhoneControlDaemon(
                         val overlay = PhoneOverlayController.getInstance(context)
                         val shouldFinalize = endedPhoneTurn || overlay.isHudSessionActive()
                         val isStopped = SafetyGate.isNonSuccessTurnEndReason(reason)
-                        val shouldAutoReturn = shouldFinalize && !isStopped && SafetyGate.isAutoReturnEnabled()
+                        val virtualOnlyTurn = usedVirtualDisplayInTurn && !usedMainDisplayInTurn
+                        usedMainDisplayInTurn = false
+                        usedVirtualDisplayInTurn = false
+                        val shouldAutoReturn = shouldFinalize && !isStopped && !virtualOnlyTurn && SafetyGate.isAutoReturnEnabled()
                         val stepsCount = overlay.currentStepCount()
-                        val lastApp = overlay.currentAppLabel()
-                        if (shouldFinalize && !SafetyGate.hasActiveTurn()) {
-                            overlay.showCompletionAndReturn(
-                                summary = summary,
-                                reason = reason,
-                                autoReturn = shouldAutoReturn
-                            )
+                        val lastApp = if (virtualOnlyTurn) VirtualDisplayController.currentAppLabel().ifBlank { overlay.currentAppLabel() } else overlay.currentAppLabel()
+                        if ((shouldFinalize || virtualOnlyTurn) && !SafetyGate.hasActiveTurn()) {
+                            if (virtualOnlyTurn) {
+                                VirtualDisplayMonitorOverlay.peekInstance()?.updateStatus(
+                                    actionLabel = summary.ifBlank { if (isStopped) "任务已停止" else "后台操控已完成" },
+                                    completed = !isStopped
+                                )
+                                overlay.hideHud()
+                            } else {
+                                overlay.showCompletionAndReturn(
+                                    summary = summary,
+                                    reason = reason,
+                                    autoReturn = shouldAutoReturn
+                                )
+                            }
                             if (GrassBagEngineService.isServiceActive()) {
                                 GrassBagEngineService.startOrUpdate(
                                     ctx = context,
@@ -435,7 +555,8 @@ class PhoneControlDaemon(
         targetLabel: String? = null,
         isSensitiveTarget: Boolean = false,
         userApproved: Boolean = false,
-        outShowedPrompt: AtomicBoolean? = null
+        outShowedPrompt: AtomicBoolean? = null,
+        displayId: Int = Display.DEFAULT_DISPLAY
     ): JSONObject? {
         val verdict = SafetyGate.evaluateAction(
             tool = tool,
@@ -448,6 +569,7 @@ class PhoneControlDaemon(
             userApproved = userApproved
         )
         val overlay = PhoneOverlayController.getInstance(context)
+        val isVirtual = displayId != Display.DEFAULT_DISPLAY
         when (verdict) {
             is SafetyGate.ActionVerdict.Deny -> {
                 return JSONObject()
@@ -459,11 +581,16 @@ class PhoneControlDaemon(
             is SafetyGate.ActionVerdict.Allow -> {
                 SafetyGate.beginTurn(turnId, sessionId)
                 val resolvedApp = targetAppLabel ?: targetPackage
-                overlay.showOrUpdateHud(
-                    actionLabel = hudActionLabel,
-                    appLabel = resolvedApp,
-                    toolName = tool
-                )
+                if (isVirtual) {
+                    noteDisplayUsed(displayId, hudActionLabel, resolvedApp, incrementStep = true)
+                } else {
+                    usedMainDisplayInTurn = true
+                    overlay.showOrUpdateHud(
+                        actionLabel = hudActionLabel,
+                        appLabel = resolvedApp,
+                        toolName = tool
+                    )
+                }
                 emitStepTelemetry(tool, hudActionLabel, resolvedApp, overlay, sessionId)
                 return null
             }
@@ -472,7 +599,7 @@ class PhoneControlDaemon(
                 SafetyGate.beginTurn(turnId, sessionId)
                 val resolvedApp = targetAppLabel ?: targetPackage
                 val decision = overlay.confirm(
-                    title = "GrassBag 请求操控手机",
+                    title = if (isVirtual) "GrassBag 请求操控虚拟屏" else "GrassBag 请求操控手机",
                     actionSummary = actionSummary,
                     appLabel = resolvedApp,
                     riskBadge = verdict.riskBadge,
@@ -482,21 +609,31 @@ class PhoneControlDaemon(
                 return when (decision) {
                     PhoneOverlayController.ConfirmDecision.ALLOW_ONCE -> {
                         SafetyGate.recordAudit(tool, targetPackage ?: "screen", true, "allowed:native_overlay_once")
-                        overlay.showOrUpdateHud(
-                            actionLabel = hudActionLabel,
-                            appLabel = resolvedApp,
-                            toolName = tool
-                        )
+                        if (isVirtual) {
+                            noteDisplayUsed(displayId, hudActionLabel, resolvedApp, incrementStep = true)
+                        } else {
+                            usedMainDisplayInTurn = true
+                            overlay.showOrUpdateHud(
+                                actionLabel = hudActionLabel,
+                                appLabel = resolvedApp,
+                                toolName = tool
+                            )
+                        }
                         emitStepTelemetry(tool, hudActionLabel, resolvedApp, overlay, sessionId)
                         null
                     }
                     PhoneOverlayController.ConfirmDecision.ALLOW_TURN -> {
                         SafetyGate.grantTurnAllow(sessionId, turnId)
-                        overlay.showOrUpdateHud(
-                            actionLabel = hudActionLabel,
-                            appLabel = resolvedApp,
-                            toolName = tool
-                        )
+                        if (isVirtual) {
+                            noteDisplayUsed(displayId, hudActionLabel, resolvedApp, incrementStep = true)
+                        } else {
+                            usedMainDisplayInTurn = true
+                            overlay.showOrUpdateHud(
+                                actionLabel = hudActionLabel,
+                                appLabel = resolvedApp,
+                                toolName = tool
+                            )
+                        }
                         emitStepTelemetry(tool, hudActionLabel, resolvedApp, overlay, sessionId)
                         null
                     }
@@ -645,6 +782,218 @@ class PhoneControlDaemon(
     ): JSONObject {
         val overlay = PhoneOverlayController.getInstance(context)
         return when (tool) {
+            "phone_virtual_display" -> {
+                val act = args.optCleanString("action", "status").trim().lowercase()
+                SafetyGate.beginTurn(turnId, sessionId)
+                when (act) {
+                    "status" -> JSONObject().put("ok", true).put("virtualDisplay", VirtualDisplayController.statusJson())
+                    "start" -> {
+                        val res = VirtualDisplayController.ensureStarted(context, showMonitor = true)
+                        JSONObject()
+                            .put("ok", res.ok)
+                            .put("active", res.ok)
+                            .put("displayId", res.displayId)
+                            .put("width", res.width)
+                            .put("height", res.height)
+                            .put("densityDpi", res.densityDpi)
+                            .put("tier", res.tier)
+                            .apply { if (res.error != null) put("error", res.error) }
+                    }
+                    "stop" -> {
+                        VirtualDisplayController.stop(hideMonitor = true)
+                        JSONObject().put("ok", true).put("active", false)
+                    }
+                    "show_monitor" -> {
+                        val started = VirtualDisplayController.ensureStarted(context, showMonitor = true)
+                        VirtualDisplayMonitorOverlay.getInstance(context).show(
+                            width = started.width.takeIf { it > 0 } ?: 720,
+                            height = started.height.takeIf { it > 0 } ?: 1560,
+                            expandFromDock = true
+                        )
+                        JSONObject().put("ok", started.ok).put("active", started.ok).put("displayId", started.displayId)
+                    }
+                    "hide_monitor" -> {
+                        VirtualDisplayMonitorOverlay.peekInstance()?.dock(toRight = true)
+                        JSONObject().put("ok", true).put("docked", true)
+                    }
+                    "bring_to_main" -> {
+                        val moved = VirtualDisplayController.bringCurrentAppToMainDisplay(context)
+                        JSONObject().put("ok", moved).put("movedToMain", moved)
+                    }
+                    else -> JSONObject().put("ok", false).put("reason", "unsupported_virtual_display_action:$act")
+                }
+            }
+            "phone_batch" -> {
+                val rawActions = args.optJSONArray("actions")
+                if (rawActions == null || rawActions.length() == 0) {
+                    return JSONObject().put("ok", false).put("reason", "non_empty_actions_array_required")
+                }
+                val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
+                val total = rawActions.length().coerceAtMost(12)
+                val stopOnError = args.optBoolean("stopOnError", true)
+                val observeMode = args.optCleanString("observe", "diff").trim().lowercase()
+                val batchDisplayArg = args.optCleanString("display", "auto").trim().lowercase()
+                val hasOpenStep = (0 until total).any { idx ->
+                    val stepType = rawActions.optJSONObject(idx)?.optCleanString("type", "")?.trim()?.lowercase()
+                    stepType == "open" || stepType == "phone_open"
+                }
+                val resolvedDisplayId = resolveTargetDisplayId(
+                    JSONObject().put("display", batchDisplayArg),
+                    ensureVirtualIfAuto = hasOpenStep || SafetyGate.isVirtualDisplayEnabled()
+                )
+                val stepResults = JSONArray()
+                var completed = 0
+                var failedAt = -1
+                var lastErrReason: String? = null
+                var blocked = false
+                var expectedPkgForFinalSettle: String? = null
+
+                for (i in 0 until total) {
+                    if (SafetyGate.isEmergencyStoppedForCall(turnId)) {
+                        blocked = true
+                        failedAt = i
+                        lastErrReason = "emergency_stop_active"
+                        break
+                    }
+                    val stepObj = rawActions.optJSONObject(i) ?: continue
+                    val rawType = stepObj.optCleanString("type", "").ifBlank { stepObj.optCleanString("action_type", "") }.trim().lowercase()
+                    val mappedTool = when (rawType) {
+                        "open", "phone_open" -> "phone_open"
+                        "tap", "click", "phone_tap" -> "phone_tap"
+                        "long_press", "longpress", "phone_long_press" -> "phone_long_press"
+                        "type", "input", "set_text", "phone_type" -> "phone_type"
+                        "swipe", "drag", "phone_swipe" -> "phone_swipe"
+                        "scroll", "phone_scroll" -> "phone_scroll"
+                        "key", "press_key", "phone_key" -> "phone_key"
+                        "back" -> "phone_key"
+                        "home" -> "phone_key"
+                        "wait", "sleep", "phone_wait" -> "phone_wait"
+                        else -> ""
+                    }
+                    if (mappedTool.isEmpty()) {
+                        stepResults.put(JSONObject().put("index", i).put("type", rawType).put("ok", false).put("reason", "unsupported_batch_action:$rawType"))
+                        failedAt = i
+                        lastErrReason = "unsupported_batch_action:$rawType"
+                        if (stopOnError) break else continue
+                    }
+                    val stepArgs = JSONObject(stepObj.toString()).apply {
+                        put("observe", false)
+                        if (!has("display") && batchDisplayArg != "auto") put("display", batchDisplayArg)
+                        if (resolvedDisplayId != Display.DEFAULT_DISPLAY) put("_resolvedDisplayId", resolvedDisplayId)
+                        if (rawType == "back") put("action", "back")
+                        if (rawType == "home") put("action", "home")
+                    }
+                    val res = dispatchTool(
+                        tool = mappedTool,
+                        args = stepArgs,
+                        sessionId = sessionId,
+                        turnId = turnId,
+                        permissionPreset = permissionPreset,
+                        userApproved = userApproved
+                    )
+                    val stepSummary = JSONObject()
+                        .put("index", i)
+                        .put("type", rawType)
+                        .put("ok", res.optBoolean("ok", false))
+                    if (res.has("label")) stepSummary.put("label", res.optString("label"))
+                    if (res.has("opened")) stepSummary.put("opened", res.optString("opened"))
+                    if (res.has("resolvedPackage")) {
+                        expectedPkgForFinalSettle = res.optString("resolvedPackage").ifBlank { null }
+                    }
+                    if (res.has("reason")) stepSummary.put("reason", res.optString("reason"))
+                    stepResults.put(stepSummary)
+
+                    if (!res.optBoolean("ok", false)) {
+                        failedAt = i
+                        lastErrReason = res.optString("reason", "step_failed")
+                        blocked = res.optBoolean("blocked", false)
+                        if (stopOnError) break
+                    } else {
+                        completed++
+                        // Brief adaptive settle between chained actions so next step sees live UI
+                        if (i + 1 < total) {
+                            when (mappedTool) {
+                                "phone_open" -> svc.awaitUiSettled(
+                                    displayId = resolvedDisplayId,
+                                    expectedPackage = expectedPkgForFinalSettle,
+                                    minWaitMs = 200L,
+                                    quietMs = 140L,
+                                    maxWaitMs = 1_400L
+                                )
+                                "phone_wait" -> Unit
+                                else -> svc.awaitUiSettled(
+                                    displayId = resolvedDisplayId,
+                                    minWaitMs = 65L,
+                                    quietMs = 95L,
+                                    maxWaitMs = 360L
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val out = JSONObject()
+                    .put("ok", failedAt == -1)
+                    .put("completedSteps", completed)
+                    .put("totalSteps", total)
+                    .put("steps", stepResults)
+                    .put("display", if (resolvedDisplayId == Display.DEFAULT_DISPLAY) "main" else "virtual")
+                    .put("displayId", resolvedDisplayId)
+                if (failedAt >= 0) {
+                    out.put("failedAt", failedAt)
+                    if (!lastErrReason.isNullOrBlank()) out.put("reason", lastErrReason)
+                    if (blocked) out.put("blocked", true)
+                }
+
+                if (observeMode != "none" && !blocked) {
+                    svc.awaitUiSettled(
+                        displayId = resolvedDisplayId,
+                        expectedPackage = expectedPkgForFinalSettle,
+                        minWaitMs = if (expectedPkgForFinalSettle != null) 180L else 95L,
+                        quietMs = 120L,
+                        maxWaitMs = if (expectedPkgForFinalSettle != null) 1_400L else 560L
+                    )
+                    if (observeMode == "screenshot") {
+                        val shot = svc.captureScreenshotBase64(maxWidth = 720, quality = 68, displayId = resolvedDisplayId)
+                        if (shot.optBoolean("ok", false) && shot.has("base64")) {
+                            out.put("base64", shot.optString("base64"))
+                            out.put("mimeType", shot.optString("mimeType", "image/jpeg"))
+                            out.put("width", shot.optInt("width"))
+                            out.put("height", shot.optInt("height"))
+                            out.put("package", shot.optString("package"))
+                            out.put("appLabel", shot.optString("appLabel"))
+                        }
+                    } else {
+                        val disableDiff = observeMode == "full" || observeMode == "both"
+                        val includeShot = observeMode == "both"
+                        val treeRes = svc.captureScreenTree(
+                            maxNodes = 115,
+                            displayId = resolvedDisplayId,
+                            disableDiff = disableDiff,
+                            format = "compact"
+                        )
+                        if (treeRes.optBoolean("ok", false)) {
+                            out.put("package", treeRes.optString("package"))
+                            out.put("appLabel", treeRes.optString("appLabel"))
+                            out.put("nodeCount", treeRes.optInt("nodeCount"))
+                            out.put("diff", treeRes.optBoolean("diff"))
+                            if (treeRes.optBoolean("unchanged", false)) out.put("unchanged", true)
+                            out.put("screen", treeRes.optJSONObject("screen"))
+                            out.put("tree", treeRes.optString("tree"))
+                            if (includeShot || treeRes.optBoolean("canvasBlindSpot", false)) {
+                                val shot = svc.captureScreenshotBase64(maxWidth = 720, quality = 66, displayId = resolvedDisplayId)
+                                if (shot.optBoolean("ok", false) && shot.has("base64")) {
+                                    out.put("base64", shot.optString("base64"))
+                                    out.put("mimeType", shot.optString("mimeType", "image/jpeg"))
+                                    out.put("width", shot.optInt("width"))
+                                    out.put("height", shot.optInt("height"))
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
             "phone_apps" -> {
                 val query = args.optCleanString("query", "")
                 val refresh = args.optBoolean("refresh", false)
@@ -664,16 +1013,31 @@ class PhoneControlDaemon(
             }
             "phone_wait" -> {
                 val ms = args.optLong("ms", 1000L).coerceIn(100L, 10_000L)
+                val displayId = args.optInt("_resolvedDisplayId", -1).takeIf { it >= 0 }
+                    ?: resolveTargetDisplayId(args, ensureVirtualIfAuto = false)
+                val wantObserve = args.optBoolean("observe", true)
                 SafetyGate.beginTurn(turnId, sessionId)
-                overlay.showOrUpdateHud(actionLabel = "等待界面稳定…", incrementStep = false, toolName = tool)
+                if (displayId != Display.DEFAULT_DISPLAY) {
+                    noteDisplayUsed(displayId, "等待界面稳定…", null, incrementStep = false)
+                } else {
+                    overlay.showOrUpdateHud(actionLabel = "等待界面稳定…", incrementStep = false, toolName = tool)
+                }
                 runCatching { Thread.sleep(ms) }
-                JSONObject().put("ok", true).put("waitedMs", ms)
+                val res = JSONObject().put("ok", true).put("waitedMs", ms)
+                if (wantObserve) {
+                    GrassBagAccessibilityService.current()?.let { svc ->
+                        attachPostActionObservation(res, svc, displayId, minWaitMs = 0L, quietMs = 0L, maxWaitMs = 50L)
+                    }
+                }
+                res
             }
             "phone_screen" -> {
                 val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
-                val pkg = svc.currentForegroundPackage()
+                val displayId = args.optInt("_resolvedDisplayId", -1).takeIf { it >= 0 }
+                    ?: resolveTargetDisplayId(args, ensureVirtualIfAuto = false)
+                val pkg = svc.currentForegroundPackage(displayId)
                 val appLabel = svc.resolveAppLabel(pkg)
-                if (pkg != "dev.grassbag.grassbag") {
+                if (displayId != Display.DEFAULT_DISPLAY || pkg != "dev.grassbag.grassbag") {
                     val denied = gateAndConfirm(
                         tool = tool,
                         targetPackage = pkg,
@@ -683,16 +1047,39 @@ class PhoneControlDaemon(
                         sessionId = sessionId,
                         turnId = turnId,
                         permissionPreset = permissionPreset,
-                        userApproved = userApproved
+                        userApproved = userApproved,
+                        displayId = displayId
                     )
                     if (denied != null) return denied
                 }
-                val maxNodes = args.optInt("maxNodes", 140).coerceIn(10, 300)
-                svc.captureScreenTree(maxNodes)
+                val maxNodes = args.optInt("maxNodes", 120).coerceIn(10, 260)
+                val disableDiff = args.optBoolean("full", false) || args.optBoolean("disableDiff", false)
+                val format = args.optCleanString("format", "compact").trim().lowercase()
+                val includeScreenshot = args.optBoolean("includeScreenshot", false)
+                val res = svc.captureScreenTree(
+                    maxNodes = maxNodes,
+                    displayId = displayId,
+                    disableDiff = disableDiff,
+                    format = format
+                )
+                val wantShot = res.optBoolean("ok", false) &&
+                    (includeScreenshot || res.optBoolean("canvasBlindSpot", false))
+                if (wantShot) {
+                    val shot = svc.captureScreenshotBase64(maxWidth = 720, quality = 66, displayId = displayId)
+                    if (shot.optBoolean("ok", false) && shot.has("base64")) {
+                        res.put("base64", shot.optString("base64"))
+                        res.put("mimeType", shot.optString("mimeType", "image/jpeg"))
+                        res.put("width", shot.optInt("width"))
+                        res.put("height", shot.optInt("height"))
+                    }
+                }
+                res
             }
             "phone_screenshot" -> {
                 val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
-                val pkg = svc.currentForegroundPackage()
+                val displayId = args.optInt("_resolvedDisplayId", -1).takeIf { it >= 0 }
+                    ?: resolveTargetDisplayId(args, ensureVirtualIfAuto = false)
+                val pkg = svc.currentForegroundPackage(displayId)
                 val appLabel = svc.resolveAppLabel(pkg)
                 val denied = gateAndConfirm(
                     tool = tool,
@@ -703,25 +1090,38 @@ class PhoneControlDaemon(
                     sessionId = sessionId,
                     turnId = turnId,
                     permissionPreset = permissionPreset,
-                    userApproved = userApproved
+                    userApproved = userApproved,
+                    displayId = displayId
                 )
                 if (denied != null) return denied
-                svc.captureScreenshotBase64(
+                val shot = svc.captureScreenshotBase64(
                     maxWidth = args.optInt("maxWidth", 720).coerceIn(320, 1080),
-                    quality = args.optInt("quality", 68).coerceIn(35, 90)
+                    quality = args.optInt("quality", 68).coerceIn(35, 90),
+                    displayId = displayId
                 )
+                if (shot.optBoolean("ok", false) && args.optBoolean("includeScreen", false)) {
+                    val tree = svc.captureScreenTree(maxNodes = 100, displayId = displayId, disableDiff = true, format = "compact")
+                    if (tree.optBoolean("ok", false) && tree.has("tree")) {
+                        shot.put("tree", tree.optString("tree"))
+                        shot.put("nodeCount", tree.optInt("nodeCount"))
+                    }
+                }
+                shot
             }
             "phone_tap", "phone_long_press" -> {
                 val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
-                val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true)
+                val nodeId = args.optCleanString("nodeId", "").trim()
+                val cachedNode = if (nodeId.isNotEmpty()) svc.getCachedNode(nodeId) else null
+                val displayId = args.optInt("_resolvedDisplayId", -1).takeIf { it >= 0 }
+                    ?: cachedNode?.displayId
+                    ?: resolveTargetDisplayId(args, ensureVirtualIfAuto = false)
+                val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
                 if (blockedMultiWin != null) {
                     SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
                     return JSONObject().put("ok", false).put("blocked", true).put("reason", "blocked_sensitive_package")
                         .put("blockedPackage", blockedMultiWin)
                 }
-                val pkg = svc.currentForegroundPackage()
-                val nodeId = args.optCleanString("nodeId", "").trim()
-                val cachedNode = if (nodeId.isNotEmpty()) svc.getCachedNode(nodeId) else null
+                val pkg = svc.currentForegroundPackage(displayId)
                 if (cachedNode != null && !pkg.isNullOrBlank() && cachedNode.packageName.isNotBlank() && cachedNode.packageName != pkg) {
                     return JSONObject().put("ok", false).put("reason", "stale_node_package_mismatch")
                         .put("hint", "前台应用已切换（${cachedNode.packageName} -> $pkg），请先重新调用 phone_screen 获取最新界面元素。")
@@ -732,9 +1132,18 @@ class PhoneControlDaemon(
                     return JSONObject().put("ok", false).put("reason", "valid nodeId or non-negative finite x, y coordinates are required")
                 }
                 val appLabel = svc.resolveAppLabel(pkg) ?: (pkg ?: "当前应用")
-                val (inspectedLabel, hitsSensitive) = svc.inspectPointTarget(x.toFloat(), y.toFloat())
-                // Prefer live inspected label for UI summary, and evaluate SafetyGate sensitive keywords
-                // against BOTH live inspected label and cached label so a newly appeared sensitive button is never bypassed.
+                // Fast-path: when tapping a fresh (< 4s) non-sensitive cached node on the same package & display,
+                // skip the expensive 1,200-node full tree re-walk (live re-inspection still runs for raw coords or after confirm prompts!).
+                val isFreshSafeNode = cachedNode != null &&
+                    !cachedNode.sensitive &&
+                    cachedNode.displayId == displayId &&
+                    (System.currentTimeMillis() - cachedNode.capturedAtMs) < 4_000L &&
+                    (pkg.isNullOrBlank() || cachedNode.packageName == pkg)
+                val (inspectedLabel, hitsSensitive) = if (isFreshSafeNode) {
+                    Pair(cachedNode!!.label, false)
+                } else {
+                    svc.inspectPointTarget(x.toFloat(), y.toFloat(), displayId)
+                }
                 val elemLabel = inspectedLabel?.takeIf { it.isNotBlank() } ?: cachedNode?.label
                 val gateLabel = listOfNotNull(inspectedLabel, cachedNode?.label).distinct().joinToString(" ").ifBlank { null }
                 val isLong = tool == "phone_long_press"
@@ -753,18 +1162,19 @@ class PhoneControlDaemon(
                     targetLabel = gateLabel,
                     isSensitiveTarget = hitsSensitive || (cachedNode?.sensitive == true),
                     userApproved = userApproved,
-                    outShowedPrompt = showedPrompt
+                    outShowedPrompt = showedPrompt,
+                    displayId = displayId
                 )
                 if (denied != null) return denied
                 if (SafetyGate.isEmergencyStopped()) {
                     return JSONObject().put("ok", false).put("blocked", true).put("reason", "foreground_changed_or_stopped")
                 }
                 if (showedPrompt.get()) {
-                    val postPkg = svc.currentForegroundPackage()
-                    val postBlockedWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true)
+                    val postPkg = svc.currentForegroundPackage(displayId)
+                    val postBlockedWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
                     val appSwappedDuringConfirm = postPkg.isNullOrBlank() || (!pkg.isNullOrBlank() && postPkg != pkg)
                     val preSensitive = hitsSensitive || (cachedNode?.sensitive == true)
-                    val (postLabel, postSensitive) = svc.inspectPointTarget(x.toFloat(), y.toFloat())
+                    val (postLabel, postSensitive) = svc.inspectPointTarget(x.toFloat(), y.toFloat(), displayId)
                     val prevSensWord = SafetyGate.sensitiveActionHit(gateLabel)
                     val postSensWord = SafetyGate.sensitiveActionHit(postLabel)
                     val newSensitiveAppeared = (postSensitive && !preSensitive) ||
@@ -778,11 +1188,18 @@ class PhoneControlDaemon(
                         return JSONObject().put("ok", false).put("blocked", true).put("reason", "foreground_changed_or_stopped")
                     }
                 }
-                val dur = if (isLong) args.optLong("durationMs", 650L).coerceIn(400L, 1800L) else 65L
-                val tapRes = svc.executeTapGesture(x.toFloat(), y.toFloat(), dur, elemLabel).apply {
-                    if (!elemLabel.isNullOrBlank()) put("label", elemLabel)
+                val dur = if (isLong) args.optLong("durationMs", 650L).coerceIn(400L, 1800L) else 35L
+                var tapRes = if (displayId != Display.DEFAULT_DISPLAY) {
+                    VirtualDisplayController.injectTap(x.toFloat(), y.toFloat(), dur, elemLabel).apply {
+                        if (!elemLabel.isNullOrBlank()) put("label", elemLabel)
+                    }
+                } else {
+                    svc.executeTapGesture(x.toFloat(), y.toFloat(), dur, elemLabel, displayId = displayId).apply {
+                        if (!elemLabel.isNullOrBlank()) put("label", elemLabel)
+                    }
                 }
                 if (!tapRes.optBoolean("ok", false) &&
+                    displayId == Display.DEFAULT_DISPLAY &&
                     !SafetyGate.isEmergencyStoppedForCall(turnId) &&
                     AdbPrivilegeController.activePrivilegeChannel() != "none"
                 ) {
@@ -791,7 +1208,7 @@ class PhoneControlDaemon(
                     val cmd = if (isLong) "input swipe $xi $yi $xi $yi $dur" else "input tap $xi $yi"
                     val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_000L)
                     if (shRes.ok) {
-                        return JSONObject()
+                        tapRes = JSONObject()
                             .put("ok", true)
                             .put("x", x)
                             .put("y", y)
@@ -799,11 +1216,89 @@ class PhoneControlDaemon(
                             .apply { if (!elemLabel.isNullOrBlank()) put("label", elemLabel) }
                     }
                 }
+                val wantObserve = args.optBoolean("observe", true)
+                if (wantObserve && tapRes.optBoolean("ok", false)) {
+                    attachPostActionObservation(
+                        target = tapRes,
+                        svc = svc,
+                        displayId = displayId,
+                        minWaitMs = if (isLong) 140L else 95L,
+                        quietMs = 120L,
+                        maxWaitMs = 560L,
+                        includeScreenshot = args.optBoolean("includeScreenshot", false)
+                    )
+                }
                 tapRes
+            }
+            "phone_scroll" -> {
+                val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
+                val nodeId = args.optCleanString("nodeId", "").trim().ifBlank { null }
+                val cachedNode = nodeId?.let { svc.getCachedNode(it) }
+                val displayId = args.optInt("_resolvedDisplayId", -1).takeIf { it >= 0 }
+                    ?: cachedNode?.displayId
+                    ?: resolveTargetDisplayId(args, ensureVirtualIfAuto = false)
+                val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
+                if (blockedMultiWin != null) {
+                    SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
+                    return JSONObject().put("ok", false).put("blocked", true).put("reason", "blocked_sensitive_package")
+                        .put("blockedPackage", blockedMultiWin)
+                }
+                val direction = args.optCleanString("direction", "down").trim().lowercase()
+                val pages = args.optDouble("pages", 0.75).coerceIn(0.25, 2.5)
+                val pkg = svc.currentForegroundPackage(displayId)
+                val appLabel = svc.resolveAppLabel(pkg) ?: (pkg ?: "当前应用")
+                val dirLabel = when (direction) {
+                    "up", "u" -> "向上滚动"
+                    "down", "d" -> "向下滚动"
+                    "left", "l" -> "向左滚动"
+                    "right", "r" -> "向右滚动"
+                    else -> "滚动屏幕"
+                }
+                val denied = gateAndConfirm(
+                    tool = tool,
+                    targetPackage = pkg,
+                    targetAppLabel = appLabel,
+                    actionSummary = "在「$appLabel」中$dirLabel",
+                    hudActionLabel = dirLabel,
+                    sessionId = sessionId,
+                    turnId = turnId,
+                    permissionPreset = permissionPreset,
+                    userApproved = userApproved,
+                    displayId = displayId
+                )
+                if (denied != null) return denied
+                val repeats = kotlin.math.ceil(pages).toInt().coerceIn(1, 3)
+                val perSwipePages = pages / repeats
+                var lastRes = JSONObject().put("ok", true)
+                for (step in 0 until repeats) {
+                    if (SafetyGate.isEmergencyStopped()) break
+                    val vec = svc.computeScrollVectors(direction, perSwipePages, nodeId, displayId)
+                    lastRes = if (displayId != Display.DEFAULT_DISPLAY) {
+                        VirtualDisplayController.injectSwipe(vec[0], vec[1], vec[2], vec[3], durationMs = 230L)
+                    } else {
+                        svc.executeSwipeGesture(vec[0], vec[1], vec[2], vec[3], durationMs = 230L, displayId = displayId)
+                    }
+                    if (!lastRes.optBoolean("ok", false)) break
+                    if (step + 1 < repeats) runCatching { Thread.sleep(110L) }
+                }
+                lastRes.put("direction", direction).put("pages", pages)
+                if (args.optBoolean("observe", true) && lastRes.optBoolean("ok", false)) {
+                    attachPostActionObservation(
+                        target = lastRes,
+                        svc = svc,
+                        displayId = displayId,
+                        minWaitMs = 150L,
+                        quietMs = 130L,
+                        maxWaitMs = 620L
+                    )
+                }
+                lastRes
             }
             "phone_swipe" -> {
                 val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
-                val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true)
+                val displayId = args.optInt("_resolvedDisplayId", -1).takeIf { it >= 0 }
+                    ?: resolveTargetDisplayId(args, ensureVirtualIfAuto = false)
+                val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
                 if (blockedMultiWin != null) {
                     SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
                     return JSONObject().put("ok", false).put("blocked", true).put("reason", "blocked_sensitive_package")
@@ -813,11 +1308,11 @@ class PhoneControlDaemon(
                 val y1 = args.optDouble("y1", -1.0)
                 val x2 = args.optDouble("x2", -1.0)
                 val y2 = args.optDouble("y2", -1.0)
-                val dur = args.optLong("durationMs", 300L)
+                val dur = args.optLong("durationMs", 240L)
                 if (!x1.isFinite() || !y1.isFinite() || !x2.isFinite() || !y2.isFinite() || x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) {
                     return JSONObject().put("ok", false).put("reason", "valid non-negative finite swipe coordinates are required")
                 }
-                val pkg = svc.currentForegroundPackage()
+                val pkg = svc.currentForegroundPackage(displayId)
                 val appLabel = svc.resolveAppLabel(pkg) ?: (pkg ?: "当前应用")
                 val showedPrompt = AtomicBoolean(false)
                 val denied = gateAndConfirm(
@@ -830,15 +1325,16 @@ class PhoneControlDaemon(
                     turnId = turnId,
                     permissionPreset = permissionPreset,
                     userApproved = userApproved,
-                    outShowedPrompt = showedPrompt
+                    outShowedPrompt = showedPrompt,
+                    displayId = displayId
                 )
                 if (denied != null) return denied
                 if (SafetyGate.isEmergencyStopped()) {
                     return JSONObject().put("ok", false).put("blocked", true).put("reason", "foreground_changed_or_stopped")
                 }
                 if (showedPrompt.get()) {
-                    val postPkg = svc.currentForegroundPackage()
-                    val postBlockedWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true)
+                    val postPkg = svc.currentForegroundPackage(displayId)
+                    val postBlockedWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
                     val appSwappedDuringConfirm = postPkg.isNullOrBlank() || (!pkg.isNullOrBlank() && postPkg != pkg)
                     if (SafetyGate.isPackageBlocked(postPkg) ||
                         SafetyGate.isSystemWriteBlocked(postPkg) ||
@@ -848,24 +1344,41 @@ class PhoneControlDaemon(
                         return JSONObject().put("ok", false).put("blocked", true).put("reason", "foreground_changed_or_stopped")
                     }
                 }
-                val swipeRes = svc.executeSwipeGesture(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur)
+                var swipeRes = if (displayId != Display.DEFAULT_DISPLAY) {
+                    VirtualDisplayController.injectSwipe(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur)
+                } else {
+                    svc.executeSwipeGesture(x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(), dur, displayId = displayId)
+                }
                 if (!swipeRes.optBoolean("ok", false) &&
+                    displayId == Display.DEFAULT_DISPLAY &&
                     !SafetyGate.isEmergencyStoppedForCall(turnId) &&
                     AdbPrivilegeController.activePrivilegeChannel() != "none"
                 ) {
                     val cmd = "input swipe ${x1.toInt()} ${y1.toInt()} ${x2.toInt()} ${y2.toInt()} ${dur.coerceIn(80L, 2000L)}"
                     val shRes = AdbPrivilegeController.execPrivilegedShellSync(cmd, timeoutMs = 4_500L)
                     if (shRes.ok) {
-                        return JSONObject()
+                        swipeRes = JSONObject()
                             .put("ok", true)
                             .put("x1", x1).put("y1", y1).put("x2", x2).put("y2", y2)
                             .put("via", shRes.channel)
                     }
                 }
+                if (args.optBoolean("observe", true) && swipeRes.optBoolean("ok", false)) {
+                    attachPostActionObservation(
+                        target = swipeRes,
+                        svc = svc,
+                        displayId = displayId,
+                        minWaitMs = 150L,
+                        quietMs = 130L,
+                        maxWaitMs = 620L
+                    )
+                }
                 swipeRes
             }
             "phone_key" -> {
                 val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
+                val displayId = args.optInt("_resolvedDisplayId", -1).takeIf { it >= 0 }
+                    ?: resolveTargetDisplayId(args, ensureVirtualIfAuto = false)
                 val action = args.optCleanString("action", "back").ifBlank { "back" }.lowercase()
                 val label = when (action) {
                     "back" -> "返回上一页"
@@ -874,7 +1387,7 @@ class PhoneControlDaemon(
                     "notifications" -> "展开通知栏"
                     else -> "按系统键 $action"
                 }
-                val pkg = svc.currentForegroundPackage()
+                val pkg = svc.currentForegroundPackage(displayId)
                 val targetForCheck = if (action == "home") "system_home" else pkg
                 val denied = gateAndConfirm(
                     tool = tool,
@@ -885,23 +1398,50 @@ class PhoneControlDaemon(
                     sessionId = sessionId,
                     turnId = turnId,
                     permissionPreset = permissionPreset,
-                    userApproved = userApproved
+                    userApproved = userApproved,
+                    displayId = displayId
                 )
                 if (denied != null) return denied
-                svc.executeSystemAction(action)
+                val res = svc.executeSystemAction(action, displayId = displayId)
+                if (args.optBoolean("observe", true) && res.optBoolean("ok", false)) {
+                    attachPostActionObservation(
+                        target = res,
+                        svc = svc,
+                        displayId = displayId,
+                        minWaitMs = 130L,
+                        quietMs = 120L,
+                        maxWaitMs = 580L
+                    )
+                }
+                res
             }
             "phone_type" -> {
                 val svc = requireAccessibilityOrAutoHeal(tool) ?: return accessibilityMissingError()
-                val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true)
+                val nodeId = args.optCleanString("nodeId", "").trim().ifBlank { null }
+                val cachedNode = nodeId?.let { svc.getCachedNode(it) }
+                val displayId = args.optInt("_resolvedDisplayId", -1).takeIf { it >= 0 }
+                    ?: cachedNode?.displayId
+                    ?: resolveTargetDisplayId(args, ensureVirtualIfAuto = false)
+                val blockedMultiWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
                 if (blockedMultiWin != null) {
                     SafetyGate.recordAudit(tool, blockedMultiWin, false, "blocked_sensitive_package")
                     return JSONObject().put("ok", false).put("blocked", true).put("reason", "blocked_sensitive_package")
                         .put("blockedPackage", blockedMultiWin)
                 }
                 val text = args.optCleanString("text", "")
-                val pkg = svc.currentForegroundPackage()
+                val pkg = svc.currentForegroundPackage(displayId)
                 val appLabel = svc.resolveAppLabel(pkg) ?: (pkg ?: "当前应用")
-                val (_, sensitive, fieldLabel) = svc.inspectFocusedInput()
+                val targetX = cachedNode?.cx?.toDouble() ?: args.optDouble("x", -1.0)
+                val targetY = cachedNode?.cy?.toDouble() ?: args.optDouble("y", -1.0)
+                val hasExplicitTarget = nodeId != null || (targetX.isFinite() && targetY.isFinite() && targetX >= 0.0 && targetY >= 0.0)
+                val (_, focusedSensitive, focusedLabel) = svc.inspectFocusedInput(displayId = displayId, nodeId = nodeId)
+                val (pointLabel, pointSensitive) = if (hasExplicitTarget && cachedNode == null) {
+                    svc.inspectPointTarget(targetX.toFloat(), targetY.toFloat(), displayId)
+                } else {
+                    Pair(cachedNode?.label, cachedNode?.sensitive == true)
+                }
+                val sensitive = focusedSensitive || pointSensitive
+                val fieldLabel = listOfNotNull(focusedLabel, pointLabel).distinct().joinToString(" ").ifBlank { null }
                 val preview = if (text.length > 48) text.take(48) + "…" else text
                 val submit = args.optBoolean("submit", false)
                 val showedPrompt = AtomicBoolean(false)
@@ -917,17 +1457,18 @@ class PhoneControlDaemon(
                     targetLabel = fieldLabel,
                     isSensitiveTarget = sensitive,
                     userApproved = userApproved,
-                    outShowedPrompt = showedPrompt
+                    outShowedPrompt = showedPrompt,
+                    displayId = displayId
                 )
                 if (denied != null) return denied
                 if (SafetyGate.isEmergencyStopped()) {
                     return JSONObject().put("ok", false).put("blocked", true).put("reason", "foreground_changed_or_stopped")
                 }
                 if (showedPrompt.get()) {
-                    val postPkg = svc.currentForegroundPackage()
-                    val postBlockedWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true)
+                    val postPkg = svc.currentForegroundPackage(displayId)
+                    val postBlockedWin = svc.findBlockedVisibleWindowPackage(ignoreSelf = true, displayId = displayId)
                     val appSwappedDuringConfirm = postPkg.isNullOrBlank() || (!pkg.isNullOrBlank() && postPkg != pkg)
-                    val (_, postSensitive, postFieldLabel) = svc.inspectFocusedInput()
+                    val (_, postSensitive, postFieldLabel) = svc.inspectFocusedInput(displayId = displayId, nodeId = nodeId)
                     val prevSensWord = SafetyGate.sensitiveActionHit(fieldLabel)
                     val postSensWord = SafetyGate.sensitiveActionHit(postFieldLabel)
                     val newSensitiveAppeared = (postSensitive && !sensitive) ||
@@ -941,13 +1482,47 @@ class PhoneControlDaemon(
                         return JSONObject().put("ok", false).put("blocked", true).put("reason", "foreground_changed_or_stopped")
                     }
                 }
-                overlay.showTypeFx(preview)
-                svc.executeType(text, submit = submit)
+                if (displayId != Display.DEFAULT_DISPLAY) {
+                    VirtualDisplayMonitorOverlay.peekInstance()?.showTypeFx(preview)
+                } else {
+                    overlay.showTypeFx(preview)
+                }
+                var typeRes = svc.executeType(text, submit = submit, nodeId = nodeId, displayId = displayId)
+                // Codex-style smart target focus: if direct setText didn't find a focused field and the caller
+                // provided nodeId or (x, y), tap to focus the field and immediately retry setText in ONE turn!
+                if (!typeRes.optBoolean("ok", false) &&
+                    typeRes.optString("reason") == "no_editable_field_focused" &&
+                    hasExplicitTarget &&
+                    targetX.isFinite() && targetY.isFinite() && targetX >= 0.0 && targetY >= 0.0
+                ) {
+                    if (displayId != Display.DEFAULT_DISPLAY) {
+                        VirtualDisplayController.injectTap(targetX.toFloat(), targetY.toFloat(), 35L, fieldLabel)
+                    } else {
+                        svc.executeTapGesture(targetX.toFloat(), targetY.toFloat(), 35L, fieldLabel, displayId = displayId)
+                    }
+                    svc.awaitUiSettled(displayId = displayId, minWaitMs = 90L, quietMs = 80L, maxWaitMs = 300L)
+                    typeRes = svc.executeType(text, submit = submit, nodeId = nodeId, displayId = displayId)
+                }
+                if (args.optBoolean("observe", true) && typeRes.optBoolean("ok", false)) {
+                    attachPostActionObservation(
+                        target = typeRes,
+                        svc = svc,
+                        displayId = displayId,
+                        minWaitMs = if (submit) 150L else 85L,
+                        quietMs = 120L,
+                        maxWaitMs = if (submit) 650L else 420L
+                    )
+                }
+                typeRes
             }
             "phone_open" -> {
                 val rawPkg = args.optCleanString("package", "").trim()
                 val rawAppName = args.optCleanString("appName", "").ifBlank { args.optCleanString("name", "") }.trim()
                 val url = args.optCleanString("url", "").trim()
+                val displayId = args.optInt("_resolvedDisplayId", -1).takeIf { it >= 0 }
+                    ?: resolveTargetDisplayId(args, ensureVirtualIfAuto = true)
+                val wantObserve = args.optBoolean("observe", true)
+                val wantShot = args.optBoolean("includeScreenshot", false)
                 if (url.isNotEmpty() && rawPkg.isEmpty() && rawAppName.isEmpty()) {
                     val parsed = runCatching { Uri.parse(url) }.getOrNull()
                     val scheme = parsed?.scheme?.lowercase()
@@ -987,17 +1562,46 @@ class PhoneControlDaemon(
                         sessionId = sessionId,
                         turnId = turnId,
                         permissionPreset = permissionPreset,
-                        userApproved = userApproved
+                        userApproved = userApproved,
+                        displayId = displayId
                     )
                     if (denied != null) return denied
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
-                    val err = runCatching { launchCtx.startActivity(intent) }.exceptionOrNull()
-                    return if (err != null) {
-                        JSONObject().put("ok", false).put("reason", "activity_launch_failed:${err.message}")
+                    val openRes = if (displayId != Display.DEFAULT_DISPLAY) {
+                        val vRes = VirtualDisplayController.launchAppOnVirtualDisplay(context, packageName = null, url = url)
+                        if (vRes.optBoolean("ok", false)) {
+                            vRes.put("resolvedPackage", resolvedPkg)
+                        } else {
+                            // Graceful fallback to Display 0 if ROM blocked virtual launch
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
+                            val err = runCatching { launchCtx.startActivity(intent) }.exceptionOrNull()
+                            if (err != null) JSONObject().put("ok", false).put("reason", "activity_launch_failed:${err.message}")
+                            else JSONObject().put("ok", true).put("opened", url).put("resolvedPackage", resolvedPkg).put("display", "main").put("virtualFallback", true)
+                        }
                     } else {
-                        JSONObject().put("ok", true).put("opened", url).put("resolvedPackage", resolvedPkg)
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
+                        val err = runCatching { launchCtx.startActivity(intent) }.exceptionOrNull()
+                        if (err != null) JSONObject().put("ok", false).put("reason", "activity_launch_failed:${err.message}")
+                        else JSONObject().put("ok", true).put("opened", url).put("resolvedPackage", resolvedPkg)
                     }
+                    val effectiveDisp = if (openRes.optBoolean("virtualFallback", false)) Display.DEFAULT_DISPLAY else displayId
+                    if (wantObserve && openRes.optBoolean("ok", false)) {
+                        GrassBagAccessibilityService.current()?.let { svc ->
+                            attachPostActionObservation(
+                                target = openRes,
+                                svc = svc,
+                                displayId = effectiveDisp,
+                                expectedPackage = resolvedPkg,
+                                minWaitMs = 240L,
+                                quietMs = 150L,
+                                maxWaitMs = 1_600L,
+                                disableDiff = true,
+                                includeScreenshot = wantShot
+                            )
+                        }
+                    }
+                    return openRes
                 }
                 val resolved = resolveAppByNameOrPackage(rawPkg, rawAppName)
                     ?: return JSONObject()
@@ -1014,26 +1618,70 @@ class PhoneControlDaemon(
                     sessionId = sessionId,
                     turnId = turnId,
                     permissionPreset = permissionPreset,
-                    userApproved = userApproved
+                    userApproved = userApproved,
+                    displayId = displayId
                 )
                 if (denied != null) return denied
-                val intent = context.packageManager.getLaunchIntentForPackage(resolvedPkg)
-                    ?: return JSONObject().put("ok", false).put("reason", "launch_intent_missing")
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
-                val launchErr = runCatching { launchCtx.startActivity(intent) }.exceptionOrNull()
-                if (launchErr != null) {
-                    val comp = intent.component?.flattenToShortString()
-                    if (comp != null && AdbPrivilegeController.activePrivilegeChannel() != "none") {
-                        val sh = AdbPrivilegeController.execPrivilegedShellSync("am start -n $comp", timeoutMs = 5_000L)
-                        if (sh.ok) {
-                            return JSONObject().put("ok", true).put("opened", resolvedLabel).put("resolvedPackage", resolvedPkg).put("via", sh.channel)
+                var effectiveDisp = displayId
+                var openRes = if (displayId != Display.DEFAULT_DISPLAY) {
+                    val vRes = VirtualDisplayController.launchAppOnVirtualDisplay(
+                        context = context,
+                        packageName = resolvedPkg,
+                        appLabel = resolvedLabel
+                    )
+                    if (vRes.optBoolean("ok", false)) {
+                        vRes
+                    } else {
+                        effectiveDisp = Display.DEFAULT_DISPLAY
+                        val intent = context.packageManager.getLaunchIntentForPackage(resolvedPkg)
+                        if (intent == null) {
+                            JSONObject().put("ok", false).put("reason", "launch_intent_missing")
+                        } else {
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
+                            val err = runCatching { launchCtx.startActivity(intent) }.exceptionOrNull()
+                            if (err != null) JSONObject().put("ok", false).put("reason", "activity_launch_failed:${err.message ?: err.javaClass.simpleName}")
+                            else JSONObject().put("ok", true).put("opened", resolvedLabel).put("resolvedPackage", resolvedPkg).put("virtualFallback", true)
                         }
                     }
-                    JSONObject().put("ok", false).put("reason", "activity_launch_failed:${launchErr.message ?: launchErr.javaClass.simpleName}")
                 } else {
-                    JSONObject().put("ok", true).put("opened", resolvedLabel).put("resolvedPackage", resolvedPkg)
+                    val intent = context.packageManager.getLaunchIntentForPackage(resolvedPkg)
+                        ?: return JSONObject().put("ok", false).put("reason", "launch_intent_missing")
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val launchCtx: Context = GrassBagAccessibilityService.current() ?: context
+                    val launchErr = runCatching { launchCtx.startActivity(intent) }.exceptionOrNull()
+                    if (launchErr != null) {
+                        val comp = intent.component?.flattenToShortString()
+                        if (comp != null && AdbPrivilegeController.activePrivilegeChannel() != "none") {
+                            val sh = AdbPrivilegeController.execPrivilegedShellSync("am start -n $comp", timeoutMs = 5_000L)
+                            if (sh.ok) {
+                                JSONObject().put("ok", true).put("opened", resolvedLabel).put("resolvedPackage", resolvedPkg).put("via", sh.channel)
+                            } else {
+                                JSONObject().put("ok", false).put("reason", "activity_launch_failed:${launchErr.message ?: launchErr.javaClass.simpleName}")
+                            }
+                        } else {
+                            JSONObject().put("ok", false).put("reason", "activity_launch_failed:${launchErr.message ?: launchErr.javaClass.simpleName}")
+                        }
+                    } else {
+                        JSONObject().put("ok", true).put("opened", resolvedLabel).put("resolvedPackage", resolvedPkg)
+                    }
                 }
+                if (wantObserve && openRes.optBoolean("ok", false)) {
+                    GrassBagAccessibilityService.current()?.let { svc ->
+                        attachPostActionObservation(
+                            target = openRes,
+                            svc = svc,
+                            displayId = effectiveDisp,
+                            expectedPackage = resolvedPkg,
+                            minWaitMs = 240L,
+                            quietMs = 140L,
+                            maxWaitMs = 1_650L,
+                            disableDiff = true,
+                            includeScreenshot = wantShot
+                        )
+                    }
+                }
+                openRes
             }
             "phone_intent" -> {
                 val kind = args.optCleanString("kind", "").trim()

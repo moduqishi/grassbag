@@ -8,6 +8,7 @@ import {
   deleteLocalPreset,
   disposeAllLiveLocalPresets,
   ensureBundledPresetsSeeded,
+  ensureBundledSkillsSeeded,
   ensureLiveLocalPresetsSynced,
   getBundledPresetsDir,
   listBundledPresets,
@@ -348,5 +349,34 @@ test('user edits to a bundled preset survive multiple restarts without being wip
     assert.equal(det.name, '小码酱自定义版', `boot #${boot} name mismatch`);
     assert.equal(det.description, '我的定制描述', `boot #${boot} description mismatch`);
     assert.equal(det.personaPrefix.trim(), '我是定制小码酱。', `boot #${boot} persona mismatch`);
+  }
+});
+
+test('ships and auto-seeds grassbag-miniapp-builder SKILL.md for all DSH presets without overwriting user edits', async () => {
+  const prevHome = process.env.DSH_HOME;
+  const fakeDshHome = makeRoot();
+  process.env.DSH_HOME = fakeDshHome;
+  try {
+    const first = await ensureBundledSkillsSeeded({ logger: { warn() {}, info() {} } });
+    assert.ok(first.seeded.includes('grassbag-miniapp-builder'));
+    const skillPath = join(fakeDshHome, 'skills', 'grassbag-miniapp-builder', 'SKILL.md');
+    assert.equal(existsSync(skillPath), true);
+    const body = readFileSync(skillPath, 'utf8');
+    assert.match(body, /name:\s*grassbag-miniapp-builder/);
+    assert.match(body, /gb-miniapp-patch/);
+    assert.match(body, /modifiers\(\)/);
+
+    // Re-seeding is idempotent
+    const second = await ensureBundledSkillsSeeded({ logger: { warn() {}, info() {} }, force: true });
+    assert.ok(second.kept.includes('grassbag-miniapp-builder'));
+
+    // User edits are preserved across restarts
+    writeFileSync(skillPath, `${body}\n# user-custom-rule\n`, 'utf8');
+    const third = await ensureBundledSkillsSeeded({ logger: { warn() {}, info() {} }, force: true });
+    assert.ok(third.kept.includes('grassbag-miniapp-builder'));
+    assert.match(readFileSync(skillPath, 'utf8'), /# user-custom-rule/);
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = prevHome;
   }
 });

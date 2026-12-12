@@ -23,26 +23,34 @@ void _safeSetWebViewBg(WebViewController? ctrl, Color color) {
   } catch (_) {}
 }
 
-/// Safe inline HTML previewer powered by `webview_flutter` on Android/iOS/macOS,
-/// gracefully falling back to a readable structured text preview on platforms
-/// without a native WebView (e.g. headless widget tests or Linux).
+/// Safe inline HTML / URL previewer powered by `webview_flutter` on Android/iOS/macOS,
+/// real browser `<iframe>` on Flutter Web, and graceful readable fallback in headless tests.
 class HtmlWebPreviewPane extends StatefulWidget {
   const HtmlWebPreviewPane({
     super.key,
     required this.html,
     required this.isDark,
+    this.url,
   });
 
   final String html;
   final bool isDark;
+  final String? url;
 
   @override
   State<HtmlWebPreviewPane> createState() => _HtmlWebPreviewPaneState();
 }
 
 class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
+  static int _webIframeSeq = 0;
   WebViewController? _controller;
   bool _loading = true;
+  late final String _webViewType = 'gb-miniapp-web-${++_webIframeSeq}';
+
+  bool get _hasRemoteUrl {
+    final u = widget.url?.trim() ?? '';
+    return u.startsWith('http://') || u.startsWith('https://');
+  }
 
   @override
   void initState() {
@@ -51,9 +59,19 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
   }
 
   @override
+  void dispose() {
+    if (supportsWebIframeEmbed) {
+      disposeWebIframe(_webViewType);
+    }
+    super.dispose();
+  }
+
+  @override
   void didUpdateWidget(covariant HtmlWebPreviewPane oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if ((oldWidget.html != widget.html || oldWidget.isDark != widget.isDark) &&
+    if ((oldWidget.html != widget.html ||
+            oldWidget.url != widget.url ||
+            oldWidget.isDark != widget.isDark) &&
         _controller != null) {
       setState(() => _loading = true);
       if (oldWidget.isDark != widget.isDark) {
@@ -62,7 +80,11 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
           widget.isDark ? const Color(0xFF141820) : Colors.white,
         );
       }
-      _controller!.loadHtmlString(_prepareHtml(widget.html, isDark: widget.isDark));
+      if (_hasRemoteUrl) {
+        _controller!.loadRequest(Uri.parse(widget.url!.trim()));
+      } else {
+        _controller!.loadHtmlString(_prepareHtml(widget.html, isDark: widget.isDark));
+      }
     }
   }
 
@@ -123,6 +145,10 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
                 return NavigationDecision.navigate;
               }
               if (url.startsWith('http://') || url.startsWith('https://')) {
+                // Direct URL WebView mode allows normal interactive navigation inside the pane!
+                if (_hasRemoteUrl) {
+                  return NavigationDecision.navigate;
+                }
                 if (!openUrlInNewTab(url) && GrassBagNativeBridge.instance.hasNativeChannel) {
                   GrassBagNativeBridge.instance.openExternalUrl(url);
                 }
@@ -131,8 +157,12 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
               return NavigationDecision.prevent;
             },
           ),
-        )
-        ..loadHtmlString(_prepareHtml(widget.html, isDark: widget.isDark));
+        );
+      if (_hasRemoteUrl) {
+        ctrl.loadRequest(Uri.parse(widget.url!.trim()));
+      } else {
+        ctrl.loadHtmlString(_prepareHtml(widget.html, isDark: widget.isDark));
+      }
       _safeSetWebViewBg(ctrl, widget.isDark ? const Color(0xFF141820) : Colors.white);
       _controller = ctrl;
     } catch (_) {
@@ -169,7 +199,18 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     if (_controller == null) {
-      final fallbackText = _extractReadableFallbackText(widget.html);
+      if (supportsWebIframeEmbed) {
+        if (_hasRemoteUrl) {
+          return buildWebIframeView(viewType: _webViewType, url: widget.url!.trim());
+        }
+        return buildWebHtmlIframeView(
+          viewType: _webViewType,
+          html: _prepareHtml(widget.html, isDark: widget.isDark),
+        );
+      }
+      final fallbackText = _hasRemoteUrl
+          ? widget.url!.trim()
+          : _extractReadableFallbackText(widget.html);
       return ListView(
         padding: const EdgeInsets.all(14),
         physics: const BouncingScrollPhysics(),
@@ -188,7 +229,9 @@ class _HtmlWebPreviewPaneState extends State<HtmlWebPreviewPane> {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    '当前环境未挂载原生 WebView，已展示 HTML 文本结构预览（可切换源码查看完整 HTML）',
+                    _hasRemoteUrl
+                        ? '当前环境未挂载原生 WebView，点击下方链接可在浏览器中打开'
+                        : '当前环境未挂载原生 WebView，已展示 HTML 文本结构预览（可切换源码查看完整 HTML）',
                     style: TextStyle(fontSize: 11.5, color: t.text2),
                   ),
                 ),

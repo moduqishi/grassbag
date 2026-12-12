@@ -754,6 +754,27 @@ class PickedAttachment {
   final String? error;
 }
 
+/// Incoming `.scripting` / `.zip` / `.tsx` file or `scripting://` deep-link payload delivered
+/// from macOS Finder/URL, iOS Files/AirDrop/URL, Android VIEW/SEND intent, or Web query params.
+@immutable
+class IncomingScriptingPayload {
+  const IncomingScriptingPayload({
+    required this.kind,
+    this.uri = '',
+    this.name = '',
+    this.bytes,
+  });
+
+  /// `'url'` | `'file'`
+  final String kind;
+  final String uri;
+  final String name;
+  final Uint8List? bytes;
+
+  bool get isFile => kind == 'file' && bytes != null && bytes!.isNotEmpty;
+  bool get isUrl => kind == 'url' && uri.trim().isNotEmpty;
+}
+
 @immutable
 class DiscoveredLanHost {
   const DiscoveredLanHost({
@@ -1177,6 +1198,27 @@ class GrassBagNativeBridge {
 
   Future<bool> setSafetyShowGestureFx(bool enabled) async {
     return (await _safeInvoke<bool>('safety.setShowGestureFx', {'enabled': enabled})) == true;
+  }
+
+  Future<bool> setSafetyVirtualDisplayEnabled(bool enabled) async {
+    return (await _safeInvoke<bool>('safety.setVirtualDisplayEnabled', {'enabled': enabled})) ==
+        true;
+  }
+
+  Future<Map<String, dynamic>> getVirtualDisplayStatus() =>
+      _safeInvokeMap('virtualDisplay.status');
+
+  Future<Map<String, dynamic>> startVirtualDisplay({bool showMonitor = true}) =>
+      _safeInvokeMap('virtualDisplay.start', {'showMonitor': showMonitor});
+
+  Future<Map<String, dynamic>> stopVirtualDisplay() =>
+      _safeInvokeMap('virtualDisplay.stop');
+
+  Future<Map<String, dynamic>> toggleVirtualDisplayMonitor({bool expand = true}) =>
+      _safeInvokeMap('virtualDisplay.toggleMonitor', {'expand': expand});
+
+  Future<bool> bringVirtualAppToMain() async {
+    return (await _safeInvoke<bool>('virtualDisplay.bringToMain')) == true;
   }
 
   Future<bool> setPhonePaused(bool paused) async {
@@ -1608,14 +1650,17 @@ class GrassBagNativeBridge {
     await _safeInvoke<bool>('pdf.close', {'docId': docId});
   }
 
-  /// Shares or saves arbitrary bytes as a real named file via system share/save panel.
+  /// Shares or saves arbitrary bytes as a real named file via system share/save panel (or browser download on Web).
   Future<bool> shareFileBytes({
     required Uint8List bytes,
     required String filename,
     String mimeType = 'application/octet-stream',
     Rect? originRect,
   }) async {
-    if (!hasNativeChannel || bytes.isEmpty) return false;
+    if (bytes.isEmpty) return false;
+    if (!hasNativeChannel) {
+      return downloadWebBytes(filename, bytes, mimeType: mimeType);
+    }
     return (await _safeInvoke<bool>('device.shareFile', {
           'bytes': bytes,
           'filename': filename,
@@ -1630,14 +1675,16 @@ class GrassBagNativeBridge {
         true;
   }
 
-  /// Shares or saves UTF-8 text as a named file via system share/save panel.
+  /// Shares or saves UTF-8 text as a named file via system share/save panel (or browser download on Web).
   Future<bool> shareTextFile({
     required String text,
     required String filename,
     String mimeType = 'text/plain',
     Rect? originRect,
   }) async {
-    if (!hasNativeChannel) return false;
+    if (!hasNativeChannel) {
+      return downloadWebTextFile(filename, text);
+    }
     return (await _safeInvoke<bool>('device.shareFile', {
           'text': text,
           'filename': filename,
@@ -1652,14 +1699,22 @@ class GrassBagNativeBridge {
         true;
   }
 
-  /// Saves image bytes directly into system gallery (Android MediaStore / iOS Photos / macOS NSSavePanel).
+  /// Saves image bytes directly into system gallery (Android MediaStore / iOS Photos / macOS NSSavePanel / Web download).
   Future<({bool ok, String? location, String? error})> saveImageBytes({
     required Uint8List bytes,
     required String filename,
     String mimeType = 'image/png',
   }) async {
-    if (!hasNativeChannel || bytes.isEmpty) {
-      return (ok: false, location: null, error: '当前平台不支持原生相册保存');
+    if (bytes.isEmpty) {
+      return (ok: false, location: null, error: '图片内容为空');
+    }
+    if (!hasNativeChannel) {
+      final ok = downloadWebBytes(filename, bytes, mimeType: mimeType);
+      return (
+        ok: ok,
+        location: ok ? filename : null,
+        error: ok ? null : '当前平台不支持原生相册保存',
+      );
     }
     final res = await _safeInvoke<Map<Object?, Object?>>('device.saveImage', {
       'bytes': bytes,
@@ -1677,6 +1732,9 @@ class GrassBagNativeBridge {
   }
 
   Future<bool> openExternalUrl(String url) async {
+    if (!hasNativeChannel) {
+      return openUrlInNewTab(url);
+    }
     return (await _safeInvoke<bool>('device.openUrl', {'url': url})) == true;
   }
 
@@ -1910,7 +1968,10 @@ class GrassBagNativeBridge {
   }
 
   Future<bool> speakTts(String text, {String utteranceId = 'gb-tts'}) async {
-    if (!hasNativeChannel || text.trim().isEmpty) return false;
+    if (text.trim().isEmpty) return false;
+    if (!hasNativeChannel) {
+      return kIsWeb ? webSpeakTts(text) : false;
+    }
     return (await _safeInvoke<bool>('tts.speak', {
           'text': text.trim(),
           'utteranceId': utteranceId,
@@ -1919,8 +1980,130 @@ class GrassBagNativeBridge {
   }
 
   Future<void> stopTts() async {
-    if (!hasNativeChannel) return;
+    if (!hasNativeChannel) {
+      if (kIsWeb) webStopTts();
+      return;
+    }
     await _safeInvoke<bool>('tts.stop');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Cross-Platform Native Audio Player, Location & Incoming .scripting Intake
+  // (macOS / iOS / Android / Web)
+  // ---------------------------------------------------------------------------
+
+  Future<Map<String, dynamic>> playAudio(String source, {double volume = 1.0}) async {
+    final clean = source.trim();
+    if (clean.isEmpty) return const {'ok': false, 'error': '音频地址为空'};
+    if (!hasNativeChannel) {
+      if (kIsWeb) {
+        final ok = webAudioPlay(clean, volume: volume);
+        return {'ok': ok, if (!ok) 'error': '浏览器无法播放该音频源'};
+      }
+      return const {'ok': false, 'error': '当前运行环境不支持音频播放'};
+    }
+    return _safeInvokeMap('audio.play', {'source': clean, 'volume': volume.clamp(0.0, 1.0)});
+  }
+
+  Future<bool> pauseAudio() async {
+    if (!hasNativeChannel) return kIsWeb ? webAudioPause() : false;
+    return (await _safeInvoke<bool>('audio.pause')) == true;
+  }
+
+  Future<bool> resumeAudio() async {
+    if (!hasNativeChannel) return kIsWeb ? webAudioResume() : false;
+    return (await _safeInvoke<bool>('audio.resume')) == true;
+  }
+
+  Future<bool> stopAudio() async {
+    if (!hasNativeChannel) {
+      if (kIsWeb) webAudioStop();
+      return true;
+    }
+    return (await _safeInvoke<bool>('audio.stop')) == true;
+  }
+
+  Future<bool> setAudioVolume(double volume) async {
+    final clamped = volume.clamp(0.0, 1.0);
+    if (!hasNativeChannel) {
+      if (kIsWeb) webAudioSetVolume(clamped);
+      return kIsWeb;
+    }
+    return (await _safeInvoke<bool>('audio.setVolume', {'volume': clamped})) == true;
+  }
+
+  Future<Map<String, Object?>> getCurrentLocation() async {
+    if (!hasNativeChannel) {
+      if (kIsWeb) return webGetCurrentLocation();
+      return <String, Object?>{
+        'available': false,
+        'latitude': 0.0,
+        'longitude': 0.0,
+        'accuracy': 0.0,
+        'timestamp': DateTime.now().millisecondsSinceEpoch,
+        'message': '当前运行环境未挂载硬件定位服务',
+      };
+    }
+    final res = await _safeInvoke<Map<Object?, Object?>>('device.getLocation');
+    if (res == null) {
+      return <String, Object?>{
+        'available': false,
+        'latitude': 0.0,
+        'longitude': 0.0,
+        'accuracy': 0.0,
+        'timestamp': DateTime.now().millisecondsSinceEpoch,
+        'message': '原生定位服务暂不可用',
+      };
+    }
+    return res.map((k, v) => MapEntry(k.toString(), v));
+  }
+
+  Future<IncomingScriptingPayload?> decodeIncomingScriptingPayload(Map<Object?, Object?> raw) async {
+    final kind = raw['kind']?.toString().trim().toLowerCase() ?? '';
+    final uri = raw['uri']?.toString().trim() ?? '';
+    final name = raw['name']?.toString().trim() ?? '';
+    final rawBytes = raw['bytes'];
+    Uint8List? bytes;
+    if (rawBytes is Uint8List) {
+      bytes = rawBytes;
+    } else if (rawBytes is List<int>) {
+      bytes = Uint8List.fromList(rawBytes);
+    } else if (raw['base64'] is String && (raw['base64'] as String).isNotEmpty) {
+      bytes = await _safeBase64DecodeAsync(raw['base64'] as String);
+    }
+    if (kind == 'file' && bytes != null && bytes.isNotEmpty) {
+      return IncomingScriptingPayload(
+        kind: 'file',
+        uri: uri,
+        name: name.isNotEmpty ? name : 'import.scripting',
+        bytes: bytes,
+      );
+    }
+    if (uri.isNotEmpty) {
+      return IncomingScriptingPayload(kind: 'url', uri: uri, name: name);
+    }
+    return null;
+  }
+
+  Future<List<IncomingScriptingPayload>> takePendingScriptingImports() async {
+    final out = <IncomingScriptingPayload>[];
+    if (kIsWeb) {
+      final webImport = readBrowserScriptingImportUrl();
+      if (webImport != null && webImport.isNotEmpty) {
+        out.add(IncomingScriptingPayload(kind: 'url', uri: webImport));
+      }
+      return out;
+    }
+    if (!hasNativeChannel) return const [];
+    final res = await _safeInvoke<List<Object?>>('scripting.takePending');
+    if (res == null || res.isEmpty) return const [];
+    for (final item in res) {
+      if (item is Map) {
+        final parsed = await decodeIncomingScriptingPayload(item);
+        if (parsed != null) out.add(parsed);
+      }
+    }
+    return out;
   }
 
   /// Reads an image or non-plain-text binary file URI currently on the system clipboard.

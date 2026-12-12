@@ -1,0 +1,3660 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../services/native_bridge.dart';
+import '../../state/app_state.dart';
+import '../../theme/grassbag_glass.dart';
+import '../../theme/grassbag_theme.dart';
+import '../../ui_adapter/ui_adapter.dart';
+import '../common/grassbag_sheets.dart';
+import 'mini_app_ide_core.dart';
+
+/// Full-featured, responsive Desktop & Mobile Mini-App Studio IDE styled in
+/// GrassBag's unified Apple iOS 26/27 Liquid Glass design language.
+///
+/// Includes:
+/// - Hierarchical Virtual File System (folders, CRUD, rename/move, duplicate, asset import, entry/widget badges)
+/// - Multi-tab syntax-highlighted TS/TSX/JS/JSON/MD code editor with line numbers, diagnostics gutter,
+///   in-file Find & Replace, project-wide Search, Go to Line, Undo/Redo, Auto-Format & keyboard shortcuts
+/// - 3-stage headless automated verification dashboard (AST/imports + runtime render tree + AI Skills)
+/// - Live hot-reload Preview (`GbMiniAppHostRunner`) with Mobile/Full viewport toggle & live Console
+/// - Direct handoff into GrassBag's flagship DSH Main AI Chat (zero duplicate AI chat UI!)
+class MiniAppStudioIdePage extends ConsumerStatefulWidget {
+  const MiniAppStudioIdePage({
+    super.key,
+    required this.initialPackage,
+    this.onOpenHostSettings,
+  });
+
+  final GbMiniAppPackage initialPackage;
+  final VoidCallback? onOpenHostSettings;
+
+  @override
+  ConsumerState<MiniAppStudioIdePage> createState() => _MiniAppStudioIdePageState();
+}
+
+enum _DesktopSidebarTab { explorer, search, skillAndSnippets }
+
+enum _BottomDrawerTab { tests, problems, console }
+
+class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
+  late final MiniAppIdeProjectController _project;
+  late final MiniAppCodeHighlightController _codeCtrl;
+  final FocusNode _editorFocus = FocusNode();
+  final ScrollController _editorScrollCtrl = ScrollController();
+  final ScrollController _gutterScrollCtrl = ScrollController();
+  final TextEditingController _treeFilterCtrl = TextEditingController();
+  final TextEditingController _findCtrl = TextEditingController();
+  final TextEditingController _replaceCtrl = TextEditingController();
+  final TextEditingController _globalSearchCtrl = TextEditingController();
+
+  final GlobalKey _aiMenuBtnKey = GlobalKey();
+  final GlobalKey _moreMenuBtnKey = GlobalKey();
+
+  bool _syncingEditorText = false;
+  int _previewNonce = 0;
+  int _cursorLine = 1;
+  int _cursorCol = 1;
+  double _editorFontSize = 13.0;
+  bool _wordWrap = false;
+  bool _showFindBar = false;
+  bool _findCaseSensitive = false;
+  bool _findRegex = false;
+  int _activeMatchIdx = 0;
+  bool _globalCaseSensitive = false;
+  bool _globalRegex = false;
+  bool _showExplorerSidebar = true;
+  bool _showRightDock = true;
+  bool _showBottomDrawer = false;
+  bool _previewMobileFrame = true;
+  _DesktopSidebarTab _sidebarTab = _DesktopSidebarTab.explorer;
+  _BottomDrawerTab _bottomTab = _BottomDrawerTab.tests;
+  int _mobileTab = 1; // 0: 文件, 1: 代码, 2: 预览, 3: 自测/诊断/日志
+  List<ScriptingConsoleEntry> _consoleLogs = const [];
+  GbMiniAppTestReport? _lastTestReport;
+  bool _isRunningTests = false;
+  bool _skillSynced = false;
+  String? _skillSyncPath;
+  Timer? _previewRefreshDebounce;
+
+  static const List<({String category, List<({String label, String code})> items})> _snippetGroups = [
+    (
+      category: '状态与官方 Hooks',
+      items: [
+        (label: 'useState', code: 'const [value, setValue] = useState<string>("");\n'),
+        (label: 'useObservable', code: 'const count = useObservable<number>(0);\n'),
+        (label: 'useEffect', code: 'useEffect(() => {\n  // 初始化副作用\n  return () => {};\n}, []);\n'),
+        (
+          label: 'modifiers() 链',
+          code: 'modifiers={\n  modifiers()\n    .padding(12)\n    .background("secondarySystemBackground")\n    .cornerRadius(14)\n}\n',
+        ),
+        (
+          label: 'withAnimation',
+          code: 'withAnimation(Animation.spring(), () => {\n  count.setValue((v) => v + 1);\n});\n',
+        ),
+      ],
+    ),
+    (
+      category: 'SwiftUI / Scripting 视图',
+      items: [
+        (
+          label: 'NavigationStack',
+          code: '<NavigationStack>\n  <List navigationTitle="页面标题">\n    <Section header="分组">\n      <Text>内容</Text>\n    </Section>\n  </List>\n</NavigationStack>\n',
+        ),
+        (
+          label: 'ForEach (现代)',
+          code: '<ForEach\n  data={items}\n  builder={(item, index) => (\n    <HStack key={item.id}>\n      <Text>{item.title}</Text>\n    </HStack>\n  )}\n/>\n',
+        ),
+        (
+          label: 'Button + 触感',
+          code: '<Button\n  title="立即执行"\n  systemImage="sparkles"\n  action={() => {\n    HapticFeedback.medium();\n  }}\n/>\n',
+        ),
+        (
+          label: 'TabView',
+          code: '<TabView selection={tab}>\n  <Tab title="首页" systemImage="house.fill" value={0}>\n    <Text>首页内容</Text>\n  </Tab>\n  <Tab title="设置" systemImage="gearshape.fill" value={1}>\n    <Text>设置内容</Text>\n  </Tab>\n</TabView>\n',
+        ),
+        (
+          label: 'TimerIntervalLabel',
+          code: '<TimerIntervalLabel from={Date.now()} to={Date.now() + 600000} />\n',
+        ),
+      ],
+    ),
+    (
+      category: '官方 Scripting API',
+      items: [
+        (
+          label: 'Storage 共享',
+          code: 'Storage.set("theme", "dark", { shared: true });\nconst theme = Storage.get<string>("theme", { shared: true });\n',
+        ),
+        (
+          label: 'Dialog.prompt',
+          code: 'const ans = await Dialog.prompt({ title: "请输入", placeholder: "输入内容…" });\n',
+        ),
+        (
+          label: 'fetch + JSON',
+          code: 'const res = await fetch("https://api.github.com");\nconst data = await res.json();\n',
+        ),
+        (
+          label: 'JWT 签发',
+          code: 'const jwt = new JWT({ algorithm: "HS256", secret: "my-secret" });\nconst token = jwt.sign({ sub: "user-1" });\n',
+        ),
+        (
+          label: 'L10n 本地化',
+          code: 'const title = L10n.localize({ zh: "你好", en: "Hello" });\n',
+        ),
+      ],
+    ),
+    (
+      category: 'GrassBag 旗舰扩展组件',
+      items: [
+        (
+          label: 'HeroCard',
+          code: '<HeroCard title="核心标题" subtitle="副标题说明" badge="PRO" icon="sparkles" accent="teal" />\n',
+        ),
+        (
+          label: 'MetricGrid',
+          code: '<MetricGrid columns={2}>\n  <MetricCard label="今日完成" value="12" delta="+20%" tone="ok" />\n  <MetricCard label="专注时长" value="3.5h" tone="accent" />\n</MetricGrid>\n',
+        ),
+        (
+          label: 'Chart 图表',
+          code: '<Chart title="周趋势" kind="bar">\n  <BarMark x="周一" y={32} />\n  <BarMark x="周二" y={58} />\n  <BarMark x="周三" y={74} />\n</Chart>\n',
+        ),
+        (label: 'QRImage', code: '<QRImage data="https://grassbag.dev" size={160} />\n'),
+        (label: 'GrassBag.ai', code: 'await GrassBag.ai.sendToChat("请帮我分析这份数据");\n'),
+      ],
+    ),
+  ];
+
+  static const List<({String label, String open, String close})> _quickSymbols = [
+    (label: 'Tab', open: '  ', close: ''),
+    (label: '{ }', open: '{', close: '}'),
+    (label: '( )', open: '(', close: ')'),
+    (label: '[ ]', open: '[', close: ']'),
+    (label: '< />', open: '<', close: ' />'),
+    (label: '=>', open: ' => ', close: ''),
+    (label: '""', open: '"', close: '"'),
+    (label: '//', open: '// ', close: ''),
+    (label: 'VStack', open: '<VStack spacing={10}>\n  ', close: '\n</VStack>'),
+    (label: 'HStack', open: '<HStack spacing={8}>\n  ', close: '\n</HStack>'),
+    (label: 'Text', open: '<Text>', close: '</Text>'),
+    (label: 'Button', open: '<Button title="', close: '" action={() => {}} />'),
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _project = MiniAppIdeProjectController(initialPackage: widget.initialPackage);
+    _codeCtrl = MiniAppCodeHighlightController(
+      text: _project.activeContent,
+      fileName: _project.activeFile,
+    );
+
+    _project.addListener(_onProjectChanged);
+    _codeCtrl.addListener(_onCodeSelectionOrTextChanged);
+    _editorScrollCtrl.addListener(_syncGutterScroll);
+    GbMiniAppRegistry.instance.addListener(_onRegistryChanged);
+  }
+
+  @override
+  void dispose() {
+    _previewRefreshDebounce?.cancel();
+    GbMiniAppRegistry.instance.removeListener(_onRegistryChanged);
+    _project.removeListener(_onProjectChanged);
+    _codeCtrl.removeListener(_onCodeSelectionOrTextChanged);
+    _editorScrollCtrl.removeListener(_syncGutterScroll);
+    _project.dispose();
+    _codeCtrl.dispose();
+    _editorFocus.dispose();
+    _editorScrollCtrl.dispose();
+    _gutterScrollCtrl.dispose();
+    _treeFilterCtrl.dispose();
+    _findCtrl.dispose();
+    _replaceCtrl.dispose();
+    _globalSearchCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onRegistryChanged() {
+    if (!mounted || _project.hasUnsavedChanges) return;
+    final latest = GbMiniAppRegistry.instance.findById(_project.package.id);
+    if (latest == null) return;
+    if (_project.syncExternalPackageUpdate(latest)) {
+      setState(() => _previewNonce++);
+    }
+  }
+
+  void _syncGutterScroll() {
+    if (!_gutterScrollCtrl.hasClients || !_editorScrollCtrl.hasClients) return;
+    final target = _editorScrollCtrl.offset.clamp(
+      0.0,
+      _gutterScrollCtrl.position.maxScrollExtent,
+    );
+    if ((_gutterScrollCtrl.offset - target).abs() > 0.5) {
+      _gutterScrollCtrl.jumpTo(target);
+    }
+  }
+
+  void _onProjectChanged() {
+    if (!mounted) return;
+    final expectedFile = _project.activeFile;
+    final expectedContent = _project.activeContent;
+    if (_codeCtrl.fileName != expectedFile) {
+      _codeCtrl.setFileName(expectedFile);
+    }
+    if (_codeCtrl.text != expectedContent && !_syncingEditorText) {
+      _syncingEditorText = true;
+      _codeCtrl.value = TextEditingValue(
+        text: expectedContent,
+        selection: TextSelection.collapsed(
+          offset: _codeCtrl.selection.baseOffset.clamp(0, expectedContent.length),
+        ),
+      );
+      _syncingEditorText = false;
+    }
+    setState(() {});
+  }
+
+  void _onCodeSelectionOrTextChanged() {
+    if (!mounted) return;
+    final off = _codeCtrl.selection.baseOffset.clamp(0, _codeCtrl.text.length);
+    final pos = MiniAppIdeProjectController.lineColForOffset(_codeCtrl.text, off);
+    if (pos.line != _cursorLine || pos.column != _cursorCol) {
+      setState(() {
+        _cursorLine = pos.line;
+        _cursorCol = pos.column;
+      });
+    }
+  }
+
+  void _onEditorTextChanged(String nextText) {
+    if (_syncingEditorText) return;
+    _syncingEditorText = true;
+    _project.updateActiveFileContent(nextText);
+    _syncingEditorText = false;
+    _schedulePreviewReload();
+  }
+
+  void _schedulePreviewReload() {
+    _previewRefreshDebounce?.cancel();
+    _previewRefreshDebounce = Timer(const Duration(milliseconds: 520), () {
+      if (mounted && !_project.hasErrors) {
+        setState(() => _previewNonce++);
+      }
+    });
+  }
+
+  void _reloadPreviewNow() {
+    GrassBagHaptics.selection();
+    _project.revalidate();
+    setState(() => _previewNonce++);
+  }
+
+  Future<bool> _saveProject({bool silent = false}) async {
+    _project.revalidate();
+    if (_project.hasErrors && !_project.isScripting) {
+      if (!silent) {
+        ref.read(appProvider.notifier).showToast(
+              'JSON 存在语法错误，请先修复再保存',
+              tone: ToastTone.warn,
+            );
+      }
+      return false;
+    }
+    await GbMiniAppRegistry.instance.upsertCustomApp(_project.package);
+    await GbMiniAppSkillRegistry.instance.ensureLoaded();
+    unawaited(ref.read(appProvider.notifier).syncMiniAppCatalogNow());
+    _project.markSaved();
+    if (!mounted) return true;
+    setState(() => _previewNonce++);
+    if (!silent) {
+      final skillCount = GbMiniAppSkillSpec.extractFromPackage(
+        _project.package,
+        overrideFiles: _project.files,
+      ).length;
+      ref.read(appProvider.notifier).showToast(
+            skillCount > 0
+                ? '已保存「${_project.package.name}」（${_project.files.length} 个文件 · $skillCount 项 AI 技能已同步）'
+                : '已保存「${_project.package.name}」（${_project.files.length} 个文件）',
+            tone: ToastTone.ok,
+          );
+    }
+    return true;
+  }
+
+  Future<bool> _confirmLeaveIfDirty() async {
+    if (!_project.hasUnsavedChanges) return true;
+    return showGrassBagConfirmDialog(
+      context,
+      title: '存在未保存改动',
+      message: '退出前是否放弃未保存的修改？建议先点击「保存」保留本次改动。',
+      confirmLabel: '放弃并离开',
+      cancelLabel: '留下编辑',
+      isDestructive: true,
+    );
+  }
+
+  Future<void> _exportPackage() async {
+    final appCtrl = ref.read(appProvider.notifier);
+    try {
+      final bytes = ScriptingPackageImporter.exportAsScriptingZipBytes(_project.package);
+      final safeName = _project.package.name
+          .replaceAll(RegExp(r'[^\w\u4e00-\u9fff\-]+'), '_')
+          .replaceAll(RegExp(r'_+'), '_');
+      final fileName = '${safeName.isEmpty ? "miniapp" : safeName}.scripting';
+      final shared = await GrassBagNativeBridge.instance.shareFileBytes(
+        bytes: bytes,
+        filename: fileName,
+        mimeType: 'application/zip',
+      );
+      if (shared) {
+        appCtrl.showToast('已导出小程序包：$fileName', tone: ToastTone.ok);
+      } else {
+        await Clipboard.setData(ClipboardData(text: _project.package.entrySource));
+        appCtrl.showToast('当前平台不支持文件分享面板，已复制入口源码到剪贴板', tone: ToastTone.info);
+      }
+    } catch (e) {
+      appCtrl.showToast('导出失败：$e', tone: ToastTone.error);
+    }
+  }
+
+  /// Saves current source files and hands off the collaboration task directly
+  /// to GrassBag's flagship Main DSH AI Chat (no duplicate AI chat UI!).
+  Future<void> _handOffToMainDshChat({
+    required String instruction,
+    bool autoSend = true,
+    bool includeDiagnostics = true,
+  }) async {
+    final appCtrl = ref.read(appProvider.notifier);
+    await _saveProject(silent: true);
+
+    final diagLines = includeDiagnostics
+        ? _project.diagnostics
+            .map((d) => '${d.file}:${d.line} — ${d.message}')
+            .toList(growable: false)
+        : const <String>[];
+    final consoleErrs = includeDiagnostics
+        ? _consoleLogs
+            .where((e) => e.level == 'error' || e.level == 'warn')
+            .map((e) => '[${e.level.toUpperCase()}] ${e.message}')
+            .toList(growable: false)
+        : const <String>[];
+
+    final prompt = GbMiniAppAiSkill.buildMainChatPrompt(
+      userInstruction: instruction,
+      package: _project.package,
+      activeFile: _project.activeFile,
+      diagnostics: diagLines,
+      consoleErrors: consoleErrs,
+      testReport: includeDiagnostics ? _lastTestReport : null,
+      preferScripting: _project.isScripting,
+    );
+
+    unawaited(
+      appCtrl.handOffMiniAppToMainChat(
+        prompt: prompt,
+        package: _project.package,
+        autoSend: autoSend,
+      ),
+    );
+    if (mounted) {
+      Navigator.of(context).popUntil((r) => r.isFirst);
+    }
+  }
+
+  Rect? _rectFromKey(GlobalKey key) {
+    final ctx = key.currentContext;
+    if (ctx == null) return null;
+    final box = ctx.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return null;
+    return box.localToGlobal(Offset.zero) & box.size;
+  }
+
+  Future<void> _showDshCollaborationMenu() async {
+    final t = GrassBagTokens.of(context);
+    final tier = ref.read(appProvider).glassTier;
+    final errCount = _project.diagnostics.length +
+        (_lastTestReport != null && !_lastTestReport!.passed ? _lastTestReport!.failCount : 0);
+
+    await showGrassBagGlassContextMenu(
+      context,
+      tier: tier,
+      targetRect: _rectFromKey(_aiMenuBtnKey),
+      headerTitle: 'DSH 主对话 AI 协作',
+      headerSubtitle: '直接复用主界面对话、预设与原生 miniapp 工具',
+      items: [
+        GrassBagContextMenuItem(
+          label: '回到主对话自由协作',
+          subtitle: '带当前小程序上下文填入主输入框',
+          icon: CupertinoIcons.chat_bubble_2_fill,
+          accentColor: t.primary,
+          onTap: () => unawaited(
+            _handOffToMainDshChat(
+              instruction: '',
+              autoSend: false,
+            ),
+          ),
+        ),
+        GrassBagContextMenuItem(
+          label: '让主对话修复全部报错',
+          subtitle: errCount > 0 ? '当前检测到 $errCount 项待修复问题' : '检查语法、沙箱运行与自测',
+          icon: CupertinoIcons.wrench_fill,
+          accentColor: errCount > 0 ? t.err : null,
+          badge: errCount > 0 ? '$errCount' : null,
+          onTap: () => unawaited(
+            _handOffToMainDshChat(
+              instruction: '请排查并修复当前小程序的所有语法、运行时与自测报错，确保三阶段测试全部通过。',
+              autoSend: true,
+            ),
+          ),
+        ),
+        GrassBagContextMenuItem(
+          label: '让主对话调优界面体验',
+          subtitle: '优化移动端排版、深浅色与 iOS 质感',
+          icon: CupertinoIcons.wand_stars,
+          onTap: () => unawaited(
+            _handOffToMainDshChat(
+              instruction: '请优化当前小程序的视觉层级、移动端触控体验与深浅色对比度，保持 Apple iOS HIG 与液态玻璃风格。',
+              autoSend: true,
+            ),
+          ),
+        ),
+        if (_project.isScripting)
+          GrassBagContextMenuItem(
+            label: '让主对话注册 AI 技能',
+            subtitle: '在 script.json 与 skills.ts 中声明可调用技能',
+            icon: CupertinoIcons.bolt_fill,
+            onTap: () => unawaited(
+              _handOffToMainDshChat(
+                instruction: '请为当前小程序设计并注册 1~2 个高实用价值的 AI 技能（更新 script.json 与 skills.ts），并确保通过全部自动化测试。',
+                autoSend: true,
+              ),
+            ),
+          ),
+        GrassBagContextMenuItem(
+          label: '粘贴外部 AI 代码补丁',
+          subtitle: '解析并预览应用任意 AI 生成的源码',
+          icon: CupertinoIcons.doc_on_clipboard,
+          dividerBefore: true,
+          onTap: () => unawaited(_showPasteExternalAiSheet()),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _showMoreProjectMenu() async {
+    final tier = ref.read(appProvider).glassTier;
+    final skillsCount = GbMiniAppSkillSpec.extractFromPackage(
+      _project.package,
+      overrideFiles: _project.files,
+    ).length;
+
+    await showGrassBagGlassContextMenu(
+      context,
+      tier: tier,
+      targetRect: _rectFromKey(_moreMenuBtnKey),
+      headerTitle: _project.package.name,
+      headerSubtitle: '${_project.files.length} 个工程文件',
+      items: [
+        GrassBagContextMenuItem(
+          label: '运行全套自动化自测',
+          subtitle: '语法校验 + 沙箱渲染 + 技能验证',
+          icon: CupertinoIcons.checkmark_shield_fill,
+          onTap: () => unawaited(_runFullSelfTest()),
+        ),
+        GrassBagContextMenuItem(
+          label: '管理 / 试跑小程序技能',
+          icon: CupertinoIcons.bolt_fill,
+          badge: skillsCount > 0 ? '$skillsCount' : null,
+          onTap: () => unawaited(_showAppSkillsManagerSheet()),
+        ),
+        GrassBagContextMenuItem(
+          label: '查看 / 同步内置架构师 Skill',
+          icon: CupertinoIcons.sparkles,
+          badge: _skillSynced ? '已同步' : null,
+          onTap: () => unawaited(_showSkillManagerSheet()),
+        ),
+        GrassBagContextMenuItem(
+          label: '权限与能力管理',
+          icon: CupertinoIcons.lock_shield_fill,
+          onTap: () => unawaited(
+            showMiniAppPermissionsSheet(context, _project.package, tier: tier),
+          ),
+        ),
+        if (_project.isScripting)
+          GrassBagContextMenuItem(
+            label: '导出 .scripting 安装包',
+            icon: CupertinoIcons.share,
+            onTap: () => unawaited(_exportPackage()),
+          ),
+        GrassBagContextMenuItem(
+          label: '格式化当前文件',
+          icon: CupertinoIcons.text_alignleft,
+          dividerBefore: true,
+          onTap: () {
+            if (_project.formatActiveFile()) {
+              ref.read(appProvider.notifier).showToast(
+                    '已格式化 ${_project.activeFile}',
+                    tone: ToastTone.ok,
+                  );
+            }
+          },
+        ),
+        GrassBagContextMenuItem(
+          label: '强制热重载预览',
+          icon: CupertinoIcons.refresh,
+          onTap: _reloadPreviewNow,
+        ),
+        if (_project.canRevertLastAiPatch)
+          GrassBagContextMenuItem(
+            label: '回滚上一次补丁改动',
+            icon: CupertinoIcons.arrow_uturn_left,
+            onTap: () {
+              if (_project.revertLastAiPatch()) {
+                _reloadPreviewNow();
+                ref.read(appProvider.notifier).showToast('已回滚上一次补丁改动', tone: ToastTone.info);
+              }
+            },
+          ),
+      ],
+    );
+  }
+
+  Future<void> _showTreeNodeContextMenu(
+    BuildContext rowCtx,
+    IdeTreeNode node, {
+    required bool isWidget,
+  }) async {
+    final tier = ref.read(appProvider).glassTier;
+    final box = rowCtx.findRenderObject() as RenderBox?;
+    final targetRect = (box != null && box.hasSize)
+        ? box.localToGlobal(Offset.zero) & box.size
+        : null;
+
+    await showGrassBagGlassContextMenu(
+      context,
+      tier: tier,
+      targetRect: targetRect,
+      headerTitle: node.name,
+      headerSubtitle: node.path,
+      items: [
+        GrassBagContextMenuItem(
+          label: '在此新建文件',
+          icon: CupertinoIcons.doc_append,
+          onTap: () => unawaited(
+            _showCreateFileDialog(
+              parentFolder: node.isFolder ? node.path : _folderOf(node.path),
+            ),
+          ),
+        ),
+        GrassBagContextMenuItem(
+          label: '在此新建文件夹',
+          icon: CupertinoIcons.folder_badge_plus,
+          onTap: () => unawaited(
+            _showCreateFolderDialog(
+              parentFolder: node.isFolder ? node.path : _folderOf(node.path),
+            ),
+          ),
+        ),
+        GrassBagContextMenuItem(
+          label: '重命名 / 移动',
+          icon: CupertinoIcons.pencil,
+          dividerBefore: true,
+          onTap: () => unawaited(_showRenameDialog(node)),
+        ),
+        if (!node.isFolder)
+          GrassBagContextMenuItem(
+            label: '创建副本',
+            icon: CupertinoIcons.doc_on_doc,
+            onTap: () {
+              final err = _project.duplicateFile(node.path);
+              if (err != null && mounted) {
+                ref.read(appProvider.notifier).showToast(err, tone: ToastTone.warn);
+              }
+            },
+          ),
+        if (!node.isFolder && (node.path.endsWith('.tsx') || node.path.endsWith('.ts'))) ...[
+          GrassBagContextMenuItem(
+            label: '设为主入口文件',
+            icon: CupertinoIcons.play_circle,
+            onTap: () => _project.setEntryFile(node.path),
+          ),
+          GrassBagContextMenuItem(
+            label: isWidget ? '取消小组件入口' : '设为小组件入口',
+            icon: CupertinoIcons.square_grid_2x2,
+            onTap: () => _project.setWidgetFile(isWidget ? null : node.path),
+          ),
+        ],
+        GrassBagContextMenuItem(
+          label: '复制相对路径',
+          icon: CupertinoIcons.link,
+          onTap: () async {
+            await Clipboard.setData(ClipboardData(text: node.path));
+            if (mounted) {
+              ref.read(appProvider.notifier).showToast('已复制路径：${node.path}', tone: ToastTone.ok);
+            }
+          },
+        ),
+        GrassBagContextMenuItem(
+          label: node.isFolder ? '删除文件夹' : '删除文件',
+          icon: CupertinoIcons.trash,
+          destructive: true,
+          dividerBefore: true,
+          onTap: () => unawaited(_confirmDeleteNode(node)),
+        ),
+      ],
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Editor Editing Actions & Shortcuts
+  // -------------------------------------------------------------------------
+
+  void _applyEditorTransform(TextEditingValue Function(TextEditingValue cur) fn) {
+    final next = fn(_codeCtrl.value);
+    _codeCtrl.value = next;
+    _onEditorTextChanged(next.text);
+    _editorFocus.requestFocus();
+  }
+
+  void _insertCodeAtCursor(String snippet) {
+    final val = _codeCtrl.value;
+    final sel = val.selection.isValid
+        ? val.selection
+        : TextSelection.collapsed(offset: val.text.length);
+    final start = sel.start.clamp(0, val.text.length);
+    final end = sel.end.clamp(start, val.text.length);
+    final updated = val.text.replaceRange(start, end, snippet);
+    _codeCtrl.value = TextEditingValue(
+      text: updated,
+      selection: TextSelection.collapsed(offset: start + snippet.length),
+    );
+    _onEditorTextChanged(updated);
+    _editorFocus.requestFocus();
+  }
+
+  void _jumpToLocation(String file, int line, [int col = 1]) {
+    if (_project.activeFile != file) {
+      _project.selectFile(file);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final offset = MiniAppIdeProjectController.offsetForLine(
+        _codeCtrl.text,
+        line,
+        targetColumn: col,
+      );
+      _codeCtrl.selection = TextSelection.collapsed(offset: offset);
+      _editorFocus.requestFocus();
+      if (_editorScrollCtrl.hasClients) {
+        final approxY = math.max(0.0, (line - 4) * (_editorFontSize * 1.55));
+        _editorScrollCtrl.animateTo(
+          approxY.clamp(0.0, _editorScrollCtrl.position.maxScrollExtent),
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  void _updateFindHighlight({int? jumpToIndex}) {
+    final matches = MiniAppCodeHighlightController.computeSearchMatches(
+      _codeCtrl.text,
+      _findCtrl.text,
+      caseSensitive: _findCaseSensitive,
+      useRegex: _findRegex,
+    );
+    final nextIdx = matches.isEmpty
+        ? 0
+        : (jumpToIndex ?? _activeMatchIdx).clamp(0, matches.length - 1);
+    _activeMatchIdx = nextIdx;
+    _codeCtrl.setSearchHighlight(
+      query: _showFindBar ? _findCtrl.text : '',
+      caseSensitive: _findCaseSensitive,
+      useRegex: _findRegex,
+      activeMatchIndex: nextIdx,
+    );
+    if (matches.isNotEmpty && jumpToIndex != null) {
+      final m = matches[nextIdx];
+      _codeCtrl.selection = TextSelection(baseOffset: m.start, extentOffset: m.end);
+      final pos = MiniAppIdeProjectController.lineColForOffset(_codeCtrl.text, m.start);
+      if (_editorScrollCtrl.hasClients) {
+        final approxY = math.max(0.0, (pos.line - 4) * (_editorFontSize * 1.55));
+        _editorScrollCtrl.animateTo(
+          approxY.clamp(0.0, _editorScrollCtrl.position.maxScrollExtent),
+          duration: const Duration(milliseconds: 160),
+          curve: Curves.easeOut,
+        );
+      }
+    }
+    setState(() {});
+  }
+
+  void _stepFindMatch(int delta) {
+    final matches = _codeCtrl.findSearchMatches();
+    if (matches.isEmpty) return;
+    final next = (_activeMatchIdx + delta) % matches.length;
+    _updateFindHighlight(jumpToIndex: next < 0 ? matches.length - 1 : next);
+  }
+
+  void _replaceCurrentMatch() {
+    final matches = _codeCtrl.findSearchMatches();
+    if (matches.isEmpty) return;
+    final idx = _activeMatchIdx.clamp(0, matches.length - 1);
+    final m = matches[idx];
+    final next = _codeCtrl.text.replaceRange(m.start, m.end, _replaceCtrl.text);
+    _codeCtrl.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: m.start + _replaceCtrl.text.length),
+    );
+    _onEditorTextChanged(next);
+    _updateFindHighlight(jumpToIndex: idx);
+  }
+
+  void _replaceAllMatches() {
+    final count = _project.replaceAllInActive(
+      query: _findCtrl.text,
+      replacement: _replaceCtrl.text,
+      caseSensitive: _findCaseSensitive,
+      useRegex: _findRegex,
+    );
+    if (count > 0) {
+      _updateFindHighlight();
+      _schedulePreviewReload();
+      ref.read(appProvider.notifier).showToast('已替换 $count 处匹配', tone: ToastTone.ok);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // File System Dialogs (New File, New Folder, Rename, Delete, Import Asset, Go To Line)
+  // -------------------------------------------------------------------------
+
+  Future<void> _showCreateFileDialog({String? parentFolder}) async {
+    final prefix = (parentFolder != null && parentFolder.isNotEmpty) ? '$parentFolder/' : '';
+    final ctrl = TextEditingController(text: '${prefix}components/NewView.tsx');
+    final tier = ref.read(appProvider).glassTier;
+    final path = await showGrassBagSheet<String>(
+      context,
+      title: '新建文件',
+      subtitle: '支持多级目录路径（如 components/Card.tsx、utils/api.ts、data.json）',
+      icon: CupertinoIcons.doc_append,
+      bodyBuilder: (sheetCtx) {
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            GrassBagSheetSection(
+              padding: const EdgeInsets.all(12),
+              children: [
+                GrassBagTextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  placeholder: '例如 components/Card.tsx',
+                  onSubmitted: (v) => Navigator.of(sheetCtx).pop(v),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: '取消',
+                    height: 40,
+                    tier: tier,
+                    onTap: () => Navigator.of(sheetCtx).pop(),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: GrassBagPrimaryGlassButton(
+                    label: '创建文件',
+                    height: 40,
+                    tier: tier,
+                    onTap: () => Navigator.of(sheetCtx).pop(ctrl.text),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
+    ctrl.dispose();
+    if (path == null || path.trim().isEmpty) return;
+    final err = _project.createFile(path.trim());
+    if (err != null && mounted) {
+      ref.read(appProvider.notifier).showToast(err, tone: ToastTone.warn);
+    }
+  }
+
+  Future<void> _showCreateFolderDialog({String? parentFolder}) async {
+    final prefix = (parentFolder != null && parentFolder.isNotEmpty) ? '$parentFolder/' : '';
+    final ctrl = TextEditingController(text: '${prefix}components');
+    final tier = ref.read(appProvider).glassTier;
+    final path = await showGrassBagSheet<String>(
+      context,
+      title: '新建文件夹',
+      subtitle: '组织组件、工具函数与静态资源目录',
+      icon: CupertinoIcons.folder_badge_plus,
+      bodyBuilder: (sheetCtx) {
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            GrassBagSheetSection(
+              padding: const EdgeInsets.all(12),
+              children: [
+                GrassBagTextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  placeholder: '例如 components/charts',
+                  onSubmitted: (v) => Navigator.of(sheetCtx).pop(v),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: '取消',
+                    height: 40,
+                    tier: tier,
+                    onTap: () => Navigator.of(sheetCtx).pop(),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: GrassBagPrimaryGlassButton(
+                    label: '创建目录',
+                    height: 40,
+                    tier: tier,
+                    onTap: () => Navigator.of(sheetCtx).pop(ctrl.text),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
+    ctrl.dispose();
+    if (path == null || path.trim().isEmpty) return;
+    final err = _project.createFolder(path.trim());
+    if (err != null && mounted) {
+      ref.read(appProvider.notifier).showToast(err, tone: ToastTone.warn);
+    }
+  }
+
+  Future<void> _showRenameDialog(IdeTreeNode node) async {
+    final ctrl = TextEditingController(text: node.path);
+    final tier = ref.read(appProvider).glassTier;
+    final next = await showGrassBagSheet<String>(
+      context,
+      title: node.isFolder ? '重命名文件夹' : '重命名 / 移动文件',
+      subtitle: '修改目录前缀即可直接移动文件位置',
+      icon: CupertinoIcons.pencil,
+      bodyBuilder: (sheetCtx) {
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            GrassBagSheetSection(
+              padding: const EdgeInsets.all(12),
+              children: [
+                GrassBagTextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  placeholder: node.path,
+                  onSubmitted: (v) => Navigator.of(sheetCtx).pop(v),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: '取消',
+                    height: 40,
+                    tier: tier,
+                    onTap: () => Navigator.of(sheetCtx).pop(),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: GrassBagPrimaryGlassButton(
+                    label: '确认修改',
+                    height: 40,
+                    tier: tier,
+                    onTap: () => Navigator.of(sheetCtx).pop(ctrl.text),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
+    ctrl.dispose();
+    if (next == null || next.trim().isEmpty || next.trim() == node.path) return;
+    final err = _project.renamePath(node.path, next.trim());
+    if (err != null && mounted) {
+      ref.read(appProvider.notifier).showToast(err, tone: ToastTone.warn);
+    }
+  }
+
+  Future<void> _confirmDeleteNode(IdeTreeNode node) async {
+    final ok = await showGrassBagConfirmDialog(
+      context,
+      title: node.isFolder ? '删除文件夹「${node.name}」' : '删除文件「${node.name}」',
+      message: node.isFolder
+          ? '将删除该目录及其全部子文件（可通过撤销恢复）。'
+          : '确定从工程中移除「${node.path}」吗？',
+      confirmLabel: '删除',
+      cancelLabel: '取消',
+      isDestructive: true,
+    );
+    if (!ok) return;
+    final err = _project.deletePath(node.path);
+    if (err != null && mounted) {
+      ref.read(appProvider.notifier).showToast(err, tone: ToastTone.warn);
+    }
+  }
+
+  Future<void> _importAssetFile({String? parentFolder}) async {
+    try {
+      final picked = await GrassBagNativeBridge.instance.pickAttachment(mime: '*/*');
+      if (picked == null) return;
+      if (picked.error != null && picked.error!.isNotEmpty) {
+        if (mounted) {
+          ref.read(appProvider.notifier).showToast(picked.error!, tone: ToastTone.info);
+        }
+        return;
+      }
+      if (picked.bytes.isEmpty) return;
+      final prefix = (parentFolder != null && parentFolder.isNotEmpty) ? '$parentFolder/' : 'assets/';
+      final dot = picked.name.lastIndexOf('.');
+      final ext = dot >= 0 ? picked.name.substring(dot + 1).toLowerCase() : '';
+      final mime = switch (ext) {
+        'png' => 'image/png',
+        'jpg' || 'jpeg' => 'image/jpeg',
+        'webp' => 'image/webp',
+        'gif' => 'image/gif',
+        'svg' => 'image/svg+xml',
+        'json' => 'application/json',
+        'ts' || 'tsx' || 'js' || 'jsx' || 'md' || 'txt' || 'css' => 'text/plain',
+        _ => 'application/octet-stream',
+      };
+      final rawPath = (ext == 'ts' || ext == 'tsx' || ext == 'js' || ext == 'jsx' || ext == 'json')
+          ? (parentFolder != null && parentFolder.isNotEmpty ? '$parentFolder/${picked.name}' : picked.name)
+          : '$prefix${picked.name}';
+      final err = _project.importAssetBytes(rawPath: rawPath, bytes: picked.bytes, mimeType: mime);
+      if (!mounted) return;
+      if (err != null) {
+        ref.read(appProvider.notifier).showToast(err, tone: ToastTone.warn);
+      } else {
+        ref.read(appProvider.notifier).showToast('已导入资源：$rawPath', tone: ToastTone.ok);
+      }
+    } catch (e) {
+      if (mounted) {
+        ref.read(appProvider.notifier).showToast('导入文件失败：$e', tone: ToastTone.error);
+      }
+    }
+  }
+
+  Future<void> _showGoToLineDialog() async {
+    final ctrl = TextEditingController(text: '$_cursorLine');
+    final tier = ref.read(appProvider).glassTier;
+    final val = await showGrassBagSheet<String>(
+      context,
+      title: '跳转到行',
+      subtitle: '输入目标行号（1 - ${_codeCtrl.text.split('\n').length}）',
+      icon: CupertinoIcons.arrow_turn_down_right,
+      bodyBuilder: (sheetCtx) {
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            GrassBagSheetSection(
+              padding: const EdgeInsets.all(12),
+              children: [
+                GrassBagTextField(
+                  controller: ctrl,
+                  autofocus: true,
+                  keyboardType: TextInputType.number,
+                  placeholder: '行号',
+                  onSubmitted: (v) => Navigator.of(sheetCtx).pop(v),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            GrassBagPrimaryGlassButton(
+              label: '跳转',
+              height: 40,
+              tier: tier,
+              onTap: () => Navigator.of(sheetCtx).pop(ctrl.text),
+            ),
+          ],
+        );
+      },
+    );
+    ctrl.dispose();
+    final lineNum = int.tryParse(val?.trim() ?? '');
+    if (lineNum != null && lineNum > 0) {
+      _jumpToLocation(_project.activeFile, lineNum);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Automated 3-Stage Self-Test, Skills Manager & Skill Sync
+  // -------------------------------------------------------------------------
+
+  Future<void> _runFullSelfTest({bool showToastOnDone = true}) async {
+    if (_isRunningTests) return;
+    GrassBagHaptics.selection();
+    setState(() => _isRunningTests = true);
+    try {
+      _project.revalidate();
+      final appState = ref.read(appProvider);
+      final report = await GbMiniAppTestRunner.runFullSuite(
+        _project.package,
+        overrideFiles: _project.files,
+        appState: appState,
+      );
+      if (!mounted) return;
+      setState(() {
+        _lastTestReport = report;
+        _previewNonce++;
+      });
+      if (showToastOnDone) {
+        ref.read(appProvider.notifier).showToast(
+              report.passed
+                  ? '全套自测通过 · ${report.score}/100 分（${report.renderedNodeCount} 组件 · ${report.elapsedMs}ms）'
+                  : '自测发现 ${report.failCount} 项错误，可交给主对话 AI 一键修复',
+              tone: report.passed ? ToastTone.ok : ToastTone.warn,
+            );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRunningTests = false);
+      }
+    }
+  }
+
+  Future<void> _showAppSkillsManagerSheet() async {
+    final appCtrl = ref.read(appProvider.notifier);
+    final tier = ref.read(appProvider).glassTier;
+    await GbMiniAppSkillRegistry.instance.ensureLoaded();
+    if (!mounted) return;
+
+    await showGrassBagSheet<void>(
+      context,
+      title: '小程序 AI 技能 (Skills)',
+      subtitle: '注册后的技能可被 DSH 主对话 AI 与 /miniapp 命令直接调用',
+      icon: CupertinoIcons.bolt_fill,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final skills = GbMiniAppSkillSpec.extractFromPackage(
+              _project.package,
+              overrideFiles: _project.files,
+            );
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (skills.isEmpty)
+                  GrassBagSheetSection(
+                    padding: const EdgeInsets.all(14),
+                    children: [
+                      Text(
+                        '当前小程序尚未注册 AI 技能。\n点击下方「让主对话注册技能」，DSH 主对话 AI 会自动在 script.json 与 skills.ts 中声明可调用的后台/前台技能！',
+                        style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
+                      ),
+                    ],
+                  )
+                else
+                  GrassBagSheetSection(
+                    dividerIndent: 14,
+                    children: [
+                      for (final s in skills)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(CupertinoIcons.bolt_circle_fill, size: 17, color: t.primary),
+                                  const SizedBox(width: 7),
+                                  Expanded(
+                                    child: Text(
+                                      '${s.name} (${s.id})',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 13.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: t.text,
+                                      ),
+                                    ),
+                                  ),
+                                  _buildTinyPill(
+                                    t,
+                                    label: s.mode == 'foreground' ? '前台界面' : '后台执行',
+                                    color: s.mode == 'foreground' ? t.dusk : t.ok,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  GrassBagGlassSwitch(
+                                    value: GbMiniAppSkillRegistry.instance
+                                            .findSkill(_project.package.id, s.id)
+                                            ?.enabled ??
+                                        s.enabled,
+                                    tier: tier,
+                                    onChanged: (v) async {
+                                      await GbMiniAppSkillRegistry.instance
+                                          .setSkillEnabled(_project.package.id, s.id, v);
+                                      setSheetState(() {});
+                                    },
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                s.description,
+                                style: TextStyle(fontSize: 12, height: 1.4, color: t.text2),
+                              ),
+                              const SizedBox(height: 6),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      s.slashCommand,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: 'SF Mono',
+                                        fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                                        fontSize: 11,
+                                        color: t.text3,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  GrassBagFilterChip(
+                                    label: '试跑技能',
+                                    icon: CupertinoIcons.play_fill,
+                                    selected: true,
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                    fontSize: 11.5,
+                                    onTap: () {
+                                      Navigator.of(sheetCtx).pop();
+                                      unawaited(_showSkillInteractiveTesterSheet(s));
+                                    },
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GrassBagPrimaryGlassButton(
+                        label: skills.isEmpty ? '让主对话注册技能' : '让主对话新增技能',
+                        icon: CupertinoIcons.sparkles,
+                        height: 40,
+                        tier: tier,
+                        onTap: () {
+                          Navigator.of(sheetCtx).pop();
+                          unawaited(
+                            _handOffToMainDshChat(
+                              instruction:
+                                  '请为当前小程序设计并注册实用的 AI 技能（script.json + skills.ts），并确保通过全部自动化测试。',
+                              autoSend: true,
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    GrassBagSecondaryGlassButton(
+                      label: '同步到 DSH',
+                      icon: CupertinoIcons.arrow_2_circlepath,
+                      height: 40,
+                      tier: tier,
+                      onTap: () async {
+                        await _saveProject(silent: true);
+                        final ok = await appCtrl.syncMiniAppCatalogNow();
+                        appCtrl.showToast(
+                          ok
+                              ? '已将 ${skills.length} 项小程序技能同步到 DSH 主对话'
+                              : '已本地保存（连接 dsh-gbridge 后将自动同步到主对话）',
+                          tone: ok ? ToastTone.ok : ToastTone.info,
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _showSkillInteractiveTesterSheet(GbMiniAppSkillSpec skill) async {
+    final appState = ref.read(appProvider);
+    final appCtrl = ref.read(appProvider.notifier);
+    final tier = appState.glassTier;
+    final controllers = <String, TextEditingController>{
+      for (final p in skill.parameters)
+        p.name: TextEditingController(text: p.defaultValue?.toString() ?? ''),
+    };
+    final rawJsonCtrl = TextEditingController(text: '{}');
+    GbMiniAppSkillExecutionResult? lastResult;
+    var running = false;
+
+    await showGrassBagSheet<void>(
+      context,
+      title: '试跑技能 · ${skill.name}',
+      subtitle: '${skill.appId}.${skill.id} · ${skill.mode == "foreground" ? "前台模式" : "后台无痕模式"}',
+      icon: CupertinoIcons.play_circle_fill,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            Future<void> executeSkill() async {
+              final args = <String, dynamic>{};
+              if (skill.parameters.isNotEmpty) {
+                for (final p in skill.parameters) {
+                  final raw = controllers[p.name]!.text.trim();
+                  if (raw.isEmpty) continue;
+                  if (p.type == 'number' || p.type == 'integer') {
+                    args[p.name] = num.tryParse(raw) ?? raw;
+                  } else if (p.type == 'boolean') {
+                    args[p.name] = raw.toLowerCase() == 'true' || raw == '1';
+                  } else if (p.type == 'object' || p.type == 'array') {
+                    try {
+                      args[p.name] = jsonDecode(raw);
+                    } catch (_) {
+                      args[p.name] = raw;
+                    }
+                  } else {
+                    args[p.name] = raw;
+                  }
+                }
+              } else if (rawJsonCtrl.text.trim().isNotEmpty) {
+                try {
+                  final decoded = jsonDecode(rawJsonCtrl.text.trim());
+                  if (decoded is Map) args.addAll(Map<String, dynamic>.from(decoded));
+                } catch (_) {}
+              }
+              setSheetState(() => running = true);
+              final res = await GbMiniAppSkillRegistry.instance.invokeSkill(
+                appId: _project.package.id,
+                skillId: skill.id,
+                args: args,
+                caller: 'studio_tester',
+                packageOverride: _project.package,
+                filesOverride: _project.files,
+                appState: appState,
+                appController: appCtrl,
+                contextGetter: () => mounted ? context : null,
+              );
+              if (!sheetCtx.mounted) return;
+              setSheetState(() {
+                running = false;
+                lastResult = res;
+              });
+              _reloadPreviewNow();
+            }
+
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                GrassBagSheetSection(
+                  padding: const EdgeInsets.all(12),
+                  children: [
+                    if (skill.parameters.isEmpty)
+                      GrassBagTextField(
+                        controller: rawJsonCtrl,
+                        placeholder: '可选 JSON 参数，例如 {}',
+                        maxLines: 2,
+                      )
+                    else
+                      for (final p in skill.parameters) ...[
+                        Text(
+                          '${p.name} (${p.type}${p.required ? " · 必填" : ""})',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: t.text2),
+                        ),
+                        const SizedBox(height: 4),
+                        GrassBagTextField(
+                          controller: controllers[p.name]!,
+                          placeholder: p.description.isNotEmpty ? p.description : '输入 ${p.name}',
+                        ),
+                        const SizedBox(height: 8),
+                      ],
+                  ],
+                ),
+                const SizedBox(height: 10),
+                GrassBagPrimaryGlassButton(
+                  label: running ? '正在执行技能…' : '立即试跑并刷新预览',
+                  icon: CupertinoIcons.play_fill,
+                  height: 40,
+                  tier: tier,
+                  onTap: running ? null : () => unawaited(executeSkill()),
+                ),
+                if (lastResult != null) ...[
+                  const SizedBox(height: 12),
+                  GrassBagStatusBanner(
+                    tone: lastResult!.ok ? GrassBagBannerTone.ok : GrassBagBannerTone.error,
+                    title: lastResult!.ok
+                        ? lastResult!.summary
+                        : (lastResult!.error ?? '执行失败'),
+                    message: lastResult!.data != null
+                        ? const JsonEncoder.withIndent('  ').convert(lastResult!.data)
+                        : '执行耗时 ${lastResult!.durationMs}ms',
+                  ),
+                ],
+              ],
+            );
+          },
+        );
+      },
+    );
+    for (final c in controllers.values) {
+      c.dispose();
+    }
+    rawJsonCtrl.dispose();
+  }
+
+  Future<void> _showSkillManagerSheet() async {
+    final tier = ref.read(appProvider).glassTier;
+    final appCtrl = ref.read(appProvider.notifier);
+    await showGrassBagSheet<void>(
+      context,
+      title: GbMiniAppAiSkill.skillTitle,
+      subtitle: '内置 Skill ID: ${GbMiniAppAiSkill.skillName} · v${GbMiniAppAiSkill.skillVersion} · 全预设通用',
+      icon: CupertinoIcons.sparkles,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                GrassBagSheetSection(
+                  padding: const EdgeInsets.all(14),
+                  children: [
+                    Text(
+                      '本 Skill 完整定义了 GrassBag 原生小程序引擎（严格对齐官方 scriptingapp.github.io/zh/ 文档、全部 SwiftUI/Scripting 组件与 API、modifiers() 链式修饰器、GrassBag 扩展能力与原生 miniapp_* 工具闭环）。你在主对话使用任意 DSH 预设均可直接构建、调试与迭代小程序。',
+                      style: TextStyle(fontSize: 12.5, height: 1.5, color: t.text2),
+                    ),
+                    if (_skillSynced && _skillSyncPath != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        '已同步到本机 DSH Skill 目录：$_skillSyncPath',
+                        style: TextStyle(fontSize: 11.5, color: t.ok, fontWeight: FontWeight.w600),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 10),
+                GrassBagCard(
+                  borderRadius: 14,
+                  padding: const EdgeInsets.all(12),
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 220),
+                    child: SingleChildScrollView(
+                      child: SelectableText(
+                        GbMiniAppAiSkill.skillMarkdown,
+                        style: TextStyle(
+                          fontFamily: 'SF Mono',
+                          fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                          fontSize: 11.5,
+                          height: 1.45,
+                          color: t.text2,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GrassBagSecondaryGlassButton(
+                        label: '复制 SKILL.md',
+                        icon: CupertinoIcons.doc_on_doc,
+                        height: 40,
+                        tier: tier,
+                        onTap: () async {
+                          await Clipboard.setData(
+                            const ClipboardData(text: GbMiniAppAiSkill.skillMarkdown),
+                          );
+                          appCtrl.showToast('已复制完整 SKILL.md', tone: ToastTone.ok);
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: GrassBagPrimaryGlassButton(
+                        label: _skillSynced ? '重新同步到 DSH' : '一键安装到本机 DSH',
+                        icon: CupertinoIcons.arrow_down_doc_fill,
+                        height: 40,
+                        tier: tier,
+                        onTap: () async {
+                          final res = await GbMiniAppAiSkill.installToLocalDsh();
+                          if (res.ok && mounted) {
+                            setState(() {
+                              _skillSynced = true;
+                              _skillSyncPath = res.path;
+                            });
+                          }
+                          setSheetState(() {});
+                          if (res.ok) {
+                            appCtrl.showToast(
+                              '已写入 ${res.path}，任意 DSH 预设均可使用 /skill:${GbMiniAppAiSkill.skillName}',
+                              tone: ToastTone.ok,
+                            );
+                          } else {
+                            appCtrl.showToast(res.error ?? '当前平台不支持本地目录写入', tone: ToastTone.info);
+                          }
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Future<void> _showPasteExternalAiSheet() async {
+    final ctrl = TextEditingController();
+    final tier = ref.read(appProvider).glassTier;
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    if (clip?.text != null && clip!.text!.trim().isNotEmpty) {
+      ctrl.text = clip.text!;
+    }
+    if (!mounted) {
+      ctrl.dispose();
+      return;
+    }
+    final raw = await showGrassBagSheet<String>(
+      context,
+      title: '粘贴外部 AI 代码补丁',
+      subtitle: '支持 gb-miniapp-patch JSON、多文件代码块或单文件 TSX/JSON 代码',
+      icon: CupertinoIcons.doc_on_clipboard,
+      bodyBuilder: (sheetCtx) {
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            GrassBagSheetSection(
+              padding: const EdgeInsets.all(12),
+              children: [
+                GrassBagTextField(
+                  controller: ctrl,
+                  maxLines: 8,
+                  minLines: 5,
+                  placeholder: '粘贴任意 AI 生成的代码或 gb-miniapp-patch 补丁…',
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: '取消',
+                    height: 40,
+                    tier: tier,
+                    onTap: () => Navigator.of(sheetCtx).pop(),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: GrassBagPrimaryGlassButton(
+                    label: '解析补丁',
+                    icon: CupertinoIcons.wand_stars,
+                    height: 40,
+                    tier: tier,
+                    onTap: () => Navigator.of(sheetCtx).pop(ctrl.text),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
+    ctrl.dispose();
+    if (raw == null || raw.trim().isEmpty || !mounted) return;
+    final patch = GbMiniAppAiPatch.parseFromResponse(
+      raw,
+      currentFiles: _project.files,
+      activeFile: _project.activeFile,
+      isScriptingProject: _project.isScripting,
+    );
+    if (patch == null || patch.isEmpty) {
+      ref.read(appProvider.notifier).showToast(
+            '未识别到有效代码块，请确认包含 TSX/JSON 代码块或 gb-miniapp-patch',
+            tone: ToastTone.warn,
+          );
+      return;
+    }
+
+    final confirm = await showGrassBagSheet<bool>(
+      context,
+      title: '确认应用补丁',
+      subtitle: '${patch.changes.length} 项文件变更 · ${patch.summary}',
+      icon: CupertinoIcons.wand_stars,
+      bodyBuilder: (sheetCtx) {
+        final t = GrassBagTokens.of(sheetCtx);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (patch.hasErrors) ...[
+              GrassBagStatusBanner(
+                tone: GrassBagBannerTone.warn,
+                title: '补丁预检存在提示',
+                message: patch.validationErrors.take(3).join('\n'),
+              ),
+              const SizedBox(height: 10),
+            ],
+            GrassBagSheetSection(
+              dividerIndent: 14,
+              children: [
+                for (final c in patch.changes)
+                  GrassBagListTile(
+                    leading: Icon(
+                      c.kind == 'delete'
+                          ? CupertinoIcons.trash
+                          : (c.kind == 'add' ? CupertinoIcons.plus_circle_fill : CupertinoIcons.pencil_circle_fill),
+                      size: 18,
+                      color: c.kind == 'delete' ? t.err : (c.kind == 'add' ? t.ok : t.primary),
+                    ),
+                    title: Text(c.path, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: c.validationError != null
+                        ? Text(c.validationError!, style: TextStyle(color: t.err, fontSize: 11.5))
+                        : Text('+${c.addedLines} / -${c.removedLines} 行', style: TextStyle(color: t.text3, fontSize: 11.5)),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: GrassBagSecondaryGlassButton(
+                    label: '取消',
+                    height: 40,
+                    tier: tier,
+                    onTap: () => Navigator.of(sheetCtx).pop(false),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: GrassBagPrimaryGlassButton(
+                    label: '应用并刷新预览',
+                    icon: CupertinoIcons.checkmark_alt,
+                    height: 40,
+                    tier: tier,
+                    onTap: () => Navigator.of(sheetCtx).pop(true),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirm == true && mounted) {
+      _project.applyAiPatch(patch);
+      _reloadPreviewNow();
+      ref.read(appProvider.notifier).showToast(
+            '已应用 ${patch.changes.length} 项文件变更，可在更多菜单中回滚',
+            tone: ToastTone.ok,
+          );
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Main Build
+  // -------------------------------------------------------------------------
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final appState = ref.watch(appProvider);
+    final isWide = MediaQuery.sizeOf(context).width >= 960;
+
+    return PopScope(
+      canPop: !_project.hasUnsavedChanges,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) return;
+        final leave = await _confirmLeaveIfDirty();
+        if (leave && context.mounted) {
+          Navigator.of(context).pop();
+        }
+      },
+      child: CallbackShortcuts(
+        bindings: <ShortcutActivator, VoidCallback>{
+          const SingleActivator(LogicalKeyboardKey.keyS, meta: true): () => unawaited(_saveProject()),
+          const SingleActivator(LogicalKeyboardKey.keyS, control: true): () => unawaited(_saveProject()),
+          const SingleActivator(LogicalKeyboardKey.keyF, meta: true): () => setState(() {
+                _showFindBar = true;
+                _updateFindHighlight();
+              }),
+          const SingleActivator(LogicalKeyboardKey.keyF, control: true): () => setState(() {
+                _showFindBar = true;
+                _updateFindHighlight();
+              }),
+          const SingleActivator(LogicalKeyboardKey.keyG, meta: true): () => unawaited(_showGoToLineDialog()),
+          const SingleActivator(LogicalKeyboardKey.keyG, control: true): () => unawaited(_showGoToLineDialog()),
+          const SingleActivator(LogicalKeyboardKey.slash, meta: true): () =>
+              _applyEditorTransform(MiniAppIdeProjectController.toggleLineComment),
+          const SingleActivator(LogicalKeyboardKey.slash, control: true): () =>
+              _applyEditorTransform(MiniAppIdeProjectController.toggleLineComment),
+          const SingleActivator(LogicalKeyboardKey.keyZ, meta: true): () {
+            if (_project.undo()) _schedulePreviewReload();
+          },
+          const SingleActivator(LogicalKeyboardKey.keyZ, control: true): () {
+            if (_project.undo()) _schedulePreviewReload();
+          },
+          const SingleActivator(LogicalKeyboardKey.keyZ, meta: true, shift: true): () {
+            if (_project.redo()) _schedulePreviewReload();
+          },
+          const SingleActivator(LogicalKeyboardKey.keyZ, control: true, shift: true): () {
+            if (_project.redo()) _schedulePreviewReload();
+          },
+        },
+        child: GrassBagGlassPage(
+          child: Scaffold(
+            backgroundColor: Colors.transparent,
+            body: Stack(
+              fit: StackFit.expand,
+              children: [
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _buildTopToolbar(context, t, appState, isWide: isWide),
+                    Expanded(
+                      child: isWide
+                          ? _buildDesktopWorkbench(context, t, appState)
+                          : _buildMobileWorkbench(context, t, appState),
+                    ),
+                    _buildStatusBar(context, t, appState, isWide: isWide),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Unified Liquid Glass Top Studio Header
+  // -------------------------------------------------------------------------
+
+  Widget _buildTopToolbar(
+    BuildContext context,
+    GrassBagTokens t,
+    GrassBagAppState appState, {
+    required bool isWide,
+  }) {
+    final tier = appState.glassTier;
+    final metrics = GbViewportMetrics.of(context);
+    final topPad = metrics.isMacOs
+        ? (metrics.macTitlebarHeight + 4.0)
+        : (metrics.effectiveTopInset + 6.0);
+    final hasErr = _project.hasErrors || (_lastTestReport != null && !_lastTestReport!.passed);
+
+    final bar = Padding(
+      padding: EdgeInsets.fromLTRB(12, topPad, 12, 6),
+      child: GrassBagGlassBarLayer(
+        tier: tier,
+        child: Row(
+          children: [
+            GrassBagGlassCircleButton(
+              icon: CupertinoIcons.chevron_back,
+              tooltip: '返回小程序中心',
+              size: 38,
+              iconSize: 18,
+              tier: tier,
+              useOwnLayer: false,
+              onTap: () async {
+                if (await _confirmLeaveIfDirty() && context.mounted) {
+                  Navigator.of(context).pop();
+                }
+              },
+            ),
+            const SizedBox(width: 8),
+            GrassBagSquircleIcon(
+              icon: GrassBagUiAdapter.resolveIcon(
+                _project.package.icon,
+                fallback: CupertinoIcons.cube_box_fill,
+              ),
+              color: t.primary,
+              size: 32,
+              iconSize: 16,
+              filled: true,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          _project.package.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 14.5,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.2,
+                            color: t.text,
+                          ),
+                        ),
+                      ),
+                      if (_project.hasUnsavedChanges) ...[
+                        const SizedBox(width: 5),
+                        Container(
+                          width: 6.5,
+                          height: 6.5,
+                          decoration: BoxDecoration(color: t.warn, shape: BoxShape.circle),
+                        ),
+                      ],
+                    ],
+                  ),
+                  Text(
+                    isWide
+                        ? '${_project.isScripting ? "Scripting TSX" : "声明式 JSON"} · ${_project.files.length} 个文件'
+                        : _project.activeFile.split('/').last,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 11, color: t.text3),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 6),
+            if (isWide) ...[
+              GrassBagGlassCircleButton(
+                icon: CupertinoIcons.arrow_uturn_left,
+                tooltip: '撤销 (⌘Z)',
+                size: 34,
+                iconSize: 15,
+                iconColor: _project.canUndo ? t.text : t.text3.withValues(alpha: 0.4),
+                tier: tier,
+                useOwnLayer: false,
+                onTap: () {
+                  if (_project.canUndo) {
+                    _project.undo();
+                    _schedulePreviewReload();
+                  }
+                },
+              ),
+              const SizedBox(width: 4),
+              GrassBagGlassCircleButton(
+                icon: CupertinoIcons.arrow_uturn_right,
+                tooltip: '重做 (⇧⌘Z)',
+                size: 34,
+                iconSize: 15,
+                iconColor: _project.canRedo ? t.text : t.text3.withValues(alpha: 0.4),
+                tier: tier,
+                useOwnLayer: false,
+                onTap: () {
+                  if (_project.canRedo) {
+                    _project.redo();
+                    _schedulePreviewReload();
+                  }
+                },
+              ),
+              const SizedBox(width: 6),
+              GrassBagGlassCircleButton(
+                icon: CupertinoIcons.sidebar_left,
+                tooltip: _showExplorerSidebar ? '隐藏侧边栏' : '显示侧边栏',
+                size: 34,
+                iconSize: 16,
+                iconColor: _showExplorerSidebar ? t.primary : t.text2,
+                tintColor: _showExplorerSidebar
+                    ? t.primary.withValues(alpha: t.isDark ? 0.2 : 0.12)
+                    : null,
+                tier: tier,
+                useOwnLayer: false,
+                onTap: () => setState(() => _showExplorerSidebar = !_showExplorerSidebar),
+              ),
+              const SizedBox(width: 4),
+              GrassBagGlassCircleButton(
+                icon: CupertinoIcons.sidebar_right,
+                tooltip: _showRightDock ? '隐藏实时预览' : '显示实时预览',
+                size: 34,
+                iconSize: 16,
+                iconColor: _showRightDock ? t.primary : t.text2,
+                tintColor: _showRightDock
+                    ? t.primary.withValues(alpha: t.isDark ? 0.2 : 0.12)
+                    : null,
+                tier: tier,
+                useOwnLayer: false,
+                onTap: () => setState(() => _showRightDock = !_showRightDock),
+              ),
+              const SizedBox(width: 8),
+            ],
+            KeyedSubtree(
+              key: _aiMenuBtnKey,
+              child: GrassBagGlassPillButton(
+                height: 36,
+                padding: EdgeInsets.symmetric(horizontal: isWide ? 13 : 10),
+                tier: tier,
+                useOwnLayer: false,
+                tintColor: (hasErr ? t.err : t.primary).withValues(alpha: t.isDark ? 0.24 : 0.14),
+                onTap: () => unawaited(_showDshCollaborationMenu()),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      CupertinoIcons.sparkles,
+                      size: 14,
+                      color: hasErr ? t.err : t.primary,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      isWide ? '主对话 AI' : 'AI',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: hasErr ? t.err : t.primary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            KeyedSubtree(
+              key: _moreMenuBtnKey,
+              child: GrassBagGlassCircleButton(
+                icon: CupertinoIcons.ellipsis,
+                tooltip: '更多工程操作',
+                size: 36,
+                iconSize: 17,
+                tier: tier,
+                useOwnLayer: false,
+                onTap: () => unawaited(_showMoreProjectMenu()),
+              ),
+            ),
+            const SizedBox(width: 6),
+            GrassBagPrimaryGlassButton(
+              label: '保存',
+              icon: isWide ? CupertinoIcons.floppy_disk : null,
+              height: 36,
+              tier: tier,
+              onTap: () => unawaited(_saveProject()),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (metrics.isMacOs) {
+      return Stack(
+        children: [
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            height: metrics.macTitlebarHeight,
+            child: const GrassBagMacWindowDragArea(),
+          ),
+          bar,
+        ],
+      );
+    }
+    return bar;
+  }
+
+  // -------------------------------------------------------------------------
+  // Desktop 3-Pane Liquid Glass Workbench (Explorer | Code | Live Preview)
+  // -------------------------------------------------------------------------
+
+  Widget _buildDesktopWorkbench(
+    BuildContext context,
+    GrassBagTokens t,
+    GrassBagAppState appState,
+  ) {
+    final screenWidth = MediaQuery.sizeOf(context).width;
+    final previewWidth = (screenWidth * 0.30).clamp(340.0, 440.0);
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Left Floating Activity Rail
+          _buildGlassPanel(
+            t,
+            width: 48,
+            child: Column(
+              children: [
+                const SizedBox(height: 8),
+                _buildRailButton(
+                  t,
+                  icon: CupertinoIcons.folder,
+                  tooltip: '文件资源管理器',
+                  active: _showExplorerSidebar && _sidebarTab == _DesktopSidebarTab.explorer,
+                  onTap: () => setState(() {
+                    if (_showExplorerSidebar && _sidebarTab == _DesktopSidebarTab.explorer) {
+                      _showExplorerSidebar = false;
+                    } else {
+                      _showExplorerSidebar = true;
+                      _sidebarTab = _DesktopSidebarTab.explorer;
+                    }
+                  }),
+                ),
+                _buildRailButton(
+                  t,
+                  icon: CupertinoIcons.search,
+                  tooltip: '跨文件搜索',
+                  active: _showExplorerSidebar && _sidebarTab == _DesktopSidebarTab.search,
+                  onTap: () => setState(() {
+                    if (_showExplorerSidebar && _sidebarTab == _DesktopSidebarTab.search) {
+                      _showExplorerSidebar = false;
+                    } else {
+                      _showExplorerSidebar = true;
+                      _sidebarTab = _DesktopSidebarTab.search;
+                    }
+                  }),
+                ),
+                _buildRailButton(
+                  t,
+                  icon: CupertinoIcons.sparkles,
+                  tooltip: '内置 Skill 与代码片段',
+                  active: _showExplorerSidebar && _sidebarTab == _DesktopSidebarTab.skillAndSnippets,
+                  onTap: () => setState(() {
+                    if (_showExplorerSidebar && _sidebarTab == _DesktopSidebarTab.skillAndSnippets) {
+                      _showExplorerSidebar = false;
+                    } else {
+                      _showExplorerSidebar = true;
+                      _sidebarTab = _DesktopSidebarTab.skillAndSnippets;
+                    }
+                  }),
+                ),
+                const Spacer(),
+                _buildRailButton(
+                  t,
+                  icon: CupertinoIcons.checkmark_shield,
+                  tooltip: '自动化测试',
+                  active: _showBottomDrawer && _bottomTab == _BottomDrawerTab.tests,
+                  onTap: () => setState(() {
+                    if (_showBottomDrawer && _bottomTab == _BottomDrawerTab.tests) {
+                      _showBottomDrawer = false;
+                    } else {
+                      _showBottomDrawer = true;
+                      _bottomTab = _BottomDrawerTab.tests;
+                    }
+                  }),
+                ),
+                _buildRailButton(
+                  t,
+                  icon: CupertinoIcons.exclamationmark_triangle,
+                  tooltip: '问题诊断 (${_project.diagnostics.length})',
+                  badgeCount: _project.diagnostics.length,
+                  active: _showBottomDrawer && _bottomTab == _BottomDrawerTab.problems,
+                  onTap: () => setState(() {
+                    if (_showBottomDrawer && _bottomTab == _BottomDrawerTab.problems) {
+                      _showBottomDrawer = false;
+                    } else {
+                      _showBottomDrawer = true;
+                      _bottomTab = _BottomDrawerTab.problems;
+                    }
+                  }),
+                ),
+                _buildRailButton(
+                  t,
+                  icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                  tooltip: '运行日志 (${_consoleLogs.length})',
+                  active: _showBottomDrawer && _bottomTab == _BottomDrawerTab.console,
+                  onTap: () => setState(() {
+                    if (_showBottomDrawer && _bottomTab == _BottomDrawerTab.console) {
+                      _showBottomDrawer = false;
+                    } else {
+                      _showBottomDrawer = true;
+                      _bottomTab = _BottomDrawerTab.console;
+                    }
+                  }),
+                ),
+                const SizedBox(height: 8),
+              ],
+            ),
+          ),
+
+          // Left Sidebar Panel
+          if (_showExplorerSidebar) ...[
+            const SizedBox(width: 8),
+            _buildGlassPanel(
+              t,
+              width: 248,
+              child: switch (_sidebarTab) {
+                _DesktopSidebarTab.explorer => _buildExplorerPane(context, t),
+                _DesktopSidebarTab.search => _buildGlobalSearchPane(context, t),
+                _DesktopSidebarTab.skillAndSnippets => _buildSkillAndSnippetsPane(context, t),
+              },
+            ),
+          ],
+
+          // Center Code Editor + Optional Bottom Drawer
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(
+                  child: _buildGlassPanel(
+                    t,
+                    child: _buildEditorWorkspace(context, t, isWide: true),
+                  ),
+                ),
+                if (_showBottomDrawer) ...[
+                  const SizedBox(height: 8),
+                  _buildGlassPanel(
+                    t,
+                    height: 210,
+                    child: _buildBottomProblemsAndConsole(context, t),
+                  ),
+                ],
+              ],
+            ),
+          ),
+
+          // Right Focused Live Preview Panel
+          if (_showRightDock) ...[
+            const SizedBox(width: 8),
+            _buildGlassPanel(
+              t,
+              width: previewWidth,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    height: 40,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Row(
+                      children: [
+                        Icon(CupertinoIcons.play_circle_fill, size: 15, color: t.primary),
+                        const SizedBox(width: 6),
+                        Text(
+                          '实时预览',
+                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: t.text),
+                        ),
+                        const Spacer(),
+                        _IdeIconButton(
+                          icon: _previewMobileFrame
+                              ? CupertinoIcons.device_phone_portrait
+                              : CupertinoIcons.rectangle_expand_vertical,
+                          tooltip: _previewMobileFrame ? '切换铺满视口' : '切换手机视口',
+                          size: 28,
+                          onTap: () => setState(() => _previewMobileFrame = !_previewMobileFrame),
+                        ),
+                        const SizedBox(width: 2),
+                        _IdeIconButton(
+                          icon: CupertinoIcons.refresh,
+                          tooltip: '热重载预览',
+                          size: 28,
+                          onTap: _reloadPreviewNow,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Divider(height: 1, thickness: 0.6, color: t.sep),
+                  Expanded(child: _buildLivePreviewPane(context, t)),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Mobile 4-Tab Liquid Glass Workbench (GrassBagSegmentedControl — Zero Squishing!)
+  // -------------------------------------------------------------------------
+
+  Widget _buildMobileWorkbench(
+    BuildContext context,
+    GrassBagTokens t,
+    GrassBagAppState appState,
+  ) {
+    final tier = appState.glassTier;
+    final diagCount = _project.diagnostics.length;
+    final labels = <String>[
+      '文件',
+      '代码',
+      '预览',
+      diagCount > 0 ? '自测($diagCount)' : '自测',
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
+          child: GrassBagSegmentedControl(
+            labels: labels,
+            selectedIndex: _mobileTab.clamp(0, labels.length - 1),
+            tier: tier,
+            height: 36,
+            onSelected: (i) => setState(() => _mobileTab = i),
+          ),
+        ),
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+            child: _buildGlassPanel(
+              t,
+              child: switch (_mobileTab) {
+                0 => _buildExplorerPane(context, t, switchToCodeOnOpen: true),
+                1 => _buildEditorWorkspace(context, t, isWide: false),
+                2 => _buildLivePreviewPane(context, t),
+                _ => _buildBottomProblemsAndConsole(context, t),
+              },
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildGlassPanel(
+    GrassBagTokens t, {
+    required Widget child,
+    double? width,
+    double? height,
+  }) {
+    final shape = RoundedSuperellipseBorder(
+      borderRadius: BorderRadius.circular(18),
+      side: BorderSide(
+        color: t.isDark
+            ? Colors.white.withValues(alpha: 0.09)
+            : Colors.black.withValues(alpha: 0.06),
+        width: 0.7,
+      ),
+    );
+    return Container(
+      width: width,
+      height: height,
+      decoration: ShapeDecoration(
+        color: t.card.withValues(alpha: t.isDark ? 0.76 : 0.88),
+        shape: shape,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: child,
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Left Sidebar: Explorer / Global Search / Skill & Snippets
+  // -------------------------------------------------------------------------
+
+  Widget _buildExplorerPane(
+    BuildContext context,
+    GrassBagTokens t, {
+    bool switchToCodeOnOpen = false,
+  }) {
+    final rows = _project.buildVisibleTreeRows(filter: _treeFilterCtrl.text);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 8, 6),
+          child: Row(
+            children: [
+              Text(
+                '文件管理 (${_project.files.length})',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text2),
+              ),
+              const Spacer(),
+              if (_project.isScripting) ...[
+                _IdeIconButton(
+                  icon: CupertinoIcons.doc_append,
+                  tooltip: '新建文件',
+                  size: 28,
+                  onTap: () => _showCreateFileDialog(parentFolder: _project.activeFolderPath),
+                ),
+                _IdeIconButton(
+                  icon: CupertinoIcons.folder_badge_plus,
+                  tooltip: '新建文件夹',
+                  size: 28,
+                  onTap: () => _showCreateFolderDialog(parentFolder: _project.activeFolderPath),
+                ),
+                _IdeIconButton(
+                  icon: CupertinoIcons.tray_arrow_down,
+                  tooltip: '导入文件/图片资源',
+                  size: 28,
+                  onTap: () => _importAssetFile(parentFolder: _project.activeFolderPath),
+                ),
+              ],
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+          child: GrassBagTextField(
+            controller: _treeFilterCtrl,
+            placeholder: '筛选文件…',
+            fontSize: 12.5,
+            borderRadius: 12,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            prefix: Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Icon(CupertinoIcons.search, size: 13.5, color: t.text3),
+            ),
+            onChanged: (_) => setState(() {}),
+          ),
+        ),
+        Divider(height: 1, thickness: 0.6, color: t.sep),
+        Expanded(
+          child: rows.isEmpty
+              ? Center(
+                  child: Text('无匹配文件', style: TextStyle(fontSize: 12.5, color: t.text3)),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 6),
+                  itemCount: rows.length,
+                  itemBuilder: (ctx, i) {
+                    final node = rows[i];
+                    final selected = !node.isFolder && node.path == _project.activeFile;
+                    final expanded = node.isFolder && _project.expandedFolders.contains(node.path);
+                    final dirty = !node.isFolder && _project.isFileDirty(node.path);
+                    final fileDiags = node.isFolder ? const <IdeDiagnostic>[] : _project.diagnosticsForFile(node.path);
+                    final isEntry = !node.isFolder && node.path == _project.package.entryFile;
+                    final isWidget = !node.isFolder && node.path == _project.package.widgetFile;
+
+                    return GrassBagSpringTap(
+                      borderRadius: 10,
+                      pressedScale: 0.985,
+                      onTap: () {
+                        if (node.isFolder) {
+                          _project.toggleFolder(node.path);
+                        } else {
+                          _project.selectFile(node.path);
+                          if (switchToCodeOnOpen) {
+                            setState(() => _mobileTab = 1);
+                          }
+                        }
+                      },
+                      child: Container(
+                        height: 34,
+                        padding: EdgeInsets.only(left: 8.0 + node.depth * 14.0, right: 4),
+                        decoration: ShapeDecoration(
+                          color: selected ? t.primary.withValues(alpha: 0.14) : Colors.transparent,
+                          shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(10)),
+                        ),
+                        child: Row(
+                          children: [
+                            if (node.isFolder)
+                              Icon(
+                                expanded ? CupertinoIcons.chevron_down : CupertinoIcons.chevron_right,
+                                size: 11,
+                                color: t.text3,
+                              )
+                            else
+                              const SizedBox(width: 11),
+                            const SizedBox(width: 4),
+                            Icon(
+                              _iconForTreeNode(node, expanded: expanded),
+                              size: 15,
+                              color: _colorForTreeNode(node, t),
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                node.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                                  color: fileDiags.isNotEmpty
+                                      ? t.err
+                                      : (selected ? t.primary : t.text),
+                                ),
+                              ),
+                            ),
+                            if (isEntry) _buildTinyPill(t, label: '入口', color: t.ok),
+                            if (isWidget) ...[
+                              const SizedBox(width: 3),
+                              _buildTinyPill(t, label: '组件', color: t.primary),
+                            ],
+                            if (dirty) ...[
+                              const SizedBox(width: 4),
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(color: t.warn, shape: BoxShape.circle),
+                              ),
+                            ],
+                            if (fileDiags.isNotEmpty) ...[
+                              const SizedBox(width: 4),
+                              Text(
+                                '${fileDiags.length}',
+                                style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: t.err),
+                              ),
+                            ],
+                            if (_project.isScripting)
+                              Builder(
+                                builder: (btnCtx) => _IdeIconButton(
+                                  icon: CupertinoIcons.ellipsis,
+                                  size: 26,
+                                  onTap: () => unawaited(
+                                    _showTreeNodeContextMenu(btnCtx, node, isWidget: isWidget),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildGlobalSearchPane(BuildContext context, GrassBagTokens t) {
+    final hits = _project.searchAcrossProject(
+      _globalSearchCtrl.text,
+      caseSensitive: _globalCaseSensitive,
+      useRegex: _globalRegex,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+          child: Text('跨文件全局搜索', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text2)),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: GrassBagTextField(
+                  controller: _globalSearchCtrl,
+                  placeholder: '搜索全工程代码…',
+                  fontSize: 12.5,
+                  borderRadius: 12,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  onChanged: (_) => setState(() {}),
+                ),
+              ),
+              const SizedBox(width: 4),
+              GrassBagFilterChip(
+                label: 'Aa',
+                selected: _globalCaseSensitive,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                fontSize: 11,
+                onTap: () => setState(() => _globalCaseSensitive = !_globalCaseSensitive),
+              ),
+              const SizedBox(width: 3),
+              GrassBagFilterChip(
+                label: '.*',
+                selected: _globalRegex,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                fontSize: 11,
+                onTap: () => setState(() => _globalRegex = !_globalRegex),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+          child: Text(
+            _globalSearchCtrl.text.trim().isEmpty
+                ? '输入关键字在全部 ${_project.files.length} 个文件中搜索'
+                : '找到 ${hits.length} 处匹配',
+            style: TextStyle(fontSize: 11, color: t.text3),
+          ),
+        ),
+        Divider(height: 1, thickness: 0.6, color: t.sep),
+        Expanded(
+          child: ListView.builder(
+            itemCount: hits.length,
+            itemBuilder: (ctx, i) {
+              final h = hits[i];
+              return GrassBagSpringTap(
+                borderRadius: 8,
+                onTap: () => _jumpToLocation(h.file, h.line, h.column),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${h.file}:${h.line}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: t.primary),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        h.lineText.trim(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: 'SF Mono',
+                          fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                          fontSize: 11,
+                          color: t.text2,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSkillAndSnippetsPane(BuildContext context, GrassBagTokens t) {
+    final tier = ref.read(appProvider).glassTier;
+    return ListView(
+      padding: const EdgeInsets.all(10),
+      children: [
+        GrassBagStatusBanner(
+          tone: GrassBagBannerTone.info,
+          icon: CupertinoIcons.sparkles,
+          title: '内置小程序 Skill',
+          message: '${GbMiniAppAiSkill.skillName} · 直接复用 DSH 主对话任意预设与 miniapp_* 工具',
+          action: Row(
+            children: [
+              Expanded(
+                child: GrassBagPrimaryGlassButton(
+                  label: '去主对话协作',
+                  icon: CupertinoIcons.chat_bubble_2_fill,
+                  height: 32,
+                  tier: tier,
+                  onTap: () => unawaited(
+                    _handOffToMainDshChat(instruction: '', autoSend: false),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              GrassBagSecondaryGlassButton(
+                label: 'Skill',
+                height: 32,
+                tier: tier,
+                onTap: () => unawaited(_showSkillManagerSheet()),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        for (final grp in _snippetGroups) ...[
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6, top: 4, left: 2),
+            child: Text(
+              grp.category,
+              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: t.text3),
+            ),
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final item in grp.items)
+                GrassBagFilterChip(
+                  label: '+ ${item.label}',
+                  selected: false,
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                  fontSize: 11.5,
+                  onTap: () => _insertCodeAtCursor(item.code),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+        ],
+      ],
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Center Editor Workspace (Tabs, Breadcrumb, Find/Replace, Gutter + Code, Quick Symbols)
+  // -------------------------------------------------------------------------
+
+  Widget _buildEditorWorkspace(BuildContext context, GrassBagTokens t, {required bool isWide}) {
+    final activeFile = _project.activeFile;
+    final isBinary = _project.isBinaryAsset(activeFile);
+    final fileDiags = _project.diagnosticsForFile(activeFile);
+    final errorLines = <int>{for (final d in fileDiags) d.line};
+    final lineCount = math.max(1, '\n'.allMatches(_codeCtrl.text).length + 1);
+    final findMatches = _showFindBar ? _codeCtrl.findSearchMatches() : const <({int start, int end})>[];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Open File Tabs Bar
+        SizedBox(
+          height: 38,
+          child: Row(
+            children: [
+              Expanded(
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                  itemCount: _project.openTabs.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 5),
+                  itemBuilder: (ctx, i) {
+                    final path = _project.openTabs[i];
+                    final isActive = path == activeFile;
+                    final dirty = _project.isFileDirty(path);
+                    final hasErr = _project.diagnosticsForFile(path).isNotEmpty;
+                    final label = path.split('/').last;
+                    return GrassBagSpringTap(
+                      borderRadius: 10,
+                      onTap: () => _project.selectFile(path),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        decoration: ShapeDecoration(
+                          color: isActive
+                              ? (t.isDark
+                                  ? Colors.white.withValues(alpha: 0.1)
+                                  : Colors.black.withValues(alpha: 0.06))
+                              : Colors.transparent,
+                          shape: RoundedSuperellipseBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            side: isActive
+                                ? BorderSide(color: t.sep, width: 0.7)
+                                : BorderSide.none,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              _iconForFilePath(path),
+                              size: 13,
+                              color: hasErr ? t.err : (isActive ? t.primary : t.text3),
+                            ),
+                            const SizedBox(width: 5),
+                            Text(
+                              label,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: isActive ? FontWeight.w700 : FontWeight.w500,
+                                color: hasErr ? t.err : (isActive ? t.text : t.text2),
+                              ),
+                            ),
+                            if (dirty) ...[
+                              const SizedBox(width: 5),
+                              Container(
+                                width: 5.5,
+                                height: 5.5,
+                                decoration: BoxDecoration(color: t.warn, shape: BoxShape.circle),
+                              ),
+                            ],
+                            if (_project.openTabs.length > 1) ...[
+                              const SizedBox(width: 5),
+                              GestureDetector(
+                                onTap: () => _project.closeTab(path),
+                                child: Icon(CupertinoIcons.xmark, size: 11, color: t.text3),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              if (_project.isScripting)
+                _IdeIconButton(
+                  icon: CupertinoIcons.plus,
+                  tooltip: '新建文件',
+                  size: 28,
+                  onTap: () => _showCreateFileDialog(parentFolder: _project.activeFolderPath),
+                ),
+              const SizedBox(width: 6),
+            ],
+          ),
+        ),
+        Divider(height: 1, thickness: 0.6, color: t.sep),
+
+        // Breadcrumb & Editor Micro-Toolbar
+        Container(
+          height: 32,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  activeFile.replaceAll('/', ' / '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11.5, color: t.text3, fontWeight: FontWeight.w500),
+                ),
+              ),
+              _IdeIconButton(
+                icon: CupertinoIcons.search,
+                tooltip: '查找与替换 (⌘F)',
+                size: 26,
+                onTap: () => setState(() {
+                  _showFindBar = !_showFindBar;
+                  _updateFindHighlight();
+                }),
+              ),
+              _IdeIconButton(
+                icon: CupertinoIcons.number,
+                tooltip: '跳转到行 (⌘G)',
+                size: 26,
+                onTap: _showGoToLineDialog,
+              ),
+              _IdeIconButton(
+                icon: CupertinoIcons.text_quote,
+                tooltip: '注释 / 取消注释 (⌘/)',
+                size: 26,
+                onTap: () => _applyEditorTransform(MiniAppIdeProjectController.toggleLineComment),
+              ),
+              _IdeIconButton(
+                icon: _wordWrap ? CupertinoIcons.text_justify : CupertinoIcons.arrow_right_to_line,
+                tooltip: _wordWrap ? '关闭自动换行' : '开启自动换行',
+                size: 26,
+                onTap: () => setState(() => _wordWrap = !_wordWrap),
+              ),
+              if (isWide) ...[
+                _IdeIconButton(
+                  icon: CupertinoIcons.minus,
+                  tooltip: '缩小字号',
+                  size: 24,
+                  onTap: () => setState(() => _editorFontSize = (_editorFontSize - 1).clamp(10.5, 20.0)),
+                ),
+                _IdeIconButton(
+                  icon: CupertinoIcons.plus,
+                  tooltip: '放大字号',
+                  size: 24,
+                  onTap: () => setState(() => _editorFontSize = (_editorFontSize + 1).clamp(10.5, 20.0)),
+                ),
+              ],
+            ],
+          ),
+        ),
+
+        // Find & Replace Bar (100% GrassBagTextField + GrassBagFilterChip)
+        if (_showFindBar && !isBinary) ...[
+          Divider(height: 1, thickness: 0.6, color: t.sep),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                SizedBox(
+                  width: isWide ? 180 : 140,
+                  child: GrassBagTextField(
+                    controller: _findCtrl,
+                    placeholder: '查找…',
+                    fontSize: 12,
+                    borderRadius: 10,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                    onChanged: (_) => _updateFindHighlight(jumpToIndex: 0),
+                  ),
+                ),
+                GrassBagFilterChip(
+                  label: 'Aa',
+                  selected: _findCaseSensitive,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  fontSize: 11,
+                  onTap: () {
+                    _findCaseSensitive = !_findCaseSensitive;
+                    _updateFindHighlight(jumpToIndex: 0);
+                  },
+                ),
+                GrassBagFilterChip(
+                  label: '.*',
+                  selected: _findRegex,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  fontSize: 11,
+                  onTap: () {
+                    _findRegex = !_findRegex;
+                    _updateFindHighlight(jumpToIndex: 0);
+                  },
+                ),
+                Text(
+                  findMatches.isEmpty ? '0/0' : '${_activeMatchIdx + 1}/${findMatches.length}',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: t.text3,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                _IdeIconButton(icon: CupertinoIcons.chevron_up, size: 24, onTap: () => _stepFindMatch(-1)),
+                _IdeIconButton(icon: CupertinoIcons.chevron_down, size: 24, onTap: () => _stepFindMatch(1)),
+                SizedBox(
+                  width: isWide ? 150 : 120,
+                  child: GrassBagTextField(
+                    controller: _replaceCtrl,
+                    placeholder: '替换为…',
+                    fontSize: 12,
+                    borderRadius: 10,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                  ),
+                ),
+                GrassBagFilterChip(
+                  label: '替换',
+                  selected: false,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  fontSize: 11,
+                  onTap: _replaceCurrentMatch,
+                ),
+                GrassBagFilterChip(
+                  label: '全部',
+                  selected: false,
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  fontSize: 11,
+                  onTap: _replaceAllMatches,
+                ),
+                _IdeIconButton(
+                  icon: CupertinoIcons.xmark,
+                  size: 24,
+                  onTap: () {
+                    _showFindBar = false;
+                    _updateFindHighlight();
+                  },
+                ),
+              ],
+            ),
+          ),
+        ],
+
+        Divider(height: 1, thickness: 0.6, color: t.sep),
+
+        // Main Code Editor or Binary Asset Preview
+        Expanded(
+          child: isBinary
+              ? _buildBinaryAssetViewer(context, t, activeFile)
+              : Container(
+                  color: t.isDark
+                      ? const Color(0xFF0C1016).withValues(alpha: 0.85)
+                      : const Color(0xFFFAFBFD).withValues(alpha: 0.92),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      // Synchronized Line-Number & Diagnostic Gutter
+                      Container(
+                        width: 48,
+                        color: t.isDark
+                            ? const Color(0xFF10151D).withValues(alpha: 0.9)
+                            : const Color(0xFFF1F4F8).withValues(alpha: 0.9),
+                        child: ScrollConfiguration(
+                          behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+                          child: ListView.builder(
+                            controller: _gutterScrollCtrl,
+                            physics: const NeverScrollableScrollPhysics(),
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            itemCount: lineCount,
+                            itemExtent: _editorFontSize * 1.55,
+                            itemBuilder: (_, idx) {
+                              final lineNum = idx + 1;
+                              final isActive = lineNum == _cursorLine;
+                              final hasErr = errorLines.contains(lineNum);
+                              return Container(
+                                padding: const EdgeInsets.only(right: 8, left: 4),
+                                alignment: Alignment.centerRight,
+                                color: hasErr
+                                    ? t.err.withValues(alpha: 0.16)
+                                    : (isActive ? t.primary.withValues(alpha: 0.1) : Colors.transparent),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.end,
+                                  children: [
+                                    if (hasErr)
+                                      Container(
+                                        width: 5,
+                                        height: 5,
+                                        margin: const EdgeInsets.only(right: 4),
+                                        decoration: BoxDecoration(color: t.err, shape: BoxShape.circle),
+                                      ),
+                                    Text(
+                                      '$lineNum',
+                                      style: TextStyle(
+                                        fontFamily: 'SF Mono',
+                                        fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                                        fontSize: _editorFontSize - 1.5,
+                                        height: 1.55,
+                                        color: hasErr
+                                            ? t.err
+                                            : (isActive ? t.primary : t.text3),
+                                        fontWeight: isActive ? FontWeight.w700 : FontWeight.w400,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                      VerticalDivider(width: 1, thickness: 0.6, color: t.sep),
+                      // Syntax-Highlighted Code TextField
+                      Expanded(
+                        child: TextField(
+                          controller: _codeCtrl,
+                          focusNode: _editorFocus,
+                          scrollController: _editorScrollCtrl,
+                          maxLines: null,
+                          expands: true,
+                          keyboardType: TextInputType.multiline,
+                          textAlignVertical: TextAlignVertical.top,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          onChanged: _onEditorTextChanged,
+                          style: TextStyle(
+                            fontFamily: 'SF Mono',
+                            fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                            fontSize: _editorFontSize,
+                            height: 1.55,
+                            color: t.text,
+                          ),
+                          decoration: const InputDecoration(
+                            border: InputBorder.none,
+                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+        ),
+
+        // Quick Symbol Strip
+        if (!isBinary) ...[
+          Divider(height: 1, thickness: 0.6, color: t.sep),
+          SizedBox(
+            height: 38,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              itemCount: _quickSymbols.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 5),
+              itemBuilder: (_, i) {
+                final sym = _quickSymbols[i];
+                return GrassBagSpringTap(
+                  borderRadius: 9,
+                  onTap: () => _applyEditorTransform(
+                    (cur) => MiniAppIdeProjectController.insertSymbolPair(cur, sym.open, sym.close),
+                  ),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    alignment: Alignment.center,
+                    decoration: ShapeDecoration(
+                      color: t.isDark
+                          ? Colors.white.withValues(alpha: 0.06)
+                          : Colors.black.withValues(alpha: 0.045),
+                      shape: RoundedSuperellipseBorder(
+                        borderRadius: BorderRadius.circular(9),
+                        side: BorderSide(color: t.sep, width: 0.6),
+                      ),
+                    ),
+                    child: Text(
+                      sym.label,
+                      style: TextStyle(
+                        fontFamily: 'SF Mono',
+                        fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: t.text,
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildBinaryAssetViewer(BuildContext context, GrassBagTokens t, String path) {
+    final dataUrl = _project.files[path] ?? '';
+    Uint8List? imageBytes;
+    if (dataUrl.startsWith('data:image/') && dataUrl.contains(';base64,')) {
+      try {
+        imageBytes = base64Decode(dataUrl.substring(dataUrl.indexOf(';base64,') + 8));
+      } catch (_) {}
+    }
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: GrassBagCard(
+          borderRadius: 18,
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (imageBytes != null)
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.memory(imageBytes, width: 180, height: 180, fit: BoxFit.contain),
+                )
+              else
+                Icon(CupertinoIcons.doc_fill, size: 48, color: t.primary),
+              const SizedBox(height: 12),
+              Text(path, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: t.text)),
+              const SizedBox(height: 4),
+              Text(
+                '内嵌二进制资源 · ${(dataUrl.length / 1024).toStringAsFixed(1)} KB',
+                style: TextStyle(fontSize: 12, color: t.text3),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Automated Self-Test, Problems & Live Console Panel
+  // -------------------------------------------------------------------------
+
+  Widget _buildBottomProblemsAndConsole(BuildContext context, GrassBagTokens t) {
+    final diags = _project.diagnostics;
+    final report = _lastTestReport;
+    final failCount = report?.failCount ?? 0;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+          child: Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      GrassBagFilterChip(
+                        label: report == null
+                            ? '自动测试'
+                            : (report.passed ? '自测 ${report.score}分' : '自测($failCount错)'),
+                        icon: CupertinoIcons.checkmark_shield_fill,
+                        selected: _bottomTab == _BottomDrawerTab.tests,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        fontSize: 11.5,
+                        onTap: () => setState(() => _bottomTab = _BottomDrawerTab.tests),
+                      ),
+                      const SizedBox(width: 6),
+                      GrassBagFilterChip(
+                        label: '诊断(${diags.length})',
+                        icon: CupertinoIcons.exclamationmark_triangle,
+                        selected: _bottomTab == _BottomDrawerTab.problems,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        fontSize: 11.5,
+                        onTap: () => setState(() => _bottomTab = _BottomDrawerTab.problems),
+                      ),
+                      const SizedBox(width: 6),
+                      GrassBagFilterChip(
+                        label: '日志(${_consoleLogs.length})',
+                        icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                        selected: _bottomTab == _BottomDrawerTab.console,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        fontSize: 11.5,
+                        onTap: () => setState(() => _bottomTab = _BottomDrawerTab.console),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              if (_bottomTab == _BottomDrawerTab.tests)
+                GrassBagFilterChip(
+                  label: _isRunningTests ? '测试中…' : '运行自测',
+                  icon: _isRunningTests
+                      ? CupertinoIcons.arrow_2_circlepath
+                      : CupertinoIcons.play_fill,
+                  selected: true,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  fontSize: 11.5,
+                  onTap: () {
+                    if (!_isRunningTests) unawaited(_runFullSelfTest());
+                  },
+                ),
+              if ((_bottomTab == _BottomDrawerTab.problems && diags.isNotEmpty) ||
+                  (_bottomTab == _BottomDrawerTab.tests && report != null && !report.passed)) ...[
+                const SizedBox(width: 6),
+                GrassBagFilterChip(
+                  label: '主对话修复',
+                  icon: CupertinoIcons.sparkles,
+                  selected: true,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  fontSize: 11.5,
+                  onTap: () => unawaited(
+                    _handOffToMainDshChat(
+                      instruction: '请修复当前工程中的所有诊断与自测错误，确保三阶段测试全部通过。',
+                      autoSend: true,
+                    ),
+                  ),
+                ),
+              ],
+              if (_bottomTab == _BottomDrawerTab.console && _consoleLogs.isNotEmpty)
+                _IdeIconButton(
+                  icon: CupertinoIcons.trash,
+                  tooltip: '清空日志',
+                  size: 26,
+                  onTap: () => setState(() => _consoleLogs = const []),
+                ),
+            ],
+          ),
+        ),
+        Divider(height: 1, thickness: 0.6, color: t.sep),
+        Expanded(
+          child: switch (_bottomTab) {
+            _BottomDrawerTab.tests => _buildAutomatedTestDashboard(context, t, report),
+            _BottomDrawerTab.problems => diags.isEmpty
+                ? Center(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(CupertinoIcons.checkmark_seal_fill, size: 16, color: t.ok),
+                        const SizedBox(width: 6),
+                        Text('全部文件通过 AST / JSON 语法校验，无问题', style: TextStyle(fontSize: 12.5, color: t.text2)),
+                      ],
+                    ),
+                  )
+                : ListView.separated(
+                    itemCount: diags.length,
+                    separatorBuilder: (_, __) => Divider(height: 1, color: t.sep.withValues(alpha: 0.5)),
+                    itemBuilder: (_, i) {
+                      final d = diags[i];
+                      return GrassBagSpringTap(
+                        borderRadius: 8,
+                        onTap: () {
+                          _jumpToLocation(d.file, math.max(1, d.line), math.max(1, d.column));
+                          setState(() => _mobileTab = 1);
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          child: Row(
+                            children: [
+                              Icon(
+                                d.severity == 'error'
+                                    ? CupertinoIcons.xmark_circle_fill
+                                    : CupertinoIcons.exclamationmark_triangle_fill,
+                                size: 14,
+                                color: d.severity == 'error' ? t.err : t.warn,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  d.message,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 12, color: t.text),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                '${d.file}:${d.line}',
+                                style: TextStyle(fontSize: 11, color: t.text3, fontWeight: FontWeight.w600),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+            _BottomDrawerTab.console => _consoleLogs.isEmpty
+                ? Center(
+                    child: Text('暂无控制台输出，操作实时预览后会显示日志', style: TextStyle(fontSize: 12.5, color: t.text3)),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    itemCount: _consoleLogs.length,
+                    itemBuilder: (_, i) {
+                      final log = _consoleLogs[i];
+                      final col = switch (log.level) {
+                        'error' => t.err,
+                        'warn' => t.warn,
+                        'info' => t.primary,
+                        _ => t.text2,
+                      };
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2.5),
+                        child: Text(
+                          '[${log.level.toUpperCase()}] ${log.message}',
+                          style: TextStyle(
+                            fontFamily: 'SF Mono',
+                            fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                            fontSize: 11.5,
+                            color: col,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAutomatedTestDashboard(
+    BuildContext context,
+    GrassBagTokens t,
+    GbMiniAppTestReport? report,
+  ) {
+    final tier = ref.read(appProvider).glassTier;
+    if (report == null) {
+      return Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              GrassBagSquircleIcon(
+                icon: CupertinoIcons.checkmark_shield_fill,
+                color: t.primary,
+                size: 44,
+                iconSize: 22,
+                filled: true,
+              ),
+              const SizedBox(height: 10),
+              Text(
+                '三阶段无头自动化测试',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: t.text),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '检验 AST 语法与模块导入 → 沙箱启动与首屏 UI 树 → 已注册 AI 技能与 runTests()',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12, color: t.text3),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  GrassBagPrimaryGlassButton(
+                    label: _isRunningTests ? '正在运行自测…' : '立即运行全套自测',
+                    icon: CupertinoIcons.play_fill,
+                    height: 38,
+                    tier: tier,
+                    onTap: _isRunningTests ? null : () => unawaited(_runFullSelfTest()),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return ListView(
+      padding: const EdgeInsets.all(10),
+      children: [
+        GrassBagStatusBanner(
+          tone: report.passed ? GrassBagBannerTone.ok : GrassBagBannerTone.error,
+          title: report.passed
+              ? '全部测试通过 · ${report.score}/100 分'
+              : '发现 ${report.failCount} 项错误 · ${report.score}/100 分',
+          message:
+              '${report.renderedNodeCount} 组件 · ${report.interactiveCount} 交互控件 · ${report.discoveredSkills.length} 项技能 · ${report.elapsedMs}ms',
+        ),
+        const SizedBox(height: 8),
+        for (final c in report.checks)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: GrassBagSpringTap(
+              borderRadius: 12,
+              onTap: c.file == null
+                  ? () {}
+                  : () {
+                      _jumpToLocation(c.file!, math.max(1, c.line ?? 1));
+                      setState(() => _mobileTab = 1);
+                    },
+              child: GrassBagCard(
+                borderRadius: 12,
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(
+                      c.isPass
+                          ? CupertinoIcons.checkmark_circle_fill
+                          : (c.isWarn
+                              ? CupertinoIcons.exclamationmark_triangle_fill
+                              : CupertinoIcons.xmark_circle_fill),
+                      size: 15,
+                      color: c.isPass ? t.ok : (c.isWarn ? t.warn : t.err),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            c.title,
+                            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: t.text),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            c.detail,
+                            style: TextStyle(fontSize: 11.5, color: t.text2),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        if (report.uiOutline.trim().isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Text('实时渲染 UI 树大纲', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: t.text3)),
+          const SizedBox(height: 4),
+          GrassBagCard(
+            borderRadius: 12,
+            padding: const EdgeInsets.all(10),
+            child: SelectableText(
+              report.uiOutline.trim(),
+              style: TextStyle(
+                fontFamily: 'SF Mono',
+                fontFamilyFallback: const ['Menlo', 'Consolas', 'monospace'],
+                fontSize: 10.5,
+                height: 1.4,
+                color: t.text2,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Live Preview Pane (Clean Liquid Glass Action Bar -> Main DSH Chat Handoff)
+  // -------------------------------------------------------------------------
+
+  Widget _buildLivePreviewPane(BuildContext context, GrassBagTokens t) {
+    final runner = GbMiniAppHostRunner(
+      key: ValueKey('ide-preview-${_project.package.id}-$_previewNonce'),
+      package: _project.package,
+      embedded: true,
+      onOpenHostSettings: widget.onOpenHostSettings,
+      onConsoleChanged: (logs) {
+        if (mounted) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) setState(() => _consoleLogs = List<ScriptingConsoleEntry>.of(logs));
+          });
+        }
+      },
+    );
+
+    final report = _lastTestReport;
+    final skillsCount = GbMiniAppSkillSpec.extractFromPackage(
+      _project.package,
+      overrideFiles: _project.files,
+    ).length;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Expanded(
+          child: LayoutBuilder(
+            builder: (ctx, box) {
+              if (_previewMobileFrame && box.maxWidth > 430) {
+                return Center(
+                  child: Container(
+                    width: 390,
+                    margin: const EdgeInsets.all(14),
+                    decoration: ShapeDecoration(
+                      color: t.card,
+                      shape: RoundedSuperellipseBorder(
+                        borderRadius: BorderRadius.circular(30),
+                        side: BorderSide(color: t.sep, width: 1.1),
+                      ),
+                      shadows: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: t.isDark ? 0.35 : 0.1),
+                          blurRadius: 24,
+                          offset: const Offset(0, 10),
+                        ),
+                      ],
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: runner,
+                  ),
+                );
+              }
+              return runner;
+            },
+          ),
+        ),
+        Divider(height: 1, thickness: 0.6, color: t.sep),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+          child: SizedBox(
+            height: 32,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              children: [
+                GrassBagFilterChip(
+                  label: _isRunningTests
+                      ? '自测中…'
+                      : (report == null
+                          ? '运行自测'
+                          : (report.passed ? '自测 ${report.score}分' : '自测(${report.failCount}错)')),
+                  icon: CupertinoIcons.checkmark_shield_fill,
+                  selected: report?.passed == true,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  fontSize: 11.5,
+                  onTap: () => unawaited(_runFullSelfTest()),
+                ),
+                const SizedBox(width: 6),
+                GrassBagFilterChip(
+                  label: '主对话调优',
+                  icon: CupertinoIcons.sparkles,
+                  selected: true,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  fontSize: 11.5,
+                  onTap: () => unawaited(
+                    _handOffToMainDshChat(
+                      instruction: '',
+                      autoSend: false,
+                    ),
+                  ),
+                ),
+                if (_project.hasErrors || (report != null && !report.passed)) ...[
+                  const SizedBox(width: 6),
+                  GrassBagFilterChip(
+                    label: 'AI 修报错',
+                    icon: CupertinoIcons.wrench_fill,
+                    selected: true,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    fontSize: 11.5,
+                    onTap: () => unawaited(
+                      _handOffToMainDshChat(
+                        instruction: '请排查并修复当前预览与自测中的所有错误。',
+                        autoSend: true,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(width: 6),
+                GrassBagFilterChip(
+                  label: skillsCount > 0 ? '技能($skillsCount)' : '技能管理',
+                  icon: CupertinoIcons.bolt_fill,
+                  selected: false,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  fontSize: 11.5,
+                  onTap: () => unawaited(_showAppSkillsManagerSheet()),
+                ),
+                const SizedBox(width: 6),
+                GrassBagFilterChip(
+                  label: '热重载',
+                  icon: CupertinoIcons.refresh,
+                  selected: false,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  fontSize: 11.5,
+                  onTap: _reloadPreviewNow,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Status Bar
+  // -------------------------------------------------------------------------
+
+  Widget _buildStatusBar(
+    BuildContext context,
+    GrassBagTokens t,
+    GrassBagAppState appState, {
+    required bool isWide,
+  }) {
+    final diagCount = _project.diagnostics.length;
+    final bottomInset = MediaQuery.paddingOf(context).bottom;
+    final lang = _languageLabel(_project.activeFile);
+
+    return Container(
+      padding: EdgeInsets.fromLTRB(14, 5, 14, math.max(6.0, bottomInset)),
+      child: Row(
+        children: [
+          GrassBagSpringTap(
+            borderRadius: 8,
+            onTap: () => setState(() {
+              if (isWide) {
+                _showBottomDrawer = true;
+                _bottomTab = _BottomDrawerTab.problems;
+              } else {
+                _mobileTab = 3;
+                _bottomTab = _BottomDrawerTab.problems;
+              }
+            }),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  diagCount == 0
+                      ? CupertinoIcons.checkmark_circle_fill
+                      : CupertinoIcons.exclamationmark_triangle_fill,
+                  size: 12.5,
+                  color: diagCount == 0 ? t.ok : t.err,
+                ),
+                const SizedBox(width: 4),
+                Text(
+                  diagCount == 0 ? '0 错误' : '$diagCount 错误',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: diagCount == 0 ? t.text3 : t.err,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          Text(
+            '行 $_cursorLine, 列 $_cursorCol',
+            style: TextStyle(
+              fontSize: 11,
+              color: t.text3,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+          const Spacer(),
+          if (isWide) ...[
+            Text(
+              '${_project.files.length} 文件',
+              style: TextStyle(fontSize: 11, color: t.text3),
+            ),
+            const SizedBox(width: 12),
+          ],
+          Text(
+            lang,
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.text3),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Reusable UI Helpers
+  // -------------------------------------------------------------------------
+
+  Widget _buildRailButton(
+    GrassBagTokens t, {
+    required IconData icon,
+    required String tooltip,
+    required bool active,
+    required VoidCallback onTap,
+    int badgeCount = 0,
+  }) {
+    return Tooltip(
+      message: tooltip,
+      child: GrassBagSpringTap(
+        borderRadius: 11,
+        onTap: onTap,
+        child: Container(
+          width: 36,
+          height: 36,
+          margin: const EdgeInsets.symmetric(vertical: 3),
+          decoration: ShapeDecoration(
+            color: active ? t.primary.withValues(alpha: 0.16) : Colors.transparent,
+            shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(11)),
+          ),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Icon(icon, size: 17, color: active ? t.primary : t.text3),
+              if (badgeCount > 0)
+                Positioned(
+                  right: 4,
+                  top: 4,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 0.5),
+                    decoration: BoxDecoration(color: t.err, borderRadius: BorderRadius.circular(999)),
+                    child: Text(
+                      '$badgeCount',
+                      style: const TextStyle(fontSize: 9, fontWeight: FontWeight.w800, color: Colors.white),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTinyPill(GrassBagTokens t, {required String label, required Color color}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+      decoration: ShapeDecoration(
+        color: color.withValues(alpha: 0.14),
+        shape: const StadiumBorder(),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: color),
+      ),
+    );
+  }
+
+  static String? _folderOf(String path) {
+    final idx = path.lastIndexOf('/');
+    return idx > 0 ? path.substring(0, idx) : null;
+  }
+
+  static IconData _iconForTreeNode(IdeTreeNode node, {required bool expanded}) {
+    if (node.isFolder) {
+      return expanded ? CupertinoIcons.folder_open : CupertinoIcons.folder_fill;
+    }
+    return _iconForFilePath(node.path);
+  }
+
+  static IconData _iconForFilePath(String path) {
+    final lower = path.toLowerCase();
+    if (lower.endsWith('.tsx') || lower.endsWith('.jsx')) return CupertinoIcons.cube_box;
+    if (lower.endsWith('.ts') || lower.endsWith('.js')) return CupertinoIcons.doc_text;
+    if (lower.endsWith('.json')) return CupertinoIcons.doc_plaintext;
+    if (lower.endsWith('.md')) return CupertinoIcons.book;
+    if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.svg')) {
+      return CupertinoIcons.photo;
+    }
+    return CupertinoIcons.doc;
+  }
+
+  static Color _colorForTreeNode(IdeTreeNode node, GrassBagTokens t) {
+    if (node.isFolder) return t.warn;
+    final lower = node.path.toLowerCase();
+    if (lower.endsWith('.tsx') || lower.endsWith('.ts')) return t.primary;
+    if (lower.endsWith('.json')) return t.ok;
+    return t.text3;
+  }
+
+  static String _languageLabel(String path) {
+    final lower = path.toLowerCase();
+    if (lower.endsWith('.tsx')) return 'TypeScript JSX';
+    if (lower.endsWith('.ts')) return 'TypeScript';
+    if (lower.endsWith('.jsx')) return 'JavaScript JSX';
+    if (lower.endsWith('.js')) return 'JavaScript';
+    if (lower.endsWith('.json')) return 'JSON';
+    if (lower.endsWith('.md')) return 'Markdown';
+    return 'Text';
+  }
+}
+
+class _IdeIconButton extends StatelessWidget {
+  const _IdeIconButton({
+    required this.icon,
+    this.tooltip,
+    this.size = 30,
+    this.onTap,
+  });
+
+  final IconData icon;
+  final String? tooltip;
+  final double size;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final enabled = onTap != null;
+    final btn = GrassBagSpringTap(
+      onTap: enabled ? onTap! : () {},
+      borderRadius: 9,
+      child: SizedBox(
+        width: size,
+        height: size,
+        child: Icon(
+          icon,
+          size: (size * 0.56).clamp(13.0, 19.0),
+          color: enabled ? t.text2 : t.text3.withValues(alpha: 0.4),
+        ),
+      ),
+    );
+    if (tooltip != null && tooltip!.isNotEmpty) {
+      return Tooltip(message: tooltip!, child: btn);
+    }
+    return btn;
+  }
+}

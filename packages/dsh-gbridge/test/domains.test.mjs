@@ -152,7 +152,10 @@ test('zero-patch phone tools bridge forwards caller sessionId/turnId and turn/en
   });
 
   assert.equal(phone.active, true);
-  assert.equal(phone.registered, 13);
+  assert.equal(phone.registered, 16);
+  assert.ok(registeredTools.has('phone_batch'));
+  assert.ok(registeredTools.has('phone_scroll'));
+  assert.ok(registeredTools.has('phone_virtual_display'));
   assert.ok(registeredTools.has('phone_screen'));
   assert.ok(registeredTools.has('phone_apps'));
   assert.ok(registeredTools.has('phone_screenshot'));

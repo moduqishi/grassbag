@@ -899,8 +899,10 @@ void main() {
 
       final baseline = probeOptics();
       if (GrassBagGlassConfig.useKyantLiquidEngine) {
-        expect(baseline.chromatic, closeTo(0.20, 0.04));
-        expect(baseline.refraction, greaterThanOrEqualTo(26.0));
+        // Regular chrome starts neutral. The upper half of the slider
+        // introduces a subtle prism while refraction scales over the full range.
+        expect(baseline.chromatic, 0.0);
+        expect(baseline.refraction, closeTo(15.66, 0.01));
       } else {
         expect(baseline.chromatic, closeTo(0.030, 0.005));
         expect(baseline.refraction, closeTo(1.26, 0.02));

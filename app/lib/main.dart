@@ -260,6 +260,7 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
       backend: FlutterImpellerUiBackend.instance,
       child: GrassBagGlassTierScope(
         tier: effectiveGlassTier,
+        thermalLevel: thermalLevel,
         opticalStrength: glassOpticalStrength,
         child: LiquidGlassWidgets.wrap(
           brightnessResolver: Theme.maybeBrightnessOf,

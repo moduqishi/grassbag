@@ -31,7 +31,7 @@ void main() {
   });
 
   group('Kyant0 Android Liquid Glass optical style calibration', () {
-    test('chrome & button stay single-pass crystal clear (blur <= 2.4dp) and scale with opticalStrength', () {
+    test('Regular chrome and clear buttons stay single-pass and scale with opticalStrength', () {
       final light = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light);
       final dark = GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.dark);
 
@@ -67,8 +67,11 @@ void main() {
         opticalStrength: 0.75,
       );
       expect(chromeDark.blurRadius, lessThanOrEqualTo(2.4));
-      expect(chromeDark.refractionHeight, greaterThanOrEqualTo(18.0));
-      expect(chromeDark.refractionAmount, greaterThanOrEqualTo(35.0));
+      expect(chromeDark.refractionHeight, closeTo(10.4, 0.01));
+      expect(chromeDark.refractionAmount, closeTo(20.25, 0.01));
+      expect(chromeDark.regularSamples, 16);
+      expect(chromeDark.depthEffect, isFalse);
+      expect(chromeDark.chromaticAberration, closeTo(0.04, 0.001));
 
       final dropletFull = KyantLiquidGlassStyle.liftedLens(
         light,
@@ -87,6 +90,140 @@ void main() {
       expect(dropletReduced.chromaticAberration, lessThanOrEqualTo(0.38));
     });
   });
+
+  test('Regular keeps text readable and preserves distinct media and overlay optics', () {
+    const tier = GrassBagGlassTier.liquid;
+    for (final brightness in Brightness.values) {
+      final t = GrassBagTokens.resolve(GrassBagAccent.teal, brightness);
+      final regular = KyantLiquidGlassStyle.chrome(t, tier);
+      expect(regular.regularSamples, 16);
+      expect(regular.refractionHeight, closeTo(8.32, 0.01));
+      expect(regular.refractionAmount, closeTo(15.66, 0.01));
+      expect(regular.chromaticAberration, 0);
+      expect(regular.highlightAlpha, lessThan(0.15));
+      expect(regular.copyWith(), regular);
+      expect(regular.copyWith(refractionHeight: 6).regularSamples, 16);
+
+      final economy = KyantLiquidGlassStyle.chrome(t, tier, reduceDispersion: true);
+      expect(economy.regularSamples, 8);
+      expect(economy, isNot(regular));
+      expect(economy.refractionAmount, regular.refractionAmount);
+      final media = KyantLiquidGlassStyle.chrome(t, tier, clear: true);
+      expect(media.regularSamples, 0);
+      expect(media.chromaticAberration, greaterThan(0));
+      final sheet = KyantLiquidGlassStyle.sheet(t, tier);
+      expect(sheet.regularSamples, 0);
+      expect(sheet.blurRadius, greaterThan(3.2));
+      expect(sheet.surfaceColor.a, greaterThan(0.5));
+      expect(sheet.chromaticAberration, 0);
+      expect(KyantLiquidGlassStyle.liftedLens(t, pressProgress: 1).regularSamples, 0);
+    }
+  });
+
+  testWidgets(
+    'Regular responds to power saving even when tier and child stay unchanged',
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+    (tester) async {
+      const tier = GrassBagGlassTier.liquid;
+      const composer = GrassBagGlass(
+        tier: tier,
+        elevated: true,
+        borderRadius: 28,
+        child: SizedBox(width: 300, height: 60),
+      );
+      final level = ValueNotifier(0);
+      addTearDown(level.dispose);
+      await tester.pumpWidget(_wrapApp(ValueListenableBuilder<int>(
+        valueListenable: level,
+        child: composer,
+        builder: (_, value, child) => GrassBagGlassTierScope(
+          tier: GrassBagGlassConfig.applyThermalRelief(tier),
+          thermalLevel: value,
+          child: child!,
+        ),
+      )));
+      for (final value in [0, 1, 0, 2, 3, 0]) {
+        GrassBagGlassConfig.thermalReliefLevel = value;
+        level.value = value;
+        await tester.pump();
+        final glass = find.byType(KyantLiquidGlass);
+        if (value >= 2) {
+          expect(glass, findsNothing);
+        } else {
+          expect(tester.widget<KyantLiquidGlass>(glass).style.regularSamples,
+              value == 1 ? 8 : 16);
+        }
+      }
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'Navigation respects tinted actions, media overlays and the parent glass boundary',
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+    (tester) async {
+      const tier = GrassBagGlassTier.liquid;
+      await tester.pumpWidget(_wrapApp(Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const GrassBagGlass(
+            tier: tier,
+            clearGlass: true,
+            child: Text('Preview'),
+          ),
+          GrassBagGlassPillButton(
+            tier: tier,
+            clearGlass: true,
+            onTap: () {},
+            child: const Text('Full screen'),
+          ),
+          GrassBagGlassPillButton(
+            tier: tier,
+            onTap: () {},
+            child: const Text('Workspace'),
+          ),
+          GrassBagGlassBarLayer(
+            tier: tier,
+            child: GrassBagGlassPillButton(
+              tier: tier,
+              prominent: true,
+              onTap: () {},
+              child: const Text('Action'),
+            ),
+          ),
+          GrassBagGlass(
+            tier: tier,
+            useSheetSettings: true,
+            child: GrassBagGlassBarLayer(
+              tier: tier,
+              child: GrassBagGlassCircleButton(
+                icon: CupertinoIcons.add,
+                tier: tier,
+                onTap: () {},
+              ),
+            ),
+          ),
+        ],
+      )));
+      KyantLiquidGlassStyle styleOf(String label) {
+        final glass = find.ancestor(
+          of: find.text(label),
+          matching: find.byType(KyantLiquidGlass),
+        );
+        return tester.widget<KyantLiquidGlass>(glass).style;
+      }
+
+      expect(styleOf('Preview').regularSamples, 0);
+      expect(styleOf('Full screen').regularSamples, 0);
+      expect(styleOf('Workspace').regularSamples, 16);
+      expect(styleOf('Action').regularSamples, 0);
+      expect(styleOf('Action').tintColor.a, greaterThan(0));
+      // The nested circle inherits the sheet instead of adding a sixth filter.
+      expect(find.byType(KyantLiquidGlass), findsNWidgets(5));
+      expect(find.byType(KyantInteractiveGlassButton), findsNWidgets(3));
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   group('Android Kyant0 routing vs Apple/iOS non-regression', () {
     testWidgets(
@@ -187,6 +324,14 @@ void main() {
       expect(find.byType(GlassContainer), findsNothing);
       expect(find.byType(KyantInteractiveGlassSurface), findsOneWidget);
       expect(find.byType(KyantInteractiveGlassButton), findsNWidgets(4));
+      final navigation = find.descendant(
+        of: find.byType(GrassBagGlassBarLayer),
+        matching: find.byType(KyantLiquidGlass),
+      );
+      expect(navigation, findsNWidgets(2));
+      for (final glass in tester.widgetList<KyantLiquidGlass>(navigation)) {
+        expect(glass.style.regularSamples, 16);
+      }
       expect(find.byType(KyantLiquidSwitch), findsOneWidget);
       expect(find.byType(KyantLiquidSlider), findsOneWidget);
       expect(find.byType(KyantLiquidSegmentedControl), findsOneWidget);

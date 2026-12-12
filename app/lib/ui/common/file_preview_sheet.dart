@@ -3699,6 +3699,7 @@ class _PreviewInteractiveImageStageState extends State<_PreviewInteractiveImageS
                         scrollDirection: Axis.horizontal,
                         child: GrassBagGlass(
                           tier: tier,
+                          clearGlass: true,
                           borderRadius: 999,
                           height: 30,
                           padding: const EdgeInsets.symmetric(horizontal: 3),
@@ -3745,6 +3746,7 @@ class _PreviewInteractiveImageStageState extends State<_PreviewInteractiveImageS
                     const SizedBox(width: 8),
                     GrassBagGlassPillButton(
                       tier: tier,
+                      clearGlass: true,
                       height: 30,
                       padding: const EdgeInsets.symmetric(horizontal: 10),
                       onTap: () => showImagePreviewDialog(

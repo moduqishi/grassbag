@@ -44,6 +44,7 @@ enum KyantHighlightKind {
 @immutable
 class KyantLiquidGlassStyle {
   const KyantLiquidGlassStyle({
+    this.regularSamples = 0,
     this.blurRadius = 1.4,
     this.refractionHeight = 14.0,
     this.refractionAmount = 26.0,
@@ -65,8 +66,10 @@ class KyantLiquidGlassStyle {
     this.ambientEdgeDarken = 0.0,
     this.specularSheen = 0.62,
     this.shadows = const <BoxShadow>[],
-  });
+  }) : assert(regularSamples == 0 || regularSamples == 8 || regularSamples == 16);
 
+  /// Outer taps for the adaptive Regular material. Zero keeps the clear lens.
+  final int regularSamples;
   final double blurRadius;
   final double refractionHeight;
   final double refractionAmount;
@@ -90,6 +93,7 @@ class KyantLiquidGlassStyle {
   final List<BoxShadow> shadows;
 
   KyantLiquidGlassStyle copyWith({
+    int? regularSamples,
     double? blurRadius,
     double? refractionHeight,
     double? refractionAmount,
@@ -113,6 +117,7 @@ class KyantLiquidGlassStyle {
     List<BoxShadow>? shadows,
   }) {
     return KyantLiquidGlassStyle(
+      regularSamples: regularSamples ?? this.regularSamples,
       blurRadius: blurRadius ?? this.blurRadius,
       refractionHeight: refractionHeight ?? this.refractionHeight,
       refractionAmount: refractionAmount ?? this.refractionAmount,
@@ -153,7 +158,8 @@ class KyantLiquidGlassStyle {
     return reduceDispersion ? math.min(raw, 0.38) : raw;
   }
 
-  /// Crystal-clear single-pass Kyant0 `LiquidButton` optical recipe (`LiquidButton.kt`):
+  /// Neutral toolbar controls opt into Regular. Tinted actions, media
+  /// overlays and controls with a custom surface keep the clear recipe:
   /// - Standalone (`insideGlass == false`): `vibrancy + 1.15dp single-pass bokeh (0 extra BackdropFilter!) +
   ///   curved SDF bevel lens(11..18dp, 20..36dp, depthEffect=true) + 3-channel bilinear prism + Highlight.Default`.
   /// - Nested inside glass drawer/sheet (`insideGlass == true`): `blurRadius: 0.0` and `saturation: 1.08`
@@ -165,12 +171,22 @@ class KyantLiquidGlassStyle {
     Color? surfaceColor,
     bool elevated = false,
     bool insideGlass = false,
+    bool regular = false,
     double opticalStrength = 0.50,
     bool reduceDispersion = false,
   }) {
     final isFrosted = tier == GrassBagGlassTier.frosted || kIsWeb;
     final s = opticalStrength.clamp(0.0, 1.0);
     final hasTint = tint != null && tint.a > 0.001;
+    if (regular && !isFrosted && !insideGlass && !hasTint && surfaceColor == null) {
+      return chrome(
+        t,
+        tier,
+        elevated: elevated,
+        opticalStrength: s,
+        reduceDispersion: reduceDispersion,
+      );
+    }
     final resolvedSurface = surfaceColor ??
         (hasTint
             ? Colors.transparent
@@ -273,15 +289,13 @@ class KyantLiquidGlassStyle {
     );
   }
 
-  /// Crystal-clear single-pass floating chrome recipe for navigation pills, title capsule,
-  /// workspace pill, composer dock, search capsules, and toasts (`LiquidBottomTabs.kt`):
-  /// runs in ONE single BackdropFilter pass (in-shader 9-tap Gaussian micro-bokeh `1.5..2.4dp`,
-  /// ZERO 2nd blur pass!) with crisp legibility over scrolling lists, unmistakable curved refraction,
-  /// and gleaming 45° opposite-corner specular catchlights!
+  /// Untinted persistent controls use Regular. Media, tinted surfaces and
+  /// transient lenses keep their clear optics. Both paths use one backdrop.
   static KyantLiquidGlassStyle chrome(
     GrassBagTokens t,
     GrassBagGlassTier tier, {
     bool elevated = false,
+    bool clear = false,
     Color? tintColor,
     double opticalStrength = 0.50,
     bool reduceDispersion = false,
@@ -289,6 +303,38 @@ class KyantLiquidGlassStyle {
     final isFrosted = tier == GrassBagGlassTier.frosted || kIsWeb;
     final s = opticalStrength.clamp(0.0, 1.0);
     final hasTint = tintColor != null && tintColor.a > 0.001;
+    if (!clear && !isFrosted && !hasTint) {
+      // Keep the center calm over text. Above the default strength, progressively
+      // introduce a small amount of color separation at the bevel only.
+      return KyantLiquidGlassStyle(
+        regularSamples: reduceDispersion ? 8 : 16,
+        blurRadius: elevated ? 2.4 : 1.5, // Non-Impeller fallback only.
+        refractionHeight: (elevated ? 7.28 : 6.24) + 4.16 * s,
+        refractionAmount: (elevated ? 12.96 : 10.80) + 9.72 * s,
+        depthEffect: false,
+        chromaticAberration: reduceDispersion ? 0.0 : math.max(0.0, s - 0.5) * 0.16,
+        contrast: 1.0,
+        saturation: t.isDark ? 1.02 : 0.82,
+        surfaceColor: t.isDark
+            ? const Color(0xFF343E52).withValues(alpha: 0.76)
+            : const Color(0xFFF8F9FC).withValues(alpha: 0.76),
+        highlightAlpha: t.isDark ? 0.091 : 0.12,
+        highlightFalloff: 1.18,
+        highlightWidth: 0.92,
+        highlightBlur: 0.28,
+        ambientEdgeDarken: t.isDark ? 0.0 : 0.15,
+        specularSheen: t.isDark ? 0.15 : 0.17,
+        shadows: [
+          BoxShadow(
+            color: Colors.black.withValues(
+              alpha: t.isDark ? (elevated ? 0.26 : 0.18) : (elevated ? 0.08 : 0.045),
+            ),
+            blurRadius: elevated ? 18.0 : 12.0,
+            offset: Offset(0, elevated ? 4.0 : 2.5),
+          ),
+        ],
+      );
+    }
     final surface = hasTint
         ? tintColor
         : (t.isDark
@@ -330,9 +376,8 @@ class KyantLiquidGlassStyle {
     );
   }
 
-  /// Luminous low-haze bokeh recipe for modal sheets, '+' deck, floating drawer, and dialogs
-  /// (`DialogContent.kt`): crisp `4.6..5.6dp` translucent bokeh (replacing 16dp opaque fog!),
-  /// deep curved bevel lens refraction (`16..26dp` height, `28..50dp` bend), and directional speculars.
+  /// Larger overlays reuse the existing separable blur with a denser veil.
+  /// No per-pixel Regular sampling loop is needed across a full drawer.
   static KyantLiquidGlassStyle sheet(
     GrassBagTokens t,
     GrassBagGlassTier tier, {
@@ -344,35 +389,40 @@ class KyantLiquidGlassStyle {
     final isFrosted = tier == GrassBagGlassTier.frosted || kIsWeb;
     final s = opticalStrength.clamp(0.0, 1.0);
     final hasTint = tintColor != null && tintColor.a > 0.001;
+    final neutral = !isFrosted && !hasTint;
+    final height = (isDialog ? 18.0 : 16.0) + 8.0 * s;
+    final amount = (isDialog ? 32.0 : 28.0) + 18.0 * s;
     final surface = hasTint
         ? tintColor
         : (t.isDark
-            ? const Color(0xFF131A26).withValues(
-                alpha: isFrosted ? 0.58 : (isDialog ? 0.38 : 0.30),
+            ? (isFrosted ? const Color(0xFF131A26) : const Color(0xFF273246)).withValues(
+                alpha: isFrosted ? 0.58 : (isDialog ? 0.68 : 0.58),
               )
             : Colors.white.withValues(
-                alpha: isFrosted ? 0.70 : (isDialog ? 0.44 : 0.36),
+                alpha: isFrosted ? 0.70 : (isDialog ? 0.72 : 0.62),
               ));
     return KyantLiquidGlassStyle(
       blurRadius: isFrosted ? 12.0 : (isDialog ? 5.6 : 4.6),
-      refractionHeight: isFrosted ? 0.0 : ((isDialog ? 18.0 : 16.0) + 8.0 * s),
-      refractionAmount: isFrosted ? 0.0 : ((isDialog ? 32.0 : 28.0) + 18.0 * s),
-      depthEffect: !isFrosted,
+      refractionHeight: isFrosted ? 0.0 : height * (neutral ? 0.62 : 1.0),
+      refractionAmount: isFrosted ? 0.0 : amount * (neutral ? 0.60 : 1.0),
+      depthEffect: !isFrosted && !neutral,
       chromaticAberration: isFrosted
           ? 0.0
-          : _scaleChromatic(s, 0.16, 0.36, reduceDispersion: reduceDispersion),
-      brightness: (!t.isDark && !isFrosted) ? (isDialog ? 0.04 : 0.025) : 0.0,
+          : (neutral
+              ? (reduceDispersion ? 0.0 : math.max(0.0, s - 0.5) * 0.12)
+              : _scaleChromatic(s, 0.16, 0.36, reduceDispersion: reduceDispersion)),
+      brightness: hasTint && !t.isDark && !isFrosted ? (isDialog ? 0.04 : 0.025) : 0.0,
       contrast: isFrosted ? 1.0 : 1.035,
-      saturation: isFrosted ? 1.12 : (t.isDark ? 1.56 : 1.65),
+      saturation: isFrosted ? 1.12 : (neutral ? 1.20 : (t.isDark ? 1.56 : 1.65)),
       surfaceColor: surface,
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: t.isDark ? 0.64 : 0.88,
+      highlightAlpha: neutral ? 0.17 : (t.isDark ? 0.64 : 0.88),
       highlightAngleDeg: 45.0,
       highlightFalloff: 1.15,
       highlightWidth: 0.92,
       highlightBlur: 0.30,
       ambientEdgeDarken: t.isDark ? 0.0 : 0.12,
-      specularSheen: isFrosted ? 0.18 : (t.isDark ? 0.46 : 0.52),
+      specularSheen: isFrosted || neutral ? 0.18 : (t.isDark ? 0.46 : 0.52),
       shadows: [
         BoxShadow(
           color: Colors.black.withValues(alpha: t.isDark ? 0.38 : 0.11),
@@ -520,6 +570,7 @@ class KyantLiquidGlassStyle {
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
     return other is KyantLiquidGlassStyle &&
+        other.regularSamples == regularSamples &&
         other.blurRadius == blurRadius &&
         other.refractionHeight == refractionHeight &&
         other.refractionAmount == refractionAmount &&
@@ -545,6 +596,7 @@ class KyantLiquidGlassStyle {
 
   @override
   int get hashCode => Object.hashAll([
+        regularSamples,
         blurRadius,
         refractionHeight,
         refractionAmount,
@@ -716,9 +768,7 @@ class _KyantLiquidGlassState extends State<KyantLiquidGlass> {
     final mqDpr = MediaQuery.devicePixelRatioOf(context);
     final view = View.maybeOf(context);
     final dpr = mqDpr > 0 ? mqDpr : (view?.devicePixelRatio ?? 1.0);
-    final rootPhysicalSize = (mqSize.width > 0 && mqSize.height > 0)
-        ? (mqSize * dpr)
-        : (view?.physicalSize ?? (mqSize * dpr));
+    final rootPhysicalSize = view?.physicalSize ?? (mqSize * dpr);
 
     return _KyantShaderBox(
       program: program,
@@ -1056,6 +1106,11 @@ class _KyantBackdropFilterLayer extends BackdropFilterLayer {
   @override
   bool get alwaysNeedsAddToScene => true;
 
+  // Always submitted. The default filter setter calls markNeedsAddToScene,
+  // which Flutter prohibits for alwaysNeedsAddToScene layers.
+  @override
+  ui.ImageFilter? filter;
+
   @override
   void addToScene(ui.SceneBuilder builder) {
     final ro = renderObject;
@@ -1228,7 +1283,8 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
   }
 
   static bool _opensOffscreenSubpass(RenderObject node) {
-    if (node is RenderBackdropFilter || node is RenderShaderMask) {
+    if (node is RenderBackdropFilter) return node.enabled;
+    if (node is RenderShaderMask) {
       return true;
     }
     if (node is RenderOpacity) {
@@ -1262,7 +1318,8 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
     }
     // Any ImageFilter / ColorFilter saveLayer render box in Flutter's rendering library:
     final rt = node.runtimeType.toString();
-    if (rt.contains('ImageFilter') || rt.contains('ColorFilter')) {
+    if (rt.contains('ImageFilter')) return node.isRepaintBoundary;
+    if (rt.contains('ColorFilter')) {
       return true;
     }
     return false;
@@ -1392,6 +1449,15 @@ class _RenderKyantLiquidGlass extends RenderProxyBox {
     shader.setFloat(39, _isDark ? 1.0 : 0.0);
     shader.setFloat(40, hasExternalBlur ? 0.0 : (inShaderBlurLogical * effScaleDpr));
     shader.setFloat(41, s.specularSheen);
+    // 42..43: Regular field radius in physical pixels and sampling budget.
+    shader.setFloat(42, 10.0 * effScaleDpr);
+    shader.setFloat(43, s.regularSamples.toDouble());
+    // Impeller may elide an ancestor saveLayer. Pass both origins so the
+    // shader can use the actual backdrop size to recognize the root pass.
+    shader.setFloat(44, _rootPhysicalSize.width);
+    shader.setFloat(45, _rootPhysicalSize.height);
+    shader.setFloat(46, passPhysical.left);
+    shader.setFloat(47, passPhysical.top);
 
     _lastWrittenTransform = transform;
     _lastPassPhysical = passPhysical;

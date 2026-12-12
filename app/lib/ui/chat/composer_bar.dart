@@ -7743,8 +7743,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     tier: state.glassTier,
                                     borderRadius: 28,
                                     elevated: true,
-                                    // True Kyant/iOS 27 premium refractive Liquid Glass on the hero
-                                    // composer capsule (shares the shell's single Impeller backdrop read!):
+                                    // Android uses the adaptive Regular material over chat text.
                                     useCardQuality: false,
                                     interactiveGlow: false,
                                     padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),

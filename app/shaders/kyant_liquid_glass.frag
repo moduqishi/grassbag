@@ -78,6 +78,11 @@ uniform vec4 uInteractiveParams;
 // w = specularSheen (0.0..1.0 curved meniscus catchlight & Fresnel bevel crystal luminosity)
 uniform vec4 uExtraParams;
 
+// Slots 42..43: Regular field radius in physical pixels, outer taps (0, 8 or 16).
+uniform vec2 uRegularParams;
+
+// Slots 44..47: physical view size and inferred offscreen pass origin.
+uniform vec4 uRootPass;
 uniform sampler2D uBackdrop;
 
 layout(location = 0) out vec4 fragColor;
@@ -112,7 +117,7 @@ float sdRoundedRect(vec2 coord, vec2 halfSize, float radius) {
 
     vec2 q = abs(coord) - (halfSize - vec2(zone));
     if (q.x <= 0.0 && q.y <= 0.0) {
-        return max(q.x, q.y);
+        return max(q.x, q.y) - zone;
     }
     vec2 m = max(q, vec2(0.0)) / max(zone, 0.0001);
     float pNorm = pow(pow(m.x, n) + pow(m.y, n), 1.0 / n);
@@ -251,6 +256,44 @@ vec3 blendHue(vec3 bg, vec3 src) {
     return w3cSetLum(w3cSetSat(src, w3cSat(bg)), w3cLum(bg));
 }
 
+// Regular retains broad color but compresses distracting text edges.
+// The clear and pre-blurred sheet paths skip this sampling loop.
+vec3 regularColor(vec2 fragPx, vec2 minSamplePx, vec2 maxSamplePx, vec2 invPassSize,
+                  float minHalf, vec3 rgb, float luma, out float busy) {
+    // Keep a small sharp refracted signal over a wider, low-contrast field.
+    float spread = min(uRegularParams.x, minHalf * 0.58);
+    float taps = uRegularParams.y;
+    vec4 field = vec4(0.0);
+    // A golden-angle disk avoids axis-aligned ghosts. Keep offsets
+    // deterministic so no new noise pattern is introduced each frame.
+    vec2 v = vec2(0.959, 0.283);
+    float energy = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        if (float(i) >= taps) break;
+        float r = spread * sqrt((float(i) + 0.5) / taps);
+        vec2 point = fragPx + r * v;
+        vec4 tap = sampleClamped(point, minSamplePx, maxSamplePx, invPassSize);
+        field += tap;
+        float value = dot(tap.rgb, vec3(0.213, 0.715, 0.072));
+        energy += value * value;
+        v = mat2(-0.73737, 0.67549, -0.67549, -0.73737) * v;
+    }
+    vec3 wide = field.rgb / max(field.a, 0.001);
+    float avg = dot(wide, vec3(0.213, 0.715, 0.072));
+    float dark = uExtraParams.y;
+    // Dampen fluctuations in the sparse blur on high-contrast backgrounds.
+    float variance = max(0.0, energy / taps - avg * avg);
+    busy = smoothstep(0.025, 0.11, variance);
+    float fieldLum = mix(avg, 0.64 - 0.2 * dark, 0.53 * busy);
+    float low = mix(0.98 + 0.36 * (fieldLum - 0.97), 0.238 + 0.62 * (fieldLum - 0.123), dark);
+    float colorfulness = max(max(wide.r, wide.g), wide.b) - min(min(wide.r, wide.g), wide.b);
+    low -= (1.0 - dark) * 0.025 * smoothstep(0.14, 0.62, colorfulness);
+    float detail = mix(0.103, 0.152, dark) * (luma - fieldLum);
+    vec3 chroma = mix(wide - avg, rgb - luma, 0.26);
+    return clamp(vec3(low + detail) + uColorControls.z * chroma
+                + dark * vec3(-0.012, 0.0, 0.021), 0.0, 1.0);
+}
+
 // ---------------------------------------------------------------------------
 // Main fragment shader (single exit point for cross-backend shader safety)
 // ---------------------------------------------------------------------------
@@ -259,7 +302,11 @@ void main() {
     vec2 invPassSize = 1.0 / passSize;
     vec2 fragPx = FlutterFragCoord().xy;
 
-    vec2 boxOrigin = uBoxBounds.xy;
+    // The engine sets uPassSize from the actual input texture. If it skips
+    // an ancestor filter, the backdrop stays in view coordinates even as
+    // the keyboard moves the composer.
+    bool rootPass = all(lessThan(abs(passSize - uRootPass.xy), vec2(0.5)));
+    vec2 boxOrigin = uBoxBounds.xy + (rootPass ? uRootPass.zw : vec2(0.0));
     vec2 boxSize = max(uBoxBounds.zw, vec2(1.0));
     vec2 halfSize = boxSize * 0.5;
     vec2 localPx = fragPx - boxOrigin;
@@ -296,9 +343,15 @@ void main() {
         float chromaticAberration = max(uLensParams.w, 0.0);
         float inShaderBlurPx = hasExternalBlur ? 0.0 : max(uExtraParams.z, 0.0);
 
-        float gradRadius = min(radius * 1.5, minHalf);
+        bool regular = uRegularParams.y > 0.5;
+        float gradRadius = regular ? radius : min(radius * 1.5, minHalf);
         vec2 baseGrad = gradSdRoundedRect(centered, halfSize, gradRadius);
 
+        if (regular) {
+            refractionHeight = min(refractionHeight, minHalf * 0.38);
+            refractionAmount = min(refractionAmount, minHalf * 0.74);
+            inShaderBlurPx = 0.0;
+        }
         vec4 sampledBg;
         if (refractionHeight > 0.01 && refractionAmount > 0.01 && -sd < refractionHeight) {
             float clampedSd = min(sd, 0.0);
@@ -387,21 +440,27 @@ void main() {
         float contrast = uColorControls.y;
         float saturation = uColorControls.z;
         float luma = dot(rgb, vec3(0.213, 0.715, 0.072));
-        rgb = mix(vec3(luma), rgb, saturation);
-        rgb = (rgb - 0.5) * contrast + 0.5 + brightness;
-        rgb = clamp(rgb, 0.0, 1.0);
+        float busy = 0.0;
+        if (regular) {
+            rgb = regularColor(fragPx, minSamplePx, maxSamplePx, invPassSize,
+                               minHalf, rgb, luma, busy);
+        } else {
+            rgb = mix(vec3(luma), rgb, saturation);
+            rgb = (rgb - 0.5) * contrast + 0.5 + brightness;
+            rgb = clamp(rgb, 0.0, 1.0);
 
-        // -------------------------------------------------------------------
-        // Kyant0 LiquidButton tinted glass (BlendMode.hue + translucent tint mix)
-        // -------------------------------------------------------------------
-        if (uTintColor.a > 0.001) {
-            vec3 hueShifted = blendHue(rgb, uTintColor.rgb);
-            rgb = mix(hueShifted, uTintColor.rgb, clamp(uTintColor.a, 0.0, 1.0));
-        }
+            // -------------------------------------------------------------------
+            // Kyant0 LiquidButton tinted glass (BlendMode.hue + translucent tint mix)
+            // -------------------------------------------------------------------
+            if (uTintColor.a > 0.001) {
+                vec3 hueShifted = blendHue(rgb, uTintColor.rgb);
+                rgb = mix(hueShifted, uTintColor.rgb, clamp(uTintColor.a, 0.0, 1.0));
+            }
 
-        // Whisper-clear translucent glass veil
-        if (uSurfaceColor.a > 0.001) {
-            rgb = mix(rgb, uSurfaceColor.rgb, clamp(uSurfaceColor.a, 0.0, 1.0));
+            // Whisper-clear translucent glass veil
+            if (uSurfaceColor.a > 0.001) {
+                rgb = mix(rgb, uSurfaceColor.rgb, clamp(uSurfaceColor.a, 0.0, 1.0));
+            }
         }
 
         // -------------------------------------------------------------------
@@ -423,7 +482,7 @@ void main() {
             // Delicate top curved liquid meniscus sheen fading smoothly downward
             float yNorm = clamp(localPx.y / max(boxSize.y, 1.0), 0.0, 1.0);
             float xEdgeFade = 1.0 - smoothstep(0.72, 1.0, abs(centered.x) / max(halfSize.x, 1.0)) * 0.40;
-            float topArc = smoothstep(0.24, 0.0, yNorm) * xEdgeFade;
+            float topArc = (1.0 - smoothstep(0.0, 0.24, yNorm)) * xEdgeFade;
             float topGain = (isDark > 0.5 ? 0.065 : 0.10) * sheen;
             rgb = clamp(rgb + vec3(topArc * topGain), 0.0, 1.0);
 
@@ -452,9 +511,9 @@ void main() {
         if (pressIntensity > 0.001) {
             vec2 clampedTouch = clamp(uInteractiveParams.xy, vec2(0.0), boxSize);
             float dist = distance(localPx, clampedTouch);
-            float glowRadius = min(boxSize.x, boxSize.y) * 1.5;
-            float spot = smoothstep(glowRadius, glowRadius * 0.5, dist);
-            float glowBoost = (0.08 + 0.16 * spot) * pressIntensity;
+            float glowRadius = min(boxSize.x, boxSize.y) * (regular ? 0.85 : 1.5);
+            float spot = 1.0 - smoothstep(glowRadius * 0.5, glowRadius, dist);
+            float glowBoost = (regular ? 0.12 * spot : 0.08 + 0.16 * spot) * pressIntensity;
             rgb = clamp(rgb + vec3(glowBoost), 0.0, 1.0);
         }
 
@@ -463,6 +522,10 @@ void main() {
         // -------------------------------------------------------------------
         float hlStyle = uHighlightParams.x;
         float hlAlpha = clamp(uHighlightParams.y, 0.0, 1.0);
+        if (regular) {
+            float outline = 1.0 - smoothstep(0.0, max(uEdgeParams.x, 1.0), max(-sd, 0.0));
+            rgb *= 1.0 - outline * (0.21 + 0.14 * max(baseGrad.y, 0.0) + 0.10 * busy);
+        }
         if (hlStyle >= -0.5 && hlAlpha > 0.001) {
             float insetPx = max(0.0, -sd);
             float rimWidth = max(uEdgeParams.x, 1.0);

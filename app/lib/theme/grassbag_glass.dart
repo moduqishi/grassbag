@@ -737,11 +737,16 @@ class GrassBagGlassTierScope extends InheritedWidget {
     super.key,
     required this.tier,
     this.opticalStrength = GrassBagGlassConfig.defaultOpticalStrength,
+    this.thermalLevel = 0,
     required super.child,
   });
 
   final GrassBagGlassTier tier;
   final double opticalStrength;
+
+  // Levels 0 and 1 both use liquid. Notify dependent surfaces when only the
+  // sampling budget changes, including when power saving is switched off.
+  final int thermalLevel;
 
   static GrassBagGlassTier? maybeOf(BuildContext context) {
     return context
@@ -758,7 +763,9 @@ class GrassBagGlassTierScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(GrassBagGlassTierScope oldWidget) =>
-      oldWidget.tier != tier || oldWidget.opticalStrength != opticalStrength;
+      oldWidget.tier != tier ||
+      oldWidget.opticalStrength != opticalStrength ||
+      oldWidget.thermalLevel != thermalLevel;
 }
 
 /// Resolves the ambient Liquid Glass optical refraction/dispersion strength (`0.0..1.0`)
@@ -1693,9 +1700,8 @@ class GrassBagGlassBarLayer extends StatelessWidget {
     if (effectiveTier == GrassBagGlassTier.solid || platformViewBackdrop) {
       return child;
     }
-    // On Android Liquid Glass, each pill runs its own ultra-fast single-pass Kyant0 shader
-    // (`kyant_liquid_glass.frag`) directly over the live backdrop — bypassing `AdaptiveLiquidGlassLayer`'s
-    // multi-pass geometry matte + milky `uFrost` odd-row blur completely!
+    // Android buttons own their individual clipped backdrops. Keep the
+    // enclosing sheet's glass boundary intact when the bar is nested.
     if (GrassBagGlassConfig.useKyantLiquidEngine &&
         effectiveTier == GrassBagGlassTier.liquid) {
       return child;
@@ -1934,6 +1940,7 @@ class GrassBagGlass extends StatelessWidget {
     this.elevated = false,
     this.useCardQuality = false,
     this.useSheetSettings = false,
+    this.clearGlass = false,
     this.isDialog = false,
     this.useOwnLayer = true,
     this.platformViewBackdrop = false,
@@ -1953,6 +1960,9 @@ class GrassBagGlass extends StatelessWidget {
   final bool elevated;
   final bool useCardQuality;
   final bool useSheetSettings;
+
+  /// Preserve background detail on media overlays in the Android renderer.
+  final bool clearGlass;
   final bool isDialog;
   final bool useOwnLayer;
   final bool platformViewBackdrop;
@@ -2150,6 +2160,7 @@ class GrassBagGlass extends StatelessWidget {
               t,
               effectiveTier,
               elevated: elevated,
+              clear: clearGlass,
               tintColor: tintColor,
               opticalStrength: opticalStrength,
               reduceDispersion: reduceDispersion,
@@ -2463,6 +2474,7 @@ class GrassBagGlassCircleButton extends StatelessWidget {
     this.size = 44,
     this.iconSize = 20,
     this.tintColor,
+    this.clearGlass = false,
     this.platformViewBackdrop = false,
     this.useOwnLayer = true,
   });
@@ -2475,6 +2487,7 @@ class GrassBagGlassCircleButton extends StatelessWidget {
   final double size;
   final double iconSize;
   final Color? tintColor;
+  final bool clearGlass;
   final bool platformViewBackdrop;
   final bool useOwnLayer;
 
@@ -2551,6 +2564,7 @@ class GrassBagGlassCircleButton extends StatelessWidget {
         t,
         effectiveTier,
         tint: tintColor,
+        regular: !clearGlass,
         opticalStrength: opticalStrength,
         reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
       );
@@ -2690,6 +2704,7 @@ class GrassBagGlassPillButton extends StatelessWidget {
     this.height = 44,
     this.padding = const EdgeInsets.symmetric(horizontal: 18),
     this.tintColor,
+    this.clearGlass = false,
     this.borderRadius = 999,
     this.prominent = false,
     this.platformViewBackdrop = false,
@@ -2702,6 +2717,7 @@ class GrassBagGlassPillButton extends StatelessWidget {
   final double height;
   final EdgeInsetsGeometry padding;
   final Color? tintColor;
+  final bool clearGlass;
   final double borderRadius;
   final bool prominent;
   final bool platformViewBackdrop;
@@ -2800,6 +2816,7 @@ class GrassBagGlassPillButton extends StatelessWidget {
         effectiveTier,
         tint: prominent ? (tintColor ?? t.primary) : tintColor,
         elevated: prominent,
+        regular: !clearGlass,
         opticalStrength: opticalStrength,
         reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
       );

@@ -513,21 +513,27 @@ List<Uri> buildAppUpdateDownloadCandidateUris(
   return out;
 }
 
-/// Human-readable short label describing the active update mirror/direct source.
+/// Route identity follows the configured source, never the speed-test ranking.
+/// Keep the optional custom proxy last in the numbering even when tried first.
 String formatAppUpdateSourceLabel(Uri uri) {
-  final host = uri.host.toLowerCase();
-  if (host == 'cdn.gh-proxy.org') return 'CDN 镜像';
-  if (host == 'hk.gh-proxy.org') return '香港镜像';
-  if (host == 'edgeone.gh-proxy.org') return 'EdgeOne 镜像';
-  if (host.contains('gh-proxy')) return '国内镜像 1';
-  if (host.contains('ghfast')) return '国内镜像 2';
-  if (host == 'github.com' ||
-      host == 'api.github.com' ||
-      host.endsWith('.github.com') ||
-      host.endsWith('.githubusercontent.com')) {
-    return 'GitHub 直连';
-  }
-  return host.isNotEmpty ? host : '在线源';
+  if (_isGitHubUrl(uri.toString())) return 'GitHub 直连';
+  const numbers = ['一', '二', '三', '四', '五', '六'];
+  final position = kAppUpdateDownloadMirrorPrefixes.indexWhere(
+    (prefix) => Uri.parse(prefix).host == uri.host,
+  );
+  final index = position >= 0 ? position : kAppUpdateDownloadMirrorPrefixes.length;
+  return '线路${index < numbers.length ? numbers[index] : index + 1}';
+}
+
+final _appUpdateEndpoint = RegExp(
+  r'https?://|(?:[a-z0-9-]+\.)+(?!txt\b|apk\b|json\b)[a-z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b',
+  caseSensitive: false,
+);
+
+/// Keep raw transport errors available to diagnostics, not the updater UI.
+String formatAppUpdateDisplayError(Object error) {
+  final text = error.toString();
+  return _appUpdateEndpoint.hasMatch(text) ? '线路不可用，请稍后重试或切换线路' : text;
 }
 
 /// Sorts mirror probe results so the fastest reachable APK route comes first.
@@ -1084,6 +1090,8 @@ class AppUpdateService {
       return '网络不可达或 DNS 解析失败';
     }
     if (raw.contains('HandshakeException')) return 'TLS 证书校验失败';
+    final display = formatAppUpdateDisplayError(error);
+    if (display != raw) return display;
     return raw.length > 90 ? '${raw.substring(0, 90)}…' : raw;
   }
 }

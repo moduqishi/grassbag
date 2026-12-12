@@ -201,6 +201,19 @@ void main() {
         rawApkUrl,
       ]);
 
+      const labels = ['线路一', '线路二', '线路三', '线路四', '线路五', 'GitHub 直连'];
+      expect(candidates.map(formatAppUpdateSourceLabel), labels);
+      final custom = buildAppUpdateDownloadCandidateUris(
+        rawApkUrl,
+        customMirrorUrl: 'https://mirror.example.org/private',
+      );
+      expect(custom.map(formatAppUpdateSourceLabel), ['线路六', ...labels]);
+      expect(formatAppUpdateSourceLabel(Uri.parse('https://objects.githubusercontent.com/file')),
+          'GitHub 直连');
+
+      expect(formatAppUpdateDisplayError('SHA256SUMS.txt 中缺少校验值'), 'SHA256SUMS.txt 中缺少校验值');
+      expect(formatAppUpdateDisplayError('DNS failure: mirror.example.org'), isNot(contains('example.org')));
+
       // Non-GitHub URLs stay untouched
       final customCandidates = buildAppUpdateDownloadCandidateUris('http://192.168.1.9:8000/app.apk');
       expect(customCandidates.map((u) => u.toString()).toList(), [
@@ -237,7 +250,7 @@ void main() {
         'https://gh-proxy.com/$rawApkUrl',
         'https://ghfast.top/$rawApkUrl',
       ]);
-      expect(sources, ['国内镜像 1', '国内镜像 2']);
+      expect(sources, ['线路一', '线路二']);
     });
 
     test('auto speed-test ranks routes by real throughput, picks fastest winner, and fails over to #2', () async {
@@ -342,7 +355,7 @@ void main() {
       expect(observedRanking!.last.ok, isFalse);
       expect(triedDownloads, ['cdn.gh-proxy.org', 'github.com']);
       expect(sourceEvents.first, '正在测速优选最快线路…');
-      expect(sourceEvents[1], contains('CDN 镜像'));
+      expect(sourceEvents[1], contains('线路三'));
       expect(sourceEvents[2], contains('GitHub 直连'));
 
       // Manual route override puts chosen mirror first while retaining fast failover
@@ -535,7 +548,8 @@ void main() {
       await tester.pump(const Duration(seconds: 3));
     });
 
-    test('GrassBagController.probeAppUpdateMirrors ranks routes and selectAppUpdateMirror overrides route', () async {
+    testWidgets('update chooser keeps route numbers across speed ranking and manual selection',
+        (tester) async {
       GrassBagController.disableAutoAppUpdateCheck = true;
       addTearDown(() => GrassBagController.disableAutoAppUpdateCheck = false);
 
@@ -572,6 +586,9 @@ void main() {
             isCancelled,
             onAbortReady,
           }) async {
+            if (uri.host == 'edgeone.gh-proxy.org') {
+              throw StateError('offline: $uri');
+            }
             final bps = uri.host == 'hk.gh-proxy.org' ? 9.2 * 1024 * 1024 : 1.0 * 1024 * 1024;
             return AppUpdateMirrorProbeResult(
               uri: uri,
@@ -589,13 +606,42 @@ void main() {
       final ranked = await ctrl.probeAppUpdateMirrors(force: true);
       expect(ranked, isNotEmpty);
       expect(ranked.first.uri.host, 'hk.gh-proxy.org');
-      expect(container.read(appProvider).appUpdateMirrorResults.first.label, '香港镜像');
+      expect(container.read(appProvider).appUpdateMirrorResults.first.label, '线路四');
       expect(container.read(appProvider).appUpdatePreferredMirrorUri, isNull);
 
-      ctrl.selectAppUpdateMirror('https://ghfast.top/$rawApkUrl');
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme(),
+            home: Scaffold(
+              body: Consumer(
+                builder: (context, ref, _) => TextButton(
+                  onPressed: () => showAppUpdateSheet(context, ref),
+                  child: const Text('打开更新'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开更新'));
+      await tester.pumpAndSettle();
+      for (final label in ['线路一', '线路二', '线路三', '线路四', '线路五', 'GitHub 直连']) {
+        expect(find.text(label), findsOneWidget);
+      }
+      expect(find.textContaining(RegExp(r'gh-proxy|ghfast|EdgeOne|香港镜像|CDN 镜像')), findsNothing);
+      expect(find.text('线路不可用，请稍后重试或切换线路'), findsOneWidget);
+      expect(find.text('最快'), findsOneWidget);
+      await tester.ensureVisible(find.text('线路二'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('线路二'));
+      await tester.pumpAndSettle();
+      expect(find.text('手动指定'), findsOneWidget);
       expect(container.read(appProvider).appUpdatePreferredMirrorUri, 'https://ghfast.top/$rawApkUrl');
 
       ctrl.selectAppUpdateMirror(null);
+      await tester.pump(const Duration(seconds: 3));
       expect(container.read(appProvider).appUpdatePreferredMirrorUri, isNull);
     });
   });

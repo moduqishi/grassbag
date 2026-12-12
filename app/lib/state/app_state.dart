@@ -28988,7 +28988,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           appUpdateDownloading: false,
           appUpdateDownloadSource: '',
           clearAppUpdateDownloadProgress: true,
-          appUpdateError: '获取发布校验信息失败：$e',
+          appUpdateError: '获取发布校验信息失败：${formatAppUpdateDisplayError(e)}',
         );
         showToast('无法校验安装包 SHA-256 摘要，已中止自动安装', tone: ToastTone.warn);
         return;
@@ -29227,7 +29227,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         appUpdateDownloadSource: '',
         appUpdateMirrorProbing: false,
         clearAppUpdateDownloadProgress: true,
-        appUpdateError: 'APK 下载失败：$e',
+        appUpdateError: 'APK 下载失败：${formatAppUpdateDisplayError(e)}',
       );
       showToast('下载失败，可点击「前往 Release」改用浏览器下载', tone: ToastTone.warn);
     }

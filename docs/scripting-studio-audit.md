@@ -1,6 +1,6 @@
 # 小程序工坊：兼容性、AI 协作和全应用边界走查
 
-基线：`1f8b077f1f847d368da5266c6f34c8d26ca0c44b`。独立补丁，不依赖 Apple 原生渲染改造。没有推送、发布、操作真实账号或将外部脚本交给 AI。
+首次走查基线：`1f8b077`。工坊逻辑不依赖 Apple 原生渲染。验证使用模拟数据，没有操作真实账号或将外部脚本交给 AI。
 
 ## 先明确三个不同结果
 
@@ -63,10 +63,10 @@ GB_SCRIPTING_CORPUS=/absolute/path/to/local-corpus \
 
 ## 本次已验证与未覆盖项
 
-云端 Flutter 组件测试使用模拟存储和本地事件，工坊 390×844 与桌面 1440×900；截图为浅色、实色降级、替代字库，不是手机屏幕、系统输入法、原生玻璃或真实模型生成效果。全应用部分为**抽样**：启动、主页、聊天流、键盘、长按/选择、临时聊天、消息队列、连接和会话隔离等离线回归；未遍历所有页面、设备、真实主机和服务。本补丁不改变原生渲染分工，不含版本发布。
+云端 Flutter 组件测试使用模拟存储和本地事件，工坊 390×844 与桌面 1440×900；截图为浅色、实色降级、替代字库，不是手机屏幕、系统输入法、原生玻璃或真实模型生成效果。全应用部分为**抽样**：启动、主页、聊天流、键盘、长按/选择、临时聊天、消息队列、连接和会话隔离等离线回归；未遍历所有页面、设备、真实主机和服务。原生渲染的覆盖范围参见 [UI 适配说明](ui-adapter-and-miniapp-spec.md)。
 
 - 快速回归：`cd app && flutter test --no-pub test/scripting_studio_flow_test.dart`。含真实工坊导入和取消、Shell 外链/审批、桌面预览、合成解释器、恢复、并发修改与聊天隔离。
-- 静态分析：`cd app && flutter analyze --no-pub lib test tool/scripting_corpus_test.dart`。Web 下载适配器仅做 Dart→JS 编译，不代表完整 Web 构建。
+- 静态分析：`cd app && flutter analyze --no-pub lib test tool/scripting_corpus_test.dart`。Web 端另行执行 `flutter build web --release` 验证构建；下载和权限交互仍需浏览器实测。
 - 工具契约：`cd packages/dsh-gbridge && node --test test/miniapp-tools.test.mjs`，仅在内存中模拟，不是 DSH 实机联调。未跑涉及外网、LAN 或真实服务的完整测试。
 
 下一步按风险排序：

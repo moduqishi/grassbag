@@ -173,7 +173,7 @@ xcrun --sdk macosx swiftc -swift-version 5 -target arm64-apple-macosx12.0 \
   }
 }
 ```
-用户既可以通过可视化 JSON 编辑器实时热预览/导入/导出，也可以在「小程序中心」一键唤起 GrassBag AI 根据自然语言需求直接生成并安装原生小程序。
+可以通过可视化 JSON 编辑器预览、导入和导出，也可以在「小程序与应用工坊」描述需求，由 AI 生成候选版本。检查代码、诊断与权限后再决定是否保存和运行，详见 [工坊工作流和兼容性](scripting-studio-audit.md)。
 
 ---
 

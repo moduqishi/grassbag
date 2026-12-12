@@ -1914,11 +1914,13 @@ class GrassBagNativeBridge {
     final thermal = (res['thermalStatus'] as num?)?.toInt() ?? 0;
     final rawLevel = (res['thermalReliefLevel'] as num?)?.toInt();
     final reliefLevel = (rawLevel ??
-            (thermal >= 2
-                ? 2
-                : ((powerSave || thermal >= 1 || res['shouldThrottleGlass'] == true) ? 1 : 0)))
-        .clamp(0, 2);
-    final throttle = reliefLevel >= 1 || res['shouldThrottleGlass'] == true;
+            (thermal >= 4
+                ? 3
+                : (thermal >= 3
+                    ? 2
+                    : ((powerSave || thermal >= 2) ? 1 : 0))))
+        .clamp(0, 3);
+    final throttle = reliefLevel >= 2 || res['shouldThrottleGlass'] == true;
     return (
       powerSaveMode: powerSave,
       thermalStatus: thermal,

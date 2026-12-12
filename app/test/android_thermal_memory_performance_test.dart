@@ -18,10 +18,11 @@ void main() {
     GrassBagGlassConfig.thermalReliefLevel = 0;
   });
 
-  group('Two-tier thermal relief & reactive glass step-down', () {
-    test('applyThermalRelief steps liquid -> frosted (level 1) -> solid (level 2)', () {
+  group('Four-tier thermal relief & reactive glass step-down', () {
+    test('applyThermalRelief preserves liquid at levels 0..1 and steps frosted (2) -> solid (3)', () {
       GrassBagGlassConfig.thermalReliefLevel = 0;
       expect(GrassBagGlassConfig.thermalReliefActive, isFalse);
+      expect(GrassBagGlassConfig.shouldReduceKyantDispersion, isFalse);
       expect(
         GrassBagGlassConfig.applyThermalRelief(GrassBagGlassTier.liquid),
         GrassBagGlassTier.liquid,
@@ -31,7 +32,22 @@ void main() {
         GrassBagGlassTier.frosted,
       );
 
+      // Level 1 (MODERATE thermal / Power Save): KEEP Liquid Glass intact (single-pass Kyant0
+      // stays cool), cap display to 60Hz and fast 3-channel prism!
       GrassBagGlassConfig.thermalReliefLevel = 1;
+      expect(GrassBagGlassConfig.thermalReliefActive, isFalse);
+      expect(GrassBagGlassConfig.shouldReduceKyantDispersion, isTrue);
+      expect(
+        GrassBagGlassConfig.applyThermalRelief(GrassBagGlassTier.liquid),
+        GrassBagGlassTier.liquid,
+      );
+      expect(
+        GrassBagGlassConfig.applyThermalRelief(GrassBagGlassTier.frosted),
+        GrassBagGlassTier.frosted,
+      );
+
+      // Level 2 (SEVERE thermal): step liquid -> frosted
+      GrassBagGlassConfig.thermalReliefLevel = 2;
       expect(GrassBagGlassConfig.thermalReliefActive, isTrue);
       expect(
         GrassBagGlassConfig.applyThermalRelief(GrassBagGlassTier.liquid),
@@ -46,7 +62,8 @@ void main() {
         GrassBagGlassTier.solid,
       );
 
-      GrassBagGlassConfig.thermalReliefLevel = 2;
+      // Level 3 (CRITICAL+ thermal): emergency solid survival mode
+      GrassBagGlassConfig.thermalReliefLevel = 3;
       expect(GrassBagGlassConfig.thermalReliefActive, isTrue);
       expect(
         GrassBagGlassConfig.applyThermalRelief(GrassBagGlassTier.liquid),
@@ -69,16 +86,24 @@ void main() {
       const base = GrassBagAppState();
       expect(base.effectiveThermalReliefLevel, 0);
 
+      final moderate = base.copyWith(thermalReliefLevel: 1);
+      expect(moderate.effectiveThermalReliefLevel, 1);
+      expect(moderate.thermalGlassThrottled, isFalse);
+
       final legacyThrottled = base.copyWith(thermalGlassThrottled: true);
-      expect(legacyThrottled.effectiveThermalReliefLevel, 1);
-      expect(legacyThrottled.thermalReliefLevel, 1);
+      expect(legacyThrottled.effectiveThermalReliefLevel, 2);
+      expect(legacyThrottled.thermalReliefLevel, 2);
       expect(legacyThrottled.thermalGlassThrottled, isTrue);
 
       final severe = base.copyWith(thermalReliefLevel: 2);
       expect(severe.effectiveThermalReliefLevel, 2);
       expect(severe.thermalGlassThrottled, isTrue);
 
-      final recovered = severe.copyWith(thermalReliefLevel: 0);
+      final critical = base.copyWith(thermalReliefLevel: 3);
+      expect(critical.effectiveThermalReliefLevel, 3);
+      expect(critical.thermalGlassThrottled, isTrue);
+
+      final recovered = critical.copyWith(thermalReliefLevel: 0);
       expect(recovered.effectiveThermalReliefLevel, 0);
       expect(recovered.thermalGlassThrottled, isFalse);
     });
@@ -109,12 +134,12 @@ void main() {
       );
       expect(observed.last, GrassBagGlassTier.liquid);
 
-      GrassBagGlassConfig.thermalReliefLevel = 1;
+      GrassBagGlassConfig.thermalReliefLevel = 2;
       scopeTier.value = GrassBagGlassTier.frosted;
       await tester.pump();
       expect(observed.last, GrassBagGlassTier.frosted);
 
-      GrassBagGlassConfig.thermalReliefLevel = 2;
+      GrassBagGlassConfig.thermalReliefLevel = 3;
       scopeTier.value = GrassBagGlassTier.solid;
       await tester.pump();
       expect(observed.last, GrassBagGlassTier.solid);

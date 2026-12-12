@@ -1532,10 +1532,14 @@ class GrassBagAppState {
   final bool thermalGlassThrottled;
   final int thermalReliefLevel;
 
-  /// Effective two-tier thermal relief level (`0` normal, `1` frosted/60Hz, `2` solid/low-Hz).
+  /// Effective four-tier thermal relief level:
+  /// - `0`: normal (full Kyant0 Liquid Glass + full display Hz)
+  /// - `1`: warm/power-save (keep Liquid Glass intact, 60Hz cap + fast 3-channel prism)
+  /// - `2`: severe thermal (step `liquid` -> `frosted`, pause idle decorative pulse tickers)
+  /// - `3`: critical thermal (emergency `solid` survival mode)
   int get effectiveThermalReliefLevel {
-    if (thermalReliefLevel > 0) return thermalReliefLevel.clamp(0, 2);
-    return thermalGlassThrottled ? 1 : 0;
+    if (thermalReliefLevel > 0) return thermalReliefLevel.clamp(0, 3);
+    return thermalGlassThrottled ? 2 : 0;
   }
   final String? activeTtsTurnId;
   final bool isTtsSpeaking;
@@ -2587,11 +2591,11 @@ class GrassBagAppState {
       codeBlockWrap: codeBlockWrap ?? this.codeBlockWrap,
       hapticsEnabled: hapticsEnabled ?? this.hapticsEnabled,
       thermalGlassThrottled: thermalGlassThrottled ??
-          (thermalReliefLevel != null ? thermalReliefLevel >= 1 : this.thermalGlassThrottled),
+          (thermalReliefLevel != null ? thermalReliefLevel >= 2 : this.thermalGlassThrottled),
       thermalReliefLevel: thermalReliefLevel ??
           (thermalGlassThrottled != null
               ? (thermalGlassThrottled
-                  ? (this.thermalReliefLevel >= 1 ? this.thermalReliefLevel : 1)
+                  ? (this.thermalReliefLevel >= 2 ? this.thermalReliefLevel : 2)
                   : 0)
               : this.thermalReliefLevel),
       activeTtsTurnId: clearActiveTtsTurnId ? null : (activeTtsTurnId ?? this.activeTtsTurnId),
@@ -6150,10 +6154,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           final powerSave = evt.data['powerSaveMode'] == true;
           final throttledFlag = evt.data['shouldThrottleGlass'] == true;
           final level = (rawLevel ??
-                  (thermal >= 2
-                      ? 2
-                      : ((powerSave || thermal >= 1 || throttledFlag) ? 1 : 0)))
-              .clamp(0, 2);
+                  (thermal >= 4
+                      ? 3
+                      : (thermal >= 3 || throttledFlag
+                          ? 2
+                          : ((powerSave || thermal >= 2) ? 1 : 0))))
+              .clamp(0, 3);
           _applyThermalReliefLevel(level);
         } else if (evt.type == 'device.memory_pressure') {
           final severe = evt.data['severe'] == true;
@@ -16427,8 +16433,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void _applyThermalReliefLevel(int rawLevel) {
-    final level = rawLevel.clamp(0, 2);
-    final throttled = level >= 1;
+    final level = rawLevel.clamp(0, 3);
+    final throttled = level >= 2;
     GrassBagGlassConfig.thermalReliefLevel = level;
     if (level != state.thermalReliefLevel || throttled != state.thermalGlassThrottled) {
       state = state.copyWith(

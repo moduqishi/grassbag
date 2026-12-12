@@ -38,6 +38,7 @@ void main() {
   group('Kyant0 Optical Engine & Apple WWDC25 Liquid Glass Alignment Suite', () {
     testWidgets(
       'GrassBagGlass aligns lower shape with upper shadow across Liquid, Frosted, and Capsule geometries and mounts GlassGlow inside GlassContainer',
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       (tester) async {
         // 1. Liquid tier superellipse card (`borderRadius: 24`):
         //    Lower shape MUST be `LiquidRoundedSuperellipse(24)` and `GlassGlow` MUST sit INSIDE `GlassContainer`
@@ -121,6 +122,8 @@ void main() {
     testWidgets(
       'GrassBagGlassSlider maintains identical 44.0pt height across Liquid, Frosted, and Solid tiers and mounts zero Opacity SaveLayer when disabled',
       (tester) async {
+        GrassBagGlassConfig.kyantLiquidEngineOverrideForTesting = false;
+        addTearDown(() => GrassBagGlassConfig.kyantLiquidEngineOverrideForTesting = null);
         final heights = <GrassBagGlassTier, double>{};
         for (final tier in GrassBagGlassTier.values) {
           await tester.pumpWidget(
@@ -195,6 +198,7 @@ void main() {
 
     testWidgets(
       'GrassBagGlassCircleButton and GrassBagGlassPillButton disable competing swell & drag stretch while GrassBagGlassLongPressTrigger is active',
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       (tester) async {
         await tester.pumpWidget(
           _buildTestApp(
@@ -369,6 +373,7 @@ void main() {
 
     testWidgets(
       'Native Apple iOS 26/27 optical calibration eliminates 360-degree ambientRim ring, unifies 135-degree directional light across Light & Dark, zeroes Frosted double-rimLight, and keeps GlassContainer unclipped for uNativeEdge',
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
       (tester) async {
         const expectedLightAngle = 0.75 * math.pi;
         for (final accent in GrassBagAccent.values) {

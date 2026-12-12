@@ -152,10 +152,13 @@ float circleMap(float x) {
 }
 
 // ---------------------------------------------------------------------------
-// High-speed clamped backdrop samplers (1-tap direct, 4-tap bilinear, 5/9-tap single-pass bokeh)
+// High-speed 0.00px-exact backdrop samplers (exact pixel-center UV, bilinear,
+// and 9-tap circular Gaussian single-pass optical bokeh)
 // ---------------------------------------------------------------------------
-vec4 sampleRawTexel(vec2 px, vec2 invSize) {
-    vec2 uv = (px + 0.5) * invSize;
+// FlutterFragCoord().xy is already at pixel-center coordinates (ix + 0.5, iy + 0.5),
+// so exact normalized UV is `centerPx * invSize` (NO extra +0.5 shift!).
+vec4 sampleTexelCenter(vec2 centerPx, vec2 invSize) {
+    vec2 uv = centerPx * invSize;
 #ifdef KYANT_GLES_FLIP_SAMPLE_Y
     uv.y = 1.0 - uv.y;
 #endif
@@ -163,9 +166,11 @@ vec4 sampleRawTexel(vec2 px, vec2 invSize) {
 }
 
 vec4 sampleClamped(vec2 px, vec2 minPx, vec2 maxPx, vec2 invSize) {
-    return sampleRawTexel(clamp(px, minPx, maxPx), invSize);
+    return sampleTexelCenter(clamp(px, minPx, maxPx), invSize);
 }
 
+// Restores smooth hardware-equivalent bilinear sampling over Impeller's
+// Nearest-Neighbor BackdropFilterLayer sampler (eliminating refracted edge stair-stepping!).
 vec4 sampleBackdropBilinear(vec2 samplePx, vec2 minPx, vec2 maxPx, vec2 invSize) {
     vec2 clamped = clamp(samplePx, minPx, maxPx);
     vec2 p = clamped - 0.5;
@@ -177,39 +182,31 @@ vec4 sampleBackdropBilinear(vec2 samplePx, vec2 minPx, vec2 maxPx, vec2 invSize)
     vec2 p2 = clamp(p0 + vec2(0.0, 1.0), lo, hi);
     vec2 p3 = clamp(p0 + vec2(1.0, 1.0), lo, hi);
 
-    vec4 c0 = sampleRawTexel(p0, invSize);
-    vec4 c1 = sampleRawTexel(p1, invSize);
-    vec4 c2 = sampleRawTexel(p2, invSize);
-    vec4 c3 = sampleRawTexel(p3, invSize);
+    vec4 c0 = sampleTexelCenter(p0 + 0.5, invSize);
+    vec4 c1 = sampleTexelCenter(p1 + 0.5, invSize);
+    vec4 c2 = sampleTexelCenter(p2 + 0.5, invSize);
+    vec4 c3 = sampleTexelCenter(p3 + 0.5, invSize);
 
     return mix(mix(c0, c1, f.x), mix(c2, c3, f.x), f.y);
 }
 
-// Single-pass isotropic optical micro-blur (fast 5-tap quincunx up to 6.5px, 9-tap only for wide radii)
+// Single-pass isotropic 9-tap circular Gaussian bokeh (silky micro-blur on 3x DPR
+// without 5-tap dot-grid ghosts or a second BackdropFilterLayer GPU pass!)
 vec4 sampleOpticBlur(vec2 centerPx, float blurPx, vec2 minPx, vec2 maxPx, vec2 invSize) {
     if (blurPx <= 0.35) {
-        return sampleClamped(centerPx, minPx, maxPx, invSize);
+        return sampleBackdropBilinear(centerPx, minPx, maxPx, invSize);
     }
-    if (blurPx <= 6.5) {
-        float d = blurPx * 0.62;
-        vec4 acc = sampleClamped(centerPx, minPx, maxPx, invSize) * 0.32;
-        acc += sampleClamped(centerPx + vec2( d,  d), minPx, maxPx, invSize) * 0.17;
-        acc += sampleClamped(centerPx + vec2(-d,  d), minPx, maxPx, invSize) * 0.17;
-        acc += sampleClamped(centerPx + vec2( d, -d), minPx, maxPx, invSize) * 0.17;
-        acc += sampleClamped(centerPx + vec2(-d, -d), minPx, maxPx, invSize) * 0.17;
-        return acc;
-    }
-    float d1 = blurPx * 0.42;
-    float d2 = blurPx * 0.92;
-    vec4 acc = sampleClamped(centerPx, minPx, maxPx, invSize) * 0.20;
-    acc += sampleClamped(centerPx + vec2( d1,  d1), minPx, maxPx, invSize) * 0.12;
-    acc += sampleClamped(centerPx + vec2(-d1,  d1), minPx, maxPx, invSize) * 0.12;
-    acc += sampleClamped(centerPx + vec2( d1, -d1), minPx, maxPx, invSize) * 0.12;
-    acc += sampleClamped(centerPx + vec2(-d1, -d1), minPx, maxPx, invSize) * 0.12;
-    acc += sampleClamped(centerPx + vec2( d2,  0.0), minPx, maxPx, invSize) * 0.08;
-    acc += sampleClamped(centerPx + vec2(-d2,  0.0), minPx, maxPx, invSize) * 0.08;
-    acc += sampleClamped(centerPx + vec2( 0.0,  d2), minPx, maxPx, invSize) * 0.08;
-    acc += sampleClamped(centerPx + vec2( 0.0, -d2), minPx, maxPx, invSize) * 0.08;
+    float d1 = blurPx * 0.44;
+    float d2 = blurPx * 0.90;
+    vec4 acc = sampleClamped(centerPx, minPx, maxPx, invSize) * 0.22;
+    acc += sampleClamped(centerPx + vec2( d1,  d1), minPx, maxPx, invSize) * 0.125;
+    acc += sampleClamped(centerPx + vec2(-d1,  d1), minPx, maxPx, invSize) * 0.125;
+    acc += sampleClamped(centerPx + vec2( d1, -d1), minPx, maxPx, invSize) * 0.125;
+    acc += sampleClamped(centerPx + vec2(-d1, -d1), minPx, maxPx, invSize) * 0.125;
+    acc += sampleClamped(centerPx + vec2( d2,  0.0), minPx, maxPx, invSize) * 0.07;
+    acc += sampleClamped(centerPx + vec2(-d2,  0.0), minPx, maxPx, invSize) * 0.07;
+    acc += sampleClamped(centerPx + vec2( 0.0,  d2), minPx, maxPx, invSize) * 0.07;
+    acc += sampleClamped(centerPx + vec2( 0.0, -d2), minPx, maxPx, invSize) * 0.07;
     return acc;
 }
 
@@ -280,8 +277,8 @@ void main() {
     vec4 finalOut = vec4(0.0);
 
     if (shapeAlpha <= 0.001) {
-        // Fast 1-tap passthrough outside glass shape (zero wasted bilinear fetches!)
-        finalOut = sampleRawTexel(clamp(fragPx, vec2(0.5), passSize - vec2(0.5)), invPassSize);
+        // Exact 0.00px 1-tap passthrough outside glass shape
+        finalOut = sampleTexelCenter(clamp(fragPx, vec2(0.5), passSize - vec2(0.5)), invPassSize);
     } else {
         // Sample bounds: keep inside pass, and inside shape box only when an external shape-clipped blur ran first.
         vec2 minSamplePx = vec2(0.5);
@@ -320,21 +317,21 @@ void main() {
             vec2 refractedPx = fragPx + d * grad;
 
             if (chromaticAberration > 0.45) {
-                // Full 7-band Kyant0 rainbow dispersion for prism showcase & lifted control lenses
-                // (7 direct taps instead of 28 bilinear taps -> 4x faster while naturally sub-pixel smooth!)
+                // Full 7-band Kyant0 rainbow dispersion (Shaders.kt:120-156) with smooth bilinear
+                // sub-pixel interpolation for lifted switch/slider/tab droplets & prism showcase!
                 float denom = max(halfSize.x * halfSize.y, 1.0);
                 float dispersionIntensity =
-                    clamp(chromaticAberration * ((centered.x * centered.y) / denom), -0.85, 0.85);
+                    clamp(chromaticAberration * ((centered.x * centered.y) / denom), -0.88, 0.88);
                 vec2 dispersedPx = d * grad * dispersionIntensity;
 
                 vec4 c = vec4(0.0);
-                vec4 red    = sampleClamped(refractedPx + dispersedPx, minSamplePx, maxSamplePx, invPassSize);
-                vec4 orange = sampleClamped(refractedPx + dispersedPx * (2.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
-                vec4 yellow = sampleClamped(refractedPx + dispersedPx * (1.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
-                vec4 green  = sampleClamped(refractedPx, minSamplePx, maxSamplePx, invPassSize);
-                vec4 cyan   = sampleClamped(refractedPx - dispersedPx * (1.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
-                vec4 blue   = sampleClamped(refractedPx - dispersedPx * (2.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
-                vec4 purple = sampleClamped(refractedPx - dispersedPx, minSamplePx, maxSamplePx, invPassSize);
+                vec4 red    = sampleBackdropBilinear(refractedPx + dispersedPx, minSamplePx, maxSamplePx, invPassSize);
+                vec4 orange = sampleBackdropBilinear(refractedPx + dispersedPx * (2.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
+                vec4 yellow = sampleBackdropBilinear(refractedPx + dispersedPx * (1.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
+                vec4 green  = sampleBackdropBilinear(refractedPx, minSamplePx, maxSamplePx, invPassSize);
+                vec4 cyan   = sampleBackdropBilinear(refractedPx - dispersedPx * (1.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
+                vec4 blue   = sampleBackdropBilinear(refractedPx - dispersedPx * (2.0 / 3.0), minSamplePx, maxSamplePx, invPassSize);
+                vec4 purple = sampleBackdropBilinear(refractedPx - dispersedPx, minSamplePx, maxSamplePx, invPassSize);
 
                 c.r = (red.r + orange.r + yellow.r) / 3.5 + purple.r / 7.0;
                 c.g = (yellow.g + green.g + cyan.g) / 3.5 + orange.g / 7.0;
@@ -342,35 +339,37 @@ void main() {
                 c.a = (red.a + orange.a + yellow.a + green.a + cyan.a + blue.a + purple.a) / 7.0;
                 sampledBg = c;
             } else if (chromaticAberration > 0.001) {
-                // Fast crisp 3-channel optical RGB dispersion for floating pills, buttons & sheets
-                // (3-5 taps total instead of 28 taps -> 6x-9x GPU speedup!)
+                // Crisp bilinear 3-channel optical RGB dispersion for floating pills, buttons,
+                // composer & sheets (razor-smooth edges at 2.75x-3.5x DPR, low GPU cost!)
                 float denom = max(halfSize.x * halfSize.y, 1.0);
                 float cornerFactor = (centered.x * centered.y) / denom;
-                float edgeBoost = mix(0.35, 1.0, abs(cornerFactor)) * (cornerFactor < 0.0 ? -1.0 : 1.0);
-                float dispersionIntensity = clamp(chromaticAberration * edgeBoost * 1.15, -0.45, 0.45);
+                float edgeBoost = mix(0.42, 1.0, abs(cornerFactor)) * (cornerFactor < 0.0 ? -1.0 : 1.0);
+                float dispersionIntensity = clamp(chromaticAberration * edgeBoost * 1.25, -0.52, 0.52);
                 vec2 dispPx = d * grad * dispersionIntensity;
 
-                // Keep curved bevel slightly crisper than flat center so edge refraction visibly gleams!
-                float bevelBlurPx = inShaderBlurPx * (1.0 - 0.55 * bevelFrac);
-                vec4 gSample = sampleOpticBlur(refractedPx, bevelBlurPx, minSamplePx, maxSamplePx, invPassSize);
-                vec4 rSample = sampleClamped(refractedPx + dispPx, minSamplePx, maxSamplePx, invPassSize);
-                vec4 bSample = sampleClamped(refractedPx - dispPx, minSamplePx, maxSamplePx, invPassSize);
+                // Keep curved bevel noticeably crisper than flat center so optical lens bending pops!
+                float bevelBlurPx = inShaderBlurPx * (1.0 - 0.62 * bevelFrac);
+                vec4 gSample = bevelBlurPx > 0.45
+                    ? sampleOpticBlur(refractedPx, bevelBlurPx, minSamplePx, maxSamplePx, invPassSize)
+                    : sampleBackdropBilinear(refractedPx, minSamplePx, maxSamplePx, invPassSize);
+                vec4 rSample = sampleBackdropBilinear(refractedPx + dispPx, minSamplePx, maxSamplePx, invPassSize);
+                vec4 bSample = sampleBackdropBilinear(refractedPx - dispPx, minSamplePx, maxSamplePx, invPassSize);
                 sampledBg = vec4(
-                    mix(gSample.r, rSample.r, 0.78),
+                    mix(gSample.r, rSample.r, 0.84),
                     gSample.g,
-                    mix(gSample.b, bSample.b, 0.78),
+                    mix(gSample.b, bSample.b, 0.84),
                     (rSample.a + gSample.a + bSample.a) / 3.0
                 );
-            } else if (inShaderBlurPx > 0.35) {
-                float bevelBlurPx = inShaderBlurPx * (1.0 - 0.50 * bevelFrac);
-                sampledBg = sampleOpticBlur(refractedPx, bevelBlurPx, minSamplePx, maxSamplePx, invPassSize);
-            } else if (hasExternalBlur) {
-                sampledBg = sampleClamped(refractedPx, minSamplePx, maxSamplePx, invPassSize);
+            } else if (inShaderBlurPx > 0.45) {
+                float bevelBlurPx = inShaderBlurPx * (1.0 - 0.58 * bevelFrac);
+                sampledBg = bevelBlurPx > 0.45
+                    ? sampleOpticBlur(refractedPx, bevelBlurPx, minSamplePx, maxSamplePx, invPassSize)
+                    : sampleBackdropBilinear(refractedPx, minSamplePx, maxSamplePx, invPassSize);
             } else {
                 sampledBg = sampleBackdropBilinear(refractedPx, minSamplePx, maxSamplePx, invPassSize);
             }
         } else {
-            // Flat interior region: single-pass micro-blur or fast 1-tap hardware fetch!
+            // Flat interior region: single-pass circular Gaussian micro-blur or exact 1-tap fetch!
             if (inShaderBlurPx > 0.35) {
                 sampledBg = sampleOpticBlur(fragPx, inShaderBlurPx, minSamplePx, maxSamplePx, invPassSize);
             } else {
@@ -502,7 +501,7 @@ void main() {
         if (shapeAlpha >= 0.999) {
             finalOut = glassOut;
         } else {
-            vec4 edgeBg = sampleRawTexel(clamp(fragPx, vec2(0.5), passSize - vec2(0.5)), invPassSize);
+            vec4 edgeBg = sampleTexelCenter(clamp(fragPx, vec2(0.5), passSize - vec2(0.5)), invPassSize);
             finalOut = mix(edgeBg, glassOut, shapeAlpha);
         }
     }

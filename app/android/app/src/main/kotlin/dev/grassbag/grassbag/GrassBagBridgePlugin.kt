@@ -3266,19 +3266,23 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         } else {
             0
         }
-        // Two-tier adaptive relief:
-        // Level 1 (LIGHT thermal or Power Save): cap display to 60Hz, liquid -> frosted, 35Hz stream pacing.
-        // Level 2 (MODERATE+ thermal): drop glass to solid (0 GPU blur), pause idle pulse tickers, 24Hz pacing.
+        // Four-tier adaptive thermal relief calibrated for Android running local Ubuntu/DSH:
+        // Level 0 (NONE / LIGHT): full Kyant0 single-pass Liquid Glass + full display refresh rate.
+        // Level 1 (MODERATE or Power Save): KEEP Liquid Glass optics intact (single-pass Kyant0
+        //         shader stays cool!), step display to 60Hz, fast 3-channel prism, 32ms stream pacing.
+        // Level 2 (SEVERE): step liquid -> frosted, pause decorative idle pulse tickers, 48ms pacing.
+        // Level 3 (CRITICAL+): emergency solid survival mode (0 GPU blur).
         val reliefLevel = when {
-            thermal >= PowerManager.THERMAL_STATUS_MODERATE -> 2
-            powerSave || thermal >= PowerManager.THERMAL_STATUS_LIGHT -> 1
+            thermal >= PowerManager.THERMAL_STATUS_CRITICAL -> 3
+            thermal >= PowerManager.THERMAL_STATUS_SEVERE -> 2
+            powerSave || thermal >= PowerManager.THERMAL_STATUS_MODERATE -> 1
             else -> 0
         }
         return mapOf(
             "powerSaveMode" to powerSave,
             "thermalStatus" to thermal,
             "thermalReliefLevel" to reliefLevel,
-            "shouldThrottleGlass" to (reliefLevel >= 1),
+            "shouldThrottleGlass" to (reliefLevel >= 2),
             "severeThermalRelief" to (reliefLevel >= 2)
         )
     }

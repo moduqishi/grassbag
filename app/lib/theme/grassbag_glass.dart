@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/foundation.dart' show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb, visibleForTesting;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -17,6 +18,7 @@ import '../services/native_bridge.dart';
 import '../ui_adapter/ui_adapter.dart';
 import 'apple_native_widgets.dart';
 import 'grassbag_theme.dart';
+import 'kyant_liquid_glass.dart';
 
 export 'apple_native_widgets.dart'
     show
@@ -30,11 +32,16 @@ export 'apple_native_widgets.dart'
 export 'kyant_liquid_glass.dart'
     show
         KyantDampedDragController,
+        KyantGlassAncestorScope,
         KyantHighlightKind,
         KyantInteractiveGlassButton,
+        KyantInteractiveGlassSurface,
         KyantLiquidGlass,
         KyantLiquidGlassEngine,
-        KyantLiquidGlassStyle;
+        KyantLiquidGlassStyle,
+        KyantLiquidSegmentedControl,
+        KyantLiquidSlider,
+        KyantLiquidSwitch;
 
 /// Centralized Apple iOS 27 & Kyant0 Liquid Glass material system for GrassBag.
 ///
@@ -56,44 +63,67 @@ abstract final class GrassBagGlassConfig {
   /// `1.0` = vivid prismatic refraction & chromatic dispersion across all floating chrome.
   static const double defaultOpticalStrength = 0.50;
 
-  /// Reactive two-tier thermal / Battery Saver relief level synced from Android `PowerManager`:
-  /// - `0`: Normal (full Liquid Glass + 120Hz display + full animations)
-  /// - `1`: Light thermal / Power Save (step `liquid` -> `frosted`, 60Hz display, ~35Hz stream pacing)
-  /// - `2`: Moderate+ thermal (step all glass -> `solid` zero-blur, pause decorative pulse tickers, ~24Hz pacing)
+  /// Reactive four-tier thermal / Battery Saver relief level synced from Android `PowerManager`:
+  /// - `0`: Normal / LIGHT thermal (full Kyant0 single-pass Liquid Glass + full display Hz)
+  /// - `1`: MODERATE thermal / Power Save (KEEP Liquid Glass optics intact! Cap display to 60Hz,
+  ///        fast 3-channel prism, ~35Hz stream pacing)
+  /// - `2`: SEVERE thermal (step `liquid` -> `frosted`, pause decorative pulse tickers, ~24Hz pacing)
+  /// - `3`: CRITICAL+ thermal (emergency `solid` zero-blur survival mode)
   static final ValueNotifier<int> thermalReliefLevelNotifier = ValueNotifier<int>(0);
 
   static int get thermalReliefLevel => thermalReliefLevelNotifier.value;
 
   static set thermalReliefLevel(int value) {
-    final clamped = value.clamp(0, 2);
+    final clamped = value.clamp(0, 3);
     if (thermalReliefLevelNotifier.value != clamped) {
       thermalReliefLevelNotifier.value = clamped;
     }
   }
 
-  /// Backward-compatible boolean view (`true` whenever `thermalReliefLevel >= 1`).
-  static bool get thermalReliefActive => thermalReliefLevel >= 1;
+  /// True only when glass tier step-down (`liquid -> frosted / solid`) is actually engaged
+  /// (`thermalReliefLevel >= 2`, i.e., Android `THERMAL_STATUS_SEVERE` or higher).
+  static bool get thermalReliefActive => thermalReliefLevel >= 2;
 
   static set thermalReliefActive(bool active) {
     if (active) {
-      if (thermalReliefLevel < 1) thermalReliefLevel = 1;
+      if (thermalReliefLevel < 2) thermalReliefLevel = 2;
     } else {
       thermalReliefLevel = 0;
     }
   }
 
   /// Pure tier resolver applying [thermalReliefLevel] without requiring a [BuildContext].
+  /// Keeps Liquid Glass intact at levels 0 & 1 (`NONE`, `LIGHT`, `MODERATE`, Power Save) so
+  /// normal warm Android phones never lose Liquid Glass!
   static GrassBagGlassTier applyThermalRelief(
     GrassBagGlassTier requested, {
     int? levelOverride,
   }) {
-    final level = (levelOverride ?? thermalReliefLevel).clamp(0, 2);
-    if (level >= 2) return GrassBagGlassTier.solid;
-    if (level >= 1 && requested == GrassBagGlassTier.liquid) {
+    final level = (levelOverride ?? thermalReliefLevel).clamp(0, 3);
+    if (level >= 3) return GrassBagGlassTier.solid;
+    if (level >= 2 && requested == GrassBagGlassTier.liquid) {
       return GrassBagGlassTier.frosted;
     }
     return requested;
   }
+
+  /// Optional test hook allowing widget tests to exercise the Android Kyant0 engine deterministically.
+  @visibleForTesting
+  static bool? kyantLiquidEngineOverrideForTesting;
+
+  /// True on Android when rendering live Liquid Glass: routes all floating chrome, buttons,
+  /// sheets, switches, sliders, and segmented controls through our faithful single-pass Kyant0
+  /// `AndroidLiquidGlass` Impeller shader pipeline (`shaders/kyant_liquid_glass.frag`), matching
+  /// iOS 26/27 & Kyant0 crystal refraction without `liquid_glass_widgets`'s milky multi-pass frost!
+  static bool get useKyantLiquidEngine {
+    final override = kyantLiquidEngineOverrideForTesting;
+    if (override != null) return override;
+    return !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  }
+
+  /// Under moderate thermal / Power Save (`level >= 1`), cap chromatic aberration to the fast
+  /// 3-channel bilinear prism while preserving full curved crystal refraction.
+  static bool get shouldReduceKyantDispersion => thermalReliefLevel >= 1;
 
   /// Maps user-facing optical strength (`0.0..1.0`) onto shader `chromaticAberration` so:
   /// - `0.0` cleanly disables RGB channel splitting (`0.0`)
@@ -766,19 +796,19 @@ GrassBagGlassTier resolveAmbientGlassTier(BuildContext context) {
   if (scoped != null) {
     return GrassBagGlassConfig.applyThermalRelief(scoped);
   }
-  if (GrassBagGlassConfig.thermalReliefLevel >= 2) {
-    return GrassBagGlassTier.solid;
-  }
   final glassTheme = GlassTheme.maybeOf(context)?.data;
-  if (glassTheme?.light.quality == GlassQuality.minimal) {
-    return GrassBagGlassTier.solid;
-  }
-  if ((glassTheme?.light.settings?.thickness ?? 32.0) <= 4.0 ||
-      GrassBagGlassConfig.thermalReliefActive) {
-    return GrassBagGlassTier.frosted;
-  }
-  return GrassBagGlassTier.liquid;
+  final inferred = glassTheme?.light.quality == GlassQuality.minimal
+      ? GrassBagGlassTier.solid
+      : ((glassTheme?.light.settings?.thickness ?? 32.0) <= 4.0
+          ? GrassBagGlassTier.frosted
+          : GrassBagGlassTier.liquid);
+  return GrassBagGlassConfig.applyThermalRelief(inferred);
 }
+
+bool _isInsideRefractiveGlass(BuildContext context) =>
+    (context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
+        false) ||
+    KyantGlassAncestorScope.isInside(context);
 
 /// Zero-shader 135° Fresnel specular glass rim painter matching GrassBag's global
 /// `0.75 * pi` light source: bright luminous top-left catchlight, subtle prismatic
@@ -1663,6 +1693,13 @@ class GrassBagGlassBarLayer extends StatelessWidget {
     if (effectiveTier == GrassBagGlassTier.solid || platformViewBackdrop) {
       return child;
     }
+    // On Android Liquid Glass, each pill runs its own ultra-fast single-pass Kyant0 shader
+    // (`kyant_liquid_glass.frag`) directly over the live backdrop — bypassing `AdaptiveLiquidGlassLayer`'s
+    // multi-pass geometry matte + milky `uFrost` odd-row blur completely!
+    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid) {
+      return child;
+    }
     final t = GrassBagTokens.of(context);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
     final navSettings = settingsOverride ??
@@ -1815,6 +1852,23 @@ class _GrassBagMaterializeTransitionState
           scale: _scaleAnim,
           child: widget.child,
         ),
+      );
+    }
+    // On Android Kyant0 Liquid Glass, `KyantInteractiveGlassSurface` subscribes directly to
+    // `GrassBagMaterializeScope.animationOf(context)` and ramps shader `visibility` (0 -> 1)
+    // in lock-step without opening `GlassMaterializeTransition`'s offscreen saveLayer!
+    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid) {
+      final body = (!reduceMotion && widget.scaleFrom != 1.0)
+          ? ScaleTransition(
+              alignment: widget.alignment,
+              scale: _scaleAnim,
+              child: widget.child,
+            )
+          : widget.child;
+      return GrassBagMaterializeScope(
+        animation: widget.animation,
+        child: body,
       );
     }
     // When a custom spring `scaleCurve` (such as `_GrassBagSpringBloomCurve` on iOS 26/27
@@ -1995,9 +2049,7 @@ class GrassBagGlass extends StatelessWidget {
       return buildSolid(GrassBagMaterializeScope.progressOf(context));
     }
 
-    final inRefractiveGlass =
-        context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
-            false;
+    final inRefractiveGlass = _isInsideRefractiveGlass(context);
     final inSharedBarLayer = _GrassBagGlassBarLayerScope.isInside(context);
     final isOverlayPlatter = useSheetSettings || isDialog;
     // Enforce Apple HIG Rule 2 (zero glass-on-glass nesting): when placed inside an enclosing
@@ -2078,6 +2130,53 @@ class GrassBagGlass extends StatelessWidget {
         tintColor != null ||
         (useOwnLayer && !inSharedBarLayer);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
+
+    // Android Kyant0 Liquid Glass pipeline: crystal-clear curved SDF lens refraction,
+    // Rec.709 vibrancy, 45° opposite-corner specular rim, and touch-following InteractiveHighlight!
+    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid &&
+        !platformViewBackdrop) {
+      final reduceDispersion = GrassBagGlassConfig.shouldReduceKyantDispersion;
+      var kyantStyle = isOverlayPlatter
+          ? KyantLiquidGlassStyle.sheet(
+              t,
+              effectiveTier,
+              isDialog: isDialog,
+              tintColor: tintColor,
+              opticalStrength: opticalStrength,
+              reduceDispersion: reduceDispersion,
+            )
+          : KyantLiquidGlassStyle.chrome(
+              t,
+              effectiveTier,
+              elevated: elevated,
+              tintColor: tintColor,
+              opticalStrength: opticalStrength,
+              reduceDispersion: reduceDispersion,
+            );
+      if (height != null && height! <= 52.0 && kyantStyle.refractionHeight > height! * 0.42) {
+        kyantStyle = kyantStyle.copyWith(
+          refractionHeight: math.min(kyantStyle.refractionHeight, height! * 0.40),
+        );
+      }
+      final isCapsuleKyant = !isOval && borderRadius >= 900;
+      return KyantInteractiveGlassSurface(
+        style: kyantStyle,
+        borderRadius: BorderRadius.circular(borderRadius),
+        isCapsule: isCapsuleKyant,
+        isCircle: isOval,
+        interactiveGlow: interactiveGlow,
+        width: width,
+        height: height,
+        padding: padding,
+        alignment: alignment,
+        visibility: materializeAnim == null ? GrassBagMaterializeScope.progressOf(context) : 1.0,
+        materializeAnimation: materializeAnim,
+        clipBehavior: clipBehavior,
+        child: child,
+      );
+    }
+
     final baseSettings = isOverlayPlatter
         ? GrassBagGlassConfig.sheetSettings(
             t,
@@ -2384,9 +2483,7 @@ class GrassBagGlassCircleButton extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
     final highContrast = MediaQuery.highContrastOf(context);
-    final inRefractiveGlass =
-        context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
-            false;
+    final inRefractiveGlass = _isInsideRefractiveGlass(context);
     final inSharedBarLayer = _GrassBagGlassBarLayerScope.isInside(context);
     final isSolid = effectiveTier == GrassBagGlassTier.solid ||
         (inRefractiveGlass && !inSharedBarLayer);
@@ -2444,6 +2541,46 @@ class GrassBagGlassCircleButton extends StatelessWidget {
     final effectiveOwnLayer =
         platformViewBackdrop || tintColor != null || (useOwnLayer && !inSharedBarLayer);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
+
+    // Android Kyant0 `LiquidButton` circle droplet: single-pass curved crystal lens,
+    // magnetic tanh stretch, and touch-point radial spotlight!
+    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid &&
+        !platformViewBackdrop) {
+      var btnStyle = KyantLiquidGlassStyle.button(
+        t,
+        effectiveTier,
+        tint: tintColor,
+        opticalStrength: opticalStrength,
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      );
+      final maxRefractionH = math.min(btnStyle.refractionHeight, size * 0.38);
+      if (btnStyle.refractionHeight > maxRefractionH) {
+        btnStyle = btnStyle.copyWith(refractionHeight: maxRefractionH);
+      }
+      final kyantBtn = Semantics(
+        button: true,
+        label: tooltip,
+        child: KyantInteractiveGlassButton(
+          style: btnStyle,
+          isCircle: true,
+          isCapsule: false,
+          width: size,
+          height: size,
+          haptic: false,
+          suppressStretch: isGrassBagLongPressActive(context),
+          onTap: () {
+            HapticFeedback.selectionClick();
+            onTap();
+          },
+          child: iconWidget,
+        ),
+      );
+      return tooltip != null
+          ? Tooltip(message: tooltip!, excludeFromSemantics: true, child: kyantBtn)
+          : kyantBtn;
+    }
+
     final longPressActive = isGrassBagLongPressActive(context);
     final inScrollable = Scrollable.maybeOf(context) != null;
     final rawNavSettings = !effectiveOwnLayer
@@ -2575,9 +2712,7 @@ class GrassBagGlassPillButton extends StatelessWidget {
     final t = GrassBagTokens.of(context);
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
     final highContrast = MediaQuery.highContrastOf(context);
-    final inRefractiveGlass =
-        context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
-            false;
+    final inRefractiveGlass = _isInsideRefractiveGlass(context);
     final inSharedBarLayer = _GrassBagGlassBarLayerScope.isInside(context);
     final isSolid = effectiveTier == GrassBagGlassTier.solid ||
         (inRefractiveGlass && !inSharedBarLayer);
@@ -2654,6 +2789,45 @@ class GrassBagGlassPillButton extends StatelessWidget {
         tintColor != null ||
         (useOwnLayer && !inSharedBarLayer);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
+
+    // Android Kyant0 `LiquidButton` stadium pill: single-pass curved SDF lens, BlendMode.hue
+    // prominent tinting, opposite-corner 45° specular rim, and touch spotlight!
+    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid &&
+        !platformViewBackdrop) {
+      var pillStyle = KyantLiquidGlassStyle.button(
+        t,
+        effectiveTier,
+        tint: prominent ? (tintColor ?? t.primary) : tintColor,
+        elevated: prominent,
+        opticalStrength: opticalStrength,
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      );
+      final maxRefractionH = math.min(pillStyle.refractionHeight, height * 0.40);
+      if (pillStyle.refractionHeight > maxRefractionH) {
+        pillStyle = pillStyle.copyWith(refractionHeight: maxRefractionH);
+      }
+      final isCapsuleKyant = borderRadius >= 900;
+      return Semantics(
+        button: true,
+        child: KyantInteractiveGlassButton(
+          style: pillStyle,
+          isCapsule: isCapsuleKyant,
+          isCircle: false,
+          borderRadius: BorderRadius.circular(borderRadius),
+          height: height,
+          padding: padding,
+          haptic: false,
+          suppressStretch: isGrassBagLongPressActive(context),
+          onTap: () {
+            HapticFeedback.selectionClick();
+            onTap();
+          },
+          child: child,
+        ),
+      );
+    }
+
     final longPressActive = isGrassBagLongPressActive(context);
     final baseSettings = GrassBagGlassConfig.navBarSettings(
       t,
@@ -2857,9 +3031,7 @@ class _GrassBagGlassSearchBarState extends State<GrassBagGlassSearchBar> {
     final effectiveTier = resolveEffectiveGlassTier(context, widget.tier);
     final highContrast = MediaQuery.highContrastOf(context);
     final isSolid = effectiveTier == GrassBagGlassTier.solid;
-    final inRefractiveGlass =
-        context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
-            false;
+    final inRefractiveGlass = _isInsideRefractiveGlass(context);
     final field = ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 40),
       child: Row(
@@ -3065,12 +3237,22 @@ class GrassBagGlassSwitch extends StatelessWidget {
       );
     }
 
+    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid) {
+      return KyantLiquidSwitch(
+        value: value,
+        onChanged: onChanged,
+        activeColor: resolvedActive,
+        inactiveColor: resolvedInactive,
+        opticalStrength: resolveAmbientGlassOpticalStrength(context),
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      );
+    }
+
     final lensQuality = effectiveTier == GrassBagGlassTier.liquid && !kIsWeb
         ? GlassQuality.premium
         : GlassQuality.standard;
-    final inRefractiveGlass =
-        context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
-            false;
+    final inRefractiveGlass = _isInsideRefractiveGlass(context);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
     final switchWidget = _GrassBagLensScope(
       tier: effectiveTier,
@@ -3516,13 +3698,42 @@ class GrassBagSegmentedControl extends StatelessWidget {
       );
     }
 
+    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid) {
+      if (labels.length >= 6) {
+        return _GrassBagScrollableSolidSegmentedControl(
+          labels: labels,
+          selectedIndex: safeIdx,
+          onSelected: handleSelect,
+          height: height,
+          bgColor: bg,
+          indicatorColor: indicator,
+          selectedStyle: selectedStyle,
+          unselectedStyle: unselectedStyle,
+        );
+      }
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: KyantLiquidSegmentedControl(
+          labels: labels,
+          selectedIndex: safeIdx,
+          onSelected: handleSelect,
+          selectedStyle: selectedStyle,
+          unselectedStyle: unselectedStyle,
+          bgColor: bg,
+          indicatorColor: t.isDark ? indicator : Colors.white,
+          height: height,
+          opticalStrength: resolveAmbientGlassOpticalStrength(context),
+          reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+        ),
+      );
+    }
+
     final segments = [for (final label in labels) GlassSegment(label: label)];
     final lensQuality = effectiveTier == GrassBagGlassTier.liquid && !kIsWeb
         ? GlassQuality.premium
         : GlassQuality.standard;
-    final inRefractiveGlass =
-        context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
-            false;
+    final inRefractiveGlass = _isInsideRefractiveGlass(context);
     final lensOwnLayer = !inRefractiveGlass && effectiveTier == GrassBagGlassTier.liquid && !kIsWeb;
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
     final lensSettings = _interactiveLensSettings(
@@ -4287,12 +4498,26 @@ class GrassBagGlassSlider extends StatelessWidget {
       );
     }
 
+    if (GrassBagGlassConfig.useKyantLiquidEngine &&
+        resolvedTier == GrassBagGlassTier.liquid) {
+      return KyantLiquidSlider(
+        value: clampedVal,
+        min: min,
+        max: safeMax,
+        divisions: divisions,
+        activeColor: resolvedActive,
+        inactiveColor: resolvedInactive,
+        opticalStrength: resolveAmbientGlassOpticalStrength(context),
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+        onChanged: onChanged,
+        onChangeEnd: onChangeEnd,
+      );
+    }
+
     final lensQuality = resolvedTier == GrassBagGlassTier.liquid && !kIsWeb
         ? GlassQuality.premium
         : GlassQuality.standard;
-    final inRefractiveGlass =
-        context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
-            false;
+    final inRefractiveGlass = _isInsideRefractiveGlass(context);
     final opticalStrength = resolveAmbientGlassOpticalStrength(context);
     const thumbRadius = 14.0;
     final inScrollable = Scrollable.maybeOf(context) != null;
@@ -5858,9 +6083,7 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
     final fg = foregroundColor ?? t.onPrimary;
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
     final isSolid = effectiveTier == GrassBagGlassTier.solid;
-    final inRefractiveGlass =
-        context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
-            false;
+    final inRefractiveGlass = _isInsideRefractiveGlass(context);
     final inSolidCard =
         InheritedGlassSurfaceStyle.maybeOf(context) == GlassSurfaceStyle.solid;
     final renderAsSolidCapsule = isSolid || insideGlass || inSolidCard || inRefractiveGlass;
@@ -5900,6 +6123,45 @@ class GrassBagPrimaryGlassButton extends StatelessWidget {
 
     final isFrosted = effectiveTier == GrassBagGlassTier.frosted || kIsWeb;
     final s = resolveAmbientGlassOpticalStrength(context);
+
+    if (!renderAsSolidCapsule &&
+        GrassBagGlassConfig.useKyantLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid) {
+      var primaryStyle = KyantLiquidGlassStyle.button(
+        t,
+        effectiveTier,
+        tint: bg,
+        elevated: true,
+        opticalStrength: s,
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      );
+      final maxRefractionH = math.min(primaryStyle.refractionHeight, height * 0.40);
+      if (primaryStyle.refractionHeight > maxRefractionH) {
+        primaryStyle = primaryStyle.copyWith(refractionHeight: maxRefractionH);
+      }
+      return Semantics(
+        button: true,
+        enabled: active,
+        label: label,
+        child: KyantInteractiveGlassButton(
+          style: primaryStyle,
+          isCapsule: true,
+          isCircle: false,
+          height: height,
+          enabled: active,
+          haptic: false,
+          suppressStretch: isGrassBagLongPressActive(context),
+          onTap: active
+              ? () {
+                  GrassBagHaptics.confirm();
+                  onTap!();
+                }
+              : null,
+          child: labelRow,
+        ),
+      );
+    }
+
     final glassSettings = renderAsSolidCapsule
         ? null
         : LiquidGlassSettings(
@@ -6014,9 +6276,7 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
         : (accentForeground ? (t.isDark ? t.primaryHi : t.primary) : t.text);
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
     final isSolid = effectiveTier == GrassBagGlassTier.solid;
-    final inRefractiveGlass =
-        context.dependOnInheritedWidgetOfExactType<InheritedLiquidGlass>()?.avoidsRefraction ??
-            false;
+    final inRefractiveGlass = _isInsideRefractiveGlass(context);
     final inSolidCard =
         InheritedGlassSurfaceStyle.maybeOf(context) == GlassSurfaceStyle.solid;
     final renderAsSolidCapsule = isSolid || insideGlass || inSolidCard || inRefractiveGlass;
@@ -6084,6 +6344,52 @@ class GrassBagSecondaryGlassButton extends StatelessWidget {
 
     final isFrosted = effectiveTier == GrassBagGlassTier.frosted || kIsWeb;
     final s = resolveAmbientGlassOpticalStrength(context);
+
+    if (!renderAsSolidCapsule &&
+        GrassBagGlassConfig.useKyantLiquidEngine &&
+        effectiveTier == GrassBagGlassTier.liquid) {
+      var secondaryStyle = KyantLiquidGlassStyle.button(
+        t,
+        effectiveTier,
+        surfaceColor: destructive
+            ? t.err.withValues(alpha: t.isDark ? 0.24 : 0.14)
+            : (accentForeground
+                ? t.primary.withValues(alpha: t.isDark ? 0.20 : 0.12)
+                : null),
+        opticalStrength: s,
+        reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
+      );
+      final maxRefractionH = math.min(secondaryStyle.refractionHeight, height * 0.40);
+      if (secondaryStyle.refractionHeight > maxRefractionH) {
+        secondaryStyle = secondaryStyle.copyWith(refractionHeight: maxRefractionH);
+      }
+      return Semantics(
+        button: true,
+        enabled: active,
+        label: label,
+        child: KyantInteractiveGlassButton(
+          style: secondaryStyle,
+          isCapsule: true,
+          isCircle: false,
+          height: height,
+          enabled: active,
+          haptic: false,
+          suppressStretch: isGrassBagLongPressActive(context),
+          onTap: active
+              ? () {
+                  if (destructive) {
+                    GrassBagHaptics.destructive();
+                  } else {
+                    GrassBagHaptics.selection();
+                  }
+                  onTap?.call();
+                }
+              : null,
+          child: labelRow,
+        ),
+      );
+    }
+
     final glassSettings = renderAsSolidCapsule
         ? null
         : LiquidGlassSettings(

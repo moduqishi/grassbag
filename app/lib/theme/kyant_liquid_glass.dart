@@ -11,6 +11,23 @@ import 'package:flutter/services.dart';
 
 import 'grassbag_theme.dart';
 
+/// Marks a subtree as residing inside a live [KyantLiquidGlass] surface so nested controls
+/// (search bars, secondary buttons, embedded cards) obey Apple HIG Rule 2 (zero double-blurred
+/// glass-on-glass) while still allowing zero-blur lifted droplets (`KyantLiquidSwitch`,
+/// `KyantLiquidSlider`, `KyantLiquidSegmentedControl`) to refract tracks cleanly!
+class KyantGlassAncestorScope extends InheritedWidget {
+  const KyantGlassAncestorScope({
+    super.key,
+    required super.child,
+  });
+
+  static bool isInside(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<KyantGlassAncestorScope>() != null;
+
+  @override
+  bool updateShouldNotify(covariant KyantGlassAncestorScope oldWidget) => false;
+}
+
 /// Highlight shader style matching Kyant0 `HighlightStyle.kt`.
 enum KyantHighlightKind {
   none(-1.0),
@@ -120,10 +137,27 @@ class KyantLiquidGlassStyle {
     );
   }
 
-  /// Crystal-clear single-pass Kyant0 `LiquidButton` optical recipe:
-  /// - Standalone (`insideGlass == false`): `vibrancy + 0.85dp in-shader micro-blur (0 extra BackdropFilter!) + lens(12, 24) + Highlight.Default`.
-  /// - Nested inside glass drawer/sheet (`insideGlass == true`): `blurRadius: 0.0` (1–4 taps total!)
-  ///   and `saturation: 1.06` so nested buttons refract cleanly without double-blurring or oversaturating!
+  static double _scaleChromatic(
+    double opticalStrength,
+    double atDefault,
+    double atMax, {
+    bool reduceDispersion = false,
+  }) {
+    final s = opticalStrength.clamp(0.0, 1.0);
+    if (s <= 0.001) return 0.0;
+    final raw = s <= 0.50
+        ? atDefault * (s / 0.50)
+        : atDefault + (atMax - atDefault) * ((s - 0.50) / 0.50);
+    // When thermal relief level >= 1 (MODERATE / Power Save), cap chromaticAberration <= 0.38
+    // so the shader stays on the fast 3-channel bilinear prism instead of 7-band spectral dispersion.
+    return reduceDispersion ? math.min(raw, 0.38) : raw;
+  }
+
+  /// Crystal-clear single-pass Kyant0 `LiquidButton` optical recipe (`LiquidButton.kt`):
+  /// - Standalone (`insideGlass == false`): `vibrancy + 1.15dp single-pass bokeh (0 extra BackdropFilter!) +
+  ///   curved SDF bevel lens(11..18dp, 20..36dp, depthEffect=true) + 3-channel bilinear prism + Highlight.Default`.
+  /// - Nested inside glass drawer/sheet (`insideGlass == true`): `blurRadius: 0.0` and `saturation: 1.08`
+  ///   so nested buttons refract cleanly without double-blurring or oversaturating!
   static KyantLiquidGlassStyle button(
     GrassBagTokens t,
     GrassBagGlassTier tier, {
@@ -131,49 +165,54 @@ class KyantLiquidGlassStyle {
     Color? surfaceColor,
     bool elevated = false,
     bool insideGlass = false,
+    double opticalStrength = 0.50,
+    bool reduceDispersion = false,
   }) {
     final isFrosted = tier == GrassBagGlassTier.frosted || kIsWeb;
+    final s = opticalStrength.clamp(0.0, 1.0);
     final hasTint = tint != null && tint.a > 0.001;
     final resolvedSurface = surfaceColor ??
         (hasTint
             ? Colors.transparent
             : (t.isDark
                 ? (isFrosted
-                    ? const Color(0xFF161C26).withValues(alpha: 0.40)
-                    : Colors.white.withValues(alpha: insideGlass ? 0.095 : 0.085))
+                    ? const Color(0xFF161C26).withValues(alpha: 0.44)
+                    : Colors.white.withValues(alpha: insideGlass ? 0.10 : 0.085))
                 : (isFrosted
-                    ? const Color(0xFFFAFAFA).withValues(alpha: 0.54)
-                    : Colors.white.withValues(alpha: insideGlass ? 0.24 : 0.18))));
+                    ? const Color(0xFFFAFAFA).withValues(alpha: 0.58)
+                    : Colors.white.withValues(alpha: insideGlass ? 0.24 : 0.16))));
     return KyantLiquidGlassStyle(
-      blurRadius: isFrosted ? (insideGlass ? 0.0 : 8.0) : (insideGlass ? 0.0 : 0.85),
-      refractionHeight: isFrosted ? 0.0 : (insideGlass ? 10.0 : 12.0),
-      refractionAmount: isFrosted ? 0.0 : (insideGlass ? 20.0 : 24.0),
+      blurRadius: isFrosted ? (insideGlass ? 0.0 : 8.0) : (insideGlass ? 0.0 : 1.15),
+      refractionHeight: isFrosted ? 0.0 : (insideGlass ? (9.5 + 3.5 * s) : (11.0 + 7.0 * s)),
+      refractionAmount: isFrosted ? 0.0 : (insideGlass ? (16.0 + 8.0 * s) : (20.0 + 16.0 * s)),
       depthEffect: !isFrosted,
-      chromaticAberration: (isFrosted || insideGlass) ? 0.0 : 0.14,
-      brightness: (!t.isDark && !isFrosted && !hasTint && !insideGlass) ? 0.02 : 0.0,
-      contrast: (isFrosted || insideGlass) ? 1.02 : 1.04,
+      chromaticAberration: (isFrosted || insideGlass)
+          ? 0.0
+          : _scaleChromatic(s, 0.22, 0.42, reduceDispersion: reduceDispersion),
+      brightness: (!t.isDark && !isFrosted && !hasTint && !insideGlass) ? 0.025 : 0.0,
+      contrast: (isFrosted || insideGlass) ? 1.02 : 1.045,
       saturation: isFrosted
           ? 1.12
-          : (insideGlass ? 1.06 : (t.isDark ? 1.58 : 1.66)),
+          : (insideGlass ? 1.08 : (t.isDark ? 1.58 : 1.70)),
       surfaceColor: resolvedSurface,
-      tintColor: hasTint ? tint.withValues(alpha: t.isDark ? 0.68 : 0.74) : Colors.transparent,
+      tintColor: hasTint ? tint.withValues(alpha: t.isDark ? 0.66 : 0.72) : Colors.transparent,
       highlightKind: KyantHighlightKind.defaultSpecular,
       highlightAlpha: hasTint
-          ? (t.isDark ? 0.68 : 0.82)
-          : (t.isDark ? 0.60 : 0.86),
+          ? (t.isDark ? 0.74 : 0.88)
+          : (t.isDark ? 0.68 : 0.92),
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.2,
-      highlightWidth: 0.88,
+      highlightFalloff: 1.15,
+      highlightWidth: 0.92,
       highlightBlur: 0.28,
-      ambientEdgeDarken: (!t.isDark && !hasTint) ? (insideGlass ? 0.10 : 0.13) : 0.0,
-      specularSheen: isFrosted ? 0.22 : (hasTint ? 0.70 : (t.isDark ? 0.52 : 0.62)),
+      ambientEdgeDarken: (!t.isDark && !hasTint) ? (insideGlass ? 0.10 : 0.14) : 0.0,
+      specularSheen: isFrosted ? 0.22 : (hasTint ? 0.76 : (t.isDark ? 0.60 : 0.72)),
       shadows: [
         BoxShadow(
           color: hasTint
-              ? tint.withValues(alpha: t.isDark ? 0.28 : 0.22)
-              : Colors.black.withValues(alpha: t.isDark ? (elevated ? 0.24 : 0.14) : (elevated ? 0.08 : 0.055)),
-          blurRadius: elevated ? 16.0 : 11.0,
-          offset: Offset(0, elevated ? 4.5 : 2.5),
+              ? tint.withValues(alpha: t.isDark ? 0.30 : 0.24)
+              : Colors.black.withValues(alpha: t.isDark ? (elevated ? 0.26 : 0.16) : (elevated ? 0.09 : 0.06)),
+          blurRadius: elevated ? 16.0 : 12.0,
+          offset: Offset(0, elevated ? 4.5 : 3.0),
         ),
       ],
     );
@@ -181,43 +220,45 @@ class KyantLiquidGlassStyle {
 
   /// Ultra-fast zero-blur single-pass Kyant0 lens for controls nested inside an already-blurred
   /// glass container (floating composer `+` / Model / Send orbs, drawer search bar & footer orbs,
-  /// active filter chips): 1-tap interior + 4-tap curved edge refraction, ZERO saturation doubling!
+  /// active filter chips): 1-tap interior + curved edge refraction, ZERO saturation doubling!
   static KyantLiquidGlassStyle nestedControl(
     GrassBagTokens t,
     GrassBagGlassTier tier, {
     Color? tint,
     Color? surfaceColor,
     bool subtleShadow = true,
+    double opticalStrength = 0.50,
   }) {
     final isFrosted = tier == GrassBagGlassTier.frosted || kIsWeb;
+    final s = opticalStrength.clamp(0.0, 1.0);
     final hasTint = tint != null && tint.a > 0.001;
     final resolvedSurface = surfaceColor ??
         (hasTint
             ? Colors.transparent
             : (t.isDark
-                ? Colors.white.withValues(alpha: 0.085)
-                : Colors.white.withValues(alpha: 0.28)));
+                ? Colors.white.withValues(alpha: 0.09)
+                : Colors.white.withValues(alpha: 0.26)));
     return KyantLiquidGlassStyle(
       blurRadius: 0.0,
-      refractionHeight: isFrosted ? 0.0 : 9.5,
-      refractionAmount: isFrosted ? 0.0 : 16.0,
+      refractionHeight: isFrosted ? 0.0 : (8.5 + 3.5 * s),
+      refractionAmount: isFrosted ? 0.0 : (14.0 + 8.0 * s),
       depthEffect: !isFrosted,
       chromaticAberration: 0.0,
       brightness: 0.0,
       contrast: 1.02,
       saturation: 1.06,
       surfaceColor: resolvedSurface,
-      tintColor: hasTint ? tint.withValues(alpha: t.isDark ? 0.72 : 0.78) : Colors.transparent,
+      tintColor: hasTint ? tint.withValues(alpha: t.isDark ? 0.70 : 0.76) : Colors.transparent,
       highlightKind: KyantHighlightKind.defaultSpecular,
       highlightAlpha: hasTint
-          ? (t.isDark ? 0.66 : 0.80)
-          : (t.isDark ? 0.48 : 0.76),
+          ? (t.isDark ? 0.68 : 0.84)
+          : (t.isDark ? 0.52 : 0.80),
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.25,
-      highlightWidth: 0.82,
+      highlightFalloff: 1.22,
+      highlightWidth: 0.84,
       highlightBlur: 0.26,
       ambientEdgeDarken: (!t.isDark && !hasTint) ? 0.11 : 0.0,
-      specularSheen: isFrosted ? 0.18 : (hasTint ? 0.64 : (t.isDark ? 0.40 : 0.46)),
+      specularSheen: isFrosted ? 0.18 : (hasTint ? 0.66 : (t.isDark ? 0.44 : 0.52)),
       shadows: subtleShadow
           ? [
               BoxShadow(
@@ -233,94 +274,105 @@ class KyantLiquidGlassStyle {
   }
 
   /// Crystal-clear single-pass floating chrome recipe for navigation pills, title capsule,
-  /// workspace pill, composer dock, search capsules, and toasts:
-  /// runs in ONE single BackdropFilter pass (in-shader 5-tap micro-bokeh `1.8..2.4dp`, ZERO 2nd blur pass!)
-  /// with crisp legibility over scrolling lists, clean curved refraction, and gleaming 3D speculars.
+  /// workspace pill, composer dock, search capsules, and toasts (`LiquidBottomTabs.kt`):
+  /// runs in ONE single BackdropFilter pass (in-shader 9-tap Gaussian micro-bokeh `1.5..2.4dp`,
+  /// ZERO 2nd blur pass!) with crisp legibility over scrolling lists, unmistakable curved refraction,
+  /// and gleaming 45° opposite-corner specular catchlights!
   static KyantLiquidGlassStyle chrome(
     GrassBagTokens t,
     GrassBagGlassTier tier, {
     bool elevated = false,
     Color? tintColor,
+    double opticalStrength = 0.50,
+    bool reduceDispersion = false,
   }) {
     final isFrosted = tier == GrassBagGlassTier.frosted || kIsWeb;
+    final s = opticalStrength.clamp(0.0, 1.0);
     final hasTint = tintColor != null && tintColor.a > 0.001;
     final surface = hasTint
         ? tintColor
         : (t.isDark
             ? (isFrosted
-                ? const Color(0xFF141820).withValues(alpha: elevated ? 0.48 : 0.40)
-                : Colors.white.withValues(alpha: elevated ? 0.115 : 0.085))
+                ? const Color(0xFF141820).withValues(alpha: elevated ? 0.52 : 0.42)
+                : const Color(0xFF101622).withValues(alpha: elevated ? 0.30 : 0.18))
             : (isFrosted
-                ? const Color(0xFFFAFAFA).withValues(alpha: elevated ? 0.62 : 0.52)
-                : Colors.white.withValues(alpha: elevated ? 0.30 : 0.24)));
+                ? const Color(0xFFFAFAFA).withValues(alpha: elevated ? 0.66 : 0.56)
+                : Colors.white.withValues(alpha: elevated ? 0.30 : 0.20)));
     return KyantLiquidGlassStyle(
-      blurRadius: isFrosted ? 10.0 : (elevated ? 2.4 : 1.8),
-      refractionHeight: isFrosted ? 0.0 : (elevated ? 16.0 : 13.0),
-      refractionAmount: isFrosted ? 0.0 : (elevated ? 28.0 : 22.0),
+      blurRadius: isFrosted ? 10.0 : (elevated ? 2.4 : 1.5),
+      refractionHeight: isFrosted ? 0.0 : ((elevated ? 14.0 : 12.0) + 8.0 * s),
+      refractionAmount: isFrosted ? 0.0 : ((elevated ? 24.0 : 20.0) + 18.0 * s),
       depthEffect: !isFrosted,
-      chromaticAberration: isFrosted ? 0.0 : 0.11,
-      brightness: (!t.isDark && !isFrosted) ? 0.02 : 0.0,
-      contrast: isFrosted ? 1.0 : 1.03,
-      saturation: isFrosted ? 1.15 : (t.isDark ? 1.60 : 1.68),
+      chromaticAberration: isFrosted
+          ? 0.0
+          : _scaleChromatic(s, 0.20, 0.42, reduceDispersion: reduceDispersion),
+      brightness: (!t.isDark && !isFrosted) ? 0.025 : 0.0,
+      contrast: isFrosted ? 1.0 : 1.04,
+      saturation: isFrosted ? 1.15 : (t.isDark ? 1.58 : 1.70),
       surfaceColor: surface,
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: t.isDark ? 0.62 : 0.88,
+      highlightAlpha: t.isDark ? 0.70 : 0.92,
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.25,
-      highlightWidth: 0.90,
+      highlightFalloff: 1.18,
+      highlightWidth: 0.92,
       highlightBlur: 0.28,
-      ambientEdgeDarken: t.isDark ? 0.0 : 0.14,
-      specularSheen: isFrosted ? 0.22 : (t.isDark ? 0.48 : 0.52),
+      ambientEdgeDarken: t.isDark ? 0.0 : 0.15,
+      specularSheen: isFrosted ? 0.22 : (t.isDark ? 0.56 : 0.64),
       shadows: [
         BoxShadow(
           color: Colors.black.withValues(
-            alpha: t.isDark ? (elevated ? 0.30 : 0.20) : (elevated ? 0.10 : 0.065),
+            alpha: t.isDark ? (elevated ? 0.32 : 0.22) : (elevated ? 0.10 : 0.065),
           ),
-          blurRadius: elevated ? 20.0 : 13.0,
+          blurRadius: elevated ? 20.0 : 14.0,
           offset: Offset(0, elevated ? 5.5 : 3.5),
         ),
       ],
     );
   }
 
-  /// Luminous low-haze bokeh recipe for modal sheets, '+' deck, floating drawer, and dialogs:
-  /// crisp `4.8..5.5dp` translucent bokeh (replacing 14dp opaque fog!), deep curved bevel lens
-  /// refraction (`18..22dp` height, `34..40dp` bend), and directional specular catchlights.
+  /// Luminous low-haze bokeh recipe for modal sheets, '+' deck, floating drawer, and dialogs
+  /// (`DialogContent.kt`): crisp `4.6..5.6dp` translucent bokeh (replacing 16dp opaque fog!),
+  /// deep curved bevel lens refraction (`16..26dp` height, `28..50dp` bend), and directional speculars.
   static KyantLiquidGlassStyle sheet(
     GrassBagTokens t,
     GrassBagGlassTier tier, {
     bool isDialog = false,
     Color? tintColor,
+    double opticalStrength = 0.50,
+    bool reduceDispersion = false,
   }) {
     final isFrosted = tier == GrassBagGlassTier.frosted || kIsWeb;
+    final s = opticalStrength.clamp(0.0, 1.0);
     final hasTint = tintColor != null && tintColor.a > 0.001;
     final surface = hasTint
         ? tintColor
         : (t.isDark
-            ? const Color(0xFF141B26).withValues(
-                alpha: isFrosted ? 0.52 : (isDialog ? 0.36 : 0.26),
+            ? const Color(0xFF131A26).withValues(
+                alpha: isFrosted ? 0.58 : (isDialog ? 0.38 : 0.30),
               )
             : Colors.white.withValues(
-                alpha: isFrosted ? 0.64 : (isDialog ? 0.46 : 0.38),
+                alpha: isFrosted ? 0.70 : (isDialog ? 0.44 : 0.36),
               ));
     return KyantLiquidGlassStyle(
-      blurRadius: isFrosted ? 12.0 : (isDialog ? 5.5 : 4.8),
-      refractionHeight: isFrosted ? 0.0 : (isDialog ? 22.0 : 18.0),
-      refractionAmount: isFrosted ? 0.0 : (isDialog ? 40.0 : 34.0),
+      blurRadius: isFrosted ? 12.0 : (isDialog ? 5.6 : 4.6),
+      refractionHeight: isFrosted ? 0.0 : ((isDialog ? 18.0 : 16.0) + 8.0 * s),
+      refractionAmount: isFrosted ? 0.0 : ((isDialog ? 32.0 : 28.0) + 18.0 * s),
       depthEffect: !isFrosted,
-      chromaticAberration: isFrosted ? 0.0 : 0.09,
+      chromaticAberration: isFrosted
+          ? 0.0
+          : _scaleChromatic(s, 0.16, 0.36, reduceDispersion: reduceDispersion),
       brightness: (!t.isDark && !isFrosted) ? (isDialog ? 0.04 : 0.025) : 0.0,
-      contrast: isFrosted ? 1.0 : 1.03,
-      saturation: isFrosted ? 1.12 : (t.isDark ? 1.55 : 1.62),
+      contrast: isFrosted ? 1.0 : 1.035,
+      saturation: isFrosted ? 1.12 : (t.isDark ? 1.56 : 1.65),
       surfaceColor: surface,
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: t.isDark ? 0.56 : 0.84,
+      highlightAlpha: t.isDark ? 0.64 : 0.88,
       highlightAngleDeg: 45.0,
       highlightFalloff: 1.15,
-      highlightWidth: 0.90,
+      highlightWidth: 0.92,
       highlightBlur: 0.30,
-      ambientEdgeDarken: t.isDark ? 0.0 : 0.11,
-      specularSheen: isFrosted ? 0.18 : (t.isDark ? 0.38 : 0.42),
+      ambientEdgeDarken: t.isDark ? 0.0 : 0.12,
+      specularSheen: isFrosted ? 0.18 : (t.isDark ? 0.46 : 0.52),
       shadows: [
         BoxShadow(
           color: Colors.black.withValues(alpha: t.isDark ? 0.38 : 0.11),
@@ -334,28 +386,88 @@ class KyantLiquidGlassStyle {
   /// Single-pass Kyant0 `LiquidBottomTabs` / `LiquidSegmentedControl` outer capsule track recipe.
   static KyantLiquidGlassStyle segmentedTrack(
     GrassBagTokens t,
-    GrassBagGlassTier tier,
-  ) {
+    GrassBagGlassTier tier, {
+    double opticalStrength = 0.50,
+  }) {
     final isFrosted = tier == GrassBagGlassTier.frosted || kIsWeb;
+    final s = opticalStrength.clamp(0.0, 1.0);
     return KyantLiquidGlassStyle(
-      blurRadius: isFrosted ? 8.0 : 1.8,
-      refractionHeight: isFrosted ? 0.0 : 10.0,
-      refractionAmount: isFrosted ? 0.0 : 18.0,
+      blurRadius: isFrosted ? 8.0 : 1.6,
+      refractionHeight: isFrosted ? 0.0 : (9.0 + 4.0 * s),
+      refractionAmount: isFrosted ? 0.0 : (15.0 + 8.0 * s),
       depthEffect: false,
       chromaticAberration: 0.0,
-      saturation: isFrosted ? 1.1 : 1.50,
+      saturation: isFrosted ? 1.1 : 1.52,
       surfaceColor: t.isDark
           ? Colors.white.withValues(alpha: isFrosted ? 0.12 : 0.08)
-          : Colors.white.withValues(alpha: isFrosted ? 0.46 : 0.26),
+          : Colors.white.withValues(alpha: isFrosted ? 0.46 : 0.24),
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: t.isDark ? 0.40 : 0.68,
+      highlightAlpha: t.isDark ? 0.44 : 0.72,
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.35,
-      highlightWidth: 0.72,
+      highlightFalloff: 1.32,
+      highlightWidth: 0.74,
       highlightBlur: 0.25,
-      ambientEdgeDarken: t.isDark ? 0.0 : 0.09,
-      specularSheen: isFrosted ? 0.15 : 0.42,
+      ambientEdgeDarken: t.isDark ? 0.0 : 0.10,
+      specularSheen: isFrosted ? 0.15 : 0.46,
       shadows: const [],
+    );
+  }
+
+  /// Transient magnifying liquid-glass droplet recipe matching Kyant0 `LiquidToggle.kt`,
+  /// `LiquidSlider.kt`, and `LiquidBottomTabs.kt`:
+  /// - Zero blur (100% single-pass crystal clarity!)
+  /// - Melts from solid white pill (`pressProgress == 0`) into a 7-band chromatic magnifying lens
+  ///   refracting the live track/labels underneath (`pressProgress -> 1`)!
+  static KyantLiquidGlassStyle liftedLens(
+    GrassBagTokens t, {
+    required double pressProgress,
+    double baseRefractionHeight = 9.0,
+    double baseRefractionAmount = 16.0,
+    double opticalStrength = 0.50,
+    bool reduceDispersion = false,
+    bool meltWhiteSurface = true,
+    KyantHighlightKind highlightKind = KyantHighlightKind.ambient,
+  }) {
+    final p = pressProgress.clamp(0.0, 1.0);
+    final s = opticalStrength.clamp(0.0, 1.0);
+    final chromatic = _scaleChromatic(
+      s,
+      0.66,
+      1.0,
+      reduceDispersion: reduceDispersion,
+    );
+    return KyantLiquidGlassStyle(
+      blurRadius: 0.0,
+      refractionHeight: (baseRefractionHeight * (0.85 + 0.35 * s)) * p,
+      refractionAmount: (baseRefractionAmount * (0.85 + 0.40 * s)) * p,
+      depthEffect: true,
+      chromaticAberration: chromatic * p,
+      brightness: !t.isDark ? 0.03 * p : 0.0,
+      contrast: 1.0 + 0.04 * p,
+      saturation: 1.0 + 0.55 * p,
+      surfaceColor: meltWhiteSurface
+          ? Colors.white.withValues(alpha: (1.0 - p * 0.94).clamp(0.06, 1.0))
+          : Colors.white.withValues(alpha: (t.isDark ? 0.08 : 0.14) * p),
+      highlightKind: highlightKind,
+      highlightAlpha: (highlightKind == KyantHighlightKind.ambient
+              ? (t.isDark ? 0.58 : 0.72)
+              : (t.isDark ? 0.72 : 0.92)) *
+          p,
+      highlightAngleDeg: 45.0,
+      highlightFalloff: 1.05,
+      highlightWidth: 0.76,
+      highlightBlur: 0.24,
+      innerShadowRadius: 4.5 * p,
+      innerShadowAlpha: 0.78 * p,
+      ambientEdgeDarken: (!t.isDark ? 0.10 : 0.0) * p,
+      specularSheen: 0.78 * p,
+      shadows: [
+        BoxShadow(
+          color: Colors.black.withValues(alpha: t.isDark ? (0.28 * p + 0.14) : (0.10 * p + 0.06)),
+          blurRadius: 4.0 + 8.0 * p,
+          offset: Offset(0, 1.5 + 2.5 * p),
+        ),
+      ],
     );
   }
 
@@ -368,29 +480,32 @@ class KyantLiquidGlassStyle {
     double refractionAmount = 36.0,
     double chromaticAberration = 1.0,
     bool depthEffect = true,
+    bool reduceDispersion = false,
   }) {
     final isFrosted = tier == GrassBagGlassTier.frosted || kIsWeb;
+    final resolvedChromatic =
+        reduceDispersion ? math.min(chromaticAberration, 0.38) : chromaticAberration;
     return KyantLiquidGlassStyle(
       blurRadius: isFrosted ? 8.0 : blurRadius,
       refractionHeight: isFrosted ? 0.0 : refractionHeight,
       refractionAmount: isFrosted ? 0.0 : refractionAmount,
       depthEffect: !isFrosted && depthEffect,
-      chromaticAberration: isFrosted ? 0.0 : chromaticAberration,
-      contrast: isFrosted ? 1.0 : 1.04,
-      saturation: isFrosted ? 1.15 : 1.72,
+      chromaticAberration: isFrosted ? 0.0 : resolvedChromatic,
+      contrast: isFrosted ? 1.0 : 1.045,
+      saturation: isFrosted ? 1.15 : 1.74,
       surfaceColor: t.isDark
           ? Colors.white.withValues(alpha: isFrosted ? 0.12 : 0.03)
           : Colors.white.withValues(alpha: isFrosted ? 0.40 : 0.06),
       highlightKind: KyantHighlightKind.defaultSpecular,
-      highlightAlpha: t.isDark ? 0.68 : 0.90,
+      highlightAlpha: t.isDark ? 0.74 : 0.94,
       highlightAngleDeg: 45.0,
-      highlightFalloff: 1.15,
-      highlightWidth: 0.95,
+      highlightFalloff: 1.12,
+      highlightWidth: 0.96,
       highlightBlur: 0.30,
       innerShadowRadius: isFrosted ? 0.0 : 4.0,
-      innerShadowAlpha: isFrosted ? 0.0 : 0.50,
-      ambientEdgeDarken: t.isDark ? 0.0 : 0.09,
-      specularSheen: isFrosted ? 0.20 : 0.85,
+      innerShadowAlpha: isFrosted ? 0.0 : 0.52,
+      ambientEdgeDarken: t.isDark ? 0.0 : 0.10,
+      specularSheen: isFrosted ? 0.20 : 0.88,
       shadows: [
         BoxShadow(
           color: Colors.black.withValues(alpha: t.isDark ? 0.28 : 0.10),
@@ -512,6 +627,7 @@ class KyantLiquidGlass extends StatefulWidget {
     this.pressIntensity = 0.0,
     this.enabled = true,
     this.clipBehavior = Clip.none,
+    this.markAsGlassAncestor = true,
   });
 
   final Widget child;
@@ -524,6 +640,7 @@ class KyantLiquidGlass extends StatefulWidget {
   final double pressIntensity;
   final bool enabled;
   final Clip clipBehavior;
+  final bool markAsGlassAncestor;
 
   @override
   State<KyantLiquidGlass> createState() => _KyantLiquidGlassState();
@@ -573,6 +690,10 @@ class _KyantLiquidGlassState extends State<KyantLiquidGlass> {
     final program = KyantLiquidGlassEngine.program;
     final useGpuShader = program != null && KyantLiquidGlassEngine.isSupported;
 
+    final Widget scopedChild = widget.markAsGlassAncestor
+        ? KyantGlassAncestorScope(child: widget.child)
+        : widget.child;
+
     if (!useGpuShader) {
       return _KyantFallbackGlass(
         style: widget.style,
@@ -584,7 +705,7 @@ class _KyantLiquidGlassState extends State<KyantLiquidGlass> {
         pressPos: widget.pressPos,
         pressIntensity: widget.pressIntensity,
         clipBehavior: widget.clipBehavior,
-        child: widget.child,
+        child: scopedChild,
       );
     }
 
@@ -612,7 +733,7 @@ class _KyantLiquidGlassState extends State<KyantLiquidGlass> {
       pressPos: widget.pressPos,
       pressIntensity: widget.pressIntensity,
       clipBehavior: widget.clipBehavior,
-      child: widget.child,
+      child: scopedChild,
     );
   }
 }
@@ -1517,6 +1638,7 @@ class KyantInteractiveGlassButton extends StatefulWidget {
     this.clipBehavior = Clip.none,
     this.visibility = 1.0,
     this.materializeAnimation,
+    this.suppressStretch = false,
   });
 
   final Widget child;
@@ -1534,6 +1656,7 @@ class KyantInteractiveGlassButton extends StatefulWidget {
   final Clip clipBehavior;
   final double visibility;
   final Animation<double>? materializeAnimation;
+  final bool suppressStretch;
 
   @override
   State<KyantInteractiveGlassButton> createState() =>
@@ -1665,7 +1788,8 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
     if (oldWidget.materializeAnimation != widget.materializeAnimation) {
       _rebuildMergedListenable();
     }
-    if (oldWidget.enabled && !widget.enabled) {
+    if ((oldWidget.enabled && !widget.enabled) ||
+        (!oldWidget.suppressStretch && widget.suppressStretch)) {
       _release(force: true);
     }
   }
@@ -1744,7 +1868,7 @@ class _KyantInteractiveGlassButtonState extends State<KyantInteractiveGlassButto
           );
 
           final Matrix4 mat;
-          if (atRest) {
+          if (atRest || widget.suppressStretch) {
             mat = Matrix4.identity();
           } else {
             final rb = context.findRenderObject();
@@ -2197,5 +2321,1048 @@ class KyantDampedDragController extends ChangeNotifier {
     _releaseTimer?.cancel();
     _ticker.dispose();
     super.dispose();
+  }
+}
+
+/// Interactive Kyant0 `InteractiveHighlight.kt` floating glass container host:
+/// - Drives materialization visibility (`materializeAnimation`) without unmounting children
+/// - When [interactiveGlow] is true, feeds live touch-point coordinates (`pressPos`) & spring
+///   `pressIntensity` straight into [KyantLiquidGlass]'s single-pass shader spotlight!
+class KyantInteractiveGlassSurface extends StatefulWidget {
+  const KyantInteractiveGlassSurface({
+    super.key,
+    required this.child,
+    required this.style,
+    this.borderRadius = BorderRadius.zero,
+    this.isCapsule = false,
+    this.isCircle = false,
+    this.interactiveGlow = false,
+    this.width,
+    this.height,
+    this.padding,
+    this.alignment,
+    this.visibility = 1.0,
+    this.materializeAnimation,
+    this.clipBehavior = Clip.none,
+    this.markAsGlassAncestor = true,
+  });
+
+  final Widget child;
+  final KyantLiquidGlassStyle style;
+  final BorderRadius borderRadius;
+  final bool isCapsule;
+  final bool isCircle;
+  final bool interactiveGlow;
+  final double? width;
+  final double? height;
+  final EdgeInsetsGeometry? padding;
+  final AlignmentGeometry? alignment;
+  final double visibility;
+  final Animation<double>? materializeAnimation;
+  final Clip clipBehavior;
+  final bool markAsGlassAncestor;
+
+  @override
+  State<KyantInteractiveGlassSurface> createState() =>
+      _KyantInteractiveGlassSurfaceState();
+}
+
+class _KyantInteractiveGlassSurfaceState extends State<KyantInteractiveGlassSurface>
+    with SingleTickerProviderStateMixin {
+  static final SpringDescription _glowSpring = SpringDescription.withDampingRatio(
+    mass: 1.0,
+    stiffness: 320.0,
+    ratio: 0.72,
+  );
+
+  AnimationController? _glowCtrl;
+  final ValueNotifier<Offset> _touchPos = ValueNotifier<Offset>(Offset.zero);
+  final _TickBus _bus = _TickBus();
+  late Listenable _merged;
+  int? _activePointer;
+
+  void _rebuildMerged() {
+    final mat = widget.materializeAnimation;
+    _merged = mat != null
+        ? Listenable.merge([_bus, _touchPos, mat])
+        : Listenable.merge([_bus, _touchPos]);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _rebuildMerged();
+  }
+
+  @override
+  void didUpdateWidget(covariant KyantInteractiveGlassSurface oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.materializeAnimation != widget.materializeAnimation) {
+      _rebuildMerged();
+    }
+    if (oldWidget.interactiveGlow && !widget.interactiveGlow) {
+      _activePointer = null;
+      _glowCtrl?.value = 0.0;
+    }
+  }
+
+  void _animateGlow(double target) {
+    if (!mounted || MediaQuery.disableAnimationsOf(context)) {
+      _glowCtrl?.value = 0.0;
+      return;
+    }
+    _glowCtrl ??= AnimationController.unbounded(vsync: this, value: 0.0)
+      ..addListener(_bus.notify);
+    _glowCtrl!.animateWith(
+      SpringSimulation(
+        _glowSpring,
+        _glowCtrl!.value,
+        target,
+        _glowCtrl!.velocity,
+        tolerance: const Tolerance(distance: 0.002, velocity: 0.01),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _glowCtrl?.dispose();
+    _touchPos.dispose();
+    _bus.dispose();
+    super.dispose();
+  }
+
+  Widget _wrapLayout(Widget inner) {
+    if (widget.width == null &&
+        widget.height == null &&
+        widget.padding == null &&
+        widget.alignment == null) {
+      return inner;
+    }
+    return Container(
+      width: widget.width,
+      height: widget.height,
+      padding: widget.padding,
+      alignment: widget.alignment,
+      child: inner,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final content = _wrapLayout(widget.child);
+
+    if (!widget.interactiveGlow && widget.materializeAnimation == null) {
+      return KyantLiquidGlass(
+        style: widget.style,
+        borderRadius: widget.borderRadius,
+        isCapsule: widget.isCapsule,
+        isCircle: widget.isCircle,
+        visibility: widget.visibility,
+        clipBehavior: widget.clipBehavior,
+        markAsGlassAncestor: widget.markAsGlassAncestor,
+        child: content,
+      );
+    }
+
+    final glass = ListenableBuilder(
+      listenable: _merged,
+      child: content,
+      builder: (_, child) {
+        final vis = (widget.materializeAnimation?.value ?? widget.visibility).clamp(0.0, 1.0);
+        final press = (_glowCtrl?.value ?? 0.0).clamp(0.0, 1.0);
+        return KyantLiquidGlass(
+          style: widget.style,
+          borderRadius: widget.borderRadius,
+          isCapsule: widget.isCapsule,
+          isCircle: widget.isCircle,
+          visibility: vis,
+          pressPos: _touchPos.value,
+          pressIntensity: widget.interactiveGlow ? press : 0.0,
+          clipBehavior: widget.clipBehavior,
+          markAsGlassAncestor: widget.markAsGlassAncestor,
+          child: child!,
+        );
+      },
+    );
+
+    if (!widget.interactiveGlow) return glass;
+
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (e) {
+        if (_activePointer != null) return;
+        _activePointer = e.pointer;
+        _touchPos.value = e.localPosition;
+        _animateGlow(1.0);
+      },
+      onPointerMove: (e) {
+        if (_activePointer != e.pointer) return;
+        _touchPos.value = e.localPosition;
+      },
+      onPointerUp: (e) {
+        if (_activePointer != e.pointer) return;
+        _activePointer = null;
+        _animateGlow(0.0);
+      },
+      onPointerCancel: (e) {
+        if (_activePointer != e.pointer) return;
+        _activePointer = null;
+        _animateGlow(0.0);
+      },
+      child: glass,
+    );
+  }
+}
+
+/// Faithful Flutter Impeller port of Kyant0 `LiquidToggle.kt`:
+/// - `62×28` capsule track + `38×24` white pill thumb (ZERO GPU shaders at rest!)
+/// - On press/drag, thumb elastically swells (`1.46x` + velocity jelly stretch) and melts its
+///   white fill into a crystal-clear magnifying [KyantLiquidGlass] droplet with 7-band chromatic
+///   rim dispersion refracting the live green/gray track right beneath your finger!
+class KyantLiquidSwitch extends StatefulWidget {
+  const KyantLiquidSwitch({
+    super.key,
+    required this.value,
+    required this.onChanged,
+    this.activeColor,
+    this.inactiveColor,
+    this.opticalStrength = 0.50,
+    this.reduceDispersion = false,
+  });
+
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+  final Color? activeColor;
+  final Color? inactiveColor;
+  final double opticalStrength;
+  final bool reduceDispersion;
+
+  @override
+  State<KyantLiquidSwitch> createState() => _KyantLiquidSwitchState();
+}
+
+class _KyantLiquidSwitchState extends State<KyantLiquidSwitch>
+    with TickerProviderStateMixin {
+  static const double _trackWidth = 62.0;
+  static const double _trackHeight = 28.0;
+  static const double _thumbWidth = 38.0;
+  static const double _thumbHeight = 24.0;
+  static const double _pad = 2.0;
+  static const double _travel = _trackWidth - _pad * 2.0 - _thumbWidth;
+
+  late final KyantDampedDragController _ctrl;
+  double _dragFraction = 0.0;
+  bool _dragging = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _dragFraction = widget.value ? 1.0 : 0.0;
+    _ctrl = KyantDampedDragController(
+      vsync: this,
+      initialValue: _dragFraction,
+      minValue: 0.0,
+      maxValue: 1.0,
+      initialScale: 1.0,
+      pressedScale: 1.46,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant KyantLiquidSwitch oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value != widget.value && !_dragging) {
+      final target = widget.value ? 1.0 : 0.0;
+      _dragFraction = target;
+      final reduce = mounted && MediaQuery.disableAnimationsOf(context);
+      _ctrl.animateToValue(target, reduceMotion: reduce);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _commitValue(bool next, {double normalizedVelocity = 0.0}) {
+    final cb = widget.onChanged;
+    if (cb == null) return;
+    final reduce = mounted && MediaQuery.disableAnimationsOf(context);
+    final target = next ? 1.0 : 0.0;
+    _dragFraction = target;
+    HapticFeedback.lightImpact();
+    _ctrl.settleTo(
+      target,
+      normalizedVelocity: normalizedVelocity,
+      reduceMotion: reduce,
+    );
+    if (next != widget.value) {
+      cb(next);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final enabled = widget.onChanged != null;
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final activeColor = widget.activeColor ??
+        (t.isDark ? const Color(0xFF30D158) : const Color(0xFF34C759));
+    final inactiveColor = widget.inactiveColor ??
+        (t.isDark ? const Color(0x5C787880) : const Color(0x33787878));
+
+    final body = ListenableBuilder(
+      listenable: _ctrl,
+      builder: (context, _) {
+        final frac = _ctrl.value.clamp(0.0, 1.0);
+        final press = _ctrl.pressProgress;
+        final velMag = (_ctrl.velocity.abs() / 10.0).clamp(0.0, 1.0);
+        final sx = (_ctrl.scaleX / (1.0 - (velMag * 0.22).clamp(0.0, 0.20))).clamp(0.92, 1.72);
+        final sy = (_ctrl.scaleY * (1.0 - (velMag * 0.14).clamp(0.0, 0.14))).clamp(0.84, 1.56);
+        final visualFrac = isRtl ? (1.0 - frac) : frac;
+        final dx = _pad + _travel * visualFrac;
+        final trackFill = Color.lerp(inactiveColor, activeColor, frac)!;
+        final resolvedTrackFill = enabled
+            ? trackFill
+            : trackFill.withValues(alpha: trackFill.a * 0.45);
+        final resolvedThumbColor =
+            enabled ? Colors.white : Colors.white.withValues(alpha: 0.55);
+
+        final Widget thumbVisual;
+        if (press <= 0.005 || !enabled) {
+          thumbVisual = DecoratedBox(
+            decoration: ShapeDecoration(
+              color: resolvedThumbColor,
+              shape: const StadiumBorder(),
+              shadows: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: (t.isDark ? 0.26 : 0.12) * (enabled ? 1.0 : 0.45)),
+                  blurRadius: 4.5,
+                  offset: const Offset(0, 1.5),
+                ),
+              ],
+            ),
+            child: const SizedBox(width: _thumbWidth, height: _thumbHeight),
+          );
+        } else {
+          final lensStyle = KyantLiquidGlassStyle.liftedLens(
+            t,
+            pressProgress: press,
+            baseRefractionHeight: 7.5,
+            baseRefractionAmount: 14.0,
+            opticalStrength: widget.opticalStrength,
+            reduceDispersion: widget.reduceDispersion,
+            meltWhiteSurface: true,
+            highlightKind: KyantHighlightKind.ambient,
+          );
+          thumbVisual = KyantLiquidGlass(
+            style: lensStyle,
+            isCapsule: true,
+            markAsGlassAncestor: false,
+            child: const SizedBox(width: _thumbWidth, height: _thumbHeight),
+          );
+        }
+
+        return SizedBox(
+          width: _trackWidth,
+          height: _trackHeight,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(
+                child: DecoratedBox(
+                  decoration: ShapeDecoration(
+                    color: resolvedTrackFill,
+                    shape: const StadiumBorder(),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: dx,
+                top: _pad,
+                child: Transform(
+                  alignment: Alignment.center,
+                  transform: Matrix4.identity()..scaleByDouble(sx, sy, 1.0, 1.0),
+                  child: thumbVisual,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+
+    final hitBox = ConstrainedBox(
+      constraints: const BoxConstraints(minWidth: _trackWidth, minHeight: 36.0),
+      child: Center(
+        widthFactor: 1.0,
+        heightFactor: 1.0,
+        child: body,
+      ),
+    );
+
+    return Semantics(
+      toggled: widget.value,
+      enabled: enabled,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: enabled
+            ? () {
+                final next = !widget.value;
+                final reduce = mounted && MediaQuery.disableAnimationsOf(context);
+                _dragFraction = next ? 1.0 : 0.0;
+                HapticFeedback.lightImpact();
+                _ctrl.animateToValue(_dragFraction, reduceMotion: reduce);
+                widget.onChanged!(next);
+              }
+            : null,
+        onHorizontalDragStart: enabled
+            ? (_) {
+                _dragging = true;
+                _dragFraction = _ctrl.value.clamp(0.0, 1.0);
+                _ctrl.press(reduceMotion: MediaQuery.disableAnimationsOf(context));
+              }
+            : null,
+        onHorizontalDragUpdate: enabled
+            ? (details) {
+                final delta = (isRtl ? -details.delta.dx : details.delta.dx) / _travel;
+                _dragFraction = (_dragFraction + delta).clamp(0.0, 1.0);
+                _ctrl.updateValue(
+                  _dragFraction,
+                  reduceMotion: MediaQuery.disableAnimationsOf(context),
+                );
+              }
+            : null,
+        onHorizontalDragEnd: enabled
+            ? (details) {
+                _dragging = false;
+                final rawVx = details.primaryVelocity ?? 0.0;
+                final vx = isRtl ? -rawVx : rawVx;
+                final bool next;
+                if (vx > 240.0) {
+                  next = true;
+                } else if (vx < -240.0) {
+                  next = false;
+                } else {
+                  next = _dragFraction >= 0.5;
+                }
+                final normVx = (vx / _travel).clamp(-10.0, 10.0);
+                _commitValue(next, normalizedVelocity: normVx);
+              }
+            : null,
+        onHorizontalDragCancel: enabled
+            ? () {
+                _dragging = false;
+                final target = widget.value ? 1.0 : 0.0;
+                _dragFraction = target;
+                _ctrl.settleTo(
+                  target,
+                  reduceMotion: MediaQuery.disableAnimationsOf(context),
+                );
+              }
+            : null,
+        child: hitBox,
+      ),
+    );
+  }
+}
+
+/// Faithful Flutter Impeller port of Kyant0 `LiquidSlider.kt`:
+/// - `6dp` capsule track + `36×22` white pill thumb (ZERO GPU shaders at rest!)
+/// - On press/drag, thumb swells (`1.48x` + velocity squash-and-stretch) into a crystal-clear
+///   magnifying [KyantLiquidGlass] droplet with 7-band chromatic edge dispersion refracting
+///   the live colored track right beneath your finger!
+class KyantLiquidSlider extends StatefulWidget {
+  const KyantLiquidSlider({
+    super.key,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.onChanged,
+    this.onChangeEnd,
+    this.divisions,
+    this.activeColor,
+    this.inactiveColor,
+    this.opticalStrength = 0.50,
+    this.reduceDispersion = false,
+  });
+
+  final double value;
+  final double min;
+  final double max;
+  final ValueChanged<double>? onChanged;
+  final ValueChanged<double>? onChangeEnd;
+  final int? divisions;
+  final Color? activeColor;
+  final Color? inactiveColor;
+  final double opticalStrength;
+  final bool reduceDispersion;
+
+  @override
+  State<KyantLiquidSlider> createState() => _KyantLiquidSliderState();
+}
+
+class _KyantLiquidSliderState extends State<KyantLiquidSlider>
+    with TickerProviderStateMixin {
+  static const double _height = 44.0;
+  static const double _trackHeight = 6.0;
+  static const double _thumbWidth = 36.0;
+  static const double _thumbHeight = 22.0;
+
+  late final KyantDampedDragController _ctrl;
+  bool _dragging = false;
+  int? _lastDivisionTick;
+
+  double get _safeMax => widget.max > widget.min ? widget.max : widget.min + 1.0;
+
+  double _quantize(double raw) {
+    final clamped = raw.clamp(widget.min, _safeMax);
+    final divs = widget.divisions;
+    if (divs == null || divs <= 0) return clamped;
+    final step = (_safeMax - widget.min) / divs;
+    final idx = ((clamped - widget.min) / step).round().clamp(0, divs);
+    return (widget.min + idx * step).clamp(widget.min, _safeMax);
+  }
+
+  void _emitTickIfNeeded(double val) {
+    final divs = widget.divisions;
+    if (divs == null || divs <= 0) return;
+    final tick = ((val - widget.min) / (_safeMax - widget.min) * divs).round();
+    if (_lastDivisionTick != null && _lastDivisionTick != tick) {
+      HapticFeedback.selectionClick();
+    }
+    _lastDivisionTick = tick;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = KyantDampedDragController(
+      vsync: this,
+      initialValue: widget.value.clamp(widget.min, _safeMax),
+      minValue: widget.min,
+      maxValue: _safeMax,
+      initialScale: 1.0,
+      pressedScale: 1.48,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant KyantLiquidSlider oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final nextClamped = widget.value.clamp(widget.min, _safeMax);
+    if (oldWidget.min != widget.min || oldWidget.max != widget.max) {
+      _ctrl.updateRange(
+        widget.min,
+        _safeMax,
+        nextClamped,
+        reduceMotion: mounted && MediaQuery.disableAnimationsOf(context),
+      );
+    } else if (!_dragging && (nextClamped - _ctrl.targetValue).abs() > 1e-4) {
+      _ctrl.updateValue(
+        nextClamped,
+        reduceMotion: mounted && MediaQuery.disableAnimationsOf(context),
+        trackVelocity: false,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final enabled = widget.onChanged != null;
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final activeColor = widget.activeColor ?? t.primary;
+    final inactiveColor = widget.inactiveColor ??
+        (t.isDark ? const Color(0x38FFFFFF) : const Color(0x220F172A));
+
+    return SizedBox(
+      height: _height,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final totalW = constraints.maxWidth.isFinite ? constraints.maxWidth : 200.0;
+          final usableW = math.max(1.0, totalW - _thumbWidth);
+
+          double valueFromLocalDx(double dx) {
+            final rawNorm = ((dx - _thumbWidth * 0.5) / usableW).clamp(0.0, 1.0);
+            final norm = isRtl ? (1.0 - rawNorm) : rawNorm;
+            return _quantize(widget.min + norm * (_safeMax - widget.min));
+          }
+
+          final visual = ListenableBuilder(
+            listenable: _ctrl,
+            builder: (context, _) {
+              final progress = _ctrl.progress;
+              final press = _ctrl.pressProgress;
+              final velMag = (_ctrl.velocity.abs() / 10.0).clamp(0.0, 1.0);
+              final sx = (_ctrl.scaleX / (1.0 - (velMag * 0.24).clamp(0.0, 0.20))).clamp(0.92, 1.76);
+              final sy = (_ctrl.scaleY * (1.0 - (velMag * 0.16).clamp(0.0, 0.16))).clamp(0.84, 1.56);
+              final visualProgress = isRtl ? (1.0 - progress) : progress;
+              final thumbLeft = usableW * visualProgress;
+              final activeW = (totalW * progress).clamp(0.0, totalW);
+
+              final Widget thumbWidget;
+              if (press <= 0.005) {
+                thumbWidget = DecoratedBox(
+                  decoration: ShapeDecoration(
+                    color: enabled ? Colors.white : Colors.white.withValues(alpha: 0.55),
+                    shape: const StadiumBorder(),
+                    shadows: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: t.isDark ? 0.30 : 0.14),
+                        blurRadius: 5.0,
+                        offset: const Offset(0, 1.5),
+                      ),
+                    ],
+                  ),
+                  child: const SizedBox(width: _thumbWidth, height: _thumbHeight),
+                );
+              } else {
+                final lensStyle = KyantLiquidGlassStyle.liftedLens(
+                  t,
+                  pressProgress: press,
+                  baseRefractionHeight: 9.5,
+                  baseRefractionAmount: 16.0,
+                  opticalStrength: widget.opticalStrength,
+                  reduceDispersion: widget.reduceDispersion,
+                  meltWhiteSurface: true,
+                  highlightKind: KyantHighlightKind.ambient,
+                );
+                thumbWidget = KyantLiquidGlass(
+                  style: lensStyle,
+                  isCapsule: true,
+                  markAsGlassAncestor: false,
+                  child: const SizedBox(width: _thumbWidth, height: _thumbHeight),
+                );
+              }
+
+              return Stack(
+                clipBehavior: Clip.none,
+                alignment: Alignment.centerLeft,
+                children: [
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(_trackHeight * 0.5),
+                      child: SizedBox(
+                        height: _trackHeight,
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            ColoredBox(
+                              color: enabled
+                                  ? inactiveColor
+                                  : inactiveColor.withValues(alpha: inactiveColor.a * 0.55),
+                            ),
+                            Align(
+                              alignment: isRtl ? Alignment.centerRight : Alignment.centerLeft,
+                              child: SizedBox(
+                                width: activeW,
+                                height: _trackHeight,
+                                child: DecoratedBox(
+                                  decoration: ShapeDecoration(
+                                    color: enabled
+                                        ? activeColor
+                                        : activeColor.withValues(alpha: activeColor.a * 0.45),
+                                    shape: const StadiumBorder(),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    left: thumbLeft,
+                    top: (_height - _thumbHeight) * 0.5,
+                    child: Transform(
+                      alignment: Alignment.center,
+                      transform: Matrix4.identity()..scaleByDouble(sx, sy, 1.0, 1.0),
+                      child: thumbWidget,
+                    ),
+                  ),
+                ],
+              );
+            },
+          );
+
+          return Semantics(
+            slider: true,
+            enabled: enabled,
+            value: '${((_ctrl.progress) * 100).round()}%',
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapUp: enabled
+                  ? (details) {
+                      final next = valueFromLocalDx(details.localPosition.dx);
+                      final reduce = MediaQuery.disableAnimationsOf(context);
+                      HapticFeedback.selectionClick();
+                      _ctrl.animateToValue(next, reduceMotion: reduce);
+                      widget.onChanged?.call(next);
+                      widget.onChangeEnd?.call(next);
+                    }
+                  : null,
+              onHorizontalDragStart: enabled
+                  ? (details) {
+                      _dragging = true;
+                      _lastDivisionTick = null;
+                      final reduce = MediaQuery.disableAnimationsOf(context);
+                      _ctrl.press(reduceMotion: reduce);
+                      final next = valueFromLocalDx(details.localPosition.dx);
+                      _emitTickIfNeeded(next);
+                      _ctrl.updateValue(next, reduceMotion: reduce);
+                      widget.onChanged?.call(next);
+                    }
+                  : null,
+              onHorizontalDragUpdate: enabled
+                  ? (details) {
+                      final reduce = MediaQuery.disableAnimationsOf(context);
+                      final next = valueFromLocalDx(details.localPosition.dx);
+                      _emitTickIfNeeded(next);
+                      _ctrl.updateValue(next, reduceMotion: reduce);
+                      widget.onChanged?.call(next);
+                    }
+                  : null,
+              onHorizontalDragEnd: enabled
+                  ? (_) {
+                      _dragging = false;
+                      _lastDivisionTick = null;
+                      final finalVal = _quantize(_ctrl.targetValue);
+                      _ctrl.settleTo(
+                        finalVal,
+                        reduceMotion: MediaQuery.disableAnimationsOf(context),
+                      );
+                      widget.onChangeEnd?.call(finalVal);
+                    }
+                  : null,
+              onHorizontalDragCancel: enabled
+                  ? () {
+                      _dragging = false;
+                      _lastDivisionTick = null;
+                      final finalVal = _quantize(_ctrl.targetValue);
+                      _ctrl.settleTo(
+                        finalVal,
+                        reduceMotion: MediaQuery.disableAnimationsOf(context),
+                      );
+                      widget.onChangeEnd?.call(finalVal);
+                    }
+                  : null,
+              child: visual,
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Faithful Flutter Impeller port of Kyant0 `LiquidBottomTabs.kt` segmented capsule control:
+/// - Calm translucent capsule track + sliding pill behind segment labels (ZERO GPU shaders at rest!)
+/// - On tap or thumb-drag, the indicator lifts ON TOP OF the labels as a crystal-clear magnifying
+///   [KyantLiquidGlass] lens with 7-band chromatic rim dispersion & velocity jelly squash-and-stretch,
+///   refracting the segment text live beneath your finger!
+/// - Thumb-gated scroll safety: horizontal scrub only engages when touching the currently selected
+///   segment (`±10dp`), so scrolling a vertical page over unselected segments never misfires!
+class KyantLiquidSegmentedControl extends StatefulWidget {
+  const KyantLiquidSegmentedControl({
+    super.key,
+    required this.labels,
+    required this.selectedIndex,
+    required this.onSelected,
+    required this.selectedStyle,
+    required this.unselectedStyle,
+    required this.bgColor,
+    required this.indicatorColor,
+    this.height = 40.0,
+    this.opticalStrength = 0.50,
+    this.reduceDispersion = false,
+  });
+
+  final List<String> labels;
+  final int selectedIndex;
+  final ValueChanged<int> onSelected;
+  final TextStyle selectedStyle;
+  final TextStyle unselectedStyle;
+  final Color bgColor;
+  final Color indicatorColor;
+  final double height;
+  final double opticalStrength;
+  final bool reduceDispersion;
+
+  @override
+  State<KyantLiquidSegmentedControl> createState() =>
+      _KyantLiquidSegmentedControlState();
+}
+
+class _KyantLiquidSegmentedControlState extends State<KyantLiquidSegmentedControl>
+    with TickerProviderStateMixin {
+  static const double _pad = 2.5;
+
+  late final KyantDampedDragController _ctrl;
+  bool _dragging = false;
+  int? _lastHapticIdx;
+
+  int get _maxIdx => math.max(0, widget.labels.length - 1);
+
+  @override
+  void initState() {
+    super.initState();
+    final safeIdx = widget.selectedIndex.clamp(0, _maxIdx);
+    _ctrl = KyantDampedDragController(
+      vsync: this,
+      initialValue: safeIdx.toDouble(),
+      minValue: 0.0,
+      maxValue: _maxIdx.toDouble(),
+      initialScale: 1.0,
+      pressedScale: 1.08,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant KyantLiquidSegmentedControl oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final safeIdx = widget.selectedIndex.clamp(0, _maxIdx);
+    final reduce = mounted && MediaQuery.disableAnimationsOf(context);
+    if (oldWidget.labels.length != widget.labels.length) {
+      _ctrl.updateRange(0.0, _maxIdx.toDouble(), safeIdx.toDouble(), reduceMotion: reduce);
+    } else if (!_dragging && oldWidget.selectedIndex != widget.selectedIndex) {
+      _ctrl.animateToValue(safeIdx.toDouble(), reduceMotion: reduce);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  bool _isNearSelectedThumb(double localDx, double innerW, bool isRtl) {
+    final count = widget.labels.length;
+    if (count <= 1 || innerW <= 0) return true;
+    final segW = innerW / count;
+    final cur = _ctrl.value.clamp(0.0, _maxIdx.toDouble());
+    final visualCur = isRtl ? (_maxIdx - cur) : cur;
+    final left = _pad + visualCur * segW - 10.0;
+    final right = _pad + (visualCur + 1.0) * segW + 10.0;
+    return localDx >= left && localDx <= right;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final count = widget.labels.length;
+    if (count == 0) return const SizedBox.shrink();
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final safeIdx = widget.selectedIndex.clamp(0, count - 1);
+
+    return SizedBox(
+      height: widget.height,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final totalW = constraints.maxWidth.isFinite ? constraints.maxWidth : 240.0;
+          final innerW = math.max(1.0, totalW - _pad * 2.0);
+          final segW = innerW / count;
+          final pillH = math.max(12.0, widget.height - _pad * 2.0);
+
+          double indexFromLocalDx(double dx) {
+            final raw = ((dx - _pad) / segW) - 0.5;
+            final clamped = raw.clamp(0.0, _maxIdx.toDouble());
+            return isRtl ? (_maxIdx - clamped) : clamped;
+          }
+
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onHorizontalDragStart: (details) {
+              if (!_isNearSelectedThumb(details.localPosition.dx, innerW, isRtl)) {
+                return;
+              }
+              _dragging = true;
+              _lastHapticIdx = safeIdx;
+              _ctrl.press(reduceMotion: MediaQuery.disableAnimationsOf(context));
+            },
+            onHorizontalDragUpdate: (details) {
+              if (!_dragging) return;
+              final nextVal = indexFromLocalDx(details.localPosition.dx);
+              final rounded = nextVal.round().clamp(0, count - 1);
+              if (_lastHapticIdx != rounded) {
+                _lastHapticIdx = rounded;
+                HapticFeedback.selectionClick();
+              }
+              _ctrl.updateValue(
+                nextVal,
+                reduceMotion: MediaQuery.disableAnimationsOf(context),
+              );
+            },
+            onHorizontalDragEnd: (details) {
+              if (!_dragging) return;
+              _dragging = false;
+              _lastHapticIdx = null;
+              final rawVx = details.primaryVelocity ?? 0.0;
+              final vxSeg = segW > 0 ? ((isRtl ? -rawVx : rawVx) / segW) : 0.0;
+              final projected = (_ctrl.targetValue + vxSeg * 0.06).round().clamp(0, count - 1);
+              _ctrl.settleTo(
+                projected.toDouble(),
+                normalizedVelocity: vxSeg.clamp(-8.0, 8.0),
+                reduceMotion: MediaQuery.disableAnimationsOf(context),
+              );
+              if (projected != safeIdx) {
+                widget.onSelected(projected);
+              }
+            },
+            onHorizontalDragCancel: () {
+              if (!_dragging) return;
+              _dragging = false;
+              _lastHapticIdx = null;
+              _ctrl.settleTo(
+                safeIdx.toDouble(),
+                reduceMotion: MediaQuery.disableAnimationsOf(context),
+              );
+            },
+            child: DecoratedBox(
+              decoration: ShapeDecoration(
+                color: widget.bgColor,
+                shape: const StadiumBorder(),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(_pad),
+                child: ListenableBuilder(
+                  listenable: _ctrl,
+                  builder: (context, labelsRow) {
+                    final cur = _ctrl.value.clamp(-0.08, _maxIdx + 0.08);
+                    final visualCur = isRtl ? (_maxIdx - cur) : cur;
+                    final press = _ctrl.pressProgress;
+                    final velMag = (_ctrl.velocity.abs() / 6.0).clamp(0.0, 1.0);
+                    final sx = (_ctrl.scaleX / (1.0 - (velMag * 0.16).clamp(0.0, 0.14)))
+                        .clamp(0.95, 1.24);
+                    final sy = (_ctrl.scaleY * (1.0 - (velMag * 0.10).clamp(0.0, 0.10)))
+                        .clamp(0.90, 1.18);
+                    final restingAlpha = (1.0 - press * 0.85).clamp(0.0, 1.0);
+
+                    return Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        // Layer 1: Calm resting pill BEHIND labels (0 GPU shaders at rest!)
+                        if (restingAlpha > 0.01)
+                          Positioned(
+                            left: segW * visualCur,
+                            top: 0,
+                            bottom: 0,
+                            width: segW,
+                            child: Transform(
+                              alignment: Alignment.center,
+                              transform: Matrix4.identity()..scaleByDouble(sx, sy, 1.0, 1.0),
+                              child: DecoratedBox(
+                                decoration: ShapeDecoration(
+                                  color: widget.indicatorColor.withValues(
+                                    alpha: widget.indicatorColor.a * restingAlpha,
+                                  ),
+                                  shape: StadiumBorder(
+                                    side: t.isDark
+                                        ? BorderSide(
+                                            color: Colors.white.withValues(alpha: 0.14 * restingAlpha),
+                                            width: 0.6,
+                                          )
+                                        : BorderSide.none,
+                                  ),
+                                  shadows: [
+                                    BoxShadow(
+                                      color: Colors.black.withValues(
+                                        alpha: (t.isDark ? 0.24 : 0.10) * restingAlpha,
+                                      ),
+                                      blurRadius: 6.0,
+                                      offset: const Offset(0, 1.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        // Layer 2: Crisp segment labels
+                        labelsRow!,
+                        // Layer 3: Lifted crystal-clear Kyant0 magnifying droplet ON TOP of labels
+                        // during tap/drag — physically refracting text beneath your finger!
+                        if (press > 0.005)
+                          Positioned(
+                            left: segW * visualCur - 3.0 * press,
+                            top: -2.0 * press,
+                            width: segW + 6.0 * press,
+                            height: pillH + 4.0 * press,
+                            child: IgnorePointer(
+                              child: Transform(
+                                alignment: Alignment.center,
+                                transform: Matrix4.identity()..scaleByDouble(sx, sy, 1.0, 1.0),
+                                child: KyantLiquidGlass(
+                                  style: KyantLiquidGlassStyle.liftedLens(
+                                    t,
+                                    pressProgress: press,
+                                    baseRefractionHeight: 9.5,
+                                    baseRefractionAmount: 16.0,
+                                    opticalStrength: widget.opticalStrength,
+                                    reduceDispersion: widget.reduceDispersion,
+                                    meltWhiteSurface: false,
+                                    highlightKind: KyantHighlightKind.defaultSpecular,
+                                  ),
+                                  isCapsule: true,
+                                  markAsGlassAncestor: false,
+                                  child: const SizedBox.expand(),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                  child: Row(
+                    children: [
+                      for (var i = 0; i < count; i++)
+                        Expanded(
+                          child: Semantics(
+                            button: true,
+                            selected: i == safeIdx,
+                            label: widget.labels[i],
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () {
+                                if (i == safeIdx) return;
+                                final reduce = MediaQuery.disableAnimationsOf(context);
+                                _ctrl.animateToValue(i.toDouble(), reduceMotion: reduce);
+                                widget.onSelected(i);
+                              },
+                              child: Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                                  child: Text(
+                                    widget.labels[i],
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: i == safeIdx
+                                        ? widget.selectedStyle
+                                        : widget.unselectedStyle,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 }

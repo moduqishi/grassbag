@@ -1756,11 +1756,13 @@ class _SettingsDetailBody extends ConsumerWidget {
             const SizedBox(height: 18),
             GrassBagGroupedSection(
               header: '色彩与触感',
-              footer: state.effectiveThermalReliefLevel >= 2
-                  ? '系统检测到持续发热，已自动切换为纯色轻量表面并暂停非必要动效，待温度回落后自动恢复。'
-                  : (state.thermalGlassThrottled
-                      ? '系统检测到轻度发热或省电模式已激活，已自动将液态折射降级为磨砂玻璃并限制刷新率以降低功耗。'
-                      : null),
+              footer: state.effectiveThermalReliefLevel >= 3
+                  ? '系统检测到过热保护（Critical），已临时切换为纯色轻量表面以保障稳定运行，温度回落后将自动恢复液态玻璃。'
+                  : (state.effectiveThermalReliefLevel >= 2
+                      ? '系统检测到明显发热（Severe），已临时将液态玻璃切换为轻磨砂并暂停非必要动效，降温后将自动恢复。'
+                      : (state.effectiveThermalReliefLevel >= 1
+                          ? '当前处于省电或中度温热状态，已限制至 60Hz 并保持单通道液态玻璃渲染。'
+                          : null)),
               children: [
                 GrassBagListTile(
                   leading: GrassBagSquircleIcon(
@@ -2668,10 +2670,12 @@ class _InteractiveGlassDioramaState extends State<_InteractiveGlassDiorama>
     final prismStyle = KyantLiquidGlassStyle.prismShowcase(
       t,
       widget.glassTier,
-      blurRadius: 0.45,
+      blurRadius: 0.0,
       refractionHeight: 14.0 + 10.0 * opticalStrength,
-      refractionAmount: 18.0 + 26.0 * opticalStrength,
-      chromaticAberration: 0.22 + 0.98 * opticalStrength,
+      refractionAmount: 20.0 + 26.0 * opticalStrength,
+      chromaticAberration:
+          opticalStrength <= 0.001 ? 0.0 : (0.20 + 0.90 * opticalStrength),
+      reduceDispersion: GrassBagGlassConfig.shouldReduceKyantDispersion,
     );
 
     final draggableLensCard = GestureDetector(

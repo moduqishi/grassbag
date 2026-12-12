@@ -871,19 +871,40 @@ void main() {
       expect(find.byKey(const ValueKey('glass-optical-strength-slider')), findsOneWidget);
       expect(find.text('50%'), findsOneWidget);
 
-      LiquidGlassSettings probeSettings() {
+      ({double chromatic, double refraction}) probeOptics() {
+        final probeRoot = find.byKey(const ValueKey('global-chrome-probe'));
+        if (GrassBagGlassConfig.useKyantLiquidEngine) {
+          final kyant = tester.widget<KyantLiquidGlass>(
+            find.descendant(
+              of: probeRoot,
+              matching: find.byType(KyantLiquidGlass),
+            ),
+          );
+          return (
+            chromatic: kyant.style.chromaticAberration,
+            refraction: kyant.style.refractionAmount,
+          );
+        }
         final glass = tester.widget<GlassContainer>(
           find.descendant(
-            of: find.byKey(const ValueKey('global-chrome-probe')),
+            of: probeRoot,
             matching: find.byType(GlassContainer),
           ),
         );
-        return glass.settings!;
+        return (
+          chromatic: glass.settings!.chromaticAberration,
+          refraction: glass.settings!.refractiveIndex,
+        );
       }
 
-      final baseline = probeSettings();
-      expect(baseline.chromaticAberration, closeTo(0.030, 0.005));
-      expect(baseline.refractiveIndex, closeTo(1.26, 0.02));
+      final baseline = probeOptics();
+      if (GrassBagGlassConfig.useKyantLiquidEngine) {
+        expect(baseline.chromatic, closeTo(0.20, 0.04));
+        expect(baseline.refraction, greaterThanOrEqualTo(26.0));
+      } else {
+        expect(baseline.chromatic, closeTo(0.030, 0.005));
+        expect(baseline.refraction, closeTo(1.26, 0.02));
+      }
 
       // Tap near the right edge of the slider -> jumps high, updates live chrome, persists!
       final sliderRect = tester.getRect(find.byKey(const ValueKey('glass-optical-strength-slider')));
@@ -892,9 +913,12 @@ void main() {
 
       final boosted = container.read(appProvider).glassOpticalStrength;
       expect(boosted, greaterThan(0.85));
-      expect(probeSettings().chromaticAberration, greaterThan(baseline.chromaticAberration));
-      expect(probeSettings().chromaticAberration, inInclusiveRange(0.06, 0.10));
-      expect(probeSettings().refractiveIndex, greaterThan(baseline.refractiveIndex));
+      final boostedOptics = probeOptics();
+      expect(boostedOptics.chromatic, greaterThan(baseline.chromatic));
+      expect(boostedOptics.refraction, greaterThan(baseline.refraction));
+      if (!GrassBagGlassConfig.useKyantLiquidEngine) {
+        expect(boostedOptics.chromatic, inInclusiveRange(0.06, 0.10));
+      }
       expect(find.byKey(const ValueKey('glass-optical-strength-reset')), findsOneWidget);
 
       // Verify persisted directly into SharedPreferences (survives app cold restart!)
@@ -914,15 +938,17 @@ void main() {
 
       await tester.pumpWidget(buildApp(restarted));
       await tester.pumpAndSettle();
-      expect(probeSettings().chromaticAberration, inInclusiveRange(0.06, 0.10));
+      final restartedOptics = probeOptics();
+      expect(restartedOptics.chromatic, closeTo(boostedOptics.chromatic, 0.005));
 
       // Verify export/import roundtrip preserves glassOpticalStrength
       final exported = restarted.read(appProvider.notifier).exportConfigJson();
       restarted.read(appProvider.notifier).setGlassOpticalStrength(0.0, persistImmediately: true);
       await tester.pumpAndSettle();
       expect(restarted.read(appProvider).glassOpticalStrength, 0.0);
-      expect(probeSettings().chromaticAberration, 0.0);
-      expect(probeSettings().refractiveIndex, lessThan(baseline.refractiveIndex));
+      final zeroOptics = probeOptics();
+      expect(zeroOptics.chromatic, 0.0);
+      expect(zeroOptics.refraction, lessThan(baseline.refraction));
       expect(find.text('关闭'), findsOneWidget);
 
       expect(restarted.read(appProvider.notifier).importConfigJson(exported), isTrue);
@@ -933,8 +959,9 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('glass-optical-strength-reset')));
       await tester.pumpAndSettle();
       expect(restarted.read(appProvider).glassOpticalStrength, 0.50);
-      expect(probeSettings().chromaticAberration, closeTo(baseline.chromaticAberration, 0.001));
-      expect(probeSettings().refractiveIndex, closeTo(baseline.refractiveIndex, 0.005));
+      final resetOptics = probeOptics();
+      expect(resetOptics.chromatic, closeTo(baseline.chromatic, 0.001));
+      expect(resetOptics.refraction, closeTo(baseline.refraction, 0.005));
       expect(tester.takeException(), isNull);
 
       await tester.pumpWidget(const SizedBox.shrink());

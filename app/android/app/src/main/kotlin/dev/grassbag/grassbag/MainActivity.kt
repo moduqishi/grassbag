@@ -229,8 +229,6 @@ class MainActivity : FlutterActivity() {
                 thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
             val moderateThermal = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                 thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
-            val lightThermal = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                thermalStatus >= PowerManager.THERMAL_STATUS_LIGHT
 
             if (powerSave || severeThermal) {
                 // Release high-Hz window lock completely so the OS/LTPO compositor can drop to 60Hz or lower.
@@ -262,9 +260,9 @@ class MainActivity : FlutterActivity() {
                     it.physicalHeight == activeMode.physicalHeight
             }.ifEmpty { modes.toList() }
 
-            if (moderateThermal || lightThermal) {
-                // Step down from 120Hz/144Hz -> 60Hz the moment the SoC starts warming up
-                // (LIGHT or MODERATE), cutting Impeller compositor + display power roughly in half!
+            if (moderateThermal) {
+                // Step down from 120Hz/144Hz -> 60Hz at MODERATE thermal while keeping
+                // Kyant0 single-pass Liquid Glass optics crisp and intact!
                 val cap60Mode = sameResModes
                     .filter { it.refreshRate <= 61.0f }
                     .maxByOrNull { it.refreshRate }
@@ -285,7 +283,7 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val targetHz = if (moderateThermal) 60f else (cap60Mode?.refreshRate ?: 60f)
+                    val targetHz = cap60Mode?.refreshRate ?: 60f
                     findFlutterSurfaceView(win.decorView)?.holder?.surface
                         ?.takeIf { it.isValid }
                         ?.setFrameRate(targetHz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT)

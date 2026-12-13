@@ -483,7 +483,8 @@ void main() {
       expect(catalog['capabilities']['ready'], true,
           reason: catalog.toString());
       expect(catalog['activeProject'], isNull);
-      const code = r'''
+      // Force the meaningful edit below the former 4096-character cutoff.
+      final code = ('// 本地专注记录 · 保留当前会话的每日练习，完成一轮后更新计数。\n' * 178) + r'''
 import { VStack, Text, Button, useState, Section } from "scripting"
 function add(n: number) { return n + 1 }
 export default function App() {
@@ -559,6 +560,20 @@ export function runTests() { return add(0) === 1 && add(3) === 4 }
       final saving = tool('build', {'proposalId': edit['proposalId']});
       await waitFor(() => find.text('应用 AI 修改？').evaluate().isNotEmpty);
       expect(f.apps.customApps.single.files['index.tsx'], code);
+      expect(code.indexOf(' / 4 轮'), greaterThan(4096));
+      await tap('修改：index.tsx');
+      // The sheet can remain onstage while the new route is animating.
+      await waitFor(() => find.text('确认保存').evaluate().isEmpty);
+      expect(find.text('逐行对比'), findsOneWidget);
+      for (final target in [' / 4 轮', ' / 6 轮']) {
+        expect(find.textContaining(target, findRichText: true), findsWidgets);
+      }
+      expect(find.text('确认保存'), findsNothing);
+      expect(f.apps.customApps.single.files['index.tsx'], code);
+      await tester.pageBack();
+      await tick(6);
+      expect(f.apps.customApps.single.updatedAtMs, saved['revision']);
+      expect(ctrl.state.activeSessionId, sid);
       await tap('试用草稿');
       expect(find.text('0 / 6 轮'), findsOneWidget);
       await tap('结束试用');

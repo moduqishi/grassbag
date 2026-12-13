@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:grassbag/services/native_bridge.dart';
 import 'package:grassbag/data/grassbag_storage.dart';
 import 'package:grassbag/state/app_state.dart';
+import 'package:grassbag/theme/grassbag_glass.dart' show GrassBagPrimaryGlassButton;
 import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/features/mini_app_ide_core.dart';
 import 'package:grassbag/ui/features/mini_app_studio_ide.dart';
@@ -661,6 +662,74 @@ export default function App(){return <Text background={color}>{flag}</Text>}''',
     ctrl.exitTemporaryChat(silent: true);
     await teardown(tester);
   });
+
+  testWidgets('deleted source is inspectable; backing out does not apply the proposal', (tester) async {
+    const deleted = 'retiring this note';
+    final first = (await tester.runAsync(() => _build(_demo, approve: _yes, extra: {
+      'files': {'index.tsx': _demo, 'notes.txt': deleted},
+    })))!;
+    expect(first['saved'], isTrue);
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final ctrl = c.read(appProvider.notifier);
+    await mount(tester, c, const GrassBagShell());
+    Map<String, dynamic>? result;
+    _build(_v2, base: first['revision'] as int, approve: ctrl.reviewMiniAppBuild,
+        extra: {'deleteFiles': ['notes.txt']}).then((r) => result = r);
+    await settle(tester);
+    final delayedTap = tester.widget<GrassBagPrimaryGlassButton>(
+        find.widgetWithText(GrassBagPrimaryGlassButton, '确认保存')).onTap!;
+    await tap(tester, '删除：notes.txt');
+    // A pointer-up queued by the underlying sheet must not approve the
+    // proposal or dismiss the detail route during its transition.
+    delayedTap();
+    await settle(tester);
+    expect(result, isNull);
+    expect(find.text('删除文件  ·  只读，尚未保存'), findsOneWidget);
+    expect(find.text(deleted, findRichText: true), findsWidgets);
+    expect(find.text('确认保存'), findsNothing);
+    await tester.pageBack();
+    await settle(tester);
+    await tap(tester, '暂不保存');
+    expect(result?['saved'], isFalse);
+    expect(registry.customApps.single.files['notes.txt'], deleted);
+    expect(registry.customApps.single.files['index.tsx'], _demo);
+    await teardown(tester);
+  });
+
+  for (final timeout in [false, true]) {
+    testWidgets('source review expires without authorizing a save: ${timeout ? 'deadline' : 'new chat scope'}',
+        (tester) async {
+      final c = ProviderContainer();
+      addTearDown(c.dispose);
+      final ctrl = c.read(appProvider.notifier);
+      await mount(tester, c, const GrassBagShell());
+      Map<String, dynamic>? result;
+      _build(_demo, approve: ctrl.reviewMiniAppBuild).then((r) => result = r);
+      await settle(tester);
+      await tap(tester, '新增：index.tsx');
+      expect(find.text('逐行对比'), findsOneWidget);
+      expect(find.text(_demo, findRichText: true), findsWidgets);
+      if (timeout) {
+        final nav = Navigator.of(tester.element(find.text('逐行对比')));
+        nav.push(MaterialPageRoute<void>(builder: (_) => const Scaffold(body: Text('另一个页面'))));
+        await settle(tester);
+        await tester.pump(const Duration(seconds: 117));
+        await settle(tester);
+        expect(find.text('另一个页面'), findsOneWidget);
+        nav.pop();
+      } else {
+        ctrl.startTemporaryChat(announce: false);
+      }
+      await settle(tester);
+      expect(result?['saved'], isFalse);
+      expect(find.text(_demo, findRichText: true), findsNothing);
+      expect(find.text('试用草稿'), findsNothing);
+      expect(registry.customApps, isEmpty);
+      if (!timeout) ctrl.exitTemporaryChat(silent: true);
+      await teardown(tester);
+    });
+  }
 
   testWidgets('cold chat link matches host, session and revision, and unlink does not delete the app',
       (tester) async {

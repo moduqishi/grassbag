@@ -10,6 +10,7 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
+import 'mini_app_changes_page.dart';
 
 /// Common entry for Files, external links, the hub picker and clipboard.
 /// No evaluation, registry change or first launch on receipt.
@@ -202,15 +203,15 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
       : GbMiniAppPermissionManager.detectPermissions(proposal.previous!).toSet();
   final added = GbMiniAppPermissionManager.detectPermissions(pkg).where((p) => !oldPermissions.contains(p));
   ModalRoute<dynamic>? route;
-  ModalRoute<void>? trial;
-  void closeTrial() {
-    final current = trial;
+  ModalRoute<void>? detail;
+  void closeDetail() {
+    final current = detail;
     if (current != null && current.isActive) current.navigator?.removeRoute(current);
   }
   var expired = false;
   void expire() {
     expired = true;
-    closeTrial();
+    closeDetail();
     final target = route;
     if (target != null && target.isActive) target.navigator?.removeRoute(target);
   }
@@ -231,6 +232,10 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
             WidgetsBinding.instance.addPostFrameCallback((_) => expire());
             return const SizedBox.shrink();
           }
+          void finish(bool save) {
+            if (expired || detail != null || route?.isCurrent != true) return;
+            route!.navigator?.pop(save);
+          }
           final t = GrassBagTokens.of(ctx);
           return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _PackageReview(pkg: pkg),
@@ -241,11 +246,11 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
               tier: tier,
               height: 46,
               onTap: () async {
-                if (trial != null || route?.isCurrent != true) return;
+                if (expired || detail != null || route?.isCurrent != true) return;
                 try {
-                  await previewChatMiniApp(ctx, pkg, tier: tier, draft: true, onRoute: (page) => trial = page);
+                  await previewChatMiniApp(ctx, pkg, tier: tier, draft: true, onRoute: (page) => detail = page);
                 } finally {
-                  trial = null;
+                  detail = null;
                 }
               },
             ),
@@ -253,24 +258,41 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
             Text('全屏预览不会联网或使用已有数据，部分组件受限。关闭后试用数据会清空。',
               style: TextStyle(color: t.text2, height: 1.4, fontSize: 12)),
             const SizedBox(height: 12),
-            Text('变更 ${proposal.changed.length} 个文件，删除 ${proposal.deleted.length} 个',
+            Text('文件改动 · ${proposal.changed.length + proposal.deleted.length} 个',
                 style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: t.text)),
             if (added.isNotEmpty)
               Text('新增能力：${added.map((p) => p.label).join('、')}', style: TextStyle(color: t.warn)),
-            for (final key in proposal.deleted) Text('删除：$key', style: TextStyle(color: t.warn)),
-            for (final key in proposal.changed)
-              ExpansionTile(
-                tilePadding: EdgeInsets.zero,
-                title: Text('${proposal.previous?.files.containsKey(key) == true ? '修改' : '新增'}：$key',
-                    style: TextStyle(fontSize: 14, color: t.text)),
-                children: [
-                  for (final version in [('原始', proposal.previous?.files[key]), ('候选', pkg.files[key])])
-                    if (version.$2 != null)
-                      Align(
-                          alignment: Alignment.centerLeft,
-                          child: SelectableText('${version.$1}：\n${_sourcePreview(version.$2!)}',
-                              style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: t.text2))),
-                ],
+            for (final key in [...proposal.deleted, ...proposal.changed])
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                minTileHeight: 50,
+                title: Text(
+                  '${!pkg.files.containsKey(key) ? '删除' : proposal.previous?.files.containsKey(key) == true ? '修改' : '新增'}：$key',
+                  style: TextStyle(fontSize: 14, color: pkg.files.containsKey(key) ? t.text : t.warn),
+                ),
+                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  if (MediaQuery.sizeOf(ctx).width >= MediaQuery.textScalerOf(ctx).scale(13) * 23)
+                    Text('查看改动', style: TextStyle(fontSize: 13, color: t.text2)),
+                  const SizedBox(width: 4),
+                  Icon(CupertinoIcons.chevron_right, size: 15, color: t.text2),
+                ]),
+                onTap: () async {
+                  if (expired || detail != null || route?.isCurrent != true) return;
+                  final page = MaterialPageRoute<void>(
+                    settings: const RouteSettings(name: '/chat/mini-app-changes'),
+                    builder: (_) => MiniAppChangesPage(
+                      path: key,
+                      before: proposal.previous?.files[key],
+                      after: pkg.files[key],
+                    ),
+                  );
+                  detail = page;
+                  try {
+                    await Navigator.of(ctx, rootNavigator: true).push(page);
+                  } finally {
+                    detail = null;
+                  }
+                },
               ),
             if (proposal.report.checks.any((c) => c.isWarn))
               Text(proposal.report.checks.where((c) => c.isWarn).take(4).map((c) => c.detail).join('\n'),
@@ -281,9 +303,9 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
             const SizedBox(height: 14),
             LayoutBuilder(builder: (ctx, box) {
               final cancel = GrassBagSecondaryGlassButton(
-                  label: '暂不保存', tier: tier, height: 48, onTap: () => Navigator.of(ctx).pop(false));
+                  label: '暂不保存', tier: tier, height: 48, onTap: () => finish(false));
               final save = GrassBagPrimaryGlassButton(
-                  label: '确认保存', tier: tier, height: 48, onTap: () => Navigator.of(ctx).pop(!expired));
+                  label: '确认保存', tier: tier, height: 48, onTap: () => finish(true));
               if (box.maxWidth < MediaQuery.textScalerOf(ctx).scale(16) * 15) {
                 return Column(children: [save, const SizedBox(height: 8), cancel]);
               }
@@ -295,15 +317,9 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
   } finally {
     timeout.cancel();
     scope.close();
-    closeTrial();
+    closeDetail();
   }
 }
-
-String _sourcePreview(String value) => value.startsWith('data:')
-    ? '[二进制资源]'
-    : value.length <= 4096
-        ? value
-        : '${value.substring(0, 4096)}\n…（仅显示前 4096 个字符）';
 
 /// A disposable, full-viewport trial, not the installed host. Only an explicit
 /// tap creates a new interpreter. Close destroys hooks, KV and all bindings.

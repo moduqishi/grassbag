@@ -1920,6 +1920,8 @@ void main() {
         // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
         ctrl.state = ctrl.state.copyWith(
           clearActiveQuestion: true,
+          connectionPhase: ConnectionPhase.connected,
+          hosts: [ctrl.state.localHost.copyWith(online: true, bridged: true)],
           isStreaming: true,
           queuedMessages: const [
             QueuedMessageItem(id: 'q-edit-1', text: '排队中的原始消息', mode: 'queue'),
@@ -1948,7 +1950,9 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text('排队中的原始消息'), findsOneWidget);
-        await tester.tap(find.text('排队中的原始消息'));
+        await tester.tap(find.byKey(const ValueKey('queue-collapse-toggle')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('queue-text-q-edit-1')));
         await tester.pumpAndSettle();
         expect(find.text('编辑排队消息'), findsOneWidget);
         await tester.tap(find.text('取消'));

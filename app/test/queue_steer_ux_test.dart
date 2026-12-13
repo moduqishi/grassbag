@@ -1,4 +1,3 @@
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -48,9 +47,10 @@ void main() {
         isStreaming: true,
         connectionPhase: ConnectionPhase.connected,
         activeSessionId: 's-live',
+        hosts: [s.localHost.copyWith(online: true, bridged: true)],
         queuedMessages: const [
-          QueuedMessageItem(id: 'st-1', text: '立即插话这一句', mode: 'steer', serverAcked: true),
-          QueuedMessageItem(id: 'q-1', text: '第一条排队消息', mode: 'queue', serverAcked: true),
+          QueuedMessageItem(id: 'q-st-1', text: '立即插话这一句', mode: 'steer'),
+          QueuedMessageItem(id: 'q-1', text: '第一条排队消息', mode: 'queue'),
           QueuedMessageItem(
             id: 'q-2',
             text: '附带截图的第二条',
@@ -92,16 +92,24 @@ void main() {
     // Floating Liquid Glass Queue Deck header & items
     expect(find.byKey(const ValueKey('composer-queue-deck')), findsOneWidget);
     expect(find.text('插话 1 · 排队 2'), findsOneWidget);
-    expect(find.text('全撤回'), findsOneWidget);
-    expect(find.text('清空'), findsOneWidget);
     expect(find.text('立即插话这一句'), findsOneWidget);
+    expect(find.text('第一条排队消息'), findsNothing);
+    expect(find.text('清空队列'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('queue-collapse-toggle')));
+    await tester.pumpAndSettle();
+    expect(find.text('插话 · 当前步骤后'), findsOneWidget);
+    expect(find.text('排队 · 本轮回复后'), findsOneWidget);
     expect(find.text('第一条排队消息'), findsOneWidget);
-    expect(find.text('#1'), findsOneWidget);
-    expect(find.text('#2'), findsOneWidget);
-    expect(find.byKey(const ValueKey('queue-mode-st-1')), findsOneWidget);
-    expect(find.byKey(const ValueKey('queue-mode-q-1')), findsOneWidget);
-    expect(find.byKey(const ValueKey('queue-mode-q-2')), findsOneWidget);
-    expect(find.byIcon(CupertinoIcons.arrow_uturn_left), findsNWidgets(3));
+    expect(find.text('附带截图的第二条'), findsOneWidget);
+    expect(find.text('清空队列'), findsOneWidget);
+    // A remote-only attachment cannot be silently dropped by a recall.
+    expect(find.byKey(const ValueKey('queue-recall-q-2')), findsNothing);
+    expect(find.byKey(const ValueKey('queue-recall-all-btn')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('queue-more-q-2')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('附件只在主机上'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
 
     // No '排队' / '插话' text pill next to the Send orb — only clean long-press on Send!
     expect(find.text('排队'), findsNothing);
@@ -130,11 +138,11 @@ void main() {
     );
 
     // When reduced down to 1 single queued item, renders sleek single-line capsule without 2-story header!
-    await appCtrl.recallQueuedMessage('st-1');
+    await appCtrl.recallQueuedMessage('q-st-1');
     await tester.pumpAndSettle();
     expect(appCtrl.state.queuedMessages, hasLength(1));
-    expect(find.byKey(const ValueKey('queue-collapse-toggle')), findsNothing);
-    expect(find.text('待发'), findsOneWidget);
+    expect(find.byKey(const ValueKey('queue-collapse-toggle')), findsOneWidget);
+    expect(find.text('本轮后发送'), findsOneWidget);
     expect(find.text('附带截图的第二条'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 6));

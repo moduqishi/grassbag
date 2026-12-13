@@ -347,6 +347,162 @@ void main() {
     await end(t);
   });
 
+  final queueToggle = find.byKey(const ValueKey('queue-collapse-toggle'));
+  final deck = find.byKey(const ValueKey('composer-queue-deck'));
+  const queued =
+      QueuedMessageItem(id: 'q-one', mode: 'queue', text: '下一步先调整字号');
+  const guide =
+      QueuedMessageItem(id: 'q-now', mode: 'steer', text: '优先保留原来的配色');
+
+  for (final width in [320.0, 390.0, 1096.0]) {
+    testWidgets(
+        'queue deck: stable footprint, keyboard and explicit disclosure at $width',
+        (t) async {
+      final ctrl = await start(t, width: width);
+      await t.enterText(field, '还有一些草稿');
+      if (width < 600) {
+        t.view.viewInsets = const FakeViewPadding(bottom: 302);
+      }
+      ctrl.state = ctrl.state.copyWith(queuedMessages: const [queued]);
+      await frame(t);
+      await frame(t);
+      final one = t.getRect(deck);
+      final input = t.getRect(pill);
+      expect(one.height, inInclusiveRange(48.0, 64.0));
+      expect(one.bottom, lessThanOrEqualTo(input.top));
+      expect(input.bottom,
+          lessThanOrEqualTo(844.0 - t.view.viewInsets.bottom + 1));
+      expect(
+          t
+              .getSize(find.byKey(const ValueKey('queue-recall-next')))
+              .shortestSide,
+          greaterThanOrEqualTo(48));
+      ctrl.state = ctrl.state.copyWith(queuedMessages: [
+        guide,
+        queued,
+        for (int n = 0; n < 32; n++)
+          QueuedMessageItem(
+              id: 'q-$n', mode: 'queue', text: '一段较长的消息，应该在管理面板中按原顺序浏览。' * 5),
+      ]);
+      await frame(t);
+      expect(t.getRect(deck), one);
+      expect(t.getRect(pill), input);
+      expect(find.bySemanticsLabel(RegExp('查看消息队列.*下一条：优先保留原来的配色')),
+          findsOneWidget);
+      expect(find.byKey(const ValueKey('queue-tile-q-one')), findsNothing);
+      await t.tap(queueToggle);
+      await frame(t);
+      final recall = find.byKey(const ValueKey('queue-recall-q-now'));
+      expect(t.getSize(recall).shortestSide, greaterThanOrEqualTo(48));
+      expect(find.bySemanticsLabel('撤回第 1 条到输入框'), findsOneWidget);
+      expect(find.byKey(const ValueKey('queue-tile-q-31')), findsNothing);
+      expect(
+          t.getTopLeft(recall).dy,
+          lessThan(t
+              .getTopLeft(find.byKey(const ValueKey('queue-recall-q-one')))
+              .dy));
+      await t.binding.handlePopRoute();
+      await frame(t);
+      expect(t.widget<EditableText>(field).controller.text, '还有一些草稿');
+      expect(ctrl.sent, isEmpty);
+      expect(ctrl.stops, 0);
+      await end(t);
+    });
+  }
+
+  testWidgets(
+      'queue deck: restore removed message only as a draft and dismiss stale detail',
+      (t) async {
+    final ctrl = await start(t);
+    await t.enterText(field, '现有草稿');
+    ctrl.state = ctrl.state.copyWith(queuedMessages: const [queued, guide]);
+    await frame(t);
+    await t.tap(queueToggle);
+    await frame(t);
+    await t.tap(find.byKey(const ValueKey('queue-more-q-one')));
+    await frame(t);
+    expect(find.byKey(const ValueKey('queue-interrupt-q-one')), findsNothing);
+    await t.tap(find.byKey(const ValueKey('queue-remove-q-one')));
+    await frame(t);
+    expect(ctrl.state.queuedMessages, [guide]);
+    await t.tap(find.byKey(const ValueKey('queue-restore-removed')));
+    await frame(t);
+    expect(t.widget<EditableText>(field).controller.text, '现有草稿\n下一步先调整字号');
+    expect(ctrl.state.queuedMessages, [guide]);
+    expect(ctrl.sent, isEmpty);
+    await t.tap(queueToggle);
+    await frame(t);
+    await t.tap(find.byKey(const ValueKey('queue-text-q-now')));
+    await frame(t);
+    await t.enterText(find.byType(EditableText).last, '绝不能串到其他对话');
+    ctrl.state = ctrl.state
+        .copyWith(activeSessionId: 'different', queuedMessages: const []);
+    await frame(t);
+    await frame(t);
+    await frame(t);
+    expect(find.text('编辑插话引导'), findsNothing);
+    expect(find.text('消息队列'), findsNothing);
+    expect(find.text('绝不能串到其他对话'), findsNothing);
+    expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+    expect(ctrl.sent, isEmpty);
+    await end(t);
+  });
+
+  testWidgets(
+      'queue deck: unconfirmed and offline rows cannot be moved, recalled or posted',
+      (t) async {
+    final ctrl = await start(t);
+    ctrl.state =
+        ctrl.state.copyWith(queuedMessages: [queued.copyWith(rpcId: 'q-one')]);
+    await frame(t);
+    expect(find.text('正在同步'), findsOneWidget);
+    expect(find.byKey(const ValueKey('queue-recall-next')), findsNothing);
+    await t.tap(queueToggle);
+    await frame(t);
+    await t.tap(find.byKey(const ValueKey('queue-more-q-one')));
+    await frame(t);
+    for (final action in ['recall', 'remove', 'promote', 'edit', 'interrupt']) {
+      expect(find.byKey(ValueKey('queue-$action-q-one')), findsNothing);
+    }
+    ctrl.state = ctrl.state.copyWith(
+        queuedMessages: const [queued],
+        connectionPhase: ConnectionPhase.disconnected);
+    await frame(t);
+    expect(find.text('连接恢复后可管理队列'), findsOneWidget);
+    expect(find.byKey(const ValueKey('queue-remove-q-one')), findsNothing);
+    expect(ctrl.sent, isEmpty);
+    await end(t);
+  });
+
+  for (final os in [TargetPlatform.iOS, TargetPlatform.macOS]) {
+    testWidgets(
+        'queue deck: Apple editor is retained through inspection and dismissal',
+        (t) async {
+      final native = EditorRunner()..install();
+      final ctrl = await start(t, width: os == TargetPlatform.iOS ? 390 : 1072);
+      expect(await native.edit('保留原草稿'), isTrue);
+      await frame(t);
+      final ids = native.editors.toList();
+      expect(ids, isNotEmpty);
+      ctrl.state = ctrl.state.copyWith(queuedMessages: const [queued, guide]);
+      await frame(t);
+      await t.tap(queueToggle);
+      await frame(t);
+      expect(find.byKey(const ValueKey('queue-details')), findsOneWidget);
+      await t.binding.handlePopRoute();
+      await frame(t);
+      expect(native.editors, ids);
+      expect(
+          t
+              .widget<ChatComposerDock>(find.byType(ChatComposerDock))
+              .controller
+              .text,
+          '保留原草稿');
+      expect(ctrl.sent, isEmpty);
+      await end(t);
+    }, variant: TargetPlatformVariant.only(os));
+  }
+
   for (final os in [TargetPlatform.iOS, TargetPlatform.macOS]) {
     testWidgets(
         'Apple editor uses a single 44pt action, blocks marked text and hands typed @ to rich input',

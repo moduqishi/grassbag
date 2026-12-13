@@ -1408,6 +1408,16 @@ class QueuedMessageItem {
 
   bool get hasQuote => (quoteText ?? '').trim().isNotEmpty;
 
+  /// An optimistic ID is not a removable DSH occurrence yet.
+  bool get syncPending => !serverAcked && rpcId != null;
+  bool get hasRemoteOnlyAttachments =>
+      (hasAttachments && attachments.isEmpty) || attachmentCount > attachments.length;
+
+  /// An in-place RPC accepts only text. Do not replace references, detach
+  /// files, or simulate an edit by removing and posting a fresh prompt.
+  bool get canEditInPlace => !syncPending && canEditText && references.isEmpty &&
+      !text.startsWith('[引用') && (!text.startsWith('>') || hasQuote);
+
   /// DSH `session/updateQueue` `edit` replaces `content` with text-only parts, so only
   /// attachment-free items without detached system prefixes can use direct server `edit` RPC;
   /// items with attachments or references can still be recalled to composer in 1 tap!

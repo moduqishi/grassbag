@@ -55,7 +55,7 @@ void main() {
 
   group('Conversation Recall (撤回消息) & Floating Liquid Glass Queue UX', () {
     testWidgets(
-      'Floating Liquid Glass Queue Deck renders outside composer pill, keeps 1-tap lossless Recall on 390dp iPhones, preserves attachments/@refs/quotes, and supports collapse + delete Undo',
+      'Floating Liquid Glass Queue Deck renders outside composer pill, keeps 1-tap lossless Recall on 390dp iPhones, preserves attachments/@refs/quotes, and supports live details and restore to draft',
       (tester) async {
         // Test on a standard 390dp iPhone (< 395dp, where 1-tap Recall was previously hidden!).
         await tester.binding.setSurfaceSize(const Size(390, 844));
@@ -77,6 +77,7 @@ void main() {
           glassTier: GrassBagGlassTier.frosted,
           connectionPhase: ConnectionPhase.connected,
           activeSessionId: 'sess-queue-ux',
+          hosts: [ctrl.state.localHost.copyWith(online: true, bridged: true)],
           isStreaming: true,
           sessions: const [
             ChatSessionItem(
@@ -143,26 +144,24 @@ void main() {
         final composerPillRect = tester.getRect(find.byKey(const ValueKey('composer-pill')));
         expect(queueDeckRect.bottom, lessThanOrEqualTo(composerPillRect.top + 1.0));
 
-        // 2. Ugly `[引用会话: ...]` system bracket header is stripped from preview while micro-badges show cleanly!
+        // Keep the next message in view; metadata is shown in the queue sheet.
+        expect(find.textContaining('[引用会话:'), findsNothing);
+        expect(find.text('bug_screen.png'), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('queue-collapse-toggle')));
+        await tester.pumpAndSettle();
         expect(find.textContaining('[引用会话:'), findsNothing);
         expect(find.text('bug_screen.png'), findsOneWidget);
         expect(find.text('AI 回复'), findsOneWidget);
-
-        // 3. 1-tap `撤回` button IS visible on 390dp screen!
-        expect(find.byKey(const ValueKey('queue-recall-q-item-1')), findsOneWidget);
-        expect(find.byKey(const ValueKey('queue-recall-q-item-2')), findsOneWidget);
-
-        // 4. Collapsing and expanding the queue header works smoothly.
-        await tester.tap(find.byKey(const ValueKey('queue-collapse-toggle')));
+        for (final id in ['q-item-1', 'q-item-2']) {
+          final recall = find.byKey(ValueKey('queue-recall-$id'));
+          expect(tester.getSize(recall).shortestSide, greaterThanOrEqualTo(48));
+        }
+        await tester.tap(find.byKey(const ValueKey('queue-more-q-item-2')));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('queue-collapse-toggle')));
-        await tester.pumpAndSettle();
-
-        // 5. Removing `q-item-2` offers 1-tap `撤销移出` (`queue-undo-remove-btn`)!
         await tester.tap(find.byKey(const ValueKey('queue-remove-q-item-2')));
         await tester.pumpAndSettle();
         expect(container.read(appProvider).queuedMessages.map((q) => q.id), ['q-item-1']);
-        expect(find.byKey(const ValueKey('queue-undo-remove-btn')), findsOneWidget);
+        expect(find.byKey(const ValueKey('queue-restore-removed')), findsOneWidget);
 
         // 6. Tapping 1-tap `撤回` on `q-item-1` losslessly restores text, atomic `@` tokens,
         //    quote reply card (`composer-quote-card`), AND binary image attachment!

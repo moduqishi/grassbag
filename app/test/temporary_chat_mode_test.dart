@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:grassbag/ui_adapter/ui_adapter.dart';
+import 'package:grassbag/main.dart' show GrassBagApp;
 import 'package:grassbag/ui/chat/composer_bar.dart';
 import 'support/editor_runner.dart';
 import 'package:flutter/services.dart';
@@ -49,6 +50,13 @@ class _MockEphemeralHost {
   final List<String> acceptedRequestIds = [];
   String? lastReply;
   int temporaryPageRequests = 0;
+  final modes=<String>[];
+  bool returnQueue=false;
+  final queue=<Map<String,dynamic>>[];
+  final queueChanges = <(String,String,bool)>[];
+  Completer<void>? holdQueue;
+  bool denyRemoval = false;
+  bool refuseAck = false;
   Completer<void>? holdFirstCreate;
   Completer<void>? holdMessageResponse;
   String currentBootId = 'boot-ephem-test';
@@ -292,6 +300,13 @@ class _MockEphemeralHost {
         lastPrompt = payload['text'] as String?;
         sentMessageSessionIds.add(sid);
         attemptIds.add(payload['clientRequestId']?.toString() ?? '');
+        modes.add(payload['mode']?.toString() ?? 'auto');
+        if (returnQueue && const ['queue','steer'].contains(payload['mode'])) {
+          queue.add({'id':'item-${queue.length+1}','mode':payload['mode'],
+            'text':payload['text'],'rpcId':payload['clientRequestId']});
+          await resJson({'v':1,'result':{'accepted':true},'queue':queue});
+          return;
+        }
         await holdMessageResponse?.future;
         if (rejectOwner) {
           await resJson({'error': {'code': 'gbridge/ephemeral_owner_changed', 'message': 'stale'}}, status: 409);
@@ -318,6 +333,19 @@ class _MockEphemeralHost {
           'v': 1,
           'result': {'accepted': acceptMessage},
         });
+        return;
+      }
+
+      if (req.method == 'PATCH' && path.endsWith('/queue')) {
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String,dynamic>;
+        final action = body['action'] as String;
+        queueChanges.add((action,body['itemId']?.toString() ?? '',req.uri.queryParameters['ephemeral']=='true'));
+        await holdQueue?.future;
+        if(denyRemoval) {
+          await resJson({'error':{'code':'rejected','message':'synthetic refusal'}}, status:400);
+        } else {
+          await resJson({'v':1,'result':{'accepted':!refuseAck}});
+        }
         return;
       }
 
@@ -412,7 +440,7 @@ class _MockEphemeralHost {
   }
 
   Future<void> stop() async {
-    for (final gate in [holdFirstCreate, holdMessageResponse]) {
+    for (final gate in [holdQueue, holdFirstCreate, holdMessageResponse]) {
       if (gate != null && !gate.isCompleted) gate.complete();
     }
     await server.close(force: true);
@@ -481,6 +509,186 @@ void main() {
     expect(ctrl.state.turns.single.userMessage?.text, host.ordinaryHistory);
     return ctrl;
   }
+
+  const firstQueued = QueuedMessageItem(id:'first',text:'只保留在原来的输入框',mode:'queue',serverAcked:true);
+  const secondQueued = QueuedMessageItem(id:'second',text:'后续事项',mode:'queue',serverAcked:true);
+
+  test('queue scope: temporary promote/remove use the ephemeral route only',()async{
+    final host=_MockEphemeralHost();
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.sendPrompt('temporary queue test'),isTrue);
+    ctrl.state=ctrl.state.copyWith(isStreaming:true,queuedMessages:const[firstQueued]);
+    await ctrl.promoteQueuedMessage('first');
+    await ctrl.removeQueuedMessage('first');
+    expect(host.queueChanges,[('promote','first',true),('remove','first',true)]);
+    expect(host.attemptIds,hasLength(1));
+    ctrl.exitTemporaryChat(silent:true);
+    expect(ctrl.state.lastRemovedQueuedMessage,isNull);
+    expect(ctrl.state.pendingOutbox,isEmpty);
+    await Future<void>.delayed(const Duration(milliseconds:450));
+    final prefs=await SharedPreferences.getInstance();
+    expect(prefs.getKeys().map(prefs.get).join(),isNot(contains(firstQueued.text)));
+  });
+
+  test('queue scope: a failed removal keeps position and never offers restoration',()async{
+    final host=_MockEphemeralHost()..ordinaryHistory='旧对话'..denyRemoval=true;
+    final ctrl = await connectOrdinary(host);
+    ctrl.state=ctrl.state.copyWith(queuedMessages:const[firstQueued,secondQueued]);
+    expect(await ctrl.removeQueuedMessage('first'),isFalse);
+    expect(ctrl.state.queuedMessages,[firstQueued,secondQueued]);
+    expect(ctrl.state.lastRemovedQueuedMessage,isNull);
+    expect(host.attemptIds,isEmpty);
+  });
+
+  test('queue scope: pending removal is not a successful removal in another conversation',()async{
+    final host=_MockEphemeralHost()..ordinaryHistory='旧对话'..holdQueue=Completer<void>();
+    final ctrl=await connectOrdinary(host);
+    ctrl.state=ctrl.state.copyWith(queuedMessages:const[firstQueued,secondQueued]);
+    final removing=ctrl.removeQueuedMessage('first');
+    await waitUntil(()=>host.queueChanges.isNotEmpty);
+    final beforeAck=ctrl.state.lastRemovedQueuedMessage;
+    ctrl.startNewChat();
+    host.holdQueue!.complete();
+    await removing;
+    expect(host.queueChanges,[('remove','first',false)]);
+    expect(beforeAck,isNull);
+    expect(ctrl.state.lastRemovedQueuedMessage,isNull);
+    expect(ctrl.getComposerDraftForActiveHost(),isEmpty);
+    expect(host.attemptIds,isEmpty);
+  });
+
+  test('queue scope: recall all never writes to a different draft after a switch',()async{
+    final host=_MockEphemeralHost()..ordinaryHistory='旧对话'..holdQueue=Completer<void>();
+    final ctrl=await connectOrdinary(host);
+    ctrl.state=ctrl.state.copyWith(queuedMessages:const[firstQueued,secondQueued]);
+    final recalling=ctrl.recallAllQueuedMessages();
+    await waitUntil(()=>host.queueChanges.isNotEmpty);
+    ctrl.startNewChat();
+    ctrl.setComposerDraftForActiveHost('另一份草稿');
+    host.holdQueue!.complete();
+    await recalling;
+    expect(ctrl.getComposerDraftForActiveHost(),'另一份草稿');
+    expect(host.attemptIds,isEmpty);
+  });
+
+  test('queue scope: recalled rows require explicit server acceptance; no replay or draft on denial',()async{
+    final host=_MockEphemeralHost()..ordinaryHistory='旧对话'..refuseAck=true;
+    final ctrl=await connectOrdinary(host);
+    ctrl.state=ctrl.state.copyWith(queuedMessages:const[firstQueued,secondQueued]);
+    expect(await ctrl.recallAllQueuedMessages(),isFalse);
+    expect(ctrl.getComposerDraftForActiveHost(),isEmpty);
+    expect(ctrl.state.queuedMessages,[firstQueued,secondQueued]);
+    expect(host.attemptIds,isEmpty);
+  });
+
+  for (final temporary in [false,true]) {
+    testWidgets('queue flow: send twice deliberately, inspect, edit, promote and recall (temporary: $temporary)', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390,844);
+      addTearDown(tester.view.reset);
+      final host = _MockEphemeralHost()..ordinaryHistory='原对话'..returnQueue=true;
+      final container = ProviderContainer();
+      final ctrl = (await tester.runAsync(() async {
+        final c = temporary ? await connectTemporary(host,provided:container)
+            : await connectOrdinary(host,provided:container);
+        if (temporary) expect(await c.sendPrompt('开始测试'),isTrue);
+        return c;
+      }))!;
+      final baseline=host.attemptIds.length;
+      ctrl.state = ctrl.state.copyWith(isStreaming:true,enterToSendOverride:true);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container:container, child:const GrassBagApp(skipLaunchGate:true)));
+      Future<void> tick([int count=4]) async {
+        for (var i=0;i<count;i++) {
+          await tester.runAsync(()=>Future<void>.delayed(const Duration(milliseconds:12)));
+          await tester.pump(const Duration(milliseconds:95));
+        }
+        await tester.pump(const Duration(milliseconds:260));
+      }
+      await tick();
+      final editor=find.byType(EditableText).first;
+      Finder key(String value)=>find.byKey(ValueKey(value));
+      Future<void> tap(String name)async{
+        final target=key(name);
+        await tester.ensureVisible(target);
+        await tester.tap(target);
+        await tick();
+      }
+      expect(ctrl.state.isDshConnected,isTrue);
+      const original='排队草稿测试';
+      for (int index=0;index<2;index++) {
+        await tester.enterText(editor,original);
+        await tick(1);
+        await tester.tap(key('composer-action-btn'));
+        await tester.tap(key('composer-action-btn'));
+        await tick();
+        expect(ctrl.state.queuedMessages,hasLength(index+1));
+      }
+      expect(host.attemptIds.toSet(),hasLength(baseline+2));
+      expect(host.attemptIds,hasLength(baseline+2));
+      expect(host.modes.skip(baseline),['queue','queue']);
+      expect(ctrl.state.queuedMessages.map((q)=>q.id),['item-1','item-2']);
+      await tester.enterText(editor,'正在编辑');
+      await tick(1);
+      await tap('queue-collapse-toggle');
+      expect(host.queueChanges,isEmpty);
+      await tap('queue-text-item-1');
+      expect(find.text('编辑排队消息'),findsOneWidget);
+      await tester.enterText(find.byType(EditableText).last,'只改第一条');
+      await tester.pump();
+      await tester.tap(find.text('保存修改')); await tick(6);
+      expect(ctrl.state.queuedMessages.map((q)=>q.cleanDisplayText),['只改第一条',original]);
+      await tap('queue-more-item-2');
+      await tap('queue-promote-item-2');
+      expect(ctrl.state.queuedMessages.map((q)=>q.id),['item-2','item-1']);
+      expect(ctrl.state.queuedMessages.first.mode,'steer');
+      await tap('queue-recall-item-2');
+      expect(ctrl.state.queuedMessages.single.id,'item-1');
+      expect(tester.widget<EditableText>(editor).controller.text,'正在编辑\n$original');
+      expect(host.queueChanges,[('edit','item-1',temporary),('promote','item-2',temporary),('remove','item-2',temporary)]);
+      expect(host.attemptIds,hasLength(baseline+2),reason:'inspect/edit/promote/recall cannot emit a prompt');
+      expect(ctrl.state.pendingOutbox,isEmpty);
+      if(temporary){
+        ctrl.exitTemporaryChat(silent:true);
+        await tick();
+        expect(ctrl.state.queuedMessages,isEmpty);
+        final prefs=await SharedPreferences.getInstance();
+        expect(prefs.getKeys().map(prefs.get).join(),isNot(contains(original)));
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds:15));
+    });
+  }
+
+  test('queue scope: paused delivery requires removal acknowledgement once, no tail replay',()async{
+    final host=_MockEphemeralHost()..ordinaryHistory='旧对话'..holdQueue=Completer<void>();
+    final ctrl=await connectOrdinary(host);
+    ctrl.state=ctrl.state.copyWith(queuedMessages:const[firstQueued,secondQueued],isStreaming:false);
+    final run=ctrl.sendQueuedMessageNow('first');
+    await waitUntil(()=>host.queueChanges.isNotEmpty);
+    expect(await ctrl.sendQueuedMessageNow('first'),isFalse);
+    expect(host.attemptIds,isEmpty);
+    host.holdQueue!.complete();
+    expect(await run,isTrue);
+    expect(host.modes,['auto']);
+    expect(host.queueChanges,[('remove','first',false)]);
+    expect(host.attemptIds,hasLength(1));
+    expect(host.lastPrompt,firstQueued.text);
+  });
+
+  test('queue scope: aborting a turn with pending siblings never emulates sorting by replay',()async{
+    final host=_MockEphemeralHost()..ordinaryHistory='旧对话';
+    final ctrl=await connectOrdinary(host);
+    ctrl.state=ctrl.state.copyWith(queuedMessages:const[firstQueued,secondQueued],isStreaming:true);
+    expect(await ctrl.sendQueuedMessageNow('first'),isFalse);
+    expect(host.attemptIds,isEmpty);
+    expect(host.queueChanges,isEmpty);
+    ctrl.state=ctrl.state.copyWith(queuedMessages:const[firstQueued]);
+    expect(await ctrl.sendQueuedMessageNow('first'),isTrue);
+    expect(host.modes,['interrupt']);
+    expect(host.queueChanges,[('remove','first',false)]);
+    expect(host.attemptIds,hasLength(1));
+  });
 
   for (final earlier in ['继续', '检查完这一项就继续', '完全不同的旧消息']) {
     test('outbox: a refresh cannot confirm a pending prompt with older history: $earlier', () async {

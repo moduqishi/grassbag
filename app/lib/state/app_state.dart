@@ -1095,6 +1095,8 @@ bool get defaultEnterToSendForPlatform =>
     defaultTargetPlatform == TargetPlatform.windows ||
     defaultTargetPlatform == TargetPlatform.linux;
 
+typedef ChatQueueScope = ({String host, String? session, bool temporary, int generation});
+
 @immutable
 class GrassBagAppState {
   const GrassBagAppState({
@@ -1422,6 +1424,11 @@ class GrassBagAppState {
   final List<ProviderCredentialItem> providerCredentials;
   final List<McpServerItem> mcpServers;
   final List<ContainerToolkitItem> containerToolkits;
+  ChatQueueScope get queueScope => (
+    host: activeHostId, session: activeSessionId,
+    temporary: isTemporaryChat, generation: sessionRenderGen,
+  );
+
   final List<QueuedMessageItem> queuedMessages;
   final QueuedMessageItem? lastRemovedQueuedMessage;
   final List<String> engineLogs;
@@ -2483,7 +2490,11 @@ class GrassBagAppState {
       mcpServers: mcpServers ?? this.mcpServers,
       containerToolkits: containerToolkits ?? this.containerToolkits,
       queuedMessages: queuedMessages ?? this.queuedMessages,
-      lastRemovedQueuedMessage: clearLastRemovedQueuedMessage
+      lastRemovedQueuedMessage: clearLastRemovedQueuedMessage || clearActiveSession ||
+          (activeHostId != null && activeHostId != this.activeHostId) ||
+          (activeSessionId != null && activeSessionId != this.activeSessionId) ||
+          (isTemporaryChat != null && isTemporaryChat != this.isTemporaryChat) ||
+          (sessionRenderGen != null && sessionRenderGen != this.sessionRenderGen)
           ? null
           : (lastRemovedQueuedMessage ?? this.lastRemovedQueuedMessage),
       engineLogs: engineLogs ?? this.engineLogs,
@@ -17894,33 +17905,13 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  Future<bool> undoRemoveQueuedMessage() async {
+  // Restoring a draft does not re-enqueue the message at a different position.
+  void restoreRemovedQueueDraft(String id) {
     final removed = state.lastRemovedQueuedMessage;
-    if (removed == null) return false;
+    if (removed == null || removed.id != id || removed.hasRemoteOnlyAttachments) return;
     dismissLastRemovedQueuedMessage();
-    final wireText = removed.hasQuote && !removed.text.startsWith('>')
-        ? '${removed.quoteText!.split('\n').map((l) => '> $l').join('\n')}\n\n${removed.recallDraftText}'
-        : removed.text;
-    if (state.isStreaming) {
-      final ok = await enqueueMessage(
-        wireText,
-        mode: removed.mode,
-        references: removed.references.isNotEmpty ? removed.references : null,
-        includePendingAttachments: false,
-        explicitAttachments: removed.attachments.isNotEmpty ? removed.attachments : null,
-        rawSerializedText: removed.rawSerializedText,
-        quoteText: removed.quoteText,
-        quoteSourceLabel: removed.quoteSourceLabel,
-        quoteTurnId: removed.quoteTurnId,
-        silent: true,
-      );
-      if (ok) showToast('已恢复排队消息', tone: ToastTone.info);
-      return ok;
-    } else {
-      _restoreQueuedItemsIntoComposer([removed]);
-      showToast('回复已结束，已将消息恢复到输入框', tone: ToastTone.info);
-      return true;
-    }
+    _restoreQueuedItemsIntoComposer([removed]);
+    showToast('已恢复到输入框，未发送', tone: ToastTone.info);
   }
 
   void _restoreQueuedItemsIntoComposer(List<QueuedMessageItem> items) {
@@ -17997,150 +17988,171 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
   }
 
+  // An ID belongs to one occurrence on one host. Wait for the specific
+  // acknowledgement before changing a row or copying its content to a draft.
+  // Never delete + replay a queue to simulate editing or sorting.
+  final Set<(ChatQueueScope, String)> _queueMutations = {};
+
+  Future<bool> _changeQueueItem(
+    QueuedMessageItem target, {
+    required String action,
+    QueuedMessageItem? replacement,
+    bool silent = false,
+  }) async {
+    if (target.syncPending) return false;
+    final scope = state.queueScope;
+    final id = target.id;
+    final key = (scope, id);
+    if (!_queueMutations.add(key)) return false;
+    final client = _liveClient;
+    final sid = scope.session;
+    final generation = _hostConnectGen;
+    bool current() => mounted && state.queueScope == scope &&
+        generation == _hostConnectGen && identical(_liveClient, client);
+    // A WS event can precede the response. Only apply this item's mutation,
+    // never resurrect a consumed item or overwrite newer arrivals with a
+    // snapshot taken during the RPC.
+    List<QueuedMessageItem> apply(List<QueuedMessageItem> items, QueuedMessageItem? next) {
+      final index = items.indexWhere((q) => q.id == id);
+      if (index < 0) return items;
+      final updated = List<QueuedMessageItem>.of(items);
+      if (next == null) {
+        updated.removeAt(index);
+      } else if (action == 'promote') {
+        if (items[index].mode == 'steer') return items;
+        final item = updated.removeAt(index);
+        final firstQueued = updated.indexWhere((q) => q.mode != 'steer');
+        updated.insert(firstQueued < 0 ? updated.length : firstQueued, item.copyWith(mode: 'steer'));
+      } else {
+        updated[index] = next.copyWith(mode: items[index].mode);
+      }
+      return List<QueuedMessageItem>.unmodifiable(updated);
+    }
+    void commit(QueuedMessageItem? next) {
+      final buffered = _pendingStreamQueue;
+      if (buffered != null) _pendingStreamQueue = apply(buffered, next);
+      if (next != null) {
+        _queuedEnvelopeCache[id] = next;
+        if (_queuedEnvelopeCache.length > 96) {
+          final oldest = _queuedEnvelopeCache.keys.first;
+          _queuedEnvelopeCache.remove(oldest);
+          _ephemeralQueuedEnvelopeIds.remove(oldest);
+        }
+        if (isEphemeralSessionId(sid)) _ephemeralQueuedEnvelopeIds.add(id);
+      }
+      state = state.copyWith(queuedMessages: apply(state.queuedMessages, next));
+    }
+    try {
+      if (target.serverAcked || !id.startsWith('q-')) {
+        if (client == null || sid == null || !state.isDshConnected) {
+          if (!silent) showToast('连接恢复后再管理队列', tone: ToastTone.info);
+          return false;
+        }
+        final resp = await client.updateQueue(
+          sid, {'itemId': id, 'action': action, if (action == 'edit') 'text': replacement!.text},
+          ephemeral: isEphemeralSessionId(sid),
+        );
+        if (!current()) return false;
+        final result = resp['result'];
+        if (result is! Map || result['accepted'] != true) {
+          if (!silent) showToast('主机未确认操作，请检查队列', tone: ToastTone.warn);
+          return false;
+        }
+      }
+      commit(replacement);
+      return true;
+    } catch (e) {
+      if (!current()) return false;
+      if (_isQueueAlreadyConsumedError(e)) {
+        commit(null);
+        if (sid != null) unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
+        if (!silent) showToast('该消息已离开队列', tone: ToastTone.info);
+      } else if (!silent) {
+        showToast(_isSteerUnavailableError(e) ? '当前回复已接近结束，仍按原顺序排队' :
+            '未确认操作，请检查队列', tone: ToastTone.warn);
+      }
+      return false;
+    } finally {
+      _queueMutations.remove(key);
+    }
+  }
+
   Future<bool> removeQueuedMessage(
     String id, {
     bool silent = false,
     bool allowUndo = true,
   }) async {
     final target = state.queuedMessages.where((q) => q.id == id).firstOrNull;
-    if (target == null) return false;
-    final client = _liveClient;
-    if (allowUndo && !silent) {
-      _removedQueuedUndoTimer?.cancel();
-      _removedQueuedUndoTimer = Timer(const Duration(seconds: 6), () {
-        if (mounted && state.lastRemovedQueuedMessage?.id == target.id) {
-          state = state.copyWith(clearLastRemovedQueuedMessage: true);
-        }
-      });
-    }
-    state = state.copyWith(
-      queuedMessages: state.queuedMessages.where((q) => q.id != id).toList(growable: false),
-      lastRemovedQueuedMessage: (allowUndo && !silent) ? target : state.lastRemovedQueuedMessage,
-    );
-    final sid = state.activeSessionId;
-    final isServerKnown = target.serverAcked || !id.startsWith('q-');
-    if (!isServerKnown && _inFlightEnqueueIds.contains(id)) {
-      _deferredInFlightQueueOps[id] = (action: 'remove', text: null);
+    if (target == null || target.syncPending) return false;
+    final scope = state.queueScope;
+    final accepted = await _changeQueueItem(target, action: 'remove', silent: silent);
+    if (!accepted || !mounted || state.queueScope != scope) return false;
+    _removedQueuedUndoTimer?.cancel();
+    if (!allowUndo || silent || target.hasRemoteOnlyAttachments) {
+      dismissLastRemovedQueuedMessage();
       return true;
     }
-    if (sid != null && !sid.startsWith('pending-session-') && client != null && isServerKnown) {
-      try {
-        final resp = await client.updateQueue(sid, {'itemId': id, 'action': 'remove'});
-        if (!_isStillLive(client)) return true;
-        final serverQueue = _parseQueueWireList(resp['queue']);
-        if (serverQueue != null && state.activeSessionId == sid) {
-          state = state.copyWith(
-            queuedMessages: _reconcileAuthoritativeQueue(
-              sid,
-              serverQueue,
-              current: state.queuedMessages,
-            ),
-          );
-        }
-        return true;
-      } catch (e) {
-        if (!_isStillLive(client)) return false;
-        if (_isQueueAlreadyConsumedError(e)) {
-          if (state.activeSessionId == sid) {
-            if (state.lastRemovedQueuedMessage?.id == target.id) {
-              dismissLastRemovedQueuedMessage();
-            }
-            unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
-          }
-          if (!silent) showToast('该消息已开始执行', tone: ToastTone.info);
-          return false;
-        }
-        if (state.activeSessionId == sid && !state.queuedMessages.any((q) => q.id == id)) {
-          state = state.copyWith(
-            queuedMessages: [...state.queuedMessages, target],
-            clearLastRemovedQueuedMessage: state.lastRemovedQueuedMessage?.id == target.id,
-          );
-        }
-        if (!silent) showError('移除队列消息失败', error: e);
-        return false;
+    state = state.copyWith(lastRemovedQueuedMessage: target);
+    _removedQueuedUndoTimer = Timer(const Duration(seconds: 6), () {
+      if (mounted && state.queueScope == scope && state.lastRemovedQueuedMessage?.id == id) {
+        state = state.copyWith(clearLastRemovedQueuedMessage: true);
       }
-    }
+    });
     return true;
   }
 
-  /// Recall a pending queued/steer item from DSH and losslessly restore its text, attachments,
-  /// `@` file/folder/session pills, and quote reply card straight into the composer!
   Future<bool> recallQueuedMessage(String id) async {
     final target = state.queuedMessages.where((q) => q.id == id).firstOrNull;
-    if (target == null) return false;
-    final sid = state.activeSessionId;
-    final removed = await removeQueuedMessage(id, silent: true, allowUndo: false);
-    if (!removed) {
-      showToast('该消息已开始执行，无法撤回', tone: ToastTone.info);
+    if (target == null || target.syncPending) return false;
+    if (target.hasRemoteOnlyAttachments) {
+      showToast('原附件仅在主机上，消息仍保留在队列中', tone: ToastTone.info);
       return false;
     }
-    if (!mounted || state.activeSessionId != sid) return true;
+    final scope = state.queueScope;
+    final removed = await removeQueuedMessage(id, silent: true, allowUndo: false);
+    if (!mounted || state.queueScope != scope) return false;
+    if (!removed) {
+      showToast('未确认撤回，请检查原对话的队列', tone: ToastTone.info);
+      return false;
+    }
     _restoreQueuedItemsIntoComposer([target]);
-    final lostServerOnlyAtts = target.hasAttachments && target.attachments.isEmpty;
-    showToast(
-      lostServerOnlyAtts ? '已撤回文字到输入框（远端历史附件需重新添加）' : '已撤回到输入框',
-      tone: ToastTone.info,
-    );
+    showToast('已撤回到输入框', tone: ToastTone.info);
     return true;
   }
 
-  /// Recall ALL pending queued/steer items back into the composer in one tap without losing a byte.
-  Future<bool> recallAllQueuedMessages() async {
-    final snapshot = List<QueuedMessageItem>.of(state.queuedMessages);
-    if (snapshot.isEmpty) return false;
-    await clearQueuedMessages(silent: true);
-    if (!mounted) return false;
-    _restoreQueuedItemsIntoComposer(snapshot);
-    showToast('已将 ${snapshot.length} 条待发消息撤回到输入框', tone: ToastTone.info);
-    return true;
+  Future<bool> recallAllQueuedMessages() => _removeQueueSnapshot(recall: true);
+
+  Future<void> clearQueuedMessages() async {
+    await _removeQueueSnapshot(recall: false);
   }
 
-  Future<void> clearQueuedMessages({bool silent = false}) async {
-    final snapshot = List<QueuedMessageItem>.of(state.queuedMessages);
-    if (snapshot.isEmpty) return;
+  /// Limit bulk actions to visible, confirmed IDs. A blanket clear can empty
+  /// later arrivals and its count cannot prove which prompts were reclaimed.
+  Future<bool> _removeQueueSnapshot({required bool recall}) async {
+    final scope = state.queueScope;
+    final snapshot = state.queuedMessages;
+    if (snapshot.isEmpty || snapshot.any((q) => q.syncPending ||
+        (recall && q.hasRemoteOnlyAttachments))) {
+      return false;
+    }
+    final removed = <QueuedMessageItem>[];
     for (final q in snapshot) {
-      if (_inFlightEnqueueIds.contains(q.id)) {
-        _deferredInFlightQueueOps[q.id] = (action: 'remove', text: null);
-      }
+      final live = state.queuedMessages.where((row) => row.id == q.id).firstOrNull;
+      if (live == null || live.text != q.text || live.mode != q.mode) break;
+      final ok = await removeQueuedMessage(q.id, silent: true, allowUndo: false);
+      if (!mounted || state.queueScope != scope) return false;
+      if (!ok) break;
+      removed.add(q);
     }
-    final client = _liveClient;
-    final sid = state.activeSessionId;
-    state = state.copyWith(
-      queuedMessages: const [],
-      clearLastRemovedQueuedMessage: true,
+    if (recall && removed.isNotEmpty) _restoreQueuedItemsIntoComposer(removed);
+    final complete = removed.length == snapshot.length;
+    final action = recall ? '撤回' : '移除';
+    showToast(
+      complete ? '已$action ${removed.length} 条消息'
+        : '已$action ${removed.length} 条，其余消息请核对队列',
+      tone: complete ? ToastTone.info : ToastTone.warn,
     );
-    if (sid != null && !sid.startsWith('pending-session-') && client != null) {
-      try {
-        final resp = await client.updateQueue(sid, {'action': 'clear'});
-        if (!_isStillLive(client)) return;
-        final serverQueue = _parseQueueWireList(resp['queue']);
-        if (serverQueue != null && state.activeSessionId == sid) {
-          state = state.copyWith(
-            queuedMessages: _reconcileAuthoritativeQueue(
-              sid,
-              serverQueue,
-              current: state.queuedMessages,
-            ),
-          );
-        }
-        if (!silent) showToast('已清空待发队列', tone: ToastTone.info);
-        return;
-      } catch (_) {
-        for (final q in snapshot) {
-          if (q.serverAcked || !q.id.startsWith('q-')) {
-            await client
-                .updateQueue(sid, {'itemId': q.id, 'action': 'remove'})
-                .catchError((_) => <String, dynamic>{});
-          }
-        }
-        if (mounted && state.activeSessionId == sid) {
-          unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
-          if (!silent) showToast('已清空待发队列', tone: ToastTone.info);
-        }
-        return;
-      }
-    }
-    if (!silent) showToast('已清空待发队列', tone: ToastTone.info);
+    return complete;
   }
 
   Future<bool> editQueuedMessage(
@@ -18165,187 +18177,54 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         : trimmed;
     if (target.text == wireText && target.rawSerializedText == nextRaw) return true;
 
-    // If item carries attachments (which DSH `updateQueue(edit)` cannot mutate in place),
-    // seamlessly replace via remove + re-enqueue so attachment-bearing queued messages are 100% editable!
-    if (!target.canEditText && target.attachments.isNotEmpty) {
-      final removed = await removeQueuedMessage(id, silent: true, allowUndo: false);
-      if (!removed) {
-        showToast('该消息已开始执行，无法修改', tone: ToastTone.info);
-        return false;
-      }
-      final ok = await enqueueMessage(
-        wireText,
-        mode: target.mode,
-        references: nextRefs.isNotEmpty ? nextRefs : null,
-        includePendingAttachments: false,
-        explicitAttachments: target.attachments,
-        rawSerializedText: nextRaw,
-        quoteText: target.quoteText,
-        quoteSourceLabel: target.quoteSourceLabel,
-        quoteTurnId: target.quoteTurnId,
-        silent: true,
-      );
-      if (ok) showToast('已更新排队内容', tone: ToastTone.info);
-      return ok;
-    }
-    if (!target.canEditText) {
-      showToast('远端附件消息请先撤回到输入框再修改', tone: ToastTone.info);
+    if (!target.canEditInPlace) {
+      showToast('请先撤回到输入框再修改', tone: ToastTone.info);
       return false;
     }
 
-    final client = _liveClient;
-    final updatedItem = target.copyWith(
-      text: wireText,
-      rawSerializedText: nextRaw,
-      references: nextRefs,
+    final accepted = await _changeQueueItem(
+      target,
+      action: 'edit',
+      replacement: target.copyWith(text: wireText, rawSerializedText: nextRaw, references: nextRefs),
     );
-    _queuedEnvelopeCache[id] = updatedItem;
-    state = state.copyWith(
-      queuedMessages: [
-        for (final q in state.queuedMessages) q.id == id ? updatedItem : q,
-      ],
-    );
-    final sid = state.activeSessionId;
-    final isServerKnown = target.serverAcked || !id.startsWith('q-');
-    if (!isServerKnown && _inFlightEnqueueIds.contains(id)) {
-      _deferredInFlightQueueOps[id] = (action: 'edit', text: wireText);
-      showToast('已更新排队内容', tone: ToastTone.info);
-      return true;
-    }
-    if (sid != null && !sid.startsWith('pending-session-') && client != null && isServerKnown) {
-      try {
-        final resp = await client.updateQueue(
-          sid, {'itemId': id, 'action': 'edit', 'text': wireText},
-          ephemeral: isEphemeralSessionId(sid),
-        );
-        if (!_isStillLive(client)) return true;
-        final serverQueue = _parseQueueWireList(resp['queue']);
-        if (serverQueue != null && state.activeSessionId == sid) {
-          state = state.copyWith(
-            queuedMessages: _reconcileAuthoritativeQueue(
-              sid,
-              serverQueue,
-              current: state.queuedMessages,
-            ),
-          );
-        }
-        showToast('已更新排队内容', tone: ToastTone.info);
-        return true;
-      } catch (e) {
-        if (!_isStillLive(client)) return false;
-        if (_isQueueAlreadyConsumedError(e)) {
-          if (state.activeSessionId == sid) {
-            state = state.copyWith(
-              queuedMessages: state.queuedMessages.where((q) => q.id != id).toList(growable: false),
-            );
-            unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
-          }
-          showToast('该消息已开始执行，无法修改', tone: ToastTone.info);
-          return false;
-        }
-        if (state.activeSessionId == sid) {
-          state = state.copyWith(
-            queuedMessages: [
-              for (final q in state.queuedMessages) q.id == id ? target : q,
-            ],
-          );
-        }
-        showError('修改队列消息失败', error: e);
-        return false;
-      }
-    }
-    return true;
+    if (mounted && accepted) showToast('已更新排队内容', tone: ToastTone.info);
+    return accepted;
   }
 
   Future<void> promoteQueuedMessage(String id) async {
     final target = state.queuedMessages.where((q) => q.id == id).firstOrNull;
-    if (target == null) return;
-    if (target.mode == 'steer') {
-      showToast('该消息已是插话优先级', tone: ToastTone.info);
-      return;
-    }
-    final client = _liveClient;
-    final promoted = target.copyWith(mode: 'steer');
-    _queuedEnvelopeCache[id] = promoted;
-    final reordered = <QueuedMessageItem>[
-      ...state.queuedMessages.where((q) => q.mode == 'steer' && q.id != id),
-      promoted,
-      ...state.queuedMessages.where((q) => q.mode != 'steer' && q.id != id),
-    ];
-    state = state.copyWith(queuedMessages: reordered);
-    final sid = state.activeSessionId;
-    final isServerKnown = target.serverAcked || !id.startsWith('q-');
-    if (!isServerKnown && _inFlightEnqueueIds.contains(id)) {
-      _deferredInFlightQueueOps[id] = (action: 'promote', text: null);
-      showToast('已改为插话，将在当前步骤间隙生效', tone: ToastTone.info);
-      return;
-    }
-    if (sid != null && !sid.startsWith('pending-session-') && client != null && isServerKnown) {
-      try {
-        final resp = await client.updateQueue(sid, {'itemId': id, 'action': 'promote'});
-        if (!_isStillLive(client)) return;
-        final serverQueue = _parseQueueWireList(resp['queue']);
-        if (serverQueue != null && state.activeSessionId == sid) {
-          state = state.copyWith(
-            queuedMessages: _reconcileAuthoritativeQueue(
-              sid,
-              serverQueue,
-              current: state.queuedMessages,
-            ),
-          );
-        }
-        showToast('已改为插话，将在当前步骤间隙生效', tone: ToastTone.info);
-        return;
-      } catch (e) {
-        if (!_isStillLive(client)) return;
-        if (_isQueueAlreadyConsumedError(e)) {
-          if (state.activeSessionId == sid) {
-            state = state.copyWith(
-              queuedMessages: state.queuedMessages.where((q) => q.id != id).toList(growable: false),
-            );
-            unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
-          }
-          showToast('该消息已开始执行', tone: ToastTone.info);
-          return;
-        }
-        if (state.activeSessionId == sid) {
-          state = state.copyWith(
-            queuedMessages: [
-              for (final q in state.queuedMessages) q.id == id ? target : q,
-            ],
-          );
-        }
-        if (_isSteerUnavailableError(e)) {
-          showToast('当前回复已接近结束，该消息将按顺序自动发送', tone: ToastTone.info);
-          return;
-        }
-        showError('提升队列优先级失败', error: e);
-        return;
-      }
-    }
-    if (sid != null && !sid.startsWith('pending-session-') && client != null) {
-      unawaited(_syncLiveSessionBundle(sid, jumpToBottomOnLoad: false));
-    }
-    showToast('已同步队列状态', tone: ToastTone.info);
+    if (target == null || target.mode == 'steer' || !state.isStreaming) return;
+    final accepted = await _changeQueueItem(
+      target, action: 'promote', replacement: target.copyWith(mode: 'steer'),
+    );
+    if (mounted && accepted) showToast('已改为插话', tone: ToastTone.info);
   }
 
-  /// Demotes a `steer` (`next-step`) item back to `queue` (`next-turn` — run after current turn).
-  Future<bool> demoteQueuedMessage(String id) async {
+  /// DSH supports remove/edit/steer, not an atomic move. Never erase and
+  /// replay a tail of prompts to simulate sorting, demotion or interruption.
+  Future<bool> sendQueuedMessageNow(String id) async {
+    final scope = state.queueScope;
     final target = state.queuedMessages.where((q) => q.id == id).firstOrNull;
-    if (target == null || target.mode != 'steer') return false;
-    if (target.hasAttachments && target.attachments.isEmpty) {
-      showToast('远端历史附件消息暂不支持切换队列模式', tone: ToastTone.info);
+    if (target == null || target.syncPending || target.hasRemoteOnlyAttachments ||
+        !state.isDshConnected || _sendingToActiveSession) {
       return false;
     }
+    final interrupt = state.isStreaming;
+    if (interrupt && state.queuedMessages.length != 1) return false;
     final removed = await removeQueuedMessage(id, silent: true, allowUndo: false);
+    if (!mounted || state.queueScope != scope) return false;
     if (!removed) {
-      showToast('该插话消息已开始生效', tone: ToastTone.info);
+      showToast('未确认移除，请检查队列，未重新发送', tone: ToastTone.warn);
       return false;
     }
-    final wireText = target.hasText ? target.text : '';
-    final ok = await enqueueMessage(
-      wireText,
-      mode: 'queue',
+    if (state.isStreaming != interrupt || (interrupt && state.queuedMessages.isNotEmpty)) {
+      _restoreQueuedItemsIntoComposer([target]);
+      showToast('队列已变更，已放回输入框，未发送', tone: ToastTone.info);
+      return false;
+    }
+    return sendPrompt(
+      target.hasText ? target.text : '',
+      mode: interrupt ? 'interrupt' : 'auto',
       references: target.references.isNotEmpty ? target.references : null,
       includePendingAttachments: false,
       explicitAttachments: target.attachments.isNotEmpty ? target.attachments : null,
@@ -18353,106 +18232,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       quoteText: target.quoteText,
       quoteSourceLabel: target.quoteSourceLabel,
       quoteTurnId: target.quoteTurnId,
-      silent: true,
     );
-    if (ok) showToast('已改为本轮后排队发送', tone: ToastTone.info);
-    return ok;
-  }
-
-  /// Reorders a `queue` item up (`delta = -1`) or down (`delta = +1`) within the `next-turn` FIFO lane.
-  Future<bool> reorderQueuedMessage(String id, int delta) async {
-    final steers = state.queuedMessages.where((q) => q.mode == 'steer').toList(growable: false);
-    final queues = state.queuedMessages.where((q) => q.mode != 'steer').toList(growable: false);
-    final curIdx = queues.indexWhere((q) => q.id == id);
-    if (curIdx < 0) return false;
-    final nextIdx = curIdx + delta;
-    if (nextIdx < 0 || nextIdx >= queues.length) return false;
-    final swapped = List<QueuedMessageItem>.of(queues);
-    final moved = swapped.removeAt(curIdx);
-    swapped.insert(nextIdx, moved);
-
-    final startReplay = curIdx < nextIdx ? curIdx : nextIdx;
-    final tailToReplay = swapped.sublist(startReplay);
-    if (tailToReplay.any((q) => q.hasAttachments && q.attachments.isEmpty)) {
-      showToast('含远端历史附件的消息不支持调整顺序', tone: ToastTone.info);
-      return false;
-    }
-    state = state.copyWith(
-      queuedMessages: List<QueuedMessageItem>.unmodifiable([...steers, ...swapped]),
-    );
-    if (_liveClient != null && state.activeSessionId != null) {
-      for (final oldItem in queues.sublist(startReplay)) {
-        await removeQueuedMessage(oldItem.id, silent: true, allowUndo: false);
-      }
-      for (final nextItem in tailToReplay) {
-        await enqueueMessage(
-          nextItem.hasText ? nextItem.text : '',
-          mode: 'queue',
-          references: nextItem.references.isNotEmpty ? nextItem.references : null,
-          includePendingAttachments: false,
-          explicitAttachments: nextItem.attachments.isNotEmpty ? nextItem.attachments : null,
-          rawSerializedText: nextItem.rawSerializedText,
-          quoteText: nextItem.quoteText,
-          quoteSourceLabel: nextItem.quoteSourceLabel,
-          quoteTurnId: nextItem.quoteTurnId,
-          silent: true,
-        );
-      }
-    }
-    return true;
-  }
-
-  /// Immediately executes queued item [id] now:
-  /// - If idle (`!state.isStreaming`), pops [id] and sends it right away (preserving attachments & refs!).
-  /// - If actively streaming, interrupts the running turn with [id] AND re-enqueues any remaining
-  ///   queued items behind it so zero other queued prompts are lost!
-  Future<bool> sendQueuedMessageNow(String id) async {
-    final target = state.queuedMessages.where((q) => q.id == id).firstOrNull;
-    if (target == null) return false;
-    if (target.hasAttachments && target.attachments.isEmpty) {
-      showToast('该排队消息含远端附件，将在当前回合结束后自动发出', tone: ToastTone.info);
-      return false;
-    }
-    final others = state.queuedMessages.where((q) => q.id != id).toList(growable: false);
-    final wasStreaming = state.isStreaming;
-    final promptText = target.hasText ? target.text : '';
-    if (!wasStreaming) {
-      final removed = await removeQueuedMessage(id, silent: true, allowUndo: false);
-      if (!removed) return false;
-      return sendPrompt(
-        promptText,
-        references: target.references.isNotEmpty ? target.references : null,
-        includePendingAttachments: false,
-        explicitAttachments: target.attachments.isNotEmpty ? target.attachments : null,
-      );
-    } else {
-      final ok = await sendPrompt(
-        promptText,
-        mode: 'interrupt',
-        references: target.references.isNotEmpty ? target.references : null,
-        includePendingAttachments: false,
-        explicitAttachments: target.attachments.isNotEmpty ? target.attachments : null,
-        preserveClearedQueueToDraft: false,
-      );
-      if (ok && others.isNotEmpty && mounted) {
-        for (final rem in others) {
-          if (rem.hasAttachments && rem.attachments.isEmpty) continue;
-          await enqueueMessage(
-            rem.hasText ? rem.text : '',
-            mode: 'queue',
-            references: rem.references.isNotEmpty ? rem.references : null,
-            includePendingAttachments: false,
-            explicitAttachments: rem.attachments.isNotEmpty ? rem.attachments : null,
-            rawSerializedText: rem.rawSerializedText,
-            quoteText: rem.quoteText,
-            quoteSourceLabel: rem.quoteSourceLabel,
-            quoteTurnId: rem.quoteTurnId,
-            silent: true,
-          );
-        }
-      }
-      return ok;
-    }
   }
 
   Future<void> patchEngineSettings(Map<String, dynamic> patch) async {

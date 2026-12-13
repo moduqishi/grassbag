@@ -1826,7 +1826,7 @@ test('AI deleting its own ephemeral sandbox root mid-turn (rm -rf, file collisio
 });
 
 
-function isolatedHost(t, call) {
+function isolatedHost(t, call, { isLocalAndroid = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'gb-ephem-gate-'));
   const dshHome = join(root, 'dsh');
   const scratch = join(root, 'grassbag-ephemeral');
@@ -1844,7 +1844,7 @@ function isolatedHost(t, call) {
   };
   const core = createGbridgeCore({
     get: (n) => n === 'connection' ? { admit: () => ({ peer: { id: 'fixture' } }) } : undefined,
-  }, { gateway, dshHome, ephemeralRootDir: scratch, ephemeralOrphanTtlMs: 60000 });
+  }, { gateway, dshHome, isLocalAndroid, ephemeralRootDir: scratch, ephemeralOrphanTtlMs: 60000 });
   t.after(() => { core.dispose(); rmSync(root, { recursive: true, force: true }); });
   const request = async (method, path, body = {}) => {
     const res = createHttpRes();
@@ -1860,6 +1860,7 @@ test('temporary intent rejects stale or ordinary IDs before prompt, command, att
     ['POST', 'sessions/normal/messages'],
     ['POST', 'sessions/normal/commands'],
     ['PATCH', 'sessions/normal/queue'],
+    ['POST', 'sessions/normal/cancel'],
     ['POST', 'uploads'],
   ]) {
     const res = await request(method, path + '?ephemeral=true&sessionId=normal', { sessionId: 'normal' });
@@ -1946,6 +1947,65 @@ test('a replaced scratch symlink is rejected without writing into its target', a
   assert.equal(calls.includes('session/prompt'), false);
   await request('DELETE', 'sessions/private-link?ephemeral=true');
   assert.equal(existsSync(join(other, 'keep')), true);
+});
+
+test('stop targets only a live temporary owner', async (t) => {
+  const { request, calls } = isolatedHost(t, (ep, args) => {
+    if (ep === 'session/create') return { sessionId: 'owner-stop', cwd: args.cwd };
+    if (ep === 'session/cancel') return { accepted: true };
+    return {};
+  });
+  const { ephemeralLease } = (await request('POST', 'sessions', { ephemeral: true })).json.session;
+  const route = 'sessions/owner-stop/cancel';
+  const isolated = route + '?ephemeral=true';
+  const body = { ephemeralLease };
+  const stops = () => calls.filter(ep => ep === 'session/cancel').length;
+  assert.equal((await request('POST', isolated, {...body, ephemeralLease: 'stale'})).statusCode, 410);
+  assert.equal((await request('POST', isolated, {})).statusCode, 410);
+  assert.equal((await request('POST', route, {})).statusCode, 410);
+  assert.equal((await request('POST', route, body)).statusCode, 410);
+  assert.equal((await request('POST', isolated, { ...body, clearQueue: true })).statusCode, 410);
+  assert.equal(stops(), 0);
+  const response = await request('POST', isolated, body);
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.json.result.accepted, true);
+  assert.equal(JSON.stringify(response.json).includes(ephemeralLease), false);
+  assert.equal(stops(), 1);
+  await request('DELETE', 'sessions/owner-stop?ephemeral=true', { ephemeralLease });
+  const countAfterExit = stops();
+  assert.equal((await request('POST', isolated, body)).statusCode, 410);
+  assert.equal(stops(), countAfterExit);
+});
+
+test('native emergency stop is local, authenticated, stop-only and returns no queue', async (t) => {
+  const { core, request, calls } = isolatedHost(t, (ep, args) => {
+    if (ep === 'session/create') return { sessionId: 'active-local', cwd: args.cwd };
+    if (ep === 'session/cancel') return { accepted: true, extra: 'never forward' };
+    return {};
+  }, { isLocalAndroid: true });
+  await request('POST', 'sessions', { ephemeral: true });
+  const route = 'sessions/active-local/cancel?source=native-emergency';
+  async function stop(mode, { body = {}, auth = true, local = true } = {}) {
+    const req = createHttpReq('POST', '/gbridge/v1/' + route, {
+      body, headers: { cookie: '', ...(auth ? { authorization: 'Bearer fixture' } : {}) },
+    });
+    if (!local) req.socket.remoteAddress = '192.0.2.20';
+    const res = createHttpRes();
+    await core.handleHttp(req, res, { mode, bearerToken: 'fixture' });
+    return res;
+  }
+  assert.equal((await request('POST', route, {})).statusCode, 403);
+  assert.equal((await stop('uds', {auth: false})).statusCode, 401);
+  assert.equal((await stop('lan', {local: false})).statusCode, 403);
+  assert.equal((await stop('uds', {body: {clearQueue: true}})).statusCode, 403);
+  assert.equal(calls.includes('session/cancel'), false);
+  for (const mode of ['uds', 'lan']) {
+    const result = await stop(mode);
+    assert.equal(result.statusCode, 200);
+    assert.deepEqual(result.json, {v: 1, result: {accepted: true}});
+  }
+  assert.deepEqual(calls.filter(ep => ep === 'session/cancel' || ep === 'session/updateQueue'),
+    ['session/cancel', 'session/cancel']);
 });
 
 test('temporary proof and delivery receipts are scoped, payload-free, and never persisted', async (t) => {

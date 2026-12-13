@@ -330,6 +330,16 @@ test('HTTP chat queue endpoints return authoritative itemId/queue and drain inbo
   assert.equal(dispatched[0].args.request.action.kind, 'remove');
   assert.equal(dispatched[0].args.request.itemId, 'dsh-msg-1');
 
+  // Plain Stop cancels the current turn only. The waiting ID must survive.
+  dispatched.length = 0;
+  const stop = await jsonReq(port, `/sessions/${sid}/cancel`, {
+    method: 'POST',
+    body: {},
+  });
+  assert.equal(stop.status, 200);
+  assert.deepEqual(dispatched.map((d) => d.ep), ['session/cancel']);
+  assert.deepEqual(stop.body.queue.map(q => q.id), ['dsh-msg-2']);
+
   // 5. POST /cancel with clearQueue: true drains inbox BEFORE session/cancel
   dispatched.length = 0;
   const cancelRes = await jsonReq(port, `/sessions/${sid}/cancel`, {

@@ -5217,13 +5217,16 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     _activeSuggestionIdxNotifier.value = 0;
     _syncSuggestionsNotifier(false);
     if (shouldBranchEdit) {
-      if (wasStreamingBeforeBranchEdit) {
-        ctrl.cancelStreaming(announce: false, restoreQueueToDraft: false);
-      }
+      final editScope = ref.read(appProvider).queueScope;
       _forkingForEditSend = true;
       late final bool branched;
       try {
-        branched = await ctrl.branchForEditedTurn(resolvedEditTurnIdx);
+        final ready = !wasStreamingBeforeBranchEdit || await ctrl.stopBeforeEditing();
+        if (!mounted || ref.read(appProvider).queueScope != editScope) {
+          if (mounted) setState(() => _submitting = false);
+          return;
+        }
+        branched = ready && await ctrl.branchForEditedTurn(resolvedEditTurnIdx);
       } finally {
         _forkingForEditSend = false;
       }

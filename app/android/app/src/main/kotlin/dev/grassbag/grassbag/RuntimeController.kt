@@ -441,7 +441,7 @@ class RuntimeController private constructor(
 
     private fun cancelLocalSessionSync(sessionId: String): Boolean {
         val encoded = runCatching { android.net.Uri.encode(sessionId) }.getOrDefault(sessionId)
-        val path = "/gbridge/v1/sessions/$encoded/cancel"
+        val path = "/gbridge/v1/sessions/$encoded/cancel?source=native-emergency"
         if (bridgeSocket.exists()) {
             val udsOk = runCatching {
                 val sock = LocalSocket(LocalSocket.SOCKET_STREAM)

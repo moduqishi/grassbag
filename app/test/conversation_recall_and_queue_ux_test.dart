@@ -285,6 +285,7 @@ void main() {
           late final HttpServer server;
           final forkBodies = <Map<String, dynamic>>[];
           final deletedSessionIds = <String>[];
+          var confirmedEmptyInbox = false;
 
           await tester.runAsync(() async {
             server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -321,6 +322,21 @@ void main() {
                       : [
                           {'id': 'sess-orig', 'title': '原始会话标题'},
                         ],
+                }));
+              } else if (req.uri.path == '/gbridge/v1/sessions/sess-orig/turns' &&
+                  req.method == 'GET') {
+                confirmedEmptyInbox = true;
+                req.response.write(jsonEncode({
+                  'v': 1,
+                  'sessionId': 'sess-orig',
+                  'queue': const [],
+                  'turns': [
+                    {'turnId': 'turn-0', 'status': 'completed', 'seqEnd': 5,
+                      'userMessage': {'id': 'u-0', 'text': '第一轮问题'}},
+                    {'turnId': 'turn-1', 'status': 'completed', 'seqStart': 6, 'seqEnd': 11,
+                      'userMessage': {'id': 'u-1', 'text': '第二轮发错了，想撤回重改 @lib/foo.dart',
+                        'references': [{'kind': 'file', 'path': 'lib/foo.dart'}]}},
+                  ],
                 }));
               } else if (req.uri.path == '/gbridge/v1/sessions/sess-orig/fork' &&
                   req.method == 'POST') {
@@ -368,7 +384,7 @@ void main() {
             activeHostId: localHost.id,
           );
           await tester.runAsync(() async {
-            await ctrl.switchHost(localHost.id, savePreviousContext: false);
+            await ctrl.switchHost(localHost.id, savePreviousContext: false, awaitConnect: true);
             for (var i = 0; i < 30 && ctrl.liveClient == null; i++) {
               await Future<void>.delayed(const Duration(milliseconds: 25));
             }
@@ -463,7 +479,8 @@ void main() {
 
           // Verified: forked at Turn 0's `seqEnd: 5` preserving original title (no `(分支)` spam!),
           // superseded `sess-orig` deleted on server, Turn 0 kept, Turn 1 restored into composer!
-          expect(forkBodies, hasLength(1));
+          expect(confirmedEmptyInbox, isTrue);
+          expect(forkBodies, hasLength(1), reason: ctrl.state.toast?.text);
           expect(forkBodies.first['atSeq'], 5);
           expect(forkBodies.first['title'], '原始会话标题');
           expect(deletedSessionIds, contains('sess-orig'));

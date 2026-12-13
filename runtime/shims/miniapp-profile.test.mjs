@@ -204,5 +204,59 @@ for (const mode of ['slim', 'full', 'desktop']) {
     assert.equal(routes.length, 3);
     assert.deepEqual(policies, [undefined, undefined, 'full']);
     assert.notEqual(routes[0], routes[2]);
+
+    // Exercise the installed core, actual profile and real HTTP/UDS transport.
+    // A held offline turn must not claim either of the two identical prompts.
+    for (const ephemeral of [false, true]) {
+      await t.test('queue stop: real keepInbox, ephemeral=' + ephemeral, async () => {
+        const created = await call('sessions', { permission: 'workspace-write', presetId: 'standard',
+          provider: 'offline-only', model: 'synthetic', ephemeral });
+        const session = created.session;
+        const sessionId = session.sessionId ?? session.id;
+        const lease = ephemeral ? { ephemeralLease: session.ephemeralLease } : {};
+        const sessionPath = 'sessions/' + sessionId + '/';
+        const query = ephemeral ? '?ephemeral=true' : '';
+        if (ephemeral) assert.ok(lease.ephemeralLease);
+        const send = (text, mode) => call(sessionPath + 'messages' + query,
+          { text, mode, clientRequestId: randomUUID(), ...lease });
+        rmSync(file + '.resume', {force: true});
+        writeFileSync(file + '.hold', '');
+        const start = trace().length;
+        await send('hold-queue-stop-fixture', 'auto');
+        await until(() => trace().slice(start).some(row => row.waitingForStop), 'offline turn did not open');
+        await send('same', 'queue');
+        const queued = await send('same', 'queue');
+        const expectedQueue = queued.queue.map(({ id, rpcId }) => ({ id, rpcId }));
+        assert.equal(expectedQueue.length, 2);
+        assert.notEqual(expectedQueue[0].rpcId, expectedQueue[1].rpcId);
+        writeFileSync(file + '.resume', '');
+        const stop = await call(sessionPath + 'cancel' + query, lease);
+        assert.equal(stop.result.accepted, true);
+        assert.deepEqual(stop.queue.map(({id, rpcId}) => ({id, rpcId})), expectedQueue);
+        // keepInbox parks the queue after a stop. Only the user's NEXT
+        // normal prompt wakes the real loop; the client never resubmits it.
+        const rows = () => trace().slice(start).filter(row => row.resumed).length;
+        const page = async (ready) => {
+          for (let i = 0; i < 100; i++) {
+            const current = await call(sessionPath + 'turns');
+            if (ready(current)) return current;
+            await wait(40);
+          }
+          assert.fail('the real DSH session did not settle');
+        };
+        const idle = await page(p => p.turns.at(-1)?.status === 'cancelled');
+        assert.deepEqual(idle.queue.map(q => q.id), expectedQueue.map(q => q.id));
+        assert.equal(rows(), 0);
+        await send('wake', 'auto');
+        const done = await page(p => p.turns.at(-1)?.userMessage?.text === 'wake' &&
+            p.turns.at(-1).status === 'completed');
+        assert.deepEqual(done.queue, []);
+        assert.equal(rows(), 3);
+        assert.deepEqual(done.turns.slice(1, 3).map(t => t.userMessage.id),
+          expectedQueue.map(q => q.id));
+        assert.deepEqual(done.turns.slice(1).map(t => t.userMessage.text), ['same', 'same', 'wake']);
+        assert.equal((await call('capabilities')).bootId, boot);
+      });
+    }
   });
 }

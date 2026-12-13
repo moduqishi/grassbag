@@ -535,6 +535,7 @@ export function registerChatAndInteractionsDomain(router, {
   bootId,
   ephemeralSessions = null,
   phoneState = null,
+  isLocalAndroid = false,
   waitForLegacyImageRepair,
 }) {
   // Ordinary requests previously passed their ID through to DSH, but the
@@ -1399,12 +1400,43 @@ export function registerChatAndInteractionsDomain(router, {
     });
   }, { domain: 'chat' });
 
-  router.post('/sessions/:id/cancel', async (req, res, { params, peer }) => {
-    const body = await readJsonBody(req).catch(() => ({}));
+  router.post('/sessions/:id/cancel', async (req, res, { params, searchParams, peer, mode }) => {
+    const body = await readJsonBody(req);
+    const sid = params.id;
+    const isolated = searchParams.get('ephemeral') === 'true';
+    // Android's existing native emergency stop can run without a Flutter
+    // engine. It already knows the active local session ID, never a lease.
+    // Only authenticated app-local transport can use this stop-only request;
+    // no queue mutation or payload is allowed or returned to SafetyGate.
+    if (searchParams.get('source') === 'native-emergency') {
+      const local = mode === 'uds' || (mode === 'lan' &&
+        ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket?.remoteAddress));
+      if (!isLocalAndroid || !local || !req.headers.authorization?.startsWith('Bearer ') ||
+          req.headers.cookie || isolated || !body || typeof body !== 'object' ||
+          Array.isArray(body) || Object.keys(body).length !== 0) {
+        throw new GbridgeError(403, 'gbridge/local_stop_only', '仅限本机紧急停止');
+      }
+      const result = await gateway.call('session/cancel', { sessionId: sid }, { peer });
+      sendJson(res, 200, { v: 1, result: { accepted: result?.accepted === true } });
+      return;
+    }
+    const assertCurrent = () => {
+      const record = ephemeralSessions?.records?.get(sid);
+      if ((isolated && (body.clearQueue === true || !record?.lease || record.lease !== body.ephemeralLease ||
+          ephemeralSessions.inFlightPurges?.has(sid))) ||
+          (!isolated && (body.ephemeralLease != null || record))) {
+        throw new GbridgeError(410, 'gbridge/ephemeral_expired', '临时会话已变更，未继续停止操作');
+      }
+      assertActiveEphemeralWorkDir(sid, isolated);
+    };
+    assertCurrent();
+    // Legacy callers may explicitly request a drain. Plain Stop always maps
+    // to DSH session/cancel (keepInbox), never to session/updateQueue.
     let clearedQueue = null;
     if (body.clearQueue === true) {
       const drained = await drainPendingUserQueue(ctx, gateway, params.id, peer).catch(() => null);
       clearedQueue = drained?.queue ?? null;
+      assertCurrent();
     }
     const result = await gateway.call('session/cancel', { sessionId: params.id }, { peer });
     const queue = clearedQueue ?? readLiveSessionQueue(ctx, params.id, null);

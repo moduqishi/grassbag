@@ -75,6 +75,57 @@ void main() {
       expect(capturedDeleteUri!.queryParameters['ephemeral'], 'true');
     });
 
+    test('Stop does not mutate the inbox and never forwards a temporary lease in vanilla mode', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final calls = <(Uri, Map<String, dynamic>)>[];
+      server.listen((req) async {
+        expect(req.method, 'POST');
+        final raw = await utf8.decoder.bind(req).join();
+        final body = jsonDecode(raw) as Map<String, dynamic>;
+        calls.add((req.uri, body));
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(jsonEncode({
+          'result': req.uri.path.startsWith('/api/')
+              ? {'ok': true, 'value': {'accepted': true}}
+              : {'accepted': true},
+        }));
+        await req.response.close();
+      });
+      final client = GbridgeClient(
+        HostEndpoint.http(baseUri: Uri.parse('http://127.0.0.1:${server.port}'), token: 'tok'),
+        autoReconnect: false,
+      );
+      addTearDown(client.dispose);
+      final rejected = throwsA(same(GbridgeException.ephemeralUnsupported));
+      await expectLater(client.cancelSession('temp', ephemeral: true), rejected);
+      await expectLater(client.cancelSession('new', ephemeralLease: 'not-this-host'), rejected);
+      await expectLater(client.cancelSession('temp', ephemeral: true, ephemeralLease: 'token',
+          clearQueue: true), rejected);
+      expect(calls, isEmpty);
+      await client.cancelSession('ordinary');
+      await client.cancelSession('temp', ephemeral: true, ephemeralLease: 'lease');
+      expect(calls.first.$1.toString(), '/gbridge/v1/sessions/ordinary/cancel');
+      expect(calls.first.$2, isEmpty);
+      expect(calls[1].$1.toString(), '/gbridge/v1/sessions/temp/cancel?ephemeral=true');
+      expect(calls[1].$2, {'ephemeralLease': 'lease'});
+      client.enableVanillaDirectMode(dshVersion: '0.2.2-rc.5');
+      await expectLater(client.cancelSession('temp', ephemeral: true, ephemeralLease: 'lease'), rejected);
+      final response = await client.cancelSession('ordinary');
+      expect(response['result'], {'accepted': true});
+      expect(calls, hasLength(3));
+      expect(calls.last.$1.path, '/api/session/cancel');
+      final payload = calls.last.$2['payload'] as Map?;
+      expect(payload?['args'] ?? calls.last.$2, {'request': {'sessionId': 'ordinary'}});
+    });
+
+    test('Malformed or missing queue is unknown, not a confirmed empty inbox', () {
+      for (final raw in [null, '[]', [null], [13]]) {
+        expect(TurnsPage.fromJson({'queue': raw}).queue, isNull);
+      }
+      expect(TurnsPage.fromJson({'queue': []}).queue, isEmpty);
+    });
+
     test('Vanilla direct and bootstrap reject temporary sessions before any RPC', () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(() => server.close(force: true));

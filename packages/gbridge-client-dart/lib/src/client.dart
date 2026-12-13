@@ -478,13 +478,26 @@ class GbridgeClient {
     );
   }
 
-  Future<Map<String, dynamic>> cancelSession(String sessionId, {bool clearQueue = false}) {
+  Future<Map<String, dynamic>> cancelSession(
+    String sessionId, {
+    bool clearQueue = false,
+    bool ephemeral = false,
+    String? ephemeralLease,
+  }) async {
     final v = _vanilla;
+    if (ephemeral && (v != null || clearQueue || ephemeralLease?.isNotEmpty != true) ||
+        !ephemeral && ephemeralLease != null) {
+      throw GbridgeException.ephemeralUnsupported;
+    }
     if (v != null) return v.cancelSession(sessionId, clearQueue: clearQueue);
     return _transport.requestJson(
       'POST',
       '$prefix/sessions/${Uri.encodeComponent(sessionId)}/cancel',
-      body: clearQueue ? const {'clearQueue': true} : const {},
+      query: ephemeral ? const {'ephemeral': 'true'} : null,
+      body: {
+        if (clearQueue) 'clearQueue': true,
+        if (ephemeral && ephemeralLease != null) 'ephemeralLease': ephemeralLease,
+      },
     );
   }
 

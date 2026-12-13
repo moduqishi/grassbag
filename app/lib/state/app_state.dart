@@ -3677,7 +3677,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// Rewinds the active session in place to right before [turnIndex] (`0`-based), deleting
   /// the superseded session transcript (`oldSid`) on the host so recalled turns (or edited/retried
   /// turns in Temporary Chat) leave zero duplicate orphan sessions or stale context behind!
-  Future<bool> _inPlaceRollbackBeforeTurn(int turnIndex) async {
+  Future<bool> _inPlaceRollbackBeforeTurn(int turnIndex, {bool Function()? canReplace}) async {
+    if (canReplace != null && !canReplace()) return false;
     final liveTurns = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
     final oldSid = state.activeSessionId;
     final wasTemp = state.isTemporaryChat || isEphemeralSessionId(oldSid);
@@ -3805,6 +3806,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         } catch (_) {}
       }
 
+      if (canReplace != null && !canReplace()) return false;
       final resp = await client.forkSession(
         oldSid,
         turnId: prevTurn.turnId,
@@ -3812,7 +3814,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         title: wasTemp ? null : curSession?.title,
         replaceEphemeral: wasTemp,
       );
-      if (!_isStillLive(client) || state.activeSessionId != oldSid) return false;
+      if (!_isStillLive(client) || state.activeSessionId != oldSid ||
+          (canReplace != null && !canReplace())) {
+        return false;
+      }
       final res = resp['result'];
       final newSid = (res is Map ? (res['sessionId'] ?? res['id']) : null)?.toString() ??
           (resp['sessionId'] ?? resp['id'])?.toString();
@@ -3960,6 +3965,68 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
+  bool get _hasResidentQueue => state.queuedMessages.isNotEmpty ||
+      (_pendingStreamQueue?.isNotEmpty ?? false);
+
+  /// Rewinding can replace/delete an entire session. An empty-looking UI
+  /// alone is never permission to discard a host inbox (or a pending send).
+  Future<bool> _confirmEmptyInbox(ChatQueueScope scope) async {
+    bool current() => mounted && state.queueScope == scope;
+    if (!current()) return false;
+    if (_hasResidentQueue) {
+      showToast('本轮未撤回，排队消息保留', tone: ToastTone.warn);
+      return false;
+    }
+    final sid = scope.session;
+    if (sid == null || sid.isEmpty || sid.startsWith('pending-session-')) return true;
+    final client = _liveClient;
+    final gen = _hostConnectGen;
+    final bootId = state.liveCapabilities?.bootId;
+    if (client != null) {
+      try {
+        final page = await client.getSessionTurns(sid, limit: 3).timeout(const Duration(seconds: 3));
+        if (!current() || !_isStillLive(client, gen: gen) ||
+            state.liveCapabilities?.bootId != bootId) {
+          return false;
+        }
+        if (page.sessionId == sid && page.queue != null) {
+          if (!_hasResidentQueue && page.queue!.isEmpty && !state.isStreaming && !state.isStopping) {
+            final observed = page.turns.lastOrNull;
+            final local = (_turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns).lastOrNull;
+            if (observed?.isStreaming == true ||
+                (observed?.userMessage != null && local?.userMessage != null &&
+                    observed!.turnId != local!.turnId && observed.userMessage!.id != local.userMessage!.id)) {
+              showToast('主机上的对话已变化，本轮未撤回', tone: ToastTone.warn);
+              return false;
+            }
+            return true;
+          }
+          final items = _parseQueueWireList(page.queue);
+          if (!_hasResidentQueue && items != null && items.isNotEmpty) {
+            state = state.copyWith(
+              queuedMessages: _reconcileAuthoritativeQueue(sid, items, current: state.queuedMessages),
+            );
+          }
+          if (_hasResidentQueue) {
+            showToast('本轮未撤回，排队消息保留', tone: ToastTone.warn);
+            return false;
+          }
+        }
+      } catch (_) {
+        // Unknown or unavailable inbox is NOT an empty inbox.
+      }
+    }
+    if (current()) showToast('无法确认当前排队状态，本轮未撤回', tone: ToastTone.warn);
+    return false;
+  }
+
+  Future<bool> stopBeforeEditing() async {
+    final scope = state.queueScope;
+    final stopped = await _stopCurrentTurn(announce: true);
+    if (!stopped || !mounted || state.queueScope != scope) return false;
+    return _confirmEmptyInbox(scope);
+  }
+
   /// Recalls (withdraws) [turn] — whether actively streaming, waiting on tool approval,
   /// interrupted, errored, or already completed — rewinding the conversation to right before
   /// [turn] and restoring its prompt text, `@` file/folder/session pills, quote card, and
@@ -3973,33 +4040,46 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     if (idx < 0) return false;
 
-    final prevSid = state.activeSessionId;
-    final queuedSnapshot = List<QueuedMessageItem>.of(state.queuedMessages);
+    final scope = state.queueScope;
+    final gen = _hostConnectGen;
+    final bootId = state.liveCapabilities?.bootId;
+    final wasWaiting = _hasResidentQueue;
+    bool current() => mounted && state.queueScope == scope && _hostConnectGen == gen &&
+        state.liveCapabilities?.bootId == bootId;
 
-    // 1. Rehydrate attachments BEFORE cancelling/deleting `prevSid` so historical attachment
-    //    downloads from `prevSid` always succeed!
-    final reconstructedAtts = await reconstructTurnAttachments(turn);
-    if (!mounted) return false;
-
-    // 2. If streaming is active (on this turn or a subsequent turn), stop generation cleanly first.
-    if (state.isStreaming || turn.isStreaming) {
-      cancelStreaming(announce: false, restoreQueueToDraft: false);
-      final pendingCancel = prevSid != null ? _inFlightCancelBySession[prevSid] : null;
-      if (pendingCancel != null) {
-        await pendingCancel.timeout(
-          const Duration(milliseconds: 800),
-          onTimeout: () {},
-        );
+    // The only irreversible operation here is rollback. First stop the
+    // current generation, then prove that replacing this session is safe.
+    if (state.isStreaming || state.isStopping || turn.isStreaming) {
+      final stopped = await _stopCurrentTurn(announce: false);
+      if (!current()) return false;
+      if (!stopped) {
+        showToast('主机未确认停止，本轮未撤回', tone: ToastTone.warn);
+        return false;
       }
-      if (!mounted) return false;
     }
+    if (wasWaiting || _hasResidentQueue) {
+      showToast('本轮未撤回，排队消息保留', tone: ToastTone.warn);
+      return false;
+    }
+    final reconstructedAtts = await reconstructTurnAttachments(turn);
+    if (!current() || !await _confirmEmptyInbox(scope)) return false;
+    bool safe() {
+      if (!current()) return false;
+      final latest = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
+      if (_hasResidentQueue || state.isStreaming || state.isStopping || latest.length != liveTurns.length ||
+          latest[idx].stableKey != turn.stableKey || latest.last.stableKey != liveTurns.last.stableKey) {
+        showToast('对话或排队状态已变化，本轮未撤回', tone: ToastTone.warn);
+        return false;
+      }
+      return true;
+    }
+    if (!safe()) return false;
+    final existingDraft = getComposerDraftForScope(scope.host, scope.session);
+    final existingAtts = state.pendingAttachments;
+    final rolledBack = await _inPlaceRollbackBeforeTurn(idx, canReplace: safe);
+    if (!rolledBack || !mounted || state.activeHostId != scope.host) return false;
 
-    // 3. Rewind session to before `idx`.
-    final rolledBack = await _inPlaceRollbackBeforeTurn(idx);
-    if (!rolledBack || !mounted) return false;
-
-    // 4. Reconstruct composer text, `@` references, quote reply card, and binary attachments
-    //    (merging any queued follow-ups + any pre-existing unsent draft without losing a byte!).
+    // Restore only the recalled prompt and the user's existing unsent draft.
     final split = splitLeadingMarkdownQuote(userMsg.text);
     var recalledBody = split.body.trim();
     final mergedRefs = <Map<String, dynamic>>[];
@@ -4025,36 +4105,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
 
-    final queuedBodies = <String>[];
-    final queuedAtts = <ComposerAttachment>[];
-    String? fallbackQuoteText = split.quote;
-    String? fallbackQuoteSource;
-    String? fallbackQuoteTurnId;
-    for (final q in queuedSnapshot) {
-      final qt = q.recallDraftText.trim();
-      if (qt.isNotEmpty) queuedBodies.add(qt);
-      queuedAtts.addAll(q.attachments);
-      for (final r in q.references) {
-        addRef(r);
-      }
-      if ((fallbackQuoteText == null || fallbackQuoteText.isEmpty) && q.hasQuote) {
-        fallbackQuoteText = q.quoteText;
-        fallbackQuoteSource = q.quoteSourceLabel;
-        fallbackQuoteTurnId = q.quoteTurnId;
-      }
-    }
-
-    final existingDraft = getComposerDraftForScope(state.activeHostId, state.activeSessionId).trim();
     final textParts = <String>[
       if (recalledBody.isNotEmpty) recalledBody,
-      ...queuedBodies,
       if (existingDraft.isNotEmpty && existingDraft != recalledBody) existingDraft,
     ];
     final finalDraftText = textParts.join('\n');
 
     final mergedAtts = <ComposerAttachment>[];
     final seenAttSignatures = <String>{};
-    for (final a in [...reconstructedAtts, ...queuedAtts, ...state.pendingAttachments]) {
+    for (final a in [...reconstructedAtts, ...existingAtts]) {
       final sig = '${a.name}::${a.sizeBytes}::${a.mimeType}';
       if (seenAttSignatures.add(sig)) {
         mergedAtts.add(a);
@@ -4068,10 +4127,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         seq: ++_composerInsertSeq,
         hydrateDraftText: finalDraftText,
         hydrateReferences: List<Map<String, dynamic>>.unmodifiable(mergedRefs),
-        quoteText: fallbackQuoteText,
-        quoteSourceLabel: fallbackQuoteSource,
-        quoteTurnId: fallbackQuoteTurnId,
-        clearQuote: fallbackQuoteText == null || fallbackQuoteText.isEmpty,
+        quoteText: split.quote,
+        clearQuote: split.quote == null || split.quote!.isEmpty,
         exitEditMode: true,
         requestFocus: true,
       ),
@@ -4342,7 +4399,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   double _appUpdateSmoothedBps = 0.0;
   final Map<String, Future<void>> _nsWriteTails = {};
   final Set<String> _locallyCancelledTurnIds = {};
-  final Map<String, Future<void>> _inFlightCancelBySession = {};
+  final Map<String, Future<bool>> _inFlightCancelBySession = {};
   int _cancelSuppressUntilMs = 0;
   int _cancelledOptimisticUntilMs = 0;
   String? _cancelledOptimisticSessionId;
@@ -17548,8 +17605,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // Server item IDs are local to a conversation, and can be recycled. Keep
   // attachments, raw drafts and reference labels tied to their original scope.
   final _queuedEnvelopeCache = <_QueuedEnvelopeKey, QueuedMessageItem>{};
-  final Map<String, ({String action, String? text})> _deferredInFlightQueueOps =
-      <String, ({String action, String? text})>{};
   Timer? _removedQueuedUndoTimer;
 
   _QueuedEnvelopeKey _queueEnvelopeKey(String sid, String id) => (
@@ -17664,9 +17719,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _authoritativeQueueSessions.add(sessionId);
     final enrichedServerQueue = <QueuedMessageItem>[
       for (final item in serverQueue)
-        if (_deferredInFlightQueueOps[item.rpcId]?.action != 'remove' &&
-            (sessionId != state.activeSessionId ||
-                !_turnReducer.observePromptInboxItem(messageId: item.id, requestId: item.rpcId)))
+        if (sessionId != state.activeSessionId ||
+            !_turnReducer.observePromptInboxItem(messageId: item.id, requestId: item.rpcId))
           _enrichServerQueuedItem(sessionId, item, current, completedTempId),
     ];
     final serverRpcIds = <String>{
@@ -17945,7 +17999,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         references: references != null && references.isNotEmpty ? references : null,
       );
       _inFlightEnqueueIds.remove(tempId);
-      final deferredOp = _deferredInFlightQueueOps.remove(tempId);
       if (!_isStillLive(client)) return true;
       if (isEphemeralQueue && (!state.isTemporaryChat || state.activeSessionId != sid)) {
         return false;
@@ -17963,32 +18016,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           rawServerId != null && rawServerId.isNotEmpty && rawServerId != tempId;
       if (hasRealServerId) {
         _rememberQueueEnvelope(sid, item.copyWith(id: rawServerId, serverAcked: true));
-      }
-
-      // Replay any user mutation (`remove`, `edit`, `promote`) tapped while `sendMessage` was in flight!
-      if (deferredOp != null && hasRealServerId) {
-        try {
-          final replayBody = <String, dynamic>{
-            'itemId': rawServerId,
-            'action': deferredOp.action,
-            if (deferredOp.action == 'edit' && deferredOp.text != null) 'text': deferredOp.text,
-          };
-          final replayResp = await client.updateQueue(sid, replayBody, ephemeral: isEphemeralQueue);
-          if (_isStillLive(client) && state.activeSessionId == sid) {
-            final replayQueue = _parseQueueWireList(replayResp['queue']);
-            if (replayQueue != null) {
-              state = state.copyWith(
-                queuedMessages: _reconcileAuthoritativeQueue(
-                  sid,
-                  replayQueue,
-                  current: state.queuedMessages,
-                  completedTempId: tempId,
-                ),
-              );
-            }
-          }
-        } catch (_) {}
-        return true;
       }
 
       if (state.activeSessionId == sid) {
@@ -18044,7 +18071,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return true;
     } catch (e) {
       _inFlightEnqueueIds.remove(tempId);
-      _deferredInFlightQueueOps.remove(tempId);
       if (!_isStillLive(client)) return false;
       if (state.activeSessionId == sid) {
         final existingIds = state.pendingAttachments.map((a) => a.id).toSet();
@@ -18798,6 +18824,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         showToast('当前没有正在生成的回复', tone: ToastTone.info);
       }
       return true;
+    }
+    if (state.isStopping || _inFlightCancelBySession.containsKey(state.activeSessionId)) {
+      showToast('正在确认停止，请稍后再发送', tone: ToastTone.info);
+      return false;
     }
     final temporary = state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId);
     final tempGeneration = temporary ? state.sessionRenderGen : null;
@@ -19879,12 +19909,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               state.turns.any((t) => t.stableKey == initialTurn.stableKey);
         }
         try {
-          // Wait briefly for any in-flight remote cancel on this session so a delayed cancel
-          // RPC can never land after this new prompt and kill it on the server.
+          // Do not race a stop in flight. The stop already has its own timeout.
           final pendingCancel = _inFlightCancelBySession[sessionId];
           if (pendingCancel != null) {
-            await pendingCancel.timeout(const Duration(milliseconds: 1800), onTimeout: () {});
-            if (!_isStillLive(sendClient, gen: sendGen) || _cancelledSendRunIds.contains(sendRunId)) {
+            final stopped = await pendingCancel;
+            if (!stopped || !_isStillLive(sendClient, gen: sendGen) || _cancelledSendRunIds.contains(sendRunId)) {
               return false;
             }
           }
@@ -20398,19 +20427,103 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(turns: nextTurns);
   }
 
-  void cancelStreaming({bool announce = true, bool restoreQueueToDraft = true}) {
-    // Capture reducer's latest buffered streaming turns BEFORE clearing coalesce timer!
-    final liveTurns = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
-    final queuedToClear = List<QueuedMessageItem>.of(state.queuedMessages);
-    for (final q in queuedToClear) {
-      if (_inFlightEnqueueIds.contains(q.id)) {
-        _deferredInFlightQueueOps[q.id] = (action: 'remove', text: null);
-      }
+  /// Stop only the active turn. DSH keeps pending user messages in its inbox.
+  /// Removing or recalling one is a separate, explicitly acknowledged action.
+  void cancelStreaming({bool announce = true}) {
+    unawaited(_stopCurrentTurn(announce: announce));
+  }
+
+  Future<bool> _stopCurrentTurn({required bool announce}) {
+    final scope = state.queueScope;
+    final sid = scope.session;
+    final temporary = scope.temporary || isEphemeralSessionId(sid);
+    if (sid == null || sid.isEmpty || sid.startsWith('pending-session-')) {
+      // A local, not-yet-created session has no remote turn to cancel.
+      _finishStoppedTurn(temporary: temporary);
+      if (announce) showToast('已取消本次发送', tone: ToastTone.info);
+      return Future.value(true);
     }
+    final pending = _inFlightCancelBySession[sid];
+    if (pending != null) return pending;
+    final client = _liveClient;
+    final boot = temporary ? null : _bootstrapClient;
+    final lease = temporary ? _ephemeralLeases[sid] : null;
+    final generation = _hostConnectGen;
+    final run = _streamRunId;
+    final bootId = state.liveCapabilities?.bootId;
+    final before = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
+    final target = before.lastOrNull;
+    final initialQueue = _pendingStreamQueue ?? state.queuedMessages;
+
+    bool current() => mounted && state.queueScope == scope && _hostConnectGen == generation &&
+        identical(_liveClient, client) && (client != null || identical(boot, _bootstrapClient)) &&
+        state.liveCapabilities?.bootId == bootId && run == _streamRunId &&
+        (!temporary || (isEphemeralSessionId(sid) && _ephemeralLeases[sid] == lease));
+
+    Future<bool> requestStop() async {
+      if (!current()) return false;
+      Map<String, dynamic>? reply;
+      try {
+        if (client != null && (!temporary || lease?.isNotEmpty == true)) {
+          reply = await client.cancelSession(
+            sid,
+            ephemeral: temporary,
+            ephemeralLease: lease,
+          ).timeout(const Duration(seconds: 3));
+        } else if (boot != null) {
+          final result = await boot.bootstrap.cancelVanillaSession(sid).timeout(const Duration(seconds: 3));
+          reply = {'result': result};
+        }
+      } catch (_) {
+        // A lost reply can mean the stop already succeeded. Replaying it
+        // could cancel the next turn. Never issue a compensating removal.
+      }
+      if (!current()) return false;
+      final result = reply?['result'];
+      if (result is! Map || result['accepted'] != true) {
+        if (announce) showToast('主机未确认停止，请核对原对话', tone: ToastTone.warn);
+        return false;
+      }
+      final after = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
+      final latest = after.lastOrNull;
+      if (target?.turnId != latest?.turnId && target?.stableKey != latest?.stableKey) {
+        // A later turn has already started. Never cancel its interaction UI.
+        return false;
+      }
+      // Retain the live queue, including optimistic enqueues. An older cancel
+      // reply may reveal a waiting row, but cannot certify any removals.
+      final queue = _pendingStreamQueue ?? state.queuedMessages;
+      if (queue.isEmpty && identical(queue, initialQueue) && reply?['queue'] is List) {
+        final waiting = _parseQueueWireList(reply?['queue']);
+        if (waiting != null && waiting.isNotEmpty) {
+          _pendingStreamQueue = _reconcileAuthoritativeQueue(sid, waiting, current: queue);
+        }
+      }
+      _finishStoppedTurn(temporary: temporary);
+      if (announce) showToast('已停止当前生成', tone: ToastTone.info);
+      return true;
+    }
+
+    final future = Future<bool>.microtask(requestStop);
+    _inFlightCancelBySession[sid] = future;
+    state = state.copyWith(isStopping: true);
+    unawaited(future.whenComplete(() {
+      if (!identical(_inFlightCancelBySession[sid], future)) return;
+      _inFlightCancelBySession.remove(sid);
+      if (mounted && state.queueScope == scope && state.isStopping) {
+        state = state.copyWith(isStopping: false);
+      }
+    }));
+    return future;
+  }
+
+  void _finishStoppedTurn({required bool temporary}) {
+    final liveTurns = _turnReducer.turns.isNotEmpty ? _turnReducer.turns : state.turns;
+    final liveQueue = _pendingStreamQueue ?? state.queuedMessages;
     _clearPendingStreamCoalesce();
     _disarmStreamWatchdog();
     _lastLiveTpsEmitAt = null;
-    final cancelRunId = ++_streamRunId;
+    _streamRunId++;
     final sid = state.activeSessionId;
     if (sid != null) {
       final inFlight = _activeSendRunIdBySession[sid];
@@ -20432,83 +20545,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (state.activeHost.isLocal) {
         unawaited(
           GrassBagNativeBridge.instance.notifyPhoneTurnDone(
-            sessionId: sid,
+            sessionId: temporary ? null : sid,
             reason: 'stopped',
           ),
-        );
-      }
-    }
-    final hasLiveRemoteCancel =
-        sid != null && !sid.startsWith('pending-session-') && (client != null || _bootstrapClient != null);
-    if (sid != null && !sid.startsWith('pending-session-')) {
-      if (client != null) {
-        final cancelFuture = () async {
-          var cancelledOk = false;
-          Map<String, dynamic>? cancelResp;
-          for (var attempt = 0; attempt < 2 && !cancelledOk; attempt++) {
-            if (!mounted || !_isStillLive(client) || cancelRunId != _streamRunId) {
-              break;
-            }
-            try {
-              cancelResp = await client
-                  .cancelSession(sid, clearQueue: queuedToClear.isNotEmpty)
-                  .timeout(const Duration(seconds: 3));
-              cancelledOk = true;
-            } catch (_) {
-              if (attempt == 0 && cancelRunId == _streamRunId) {
-                await Future<void>.delayed(const Duration(milliseconds: 220));
-              }
-            }
-          }
-          // Backward compatibility: older bridges do not drain queue inside `POST /cancel`;
-          // fall back to explicit `updateQueue(remove)` when `queue` wasn't returned.
-          if (queuedToClear.isNotEmpty &&
-              (cancelResp == null || !cancelResp.containsKey('queue')) &&
-              mounted &&
-              _isStillLive(client)) {
-            for (final q in queuedToClear) {
-              if (q.serverAcked || !q.id.startsWith('q-')) {
-                await client
-                    .updateQueue(sid, {'itemId': q.id, 'action': 'remove'})
-                    .catchError((_) => <String, dynamic>{});
-              }
-            }
-          }
-          if (mounted && _isStillLive(client) && cancelRunId == _streamRunId) {
-            if (state.isStopping) {
-              state = state.copyWith(isStopping: false);
-            }
-            if (!cancelledOk && announce) {
-              showToast('主机停止指令未响应，请检查网络连接', tone: ToastTone.warn);
-            }
-          }
-        }();
-        _inFlightCancelBySession[sid] = cancelFuture;
-        unawaited(
-          cancelFuture.whenComplete(() {
-            if (identical(_inFlightCancelBySession[sid], cancelFuture)) {
-              _inFlightCancelBySession.remove(sid);
-            }
-          }),
-        );
-      } else if (_bootstrapClient != null) {
-        final boot = _bootstrapClient!;
-        final cancelFuture = boot.bootstrap
-            .cancelVanillaSession(sid)
-            .timeout(const Duration(seconds: 3))
-            .then<void>((_) {}, onError: (_) {})
-            .whenComplete(() {
-          if (mounted && cancelRunId == _streamRunId && state.isStopping) {
-            state = state.copyWith(isStopping: false);
-          }
-        });
-        _inFlightCancelBySession[sid] = cancelFuture;
-        unawaited(
-          cancelFuture.whenComplete(() {
-            if (identical(_inFlightCancelBySession[sid], cancelFuture)) {
-              _inFlightCancelBySession.remove(sid);
-            }
-          }),
         );
       }
     }
@@ -20569,32 +20608,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     state = state.copyWith(
       sessions: updatedSessions,
       turns: updatedTurns,
-      queuedMessages: const [],
-      clearLastRemovedQueuedMessage: true,
+      queuedMessages: liveQueue,
       sessionTelemetry: state.sessionTelemetry.copyWith(clearLive: true),
       isStreaming: false,
       sendStage: SendStage.idle,
       uploadDoneCount: 0,
       uploadTotalCount: 0,
-      isStopping: hasLiveRemoteCancel,
+      isStopping: false,
       streamStalled: false,
       clearPendingApproval: true,
       clearActiveQuestion: true,
       clearActiveCordisRequest: true,
       clearOfflineUnsentNotice: true,
     );
-    var restoredQueueToDraft = false;
-    if (restoreQueueToDraft && queuedToClear.isNotEmpty) {
-      _restoreQueuedItemsIntoComposer(queuedToClear);
-      restoredQueueToDraft = true;
-    }
     _recomputeVisibleInteractions();
-    if (announce) {
-      showToast(
-        restoredQueueToDraft ? '已停止生成，排队内容已放回输入框' : '已停止生成',
-        tone: ToastTone.info,
-      );
-    }
   }
 
   static bool _isInteractionAlreadySettledError(Object error) {
@@ -28357,7 +28384,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       for (final sid in unique) {
         if (sid == activeSid || sid.startsWith('pending-session-')) continue;
         unawaited(
-          client.cancelSession(sid).timeout(const Duration(seconds: 3)).catchError((_) => <String, dynamic>{}),
+          client.cancelSession(
+            sid,
+            ephemeral: isEphemeralSessionId(sid),
+            ephemeralLease: _ephemeralLeases[sid],
+          ).timeout(const Duration(seconds: 3)).catchError((_) => <String, dynamic>{}),
         );
       }
     }

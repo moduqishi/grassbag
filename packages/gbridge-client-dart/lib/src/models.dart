@@ -983,7 +983,7 @@ class TurnsPage {
       acceptedRequestIds: receipts is List
           ? receipts.take(30).whereType<String>().where((s) => s.length <= 128).toSet()
           : const {},
-      queue: rawQueue is List
+      queue: rawQueue is List && rawQueue.every((row) => row is Map)
           ? rawQueue
               .whereType<Map>()
               .map((e) => Map<String, dynamic>.from(e))

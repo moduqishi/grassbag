@@ -43,8 +43,7 @@ class _Sink extends GrassBagController {
   }
 
   @override
-  void cancelStreaming(
-      {bool announce = true, bool restoreQueueToDraft = true}) {
+  void cancelStreaming({bool announce = true}) {
     stops++;
     state = state.copyWith(isStreaming: false);
   }

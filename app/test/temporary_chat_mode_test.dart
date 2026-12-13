@@ -69,6 +69,12 @@ class _MockEphemeralHost {
   final queue=<Map<String,dynamic>>[];
   final queueChanges = <(String,String,bool)>[];
   Completer<void>? holdQueue;
+  Completer<void>? holdCancel;
+  Completer<void>? holdQueueSend;
+  bool exposeQueue = false;
+  Map<String, dynamic>? cancelReply;
+  int cancelStatus = 200;
+  final cancelCalls = <({String sid, bool temporary, Map<String, dynamic> body})>[];
   bool denyRemoval = false;
   bool refuseAck = false;
   Completer<void>? holdFirstCreate;
@@ -333,6 +339,7 @@ class _MockEphemeralHost {
         attemptIds.add(payload['clientRequestId']?.toString() ?? '');
         modes.add(payload['mode']?.toString() ?? 'auto');
         if (returnQueue && const ['queue','steer'].contains(payload['mode'])) {
+          await holdQueueSend?.future;
           queue.add({'id':'item-${queue.length+1}','mode':payload['mode'],
             'text':payload['text'],'rpcId':payload['clientRequestId']});
           await resJson({'v':1,'result':{'accepted':true},'queue':queue});
@@ -364,6 +371,18 @@ class _MockEphemeralHost {
           'v': 1,
           'result': {'accepted': acceptMessage},
         });
+        return;
+      }
+
+      if (req.method == 'POST' && path.endsWith('/cancel')) {
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        cancelCalls.add((
+          sid: req.uri.pathSegments[3],
+          temporary: req.uri.queryParameters['ephemeral'] == 'true',
+          body: body,
+        ));
+        await holdCancel?.future;
+        await resJson(cancelReply ?? {'v': 1, 'result': {'accepted': true}}, status: cancelStatus);
         return;
       }
 
@@ -465,6 +484,7 @@ class _MockEphemeralHost {
         final probe = req.uri.queryParameters['checkRequestIds'];
         if (probe != null) receiptProbes.add(probe);
         await resJson({
+          if (exposeQueue) 'queue': queue,
           if (probe != null) 'acceptedRequestIds': acceptedRequestIds,
           'v': 1,
           'sessionId': sid,
@@ -488,7 +508,7 @@ class _MockEphemeralHost {
   }
 
   Future<void> stop() async {
-    for (final gate in [holdQueue, holdFirstCreate, holdMessageResponse]) {
+    for (final gate in [holdCancel, holdQueueSend, holdQueue, holdFirstCreate, holdMessageResponse]) {
       if (gate != null && !gate.isCompleted) gate.complete();
     }
     await server.close(force: true);
@@ -1281,6 +1301,204 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 15));
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  const stopFirst = QueuedMessageItem(
+      id: 'first', rpcId: 'rpc-a', mode: 'queue', text: 'task A', serverAcked: true, rawSerializedText: '  task A\n');
+  const stopSecond = QueuedMessageItem(
+      id: 'second', rpcId: 'rpc-b', mode: 'queue', text: 'task B', serverAcked: true, rawSerializedText: '  task B\n');
+  for (final temporary in [false, true]) {
+    for (final gesture in ['tap', 'only stop', 'recall']) {
+      testWidgets('queue stop preserves waiting messages on $gesture (temporary: $temporary)',
+          (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(412, 915);
+        addTearDown(tester.view.reset);
+        final host = _MockEphemeralHost()
+          ..retainOnReload = true
+          ..ordinaryHistory = '原对话'
+          ..holdCancel = Completer<void>()
+          ..cancelReply = {
+            'v': 1, 'result': {'accepted': true},
+            'queue': const [], // A late snapshot must not replace the current queue.
+          };
+        final container = ProviderContainer();
+        final ctrl = (await tester.runAsync(() async {
+          final c = temporary
+              ? await connectTemporary(host, provided: container)
+              : await connectOrdinary(host, provided: container);
+          if (temporary) expect(await c.sendPrompt('开始'), isTrue);
+          return c;
+        }))!;
+        final before = host.attemptIds.length;
+        ctrl.state = ctrl.state.copyWith(isStreaming: true, queuedMessages: const [stopFirst, stopSecond]);
+        await tester.pumpWidget(UncontrolledProviderScope(
+            container: container, child: const GrassBagApp(skipLaunchGate: true)));
+        Future<void> tick([int count = 5]) async {
+          for (int i = 0; i < count; i++) {
+            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+            await tester.pump(const Duration(milliseconds: 30));
+          }
+        }
+        await tick(8);
+        final editor = find.byType(EditableText).first;
+        String draft() => tester.widget<EditableText>(editor).controller.text;
+        final button = find.byKey(const ValueKey('composer-action-btn'));
+        if (gesture == 'tap') {
+          await tester.tap(button);
+        } else {
+          await tester.longPress(button);
+          await tick(10);
+          await tester.tap(find.text(gesture == 'recall' ? '停止并撤回本轮消息' : '仅停止当前生成'));
+        }
+        await tick();
+        expect(host.cancelCalls, hasLength(1));
+        expect(draft(), isEmpty);
+        expect(ctrl.state.queuedMessages, const [stopFirst, stopSecond]);
+        expect(ctrl.state.toast?.text, isNot(contains('已停止生成')));
+        expect(ctrl.state.isStopping, isTrue);
+        await tester.enterText(editor, '  live();\n');
+        await tester.pump();
+        host.holdCancel!.complete();
+        for (int i = 0; i < 40 && ctrl.state.isStopping; i++) {
+          await tick(1);
+        }
+        await tick();
+        expect(ctrl.state.isStopping, isFalse);
+        expect(ctrl.state.isStreaming, isFalse);
+        expect(draft(), '  live();\n');
+        expect(ctrl.state.queuedMessages, const [stopFirst, stopSecond]);
+        if (gesture == 'recall') expect(ctrl.state.toast?.text, contains('本轮未撤回，排队消息保留'));
+        expect(host.deletedEphemeralIds, isEmpty);
+        expect(host.deletedNormalIds, isEmpty);
+        final sent = host.cancelCalls.single;
+        expect(sent.sid, ctrl.state.activeSessionId);
+        expect(sent.temporary, temporary);
+        expect(sent.body, {
+          if (temporary) 'ephemeralLease': 'test-grant-on-reload',
+        });
+        expect(host.queueChanges, isEmpty);
+        expect(host.attemptIds, hasLength(before));
+        if (temporary) {
+          ctrl.exitTemporaryChat(silent: true);
+          await tick();
+          final prefs = await SharedPreferences.getInstance();
+          for (final sample in ['live();', 'task A', 'task B']) {
+            expect(prefs.getKeys().map(prefs.get).join(), isNot(contains(sample)));
+          }
+        }
+        // The real host binding waits 400 ms before its secondary catalog
+        // requests. Do not dispose the HTTP client while they open sockets.
+        await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured && !ctrl.state.hydratingDomains));
+        expect(ctrl.state.speechConfigured, isTrue);
+        expect(ctrl.state.hydratingDomains, isFalse);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 15));
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }
+  }
+
+  for (final scenario in ['legacy', 'missing', 'denied', 'network', 'unsupported']) {
+    test('queue stop requires an acknowledgement and never retries: $scenario', () async {
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '原对话'
+        ..cancelStatus = switch (scenario) {'network' => 503, 'unsupported' => 404, _ => 200}
+        ..cancelReply = {
+          'v': 1,
+          if (scenario != 'missing') 'result': {'accepted': scenario != 'denied'},
+        };
+      final ctrl = await connectOrdinary(host);
+      ctrl.state = ctrl.state.copyWith(isStreaming: true, queuedMessages: const [stopFirst]);
+      ctrl.setComposerDraftForActiveHost('already typing');
+      ctrl.cancelStreaming();
+      await waitUntil(() => host.cancelCalls.isNotEmpty && !ctrl.state.isStopping);
+      expect(host.cancelCalls.single.body, isEmpty);
+      expect(host.queueChanges, isEmpty);
+      expect(host.attemptIds, isEmpty);
+      expect(ctrl.getComposerDraftForActiveHost(), 'already typing');
+      expect(ctrl.state.pendingComposerInsert, isNull);
+      expect(ctrl.state.queuedMessages, const [stopFirst]);
+      expect(ctrl.state.isStreaming, scenario != 'legacy');
+      expect(ctrl.state.toast?.text,
+          scenario == 'legacy' ? '已停止当前生成' : contains('未确认停止'));
+    });
+  }
+
+  test('queue stop does not guess an unresolved enqueue or delete it behind the user', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '原对话'
+      ..returnQueue = true
+      ..holdQueueSend = Completer<void>();
+    final ctrl = await connectOrdinary(host);
+    ctrl.state = ctrl.state.copyWith(isStreaming: true);
+    final queued = ctrl.sendPrompt('仍在途中', mode: 'queue');
+    await waitUntil(() => host.attemptIds.isNotEmpty);
+    expect(ctrl.state.queuedMessages.single.syncPending, isTrue);
+    ctrl.cancelStreaming();
+    ctrl.cancelStreaming();
+    await waitUntil(() => host.cancelCalls.isNotEmpty && !ctrl.state.isStopping);
+    expect(host.cancelCalls.single.body, isEmpty);
+    expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+    host.holdQueueSend!.complete();
+    expect(await queued, isTrue);
+    expect(ctrl.state.queuedMessages.single.id, 'item-1');
+    expect(ctrl.state.queuedMessages.single.serverAcked, isTrue);
+    expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+    expect(host.queueChanges, isEmpty);
+    expect(host.attemptIds, hasLength(1));
+  });
+
+  for (final scenario in ['unavailable', 'delayed', 'switch', 'denied', 'newer', 'safe']) {
+    test('queue stop before recall requires a fresh empty inbox: $scenario', () async {
+      final host = _MockEphemeralHost()..ordinaryHistory = '原对话';
+      final ctrl = await connectOrdinary(host);
+      final sid = ctrl.state.activeSessionId!;
+      final turn = ctrl.state.turns.single;
+      ctrl.state = ctrl.state.copyWith(isStreaming: true);
+      host.holdCancel = Completer<void>();
+      host.cancelReply = {
+        'v': 1,
+        'result': {'accepted': scenario != 'denied'},
+        if (scenario != 'unavailable') 'queue': [],
+      };
+      if (scenario != 'unavailable') host.exposeQueue = true;
+      if (scenario == 'newer') {
+        host.historyOverride = [
+          {'turnId': 't-2', 'status': 'streaming', 'userMessage': {'id': 'u-2', 'text': '下一条已经开始'}},
+        ];
+      }
+      if (scenario == 'delayed') {
+        host.queue.add({'id': 'first', 'rpcId': 'rpc-a', 'mode': 'queue', 'text': 'task A'});
+      }
+      final outcome = ctrl.recallTurn(turn);
+      await waitUntil(() => host.cancelCalls.isNotEmpty);
+      if (scenario == 'switch') {
+        ctrl.startNewChat();
+        ctrl.setComposerDraftForActiveHost('another draft');
+      }
+      host.holdCancel!.complete();
+      expect(await outcome, scenario == 'safe');
+      expect(host.cancelCalls.single.body, isEmpty);
+      expect(host.queueChanges, isEmpty);
+      expect(host.attemptIds, isEmpty);
+      if (scenario == 'safe') {
+        expect(ctrl.getComposerDraftForActiveHost(), '原对话');
+        expect(ctrl.state.activeSessionId, isNull);
+        return;
+      }
+      expect(host.deletedNormalIds, isEmpty);
+      expect(host.deletedEphemeralIds, isEmpty);
+      if (scenario == 'switch') {
+        expect(ctrl.getComposerDraftForActiveHost(), 'another draft');
+        expect(ctrl.getComposerDraftForScope(ctrl.state.activeHostId, sid), isEmpty);
+      } else {
+        expect(ctrl.state.activeSessionId, sid);
+        expect(ctrl.state.turns.single.turnId, turn.turnId);
+        expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+        expect(ctrl.state.toast?.text, contains('未撤回'));
+        if (scenario == 'delayed') expect(ctrl.state.queuedMessages.single.id, 'first');
+      }
+    });
   }
 
   test('queue recall ignores a replacement RPC while the original removal is in flight', () async {

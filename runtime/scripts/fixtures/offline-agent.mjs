@@ -1,6 +1,6 @@
 // Scripted model for the throwaway dsh web profile. No credentials, HTTP calls
 // or generated code. Report only tool presence and typed outcome flags.
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 
 export const name = 'grassbag-offline-agent';
@@ -12,10 +12,27 @@ export function apply(ctx) {
     async listModels(provider) {
       return [{ provider, id: 'synthetic', name: 'synthetic', contextWindow: 100000 }];
     }
-    async *stream({ messages, tools }) {
+    async *stream({ messages, tools, signal }) {
       const last = messages.at(-1);
       const call = last.role === 'user';
       const text = JSON.stringify(last.content);
+      if (call && existsSync(process.env.GRASSBAG_TRACE + '.resume')) {
+        appendFileSync(process.env.GRASSBAG_TRACE, JSON.stringify({ resumed: true }) + '\n');
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      if (call && existsSync(process.env.GRASSBAG_TRACE + '.hold')) {
+        // Keep a real DSH turn in progress without requesting a tool or model.
+        appendFileSync(process.env.GRASSBAG_TRACE, JSON.stringify({ waitingForStop: true }) + '\n');
+        await new Promise(resolve => {
+          const timer = setTimeout(resolve, 10000);
+          const end = () => { clearTimeout(timer); resolve(); };
+          if (signal?.aborted) end();
+          else signal?.addEventListener('abort', end, {once: true});
+        });
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
       const advertised = tools.some(t => t.name === 'miniapp_list');
       if (!call) {
         appendFileSync(process.env.GRASSBAG_TRACE, JSON.stringify({

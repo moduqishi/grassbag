@@ -171,7 +171,8 @@ if [[ -f "$ROOT_DIR/packages/gbridge-protocol/schema/gbridge-v1.schema.json" ]];
 fi
 cat > "$BRIDGE_STAGE/cordis.patch.yml" <<'EOF'
 - insert:
-  - name: /opt/dsh-slots/current/dsh-gbridge/lib/index.js
+  - id: grassbag-android-gbridge
+    name: /opt/dsh-slots/current/dsh-gbridge/lib/index.js
 EOF
 GBRIDGE_TAR="$OUT_DIR/gbridge.gbag"
 tar ${TAR_CREATE_FLAGS[@]+"${TAR_CREATE_FLAGS[@]}"} -C "$BRIDGE_STAGE" -czf "$GBRIDGE_TAR" .

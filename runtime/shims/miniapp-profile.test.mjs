@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:net';
+import { request } from 'node:http';
+import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as wait } from 'node:timers/promises';
+import test from 'node:test';
+
+const root = fileURLToPath(new URL('../..', import.meta.url));
+const read = path => readFileSync(join(root, path), 'utf8');
+const kotlin = 'app/android/app/src/main/kotlin/dev/grassbag/grassbag/';
+const controller = read(kotlin + 'RuntimeController.kt');
+const bundle = read('runtime/scripts/build-runtime-bundle.sh').split('"$BRIDGE_STAGE/cordis.patch.yml" <<\'EOF\'\n')[1].split('\nEOF')[0];
+const row = 'grassbag-android-gbridge';
+const project = process.env.GRASSBAG_DSH_TEST_ROOT;
+const udsRequired = process.env.GRASSBAG_DSH_TEST_UDS === '1';
+
+test('Android first extraction and both runtime modes assign one stable bridge identity', () => {
+  const patch = read(kotlin + 'AndroidBridgePatch.kt');
+  assert.equal(bundle, '- insert:\n  - id: ' + row + '\n    name: /opt/dsh-slots/current/dsh-gbridge/lib/index.js');
+  assert.ok(patch.includes('const val ID = "' + row + '"'));
+  assert.ok(patch.includes('- insert:\\n  - id: $ID\\n    name: /opt/dsh-slots/$slot/dsh-gbridge/lib/index.js'));
+  assert.match(controller, /AndroidBridgePatch\.prefix\(currentCordisPatchHeader\(includeWebUiBundles\), resolvedSlot\)/);
+  assert.match(controller, /AndroidBridgePatch\.matches\(reader, wantHeader, resolvedSlot\)/);
+});
+
+async function until(check, reason) {
+  for (let i = 0; i < 240; i++) {
+    const value = check();
+    if (value) return value;
+    await wait(50);
+  }
+  assert.fail(reason);
+}
+
+async function freePort() {
+  const s = createServer();
+  await new Promise((ok, fail) => s.once('error', fail).listen(0, '127.0.0.1', ok));
+  const port = s.address().port;
+  await new Promise(ok => s.close(ok));
+  return port;
+}
+
+// A bare ToolExecutionPipeline test cannot catch registry replacement between
+// the AgentLoop's model request and dispatch. Exercise real session creation,
+// profile reconfiguration, a connected app, and a scoped second turn.
+for (const mode of ['slim', 'full', 'desktop']) {
+  test('first and subsequent miniapp_list keep the same profile and socket: ' + mode, {
+    skip: !project && 'Set GRASSBAG_DSH_TEST_ROOT to a throwaway project with DSH 0.2.2-rc.5',
+    timeout: 60000,
+  }, async t => {
+    const req = createRequire(resolve(project, 'package.json'));
+    const WebSocket = req('ws');
+    const work = mkdtempSync('/tmp/gb-preset-');
+    const local = mode !== 'desktop';
+    const uds = local && udsRequired;
+    const home = join(work, 'home');
+    const file = join(work, 'trace');
+    const sock = join(work, 'b.sock');
+    const secret = join(work, 'one-use.json');
+    const key = randomUUID();
+    mkdirSync(home);
+    let ws, child;
+    t.after(async () => {
+      ws?.terminate();
+      if (child && child.exitCode == null && child.signalCode == null) {
+        child.kill('SIGTERM');
+        for (let i = 0; i < 40 && child.exitCode == null && !child.signalCode; i++) await wait(50);
+        if (child.exitCode == null && !child.signalCode) child.kill('SIGKILL');
+      }
+      rmSync(work, { force: true, recursive: true });
+    });
+    const entry = join(root, 'packages/dsh-gbridge/lib/index.js');
+    const overlay = local
+      ? bundle.replace('/opt/dsh-slots/current/dsh-gbridge/lib/index.js', JSON.stringify(entry))
+      : read('packages/dsh-gbridge/cordis.patch.yml').trimEnd().replace('name: dsh-gbridge', 'name: ' + JSON.stringify(entry));
+    const pad = local ? '  ' : '    ';
+    const adapter = join(work, 'adapter.mjs');
+    writeFileSync(adapter, read('runtime/scripts/fixtures/offline-agent.mjs').replace(
+      "'@deepseek-ai/dsh-llm'", JSON.stringify(req.resolve('@deepseek-ai/dsh-llm'))));
+    const disable = ['ALWAYS_DISABLED_ANDROID_PLUGINS', ...(mode === 'slim' ? ['SLIM_NATIVE_DISABLED_BROWSER_PLUGINS'] : [])]
+      .flatMap(field => [...controller.split('val ' + field + ' = listOf(')[1].split(')')[0].matchAll(/"([a-z0-9-]+)"/g)].map(m => m[1]));
+    const patch = join(work, 'fixture.yml');
+    writeFileSync(patch, [
+      overlay, pad + '- id: offline-model', pad + '  name: ' + JSON.stringify(adapter),
+      '- id: agent-default-model', '  config:', '    provider: offline-only', '    model: synthetic',
+      ...[...new Set([...disable, 'session-title-llm'])].map(id => '- id: ' + id + '\n  disabled: true'), '',
+    ].join('\n'));
+    const guard = join(work, 'offline.mjs');
+    writeFileSync(guard, 'globalThis.fetch = async () => { throw new Error("offline fixture"); };');
+    if (uds) writeFileSync(secret, JSON.stringify({ token: key }), { mode: 0o600 });
+    const port = await freePort();
+    let output = '';
+    child = spawn(process.execPath, [
+      '--import=' + guard, ...(local ? ['--import=' + join(root, 'runtime/shims/android-shim.mjs')] : []),
+      join(resolve(project), 'node_modules/@deepseek-ai/dsh/lib/bin.js'),
+      'web', '--patch', patch, '--', '--no-open', '--host', '127.0.0.1', '--port', String(port),
+    ], { cwd: work, stdio: ['ignore', 'pipe', 'pipe'], env: {
+      PATH: process.env.PATH, TMPDIR: work, HOME: work, DSH_HOME: home, GRASSBAG_TRACE: file,
+      GBRIDGE_LAN_ENABLED: '0', GBRIDGE_MDNS: '0',
+      ...(local ? { GBRIDGE_LOCAL_ANDROID: '1', GBRIDGE_DSH_BOOT: '1' } : {}),
+      ...(uds ? { GBRIDGE_UNIX_SOCKET: sock, GBRIDGE_SECRETS_FILE: secret } : {}),
+    } });
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', c => { output += c; });
+    const url = await until(() => output.match(/http:\/\/127\.0\.0\.1:\d+\/\?token=\S+/)?.[0], 'isolated profile did not start');
+    assert.equal(new URL(url).port, String(port));
+    let headers;
+    if (uds) {
+      await until(() => existsSync(sock), 'UDS required but unavailable');
+      headers = { authorization: 'Bearer ' + key };
+    } else {
+      const login = await fetch(url, { redirect: 'manual' });
+      const cookie = login.headers.getSetCookie().map(v => v.split(';')[0]).find(v => v.startsWith('dsh-auth-'));
+      assert.ok(cookie);
+      headers = { cookie };
+    }
+    async function call(path, data) {
+      const body = data && JSON.stringify(data);
+      return new Promise((ok, fail) => {
+        const r = request({
+          ...(uds ? { socketPath: sock } : { host: '127.0.0.1', port }),
+          method: body ? 'POST' : 'GET', path: '/gbridge/v1/' + path,
+          headers: { ...headers, ...(body && { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }) },
+        }, res => {
+          let result = '';
+          res.setEncoding('utf8');
+          res.on('data', chunk => { result += chunk; });
+          res.on('end', () => {
+            if (res.statusCode >= 400) return fail(new Error(path.split('/')[0] + ' returned ' + res.statusCode));
+            try { ok(JSON.parse(result)); } catch (e) { fail(e); }
+          });
+        });
+        r.once('error', fail);
+        r.setTimeout(10000, () => r.destroy(new Error('fixture RPC timeout')));
+        r.end(body);
+      });
+    }
+    const trace = () => existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+    const routes = [];
+    let failure, welcome;
+    ws = new WebSocket((uds ? 'ws+unix://' + sock + ':' : 'ws://127.0.0.1:' + port) + '/gbridge/v1/stream', { headers });
+    ws.on('error', e => { failure = e; });
+    ws.on('open', () => ws.send(JSON.stringify({ op: 'hello', clientId: 'grassbag-test', v: 1, channels: ['host', 'miniapp:v2'] })));
+    ws.on('message', async raw => {
+      const frame = JSON.parse(String(raw));
+      if (frame.op === 'welcome') welcome = true;
+      if (frame.type !== 'miniapp.rpc') return;
+      try {
+        const { callId, op, sessionId } = frame.data;
+        assert.equal(op, 'list');
+        routes.push(sessionId);
+        const reply = await call('miniapps/rpc-result', { callId, result: { ok: true, apps: [{ name: 'fixture-result' }], skills: [] } });
+        assert.equal(reply.resolved, true);
+      } catch (e) { failure = e; }
+    });
+    await until(() => welcome || failure, 'client did not connect');
+    if (failure) throw failure;
+    const boot = (await call('capabilities')).bootId;
+    assert.ok(boot);
+    const catalog = await call('miniapps/catalog', { apps: [], skills: [] });
+    assert.ok(catalog.capabilities.ready && catalog.capabilities.tools.includes('miniapp_list'));
+    let sid;
+    for (const [index, text] of ['给我做个小程序', '继续修改', '给我做个小程序'].entries()) {
+      if (index !== 1) {
+        const session = await call('sessions', { permission: 'default', presetId: 'standard', provider: 'offline-only', model: 'synthetic' });
+        sid = session.sessionId ?? session.session?.sessionId ?? session.session?.id ?? session.id;
+        assert.ok(sid);
+      }
+      await call('sessions/' + sid + '/messages', { text, mode: 'auto', clientRequestId: randomUUID() });
+      const result = await until(() => trace()[index] ?? failure, 'no model tool result');
+      if (failure) throw failure;
+      assert.deepEqual(result, { advertised: true, unknown: false, live: true });
+      assert.equal((await call('capabilities')).bootId, boot);
+      assert.equal(routes[index], sid);
+      assert.equal(ws.readyState, WebSocket.OPEN);
+    }
+    assert.equal(routes.length, 3);
+    assert.notEqual(routes[0], routes[2]);
+  });
+}

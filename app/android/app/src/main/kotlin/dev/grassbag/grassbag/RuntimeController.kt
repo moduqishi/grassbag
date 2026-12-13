@@ -996,7 +996,7 @@ class RuntimeController private constructor(
     }
 
     private fun currentCordisPatchHeader(includeWebUiBundles: Boolean = localWebUiEnabled): String =
-        if (includeWebUiBundles) CORDIS_PATCH_HEADER_FULL else CORDIS_PATCH_HEADER_SLIM
+        AndroidBridgePatch.header(includeWebUiBundles)
 
     private fun cordisPatchFileName(includeWebUiBundles: Boolean = localWebUiEnabled): String =
         if (includeWebUiBundles) "cordis.patch.full.yml" else "cordis.patch.slim.yml"
@@ -1015,9 +1015,7 @@ class RuntimeController private constructor(
         // Opening Official WebUI on local Android automatically switches to full mode on demand.
         val resolvedSlot = if (slotName == "slot-a" || slotName == "slot-b") slotName else "current"
         val sb = StringBuilder(2304)
-        sb.append(currentCordisPatchHeader(includeWebUiBundles)).append('\n')
-        sb.append("- insert:\n")
-        sb.append("  - name: /opt/dsh-slots/").append(resolvedSlot).append("/dsh-gbridge/lib/index.js\n")
+        sb.append(AndroidBridgePatch.prefix(currentCordisPatchHeader(includeWebUiBundles), resolvedSlot))
         // Android tawcroot/PRoot provides container-level isolation without kernel user_ns/bwrap or
         // Landlock; map permission presets to `sandbox: danger-full-access` while preserving `approval: ask`
         // on `workspace-write`/`read-only` so bash/fs tools never fail with `SANDBOX_UNAVAILABLE`.
@@ -1057,16 +1055,9 @@ class RuntimeController private constructor(
         activeSlot: String
     ): Boolean {
         val resolvedSlot = if (activeSlot == "slot-b") "slot-b" else "slot-a"
-        val wantEntry = "/opt/dsh-slots/$resolvedSlot/dsh-gbridge/lib/index.js"
         return runCatching {
-            if (!patchFile.isFile) return@runCatching false
-            patchFile.bufferedReader().use { r ->
-                val l1 = r.readLine()?.trim() ?: return@use false
-                if (l1 != wantHeader) return@use false
-                // Line 2 is `- insert:`, line 3 is `  - name: /opt/dsh-slots/<slot>/dsh-gbridge/lib/index.js`
-                val l2 = r.readLine() ?: ""
-                val l3 = r.readLine() ?: ""
-                l2.contains(wantEntry) || l3.contains(wantEntry)
+            patchFile.isFile && patchFile.bufferedReader().use { reader ->
+                AndroidBridgePatch.matches(reader, wantHeader, resolvedSlot)
             }
         }.getOrDefault(false)
     }
@@ -6227,9 +6218,6 @@ class RuntimeController private constructor(
         private const val TAG = "GrassBagRuntime"
         const val LOCAL_DSH_PORT = 13080
         private const val PACKED_LOCAL_TOKENS_KEY = "local_runtime_tokens_v1"
-        private const val CORDIS_PATCH_VERSION_PREFIX = "# grassbag-patch-v6-"
-        private const val CORDIS_PATCH_HEADER_SLIM = "# grassbag-patch-v6-slim"
-        private const val CORDIS_PATCH_HEADER_FULL = "# grassbag-patch-v6-full"
 
         private val ALWAYS_DISABLED_ANDROID_PLUGINS = listOf(
             "otel",

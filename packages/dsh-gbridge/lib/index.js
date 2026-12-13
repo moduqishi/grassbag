@@ -25,6 +25,7 @@ import { StreamHub } from './stream-hub.js';
 import { SduiRegistry } from './sdui.js';
 import { mountPhoneTools } from './phone-tools.js';
 import { mountMiniAppTools } from './miniapp-tools.js';
+import { mountTodoGuidance } from './todo-guidance.js';
 import { buildQrPathData, encodeQrMatrix } from './qr-svg.js';
 import { detectDshVersion, registerMetaDomain, resolveLocalWebServerInfo } from './domains/meta.js';
 import {
@@ -1172,6 +1173,7 @@ export function createGbridgeCore(ctx, options = {}) {
       normalizer.recordContractViolation(null, violation);
     },
   });
+  const disposeTodoGuidance = mountTodoGuidance(ctx, logger);
   const miniAppToolsState = mountMiniAppTools(ctx, {
     hub,
     logger,
@@ -1437,6 +1439,7 @@ export function createGbridgeCore(ctx, options = {}) {
     ephemeralSessions.dispose({ preserveActive: Boolean(preserveActiveEphemeral) });
     hub.dispose();
     phoneState.dispose();
+    disposeTodoGuidance();
     miniAppToolsState.dispose();
     gateway.dispose?.();
     // Do NOT unlink `capturedPidFile` synchronously on Cordis plugin reload while the DSH Node

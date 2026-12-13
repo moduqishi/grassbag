@@ -1586,7 +1586,13 @@ class GrassBagAppState {
     return count;
   }
 
-  int get unsentOutboxCountForActiveHost => outboxCountForHost(activeHostId);
+  int get unsentOutboxCountForActiveHost => isTemporaryChat ? 0 : outboxCountForHost(activeHostId);
+
+  /// A missing (possibly paginated) conversation is not a new conversation.
+  /// Never redirect a named destination into the current or new-chat draft.
+  bool knowsOutboxDestination(PendingOutboxItem item) => item.sessionId.isEmpty ||
+      (!item.sessionId.startsWith('pending-session-') &&
+          sessions.any((s) => s.id == item.sessionId));
 
   /// Computes `< currentIndex / totalCount >` sibling branch variants for [turnIndex] (`0`-based)
   /// across the active session's branch tree so edited/regenerated/forked turns can switch inline!
@@ -1688,7 +1694,7 @@ class GrassBagAppState {
     return family;
   }
 
-  List<PendingOutboxItem> get unsentOutboxForActiveHost => pendingOutbox.isEmpty
+  List<PendingOutboxItem> get unsentOutboxForActiveHost => isTemporaryChat || pendingOutbox.isEmpty
       ? const []
       : pendingOutbox
           .where((o) => o.hostId == activeHostId && o.needsReview)
@@ -5050,48 +5056,51 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  void restoreOutboxEntryToDraft(PendingOutboxItem item) {
-    unawaited(() async {
-      final targetHostId = item.hostId;
-      if (state.isTemporaryChat || item.status == 'sending' ||
-          !state.pendingOutbox.contains(item) || targetHostId.isEmpty ||
-          !state.hosts.any((h) => h.id == targetHostId)) {
-        showToast('请在原主机的普通对话中恢复待确认消息', tone: ToastTone.warn);
-        return;
+  /// The pending inbox only presents the active host. A delayed tap from a
+  /// previous screen must never switch the user back to a different host.
+  bool restoreOutboxEntryToDraft(PendingOutboxItem item) {
+    if (!mounted) return false;
+    final hostId = item.hostId;
+    final sessionId = item.sessionId.isEmpty ? null : item.sessionId;
+    if (state.isTemporaryChat || !item.needsReview || !state.pendingOutbox.contains(item) ||
+        hostId.isEmpty || hostId != state.activeHostId || !state.hosts.any((h) => h.id == hostId)) {
+      showToast('请在原主机的普通对话中恢复待确认消息', tone: ToastTone.warn);
+      return false;
+    }
+    if (sessionId != null && (!state.isDshConnected || isEphemeralSessionId(sessionId) ||
+        !state.knowsOutboxDestination(item))) {
+      showToast('暂时找不到原对话，消息已保留，请刷新会话列表后重试', tone: ToastTone.warn);
+      return false;
+    }
+    final generation = _hostConnectGen;
+    if (state.activeSessionId != sessionId) {
+      if (sessionId == null) {
+        startNewChat();
+      } else {
+        selectSession(sessionId);
       }
-      final targetSid = item.sessionId.isEmpty ? null : item.sessionId;
-      if (targetHostId != state.activeHostId) {
-        await switchHost(targetHostId, awaitConnect: true);
-        if (!mounted || state.activeHostId != targetHostId || state.isTemporaryChat ||
-            !state.pendingOutbox.contains(item)) {
-          return;
-        }
-      }
-      if (targetSid == null) {
-        if (state.activeSessionId != null) {
-          startNewChat();
-        }
-      } else if (targetSid != state.activeSessionId) {
-        if (state.sessions.any((s) => s.id == targetSid)) {
-          selectSession(targetSid);
-        } else if (state.activeSessionId != null) {
-          startNewChat();
-        }
-      }
-      final effectiveSid = state.activeSessionId;
-      final existing = getComposerDraftForScope(targetHostId, effectiveSid).trim();
-      final incoming = item.text.trim();
-      final merged = (existing.isEmpty || existing == incoming)
-          ? item.text
-          : '$existing\n$incoming';
-      setComposerDraftForScope(targetHostId, effectiveSid, merged);
-      _clearOutboxEntry(item.id);
-      if (state.unsentOutboxForActiveHost.isEmpty && state.offlineUnsentNotice != null) {
-        state = state.copyWith(clearOfflineUnsentNotice: true);
-      }
-      bumpDraftHydratedSignal();
-      showToast('已将未发送消息恢复到输入框', tone: ToastTone.info);
-    }());
+    }
+    // Selection notifies synchronous listeners. Recheck the original scope
+    // before either changing a draft or discarding the pending record.
+    if (!mounted || generation != _hostConnectGen || state.isTemporaryChat ||
+        state.activeHostId != hostId || state.activeSessionId != sessionId ||
+        !state.pendingOutbox.contains(item) || !state.knowsOutboxDestination(item)) {
+      return false;
+    }
+    final existing = getComposerDraftForScope(hostId, sessionId);
+    final merged = existing.isEmpty
+        ? item.text
+        : existing.trim() == item.text.trim()
+            ? existing
+            : '$existing\n${item.text}';
+    setComposerDraftForScope(hostId, sessionId, merged);
+    _clearOutboxEntry(item.id);
+    if (state.unsentOutboxForActiveHost.isEmpty && state.offlineUnsentNotice != null) {
+      state = state.copyWith(clearOfflineUnsentNotice: true);
+    }
+    bumpDraftHydratedSignal();
+    showToast('已恢复到原对话的输入框，请核对后再发送', tone: ToastTone.info);
+    return true;
   }
 
   void _recordOutboxEntry({

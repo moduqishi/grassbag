@@ -193,7 +193,13 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
           pendingInteractionsCount: s.pendingInteractions.length,
           firstInteractionId: s.pendingInteractions.isEmpty ? '' : s.pendingInteractions.first.id,
           failedJobsCount: s.failedJobs.length,
-          unsentCount: s.unsentOutboxForActiveHost.length,
+          // The item count alone cannot detect a changed host, a replaced
+          // conversation list of the same length, or a stale pending row.
+          outbox: s.pendingOutbox,
+          outboxHost: s.activeHostId,
+          temporary: s.isTemporaryChat,
+          sessions: s.pendingOutbox.isEmpty ? null : s.sessions,
+          refreshing: s.loadingSessions,
           queuedCount: s.queuedMessages.length,
         ),
       ),
@@ -215,6 +221,40 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
         .toList(growable: false);
     final failedJobs = fullState.failedJobs;
     final unsentItems = fullState.unsentOutboxForActiveHost;
+    bool missing(PendingOutboxItem item) => connected && !fullState.knowsOutboxDestination(item);
+
+    Widget restoreButton(PendingOutboxItem item) {
+      if (missing(item)) {
+        return GrassBagPrimaryGlassButton(
+          label: slice.refreshing ? '刷新中…' : '刷新会话',
+          icon: CupertinoIcons.arrow_clockwise,
+          height: 36,
+          tier: tier,
+          insideGlass: true,
+          onTap: slice.refreshing ? null : () {
+            final now = ref.read(appProvider);
+            if (now.activeHostId != item.hostId || now.isTemporaryChat || !now.isDshConnected ||
+                now.loadingSessions || !now.pendingOutbox.contains(item)) {
+              return;
+            }
+            unawaited(ctrl.refreshSessionsList());
+          },
+        );
+      }
+      return GrassBagPrimaryGlassButton(
+        label: '恢复到输入框',
+        icon: CupertinoIcons.arrow_uturn_left,
+        height: 36,
+        tier: tier,
+        insideGlass: true,
+        onTap: () {
+          if (!ctrl.restoreOutboxEntryToDraft(item) || !context.mounted) return;
+          Navigator.of(context).pop();
+          widget.onNavigateToChat?.call();
+        },
+      );
+    }
+
     final queuedSessions = ctrl.queuedSessionsForActiveHost();
     final queuedCount = queuedSessions.fold<int>(0, (sum, entry) => sum + entry.items.length);
     final total =
@@ -833,7 +873,9 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      (item.errorMessage?.trim().isNotEmpty == true &&
+                      missing(item)
+                          ? '暂未找到原对话，消息已保留。刷新会话列表后再恢复。'
+                          : (item.errorMessage?.trim().isNotEmpty == true &&
                               item.errorMessage!.trim() != 'host_offline')
                           ? item.errorMessage!.trim()
                           : (connected
@@ -848,18 +890,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                       children: [
                         Expanded(
                           child: connected
-                              ? GrassBagPrimaryGlassButton(
-                                  label: '恢复到输入框',
-                                  icon: CupertinoIcons.arrow_uturn_left,
-                                  height: 36,
-                                  tier: tier,
-                                  insideGlass: true,
-                                  onTap: () {
-                                    Navigator.of(context).pop();
-                                    ctrl.restoreOutboxEntryToDraft(item);
-                                    widget.onNavigateToChat?.call();
-                                  },
-                                )
+                              ? restoreButton(item)
                               : GrassBagPrimaryGlassButton(
                                   label: '连接主机',
                                   icon: CupertinoIcons.link,

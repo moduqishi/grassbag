@@ -16,6 +16,7 @@ import 'package:grassbag/theme/grassbag_theme.dart';
 import 'package:grassbag/ui/chat/chat_empty_state.dart';
 import 'package:grassbag/ui/drawer/sessions_drawer.dart';
 import 'package:grassbag/ui/shell/grassbag_shell.dart';
+import 'package:grassbag/ui/common/pending_inbox_sheet.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _MockEphemeralHost {
@@ -40,6 +41,7 @@ class _MockEphemeralHost {
   bool rejectOwner = false;
   int proofChecks = 0;
   String? lastPrompt;
+  String ordinarySessionId = 'sess-saved-1';
   String? ordinaryHistory;
   bool ordinaryPageEmpty = false;
   bool acceptMessage = true;
@@ -157,7 +159,7 @@ class _MockEphemeralHost {
           },
           'sessions': [
             {
-              'sessionId': 'sess-saved-1',
+              'sessionId': ordinarySessionId,
               'title': '常规历史项目对话',
               'workspaceId': 'ws-1',
               'workspaceName': 'grassbag',
@@ -176,7 +178,7 @@ class _MockEphemeralHost {
               'path': '/Users/test/grassbag',
               'rootPath': '/Users/test/grassbag',
               'explicit': true,
-              'sessionIds': ['sess-saved-1'],
+              'sessionIds': [ordinarySessionId],
               'sessionCount': 1,
             },
           ],
@@ -205,7 +207,7 @@ class _MockEphemeralHost {
           'v': 1,
           'sessions': [
             {
-              'sessionId': 'sess-saved-1',
+              'sessionId': ordinarySessionId,
               'title': '常规历史项目对话',
               'workspaceId': 'ws-1',
               'workspaceName': 'grassbag',
@@ -230,7 +232,7 @@ class _MockEphemeralHost {
               'path': '/Users/test/grassbag',
               'rootPath': '/Users/test/grassbag',
               'explicit': true,
-              'sessionIds': ['sess-saved-1'],
+              'sessionIds': [ordinarySessionId],
               'sessionCount': 1,
             },
           ],
@@ -447,11 +449,12 @@ void main() {
     }
   }
 
-  Future<GrassBagController> connectTemporary(_MockEphemeralHost mockHost) async {
+  Future<GrassBagController> connectTemporary(_MockEphemeralHost mockHost,
+      {ProviderContainer? provided}) async {
     await mockHost.start();
     addTearDown(mockHost.stop);
 
-    final container = ProviderContainer();
+    final container = provided ?? ProviderContainer();
     addTearDown(container.dispose);
     final ctrl = container.read(appProvider.notifier);
     await Future<void>.delayed(const Duration(milliseconds: 60));
@@ -469,8 +472,9 @@ void main() {
     return ctrl;
   }
 
-  Future<GrassBagController> connectOrdinary(_MockEphemeralHost host) async {
-    final ctrl = await connectTemporary(host);
+  Future<GrassBagController> connectOrdinary(_MockEphemeralHost host,
+      {ProviderContainer? provided}) async {
+    final ctrl = await connectTemporary(host, provided: provided);
     ctrl.exitTemporaryChat(silent: true);
     ctrl.selectSession('sess-saved-1');
     await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
@@ -535,6 +539,8 @@ void main() {
     expect(host.attemptIds, hasLength(1));
     ctrl.startTemporaryChat(announce: false);
     ctrl.setComposerDraftForActiveHost('临时草稿');
+    expect(ctrl.state.unsentOutboxForActiveHost, isEmpty);
+    expect(ctrl.state.unsentOutboxCountForActiveHost, 0);
     ctrl.restoreOutboxEntryToDraft(ctrl.state.pendingOutbox.single);
     expect(ctrl.state.isTemporaryChat, true);
     expect(ctrl.getComposerDraftForActiveHost(), '临时草稿');
@@ -567,6 +573,144 @@ void main() {
     expect(ctrl.state.unsentOutboxForActiveHost, isEmpty);
     expect(second.sentMessageSessionIds, isEmpty);
     expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+  });
+
+  for (final destination in ['another', 'new', 'current']) {
+    test('outbox restore: absent session never transfers a failed attempt to $destination', () async {
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '原会话'
+        ..rejectMessage = true;
+      final ctrl = await connectOrdinary(host);
+      expect(await ctrl.sendPrompt('仅属于原会话的内容'), isFalse);
+      final entry = ctrl.state.unsentOutboxForActiveHost.single;
+      final original = ctrl.state.activeHostId;
+      ctrl.setComposerDraftForScope(original, entry.sessionId, '原有编辑内容');
+      if (destination != 'current') ctrl.startNewChat();
+      host.ordinarySessionId = 'other-session';
+      await ctrl.refreshSessionsList();
+      expect(ctrl.state.sessions.map((s) => s.id), ['other-session']);
+      if (destination == 'another') {
+        ctrl.selectSession('other-session');
+        await waitUntil(() => !ctrl.state.loadingSession);
+      }
+      ctrl.setComposerDraftForScope(original, 'other-session', '另一个会话的编辑');
+      ctrl.setComposerDraftForScope(original, null, '准备中的新对话');
+      final current = ctrl.state.activeSessionId;
+      ctrl.restoreOutboxEntryToDraft(entry);
+      expect(ctrl.state.activeSessionId, current);
+      expect(ctrl.getComposerDraftForScope(original, null), '准备中的新对话');
+      expect(ctrl.getComposerDraftForScope(original, entry.sessionId), '原有编辑内容');
+      expect(ctrl.getComposerDraftForScope(original, 'other-session'), '另一个会话的编辑');
+      expect(ctrl.state.unsentOutboxForActiveHost, [entry]);
+      expect(ctrl.state.toast?.text, contains('原对话'));
+      expect((await GrassBagStorage.instance.loadPendingOutbox()).single['id'], entry.id);
+      expect(host.attemptIds, hasLength(1));
+      expect(host.createPayloads, isEmpty);
+
+      // A later refresh recovers the exact target. This explicit action
+      // restores locally without issuing another send, even for equal text.
+      host.ordinarySessionId = entry.sessionId;
+      await ctrl.refreshSessionsList();
+      ctrl.restoreOutboxEntryToDraft(entry);
+      expect(ctrl.state.activeSessionId, entry.sessionId);
+      expect(ctrl.getComposerDraftForActiveHost(), '原有编辑内容\n仅属于原会话的内容');
+      expect(ctrl.getComposerDraftForScope(original, null), '准备中的新对话');
+      expect(ctrl.state.pendingOutbox, isEmpty);
+      expect(host.attemptIds, hasLength(1));
+      expect(host.createPayloads, isEmpty);
+    });
+  }
+
+  test('outbox restore: a stale tap from a different host cannot switch back or alter drafts', () async {
+    final source = _MockEphemeralHost()
+      ..ordinaryHistory = '原会话'
+      ..rejectMessage = true;
+    final ctrl = await connectOrdinary(source);
+    expect(await ctrl.sendPrompt('原主机的消息'), isFalse);
+    final entry = ctrl.state.unsentOutboxForActiveHost.single;
+    final second = _MockEphemeralHost();
+    await second.start();
+    addTearDown(second.stop);
+    final target = ctrl.addRemoteHost('http://127.0.0.1:${second.port}/?token=test-tok',
+        name: 'OtherHost', autoProbe: false, silent: true)!;
+    final switching = ctrl.switchHost(target.id, awaitConnect: true);
+    await waitUntil(() => ctrl.state.activeHostId == target.id);
+    ctrl.setComposerDraftForScope(target.id, null, '乙主机新草稿');
+    ctrl.restoreOutboxEntryToDraft(entry);
+    await switching;
+    expect(ctrl.state.activeHostId, target.id);
+    expect(ctrl.getComposerDraftForScope(target.id, null), '乙主机新草稿');
+    expect(ctrl.state.pendingOutbox, [entry]);
+    expect(source.attemptIds, hasLength(1));
+    expect(second.attemptIds, isEmpty);
+  });
+
+  testWidgets('outbox restore: refresh in the real inbox holds the message until an explicit second tap',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.reset);
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '原会话'
+      ..rejectMessage = true;
+    late ProviderContainer c;
+    late GrassBagController ctrl;
+    await tester.runAsync(() async {
+      c = ProviderContainer();
+      ctrl = await connectOrdinary(host, provided: c);
+      expect(await ctrl.sendPrompt('待确认的问题'), isFalse);
+      ctrl.startNewChat();
+      ctrl.setComposerDraftForActiveHost('新对话内容');
+      host.ordinarySessionId = 'someone-else';
+      await ctrl.refreshSessionsList();
+    });
+    final entry = ctrl.state.unsentOutboxForActiveHost.single;
+    var navigated = 0;
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: c,
+      child: MaterialApp(
+        theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.light).toMaterialTheme(),
+        home: Scaffold(body: Consumer(builder: (context, ref, _) => TextButton(
+          onPressed: () => showPendingInboxSheet(context, ref, onNavigateToChat: () => navigated++),
+          child: const Text('收件箱'),
+        ))),
+      ),
+    ));
+    Future<void> tick([int count = 6]) async {
+      for (var i = 0; i < count; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+    await tester.tap(find.text('收件箱'));
+    await tick();
+    expect(find.textContaining('暂未找到原对话'), findsOneWidget);
+    expect(find.text('恢复到输入框'), findsNothing);
+    await tester.tap(find.text('刷新会话'));
+    await tick(10);
+    expect(ctrl.state.unsentOutboxForActiveHost, [entry]);
+    expect(ctrl.getComposerDraftForActiveHost(), '新对话内容');
+    expect(find.text('刷新会话'), findsOneWidget);
+    host.ordinarySessionId = entry.sessionId;
+    await tester.tap(find.text('刷新会话'));
+    await tick(12);
+    expect(find.text('恢复到输入框'), findsOneWidget);
+    expect(ctrl.state.activeSessionId, isNull);
+    expect(ctrl.state.unsentOutboxForActiveHost, [entry]);
+    expect(navigated, 0);
+    await tester.tap(find.text('恢复到输入框'));
+    await tick(10);
+    expect(navigated, 1);
+    expect(ctrl.state.activeSessionId, entry.sessionId);
+    expect(ctrl.getComposerDraftForActiveHost(), '待确认的问题');
+    expect(ctrl.getComposerDraftForScope(entry.hostId, null), '新对话内容');
+    expect(ctrl.state.pendingOutbox, isEmpty);
+    expect(host.attemptIds, hasLength(1));
+    expect(host.createPayloads, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tick();
+    // Advance past the loopback HTTP client's idle connection timers.
+    await tester.pump(const Duration(seconds: 5));
   });
 
   test('Temporary Chat recovers the first rejected prompt once, never retries indefinitely', () async {

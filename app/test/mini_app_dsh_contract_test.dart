@@ -95,11 +95,15 @@ void main() {
       await ws?.close();
       await server.close(force: true);
     });
-    const caps = {
+    final manifest = jsonDecode(
+        await File('$dsh/node_modules/@deepseek-ai/dsh/package.json')
+            .readAsString()) as Map;
+    final caps = {
       'v': 1,
       'bridgeVersion': '0.2.5',
       'bootId': 'studio',
-      'dshVersion': '0.2.2-rc.5',
+      'dshVersion': manifest['version'],
+      'unknownOptionalCapability': {'enabled': true},
       'host': {
         'name': 'Studio',
         'platform': 'darwin',

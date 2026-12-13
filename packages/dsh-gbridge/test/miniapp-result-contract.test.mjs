@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { offlineDsh } from './dsh-test-context.mjs';
 import { validateToolContentBlock } from '../lib/content-contract.js';
 import { mountMiniAppTools } from '../lib/miniapp-tools.js';
 
@@ -85,14 +83,7 @@ const project = process.env.GRASSBAG_DSH_TEST_ROOT;
 test('pinned Cordis + DSH tool pipeline + spill policy retain every miniapp result exactly once', {
   skip: !project && 'Set GRASSBAG_DSH_TEST_ROOT to an isolated project with @deepseek-ai/dsh installed',
 }, async () => {
-  const fromRoot = createRequire(resolve(project, 'package.json'));
-  const load = name => import(pathToFileURL(fromRoot.resolve('@deepseek-ai/' + name)).href);
-  const [{ Context }, { SystemPrompt }, { ToolsService }, { ToolExecutionPipeline }, spill] =
-    await Promise.all(['cordis', 'dsh-system-prompt', 'dsh-tools', 'dsh-tools/pipeline', 'dsh-spill-policy'].map(load));
-  const ctx = new Context();
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
-  await ctx.plugin(spill, { maxInlineTokens: 16_384 });
+  const { ctx } = await offlineDsh(project, { spill: true });
   const warnings = [];
   let fixture, bridge, dispatches = 0;
   const hub = {
@@ -107,19 +98,17 @@ test('pinned Cordis + DSH tool pipeline + spill policy retain every miniapp resu
   bridge = mountMiniAppTools(ctx, { hub, logger: { warn: (...parts) => warnings.push(parts.join(' ')) } });
   try {
     await new Promise(resolve => setImmediate(resolve));
-    const pipeline = new ToolExecutionPipeline(ctx);
     const failures = [];
     for (const [name, args, value, expected] of cases) {
       fixture = value;
-      const { exec, kind } = await pipeline.prepare({
-        name, callId: 'fixture-' + dispatches, arguments: args, signal: new AbortController().signal,
+      const batch = await ctx.tools.execute({
+        calls: [{ type: 'tool-call', name, id: 'fixture-' + dispatches, arguments: JSON.stringify(args) }],
+        signal: new AbortController().signal,
       });
-      assert.equal(kind, 'dispatch');
-      const dispatched = await pipeline.dispatch(exec);
+      assert.equal(batch.results.length, 1);
+      const final = batch.results[0].result;
       const result = name === 'miniapp_list'
         ? { ...value, capabilities: bridge.capabilities(), cached: false } : value;
-      assert.deepEqual(dispatched.result.value, result);
-      const final = await pipeline.complete(exec, dispatched);
       if (final.isError) {
         failures.push([name, final.content[0]?.text]);
         continue;

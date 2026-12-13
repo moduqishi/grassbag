@@ -50,7 +50,7 @@ async function freePort() {
 // profile reconfiguration, a connected app, and a scoped second turn.
 for (const mode of ['slim', 'full', 'desktop']) {
   test('first and subsequent miniapp_list keep the same profile and socket: ' + mode, {
-    skip: !project && 'Set GRASSBAG_DSH_TEST_ROOT to a throwaway project with DSH 0.2.2-rc.5',
+    skip: !project && 'Set GRASSBAG_DSH_TEST_ROOT to an isolated DSH installation',
     timeout: 60000,
   }, async t => {
     const req = createRequire(resolve(project, 'package.json'));
@@ -113,10 +113,28 @@ for (const mode of ['slim', 'full', 'desktop']) {
       await until(() => existsSync(sock), 'UDS required but unavailable');
       headers = { authorization: 'Bearer ' + key };
     } else {
+      // Both carriers must still refuse requests before an authenticated login.
+      const origin = 'http://127.0.0.1:' + port;
+      for (const route of ['/gbridge/v1/capabilities', '/gbridge/ui']) {
+        const response = await fetch(origin + route, { redirect: 'manual' });
+        await response.body?.cancel();
+        assert.ok([401, 403].includes(response.status), route + ' before login: ' + response.status);
+      }
+      const denied = await new Promise((ok, fail) => {
+        const client = new WebSocket('ws://127.0.0.1:' + port + '/gbridge/v1/stream', { handshakeTimeout: 5000 });
+        client.once('error', fail);
+        client.once('unexpected-response', (_, res) => { res.resume(); ok(res.statusCode); });
+        client.once('open', () => { client.terminate(); fail(new Error('unauthenticated connection opened')); });
+      });
+      assert.ok([401, 403].includes(denied), 'socket before login: ' + denied);
       const login = await fetch(url, { redirect: 'manual' });
       const cookie = login.headers.getSetCookie().map(v => v.split(';')[0]).find(v => v.startsWith('dsh-auth-'));
       assert.ok(cookie);
       headers = { cookie };
+      const dashboard = await fetch(origin + '/gbridge/ui', { headers, redirect: 'manual' });
+      await dashboard.body?.cancel();
+      assert.equal(dashboard.status, 200);
+      assert.match(dashboard.headers.get('content-type') ?? '', /^text\/html/);
     }
     async function call(path, data) {
       const body = data && JSON.stringify(data);

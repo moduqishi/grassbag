@@ -6,7 +6,7 @@
 
 - **零依赖、零补丁**：纯 Node.js 22+ 标准库实现（含内置 RFC 6455 WebSocket 服务端），无需修改 `@deepseek-ai/dsh` 源码。
 - **双监听安全隔离**：
-  - 远程主机：直接挂载于 DSH `webServer`（`/gbridge/v1/*` 与 `/gbridge/v1/stream`），100% 复用 DSH `connection.admit(req)` 鉴权与 30 天 Cookie。
+  - 远程主机：直接挂载于 DSH `webServer`（`/gbridge/v1/*` 与 `/gbridge/v1/stream`），使用宿主认证，不自行判断登录期限。
   - Android 本机：配置 `GBRIDGE_UNIX_SOCKET` 与 `GBRIDGE_TOKEN` 后额外启动 `0600` 权限私有 Unix Domain Socket，通过内核 UID 隔离手机上其他应用。
 - **单连接多路复用与断线续传**：`/gbridge/v1/stream` 支持全局递增 `seq`、2000 帧环形缓冲 `resumeFromSeq` 补帧、35ms 流式聚合与引用计数上游流管理。
 - **12 大隔离域适配器 + SDUI v1 + 逃生舱换票**：通过 `ctx.typertGateway` 进程内零网络调用全部官方能力，按 `GET /gbridge/v1/capabilities` 动态发现。
@@ -24,6 +24,26 @@
 
 - DSH 核心拥有 `todo_write`。仅在当前工具的公开 schema 符合时提示数组写法；收到原生 `INVALID_ARGS` 且缺失 `todos` 或类型非数组时，在原错误后给出完整数组例子。模型需以新调用纠正，桥接不重放、不包裹字符串、不清空清单，不改变审批或覆盖其他策略的结果。
 - 在隔离项目装好官方 DSH 后，运行 `GRASSBAG_DSH_TEST_ROOT=/path/to/isolated-project node --test test/todo-guidance.test.mjs`。测试调用真正的 `ctx.tools.execute`，只向内存会话记录合成待办；没有该变量时仍检验契约与策略，但跳过真实核心。该项验证不等于宿主连接或在线模型测试。
+
+## Web 身份与核心兼容性
+
+DSH 0.2 的 Web 路由由桥调用 `connection.admit(req)`；提供认证回调的宿主则由 WebServer 先校验，桥只接收它传入的有效 owner PeerScope。缺失、非拥有者或失效的身份不能降级为本机调用。授权失效会断开对应 WebSocket，其他客户端不受影响。配对端口和 Android 本机 Unix socket 仍各自验证凭据，不接受 Web 请求携带的身份字段。
+
+可从仓库根目录对隔离安装的官方核心分别运行下列检查（本次矩阵：`0.2.2-rc.4`、`0.2.2-rc.5`、`0.3.0-rc.1`）。不要把测试目录指向真实 DSH 主目录。
+
+```bash
+export GRASSBAG_DSH_TEST_ROOT=/absolute/path/to/isolated-project
+node --test runtime/shims/miniapp-profile.test.mjs \
+  packages/dsh-gbridge/test/miniapp*.test.mjs \
+  packages/dsh-gbridge/test/queue-next.test.mjs \
+  packages/dsh-gbridge/test/todo-guidance.test.mjs \
+  packages/dsh-gbridge/test/web-admission.test.mjs
+(cd app && flutter test test/mini_app_dsh_contract_test.dart)
+```
+
+Node 测试以合成数据跑真实 `dsh web` 的本地回环：未登录应拒绝，登录后 `GET /gbridge/v1/stream` 应升级为 101、完成 `hello/welcome` 并在新会话和后续轮次成功调用 `miniapp_list`。另测公开工具执行、队列、待办和失效身份。支持 Unix socket 的环境可设 `GRASSBAG_DSH_TEST_UDS=1`，让两组 Android 配置改走本地套接字。Flutter 用真实工具服务和模拟传输验证程序构建、权限、打开、持久化与二次修改。未设置变量时会跳过依赖真实核心的集成测试。
+
+这不是对其他 API、Android 容器升级或在线生成质量的保证；APK 运行时仍固定原版本。
 
 ## 运行与测试
 

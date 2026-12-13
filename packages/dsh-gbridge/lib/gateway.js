@@ -157,7 +157,12 @@ export class GatewayAdapter {
   }
 
   resolvePeer(peer) {
-    if (peer && !peer.signal?.aborted) return peer;
+    // Requests may outlive the authenticated host callback (e.g. while reading
+    // a body). Never replace a revoked identity with a local operator.
+    if (peer?.signal?.aborted) {
+      throw new GbridgeError(403, 'gbridge/forbidden', 'host identity expired');
+    }
+    if (peer) return peer;
     const gw = this.gateway;
     if (typeof gw?.operatorPeer === 'function') {
       try {

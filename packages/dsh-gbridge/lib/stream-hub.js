@@ -905,6 +905,17 @@ export class StreamHub {
       missedPongs: 0,
     };
     this.clients.set(connId, state);
+    if (mode === 'webServer' && peer?.signal instanceof AbortSignal) {
+      state.onRevoked = () => {
+        this._detachClient(state);
+        try { ws.close(1008, 'host identity expired'); } catch (err) { ignoreCleanupError(err); }
+      };
+      if (peer.signal.aborted) {
+        state.onRevoked();
+        return null;
+      }
+      peer.signal.addEventListener('abort', state.onRevoked, { once: true });
+    }
 
     state.helloTimer = setTimeout(() => {
       state.helloTimer = null;
@@ -923,6 +934,7 @@ export class StreamHub {
     });
 
     ws.on('message', (raw, isBinary) => {
+      if (!this.clients.has(connId)) return;
       state.missedPongs = 0;
       if (isBinary) return;
       let msg;
@@ -1851,6 +1863,7 @@ export class StreamHub {
 
   _detachClient(client) {
     if (!this.clients.delete(client.id)) return;
+    if (client.onRevoked) client.peer.signal.removeEventListener('abort', client.onRevoked);
     if (client.coalesceTimer) clearTimeout(client.coalesceTimer);
     if (client.helloTimer) clearTimeout(client.helloTimer);
     for (const ch of client.channels) {
@@ -2004,6 +2017,7 @@ export class StreamHub {
     this.ringBytes = 0;
     this.durableRingBytes = 0;
     for (const client of [...this.clients.values()]) {
+      this._detachClient(client);
       client.ws.close(1001, 'gbridge shutting down');
     }
     this.clients.clear();

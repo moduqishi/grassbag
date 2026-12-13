@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { offlineDsh } from './dsh-test-context.mjs';
 import { mountTodoGuidance } from '../lib/todo-guidance.js';
 
 const schema = { type: 'object', required: ['todos'], properties: {
@@ -65,26 +63,9 @@ const project = process.env.GRASSBAG_DSH_TEST_ROOT;
 test('real DSH todo_write: reject non-arrays with one correction, never replay or erase', {
   skip: !project && 'Set GRASSBAG_DSH_TEST_ROOT to an isolated DSH installation',
 }, async t => {
-  const fromRoot = createRequire(resolve(project, 'package.json'));
-  const load = name => import(pathToFileURL(fromRoot.resolve('@deepseek-ai/' + name)).href);
-  const [{ Context }, { SystemPrompt }, { ToolsService }, { SessionProjectionRegistry }, todo] =
-    await Promise.all(['cordis', 'dsh-system-prompt', 'dsh-tools', 'dsh-session-projection', 'dsh-tool-todo'].map(load));
-  const ctx = new Context();
+  const { ctx, load } = await offlineDsh(project);
   t.after(() => ctx.fiber.dispose());
-  if (SessionProjectionRegistry.inject?.includes('sessionData')) {
-    const { SessionDataService } = await load('dsh-session-data');
-    // No session storage: this fixture uses only transient projection registrations.
-    await ctx.plugin(class Volatile extends SessionDataService {
-      open() { throw Error('No storage'); }
-      create() { throw Error('No storage'); }
-    });
-  }
-  await ctx.plugin(SessionProjectionRegistry);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(ToolsService);
-  const native = await load(typeof ctx.tools.setRoot === 'function' ? 'dsh-tool-registry-native' : 'dsh-tool-executor-native');
-  await ctx.plugin(native);
-  await ctx.plugin(todo, { allowParallelInProgress: false });
+  await ctx.plugin(await load('dsh-tool-todo'), { allowParallelInProgress: false });
   const dispose = mountTodoGuidance(ctx);
   await new Promise(resolve => setImmediate(resolve));
   const writes = [];

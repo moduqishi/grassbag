@@ -10,6 +10,7 @@ import {
   Router,
   admitRequest,
   applyLoopbackCors,
+  createWebAdmission,
   lanCookieNameForPort,
   parseUrl,
   readRawBody,
@@ -1372,7 +1373,7 @@ export function createGbridgeCore(ctx, options = {}) {
     delete process.env.GBRIDGE_PHONE_TOKEN;
   }
 
-  const handleHttp = async (req, res, { mode = 'webServer', bearerToken, lanPort } = {}) => {
+  const handleHttp = async (req, res, { mode = 'webServer', bearerToken, lanPort, hostPeer } = {}) => {
     try {
       applyLoopbackCors(req, res);
       if (hub._disposed) {
@@ -1384,7 +1385,7 @@ export function createGbridgeCore(ctx, options = {}) {
         res.end();
         return;
       }
-      const auth = admitRequest(req, { mode, ctx, bearerToken: bearerToken ?? capturedBridgeToken, lanPort });
+      const auth = admitRequest(req, { mode, ctx, bearerToken: bearerToken ?? capturedBridgeToken, lanPort, hostPeer });
       if (!auth.ok) {
         sendError(res, new GbridgeError(auth.status, auth.code, auth.message));
         return;
@@ -1415,13 +1416,13 @@ export function createGbridgeCore(ctx, options = {}) {
     }
   };
 
-  const handleUpgrade = (req, socket, head, { mode = 'webServer', bearerToken, lanPort } = {}) => {
+  const handleUpgrade = (req, socket, head, { mode = 'webServer', bearerToken, lanPort, hostPeer } = {}) => {
     try {
       if (hub._disposed) {
         rejectUpgrade(socket, 503, 'Service Unavailable');
         return;
       }
-      const auth = admitRequest(req, { mode, ctx, bearerToken: bearerToken ?? capturedBridgeToken, lanPort });
+      const auth = admitRequest(req, { mode, ctx, bearerToken: bearerToken ?? capturedBridgeToken, lanPort, hostPeer });
       if (!auth.ok) {
         rejectUpgrade(socket, auth.status, auth.status === 401 ? 'Unauthorized' : 'Forbidden');
         return;
@@ -2558,11 +2559,13 @@ export function apply(ctx, config = {}) {
 
     // Mount `/gbridge/v1`, `/gbridge/v1/stream`, AND `/gbridge/ui` HTML QR dashboard on DSH's webServer!
     ctx.inject(['webServer'], (webCtx) => {
+      const admission = createWebAdmission();
       webCtx.effect(() => webCtx.webServer.register({
+        auth: admission.auth,
         kind: 'prefix',
         path: PREFIX,
-        handler: (req, res) => {
-          Promise.resolve(core.handleHttp(req, res, { mode: 'webServer' })).catch((err) => {
+        handler: (req, res, ...scope) => {
+          return Promise.resolve(core.handleHttp(req, res, admission.options(scope))).catch((err) => {
             logger?.warn?.('[gbridge] webServer HTTP error:', err?.message || err);
           });
         },
@@ -2570,21 +2573,27 @@ export function apply(ctx, config = {}) {
 
       webCtx.effect(() => webCtx.webServer.registerUpgrade({
         path: STREAM_PATH,
-        handler: (req, socket, head) => core.handleUpgrade(req, socket, head, { mode: 'webServer' }),
+        auth: admission.auth,
+        handler: (req, socket, head, ...scope) => core.handleUpgrade(req, socket, head, admission.options(scope)),
       }), 'gbridge: WS /gbridge/v1/stream');
 
       webCtx.effect(() => webCtx.webServer.register({
         kind: 'exact',
         path: UI_PATH,
-        handler: (req, res) => {
-          const auth = admitRequest(req, { mode: 'webServer', ctx: webCtx });
+        auth: admission.auth,
+        handler: (req, res, ...scope) => {
+          const auth = admitRequest(req, { ...admission.options(scope), ctx: webCtx });
           if (!auth.ok) {
             sendError(res, new GbridgeError(auth.status, auth.code, auth.message));
             return;
           }
-          loadPairingUi()
+          return loadPairingUi()
             .then(({ renderPairingDashboardHtml }) => {
               if (res.writableEnded || res.destroyed) return;
+              if (auth.peer?.signal?.aborted) {
+                sendError(res, new GbridgeError(403, 'gbridge/forbidden', 'host identity expired'));
+                return;
+              }
               res.writeHead(200, {
                 'content-type': 'text/html; charset=utf-8',
                 'cache-control': 'no-store',

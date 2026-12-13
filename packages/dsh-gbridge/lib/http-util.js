@@ -419,7 +419,38 @@ export function lanCookieNameForPort(port) {
   return Number.isInteger(n) && n > 0 ? `gbridge-lan-auth-${n}` : 'gbridge-lan-auth';
 }
 
-export function admitRequest(req, { mode, ctx, bearerToken, lanPort } = {}) {
+// DSH 0.3 evaluates WebAuthenticationRule and passes the admitted PeerScope as
+// a trailing *callback* argument. DSH 0.2 does neither: retain its connection
+// guard. Keep negotiation local to this webServer registration (including
+// after reload); a missing peer must never downgrade a modern host to legacy.
+export function createWebAdmission() {
+  let hostAuthorizes = false;
+  return {
+    auth() {
+      hostAuthorizes = true;
+      return 'required';
+    },
+    options(scope) {
+      if (scope.length) hostAuthorizes = true;
+      return hostAuthorizes
+        ? { mode: 'webServer', hostPeer: scope[0] ?? null }
+        : { mode: 'webServer' };
+    },
+  };
+}
+
+export function admitRequest(req, { mode, ctx, bearerToken, lanPort, hostPeer } = {}) {
+  // Never derive this identity from headers, URL, request body or client hello.
+  // A host-provided scope takes precedence over any legacy bridge credential.
+  if (mode === 'webServer' && hostPeer !== undefined) {
+    if (typeof hostPeer?.id !== 'string' || !hostPeer.id ||
+        hostPeer.principal?.kind !== 'owner' || !(hostPeer.signal instanceof AbortSignal) ||
+        hostPeer.signal.aborted) {
+      return { ok: false, status: 403, code: 'gbridge/forbidden', message: 'active host owner required' };
+    }
+    return { ok: true, peer: hostPeer };
+  }
+
   const headerToken = parseBearerToken(req);
   let queryToken = null;
   if (!headerToken && typeof req.url === 'string' && req.url.includes('?')) {
@@ -513,7 +544,7 @@ export function admitRequest(req, { mode, ctx, bearerToken, lanPort } = {}) {
   }
   if (typeof connection.admit === 'function') {
     const res = connection.admit(req);
-    if (res && 'rejection' in res && res.rejection !== undefined) {
+    if (res?.rejection !== undefined) {
       const status = typeof res.rejection === 'number' ? res.rejection : 403;
       return {
         ok: false,
@@ -522,7 +553,14 @@ export function admitRequest(req, { mode, ctx, bearerToken, lanPort } = {}) {
         message: status === 401 ? 'authentication required' : 'request rejected by host guard',
       };
     }
-    return { ok: true, peer: res?.peer ?? resolveConnPeer(connection) };
+    // A failed legacy admission is not an invitation to substitute an
+    // ambient operator. Older guards may return an opaque Peer without a
+    // principal; always respect an explicit restriction or revocation.
+    const peer = res?.peer;
+    if (!peer?.id || peer.signal?.aborted || (peer.principal && peer.principal.kind !== 'owner')) {
+      return { ok: false, status: 403, code: 'gbridge/forbidden', message: 'host guard did not admit an owner' };
+    }
+    return { ok: true, peer };
   }
   if (typeof connection.requestRejection === 'function') {
     const rejection = connection.requestRejection(req);

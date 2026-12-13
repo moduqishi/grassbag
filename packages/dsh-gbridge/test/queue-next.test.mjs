@@ -1,11 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { createRequire } from 'node:module';
-import { resolve, join } from 'node:path';
+import { join } from 'node:path';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { pathToFileURL } from 'node:url';
+import { offlineDsh } from './dsh-test-context.mjs';
 import { createGbridgeCore } from '../lib/index.js';
 import { InboxSpliceTracker, movePendingTurnFirst } from '../lib/inbox-queue.js';
 
@@ -98,7 +97,10 @@ test('queue-next: one owner-only rotation preserves occurrence IDs, attachments,
 test('queue-next: local authenticated UDS mode; unsupported web principal does not inherit owner', async t => {
   const agent = makeAgent();
   const web = await bridge(t, agent, null, { peer: null });
-  assert(!(await web.capabilities()).domains.chat.features.includes('queue-next-v1'));
+  // Missing authority is now refused before even disclosing capabilities.
+  const denied = await web.capabilities();
+  assert.equal(denied.error.code, 'gbridge/forbidden');
+  assert.equal(denied.domains, undefined);
   assert.equal((await web.request('b', ['a','b','c'])).status, 403);
   assert.equal(agent.log.length, 0);
   const local = await bridge(t, agent, null, { mode: 'uds' });
@@ -117,7 +119,9 @@ test('queue-next: owner/boot/lease, changed live queue and expired temporary sco
   });
   const ids = ['a','b','c'];
   peer.principal.kind = 'guest';
-  assert(!(await capabilities()).domains.chat.features.includes('queue-next-v1'));
+  const denied = await capabilities();
+  assert.equal(denied.error.code, 'gbridge/forbidden');
+  assert.equal(denied.domains, undefined);
   assert.equal((await request('b', ids)).status, 403);
   peer.principal.kind = 'owner';
   assert.equal((await request('b', ids, { bootId: 'other' })).status, 409);
@@ -155,24 +159,12 @@ const project = process.env.GRASSBAG_DSH_TEST_ROOT;
 test('queue-next: pinned DSH agent loop, durable single splice, retained active turn and claim order', {
   skip: !project && 'Set GRASSBAG_DSH_TEST_ROOT to the project with the pinned DSH',
 }, async t => {
-  const fromRoot = createRequire(resolve(project, 'package.json'));
-  const load = name => import(pathToFileURL(fromRoot.resolve('@deepseek-ai/' + name)).href);
-  const [{ Context }, { SystemPrompt }, { ToolsService }, { LlmRuntime, createUserMessage },
-    { SessionStore }, { SessionProjectionRegistry }, { AgentRegistry }, { AgentLoop }] = await Promise.all(
-    ['cordis','dsh-system-prompt','dsh-tools','dsh-llm','dsh-session','dsh-session-projection',
-      'dsh-agent','dsh-agent-loop'].map(load));
-  const ctx = new Context();
+  const { ctx, load } = await offlineDsh(project, { agent: true });
   const active = Promise.withResolvers();
   const resume = Promise.withResolvers();
   const claims = [];
   try {
-    for (const plugin of [SystemPrompt, ToolsService, LlmRuntime, SessionStore,
-      SessionProjectionRegistry, AgentRegistry, AgentLoop]) await ctx.plugin(plugin, {});
-    await new Promise(r => setImmediate(r));
-    ctx.get('tools').setExecutor({
-      describe: () => ({ schemas: [], knownNames: [] }),
-      execute() { throw new Error('no tools in this test'); },
-    });
+    const { createUserMessage } = await load('dsh-llm');
     const agent = await ctx.get('agentLoop').create(sid, { provider: 'fixture', model: 'offline' });
     agent.ctx.on('agent/inbox/claimed', ({message}) => claims.push(message.source.rpcId), { global: true });
     agent.ctx.on('agent/pre-step', async () => {

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -210,6 +211,88 @@ void main() {
     await frame(t);
     expect(ctrl.sent, [('', 'auto', 1)]);
     expect(ctrl.stops, 0);
+    await end(t);
+  });
+
+  testWidgets(
+      'compact + keeps a focused draft, shortcuts and one reversible tools page',
+      (t) async {
+    final ctrl = await start(t, width: 320);
+    ctrl.setDark(true);
+    await t.enterText(field, '原稿');
+    t.view.viewInsets = const FakeViewPadding(bottom: 280);
+    await frame(t);
+    final editor = t.widget<EditableText>(field).controller;
+    final pos = t.getRect(pill);
+    final more = find.byKey(const ValueKey('composer-plus-more'));
+    final back = find.byKey(const ValueKey('composer-plus-back'));
+    await t.tap(plus);
+    await frame(t);
+    expect(find.text('拍照'), findsOneWidget);
+    expect(find.text('角色预设'), findsNothing);
+    expect(find.text('操作权限'), findsNothing);
+    expect(find.text('语音输入'), findsOneWidget);
+    expect(t.getSize(more).height, greaterThanOrEqualTo(48));
+    expect(t.getSize(find.byKey(const ValueKey('plus-deck-open'))).height,
+        lessThan(252));
+    await t.tap(more);
+    await frame(t);
+    expect(find.text('角色预设'), findsOneWidget);
+    expect(find.text('操作权限'), findsOneWidget);
+    expect(find.text('全屏长文编辑'), findsOneWidget);
+    expect(find.text('Agent Team 协作'), findsOneWidget);
+    expect(find.text('计划模式'), findsOneWidget);
+    expect(find.text('相册'), findsNothing);
+    expect(t.getRect(pill).bottom, pos.bottom);
+    expect(editor.text, '原稿');
+    expect(t.getSize(back).height, greaterThanOrEqualTo(48));
+    await t.tap(back);
+    await frame(t);
+    expect(more, findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('composer-plus-reference')));
+    await frame(t);
+    expect(t.widget<EditableText>(field).focusNode.hasFocus, isTrue);
+    expect(editor.text, '原稿 @');
+    expect(ctrl.sent, isEmpty);
+    expect(ctrl.stops, 0);
+    expect(t.takeException(), isNull);
+    await end(t);
+  });
+
+  testWidgets(
+      'sidebar reserves a row for the host, mode before latency at 320dp',
+      (t) async {
+    final ctrl = await start(t, width: 320);
+    final host =
+        ctrl.state.activeHost.copyWith(name: 'Mac Studio', latency: '128ms');
+    ctrl.state = ctrl.state.copyWith(hosts: [ctrl.state.localHost, host]);
+    await t.tap(find.byTooltip('打开侧边栏'));
+    await frame(t);
+    final title = find.byKey(const ValueKey('drawer-host-name'));
+    final mode = find.byKey(const ValueKey('drawer-host-status'));
+    expect(t.widget<Text>(title).data, 'Mac Studio');
+    expect(t.widget<Text>(mode).data, '增强模式 · 128ms');
+    expect(t.getRect(title).bottom, lessThanOrEqualTo(t.getRect(mode).top));
+    expect(t.getRect(mode).bottom,
+        lessThan(t.getRect(find.byTooltip('全部功能')).top));
+    expect(t.getSize(find.byTooltip('全部功能')).height, greaterThanOrEqualTo(48));
+    for (final finder in [title, mode]) {
+      expect(
+          t.renderObject<RenderParagraph>(finder).didExceedMaxLines, isFalse);
+    }
+    ctrl.state = ctrl.state.copyWith(hosts: [
+      ctrl.state.localHost,
+      host.copyWith(bridged: false, directMode: true)
+    ]);
+    await frame(t);
+    expect(t.widget<Text>(mode).data, '原生直连 · 128ms');
+    ctrl.state = ctrl.state.copyWith(hosts: [
+      ctrl.state.localHost,
+      host.copyWith(online: false, bridged: false)
+    ]);
+    await frame(t);
+    expect(t.widget<Text>(mode).data, '未连接');
+    expect(t.takeException(), isNull);
     await end(t);
   });
 

@@ -296,6 +296,9 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('composer-plus-btn')));
       await tester.pump(const Duration(milliseconds: 350));
 
+      await tester.tap(find.byKey(const ValueKey('composer-plus-more')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
       final roleRowText = tester.getRect(find.text('角色预设'));
       final chevrons = find.byIcon(CupertinoIcons.chevron_right);
       expect(chevrons, findsAtLeastNWidgets(2));

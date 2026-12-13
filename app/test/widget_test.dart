@@ -77,6 +77,9 @@ void main() {
       expect(find.text('文件'), findsOneWidget);
       expect(find.text('终端'), findsOneWidget);
       expect(find.text('官方网页版'), findsNothing);
+      expect(find.byType(GrassBagGlassSwitch), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('composer-plus-more')));
+      await tester.pumpAndSettle();
       expect(find.byType(GrassBagGlassSwitch), findsOneWidget);
 
       // Dismiss '+' GlassPopover by tapping outside barrier
@@ -234,6 +237,8 @@ void main() {
       await tester.pumpAndSettle();
 
       await tester.tap(find.byKey(const ValueKey('composer-plus-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('composer-plus-more')));
       await tester.pumpAndSettle();
       await tester.tap(find.byType(GrassBagGlassSwitch));
       for (int i = 0; i < 12; i++) {

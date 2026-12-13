@@ -889,17 +889,15 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
             8,
           ),
           child: SizedBox(
-            height: 40,
+            height: widget.isTabletDocked ? 40 : 44,
             child: LayoutBuilder(
               builder: (context, headerBox) {
                 final isDocked = widget.isTabletDocked;
-                // Keep full "GrassBag" wordmark unobstructed across every valid docked width (240..360pt).
-                // Above 248pt inner width (sidebar >= 270pt), both full "GrassBag" and "新对话" pill fit cleanly;
-                // if user drags sidebar very narrow (240..269pt), gracefully compact "新对话" to an icon capsule.
-                final compactNewChat = isDocked && headerBox.maxWidth < 248.0;
+                // Short phone drawers need the same compact action as a narrow desktop sidebar.
+                final compactNewChat = headerBox.maxWidth < 248 || MediaQuery.textScalerOf(context).scale(12) > 16;
                 final iconBtnVisual = isDocked ? 30.0 : 36.0;
-                final iconBtnHitW = isDocked ? 32.0 : 40.0;
-                final iconBtnHitH = isDocked ? 36.0 : 40.0;
+                final iconBtnHitW = isDocked ? 32.0 : 44.0;
+                final iconBtnHitH = isDocked ? 36.0 : 44.0;
                 final actionGap = isDocked ? 6.0 : 10.0;
 
                 return Row(
@@ -1015,6 +1013,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                         borderRadius: 999,
                         haptic: true,
                         minHitHeight: iconBtnHitH,
+                        minHitWidth: iconBtnHitW,
                         onTap: () => unawaited(_startNewChatFromDrawer()),
                         child: Container(
                           constraints: BoxConstraints(
@@ -2299,17 +2298,27 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           ),
         ),
 
-        // Airy De-Boxed Borderless Footer Tray (dsh-Go × macOS craft!)
         Container(
-          padding: EdgeInsets.fromLTRB(12, 10, 12, botPad > 0 ? botPad + 6 : 12),
+          padding: EdgeInsets.fromLTRB(12, 6, 12, botPad > 0 ? botPad + 3 : 8),
           decoration: BoxDecoration(
             border: Border(top: BorderSide(color: t.sep, width: 0.5)),
           ),
-          child: Row(
-            children: [
-              Expanded(
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final compact = MediaQuery.sizeOf(context).height < 490 && box.maxWidth >= 230;
+              final title = (host.isLocal && GrassBagAppleNativeUi.isIosOrIpad) ? '连接电脑主机' : host.name;
+              final showMode =
+                  !host.isLocal && state.hostIsHealthy && !state.hostIsConnecting && !host.needsAuth;
+              final latency = host.latency.trim();
+              final detail = showMode
+                  ? [host.bridged ? '增强模式' : '原生直连', if (latency.isNotEmpty) latency].join(' · ')
+                  : state.hostStatusLabel;
+              final hostButton = Semantics(
+                button: true,
+                hint: '切换或管理主机',
                 child: GrassBagSpringTap(
                   pressedScale: 0.97,
+                  minHitHeight: 48,
                   borderRadius: 14,
                   haptic: true,
                   onTap: () => showHostQuickSheet(
@@ -2358,8 +2367,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                   color: widget.isTabletDocked
                                       ? t.sidebarDocked
                                       : (t.isDark
-                                          ? Color.lerp(t.cardSolid, t.bgTop, 0.45)!
-                                              .withValues(alpha: 0.92)
+                                          ? Color.lerp(t.cardSolid, t.bgTop, 0.45)!.withValues(alpha: 0.92)
                                           : Colors.white.withValues(alpha: 0.92)),
                                   width: 1.5,
                                 ),
@@ -2373,59 +2381,47 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              Row(
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      (host.isLocal && GrassBagAppleNativeUi.isIosOrIpad)
-                                          ? '连接电脑主机'
-                                          : host.name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w600,
-                                        color: t.text,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 3),
-                                  Icon(CupertinoIcons.chevron_up_chevron_down,
-                                      size: 11, color: t.text3),
-                                ],
-                              ),
                               Text(
-                                state.hostStatusLabel,
-                                maxLines: 1,
+                                title,
+                                key: const ValueKey('drawer-host-name'),
+                                maxLines: compact ? 1 : 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: t.text),
+                              ),
+                              const SizedBox(height: 1),
+                              Text(
+                                detail,
+                                key: const ValueKey('drawer-host-status'),
+                                maxLines: compact ? 1 : 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: 11,
-                                  color: state.hostHasError ? t.err : t.text3,
+                                  fontSize: 12,
+                                  color: state.hostHasError ? t.err : t.text2,
                                 ),
                               ),
                             ],
                           ),
                         ),
+                        const SizedBox(width: 6),
+                        Icon(CupertinoIcons.chevron_up_chevron_down, size: 13, color: t.text3),
                       ],
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 6),
-              _FooterIconButton(
+              );
+              final features = _FooterIconButton(
                 icon: CupertinoIcons.square_grid_2x2_fill,
-                label: '功能',
+                label: compact ? null : '功能',
                 tooltip: '全部功能',
                 isTabletDocked: widget.isTabletDocked,
                 onTap: () {
                   widget.onCloseDrawer?.call();
                   widget.onOpenFeatures();
                 },
-              ),
-              const SizedBox(width: 6),
-              _FooterIconButton(
+              );
+              final settings = _FooterIconButton(
                 icon: CupertinoIcons.gear_solid,
-                label: '设置',
+                label: compact ? null : '设置',
                 tooltip: '设置',
                 showBadge: state.localHost.hasLocalUpdates ||
                     (!GrassBagAppleNativeUi.isIosOrIpad && state.hasUnignoredAppUpdate),
@@ -2434,8 +2430,24 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                   widget.onCloseDrawer?.call();
                   widget.onOpenSettings();
                 },
-              ),
-            ],
+              );
+              // Short landscape windows keep one row. Never put status behind the action pills.
+              if (compact) {
+                return Row(children: [Expanded(child: hostButton), features, settings]);
+              }
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  hostButton,
+                  Row(children: [
+                    Expanded(child: features),
+                    const SizedBox(width: 8),
+                    Expanded(child: settings),
+                  ]),
+                ],
+              );
+            },
           ),
         ),
       ],
@@ -3526,6 +3538,8 @@ class _FooterIconButton extends StatelessWidget {
       onTap: onTap,
       pressedScale: 0.92,
       isCircle: !hasLabel,
+      minHitWidth: 48,
+      minHitHeight: 48,
       borderRadius: hasLabel ? 999 : null,
       enablePointerGlow: false,
       haptic: true,
@@ -3542,14 +3556,14 @@ class _FooterIconButton extends StatelessWidget {
           alignment: Alignment.center,
           child: hasLabel
               ? Row(
-                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Icon(icon, size: 15, color: t.text2),
+                    Icon(icon, size: 16, color: t.text2),
                     const SizedBox(width: 4),
                     Text(
                       label!,
                       style: TextStyle(
-                        fontSize: 11.5,
+                        fontSize: 13,
                         fontWeight: FontWeight.w500,
                         color: t.text2,
                       ),

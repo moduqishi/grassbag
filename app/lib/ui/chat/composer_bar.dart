@@ -7063,20 +7063,17 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   useSheetSettings: true,
                                   interactiveGlow: false,
                                   clipBehavior: Clip.antiAlias,
-                                  child: SingleChildScrollView(
-                                    primary: false,
-                                    child: _PlusDeckContent(
-                                      onClose: () => _setPlusOpen(false),
-                                      onOpenTerminal: widget.onOpenTerminal,
-                                      onOpenExpandedEditor: _openExpandedComposerSheet,
-                                      onOpenVoice: (state.speechConfigured ||
-                                              GrassBagNativeBridge.instance.hasNativeChannel)
-                                          ? _openVoiceInput
-                                          : null,
-                                      onTriggerMention: () => _triggerQuickInsertToken('@'),
-                                      mentionMenu: _buildMentionLongPressMenu,
-                                      onTriggerSlash: () => _triggerQuickInsertToken('/'),
-                                    ),
+                                  child: _PlusDeckContent(
+                                    onClose: () => _setPlusOpen(false),
+                                    onOpenTerminal: widget.onOpenTerminal,
+                                    onOpenExpandedEditor: _openExpandedComposerSheet,
+                                    onOpenVoice: (state.speechConfigured ||
+                                            GrassBagNativeBridge.instance.hasNativeChannel)
+                                        ? _openVoiceInput
+                                        : null,
+                                    onTriggerMention: () => _triggerQuickInsertToken('@'),
+                                    mentionMenu: _buildMentionLongPressMenu,
+                                    onTriggerSlash: () => _triggerQuickInsertToken('/'),
                                   ),
                                 ),
                               ),
@@ -9854,29 +9851,34 @@ class _PopoverActionRow extends StatelessWidget {
               iconSize: 15,
             ),
             const SizedBox(width: 10),
-            Text(
-              title,
-              maxLines: 1,
-              softWrap: false,
-              style: TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.w500,
-                color: t.text,
-              ),
-            ),
-            const SizedBox(width: 12),
             Expanded(
-              child: Text(
-                trailingText,
-                textAlign: TextAlign.end,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: warnTrailing ? FontWeight.w600 : FontWeight.w400,
-                  color: warnTrailing ? t.warn : t.text3,
-                ),
-              ),
+              child: LayoutBuilder(builder: (context, box) {
+                final stack = box.maxWidth < 192 || MediaQuery.textScalerOf(context).scale(14) > 17;
+                final name =
+                    Text(title, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: t.text));
+                final value = Text(
+                  trailingText,
+                  textAlign: stack ? TextAlign.start : TextAlign.end,
+                  maxLines: stack ? 2 : 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: warnTrailing ? FontWeight.w600 : FontWeight.w400,
+                    color: warnTrailing ? t.warn : t.text3,
+                  ),
+                );
+                if (stack) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [name, value],
+                  );
+                }
+                return Row(children: [
+                  ConstrainedBox(constraints: BoxConstraints(maxWidth: box.maxWidth * 0.64), child: name),
+                  const SizedBox(width: 8),
+                  Expanded(child: value),
+                ]);
+              }),
             ),
             const SizedBox(width: 5),
             Icon(
@@ -9947,9 +9949,8 @@ class _ComposerShortcut extends StatelessWidget {
   }
 }
 
-/// Clean Apple iOS 26 floating '+' action deck positioned directly above the composer
-/// (4 luminous translucent quick actions + Preset + Permission + Plan Mode switch — NO WebUI!).
-class _PlusDeckContent extends ConsumerWidget {
+/// One material and one scrollable: opening tools replaces the shortcuts, never the editor.
+class _PlusDeckContent extends ConsumerStatefulWidget {
   const _PlusDeckContent({
     required this.onClose,
     required this.onOpenTerminal,
@@ -9969,7 +9970,14 @@ class _PlusDeckContent extends ConsumerWidget {
   final GrassBagLongPressMenuSpec Function(BuildContext) mentionMenu;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_PlusDeckContent> createState() => _PlusDeckContentState();
+}
+
+class _PlusDeckContentState extends ConsumerState<_PlusDeckContent> {
+  bool _tools = false;
+
+  @override
+  Widget build(BuildContext context) {
     final slice = ref.watch(
       appProvider.select(
         (s) => (
@@ -9987,240 +9995,272 @@ class _PlusDeckContent extends ConsumerWidget {
     final t = GrassBagTokens.of(context);
     final perm = slice.activePermission;
     final isMobileCameraCapable = !kIsWeb &&
-        (defaultTargetPlatform == TargetPlatform.android ||
-            defaultTargetPlatform == TargetPlatform.iOS);
+        (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
 
-    return Padding(
-      // Concentric geometry: outer 30pt − 12px padding = 18pt inner bento & section radius!
-      padding: const EdgeInsets.all(12),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: _PlusQuickAction(
-                  icon: CupertinoIcons.photo_fill,
-                  color: t.primary,
-                  label: isMobileCameraCapable ? '相册' : '图片',
-                  onTap: () {
-                    onClose();
-                    ctrl.pickComposerAttachment(source: 'gallery');
-                  },
-                ),
-              ),
-              if (isMobileCameraCapable) ...[
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _PlusQuickAction(
-                    icon: CupertinoIcons.camera_fill,
-                    color: t.dusk,
-                    label: '拍照',
-                    onTap: () {
-                      onClose();
-                      ctrl.pickComposerAttachment(source: 'camera');
-                    },
-                  ),
-                ),
-              ],
-              const SizedBox(width: 8),
-              Expanded(
-                child: _PlusQuickAction(
-                  icon: CupertinoIcons.doc_fill,
-                  color: t.ok,
-                  label: '文件',
-                  onTap: () {
-                    onClose();
-                    ctrl.pickComposerAttachment(source: 'file');
-                  },
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _PlusQuickAction(
-                  icon: CupertinoIcons.chevron_left_slash_chevron_right,
-                  color: Color.lerp(t.text2, t.primary, 0.35)!,
-                  label: '终端',
-                  onTap: () {
-                    onClose();
-                    onOpenTerminal();
-                  },
-                ),
-              ),
-            ],
+    Widget action(String id, String title, IconData icon, VoidCallback run, {String? hint}) {
+      return Semantics(
+        hint: hint,
+        child: TextButton(
+          key: ValueKey('composer-plus-$id'),
+          onPressed: run,
+          style: TextButton.styleFrom(
+            foregroundColor: t.text,
+            minimumSize: Size(_composerHitSize, _composerHitSize),
+            padding: const EdgeInsets.symmetric(horizontal: 6),
           ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: GrassBagGlassLongPressTrigger(
-                  tier: slice.glassTier,
-                  anticipationBorderRadius: 18,
-                  menuBuilder: mentionMenu,
-                  child: _ComposerShortcut(
-                    key: const ValueKey('composer-plus-reference'),
-                    label: slice.isTemporaryChat ? '引用沙箱文件' : '引用文件 / 会话',
-                    hint: '长按快捷选文件',
-                    icon: CupertinoIcons.at,
-                    highlighted: true,
-                    onTap: onTriggerMention,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _ComposerShortcut(
-                  key: const ValueKey('composer-plus-command'),
-                  label: '快捷指令 /',
-                  icon: CupertinoIcons.command,
-                  onTap: onTriggerSlash,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          // Concentric luminous well keeps rows crystal-legible over busy Home cards
-          GrassBagSheetSection(
-            borderRadius: 18,
-            padding: const EdgeInsets.symmetric(vertical: 3),
-            children: [
-              _PopoverActionRow(
-                icon: CupertinoIcons.compass_fill,
-                iconColor: t.primary,
-                title: '角色预设',
-                trailingText: slice.activePreset.name,
-                onTap: () {
-                  onClose();
-                  showPresetSheet(context, ref);
-                },
-              ),
-              Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
-              _PopoverActionRow(
-                icon: perm.risky
-                    ? CupertinoIcons.exclamationmark_shield_fill
-                    : (perm.id == 'read-only'
-                        ? CupertinoIcons.lock_shield_fill
-                        : CupertinoIcons.checkmark_shield_fill),
-                iconColor: perm.risky
-                    ? t.warn
-                    : (perm.id == 'read-only' ? t.text2 : t.ok),
-                title: '操作权限',
-                trailingText: perm.name,
-                warnTrailing: perm.risky,
-                onTap: () {
-                  onClose();
-                  showPermissionSheet(context, ref);
-                },
-              ),
-              if (onOpenExpandedEditor != null) ...[
-                Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
-                _PopoverActionRow(
-                  icon: CupertinoIcons.arrow_up_left_arrow_down_right,
-                  iconColor: t.primary,
-                  title: '全屏长文编辑',
-                  trailingText: '沉浸输入',
-                  onTap: () {
-                    onClose();
-                    onOpenExpandedEditor!();
-                  },
-                ),
-              ],
-              if (onOpenVoice != null) ...[
-                Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
-                _PopoverActionRow(
-                  icon: CupertinoIcons.mic_fill,
-                  iconColor: t.primary,
-                  title: '语音输入',
-                  trailingText: '听写插入',
-                  onTap: () {
-                    onClose();
-                    onOpenVoice!();
-                  },
-                ),
-              ],
-              Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
-              _PopoverActionRow(
-                icon: CupertinoIcons.person_2_fill,
-                iconColor: slice.teamMode ? t.ok : t.primary,
-                title: 'Agent Team 协作',
-                trailingText: slice.teamMode ? '已开启' : '多代理并行',
-                onTap: () {
-                  unawaited(ctrl.setTeamMode(!slice.teamMode));
-                },
-              ),
-              if (slice.hostIsLocal && GrassBagNativeBridge.instance.isAndroidNative) ...[
-                Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
-                _PopoverActionRow(
-                  icon: CupertinoIcons.device_phone_portrait,
-                  iconColor: t.ok,
-                  title: '操控本机屏幕',
-                  trailingText: '填入指令模板',
-                  onTap: () {
-                    onClose();
-                    ctrl.insertComposerQuote(
-                      '请使用手机屏幕操控能力（无障碍 / Shizuku / ADB）帮我在本机完成以下操作：',
-                      sourceLabel: 'Android 真机操控',
-                    );
-                  },
-                ),
-              ],
-              Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
-              Semantics(
-                toggled: slice.planMode,
-                label: '计划模式',
-                hint: '先规划步骤再动手执行',
-                child: GrassBagSpringTap(
-                  pressedScale: 0.985,
-                  enablePointerGlow: false,
-                  haptic: true,
-                  borderRadius: 12,
-                  onTap: () {
-                    unawaited(ctrl.setPlanMode(!slice.planMode));
-                  },
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                    child: Row(
-                      children: [
-                        GrassBagSquircleIcon(
-                          icon: CupertinoIcons.list_bullet_indent,
-                          color: t.dusk,
-                          size: 30,
-                          iconSize: 15,
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '计划模式',
-                                style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w500,
-                                  color: t.text,
-                                ),
-                              ),
-                              Text(
-                                '先规划步骤再动手执行',
-                                style: TextStyle(fontSize: 11.5, color: t.text3),
-                              ),
-                            ],
-                          ),
-                        ),
-                        GrassBagGlassSwitch(
-                          value: slice.planMode,
-                          tier: slice.glassTier,
-                          onChanged: ctrl.setPlanMode,
-                        ),
-                      ],
+          child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            Icon(icon, size: 18, color: t.primary),
+            const SizedBox(width: 7),
+            Flexible(child: Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600))),
+          ]),
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      key: ValueKey(_tools),
+      primary: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (!_tools) ...[
+              Row(
+                children: [
+                  Expanded(
+                    child: _PlusQuickAction(
+                      icon: CupertinoIcons.photo_fill,
+                      color: t.primary,
+                      label: isMobileCameraCapable ? '相册' : '图片',
+                      onTap: () {
+                        widget.onClose();
+                        ctrl.pickComposerAttachment(source: 'gallery');
+                      },
                     ),
                   ),
+                  if (isMobileCameraCapable) ...[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: _PlusQuickAction(
+                        icon: CupertinoIcons.camera_fill,
+                        color: t.dusk,
+                        label: '拍照',
+                        onTap: () {
+                          widget.onClose();
+                          ctrl.pickComposerAttachment(source: 'camera');
+                        },
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _PlusQuickAction(
+                      icon: CupertinoIcons.doc_fill,
+                      color: t.ok,
+                      label: '文件',
+                      onTap: () {
+                        widget.onClose();
+                        ctrl.pickComposerAttachment(source: 'file');
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _PlusQuickAction(
+                      icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                      color: Color.lerp(t.text2, t.primary, 0.35)!,
+                      label: '终端',
+                      onTap: () {
+                        widget.onClose();
+                        widget.onOpenTerminal();
+                      },
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Row(
+                children: [
+                  Expanded(
+                    child: GrassBagGlassLongPressTrigger(
+                      tier: slice.glassTier,
+                      anticipationBorderRadius: 18,
+                      menuBuilder: widget.mentionMenu,
+                      child: _ComposerShortcut(
+                        key: const ValueKey('composer-plus-reference'),
+                        label: slice.isTemporaryChat ? '引用沙箱文件' : '引用文件 / 会话',
+                        hint: '长按快捷选文件',
+                        icon: CupertinoIcons.at,
+                        highlighted: true,
+                        onTap: widget.onTriggerMention,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _ComposerShortcut(
+                      key: const ValueKey('composer-plus-command'),
+                      label: '快捷指令 /',
+                      icon: CupertinoIcons.command,
+                      onTap: widget.onTriggerSlash,
+                    ),
+                  ),
+                ],
+              ),
+              Divider(color: t.sep, height: 10, indent: 8, endIndent: 8),
+              Row(children: [
+                if (widget.onOpenVoice != null)
+                  Expanded(
+                    child: action('voice', '语音输入', CupertinoIcons.mic_fill, () {
+                      widget.onClose();
+                      widget.onOpenVoice!();
+                    }),
+                  ),
+                Expanded(
+                  child: action(
+                    'more',
+                    '更多',
+                    CupertinoIcons.ellipsis_circle,
+                    () => setState(() => _tools = true),
+                    hint: '查看角色、操作权限、长文编辑和计划模式',
+                  ),
                 ),
+              ]),
+              if (perm.risky)
+                Text('当前权限：${perm.name}',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: t.warn, fontSize: 12, fontWeight: FontWeight.w600)),
+            ] else ...[
+              action('back', '返回常用', CupertinoIcons.chevron_left, () => setState(() => _tools = false)),
+              GrassBagSheetSection(
+                borderRadius: 18,
+                padding: const EdgeInsets.symmetric(vertical: 3),
+                children: [
+                  _PopoverActionRow(
+                    icon: CupertinoIcons.compass_fill,
+                    iconColor: t.primary,
+                    title: '角色预设',
+                    trailingText: slice.activePreset.name,
+                    onTap: () {
+                      widget.onClose();
+                      showPresetSheet(context, ref);
+                    },
+                  ),
+                  Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
+                  _PopoverActionRow(
+                    icon: perm.risky
+                        ? CupertinoIcons.exclamationmark_shield_fill
+                        : (perm.id == 'read-only'
+                            ? CupertinoIcons.lock_shield_fill
+                            : CupertinoIcons.checkmark_shield_fill),
+                    iconColor: perm.risky ? t.warn : (perm.id == 'read-only' ? t.text2 : t.ok),
+                    title: '操作权限',
+                    trailingText: perm.name,
+                    warnTrailing: perm.risky,
+                    onTap: () {
+                      widget.onClose();
+                      showPermissionSheet(context, ref);
+                    },
+                  ),
+                  if (widget.onOpenExpandedEditor != null) ...[
+                    Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
+                    _PopoverActionRow(
+                      icon: CupertinoIcons.arrow_up_left_arrow_down_right,
+                      iconColor: t.primary,
+                      title: '全屏长文编辑',
+                      trailingText: '沉浸输入',
+                      onTap: () {
+                        widget.onClose();
+                        widget.onOpenExpandedEditor!();
+                      },
+                    ),
+                  ],
+                  Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
+                  _PopoverActionRow(
+                    icon: CupertinoIcons.person_2_fill,
+                    iconColor: slice.teamMode ? t.ok : t.primary,
+                    title: 'Agent Team 协作',
+                    trailingText: slice.teamMode ? '已开启' : '多代理并行',
+                    onTap: () {
+                      unawaited(ctrl.setTeamMode(!slice.teamMode));
+                    },
+                  ),
+                  if (slice.hostIsLocal && GrassBagNativeBridge.instance.isAndroidNative) ...[
+                    Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
+                    _PopoverActionRow(
+                      icon: CupertinoIcons.device_phone_portrait,
+                      iconColor: t.ok,
+                      title: '操控本机屏幕',
+                      trailingText: '填入指令模板',
+                      onTap: () {
+                        widget.onClose();
+                        ctrl.insertComposerQuote(
+                          '请使用手机屏幕操控能力（无障碍 / Shizuku / ADB）帮我在本机完成以下操作：',
+                          sourceLabel: 'Android 真机操控',
+                        );
+                      },
+                    ),
+                  ],
+                  Divider(height: 0.5, indent: 52, endIndent: 12, color: t.sep),
+                  Semantics(
+                    toggled: slice.planMode,
+                    label: '计划模式',
+                    hint: '先规划步骤再动手执行',
+                    child: GrassBagSpringTap(
+                      pressedScale: 0.985,
+                      enablePointerGlow: false,
+                      haptic: true,
+                      borderRadius: 12,
+                      onTap: () {
+                        unawaited(ctrl.setPlanMode(!slice.planMode));
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        child: Row(
+                          children: [
+                            GrassBagSquircleIcon(
+                              icon: CupertinoIcons.list_bullet_indent,
+                              color: t.dusk,
+                              size: 30,
+                              iconSize: 15,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '计划模式',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w500,
+                                      color: t.text,
+                                    ),
+                                  ),
+                                  Text(
+                                    '先规划步骤再动手执行',
+                                    style: TextStyle(fontSize: 11.5, color: t.text3),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            GrassBagGlassSwitch(
+                              value: slice.planMode,
+                              tier: slice.glassTier,
+                              onChanged: ctrl.setPlanMode,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

@@ -294,8 +294,12 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 200));
       await tester.tap(find.byKey(const ValueKey('composer-plus-btn')));
+      // Mount the incoming transition before advancing its clock. Invisible
+      // controls at progress 0 must no longer receive the next tap.
+      await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
 
+      expect(find.byKey(const ValueKey('composer-plus-more')).hitTestable(), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('composer-plus-more')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
@@ -1579,8 +1583,10 @@ void main() {
           text: '帮我看看@main.dart',
           selection: TextSelection.collapsed(offset: 7), // cursor at `帮我看看@ma|in.dart`
         );
+        await tester.pump();
         await tester.pump(const Duration(milliseconds: 220));
         expect(find.text('main_controller.dart'), findsOneWidget);
+        expect(find.text('main_controller.dart').hitTestable(), findsOneWidget);
         expect(find.text('lib'), findsOneWidget);
         await tester.tap(find.text('main_controller.dart'));
         await tester.pumpAndSettle();
@@ -3171,8 +3177,10 @@ void main() {
             allowFreeText: true,
           ),
         );
+        await tester.pump();
         await tester.pump(const Duration(milliseconds: 350));
         expect(find.text('方案 A'), findsOneWidget);
+        expect(find.text('方案 A').hitTestable(), findsOneWidget);
         final questionEditable = find.descendant(
           of: find.byType(GrassBagTextField).first,
           matching: find.byType(EditableText),

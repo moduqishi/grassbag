@@ -1741,11 +1741,16 @@ class GrassBagMaterializeScope extends InheritedWidget {
     super.key,
     this.progress,
     this.animation,
+    this.fadeForeground = false,
     required super.child,
   });
 
   final double? progress;
   final Animation<double>? animation;
+
+  // Only the Android material transition delegates its content fade to the
+  // lens. Chat stages and directional transitions already fade the whole page.
+  final bool fadeForeground;
 
   static Animation<double>? animationOf(BuildContext context) {
     return context
@@ -1762,7 +1767,9 @@ class GrassBagMaterializeScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(GrassBagMaterializeScope oldWidget) =>
-      oldWidget.progress != progress || oldWidget.animation != animation;
+      oldWidget.progress != progress ||
+      oldWidget.animation != animation ||
+      oldWidget.fadeForeground != fadeForeground;
 }
 
 /// Unified iOS 26 materialization transition across Liquid, Frosted, and Solid tiers.
@@ -1860,9 +1867,8 @@ class _GrassBagMaterializeTransitionState
         ),
       );
     }
-    // On Android Kyant0 Liquid Glass, `KyantInteractiveGlassSurface` subscribes directly to
-    // `GrassBagMaterializeScope.animationOf(context)` and ramps shader `visibility` (0 -> 1)
-    // in lock-step without opening `GlassMaterializeTransition`'s offscreen saveLayer!
+    // Fade the foreground *inside* each lens. Wrapping the backdrop in an
+    // opacity layer instead would separate it from the content it samples.
     if (GrassBagGlassConfig.useKyantLiquidEngine &&
         effectiveTier == GrassBagGlassTier.liquid) {
       final body = (!reduceMotion && widget.scaleFrom != 1.0)
@@ -1874,6 +1880,7 @@ class _GrassBagMaterializeTransitionState
           : widget.child;
       return GrassBagMaterializeScope(
         animation: widget.animation,
+        fadeForeground: true,
         child: body,
       );
     }
@@ -1974,12 +1981,21 @@ class GrassBagGlass extends StatelessWidget {
   final Color? tintColor;
   final Clip clipBehavior;
 
+  static Widget _revealForeground(double visibility, Widget child) {
+    return AbsorbPointer(
+      absorbing: visibility <= 0.001,
+      child: GrassBagControlledOpacity(opacity: visibility, child: child),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
     final effectiveTier = resolveEffectiveGlassTier(context, tier);
     final highContrast = MediaQuery.highContrastOf(context);
-    final materializeAnim = GrassBagMaterializeScope.animationOf(context);
+    final materialize =
+        context.dependOnInheritedWidgetOfExactType<GrassBagMaterializeScope>();
+    final materializeAnim = materialize?.animation;
 
     if (effectiveTier == GrassBagGlassTier.solid) {
       final innerChild = (padding != null || alignment != null || width != null || height != null)
@@ -2171,6 +2187,7 @@ class GrassBagGlass extends StatelessWidget {
         );
       }
       final isCapsuleKyant = !isOval && borderRadius >= 900;
+      final reveal = materializeAnim != null && materialize!.fadeForeground;
       return KyantInteractiveGlassSurface(
         style: kyantStyle,
         borderRadius: BorderRadius.circular(borderRadius),
@@ -2183,8 +2200,10 @@ class GrassBagGlass extends StatelessWidget {
         alignment: alignment,
         visibility: materializeAnim == null ? GrassBagMaterializeScope.progressOf(context) : 1.0,
         materializeAnimation: materializeAnim,
+        foregroundBuilder: reveal ? _revealForeground : null,
         clipBehavior: clipBehavior,
-        child: child,
+        // Consume this transition once, not again on every inset button.
+        child: reveal ? GrassBagMaterializeScope(child: child) : child,
       );
     }
 

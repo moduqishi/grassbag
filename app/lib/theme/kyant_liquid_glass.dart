@@ -2475,6 +2475,7 @@ class KyantInteractiveGlassSurface extends StatefulWidget {
     this.alignment,
     this.visibility = 1.0,
     this.materializeAnimation,
+    this.foregroundBuilder,
     this.clipBehavior = Clip.none,
     this.markAsGlassAncestor = true,
   });
@@ -2491,6 +2492,10 @@ class KyantInteractiveGlassSurface extends StatefulWidget {
   final AlignmentGeometry? alignment;
   final double visibility;
   final Animation<double>? materializeAnimation;
+
+  /// Composite the cached foreground using the material's clamped progress
+  /// in the same frame, without another animation listener or backdrop pass.
+  final Widget Function(double visibility, Widget child)? foregroundBuilder;
   final Clip clipBehavior;
   final bool markAsGlassAncestor;
 
@@ -2613,7 +2618,7 @@ class _KyantInteractiveGlassSurfaceState extends State<KyantInteractiveGlassSurf
           pressIntensity: widget.interactiveGlow ? press : 0.0,
           clipBehavior: widget.clipBehavior,
           markAsGlassAncestor: widget.markAsGlassAncestor,
-          child: child!,
+          child: widget.foregroundBuilder?.call(vis, child!) ?? child!,
         );
       },
     );

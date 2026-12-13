@@ -518,6 +518,14 @@ Navigation.present(
       await tester.pump(const Duration(milliseconds: 300));
       expect(tester.takeException(), isNull);
 
+      expect(find.text('AI 创建'), findsOneWidget);
+      expect(find.text('导入'), findsOneWidget);
+      expect(find.text('AI 技能中心'), findsNothing);
+      await tester.tap(find.text('开发工具'));
+      await tester.pumpAndSettle();
+      expect(find.text('新建 Scripting TSX'), findsOneWidget);
+      expect(find.text('新建声明式 JSON'), findsOneWidget);
+      expect(find.text('内置 AI Skill'), findsOneWidget);
       expect(find.textContaining('AI 技能中心'), findsOneWidget);
 
       // Open AI 技能中心 sheet and verify GrassBagGlassSwitch (zero raw CupertinoSwitch!)

@@ -3540,54 +3540,71 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
     final diagCount = _project.diagnostics.length;
     final bottomInset = MediaQuery.paddingOf(context).bottom;
     final lang = _languageLabel(_project.activeFile);
+    final label = isWide
+        ? lang
+        : switch (lang) {
+            'TypeScript JSX' => 'TSX',
+            'JavaScript JSX' => 'JSX',
+            'TypeScript' => 'TS',
+            'JavaScript' => 'JS',
+            _ => lang,
+          };
 
     return Container(
       padding: EdgeInsets.fromLTRB(14, 5, 14, math.max(6.0, bottomInset)),
       child: Row(
         children: [
-          GrassBagSpringTap(
-            borderRadius: 8,
-            onTap: () => setState(() {
-              if (isWide) {
-                _showBottomDrawer = true;
-                _bottomTab = _BottomDrawerTab.problems;
-              } else {
-                _mobileTab = 3;
-                _bottomTab = _BottomDrawerTab.problems;
-              }
-            }),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
+          Expanded(
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Icon(
-                  diagCount == 0
-                      ? CupertinoIcons.checkmark_circle_fill
-                      : CupertinoIcons.exclamationmark_triangle_fill,
-                  size: 12.5,
-                  color: diagCount == 0 ? t.ok : t.err,
+                GrassBagSpringTap(
+                  borderRadius: 8,
+                  onTap: () => setState(() {
+                    if (isWide) {
+                      _showBottomDrawer = true;
+                      _bottomTab = _BottomDrawerTab.problems;
+                    } else {
+                      _mobileTab = 3;
+                      _bottomTab = _BottomDrawerTab.problems;
+                    }
+                  }),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        diagCount == 0
+                            ? CupertinoIcons.checkmark_circle_fill
+                            : CupertinoIcons.exclamationmark_triangle_fill,
+                        size: 12.5,
+                        color: diagCount == 0 ? t.ok : t.err,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        diagCount == 0 ? '0 错误' : '$diagCount 错误',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: diagCount == 0 ? t.text3 : t.err,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(width: 4),
                 Text(
-                  diagCount == 0 ? '0 错误' : '$diagCount 错误',
+                  '行 $_cursorLine, 列 $_cursorCol',
                   style: TextStyle(
                     fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: diagCount == 0 ? t.text3 : t.err,
+                    color: t.text3,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
               ],
             ),
           ),
           const SizedBox(width: 12),
-          Text(
-            '行 $_cursorLine, 列 $_cursorCol',
-            style: TextStyle(
-              fontSize: 11,
-              color: t.text3,
-              fontFeatures: const [FontFeature.tabularFigures()],
-            ),
-          ),
-          const Spacer(),
           if (isWide) ...[
             Text(
               '${_project.files.length} 文件',
@@ -3596,7 +3613,8 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
             const SizedBox(width: 12),
           ],
           Text(
-            lang,
+            label,
+            semanticsLabel: lang,
             style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: t.text3),
           ),
         ],

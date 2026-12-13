@@ -141,7 +141,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
 
     await showGrassBagSheet<void>(
       context,
-      title: '导入 iOS Scripting / 小程序包',
+      title: '导入小程序',
       subtitle: '支持官方 .scripting / .zip（单包或多脚本合集）、.tsx、scripting:// 与 GitHub 链接',
       icon: CupertinoIcons.tray_arrow_down_fill,
       bodyBuilder: (sheetCtx) {
@@ -199,7 +199,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                         iconSize: 17,
                         filled: true,
                       ),
-                      title: const Text('从剪贴板智能导入'),
+                      title: const Text('从剪贴板导入'),
                       subtitle: const Text('自动识别 TSX 代码、JSON 配置、scripting:// 或直链'),
                       showChevron: true,
                       onTap: busy
@@ -282,53 +282,46 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     urlCtrl.dispose();
   }
 
-  Future<void> _showCreatePickerSheet() async {
-    await showGrassBagSheet<void>(
+  Future<void> _showDeveloperTools() async {
+    final action = await showGrassBagSheet<String>(
       context,
-      title: '新建原生小程序',
-      subtitle: '选择 Scripting TSX 脚本模式或声明式 JSON 模式',
-      icon: CupertinoIcons.plus_app_fill,
+      title: '开发工具',
+      icon: CupertinoIcons.chevron_left_slash_chevron_right,
       bodyBuilder: (sheetCtx) {
         final t = GrassBagTokens.of(sheetCtx);
+        final count = GbMiniAppSkillRegistry.instance.enabledSkills.length;
+        Widget tool(String id, IconData icon, Color tint, String title, String hint) =>
+            GrassBagListTile(
+              leading: GrassBagSquircleIcon(icon: icon, color: tint, size: 34, iconSize: 17, filled: true),
+              title: Text(title),
+              subtitle: Text(hint),
+              showChevron: true,
+              onTap: () => Navigator.of(sheetCtx).pop(id),
+            );
         return GrassBagSheetSection(
           dividerIndent: 52,
           children: [
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.sparkles,
-                color: t.primary,
-                size: 34,
-                iconSize: 17,
-                filled: true,
-              ),
-              title: const Text('新建 Scripting TSX 小程序（推荐）'),
-              subtitle: const Text('兼容 iOS Scripting 语法 · React Hooks · 多文件模块 · 权限按需申请'),
-              showChevron: true,
-              onTap: () {
-                Navigator.of(sheetCtx).pop();
-                unawaited(_openEditor(createBlankScriptingTemplate()));
-              },
-            ),
-            GrassBagListTile(
-              leading: GrassBagSquircleIcon(
-                icon: CupertinoIcons.cube_box,
-                color: t.dusk,
-                size: 34,
-                iconSize: 17,
-                filled: true,
-              ),
-              title: const Text('新建声明式 JSON 小程序'),
-              subtitle: const Text('GbUiProtocol v2 零代码配置 · 多页状态机 · 表达式绑定'),
-              showChevron: true,
-              onTap: () {
-                Navigator.of(sheetCtx).pop();
-                unawaited(_openEditor(createBlankMiniAppTemplate()));
-              },
-            ),
+            tool('tsx', CupertinoIcons.chevron_left_slash_chevron_right, t.primary,
+                '新建 Scripting TSX', '从空白项目开始编写脚本'),
+            tool('json', CupertinoIcons.cube_box, t.dusk, '新建声明式 JSON', '通过配置定义界面和交互'),
+            tool('skills', CupertinoIcons.bolt_fill, t.ok, 'AI 技能中心',
+                count == 0 ? '管理小程序提供的技能' : '已启用 $count 项技能'),
+            tool('guide', CupertinoIcons.book_fill, t.primary, '内置 AI Skill', '查看开发指南和调用示例'),
           ],
         );
       },
     );
+    if (!mounted) return;
+    switch (action) {
+      case 'tsx':
+        await _openEditor(createBlankScriptingTemplate());
+      case 'json':
+        await _openEditor(createBlankMiniAppTemplate());
+      case 'skills':
+        await _showAiSkillsCenterSheet();
+      case 'guide':
+        await _showBuiltInSkillSheet();
+    }
   }
 
   Future<void> _showAiBuilderSheet() async {
@@ -1120,6 +1113,39 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     };
   }
 
+  Widget _studioActions(BuildContext context, GrassBagGlassTier tier) {
+    final scale = MediaQuery.textScalerOf(context).scale(14);
+    final height = scale > 20 ? scale + 28 : 48.0;
+    final create = GrassBagPrimaryGlassButton(
+      label: 'AI 创建',
+      icon: CupertinoIcons.sparkles,
+      height: height,
+      tier: tier,
+      onTap: _showAiBuilderSheet,
+    );
+    final importButton = GrassBagSecondaryGlassButton(
+      label: '导入',
+      icon: CupertinoIcons.tray_arrow_down_fill,
+      height: height,
+      tier: tier,
+      onTap: _showImportHubSheet,
+    );
+    return LayoutBuilder(builder: (_, bounds) {
+      if (bounds.maxWidth < 10 * scale + 110) {
+        return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          create,
+          const SizedBox(height: 8),
+          importButton,
+        ]);
+      }
+      return Row(children: [
+        Expanded(child: create),
+        const SizedBox(width: 10),
+        Expanded(child: importButton),
+      ]);
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final tier = ref.watch(appProvider.select((s) => s.glassTier));
@@ -1193,118 +1219,43 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              // Architecture Hero Card
                               GrassBagCard(
                                 borderRadius: 22,
-                                padding: const EdgeInsets.all(16),
+                                padding: const EdgeInsets.fromLTRB(14, 14, 14, 4),
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.stretch,
                                   children: [
-                                    Row(
-                                      children: [
-                                        GrassBagSquircleIcon(
-                                          icon: CupertinoIcons.cube_box_fill,
-                                          color: t.primary,
-                                          size: 44,
-                                          iconSize: 21,
-                                          filled: true,
-                                        ),
-                                        const SizedBox(width: 13),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
-                                            children: [
-                                              Row(
-                                                children: [
-                                                  Flexible(
-                                                    child: Text(
-                                                      '小程序工坊',
-                                                      maxLines: 1,
-                                                      overflow: TextOverflow.ellipsis,
-                                                      style: TextStyle(
-                                                        fontSize: 16,
-                                                        fontWeight: FontWeight.w700,
-                                                        letterSpacing: -0.25,
-                                                        color: t.text,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 8),
-                                                  GrassBagUiAdapter.of(ctx).buildBadge(
-                                                    ctx,
-                                                    label: 'Scripting',
-                                                    tone: GbSemanticTone.accent,
-                                                  ),
-                                                ],
+                                    _studioActions(context, tier),
+                                    const SizedBox(height: 6),
+                                    TextButton(
+                                      key: const ValueKey('studio-developer-tools'),
+                                      onPressed: _showDeveloperTools,
+                                      style: TextButton.styleFrom(
+                                        foregroundColor: t.text2,
+                                        minimumSize: const Size(48, 48),
+                                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          const Icon(CupertinoIcons.chevron_left_slash_chevron_right, size: 17),
+                                          const SizedBox(width: 9),
+                                          Text('开发工具', style: TextStyle(fontSize: 14, color: t.text)),
+                                          if (MediaQuery.textScalerOf(ctx).scale(14) < 17)
+                                            Expanded(
+                                              child: Text(
+                                                'TSX、JSON 和技能',
+                                                maxLines: 1,
+                                                textAlign: TextAlign.end,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(color: t.text2, fontWeight: FontWeight.w400, fontSize: 12.5),
                                               ),
-                                              const SizedBox(height: 3),
-                                              Text(
-                                                '说说想做什么，或导入 .scripting 项目。保存前先检查依赖和权限。',
-                                                style: TextStyle(
-                                                  fontSize: 12.5,
-                                                  height: 1.42,
-                                                  color: t.text2,
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    const SizedBox(height: 14),
-                                    Wrap(
-                                      spacing: 8,
-                                      runSpacing: 8,
-                                      children: [
-                                        GrassBagPrimaryGlassButton(
-                                          label: '用 AI 构建小程序',
-                                          icon: CupertinoIcons.sparkles,
-                                          height: 38,
-                                          tier: tier,
-                                          onTap: _showAiBuilderSheet,
-                                        ),
-                                        GrassBagSecondaryGlassButton(
-                                          label: '导入 .scripting / 链接',
-                                          icon: CupertinoIcons.tray_arrow_down_fill,
-                                          height: 38,
-                                          tier: tier,
-                                          onTap: _showImportHubSheet,
-                                        ),
-                                        GrassBagSecondaryGlassButton(
-                                          label: '新建 Scripting TSX',
-                                          icon: CupertinoIcons.chevron_left_slash_chevron_right,
-                                          height: 38,
-                                          tier: tier,
-                                          onTap: () => _openEditor(createBlankScriptingTemplate()),
-                                        ),
-                                        GrassBagSecondaryGlassButton(
-                                          label: '从剪贴板导入',
-                                          icon: CupertinoIcons.doc_on_clipboard,
-                                          height: 38,
-                                          tier: tier,
-                                          onTap: _importFromClipboard,
-                                        ),
-                                        ListenableBuilder(
-                                          listenable: GbMiniAppSkillRegistry.instance,
-                                          builder: (_, __) {
-                                            final cnt = GbMiniAppSkillRegistry.instance.enabledSkills.length;
-                                            return GrassBagSecondaryGlassButton(
-                                              label: cnt > 0 ? 'AI 技能中心 ($cnt)' : 'AI 技能中心',
-                                              icon: CupertinoIcons.bolt_fill,
-                                              height: 38,
-                                              tier: tier,
-                                              onTap: _showAiSkillsCenterSheet,
-                                            );
-                                          },
-                                        ),
-                                        GrassBagSecondaryGlassButton(
-                                          label: '内置 AI Skill',
-                                          icon: CupertinoIcons.book_fill,
-                                          height: 38,
-                                          tier: tier,
-                                          onTap: _showBuiltInSkillSheet,
-                                        ),
-                                      ],
+                                            )
+                                          else
+                                            const Spacer(),
+                                          const SizedBox(width: 6),
+                                          Icon(CupertinoIcons.chevron_right, size: 13, color: t.text3),
+                                        ],
+                                      ),
                                     ),
                                   ],
                                 ),
@@ -1323,7 +1274,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                 Padding(
                                   padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
                                   child: Text(
-                                    '我的自定义原生应用（${customApps.length}）',
+                                    '我的小程序（${customApps.length}）',
                                     style: TextStyle(
                                       fontSize: 12.5,
                                       fontWeight: FontWeight.w600,
@@ -1339,7 +1290,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                                 Padding(
                                   padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
                                   child: Text(
-                                    '内置官方示例小程序（可一键运行、查权限或二次定制）',
+                                    '示例小程序',
                                     style: TextStyle(
                                       fontSize: 12.5,
                                       fontWeight: FontWeight.w600,
@@ -1360,18 +1311,11 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                     left: 0,
                     right: 0,
                     child: GrassBagUnifiedHeader(
-                      title: '小程序与应用工坊',
-                      subtitle: '$totalCount 个原生应用 · 支持 .scripting 包',
+                      title: '小程序工坊',
+                      subtitle: '$totalCount 个应用 · 支持 .scripting',
                       tier: tier,
                       scrollProgressListenable: scrollProgress,
                       onBack: () => Navigator.of(ctx).pop(),
-                      trailing: GrassBagGlassCircleButton(
-                        icon: CupertinoIcons.plus,
-                        tooltip: '新建自定义小程序',
-                        tier: tier,
-                        useOwnLayer: false,
-                        onTap: _showCreatePickerSheet,
-                      ),
                     ),
                   ),
                   const GrassBagToastOverlay(bottomOffset: 28),

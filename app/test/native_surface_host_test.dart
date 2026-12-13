@@ -257,6 +257,42 @@ void main() {
     }, variant: TargetPlatformVariant.only(platform));
   }
 
+  for (final platform in [TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.macOS]) {
+    testWidgets('settings permission is complete and separate from title at 320: $platform', (tester) async {
+      tester.view.physicalSize = const Size(320, 760);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      runner.seeded = true;
+      await tester.pumpWidget(_app(SettingsPage(onOpenWebUi: () {})));
+      await tester.pumpAndSettle();
+      final c = ProviderScope.containerOf(tester.element(find.byType(SettingsPage))).read(appProvider.notifier);
+      for (final level in kPermissionTiers) {
+        c.state = c.state.copyWith(activePermissionId: level.id);
+        await tester.pumpAndSettle();
+        final summary = '标准模式 · ${level.name}';
+        if (platform == TargetPlatform.android) {
+          final line = find.text(summary);
+          expect(line, findsOneWidget);
+          expect(tester.getTopLeft(line).dy, greaterThanOrEqualTo(tester.getBottomLeft(find.text('通用与对话')).dy));
+          expect(tester.widget<Text>(line).maxLines, isNull);
+          expect(tester.widget<Text>(line).overflow, isNot(TextOverflow.ellipsis));
+          expect(runner.views, isEmpty);
+        } else {
+          final initial = _nodes(runner.frames.first['tree'] as Map)
+              .singleWhere((n) => (n['id'] as String).endsWith(':general'));
+          final latest = runner.frames.last;
+          final props = latest['tree'] == null
+              ? latest['props'][initial['id']]
+              : _nodes(latest['tree'] as Map).singleWhere((n) => n['id'] == initial['id'])['props'];
+          expect(props['subtitle'], summary);
+          expect(props['warn'], level.risky);
+          expect(props['preview'], isNot(true));
+        }
+        expect(tester.takeException(), isNull);
+      }
+    }, variant: TargetPlatformVariant.only(platform));
+  }
+
   testWidgets(
       'native header shares the settings host; back clears search, then pops',
       (tester) async {
@@ -271,6 +307,9 @@ void main() {
     await tester.pumpAndSettle();
     final root = runner.frames.first['tree'] as Map;
     expect(root['props']['nativeBack'], true);
+    final general = _nodes(root).singleWhere((n) => (n['id'] as String).endsWith(':general'));
+    expect(general['props']['subtitle'], '标准模式 · 工作区内修改');
+    expect(general['props']['preview'], isNot(true));
     expect(
         _nodes(root).where((n) =>
             n['props']['icon'] == 'desktopcomputer' &&

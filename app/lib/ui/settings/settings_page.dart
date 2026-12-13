@@ -822,7 +822,11 @@ class _SettingsNavList extends ConsumerWidget {
           _ => (CupertinoIcons.slider_horizontal_3, t.text2),
         };
 
+    bool permissionSummary(SettingsSection sec) =>
+        sec == SettingsSection.general || sec == SettingsSection.permissions;
+
     bool needsBadgeFor(SettingsSection sec) =>
+        (sec == SettingsSection.general && state.activePermission.risky) ||
         sec == SettingsSection.model &&
         state.isDshConnected &&
         !state.hydratingDomains &&
@@ -1217,7 +1221,14 @@ class _SettingsNavList extends ConsumerWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                       ),
-                      trailing: Row(
+                      // Never compress the active permission into a trailing ellipsis.
+                      // The native item already uses a multiline subtitle for this same value.
+                      subtitle: permissionSummary(item.$1)
+                          ? Text(item.$5, softWrap: true,
+                              style: TextStyle(color: item.$6 ? t.warn : t.text2, height: 1.4, fontSize: 13))
+                          : null,
+                      showChevron: permissionSummary(item.$1) && !isSplit,
+                      trailing: permissionSummary(item.$1) ? null : Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           if (item.$6)

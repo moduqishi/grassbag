@@ -449,20 +449,60 @@ export default function App(){return <Text background={color}>{flag}</Text>}''',
     await teardown(tester);
   });
 
+  for (final scripting in [true, false]) {
+    testWidgets('studio at 320: two primary actions, developer tools open editor, scripting: $scripting',
+        (tester) async {
+      final c = ProviderContainer();
+      addTearDown(c.dispose);
+      await mount(tester, c, const MiniAppsCenterPage());
+      tester.view.physicalSize = const Size(320, 695);
+      await settle(tester);
+      final edit = scripting ? '新建 Scripting TSX' : '新建声明式 JSON';
+      expect(find.text(edit), findsNothing);
+      expect(find.text('从剪贴板导入'), findsNothing);
+      expect(find.text('AI 技能中心'), findsNothing);
+      expect(tester.getTopLeft(find.text('全部应用')).dy, lessThan(320));
+      final developer = find.byKey(const ValueKey('studio-developer-tools'));
+      expect(tester.getSize(developer).height, greaterThanOrEqualTo(48));
+      expect(tester.getCenter(find.text('AI 创建')).dy,
+          closeTo(tester.getCenter(find.text('导入')).dy, 1));
+      await tap(tester, '开发工具');
+      await tap(tester, edit);
+      expect(find.byType(MiniAppStudioIdePage), findsOneWidget);
+      expect(tester.widget<MiniAppStudioIdePage>(find.byType(MiniAppStudioIdePage)).initialPackage.isScripting,
+          scripting);
+      expect(find.text(scripting ? 'TSX' : 'JSON'), findsWidgets);
+      if (scripting) expect(find.bySemanticsLabel(RegExp('TypeScript JSX')), findsWidgets);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 248);
+      await settle(tester);
+      expect(find.text('行 1, 列 1'), findsOneWidget);
+      expect(registry.customApps, isEmpty);
+      await teardown(tester);
+    });
+  }
+
   testWidgets('real hub: clipboard import is inert until confirmed and never launches itself',
       (tester) async {
     final c = ProviderContainer();
     addTearDown(c.dispose);
     final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(SystemChannels.platform,
-        (call) async => call.method == 'Clipboard.getData' ? {'text': '// @name 小样例\n$_demo'} : null);
+    int reads = 0;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method != 'Clipboard.getData') return null;
+      reads++;
+      return {'text': '// @name 小样例\n$_demo'};
+    });
     addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform, null));
     await mount(tester, c, const MiniAppsCenterPage());
+    await tap(tester, '导入');
+    expect(reads, 0, reason: 'Opening Import must not inspect the clipboard');
     await tap(tester, '从剪贴板导入');
+    expect(reads, 1);
     expect(find.text('检查小程序'), findsOneWidget);
     expect(registry.customApps, isEmpty);
     await tap(tester, '取消导入');
     expect(registry.customApps, isEmpty);
+    await tap(tester, '导入');
     await tap(tester, '从剪贴板导入');
     await tap(tester, '保存副本，不运行');
     expect(registry.customApps.single.name, '小样例');
@@ -612,7 +652,7 @@ export default function App(){return <Text background={color}>{flag}</Text>}''',
     final ctrl = c.read(appProvider.notifier);
     ctrl.prefillComposerPrompt('别覆盖原草稿');
     await mount(tester, c, const MiniAppsCenterPage());
-    await tap(tester, '用 AI 构建小程序');
+    await tap(tester, 'AI 创建');
     expect(find.text('Scripting TSX（推荐）'), findsNothing);
     expect(find.textContaining('当前未连接'), findsOneWidget);
     await tap(tester, '习惯打卡');

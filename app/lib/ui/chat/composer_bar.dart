@@ -20,6 +20,7 @@ import '../../ui_adapter/ui_adapter.dart';
 import '../common/file_preview_sheet.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/preview_highlight_utils.dart';
+import 'composer_draft_warning.dart';
 import 'composer_queue.dart';
 
 final RegExp _toolFilePathExtractRe = RegExp(
@@ -4221,20 +4222,29 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       _draftScopeWasTemporary = snap.isTemporaryChat;
       _draftScopeHostId = draftHostId;
       _draftScopeSessionId = draftSessionId;
-      _hasUnsyncedDraftEdit = true;
-      _draftSyncTimer = Timer(const Duration(milliseconds: 400), () {
-        if (!mounted || widget.editingContextNotifier?.value != null) return;
-        final cur = ref.read(appProvider);
-        if (cur.activeHostId != draftHostId || cur.sessionRenderGen != draftRenderGen) {
-          return;
-        }
-        _hasUnsyncedDraftEdit = false;
-        final ctrl = ref.read(appProvider.notifier);
-        final latest = _serializedDraftText();
-        if (ctrl.getComposerDraftForActiveHost() != latest) {
-          ctrl.setComposerDraftForActiveHost(latest);
-        }
-      });
+      final ctrl = ref.read(appProvider.notifier);
+      final scope = ctrl.activeDraftScope;
+      if (scope != null && ctrl.draftSaves.failed(scope)) {
+        // While a failed save is visible, a retry can complete even before
+        // the typing debounce. Advance the revision in memory now so a stale
+        // success can't dismiss this warning. Disk writes remain debounced.
+        _flushDraftSync();
+      } else {
+        _hasUnsyncedDraftEdit = true;
+        _draftSyncTimer = Timer(const Duration(milliseconds: 400), () {
+          if (!mounted || widget.editingContextNotifier?.value != null) return;
+          final cur = ref.read(appProvider);
+          if (cur.activeHostId != draftHostId || cur.sessionRenderGen != draftRenderGen) {
+            return;
+          }
+          _hasUnsyncedDraftEdit = false;
+          final ctrl = ref.read(appProvider.notifier);
+          final latest = _serializedDraftText();
+          if (ctrl.getComposerDraftForActiveHost() != latest) {
+            ctrl.setComposerDraftForActiveHost(latest);
+          }
+        });
+      }
     }
     final nextHasText = raw.trim().isNotEmpty;
     final cursor = val.selection.isValid
@@ -7892,6 +7902,24 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     child: Column(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
+                                    if ((widget.editingContextNotifier?.value == null
+                                        ? ctrl.activeDraftScope : null) case final scope?)
+                                      ComposerDraftWarning(
+                                        status: ctrl.draftSaves,
+                                        scope: scope,
+                                        isClear: () => widget.controller.text.isEmpty,
+                                        onRetry: () {
+                                          if (!mounted || widget.editingContextNotifier?.value != null ||
+                                              _editorScope(ref.read(appProvider)) != state.editorScope ||
+                                              ctrl.activeDraftScope != scope) {
+                                            return;
+                                          }
+                                          // Include edits made inside the typing debounce. Never
+                                          // replace editor text, send, or dismiss the keyboard.
+                                          _flushDraftSync();
+                                          ctrl.retryComposerDraft(scope);
+                                        },
+                                      ),
                                     GrassBagSmoothDisclosure(
                                       expanded:
                                           state.offlineUnsentNotice != null &&

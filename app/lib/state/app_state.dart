@@ -30,6 +30,7 @@ import 'approval_policy.dart';
 import 'chat_outbox.dart';
 import 'default_fixtures.dart';
 import 'domain_models.dart';
+import 'draft_save_status.dart';
 import 'dsh_catalog.dart';
 
 export 'package:gbridge_client/gbridge_client.dart' show ConnectionPhase;
@@ -5330,9 +5331,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   // sessionDrafts is an insertion-ordered map, oldest edit first. Keep the old
   // composerDraft alias in sync so an evicted new-chat draft cannot reappear.
-  void _commitDrafts(Map<String, dynamic> host, Map<String, dynamic> drafts) {
+  void _commitDrafts(String hostId, Map<String, dynamic> host, Map<String, dynamic> drafts) {
     while (drafts.length > _maxDraftsPerHost) {
-      drafts.remove(drafts.keys.first);
+      final evicted = drafts.keys.first;
+      drafts.remove(evicted);
+      draftSaves.forget((hostId, evicted));
     }
     if (drafts.isEmpty) {
       host.remove('sessionDrafts');
@@ -5371,7 +5374,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           drafts[edit.key as String] = edit.value;
         }
       }
-      _commitDrafts(merged, drafts);
+      _commitDrafts(entry.key, merged, drafts);
       _hostContexts[entry.key] = merged;
     }
     _clearedWhileLoading = null;
@@ -5450,7 +5453,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       drafts[scope] = text;
     }
-    _commitDrafts(entry, drafts);
+    _commitDrafts(hostId, entry, drafts);
+    draftSaves.edited((hostId, scope));
     // Debounce draft persistence even when clearing on Send so Frame 0 of the
     // send animation never blocks on synchronous SharedPreferences write.
     // App lifecycle pause/background already flushes immediately.
@@ -5541,14 +5545,50 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return out.isEmpty ? const {} : Map<String, SessionBranchNode>.unmodifiable(out);
   }
 
+  bool _contextReadFailed = false;
+  final draftSaves = DraftSaveStatus();
+
+  DraftScope? get activeDraftScope {
+    final host = state.activeHostId;
+    final sid = state.activeSessionId;
+    if (state.isTemporaryChat || _isEphemeralDraftScope(host, sid)) return null;
+    return (host, _draftScopeKey(sid));
+  }
+
+  /// Save just the current in-memory snapshot. Never send a message, switch
+  /// hosts, restore an older string, or act on a no-longer-visible scope.
+  void retryComposerDraft(DraftScope expected) {
+    if (activeDraftScope != expected || !draftSaves.beginRetry(expected)) return;
+    _persistHostContexts(immediate: true);
+  }
+
+  Future<Map<String, Map<String, dynamic>>?> _hydrateHostContexts() async {
+    final loaded = await GrassBagStorage.instance.tryLoadHostContexts();
+    if (!mounted) return loaded;
+    if (loaded == null) {
+      _contextReadFailed = true;
+      draftSaves.complete(draftSaves.snapshot(), saved: false);
+    } else {
+      _mergeInitialHostContexts(loaded);
+    }
+    return loaded;
+  }
+
   void _writeHostContexts() {
     if (!mounted) return;
     // A very early pause must not replace other hosts' drafts with a partial snapshot.
     if (_clearedWhileLoading != null) {
       _flushContextsAfterLoad = true;
+      if (_contextReadFailed && !state.isTemporaryChat) {
+        _contextReadFailed = false;
+        unawaited(_hydrateHostContexts());
+      }
       return;
     }
-    unawaited(GrassBagStorage.instance.saveHostContexts(_hostContexts));
+    final batch = draftSaves.snapshot();
+    unawaited(GrassBagStorage.instance.saveHostContexts(_hostContexts).then((saved) {
+      if (mounted) draftSaves.complete(batch, saved: saved);
+    }));
   }
 
   void _flushHostContextsNow() {
@@ -6562,10 +6602,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           : storage.loadSavedHosts(),
       preloadedInitialHostContexts != null
           ? Future.value(preloadedInitialHostContexts)
-          : storage.loadHostContexts().then((saved) {
-              if (mounted) _mergeInitialHostContexts(saved);
-              return saved;
-            }),
+          : _hydrateHostContexts(),
       storage.loadStartupSnapshot(),
       storage.loadOfflineHistory(),
     ]);
@@ -11495,6 +11532,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     });
 
     final activeHostId = state.activeHostId;
+    for (final id in allPurgedIds) {
+      draftSaves.forget((activeHostId, _draftScopeKey(id)));
+    }
     final hostCtxEntry = _hostContexts[activeHostId];
     final draftsMap = hostCtxEntry?['sessionDrafts'];
     final projects = hostCtxEntry?['miniAppProjects'];
@@ -17366,6 +17406,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           if (replaceHosts && imported.any((h) => h.isLocal)) {
             for (final prevEntry in existingById.entries) {
               if (!importedById.containsKey(prevEntry.key) && !prevEntry.value.isLocal) {
+                draftSaves.forgetHost(prevEntry.key);
                 if (_hostContexts.remove(prevEntry.key) != null) contextsDirty = true;
                 _sessionAttachmentsMemory.removeWhere((k, _) => k.startsWith('${prevEntry.key}::'));
                 unawaited(GrassBagNativeBridge.instance.deleteSecret('host_token_${prevEntry.key}'));
@@ -17384,6 +17425,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           for (final h in imported) {
             final prevHost = existingById[h.id];
             if (prevHost != null && normAddr(prevHost.address) != normAddr(h.address)) {
+              draftSaves.forgetHost(h.id);
               if (_hostContexts.remove(h.id) != null) contextsDirty = true;
               if (!h.isLocal) {
                 unawaited(GrassBagNativeBridge.instance.deleteSecret('host_token_${h.id}'));
@@ -27361,6 +27403,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final oldOrigin = _hostOriginKey(hostId);
     final originChanged = nextAddr.toLowerCase() != target.address.toLowerCase();
     if (originChanged) {
+      draftSaves.forgetHost(hostId);
       if (_hostContexts.remove(hostId) != null) {
         _persistHostContexts(immediate: true);
       }
@@ -27449,6 +27492,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final oldOrigin = _hostOriginKey(hostId);
     final originChanged = nextAddr.toLowerCase() != target.address.toLowerCase();
     if (originChanged) {
+      draftSaves.forgetHost(hostId);
       if (_hostContexts.remove(hostId) != null) {
         _persistHostContexts(immediate: true);
       }
@@ -27578,6 +27622,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   void removeRemoteHost(String hostId) {
     if (hostId == 'local') return;
     final wasActive = state.activeHostId == hostId;
+    draftSaves.forgetHost(hostId);
     _hostContexts.remove(hostId);
     _sessionAttachmentsMemory.removeWhere((k, _) => k.startsWith('$hostId::'));
     _hostProbeGen.remove(hostId);
@@ -29183,6 +29228,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _persistPrefsTimer?.cancel();
     _persistHostsTimer?.cancel();
     _persistHostContextsTimer?.cancel();
+    draftSaves.dispose();
     _offlineHistorySaveTimer?.cancel();
     _startupSnapshotSaveTimer?.cancel();
     for (final t in _sessionStreamRetryTimers.values) {

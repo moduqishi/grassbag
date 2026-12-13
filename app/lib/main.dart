@@ -98,7 +98,7 @@ Future<void> main() async {
   final results = await Future.wait<Object?>([
     GrassBagStorage.instance.loadPrefs(),
     GrassBagStorage.instance.loadSavedHosts(),
-    GrassBagStorage.instance.loadHostContexts(),
+    GrassBagStorage.instance.tryLoadHostContexts(),
   ]);
   final platformDark =
       ui.PlatformDispatcher.instance.platformBrightness == Brightness.dark;

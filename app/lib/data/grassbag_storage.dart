@@ -152,32 +152,87 @@ class GrassBagStorage {
     } catch (_) {}
   }
 
-  Future<Map<String, Map<String, dynamic>>> loadHostContexts() async {
+  Future<void>? _contextsTail;
+  // The legacy plugin mutates its in-memory cache *before* setString returns.
+  // On a rejected write, a getString cache hit must not become an acknowledgement.
+  ({SharedPreferences owner, String? previous})? _rejectedContexts;
+
+  Future<Map<String, Map<String, dynamic>>> loadHostContexts() async =>
+      await tryLoadHostContexts() ?? const {};
+
+  /// Null means unavailable, not an empty store. Don't replace other hosts'
+  /// drafts with a partial snapshot when early hydration cannot read them.
+  Future<Map<String, Map<String, dynamic>>?> tryLoadHostContexts() async {
     final p = await _prefs();
-    final raw = p?.getString(_kHostContextsKey);
-    if (raw == null || raw.isEmpty) return const {};
+    if (p == null) return null;
+    // A newer flush may have joined the queue during hydration. Do not read
+    // the plugin's optimistic cache while any write is still unacknowledged.
+    while (true) {
+      final pending = _contextsTail;
+      if (pending == null) break;
+      await pending;
+    }
     try {
+      final raw = _confirmedContexts(p);
+      if (raw == null || raw.isEmpty) return const {};
       final decoded = jsonDecode(raw);
-      if (decoded is! Map) return const {};
+      if (decoded is! Map) return null;
       final out = <String, Map<String, dynamic>>{};
       for (final entry in decoded.entries) {
-        if (entry.value is Map) {
-          out[entry.key.toString()] =
-              (entry.value as Map).map((k, v) => MapEntry(k.toString(), v));
-        }
+        if (entry.value is! Map) return null;
+        out[entry.key.toString()] = Map<String, dynamic>.from(entry.value as Map);
       }
       return out;
     } catch (_) {
-      return const {};
+      return null;
     }
   }
 
-  Future<void> saveHostContexts(Map<String, Map<String, dynamic>> contexts) async {
-    final p = await _prefs();
-    if (p == null) return;
+  String? _confirmedContexts(SharedPreferences prefs) {
+    final rejected = _rejectedContexts;
+    if (rejected != null && identical(rejected.owner, prefs)) return rejected.previous;
+    return prefs.getString(_kHostContextsKey);
+  }
+
+  /// Freeze the snapshot before waiting. Lifecycle flushes and debounced saves
+  /// share one ordered writer; a slow old write cannot land after a newer one.
+  Future<bool> saveHostContexts(Map<String, Map<String, dynamic>> contexts) {
+    final String encoded;
     try {
-      await p.setString(_kHostContextsKey, jsonEncode(contexts));
-    } catch (_) {}
+      encoded = jsonEncode(contexts);
+    } catch (_) {
+      return Future.value(false);
+    }
+    final epoch = _resetEpoch;
+    final pending = _contextsTail;
+    Future<bool> write() async {
+      if (pending != null) await pending;
+      final p = await _prefs();
+      if (p == null || epoch != _resetEpoch) return false;
+      final String? previous;
+      try {
+        previous = _confirmedContexts(p);
+      } catch (_) {
+        return false;
+      }
+      var saved = false;
+      try {
+        saved = await p.setString(_kHostContextsKey, encoded);
+      } catch (_) {
+        // Platform errors can contain request data. Never log or display them.
+      }
+      if (epoch != _resetEpoch) return false;
+      _rejectedContexts = saved ? null : (owner: p, previous: previous);
+      return saved;
+    }
+
+    final result = write();
+    late final Future<void> tail;
+    tail = result.then((_) {
+      if (identical(_contextsTail, tail)) _contextsTail = null;
+    });
+    _contextsTail = tail;
+    return result;
   }
 
   Future<Map<String, String>> _loadWebSecretsMap() async {
@@ -707,6 +762,8 @@ class GrassBagStorage {
 
   void resetCacheForTest() {
     _resetEpoch++;
+    _contextsTail = null;
+    _rejectedContexts = null;
     _outboxTail = null;
     _cachedPrefs = null;
     _webSecretLock = Future<void>.value();

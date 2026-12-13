@@ -11,6 +11,10 @@ import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
 import '../common/grassbag_sheets.dart';
 import 'mini_app_changes_page.dart';
+import 'mini_app_import_diagnostics.dart';
+
+(String, String?, int, bool) _importScope(GrassBagAppState state) =>
+    (state.activeHostId, state.activeSessionId, state.sessionRenderGen, state.isTemporaryChat);
 
 /// Common entry for Files, external links, the hub picker and clipboard.
 /// No evaluation, registry change or first launch on receipt.
@@ -21,6 +25,12 @@ Future<void> reviewIncomingMiniApp(
   String? clipboard,
 }) async {
   final ctrl = ref.read(appProvider.notifier);
+  final origin = _importScope(ref.read(appProvider));
+  if (origin.$4) {
+    ctrl.showToast('请退出临时对话后再导入小程序', tone: ToastTone.info);
+    return;
+  }
+  bool stillCurrent() => context.mounted && _importScope(ref.read(appProvider)) == origin;
   final registry = GbMiniAppRegistry.instance;
   final text = clipboard?.trim() ?? '';
   final isLink =
@@ -51,14 +61,14 @@ Future<void> reviewIncomingMiniApp(
       message: '将从 ${hosts.join("、")} 获取 ${sources.length} 个文件。只下载可信来源的脚本，确认前不会安装或运行。',
       confirmLabel: '下载并检查',
     );
-    if (!proceed || !context.mounted) return;
+    if (!proceed || !context.mounted || !stillCurrent()) return;
     result = await ScriptingPackageImporter.importFromUrl(url);
   } else if (incoming?.isFile == true) {
     result = await registry.reviewBytes(incoming!.bytes!, fileName: incoming.name);
   } else {
     result = await registry.reviewText(text);
   }
-  if (!context.mounted) return;
+  if (!context.mounted || !stillCurrent()) return;
   await showMiniAppReview(context, ref, result);
 }
 
@@ -149,100 +159,188 @@ Future<void> showMiniAppReview(
   ScriptingImportResult result,
 ) async {
   final ctrl = ref.read(appProvider.notifier);
+  final origin = _importScope(ref.read(appProvider));
+  if (origin.$4) return;
   final tier = ref.read(appProvider).glassTier;
+  final registry = GbMiniAppRegistry.instance;
   final apps = result.allPackages;
   final valid = result.ok && apps.isNotEmpty;
   final selected = <int>{if (valid && apps.length == 1) 0};
   final issues = [...result.errors, ...result.warnings];
-  final choice = await showGrassBagSheet<List<GbMiniAppPackage>>(
-    context,
-    title: valid ? '检查小程序' : '无法导入',
-    subtitle: valid ? '还没有运行任何代码。确认后将作为独立副本保存。' : '请先按提示修正文件，原有项目不会改变。',
-    icon: CupertinoIcons.shield_lefthalf_fill,
-    expandable: true,
-    bodyBuilder: (sheetCtx) {
-      final t = GrassBagTokens.of(sheetCtx);
-      return StatefulBuilder(
-          builder: (ctx, setState) => Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (apps.length > 1) Text('选择要保存的项目（${selected.length}/${apps.length}）'),
-                  for (final (i, pkg) in apps.indexed) ...[
-                    _PackageReview(
-                        pkg: pkg,
-                        selected: apps.length == 1 ? null : selected.contains(i),
-                        onSelect: (on) => setState(() {
-                              if (on) {
-                                selected.add(i);
-                              } else {
-                                selected.remove(i);
-                              }
-                            })),
-                    const SizedBox(height: 12),
-                  ],
-                  if (issues.isNotEmpty) ...[
-                    Text(valid ? '兼容性提示（${issues.length}）' : '检查结果',
-                        style: TextStyle(color: t.warn, fontWeight: FontWeight.w700)),
-                    for (final issue in issues.take(16))
-                      Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: SelectableText(issue,
-                            style: TextStyle(color: t.text2, fontSize: 13, height: 1.45)),
-                      ),
-                    if (issues.length > 16) Text('另有 ${issues.length - 16} 条提示，建议分批检查。'),
-                    const SizedBox(height: 12),
-                  ],
-                  if (valid) ...[
-                    Text('静态检查不能证明所有功能都可用。不会沿用旧项目数据或授权，AI 技能默认关闭。',
-                        style: TextStyle(color: t.text2, height: 1.5, fontSize: 13)),
-                    const SizedBox(height: 14),
-                    GrassBagPrimaryGlassButton(
-                      label: apps.length == 1 ? '保存副本，不运行' : '保存选中的 ${selected.length} 个副本',
-                      tier: tier,
-                      height: 46,
-                      icon: CupertinoIcons.tray_arrow_down_fill,
-                      onTap: selected.isEmpty
-                          ? null
-                          : () => Navigator.of(sheetCtx).pop([for (final i in selected) apps[i]]),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                  GrassBagSecondaryGlassButton(
-                    label: valid ? '取消导入' : '知道了',
-                    tier: tier,
-                    height: 44,
-                    onTap: () => Navigator.of(sheetCtx).pop(),
-                  ),
-                ],
-              ));
-    },
-  );
-  if (choice == null || choice.isEmpty || !context.mounted) return;
-  try {
-    final installed = await GbMiniAppRegistry.instance.installReviewed(choice);
-    if (context.mounted) {
-      ctrl.showToast('已保存 ${installed.length} 个副本，可在小程序工坊查看', tone: ToastTone.ok);
+  if (valid) {
+    try {
+      await registry.ensureLoaded();
+    } catch (_) {
+      if (context.mounted) ctrl.showToast('无法核对本机项目，请稍后重试', tone: ToastTone.error);
+      return;
     }
+  }
+  if (!context.mounted || _importScope(ref.read(appProvider)) != origin) return;
+  final plan = MiniAppImportPlan(registry.allApps, apps);
+  // Scan each source once, not on every collection checkbox toggle.
+  final permissions = <GbMiniAppPackage, List<GbMiniAppPermission>>{};
+  List<GbMiniAppPermission> detect(GbMiniAppPackage p) =>
+      permissions.putIfAbsent(p, () => GbMiniAppPermissionManager.detectPermissions(p));
+  final added = [
+    for (final row in plan.items)
+      if (row.previous == null)
+        const <GbMiniAppPermission>[]
+      else
+        detect(row.source).where((p) => !detect(row.previous!).contains(p)).toList(),
+  ];
+
+  // Retire this specific review (including any read-only source comparison)
+  // on a session switch. Never pop a newer unrelated dialog or route.
+  ModalRoute<dynamic>? review;
+  final details = <Route<void>>[];
+  bool expired = false;
+  bool current() => !expired && context.mounted && _importScope(ref.read(appProvider)) == origin;
+  void expire() {
+    expired = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      for (final route in [...details.reversed, if (review != null) review!]) {
+        if (route.isActive) route.navigator?.removeRoute(route);
+      }
+    });
+  }
+
+  final scope = ref.listenManual(appProvider.select(_importScope), (_, next) => expire());
+  Future<void> open(Widget child) async {
+    final parent = details.isEmpty ? review : details.last;
+    if (!current() || parent?.isCurrent != true) return;
+    final page = MaterialPageRoute<void>(builder: (_) => child);
+    details.add(page);
+    try {
+      await parent!.navigator!.push(page);
+    } finally {
+      details.remove(page);
+    }
+  }
+
+  try {
+    final choice = await showGrassBagSheet<Set<int>>(
+      context,
+      title: valid ? '检查小程序' : '无法导入',
+      subtitle: valid ? '还没有运行任何代码。确认后将作为独立副本保存。' : '请先按提示修正文件，原有项目不会改变。',
+      icon: CupertinoIcons.shield_lefthalf_fill,
+      expandable: true,
+      bodyBuilder: (sheetCtx) {
+        review = ModalRoute.of(sheetCtx);
+        if (expired) {
+          expire();
+          return const SizedBox.shrink();
+        }
+        void finish([Set<int>? items]) {
+          if (review?.isCurrent != true || details.isNotEmpty) return;
+          Navigator.of(sheetCtx).pop(items);
+        }
+
+        final t = GrassBagTokens.of(sheetCtx);
+        return StatefulBuilder(
+            builder: (ctx, setState) => Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (apps.length > 1) Text('选择要保存的项目（${selected.length}/${apps.length}）'),
+                    for (final (i, pkg) in apps.indexed) ...[
+                      _PackageReview(
+                          pkg: pkg,
+                          item: plan.items[i],
+                          detected: detect(pkg),
+                          added: added[i],
+                          openDetails: open,
+                          selected: apps.length == 1 ? null : selected.contains(i),
+                          onSelect: (on) => setState(() {
+                                if (on) {
+                                  selected.add(i);
+                                } else {
+                                  selected.remove(i);
+                                }
+                              })),
+                      const SizedBox(height: 12),
+                    ],
+                    if (issues.isNotEmpty) ...[
+                      Text(valid ? '兼容性提示（${issues.length}）' : '检查结果',
+                          style: TextStyle(color: t.warn, fontWeight: FontWeight.w700)),
+                      for (final issue in issues.take(16))
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: SelectableText(issue,
+                              style: TextStyle(color: t.text2, fontSize: 13, height: 1.45)),
+                        ),
+                      if (issues.length > 16)
+                        ImportDetailButton(
+                          label: '查看全部 ${issues.length} 条检查结果',
+                          onTap: () => open(ImportDetailsPage(issues: issues, openDetails: open)),
+                        ),
+                      const SizedBox(height: 12),
+                    ],
+                    if (valid) ...[
+                      Text('静态检查不能证明所有功能都可用。不会沿用旧项目数据或授权，AI 技能默认关闭。',
+                          style: TextStyle(color: t.text2, height: 1.5, fontSize: 13)),
+                      const SizedBox(height: 14),
+                      GrassBagPrimaryGlassButton(
+                        label: apps.length == 1 ? '保存副本，不运行' : '保存选中的 ${selected.length} 个副本',
+                        tier: tier,
+                        height: 48,
+                        icon: CupertinoIcons.tray_arrow_down_fill,
+                        onTap: selected.isEmpty ? null : () => finish(Set.unmodifiable(selected)),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    GrassBagSecondaryGlassButton(
+                      label: valid ? '取消导入' : '知道了',
+                      tier: tier,
+                      height: 48,
+                      onTap: () => finish(),
+                    ),
+                  ],
+                ));
+      },
+    );
+    if (choice == null || choice.isEmpty || !current()) return;
+    final installed = await registry.installSelection(plan, choice, stillCurrent: current);
+    if (!current()) return;
+    if (installed == null) {
+      ctrl.showToast('本机项目已变化，请重新检查后再保存', tone: ToastTone.warn);
+      return;
+    }
+    ctrl.showToast('已保存 ${installed.length} 个副本，可在小程序工坊查看', tone: ToastTone.ok);
   } catch (_) {
-    if (context.mounted) ctrl.showToast('未能保存，请检查存储空间后重试', tone: ToastTone.error);
+    if (current()) ctrl.showToast('未能保存，请检查存储空间后重试', tone: ToastTone.error);
+  } finally {
+    scope.close();
   }
 }
 
 class _PackageReview extends StatelessWidget {
-  const _PackageReview({required this.pkg, this.selected, this.onSelect});
+  const _PackageReview(
+      {required this.pkg,
+      this.selected,
+      this.onSelect,
+      this.item,
+      this.detected,
+      this.added = const [],
+      this.openDetails});
   final GbMiniAppPackage pkg;
   final bool? selected;
   final ValueChanged<bool>? onSelect;
+  final MiniAppImportItem? item;
+  final List<GbMiniAppPermission>? detected;
+  final List<GbMiniAppPermission> added;
+  final ValueChanged<Widget>? openDetails;
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final permissions = GbMiniAppPermissionManager.detectPermissions(pkg);
+    final permissions = detected ?? GbMiniAppPermissionManager.detectPermissions(pkg);
     final skills = GbMiniAppSkillSpec.extractFromPackage(pkg);
-    final denied = permissions.where((p) => p.risk != GbPermissionRisk.low).toList();
+    // The comparison already calls out new requests. Keep the rest visible
+    // without repeating a warning or implying any existing grant carries over.
+    final remaining = permissions.where((p) => !added.contains(p)).toList();
+    final warn = remaining.any((p) => p.risk != GbPermissionRisk.low);
     return Container(
-      decoration:
-          BoxDecoration(color: t.primary.withValues(alpha: .06), borderRadius: BorderRadius.circular(18)),
+      decoration: BoxDecoration(
+          color: t.primary.withValues(alpha: .06), borderRadius: BorderRadius.circular(18)),
       padding: const EdgeInsets.all(16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Row(children: [
@@ -255,16 +353,23 @@ class _PackageReview extends StatelessWidget {
             Checkbox.adaptive(
                 value: selected,
                 onChanged: (v) => onSelect?.call(v ?? false),
-                semanticLabel: '选择 ${pkg.name}'),
+                semanticLabel: '选择 ${item?.localName ?? pkg.name}'),
         ]),
         const SizedBox(height: 6),
         Text('${_description(pkg)} · ${pkg.files.length} 个文件', style: TextStyle(color: t.text2)),
         if (pkg.isScripting) Text(pkg.entryFile, style: TextStyle(color: t.text3, fontSize: 12)),
-        const SizedBox(height: 12),
-        Text('可能用到的权限', style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
-        const SizedBox(height: 4),
-        Text(permissions.isEmpty ? '未识别到特殊权限' : permissions.map((p) => p.label).join('、'),
-            style: TextStyle(color: denied.isEmpty ? t.text2 : t.warn, height: 1.45, fontSize: 13)),
+        if (item != null && openDetails != null) ...[
+          const SizedBox(height: 4),
+          MiniAppImportComparison(item: item!, added: added, openDetails: openDetails!),
+        ],
+        if (added.isEmpty || remaining.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Text(added.isEmpty ? '可能用到的权限' : '其他可能用到的权限',
+              style: TextStyle(fontWeight: FontWeight.w600, color: t.text)),
+          const SizedBox(height: 4),
+          Text(remaining.isEmpty ? '未识别到特殊权限' : remaining.map((p) => p.label).join('、'),
+              style: TextStyle(color: warn ? t.warn : t.text2, height: 1.45, fontSize: 13)),
+        ],
         if (skills.isNotEmpty)
           Text('AI 技能：${skills.map((s) => s.name).take(6).join('、')}（未启用）',
               style: TextStyle(color: t.text2, fontSize: 13)),

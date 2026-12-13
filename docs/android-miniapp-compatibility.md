@@ -79,6 +79,22 @@ export default function Timer() {
 - 试用复用主聊天的受限 Scripting 宿主，不注入真实网络、手机、会话、持久 KV、跨项目技能或已有授权；不启动常规运行器。它不是进程级安全沙箱，解释器资源限制仍需加强。Android 外部应用、系统链接选择器和剪贴板可能自行记录 URL。
 - 同名匹配不证明作者或版本。确认前先核对接收设备的项目，不可信的脚本不要运行。禁用自动执行不代表所有第三方脚本安全。
 
+## 已装过同名小程序，再导入会怎样？
+
+[Scripting 的试用链接](https://scriptingapp.github.io/zh/guide/Script/Script)通过名称定位项目。之前再导入同名包会保存两份相同名称的项目，哪怕 ID 不同，原来的链接也无法唯一匹配。现在先比较、再另存：
+
+1. 从工坊选择本地文件、剪贴板或受支持的链接。链接仍要先确认下载。检查页显示导入版本，若本机有唯一同名项目，还会并列显示其版本、静态识别的新增权限和入口差异。版本号是项目声明或默认值，不是作者认证，也不判断新旧。
+2. 点 **查看文件差异**，可比较两个 Scripting 项目中新增、缺少或内容不同的文件。按需进入只读的源码对比；二进制资源只列文件名和状态。检查结果多于 16 条可打开完整列表。比较不取用运行记录、账号、权限授权值或聊天数据。
+3. 例如已安装「每日专注」，新包将另存为「每日专注（导入）」，如仍有重名则追加序号。合集按整批预留名称，勾选子集也不会在保存时改名。确认只保存选中的副本，使用新 ID，不运行、不覆盖、不继承原项目数据或授权。新包的 AI 技能默认关闭，导入副本仍不能直接添加为可信桌面入口。
+4. 原试用链接仍匹配原项目；为副本分享链接请用副本菜单重新复制。旧版已经存在的多份同名项目不会被自动修改，也不会自动选一个作为比较对象。请在工坊逐一核对并修改重名。单纯打开或保存 TSX 不会用原始 `script.json` 抹掉本地别名；主动更改清单中的名称仍会生效。
+5. 导入核对时项目发生变化，需要重新检查；切换对话或进入临时聊天会中止未提交的检查。临时聊天不接收文件导入或试用链接。此流程不是原地升级，不验证发布者身份，也不会替其他项目授予权限。
+
+## 为什么没有第三块「打开小程序」磁贴？
+
+Android 已注册「随手问」和「引擎 / 急停」两个系统入口，不会在添加项目时改写它们。[Android 快捷设置指南](https://developer.android.com/develop/ui/views/quicksettings-tiles?hl=en)建议每个应用最多两块磁贴，并建议用快捷方式而非磁贴单纯启动应用。这是设计建议，不是 Android 的数量硬限制。直接打开一个项目请使用桌面快捷方式；查看进度请使用桌面进度卡。
+
+后续适合磁贴的是频繁、明确且可撤销的单一操作，而非任意脚本入口。需要用户主动选择并由系统确认添加，敏感操作在系统解锁后重新核验本机项目、权限和版本，锁屏不展示私密数据。现阶段不提供脚本磁贴，也不把 Android 入口称为 iOS ControlWidget 兼容。
+
 ## 兼容性矩阵
 
 参考 [Scripting App Store 版本历史](https://apps.apple.com/us/app/scripting-ai-agent-tools/id6479691128) 的 3.2.2 条目、[官方开发模板](https://github.com/ScriptingApp/scripting-app-development)及公开文档。TestFlight 文档只作为差异线索。复测使用 [固定语料与复现命令](scripting-studio-audit.md)；不执行第三方脚本，链接交互使用自写计数器和模拟存储。
@@ -104,7 +120,7 @@ export default function Timer() {
 
 ```sh
 cd app
-flutter test test/mini_app_progress_card_test.dart test/scripting_studio_flow_test.dart test/mini_app_dsh_contract_test.dart test/mini_app_home_test.dart
+flutter test test/mini_app_import_comparison_test.dart test/mini_app_progress_card_test.dart test/scripting_studio_flow_test.dart test/mini_app_dsh_contract_test.dart test/mini_app_home_test.dart
 
 # 模拟桌面票据的纯 Kotlin 合约测试（需 JDK 和 Kotlin 编译器）
 work=$(mktemp -d)

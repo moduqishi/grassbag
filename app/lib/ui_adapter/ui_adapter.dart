@@ -5,6 +5,7 @@ export 'mini_app_ai_skill.dart';
 export 'mini_app_capabilities.dart';
 export 'mini_app_floating_capsule.dart';
 export 'mini_app_permissions.dart';
+export 'mini_app_import_plan.dart';
 export 'mini_app_registry.dart';
 export 'mini_app_home.dart';
 export 'mini_app_progress.dart';

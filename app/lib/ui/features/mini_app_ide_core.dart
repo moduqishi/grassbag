@@ -626,7 +626,7 @@ class MiniAppIdeProjectController extends ChangeNotifier {
       _activeFile = 'schema.json';
     }
     _openTabs = <String>[_activeFile];
-    _savedFilesSnapshot = Map<String, String>.from(_files);
+    _rememberSavedFiles();
     _rebuildInferredFolders();
     _expandAllCurrentFolders();
     revalidate();
@@ -1328,7 +1328,7 @@ export function $compName({ title }: ${compName}Props) {
     _pushUndo('external-sync');
     _package = updated;
     _files = nextFiles;
-    _savedFilesSnapshot = Map<String, String>.from(nextFiles);
+    _rememberSavedFiles();
     _rebuildInferredFolders();
     _expandAllCurrentFolders();
     _openTabs.removeWhere((t) => !_files.containsKey(t));
@@ -1389,8 +1389,12 @@ export function $compName({ title }: ${compName}Props) {
               nextMeta['_gbAiReview'] = true;
             }
 
-            if (decoded['name']?.toString().trim().isNotEmpty == true) {
-              nextName = decoded['name'].toString().trim();
+            final declared = decoded['name']?.toString().trim();
+            final original = _savedImportName;
+            if (original != null && declared == original.declared) {
+              nextName = original.local;
+            } else if (declared != null && declared.isNotEmpty) {
+              nextName = declared;
             }
             if (decoded['description']?.toString().trim().isNotEmpty == true) {
               nextSub = decoded['description'].toString().trim();
@@ -1451,8 +1455,29 @@ export function $compName({ title }: ${compName}Props) {
     notifyListeners();
   }
 
-  void markSaved() {
+  // An imported project can have a local name different from script.json
+  // (a collision alias or a localized title). Opening the IDE and saving
+  // unrelated edits must not silently undo that name and break run links.
+  ({String local, String? declared})? _savedImportName;
+
+  void _rememberSavedFiles() {
     _savedFilesSnapshot = Map<String, String>.from(_files);
+    _savedImportName = null;
+    if (!_package.importedCopy || !_package.isScripting) return;
+    final path = _files.keys.where((p) => p.toLowerCase() == 'script.json').firstOrNull;
+    if (path == null) return;
+    try {
+      final metadata = jsonDecode(_files[path]!);
+      if (metadata is Map) {
+        _savedImportName = (local: _package.name, declared: metadata['name']?.toString().trim());
+      }
+    } on FormatException {
+      // revalidate() reports malformed manifests at the original file.
+    }
+  }
+
+  void markSaved() {
+    _rememberSavedFiles();
     notifyListeners();
   }
 

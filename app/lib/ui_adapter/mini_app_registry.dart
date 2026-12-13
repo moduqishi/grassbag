@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../data/grassbag_storage.dart';
 import '../services/native_bridge.dart';
 import 'mini_app_home.dart';
+import 'mini_app_import_plan.dart';
 import 'mini_app_permissions.dart';
 import 'scripting_package_importer.dart';
 import 'ui_protocol.dart';
@@ -204,21 +205,37 @@ class GbMiniAppRegistry extends ChangeNotifier {
   /// Fresh opaque ids isolate storage, permission overrides and enabled skills
   /// even after an old project has been removed.
   Future<List<GbMiniAppPackage>> installReviewed(Iterable<GbMiniAppPackage> selection) =>
-      _write(() async {
-        final packages = selection.toList(growable: false);
-        if (packages.isEmpty || packages.length > 64) throw ArgumentError('无效的项目数量');
-        final random = Random.secure();
-        final ids = allApps.map((a) => a.id).toSet();
-        final installed = <GbMiniAppPackage>[];
-        for (final pkg in packages) {
-          final id = _freshId(ids, random, importPrefix);
-          installed.add(pkg.copyWith(
-              id: id, builtIn: false, updatedAtMs: DateTime.now().millisecondsSinceEpoch));
-        }
-        await _persist([...installed, ..._customApps]);
-        notifyListeners();
-        return installed;
-      });
+      _write(() => _installCopies(MiniAppImportPlan(allApps, selection.toList()).items));
+
+  /// Only the rows and local names the user saw can be committed. Never
+  /// silently recalculate the alias or install over a stale source comparison.
+  Future<List<GbMiniAppPackage>?> installSelection(MiniAppImportPlan plan, Set<int> selected,
+      {required bool Function() stillCurrent}) {
+    final rows = [for (final i in selected) plan.items[i]];
+    return _write<List<GbMiniAppPackage>?>(() async {
+      if (!stillCurrent() || !plan.matches(allApps)) return null;
+      return _installCopies(rows);
+    });
+  }
+
+  Future<List<GbMiniAppPackage>> _installCopies(List<MiniAppImportItem> rows) async {
+    if (rows.isEmpty || rows.length > 64) throw ArgumentError('无效的项目数量');
+    final random = Random.secure();
+    final ids = allApps.map((a) => a.id).toSet();
+    final installed = <GbMiniAppPackage>[];
+    for (final row in rows) {
+      final id = _freshId(ids, random, importPrefix);
+      installed.add(row.source.copyWith(
+        id: id,
+        name: row.localName,
+        builtIn: false,
+        updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      ));
+    }
+    await _persist([...installed, ..._customApps]);
+    notifyListeners();
+    return installed;
+  }
 
   /// Allocate and insert inside the same transaction as edits and imports.
   /// Never call upsertCustomApp from within the queue; that would deadlock.

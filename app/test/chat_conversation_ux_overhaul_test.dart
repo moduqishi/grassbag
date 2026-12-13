@@ -270,7 +270,7 @@ void main() {
       expect(find.text('复制纯文本'), findsOneWidget);
     });
 
-    testWidgets('ChatComposerDock supports Turn-0 edit restart toggle, safe Plan Mode confirm sheet, paused queue resume & Question Card supplemental notes', (tester) async {
+    testWidgets('ChatComposerDock supports Turn-0 edit restart toggle, safe Plan Mode confirm sheet, paused queue guidance & Question Card supplemental notes', (tester) async {
       tester.view.physicalSize = const Size(380, 840);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -331,9 +331,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // 1. Paused queue surfaces '待发队列已暂停' and 1-tap '立即发送'!
-      expect(find.textContaining('待发队列已暂停'), findsOneWidget);
-      expect(find.byKey(const ValueKey('queue-resume-send-btn')), findsOneWidget);
+      // A paused head may be recalled, never removed and resubmitted as if it were a wake.
+      expect(find.text('已暂停 · 发新消息继续'), findsOneWidget);
+      expect(find.byKey(const ValueKey('queue-resume-send-btn')), findsNothing);
+      expect(find.byKey(const ValueKey('queue-recall-next')), findsOneWidget);
 
       // 2. Tapping Plan Mode pill opens confirmation sheet instead of silently sending execution prompt!
       await tester.tap(find.text('计划模式 · 批准并执行'));

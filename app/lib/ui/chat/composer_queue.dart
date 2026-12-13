@@ -92,27 +92,26 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
     final items = widget.queuedMessages;
     final removed = widget.lastRemovedItem;
     if (items.isEmpty && removed == null) return const SizedBox.shrink();
-    final (scope, online) = ref.watch(
-      appProvider.select((s) => (s.queueScope, s.isDshConnected)),
+    final (scope, online, stopping) = ref.watch(
+      appProvider.select((s) => (s.queueScope, s.isDshConnected, s.isStopping)),
     );
     final ctrl = ref.read(appProvider.notifier);
     final t = GrassBagTokens.of(context);
     final first = items.where((q) => q.mode == 'steer').firstOrNull ?? items.firstOrNull;
-    final paused = _paused && first != null && online;
-    final heading = first == null
-        ? '已移出队列'
-        : !online
-            ? '等待重新连接'
-            : first.syncPending
-                ? '正在同步'
-                : paused
-                    ? '待发队列已暂停'
-                    : first.mode == 'steer'
-                        ? '即将插话'
-                        : '本轮后发送';
+    final syncing = first?.syncPending == true || (_paused && items.any((q) => q.syncPending));
+    final paused = _paused && first != null && online && !syncing && !stopping;
+    final heading = switch (first) {
+      null => '已移出队列',
+      _ when !online => '等待重新连接',
+      _ when syncing => '正在同步',
+      _ when stopping => '正在停止',
+      _ when paused => '已暂停 · 发新消息继续',
+      _ when first.mode == 'steer' => '即将插话',
+      _ => '本轮后发送',
+    };
     final steering = items.where((q) => q.mode == 'steer').length;
     final waiting = items.length - steering;
-    final mixed = online && !paused && first?.syncPending == false && steering > 0 && waiting > 0;
+    final mixed = online && !paused && !syncing && !stopping && steering > 0 && waiting > 0;
     final caption = mixed
         ? '插话 $steering · 排队 $waiting'
         : items.length > 1
@@ -188,30 +187,22 @@ class _ComposerQueueDeckState extends ConsumerState<ComposerQueueDeck> {
                 },
                 child: _EndLabel('恢复草稿', t.primary),
               )
-            else if (online && first != null && !first.syncPending && !first.hasRemoteOnlyAttachments) ...[
-              if (paused)
-                _QueueButton(
-                  key: const ValueKey('queue-resume-send-btn'),
-                  label: '发送下一条：$text',
-                  onTap: () {
-                    final live = ref.read(appProvider);
-                    if (live.queueScope != scope || live.isStreaming || !live.isDshConnected) return;
-                    unawaited(ctrl.sendQueuedMessageNow(first.id));
-                  },
-                  child: _EndLabel('发送', t.primary),
-                )
-              else if (items.length == 1)
-                _QueueButton(
-                  key: const ValueKey('queue-recall-next'),
-                  label: '撤回到输入框',
-                  onTap: () {
-                    if (ref.read(appProvider).queueScope != scope) return;
-                    widget.onBeforeRecall();
-                    unawaited(ctrl.recallQueuedMessage(first.id));
-                  },
-                  child: _EndLabel('撤回', t.primary),
-                ),
-            ],
+            else if (online && !stopping && items.length == 1 &&
+                first != null && !first.syncPending && !first.hasRemoteOnlyAttachments)
+              _QueueButton(
+                key: const ValueKey('queue-recall-next'),
+                label: '撤回到输入框，不会发送',
+                onTap: () {
+                  final live = ref.read(appProvider);
+                  if (live.queueScope != scope || !live.isDshConnected || live.isStopping ||
+                      live.queuedMessages.length != 1 || live.queuedMessages.first != first) {
+                    return;
+                  }
+                  widget.onBeforeRecall();
+                  unawaited(ctrl.recallQueuedMessage(first.id));
+                },
+                child: _EndLabel('撤回', t.primary),
+              ),
           ],
         ),
       ),
@@ -282,7 +273,7 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
   bool _same(QueuedMessageItem q) {
     if (!_current || !ref.read(appProvider).isDshConnected) return false;
     final now = ref.read(appProvider).queuedMessages.where((item) => item.id == q.id).firstOrNull;
-    return now != null && now.text == q.text && now.mode == q.mode && !now.syncPending;
+    return now == q && !q.syncPending;
   }
 
   Future<void> _act(Future<void> Function() task) async {
@@ -378,11 +369,12 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
   @override
   Widget build(BuildContext context) {
     final onTop = ModalRoute.isCurrentOf(context) == true;
-    final (scope, items, running, online, removed, hasNext) = ref.watch(appProvider.select(
+    final (scope, items, running, idle, online, removed, hasNext) = ref.watch(appProvider.select(
       (s) => (
         s.queueScope,
         s.queuedMessages,
         s.isStreaming && !s.isStopping,
+        !s.isStreaming && !s.isStopping,
         s.isDshConnected,
         s.lastRemovedQueuedMessage,
         s.liveCapabilities?.hasFeature('chat', 'queue-next-v1') == true,
@@ -403,6 +395,8 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
         MediaQuery.textScalerOf(context).scale(15) > 18;
     final groups = <Object>[
       if (!online) '连接恢复后可管理队列',
+      if (online && idle && items.isNotEmpty && !items.any((q) => q.syncPending))
+        '发送一条新消息后，DSH 会先按原顺序处理已有队列，无需重发。',
       if (steers.isNotEmpty) ...[
         running ? '插话 · 当前步骤后' : '插话 · 等待回复',
         ...steers,

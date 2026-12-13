@@ -1303,6 +1303,137 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
 
+  for (final temporary in [false, true]) {
+    for (final single in [true, false]) {
+      testWidgets('paused inbox: no replay on idle (single: $single, temporary: $temporary)', (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(412, 915);
+        addTearDown(tester.view.reset);
+        final host = _MockEphemeralHost()
+          ..ordinaryHistory = '原对话'
+          ..returnQueue = true
+          ..retainOnReload = true;
+        final container = ProviderContainer();
+        final ctrl = (await tester.runAsync(() async {
+          final c = temporary
+              ? await connectTemporary(host, provided: container)
+              : await connectOrdinary(host, provided: container);
+          if (temporary) expect(await c.sendPrompt('开始'), isTrue);
+          return c;
+        }))!;
+        final before = host.attemptIds.length;
+        ctrl.state = ctrl.state.copyWith(isStreaming: true, enterToSendOverride: true);
+        await tester.pumpWidget(UncontrolledProviderScope(
+            container: container, child: const GrassBagApp(skipLaunchGate: true)));
+        Future<void> tick([int count = 5]) async {
+          for (var i = 0; i < count; i++) {
+            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+            await tester.pump(const Duration(milliseconds: 120));
+          }
+        }
+        await tick();
+        final editor = find.byType(EditableText).first;
+        Finder key(String value) => find.byKey(ValueKey(value));
+        String draft() => tester.widget<EditableText>(editor).controller.text;
+        Future<void> send(String text) async {
+          await tester.enterText(editor, text);
+          await tester.pump();
+          await tester.tap(key('composer-action-btn'));
+          await tick();
+        }
+        const first = '  pausedFirst();\n';
+        const second = 'pausedSecond();';
+        const next = 'pausedNext();';
+        await send(first);
+        if (!single) await send(second);
+        final ids = ['item-1', if (!single) 'item-2'];
+        expect(ctrl.state.queuedMessages.map((q) => q.id), ids);
+        expect(host.modes.skip(before), ['queue', if (!single) 'queue']);
+        expect(draft(), isEmpty);
+        await tester.tap(key('composer-action-btn'));
+        await tick(9);
+        expect(host.cancelCalls.single.temporary, temporary);
+        expect(ctrl.state.isStreaming, isFalse);
+        expect(ctrl.state.isStopping, isFalse);
+        expect(ctrl.state.queuedMessages.map((q) => q.id), ids);
+        expect(host.queueChanges, isEmpty);
+        expect(host.attemptIds, hasLength(before + ids.length));
+
+        expect(key('queue-resume-send-btn'), findsNothing);
+        expect(find.textContaining('已暂停 · 发新消息继续'), findsOneWidget);
+        expect(key('queue-recall-next'), single ? findsOneWidget : findsNothing);
+        await tester.tap(key('queue-collapse-toggle'));
+        await tick();
+        expect(find.text('发送一条新消息后，DSH 会先按原顺序处理已有队列，无需重发。'), findsOneWidget);
+        for (final id in ids) {
+          expect(key('queue-tile-$id'), findsOneWidget);
+          expect(key('queue-interrupt-$id'), findsNothing);
+        }
+        if (!single) {
+          tester.view.physicalSize = const Size(320, 730);
+          tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+          await tick();
+          expect(find.text('发送一条新消息后，DSH 会先按原顺序处理已有队列，无需重发。'), findsOneWidget);
+          expect(tester.takeException(), isNull);
+        }
+        Navigator.of(tester.element(key('queue-details'))).pop();
+        await tick();
+        expect(host.queueChanges, isEmpty);
+        expect(host.attemptIds, hasLength(before + ids.length));
+        if (single) {
+          const editing = 'liveDraft();\n';
+          await tester.enterText(editor, editing);
+          await tester.pump();
+          host.refuseAck = true;
+          await tester.tap(key('queue-recall-next'));
+          await tick();
+          expect(host.queueChanges, [('remove', 'item-1', temporary)]);
+          expect(ctrl.state.queuedMessages.single.id, 'item-1');
+          expect(draft(), editing);
+          expect(host.attemptIds, hasLength(before + 1));
+          host.refuseAck = false;
+          await tester.tap(key('queue-recall-next'));
+          await tick();
+          expect(ctrl.state.queuedMessages, isEmpty);
+          expect(draft(), editing + first);
+          expect(host.queueChanges, List.filled(2, ('remove', 'item-1', temporary)));
+          expect(host.attemptIds, hasLength(before + 1));
+        } else {
+          // Only a NEW, deliberate message goes to DSH. It owns the
+          // original A/B entries, including their IDs and attachments.
+          await send(next);
+          expect(host.modes.skip(before), ['queue', 'queue', 'auto']);
+          expect(host.attemptIds, hasLength(before + 3));
+          expect(host.attemptIds.toSet(), hasLength(before + 3));
+          expect(host.lastPrompt, next);
+          expect(host.queueChanges, isEmpty);
+          expect(ctrl.state.queuedMessages.map((q) => q.id), ids);
+          expect(draft(), isEmpty);
+        }
+        expect(ctrl.state.pendingOutbox, isEmpty);
+        expect(host.cancelCalls, hasLength(1));
+        if (!temporary) {
+          ctrl.startNewChat();
+          await tick();
+        }
+        if (temporary) {
+          ctrl.exitTemporaryChat(silent: true);
+          await tick();
+          final prefs = await SharedPreferences.getInstance();
+          for (final sample in ['pausedFirst', 'pausedSecond', 'pausedNext', 'liveDraft']) {
+            expect(prefs.getKeys().map(prefs.get).join(), isNot(contains(sample)));
+          }
+        }
+        await tester.runAsync(() => waitUntil(() => ctrl.state.speechConfigured && !ctrl.state.hydratingDomains));
+        expect(ctrl.state.speechConfigured, isTrue);
+        expect(ctrl.state.hydratingDomains, isFalse);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 15));
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }
+  }
+
   const stopFirst = QueuedMessageItem(
       id: 'first', rpcId: 'rpc-a', mode: 'queue', text: 'task A', serverAcked: true, rawSerializedText: '  task A\n');
   const stopSecond = QueuedMessageItem(
@@ -1781,20 +1912,37 @@ void main() {
     });
   }
 
-  test('queue scope: paused delivery requires removal acknowledgement once, no tail replay',()async{
-    final host=_MockEphemeralHost()..ordinaryHistory='旧对话'..holdQueue=Completer<void>();
-    final ctrl=await connectOrdinary(host);
-    ctrl.state=ctrl.state.copyWith(queuedMessages:const[firstQueued,secondQueued],isStreaming:false);
-    final run=ctrl.sendQueuedMessageNow('first');
-    await waitUntil(()=>host.queueChanges.isNotEmpty);
-    expect(await ctrl.sendQueuedMessageNow('first'),isFalse);
-    expect(host.attemptIds,isEmpty);
+  test('queue scope: stale interruption callbacks cannot replay a paused inbox', () async {
+    final host = _MockEphemeralHost()..ordinaryHistory = '旧对话';
+    final ctrl = await connectOrdinary(host);
+    for (final rows in const [[firstQueued], [firstQueued, secondQueued]]) {
+      ctrl.state = ctrl.state.copyWith(queuedMessages: rows, isStreaming: false);
+      expect(await ctrl.sendQueuedMessageNow('first'), isFalse);
+      expect(ctrl.state.queuedMessages, rows);
+    }
+    ctrl.state = ctrl.state.copyWith(queuedMessages: const [firstQueued], isStreaming: true, isStopping: true);
+    expect(await ctrl.sendQueuedMessageNow('first'), isFalse);
+    expect(host.attemptIds, isEmpty);
+    expect(host.queueChanges, isEmpty);
+  });
+
+  test('queue scope: interruption that becomes idle mid-remove restores only after acknowledgement', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '旧对话'
+      ..holdQueue = Completer<void>();
+    final ctrl = await connectOrdinary(host);
+    ctrl.state = ctrl.state.copyWith(queuedMessages: const [firstQueued], isStreaming: true);
+    final run = ctrl.sendQueuedMessageNow('first');
+    await waitUntil(() => host.queueChanges.isNotEmpty);
+    ctrl.state = ctrl.state.copyWith(isStreaming: false);
+    expect(await ctrl.sendQueuedMessageNow('first'), isFalse);
+    expect(ctrl.state.queuedMessages.single, firstQueued);
     host.holdQueue!.complete();
-    expect(await run,isTrue);
-    expect(host.modes,['auto']);
-    expect(host.queueChanges,[('remove','first',false)]);
-    expect(host.attemptIds,hasLength(1));
-    expect(host.lastPrompt,firstQueued.text);
+    expect(await run, isFalse);
+    expect(host.queueChanges, [('remove', 'first', false)]);
+    expect(host.attemptIds, isEmpty);
+    expect(ctrl.state.queuedMessages, isEmpty);
+    expect(ctrl.getComposerDraftForActiveHost(), contains(firstQueued.text));
   });
 
   test('queue scope: aborting a turn with pending siblings never emulates sorting by replay',()async{

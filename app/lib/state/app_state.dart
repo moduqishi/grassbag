@@ -18495,7 +18495,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return accepted;
   }
 
-  /// Interruption is separate from reordering. Never erase and replay a tail of prompts.
+  /// Confirmed interruption of a running turn only. DSH has no wake-only
+  /// operation: removing and resending an idle head would append it LAST.
   Future<bool> sendQueuedMessageNow(String id) async {
     final scope = state.queueScope;
     final target = state.queuedMessages.where((q) => q.id == id).firstOrNull;
@@ -18503,22 +18504,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         !state.isDshConnected || _sendingToActiveSession) {
       return false;
     }
-    final interrupt = state.isStreaming;
-    if (interrupt && state.queuedMessages.length != 1) return false;
+    if (!state.isStreaming || state.isStopping || state.queuedMessages.length != 1) return false;
+    final buffered = _pendingStreamQueue;
+    if (buffered != null && (buffered.length != 1 || buffered.first != target)) return false;
     final removed = await removeQueuedMessage(id, silent: true, allowUndo: false);
     if (!mounted || state.queueScope != scope) return false;
     if (!removed) {
       showToast('未确认移除，请检查队列，未重新发送', tone: ToastTone.warn);
       return false;
     }
-    if (state.isStreaming != interrupt || (interrupt && state.queuedMessages.isNotEmpty)) {
+    if (!state.isStreaming || state.isStopping || !state.isDshConnected ||
+        state.queuedMessages.isNotEmpty || (_pendingStreamQueue?.isNotEmpty ?? false)) {
       _restoreQueuedItemsIntoComposer([target]);
       showToast('队列已变更，已放回输入框，未发送', tone: ToastTone.info);
       return false;
     }
     return sendPrompt(
       target.hasText ? target.text : '',
-      mode: interrupt ? 'interrupt' : 'auto',
+      mode: 'interrupt',
       references: target.references.isNotEmpty ? target.references : null,
       includePendingAttachments: false,
       explicitAttachments: target.attachments.isNotEmpty ? target.attachments : null,

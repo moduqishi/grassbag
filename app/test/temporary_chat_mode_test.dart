@@ -1612,6 +1612,175 @@ void main() {
     expect(mockHost.deletedEphemeralIds, ['ephem-live-1', 'ephem-live-2']);
   });
 
+  for (final warm in [false, true]) {
+    testWidgets('ordinary first message survives late empty pages and snapshots (warm: $warm)', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.padding = const FakeViewPadding(top: 44, bottom: 26);
+      tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 26);
+      addTearDown(tester.view.reset);
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '原会话的内容'
+        ..holdFirstCreate = Completer<void>()
+        ..holdMessageResponse = Completer<void>();
+      late ProviderContainer container;
+      late GrassBagController ctrl;
+      await tester.runAsync(() async {
+        await host.start();
+        container = ProviderContainer();
+        ctrl = container.read(appProvider.notifier);
+        await Future<void>.delayed(const Duration(milliseconds: 60));
+        final remote = ctrl.addRemoteHost('http://127.0.0.1:${host.port}/?token=test-tok',
+            name: 'Loopback', silent: true, autoProbe: false)!;
+        await ctrl.switchHost(remote.id, awaitConnect: true);
+        await waitUntil(() => ctrl.state.sessions.any((s) => s.id == 'sess-saved-1'));
+        if (warm) {
+          ctrl.selectSession('sess-saved-1');
+          await waitUntil(() => ctrl.state.turns.isNotEmpty && !ctrl.state.loadingSession);
+          expect(ctrl.state.turns.single.userMessage?.text, host.ordinaryHistory);
+        }
+      });
+      addTearDown(() async {
+        container.dispose();
+        await host.stop();
+      });
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container, child: const GrassBagApp(skipLaunchGate: true),
+      ));
+      await tester.pump(const Duration(milliseconds: 450));
+      ctrl.startNewChat();
+      host.ordinaryPageEmpty = true;
+      host.ordinaryHistory = null;
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 550));
+      expect(ctrl.state.isTemporaryChat, isFalse);
+      expect(ctrl.state.activeSessionId, isNull);
+      for (var n = 0; n < 40 && !(ctrl.state.isDshConnected && ctrl.state.hasAvailableModels); n++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(ctrl.state.isDshConnected && ctrl.state.hasAvailableModels, true);
+      final field = find.byType(EditableText).first;
+      const prompt = '普通新对话的首条消息';
+      const reply = '普通会话第一条回复';
+      await tester.enterText(field, prompt);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 260));
+      await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
+      await tester.pump();
+      final active = find.byKey(const ValueKey('active-chat-stage'));
+      expect(active, findsOneWidget);
+      final stage = tester.element(active);
+      final stableKey = ctrl.state.turns.single.stableKey;
+      final failures = <String, int>{};
+      var count = 0;
+      void record(String part) {
+        count++;
+        void fail(String problem) => failures.update('$part: $problem', (n) => n + 1, ifAbsent: () => 1);
+        if (find.byKey(const ValueKey('empty-selected-session-stage')).evaluate().isNotEmpty ||
+            find.text('该对话尚无消息记录').evaluate().isNotEmpty) {
+          fail('history empty');
+        }
+        if (find.byKey(const ValueKey('loading-chat-stage')).evaluate().isNotEmpty) fail('loading');
+        if (active.evaluate().length != 1 || !identical(tester.element(active), stage)) fail('stage');
+        if (ctrl.state.turns.length != 1 || ctrl.state.turns.single.stableKey != stableKey ||
+            ctrl.state.turns.single.userMessage?.text != prompt ||
+            find.textContaining(prompt).evaluate().isEmpty) {
+          fail('prompt');
+        }
+      }
+
+      Future<void> pump(String part, [int n = 5]) async {
+        for (var i = 0; i < n; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await tester.pump(const Duration(milliseconds: 16));
+          record(part);
+        }
+      }
+      record('tap');
+      await pump('creating');
+      expect(ctrl.state.activeSessionId, startsWith('pending-session-'));
+      host.holdFirstCreate!.complete();
+      for (var i = 0; host.sentMessageSessionIds.isEmpty && i < 60; i++) {
+        await pump('promoting', 1);
+      }
+      expect(host.sentMessageSessionIds, ['normal-live-1']);
+      final sid = ctrl.state.activeSessionId!;
+      var seq = 1;
+      void frame(String type, Map<String, dynamic> data) => host.activeWs!.add(jsonEncode({
+        'op': type == 'turn.delta' ? 'delta' : 'event',
+        'seq': ++seq, 'channel': 'session:$sid', 'type': type,
+        'data': {'sessionId': sid, ...data},
+      }));
+      // Cold: the subscription snapshot is delayed beyond turn.start.
+      // Warm: isolate an empty HTTP history page after a complete reply.
+      void stale({bool queued = false}) {
+        if (warm) return;
+        frame('turn.snapshot', {
+          'turns': [],
+          'queue': [if (queued) {'id': 'waiting-1', 'text': '请继续', 'mode': 'queue'}],
+          'projections': {},
+          'rawRevision': 0,
+        });
+      }
+      stale();
+      await pump('before start');
+      frame('turn.start', {'turnId': 't-1', 'eventSeq': 1});
+      await pump('start');
+      expect(ctrl.state.turns.single.turnId, 't-1');
+      stale(queued: true);
+      await pump('after start');
+      if (!warm) expect(ctrl.state.queuedMessages.single.id, 'waiting-1');
+      frame('session.event', {
+        'raw': {'type': 'user/message', 'seq': 2},
+        'eventSeq': 2,
+        'normalizedTurn': {
+          'turnId': 't-1', 'status': 'streaming',
+          'userMessage': {'id': 'u-1', 'text': prompt},
+        },
+      });
+      await pump('echo');
+      expect(ctrl.state.pendingOutbox.map((e) => e.id), host.attemptIds);
+      host.holdMessageResponse!.complete();
+      await pump('ack');
+      frame('turn.delta', {'turnId': 't-1', 'chunk': {'type': 'text', 'delta': reply}});
+      await pump('delta');
+      stale();
+      await pump('mid stream');
+      expect(ctrl.state.queuedMessages, isEmpty);
+      expect(ctrl.state.turns.single.assistantText, reply);
+      await tester.runAsync(ctrl.retryLoadActiveSession);
+      await pump('HTTP before completion');
+      frame('turn.completed', {'turnId': 't-1'});
+      await pump('complete');
+      stale();
+      await pump('post completion');
+      await tester.runAsync(ctrl.retryLoadActiveSession);
+      await pump('HTTP after completion');
+      host.lastReply = reply;
+      host.ordinaryPageEmpty = false;
+      await tester.runAsync(ctrl.retryLoadActiveSession);
+      await pump('authoritative page');
+      expect(failures, isEmpty, reason: '$count frames, warm=$warm, $failures');
+      expect(ctrl.state.turns.single.assistantText, reply);
+      expect(ctrl.state.turns.single.isStreaming, false);
+      expect(host.attemptIds, hasLength(1));
+      expect(ctrl.state.pendingOutbox, isEmpty);
+      expect(tester.widget<EditableText>(field).controller.text, isEmpty);
+      // A non-empty completed page ends the handoff. A subsequent genuine
+      // empty refresh must render the usual history-empty UI, not stale data.
+      host.ordinaryPageEmpty = true;
+      await tester.runAsync(ctrl.retryLoadActiveSession);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 420));
+      expect(ctrl.state.turns, isEmpty);
+      expect(find.byKey(const ValueKey('empty-selected-session-stage')), findsOneWidget);
+      expect(host.attemptIds, hasLength(1));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 20));
+    });
+  }
+
   testWidgets('Only ordinary selected sessions show the history-empty card', (tester) async {
     final container = ProviderContainer();
     addTearDown(container.dispose);

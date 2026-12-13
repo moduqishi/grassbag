@@ -2735,6 +2735,20 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   int _toastSeq = 0;
   int _hostIdSeq = 0;
   int _streamRunId = 0;
+
+  // A new ordinary session is subscribed before its first user event becomes
+  // readable. The empty subscription snapshot can arrive after turn.start has
+  // replaced the optimistic ID; the first post-turn HTTP page can lag too.
+  // Keep only identity, not a copy of the user's message. A send, cancellation,
+  // deletion, navigation or host change invalidates this generation.
+  ({int run, String stableKey})? _openingOrdinaryTurn;
+
+  bool _awaitingFirstHistory(List<NormalizedTurn> turns) {
+    final opening = _openingOrdinaryTurn;
+    return opening != null && !state.isTemporaryChat && opening.run == _streamRunId &&
+        turns.length == 1 && turns.single.stableKey == opening.stableKey &&
+        turns.single.userMessage != null;
+  }
   // IDs identify one submission, not its text or millisecond. Different
   // windows, deliberate repeated sends and queue items must never collide.
   final String _deliveryNonce = Random.secure().nextInt(1 << 30).toRadixString(36);
@@ -9871,7 +9885,19 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final prevByTurnId = <String, NormalizedTurn>{
         for (final pt in prevTurns) pt.turnId: pt,
       };
-      final effectiveTurns = <NormalizedTurn>[];
+      final opening = _awaitingFirstHistory(prevTurns);
+      final effectiveTurns = <NormalizedTurn>[
+        // The live-tail branch below already covers streaming sends (including
+        // its existing timeout/error semantics). Preserve a completed reply
+        // until the server can actually read it. Do not return early: apply
+        // queue, telemetry and request receipts from the real page as usual.
+        if (opening && page.turns.isEmpty && !prevTurns.single.isStreaming) prevTurns.single,
+      ];
+      if (opening && page.turns.any((turn) =>
+          turn.turnId == prevTurns.single.turnId && !turn.isStreaming &&
+          turn.userMessage != null && !prevTurns.single.isStreaming)) {
+        _openingOrdinaryTurn = null;
+      }
       for (final fresh in page.turns) {
         final prev = prevByTurnId[fresh.turnId];
         if (prev != null) {
@@ -19220,6 +19246,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
       final isBrandNewSession = state.activeSessionId == null;
       final isEphemeralSend = state.isTemporaryChat || isEphemeralSessionId(state.activeSessionId);
+      _openingOrdinaryTurn = isBrandNewSession && !isEphemeralSend && liveTurnsBeforeSend.isEmpty
+          ? (run: runId, stableKey: initialTurn.stableKey)
+          : null;
       final turnZeroParentSid = (!isEphemeralSend && isBrandNewSession) ? _pendingTurnZeroBranchParentId : null;
       _pendingTurnZeroBranchParentId = null;
       var sessionId = state.activeSessionId ??
@@ -26313,10 +26342,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       // Keep queue/projection updates above, but never treat an empty page as
       // deletion, progress or proof of delivery. Explicit exit still purges.
       final snapshot = type == 'turn.snapshot' ? data['turns'] : null;
-      final emptyPrivateSnapshot = state.isTemporaryChat &&
-          snapshot is List && snapshot.isEmpty &&
-          (_turnReducer.turns.isNotEmpty || state.turns.isNotEmpty);
-      if (!emptyPrivateSnapshot) {
+      // Ordinary history has a narrower exception: the very first locally
+      // submitted turn, in its owning stream generation only. A real empty
+      // selection or explicit reset must still reach the reducer.
+      final staleEmptySnapshot = snapshot is List && snapshot.isEmpty &&
+          (state.isTemporaryChat
+              ? _turnReducer.turns.isNotEmpty || state.turns.isNotEmpty
+              : data['authoritative'] != true && _awaitingFirstHistory(_turnReducer.turns));
+      if (!staleEmptySnapshot) {
         _lastStreamActivityMs = DateTime.now().millisecondsSinceEpoch;
         _stallProbeCount = 0;
         _lastStallProbeMs = 0;
@@ -26347,7 +26380,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
 
       final hadNoOutputBefore = state.sendStage != SendStage.idle || _turnReducer.isActiveTurnEmpty;
-      final reduced = !emptyPrivateSnapshot && _turnReducer.apply(frame);
+      final reduced = !staleEmptySnapshot && _turnReducer.apply(frame);
       final isTurnDone = (type == 'turn.completed' ||
               type == 'turn.end' ||
               type == 'turn.error' ||
@@ -26400,7 +26433,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             _flushCoalescedStreamFrame,
           );
         }
-      } else if (state.streamStalled) {
+      } else if (!staleEmptySnapshot && state.streamStalled) {
         state = state.copyWith(streamStalled: false);
       }
     } else if (ch.startsWith('session:') &&

@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:gbridge_client/gbridge_client.dart' show Capabilities;
 import 'package:grassbag/data/grassbag_storage.dart';
+import 'package:grassbag/ui/settings/settings_page.dart';
 import 'package:grassbag/services/native_bridge.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
@@ -121,7 +123,7 @@ void main() {
       id: 'demo',
       isLocal: false,
       name: 'Demo',
-      address: 'https://example.invalid',
+      address: 'http://127.0.0.1:1',
       latency: '8ms',
       online: true,
       bridged: true,
@@ -137,6 +139,14 @@ void main() {
     expect(find.text('本机引擎运行正常'), findsNothing);
     expect(find.text('启动本机引擎'), findsOneWidget);
     expect(find.text('本机容器已就绪（引擎未运行）'), findsOneWidget);
+    expect(find.text('继续使用远程主机 · Demo'), findsOneWidget);
+    expect(ctrl.state.activeHostId, 'demo');
+    ctrl.state =
+        ctrl.state.copyWith(connectionPhase: ConnectionPhase.reconnecting);
+    await settle(tester);
+    expect(find.text('继续使用远程主机 · Demo'), findsNothing);
+    expect(find.text('已接入'), findsNothing);
+    expect(find.text('稍后配置，继续下一步'), findsOneWidget);
     expect(ctrl.state.activeHostId, 'demo');
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 3));
@@ -166,5 +176,103 @@ void main() {
     expect(find.text('本机容器启动遇到异常'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 3));
+  });
+
+  testWidgets(
+      'diagnostic facts: live connection, missing capabilities, direct and stale data',
+      (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 695);
+    addTearDown(tester.view.reset);
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final ctrl = container.read(appProvider.notifier);
+    ctrl.setGlassTier(GrassBagGlassTier.solid);
+    const remote = ManagedHost(
+      id: 'paired',
+      isLocal: false,
+      name: 'Desk',
+      address: 'http://127.0.0.1:1',
+      latency: '5ms',
+      online: true,
+      bridged: true,
+    );
+    await tester.pumpWidget(UncontrolledProviderScope(
+      container: container,
+      child: MaterialApp(
+        theme: GrassBagTokens.resolve(GrassBagAccent.teal, Brightness.dark)
+            .toMaterialTheme(),
+        home: SettingsPage(
+            initialSection: SettingsSection.diagnostics, onOpenWebUi: () {}),
+      ),
+    ));
+    await settle(tester);
+    await settle(tester);
+    final summary = find.byKey(const ValueKey('connection-summary'));
+    Finder read(String text) =>
+        find.descendant(of: summary, matching: find.text(text));
+    final local = ctrl.state.localHost;
+    ctrl.state = ctrl.state.copyWith(
+      hosts: [local, remote],
+      activeHostId: remote.id,
+      connectionPhase: ConnectionPhase.connected,
+      clearLiveCapabilities: true,
+    );
+    await settle(tester);
+    expect(read('远程主机 · Desk'), findsOneWidget);
+    expect(read('已连接'), findsOneWidget);
+    expect(read('尚未收到主机能力清单。'), findsOneWidget);
+    expect(read('未连接'), findsNothing);
+    expect(read('主机接口  0'), findsNothing);
+    expect(find.textContaining('Ubuntu 24'), findsNothing);
+    expect(find.text('引擎与通道状态摘要'), findsNothing);
+
+    ctrl.state = ctrl.state.copyWith(
+        liveCapabilities: Capabilities.fromJson({
+      'endpointsCount': 33,
+      'domains': {
+        'sdui': {'ok': false}
+      },
+    }));
+    await settle(tester);
+    expect(read('主机接口  33'), findsOneWidget);
+    expect(read('主机报告扩展面板不可用。'), findsOneWidget);
+
+    for (final entry in const {
+      ConnectionPhase.reconnecting: '重连中',
+      ConnectionPhase.error: '连接失败',
+      ConnectionPhase.needsAuth: '待授权',
+      ConnectionPhase.disconnected: '未连接',
+    }.entries) {
+      ctrl.state = ctrl.state.copyWith(connectionPhase: entry.key);
+      await settle(tester);
+      expect(read(entry.value), findsOneWidget);
+      expect(read('主机接口  33'), findsNothing);
+      expect(read('已连接'), findsNothing);
+    }
+
+    ctrl.state = ctrl.state.copyWith(
+      hosts: [local, remote.copyWith(bridged: false, directMode: true)],
+      connectionPhase: ConnectionPhase.connected,
+      liveCapabilities:
+          Capabilities.fromJson({'bridgeMode': 'direct', 'endpointsCount': 52}),
+    );
+    await settle(tester);
+    expect(read('远程直连 · Desk'), findsOneWidget);
+    expect(read('已连接'), findsOneWidget);
+    expect(read('主机接口  52'), findsNothing);
+    expect(read('直连模式不支持桥接扩展面板。'), findsOneWidget);
+
+    ctrl.state = ctrl.state.copyWith(
+      activeHostId: local.id,
+      hosts: [local.copyWith(online: true, bridged: true), remote],
+      clearLiveCapabilities: true,
+    );
+    await settle(tester);
+    expect(read('本机 DSH'), findsOneWidget);
+    expect(read('远程直连 · Desk'), findsNothing);
+    expect(ctrl.state.activeHostId, local.id);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 4));
   });
 }

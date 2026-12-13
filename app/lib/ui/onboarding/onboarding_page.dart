@@ -204,7 +204,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     return rt.engineRunning ? _LocalStep.ready : _LocalStep.stopped;
   }
 
-  Widget? _engineNotice(_LocalStep? step, NativeRuntimeStatus rt, ManagedHost activeHost) {
+  Widget? _engineNotice(_LocalStep? step, NativeRuntimeStatus rt, ManagedHost activeHost, bool connected) {
     final error = rt.engineError?.trim() ?? '';
     final notice = switch (step) {
       _LocalStep.failed => GrassBagStatusBanner(
@@ -240,8 +240,8 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
           icon: CupertinoIcons.checkmark_circle_fill,
           title: '本机引擎运行正常',
           message: activeHost.isLocal
-              ? '可以继续配置模型，或进入对话。'
-              : '当前对话仍连接电脑，启动本机引擎不会切换主机。',
+              ? (connected ? '可以继续配置模型，或进入对话。' : '引擎已启动，尚未连上本机 DSH。')
+              : '当前选择的是远程主机，启动本机引擎不会切换主机。',
           padding: const EdgeInsets.all(11),
           borderRadius: 14,
         ),
@@ -335,10 +335,12 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     final localReady = _isAndroidDevice
         ? localStep == _LocalStep.ready
         : (slice.activeHost.isLocal && slice.activeHost.isConnectedUsable);
-    final remoteConnected = !slice.activeHost.isLocal && slice.activeHost.isConnectedUsable;
-    final envReady = _isAndroidDevice
-        ? (slice.activeHost.isLocal ? localReady : remoteConnected)
-        : localReady || remoteConnected || slice.connectionPhase == ConnectionPhase.connected;
+    // Native process state and the selected host's live transport are
+    // different facts. A cached online badge is not a connection.
+    final connected = slice.connectionPhase == ConnectionPhase.connected &&
+        slice.activeHost.isConnectedUsable;
+    final remoteConnected = !slice.activeHost.isLocal && connected;
+    final envReady = connected && (!slice.activeHost.isLocal || localReady);
     final modelReady = slice.routableCount > 0;
 
     ref.listen<String?>(
@@ -568,6 +570,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                       botPad,
                       slice.glassTier,
                       envReady: envReady,
+                      activeHost: slice.activeHost,
                       modelReady: modelReady,
                     );
                   },
@@ -780,13 +783,17 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     final isRemoteThin = _isAndroidDevice && !rt.hasBundledRuntimePayloads;
     final downloadSizeLabel = rt.formattedDownloadSize;
     final localHasError = localStep == _LocalStep.failed;
-    final notice = _engineNotice(localStep, rt, activeHost);
+    final notice = _engineNotice(
+      localStep, rt, activeHost,
+      connectionPhase == ConnectionPhase.connected && activeHost.isConnectedUsable,
+    );
     final launcherDisplay =
         rt.executorMode.startsWith('proot') ? '标准兼容内核' : '高速原生内核';
     final localInstalled = _isAndroidDevice && rt.initialized;
     final localStopped = localStep == _LocalStep.stopped;
     final localStarting = localStep == _LocalStep.starting;
     final desktopLocalConnected = !_isAndroidDevice &&
+        connectionPhase == ConnectionPhase.connected &&
         activeHost.isLocal &&
         activeHost.isConnectedUsable;
 
@@ -1539,6 +1546,7 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     double botPad,
     GrassBagGlassTier tier, {
     required bool envReady,
+    required ManagedHost activeHost,
     required bool modelReady,
   }) {
     final bottomInset = botPad > 0 ? botPad + 12.0 : 18.0;
@@ -1559,7 +1567,12 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
                 ),
               1 => envReady
                   ? GrassBagPrimaryGlassButton(
-                      label: '继续下一步',
+                      // Browsing a setup tab never switches the conversation.
+                      label: (_selectedMode == 0) == activeHost.isLocal
+                          ? '继续下一步'
+                          : activeHost.isLocal
+                              ? '继续使用本机'
+                              : '继续使用远程主机 · ${activeHost.name}',
                       icon: CupertinoIcons.arrow_right_circle_fill,
                       height: 48,
                       tier: tier,

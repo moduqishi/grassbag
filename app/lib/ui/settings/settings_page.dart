@@ -1506,6 +1506,8 @@ class _SettingsDetailBody extends ConsumerWidget {
                 s.codeFontSize,
               ),
             SettingsSection.diagnostics => (
+                s.activeHost,
+                s.initialDomainsHydrated,
                 s.liveCapabilities,
                 s.dshNamespaces,
                 s.recentErrors,
@@ -2549,85 +2551,15 @@ class _SettingsDetailBody extends ConsumerWidget {
         );
 
       case SettingsSection.diagnostics:
-        final caps = state.liveCapabilities;
+        final phase = state.connectionPhase;
+        final busy = phase == ConnectionPhase.connecting ||
+            phase == ConnectionPhase.reconnecting ||
+            phase == ConnectionPhase.bootstrapping;
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            IntrinsicHeight(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Expanded(
-                    child: GrassBagCard(
-                      borderRadius: 22,
-                      padding: const EdgeInsets.all(14),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            caps != null ? '已连接' : '未连接',
-                            style: TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w700,
-                              color: caps != null ? t.ok : t.warn,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text('引擎状态', style: TextStyle(fontSize: 11.5, color: t.text3)),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: GrassBagCard(
-                      borderRadius: 22,
-                      padding: const EdgeInsets.all(14),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            caps != null ? '${caps.endpointsCount}' : '0',
-                            style: TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w700,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                              color: t.text,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text('已发现接口', style: TextStyle(fontSize: 11.5, color: t.text3)),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: GrassBagCard(
-                      borderRadius: 22,
-                      padding: const EdgeInsets.all(14),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            '${state.effectiveDshNamespaces.length}',
-                            style: TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w700,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                              color: t.text,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text('配置模块', style: TextStyle(fontSize: 11.5, color: t.text3)),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            if (caps == null) ...[
+            _ConnectionSummary(state: state),
+            if (!busy && (!state.isDshConnected || state.liveCapabilities == null)) ...[
               const SizedBox(height: 12),
               GrassBagSecondaryGlassButton(
                 label: '重新连接并刷新诊断',
@@ -2661,7 +2593,9 @@ class _SettingsDetailBody extends ConsumerWidget {
                     iconSize: 15,
                   ),
                   title: const Text('SDUI 诊断与扩展面板'),
-                  subtitle: const Text('查看桥服务探针与宿主机注册的动态扩展视图'),
+                  subtitle: Text(state.activeHost.directMode
+                      ? '使用增强桥接后可查看主机扩展'
+                      : '查看桥服务探针与宿主机注册的动态扩展视图'),
                   showChevron: true,
                   onTap: () => Navigator.of(context).push(
                     GrassBagPageRoute<void>(
@@ -2683,8 +2617,12 @@ class _SettingsDetailBody extends ConsumerWidget {
                 ),
               ],
             ),
-            const SizedBox(height: 14),
-            const _EngineLogsConsole(showSummaryWhenEmpty: true, maxLines: 12),
+            // Native engine logs and bundled Ubuntu version belong to this
+            // Android installation, never to a paired or direct host.
+            if (state.activeHost.isLocal && GrassBagNativeBridge.instance.isAndroidNative) ...[
+              const SizedBox(height: 14),
+              const _EngineLogsConsole(showSummaryWhenEmpty: true, maxLines: 12),
+            ],
           ],
         );
 
@@ -2702,6 +2640,92 @@ class _SettingsDetailBody extends ConsumerWidget {
           ),
         );
     }
+  }
+}
+
+/// Connection and capability discovery are independent. The direct adapter
+/// synthesizes a manifest (including an endpoint count), so never present it
+/// as a scan of a paired computer, nor show old caps as current while offline.
+class _ConnectionSummary extends StatelessWidget {
+  const _ConnectionSummary({required this.state});
+  final GrassBagAppState state;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = GrassBagTokens.of(context);
+    final host = state.activeHost;
+    final connected = state.isDshConnected;
+    final caps = connected ? state.liveCapabilities : null;
+    final direct = host.directMode || caps?.bridgeMode == 'direct';
+    final title = switch (state.connectionPhase) {
+      ConnectionPhase.connected => connected ? '已连接' : '待核实',
+      ConnectionPhase.disconnected => '未连接',
+      ConnectionPhase.connecting => '连接中',
+      ConnectionPhase.reconnecting => '重连中',
+      ConnectionPhase.bootstrapping => '准备中',
+      ConnectionPhase.needsAuth => '待授权',
+      ConnectionPhase.error => '连接失败',
+    };
+    final status = switch (state.connectionPhase) {
+      ConnectionPhase.connected when !connected => '主机状态尚未同步，暂时无法确认连接。',
+      ConnectionPhase.connected when direct => '直连模式不支持桥接扩展面板。',
+      ConnectionPhase.connected when caps == null => '尚未收到主机能力清单。',
+      ConnectionPhase.connected when caps?.domains['sdui']?.ok == false =>
+        '主机报告扩展面板不可用。',
+      ConnectionPhase.connected => '已收到主机能力清单。',
+      ConnectionPhase.reconnecting => '正在恢复连接，暂不显示上次的接口信息。',
+      ConnectionPhase.connecting => '正在连接 DSH，完成后会更新这里。',
+      ConnectionPhase.bootstrapping => '正在准备运行环境。',
+      ConnectionPhase.disconnected => '连接主机后可查看接口与配置模块。',
+      ConnectionPhase.needsAuth => '请先在主机设置中完成授权。',
+      ConnectionPhase.error => switch (host.lastErrorCode) {
+          'needs_auth' || 'html_proxy' => '请先在主机设置中完成授权。',
+          'tls_cert' => '无法验证主机证书，请核对连接地址。',
+          _ => '请检查主机和网络后重试。',
+        },
+    };
+    final mode = host.isLocal ? '本机 DSH' : (direct ? '远程直连' : '远程主机');
+    final name = host.isLocal ? mode : '$mode · ${host.name}';
+    final tone = connected ? t.ok : (state.connectionPhase == ConnectionPhase.error ? t.err : t.warn);
+    return GrassBagCard(
+      key: const ValueKey('connection-summary'),
+      borderRadius: 22,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(name, maxLines: 2, overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: t.text)),
+              ),
+              const SizedBox(width: 10),
+              Text(title, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: tone)),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(status, style: TextStyle(fontSize: 13, height: 1.45, color: t.text2)),
+          if (caps != null && !direct) ...[
+            const SizedBox(height: 12),
+            Divider(height: 1, thickness: .6, color: t.sep),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 20,
+              runSpacing: 8,
+              children: [
+                if (caps.dshVersion.trim().isNotEmpty && caps.dshVersion != 'unknown')
+                  Text('DSH ${caps.dshVersion}', style: TextStyle(fontSize: 13, color: t.text)),
+                Text('主机接口  ${caps.endpointsCount}', style: TextStyle(fontSize: 13, color: t.text)),
+                if (state.initialDomainsHydrated)
+                  Text('配置模块  ${state.effectiveDshNamespaces.length}',
+                      style: TextStyle(fontSize: 13, color: t.text)),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }
 

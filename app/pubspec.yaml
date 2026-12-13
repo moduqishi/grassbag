@@ -1,7 +1,7 @@
 name: grassbag
 description: GrassBag — Native Liquid Glass client for DeepSeek Harness (DSH) on Android phones & tablets.
 publish_to: none
-version: 0.9.1+82
+version: 0.9.2+83
 environment:
   sdk: ^3.6.0
   flutter: '>=3.41.0'

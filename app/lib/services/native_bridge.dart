@@ -2095,6 +2095,22 @@ class GrassBagNativeBridge {
         {'key': key, 'label': label}) ?? 'unavailable';
   }
 
+  Future<String> pinMiniAppProgress(String key, String label, int value, int goal) async {
+    if (!isAndroidNative) return 'unsupported';
+    return await _safeInvoke<String>('miniapp.pinProgress',
+        {'key': key, 'label': label, 'value': value, 'goal': goal}) ?? 'unavailable';
+  }
+
+  Future<bool> progressActive(String key) async =>
+      isAndroidNative && await _safeInvoke<bool>('miniapp.progressActive', {'key': key}) == true;
+
+  Future<bool> updateMiniAppProgress(String key, int value, int goal) async =>
+      isAndroidNative && await _safeInvoke<bool>('miniapp.updateProgress',
+          {'key': key, 'value': value, 'goal': goal}) == true;
+
+  Future<bool> retireMiniAppProgress(String prefix) async =>
+      isAndroidNative && await _safeInvoke<bool>('miniapp.retireProgress', {'prefix': prefix}) == true;
+
   Future<String?> takeMiniAppHome() async =>
       isAndroidNative ? await _safeInvoke<String>('miniapp.takeHome') : null;
 

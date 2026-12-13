@@ -1,0 +1,5 @@
+<resources>
+    <bool name="miniapp_widget_enabled">false</bool>
+    <string name="miniapp_widget_name">小程序进度</string>
+    <string name="miniapp_widget_empty">请从 GrassBag 工坊\n重新添加进度卡</string>
+</resources>

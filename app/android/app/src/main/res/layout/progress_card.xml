@@ -1,0 +1,29 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/card_root" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:orientation="vertical" android:gravity="center_vertical"
+    android:paddingHorizontal="18dp" android:paddingTop="4dp" android:paddingBottom="8dp"
+    android:background="@drawable/progress_card_surface">
+    <LinearLayout
+        android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:orientation="horizontal" android:baselineAligned="false">
+        <TextView
+            android:id="@+id/card_label" android:layout_width="0dp" android:layout_weight="3"
+            android:layout_height="match_parent" android:layout_marginEnd="6dp"
+            android:fontFamily="sans-serif-medium" android:gravity="center_vertical|start"
+            android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false"
+            android:autoSizeTextType="uniform" android:autoSizeMinTextSize="12dp"
+            android:autoSizeMaxTextSize="17sp" android:autoSizeStepGranularity="1sp"
+            android:textColor="#DAEAF8" android:importantForAccessibility="no" />
+        <TextView
+            android:id="@+id/card_progress" android:layout_width="0dp" android:layout_weight="2"
+            android:layout_height="match_parent" android:maxLines="1"
+            android:fontFamily="sans-serif-medium" android:gravity="center_vertical|end"
+            android:autoSizeTextType="uniform" android:autoSizeMinTextSize="11dp"
+            android:autoSizeMaxTextSize="24sp" android:autoSizeStepGranularity="1sp"
+            android:textColor="#FFFFFF" android:importantForAccessibility="no" />
+    </LinearLayout>
+    <ProgressBar
+        android:id="@+id/card_meter" style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent" android:layout_height="5dp" android:layout_marginBottom="2dp"
+        android:progressDrawable="@drawable/progress_card_meter" android:importantForAccessibility="no" />
+</LinearLayout>

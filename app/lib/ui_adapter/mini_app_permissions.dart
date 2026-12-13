@@ -7,6 +7,7 @@ import '../services/native_bridge.dart';
 import '../theme/grassbag_glass.dart';
 import '../theme/grassbag_theme.dart';
 import '../ui/common/grassbag_sheets.dart';
+import 'mini_app_home.dart';
 import 'ui_protocol.dart';
 
 enum GbPermissionRisk { low, medium, high }
@@ -283,6 +284,9 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
     map[perm.id] = grant;
     if (grant != GbPermissionGrant.granted) {
       _sessionOnceGrants[appId]?.remove(perm.id);
+      if (perm == GbMiniAppPermission.storage) {
+        await GrassBagNativeBridge.instance.retireMiniAppProgress(MiniAppHome.prefix(appId));
+      }
     }
     await GrassBagStorage.instance.saveMiniAppPermissions(
       appId,
@@ -295,6 +299,7 @@ class GbMiniAppPermissionManager extends ChangeNotifier {
     await ensureLoaded();
     _grants.remove(appId);
     _sessionOnceGrants.remove(appId);
+    await GrassBagNativeBridge.instance.retireMiniAppProgress(MiniAppHome.prefix(appId));
     await GrassBagStorage.instance.clearMiniAppPermissions(appId);
     notifyListeners();
   }

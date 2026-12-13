@@ -573,11 +573,15 @@ class GbMiniAppAiSkill {
     ),
     GbMiniAppAiRecipe(
       id: 'add_widget',
-      label: '生成桌面小组件 (widget.tsx)',
+      label: '小组件预览与安卓进度卡',
       shortLabel: '添加小组件',
-      description: '为当前小程序新增 widget.tsx（Widget.present）并共享核心数据模型',
+      description: '在工坊预览 widget.tsx；进度型项目还可以接入 Android 桌面',
       instruction:
-          '请为当前小程序新增或完善桌面小组件入口文件 widget.tsx（使用 Widget.present(<.../>)），并与主应用共享 Storage 持久化数据与主题配色。',
+          '为当前小程序编写 widget.tsx（Widget.present）供工坊预览，不要宣称它会直接运行在系统桌面上。'
+          '如用户需要 Android 桌面进度卡，仅限自建、只用本地 storage 的离线小程序：'
+          '在主界面初次运行和每次进度变化时执行 Storage.set("grassbag.widget", {value: n, goal: 4})，'
+          '按实际目标替换 4，两个字段仅允许 0 ≤ value ≤ goal ≤ 999 的整数，goal 至少为 1。'
+          '不写入敏感信息。说明用户需自行在工坊菜单确认，再到系统桌面添加；不要模拟授权或后台刷新。',
       iconName: 'square_grid',
     ),
     GbMiniAppAiRecipe(

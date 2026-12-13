@@ -1,6 +1,40 @@
 # Android 小程序入口与 Scripting 兼容边界
 
-**先选入口。** 要从桌面继续使用本机小程序和已保存的数据，选择「添加到桌面」。要带参数临时体验，不动原来的记录，选择「复制试用链接」。两者都不会自动安装或在后台执行脚本。
+**先选入口。** 要从桌面继续使用本机小程序和已保存的数据，选择「添加到桌面」。想直接看到已公开的完成进度，选择「桌面进度卡」。要带参数临时体验，不动原来的记录，选择「复制试用链接」。这些方式都不会自动安装或在后台执行脚本。
+
+## 从项目添加 Android 桌面进度卡
+
+这是 **Android 9+、支持固定小组件的系统桌面** 上的一种 [AppWidget](https://developer.android.com/develop/ui/views/appwidgets)，不是快捷图标或常驻的 Flutter 视图。它显示项目名称、最近一次同步的整数进度和进度条；点整张卡打开当前版本的离线小程序。适合专注轮数、阅读目标等，不应用于验证码、账号、敏感状态或要求实时准确的数据。
+
+1. 在普通会话中让 AI 创建一个只用本机 Storage 的离线 TSX 项目，或者在工坊保存下面的 `index.tsx`。项目名例如「专注练习」，限 1–24 个中英文等字母、数字、内部空格、下划线、间隔号、括号或短横线。和桌面快捷方式一样，内置、导入副本、未保存及有其他能力的项目不开放。
+2. **从工坊正常运行已保存的项目**，点一次「完成一轮」。预览或 AI 自检不算。退出小程序，在项目的「更多操作」选择「桌面进度卡」，核对「专注练习 1 / 4」，确认允许桌面看见名称和后续进度，再在系统桌面添加。[发出请求](https://developer.android.com/reference/android/appwidget/AppWidgetManager#requestPinAppWidget(android.content.ComponentName,%20android.os.Bundle,%20android.app.PendingIntent))不代表用户确认或桌面放置成功。
+3. 点卡片打开同一份本机数据，完成下一轮，回到桌面应看到 2 / 4。多张卡按项目版本分别更新。进度卡不定时刷新，不执行脚本、不读取聊天和主机；保存失败或强制结束进程可能保留上一次数值。内容会交给系统桌面显示，请不要发布私密信息。
+4. 工坊同一菜单可以「再添加一张」或「停止桌面显示」；后者清空这个项目的所有卡片，不影响项目和本机记录。在桌面移除单张卡不删除数据。修改/删除项目或撤销存储授权后，旧卡不能打开新版；残留的空卡可手动移除。跨设备恢复没有本机绑定时，必须重新添加。
+
+```tsx
+import { Storage, Text, Button, VStack, useState } from "scripting"
+
+export default function Focus() {
+  const [n, setN] = useState(Storage.get("count") ?? 0)
+  function save(value) {
+    Storage.set("count", value)
+    Storage.set("grassbag.widget", { value: value, goal: 4 })
+    setN(value)
+  }
+  return <VStack spacing={16}>
+    <Text font="title">专注练习</Text>
+    <Text font="largeTitle">{n + " / 4"}</Text>
+    <Button title="完成一轮" action={() => save(n < 4 ? n + 1 : 4)} />
+    <Button title="重新开始" action={() => save(0)} />
+  </VStack>
+}
+```
+
+**给作者的约定。** 在已保存项目的主界面显式写 `Storage.set("grassbag.widget", {value: n, goal: 4})`。这是独立公开字段，不读取任意键或共享存储。对象只能是两个整数，`0 ≤ value ≤ goal ≤ 999` 且 `goal ≥ 1`。不要在项目源文件、标题或此字段中包含密钥和隐私内容。首次添加读取已确认保存的该字段；后续仅由已安装的前台项目在本机写入成功后推送。移除字段或提交无效值会停用卡片。只有点击确认时才会申请固定。卡片自身不运行任意 [Scripting widget.tsx](https://scriptingapp.github.io/guide/Widget/Widget%20Quick%20Start)；`Widget.present` 仍是工坊内预览，不能把 iOS 的时间线、意图、交互控件或远程刷新等同于此能力。
+
+**系统侧边界。** 独立的非导出接收器仅渲染受限 RemoteViews。待确认请求最长五分钟，私有文件只记不透明票据、时间与摘要，不保存待确认标题、数字或源码。系统确认回执必须提供属于本组件的新 ID、一次性随机值和匹配摘要；应用只保存已同意的显示内容与版本票据，不参与系统备份。点按使用不可变的私有入口，再经过快捷方式同样的前台权限、唯一安装版本、临时聊天及导航校验。桌面和系统可能保留历史预览缓存，应用不能控制其清理时机。
+
+**本轮验证。** 在独立的 Android API 36 Pixel 6 模拟器中，使用 Pixel Launcher 和两个自写的离线项目，验证系统取消与确认、3×1 显示、冷/热打开、多项目和同项目多张卡、停止显示后旧点击无效、拖动移除，以及卸载重装不恢复旧卡。跨设备备份还原没有实测；ID 映射只做了 Kotlin 状态机测试。未测试实体手机、其他厂商桌面或在线模型。
 
 ## 从 Android 桌面打开已保存的项目
 
@@ -61,7 +95,7 @@ export default function Timer() {
 ## 下一步验收顺序
 
 1. **Android 桌面实测。** 在不同启动器核对上面的真机清单，尤其是取消、后台恢复、请求仅一次和旧图标失效。先验证基本入口，再按权限逐项放开能力。
-2. **小组件与操作。** [Android AppWidget](https://developer.android.com/develop/ui/views/appwidgets) 使用受限、可缓存的布局快照，而非在桌面上启动完整 Flutter 和 DSH；筛掉私密字段，提供占位、上次刷新与离线态。现有两个 [快捷设置磁贴](https://developer.android.com/develop/ui/views/quicksettings-tiles) 是应用级入口，不是任意脚本磁贴。后续用受管槽位绑定已审查动作，需解锁、可撤销、点击幂等；不为每个项目动态注册服务或高频轮询。
+2. **小组件与操作。** [Android AppWidget](https://developer.android.com/develop/ui/views/appwidgets) 已支持本机进度快照，不在桌面上启动完整 Flutter 和 DSH；后续研究新的公开数据类型、刷新时间和离线态。现有两个 [快捷设置磁贴](https://developer.android.com/develop/ui/views/quicksettings-tiles) 是应用级入口，不是任意脚本磁贴。后续用受管槽位绑定已审查动作，需解锁、可撤销、点击幂等；不为每个项目动态注册服务或高频轮询。
 3. **创作与分发。** 手写或聊天生成 → 自测与错误定位 → 真机试用 → 比较并确认。包内应明确入口、最低宿主协议、依赖、资源上限与权限理由；发布前检查源码、资源和清单，不打包运行数据或密钥。后续引入规范化内容摘要和可信来源签名，区分同名、同内容与同作者；更新核对变更、权限增量和数据迁移，保留可回退快照并模拟崩溃恢复。
 4. **长期使用。** 增加启动和恢复、焦点/键盘、TalkBack、动态字号、深浅色、存储不足、断网、权限撤回和整包卸载测试。不应为入口读取聊天记录或在后台唤醒模型。验收冷启动到首帧、交互卡顿和后台唤醒次数，不拿合成图当真机指标。
 5. **随后迁移 Apple。** [WidgetKit 与 App Intents](https://developer.apple.com/documentation/appintents/widgets-live-activities-and-controls) 需要独立扩展目标、平台允许的视图和签名，跨目标共享数据须配置权限并限制内容。[Control Center](https://developer.apple.com/documentation/widgetkit/creating-controls-to-perform-actions-across-the-system) 与 [App Shortcuts](https://developer.apple.com/documentation/appintents/app-shortcuts) 是不同入口；系统版本和设备可用性分别判断。控制中心控件为 iOS 18+，不能等同 Android 磁贴或承诺旧系统支持。可复用的是项目身份、动作描述、权限、预览快照与结果，而非任意脚本直接驻留系统进程。
@@ -70,13 +104,16 @@ export default function Timer() {
 
 ```sh
 cd app
-flutter test test/scripting_studio_flow_test.dart test/mini_app_dsh_contract_test.dart test/mini_app_home_test.dart
+flutter test test/mini_app_progress_card_test.dart test/scripting_studio_flow_test.dart test/mini_app_dsh_contract_test.dart test/mini_app_home_test.dart
 
 # 模拟桌面票据的纯 Kotlin 合约测试（需 JDK 和 Kotlin 编译器）
 work=$(mktemp -d)
 kotlinc android/app/src/main/kotlin/dev/grassbag/grassbag/MiniAppHomeGate.kt \
   tool/android_shortcut_policy_test.kt -include-runtime -d "$work/home.jar"
 java -jar "$work/home.jar"
+kotlinc android/app/src/main/kotlin/dev/grassbag/grassbag/{MiniAppHomeGate,WidgetLedger}.kt \
+  tool/android_widget_policy_test.kt -include-runtime -d "$work/widget.jar"
+java -jar "$work/widget.jar"
 ```
 
 验证覆盖真实 Flutter Shell 和 TSX 渲染、模拟 Android 传入载荷和系统快捷方式通道、真实工坊菜单、冷启动门控、恢复、取消、确认、交互、退出/重开、同名冲突、项目改变、临时聊天隔离、链接复制及普通导入不回归。没有在 Android 物理机上测系统 Intent 解析、启动器或系统服务，没有运行外部样本或连接在线模型。

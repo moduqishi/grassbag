@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../data/grassbag_storage.dart';
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
@@ -936,6 +937,83 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     }
   }
 
+  Future<void> _progressCard(GbMiniAppPackage pkg) async {
+    if (_pinning || !mounted || !MiniAppProgressCard.supports(pkg)) return;
+    final ctrl = ref.read(appProvider.notifier);
+    final host = ref.read(appProvider).activeHostId;
+    final native = GrassBagNativeBridge.instance;
+    bool current() => mounted && !ref.read(appProvider).isTemporaryChat &&
+        ref.read(appProvider).activeHostId == host &&
+        identical(_registry.findById(pkg.id), pkg);
+    Future<MiniAppProgress?> read() async => MiniAppProgressCard.parse(
+        (await GrassBagStorage.instance.loadMiniAppKv(pkg.id))[MiniAppProgressCard.field]);
+    if (!current()) return;
+    _pinning = true;
+    try {
+      final key = await MiniAppHome.ticket(pkg);
+      await GbMiniAppPermissionManager.instance.ensureLoaded();
+      if (!current()) return;
+      final active = await native.progressActive(key);
+      if (!mounted || !current()) return;
+      if (active) {
+        final add = await showGrassBagSheet<bool>(context, title: '桌面进度卡',
+          subtitle: pkg.name, icon: CupertinoIcons.chart_bar_fill,
+          bodyBuilder: (ctx) => GrassBagSheetSection(children: [
+            GrassBagListTile(
+              title: const Text('再添加一张'),
+              onTap: () => Navigator.of(ctx).pop(true),
+            ),
+            GrassBagListTile(
+              title: const Text('停止桌面显示'),
+              subtitle: const Text('清空此项目的所有进度卡，不删除小程序或本机记录'),
+              onTap: () => Navigator.of(ctx).pop(false),
+            ),
+          ]));
+        if (!current() || add == null) return;
+        if (!add) {
+          final ok = await native.retireMiniAppProgress(MiniAppHome.prefix(pkg.id));
+          if (current()) {
+            ctrl.showToast(ok ? '进度卡已停用，可在桌面移除空卡片' : '停用失败，请在桌面移除',
+                tone: ok ? ToastTone.info : ToastTone.warn);
+          }
+          return;
+        }
+      }
+      if (!MiniAppProgressCard.granted(pkg.id)) {
+        ctrl.showToast('本机存储权限已关闭，无法显示进度', tone: ToastTone.warn);
+        return;
+      }
+      final card = await read();
+      if (!mounted || !current()) return;
+      if (card == null) {
+        ctrl.showToast('尚无可显示的进度，请先运行已保存的小程序并记录一次', tone: ToastTone.info);
+        return;
+      }
+      final agreed = await showGrassBagConfirmDialog(context,
+        title: '添加桌面进度卡？',
+        message: '「${pkg.name}」  ${card.value} / ${card.goal}\n\n'
+            '桌面可看到名称和进度。每次在小程序中保存进度后更新，不在后台运行。'
+            '点卡片打开本机版本，修改项目后需重新添加。可从此菜单停止显示。',
+        confirmLabel: '继续添加', cancelLabel: '取消');
+      if (!agreed || !current()) return;
+      final latest = await read();
+      if (!current()) return;
+      if (!MiniAppProgressCard.granted(pkg.id) || latest != card) {
+        ctrl.showToast('权限或进度已变化，请重新核对', tone: ToastTone.warn);
+        return;
+      }
+      final result = await native.pinMiniAppProgress(key, pkg.name, card.value, card.goal);
+      if (!current()) return;
+      ctrl.showToast(switch (result) {
+        'requested' => '请在系统桌面确认添加进度卡',
+        'unsupported' => '当前系统或桌面不支持添加进度卡',
+        _ => '暂时无法添加进度卡，请稍后重试',
+      }, tone: result == 'requested' ? ToastTone.info : ToastTone.warn);
+    } finally {
+      _pinning = false;
+    }
+  }
+
   Future<void> _showAppMenu(GbMiniAppPackage pkg) async {
     final appCtrl = ref.read(appProvider.notifier);
     final tier = ref.read(appProvider).glassTier;
@@ -980,6 +1058,20 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                 onTap: () {
                   Navigator.of(sheetCtx).pop();
                   unawaited(_pinHome(pkg));
+                },
+              ),
+            if (GrassBagNativeBridge.instance.isAndroidNative &&
+                !ref.read(appProvider).isTemporaryChat && MiniAppProgressCard.supports(pkg))
+              GrassBagListTile(
+                key: const ValueKey('miniapp-pin-progress'),
+                leading: GrassBagSquircleIcon(
+                  icon: CupertinoIcons.chart_bar_fill, color: t.primary, size: 32, iconSize: 15,
+                ),
+                title: const Text('桌面进度卡'),
+                subtitle: const Text('添加或管理桌面上的进度小组件'),
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(_progressCard(pkg));
                 },
               ),
             if (!pkg.builtIn && ScriptingRunLink.canPreview(pkg) && !ref.read(appProvider).isTemporaryChat)

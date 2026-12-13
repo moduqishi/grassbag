@@ -24,12 +24,21 @@ class MiniAppHomeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         try {
-            if (savedInstanceState != null || intent.action != MiniAppHome.OPEN) return
-            val key = intent.getStringExtra(MiniAppHome.EXTRA) ?: return
-            val ok = MiniAppHome.inbox.stage(key) { id ->
-                getSystemService(ShortcutManager::class.java)?.pinnedShortcuts?.any {
-                    it.id == id && it.isEnabled && it.isPinned && it.isCreatedByApp()
-                } == true
+            if (savedInstanceState != null) return
+            val ok = when (intent.action) {
+                MiniAppHome.OPEN -> {
+                    val key = intent.getStringExtra(MiniAppHome.EXTRA) ?: return
+                    MiniAppHome.inbox.stage(key) { id ->
+                        getSystemService(ShortcutManager::class.java)?.pinnedShortcuts?.any {
+                            it.id == id && it.isEnabled && it.isPinned && it.isCreatedByApp()
+                        } == true
+                    }
+                }
+                MiniAppCards.OPEN -> {
+                    val verified = MiniAppCards.resolve(this, intent)
+                    MiniAppHome.inbox.stage(verified.orEmpty()) { it == verified }
+                }
+                else -> return
             }
             if (ok) {
                 // Only this process knows the pending ticket. There is no
@@ -85,6 +94,7 @@ internal object MiniAppHome {
     fun retire(context: Context, prefix: String) {
         if (!MiniAppHomeGate.validPrefix(prefix)) return
         inbox.retire(prefix)
+        runCatching { MiniAppCards.retire(context, prefix) }
         runCatching {
             val manager = context.getSystemService(ShortcutManager::class.java) ?: return
             val keys = manager.pinnedShortcuts.filter { it.isEnabled && it.id.startsWith(prefix) }

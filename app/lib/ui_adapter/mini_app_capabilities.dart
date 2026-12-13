@@ -19,6 +19,7 @@ import '../ui/common/archive_preview_utils.dart';
 import '../ui/common/grassbag_sheets.dart';
 import 'mini_app_io.dart';
 import 'mini_app_permissions.dart';
+import 'mini_app_progress.dart';
 import 'scripting_package_importer.dart';
 import 'scripting_runtime.dart';
 import 'scripting_webview_bridge.dart';
@@ -40,6 +41,7 @@ class MiniAppHostBridge {
     this.validationOnly = false,
     this.homeShortcut = false,
     this.stillInstalled,
+    this.progressPublisher,
     this.trialParameters = const {},
   }) : sandbox = MiniAppFileSandbox(package.id);
 
@@ -76,6 +78,7 @@ class MiniAppHostBridge {
   /// empty trial Storage and the fully connected foreground Studio host.
   final bool homeShortcut;
   final bool Function()? stillInstalled;
+  final MiniAppProgressPublisher? progressPublisher;
 
   /// Preview only. A launch URL cannot impersonate another script or turn
   /// the isolated bridge into the installed app's persistent host.
@@ -160,12 +163,7 @@ class MiniAppHostBridge {
     _kvSaveTimer?.cancel();
     _kvSaveTimer = Timer(const Duration(milliseconds: 120), () {
       if (_disposed || stillInstalled?.call() == false) return;
-      unawaited(
-        GrassBagStorage.instance.saveMiniAppKv(
-          package.id,
-          Map<String, dynamic>.from(_kvCache),
-        ),
-      );
+      unawaited(_saveKv());
     });
   }
 
@@ -174,6 +172,7 @@ class MiniAppHostBridge {
     _kvSaveTimer?.cancel();
     if (persistKv) {
       await GrassBagStorage.instance.clearMiniAppKv(package.id);
+      await progressPublisher?.saved(null);
     }
   }
 
@@ -182,10 +181,17 @@ class MiniAppHostBridge {
     _kvSaveTimer?.cancel();
     _kvSaveTimer = null;
     if (!persistKv || validationOnly || _disposed || stillInstalled?.call() == false) return;
-    await GrassBagStorage.instance.saveMiniAppKv(
-      package.id,
-      Map<String, dynamic>.from(_kvCache),
-    );
+    await _saveKv();
+  }
+
+  Future<void> _saveKv() async {
+    final snapshot = Map<String, dynamic>.from(_kvCache);
+    final progress = progressPublisher;
+    final next = progress == null ? null : MiniAppProgressCard.parse(snapshot[MiniAppProgressCard.field]);
+    final saved = await GrassBagStorage.instance.saveMiniAppKvConfirmed(package.id, snapshot);
+    if (saved && progress != null && stillInstalled?.call() == true) {
+      await progress.saved(next);
+    }
   }
 
   void dispose() {
@@ -544,6 +550,10 @@ class MiniAppHostBridge {
       if (key.isEmpty) return false;
       final shared = args.length > 2 && isSharedOpt(args[2]);
       if (homeShortcut && shared) return false;
+      if (key == MiniAppProgressCard.field && GrassBagNativeBridge.instance.isAndroidNative &&
+          persistKv && !validationOnly && (shared || progressPublisher?.inScope() != true)) {
+        return false;
+      }
       final val = args.length > 1 ? _cloneJsonSafe(args[1]) : null;
       final store = storeFor(shared);
       if (val == null) {

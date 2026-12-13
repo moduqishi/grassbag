@@ -41,6 +41,19 @@
         android:requestLegacyExternalStorage="true"
         android:usesCleartextTraffic="true">
 
+        <receiver
+            android:name=".MiniAppWidgetProvider"
+            android:label="@string/miniapp_widget_name"
+            android:process=":mini_cards"
+            android:enabled="@bool/miniapp_widget_enabled"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider"
+                android:resource="@xml/miniapp_progress_widget" />
+        </receiver>
+
         <!-- ShortcutManager dispatches as the publisher. Intentionally no
              external intent filter, URL handler, or export on this target. -->
         <activity

@@ -116,6 +116,21 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgPool = Executors.newCachedThreadPool()
+    // Ordered, lazy and off the UI thread; the launcher ledger uses a short
+    // interprocess lock and a durable write. Don't stall input on either.
+    private val cardIo = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "grassbag-card-io").apply { isDaemon = true }
+    }
+
+    private fun cardResult(result: MethodChannel.Result, fallback: Any?, work: () -> Any?) {
+        if (detached) return
+        runCatching {
+            cardIo.execute {
+                val reply = runCatching(work).getOrDefault(fallback)
+                replySafe(result) { it.success(reply) }
+            }
+        }.onFailure { replySafe(result) { it.success(fallback) } }
+    }
     // Single-threaded FIFO executor for local PTY writes/resizes/signals so rapid typing never reorders!
     private val termIoExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "grassbag-term-io").apply { isDaemon = true }
@@ -418,6 +433,7 @@ class GrassBagBridgePlugin(private val activity: Activity) :
         mainHandler.removeCallbacksAndMessages(null)
         // Graceful shutdown so in-flight Keystore writes / status reads / PTY I/O complete cleanly.
         runCatching { bgPool.shutdown() }
+        runCatching { cardIo.shutdown() }
         runCatching { termIoExecutor.shutdown() }
     }
 
@@ -584,10 +600,28 @@ class GrassBagBridgePlugin(private val activity: Activity) :
                     call.argument<String>("key").orEmpty(),
                     call.argument<String>("label").orEmpty()))
             }
+            "miniapp.pinProgress" -> cardResult(result, "unavailable") {
+                MiniAppCards.pin(activity, ProgressCard(
+                    call.argument<String>("key").orEmpty(),
+                    call.argument<String>("label").orEmpty(),
+                    call.argument<Int>("value") ?: -1, call.argument<Int>("goal") ?: -1))
+            }
+            "miniapp.progressActive" -> cardResult(result, false) {
+                MiniAppCards.active(activity, call.argument<String>("key").orEmpty())
+            }
+            "miniapp.updateProgress" -> cardResult(result, false) {
+                MiniAppCards.publish(activity, call.argument<String>("key").orEmpty(),
+                    call.argument<Int>("value") ?: -1, call.argument<Int>("goal") ?: -1)
+                true
+            }
+            "miniapp.retireProgress" -> cardResult(result, false) {
+                MiniAppCards.retire(activity, call.argument<String>("prefix").orEmpty())
+                true
+            }
             "miniapp.takeHome" -> result.success(MiniAppHome.inbox.take())
-            "miniapp.retireHome" -> {
+            "miniapp.retireHome" -> cardResult(result, null) {
                 MiniAppHome.retire(activity, call.argument<String>("prefix").orEmpty())
-                result.success(null)
+                null
             }
             "runtime.status" -> withRuntime(result) { rt ->
                 val res = rt.getStatus()

@@ -7,6 +7,7 @@ export 'mini_app_floating_capsule.dart';
 export 'mini_app_permissions.dart';
 export 'mini_app_registry.dart';
 export 'mini_app_home.dart';
+export 'mini_app_progress.dart';
 export 'mini_app_runtime.dart';
 export 'mini_app_skill_registry.dart';
 export 'mini_app_test_runner.dart';

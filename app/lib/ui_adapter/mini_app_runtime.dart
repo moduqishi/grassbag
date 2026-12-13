@@ -19,6 +19,7 @@ import 'flutter_impeller_backend.dart';
 import 'mini_app_capabilities.dart';
 import 'mini_app_floating_capsule.dart';
 import 'mini_app_home.dart';
+import 'mini_app_progress.dart';
 import 'mini_app_registry.dart';
 import 'mini_app_permissions.dart';
 import 'mini_app_skill_registry.dart';
@@ -565,10 +566,30 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     _disposeScripting();
     _lastScriptingSignature = _scriptingSignatureFor(pkg);
     bool current() => identical(GbMiniAppRegistry.instance.findById(pkg.id), pkg);
+    MiniAppProgressPublisher? publisher;
+    if (!widget.embedded && GrassBagNativeBridge.instance.isAndroidNative &&
+        current() && MiniAppProgressCard.supports(pkg)) {
+      // Keep the identity only, never a chat snapshot. A fast Back can still
+      // commit the last edit; a host switch or temporary session cannot.
+      final owner = ProviderScope.containerOf(context, listen: false);
+      final hostId = owner.read(appProvider).activeHostId;
+      if (!owner.read(appProvider).isTemporaryChat) {
+        publisher = MiniAppProgressPublisher(pkg, () {
+          try {
+            final state = owner.read(appProvider);
+            return current() && !state.isTemporaryChat && hostId == state.activeHostId;
+          } catch (_) {
+            return false;
+          }
+        });
+      }
+    }
     final bridge = widget.homeShortcut
-        ? MiniAppHostBridge(package: pkg, homeShortcut: true, stillInstalled: current)
+        ? MiniAppHostBridge(package: pkg, homeShortcut: true, stillInstalled: current,
+            progressPublisher: publisher)
         : MiniAppHostBridge(
       package: pkg,
+      progressPublisher: publisher,
       stillInstalled: !widget.embedded && current() ? current : null,
       contextGetter: () => mounted ? context : null,
       readAppState: () => mounted ? ref.read(appProvider) : null,

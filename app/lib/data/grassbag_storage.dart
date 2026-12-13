@@ -718,42 +718,89 @@ class GrassBagStorage {
     await saveMiniAppPermissions(appId, const {});
   }
 
+  Future<void>? _kvTail;
+  ({SharedPreferences owner, String? previous})? _rejectedKv;
+
+  // The legacy plugin updates its cache before native acknowledgement. A
+  // rejected progress write must never reach the launcher or a second app's save.
+  String? _confirmedKv(SharedPreferences prefs) {
+    final rejected = _rejectedKv;
+    return rejected != null && identical(rejected.owner, prefs)
+        ? rejected.previous
+        : prefs.getString(_kMiniAppKvKey);
+  }
+
   Future<Map<String, dynamic>> loadMiniAppKv(String appId) async {
-    if (appId.trim().isEmpty) return <String, dynamic>{};
+    if (appId.trim().isEmpty) return {};
     final p = await _prefs();
-    final raw = p?.getString(_kMiniAppKvKey);
-    if (raw == null || raw.isEmpty) return <String, dynamic>{};
+    if (p == null) return {};
+    while (_kvTail != null) {
+      await _kvTail;
+    }
     try {
+      final raw = _confirmedKv(p);
+      if (raw == null || raw.isEmpty) return {};
       final decoded = jsonDecode(raw);
       if (decoded is Map && decoded[appId] is Map) {
         return Map<String, dynamic>.from(decoded[appId] as Map);
       }
-      return <String, dynamic>{};
-    } catch (_) {
-      return <String, dynamic>{};
-    }
+    } catch (_) {}
+    return {};
   }
 
   Future<void> saveMiniAppKv(String appId, Map<String, dynamic> kv) async {
-    if (appId.trim().isEmpty) return;
-    final p = await _prefs();
-    if (p == null) return;
+    await saveMiniAppKvConfirmed(appId, kv);
+  }
+
+  Future<bool> saveMiniAppKvConfirmed(String appId, Map<String, dynamic> kv) {
+    if (appId.trim().isEmpty) return Future.value(false);
+    final epoch = _resetEpoch;
+    final prior = _kvTail;
+    // Callers supply a copy of their top-level map. Freeze nested values too
+    // when this save must wait for an older write to the shared storage key.
+    final String? queued;
     try {
-      final existing = <String, dynamic>{};
-      final raw = p.getString(_kMiniAppKvKey);
-      if (raw != null && raw.isNotEmpty) {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map) {
-          existing.addAll(Map<String, dynamic>.from(decoded));
+      queued = prior == null || kv.isEmpty ? null : jsonEncode(kv);
+    } catch (_) {
+      return Future.value(false);
+    }
+    Future<bool> write() async {
+      if (prior != null) await prior;
+      final p = await _prefs();
+      if (p == null || epoch != _resetEpoch) return false;
+      final String? previous;
+      final String encoded;
+      try {
+        previous = _confirmedKv(p);
+        final existing = previous == null || previous.isEmpty
+            ? <String, dynamic>{} : jsonDecode(previous) as Map<String, dynamic>;
+        if (queued != null) {
+          existing[appId] = jsonDecode(queued);
+        } else if (kv.isEmpty) {
+          existing.remove(appId);
+        } else {
+          existing[appId] = kv;
         }
+        encoded = jsonEncode(existing);
+      } catch (_) {
+        return false;
       }
-      if (kv.isEmpty) {
-        existing.remove(appId);
-      } else {
-        existing[appId] = kv;
-      }
-      await p.setString(_kMiniAppKvKey, jsonEncode(existing));
-    } catch (_) {}
+      var saved = false;
+      try {
+        saved = await p.setString(_kMiniAppKvKey, encoded);
+      } catch (_) {}
+      if (epoch != _resetEpoch) return false;
+      _rejectedKv = saved ? null : (owner: p, previous: previous);
+      return saved;
+    }
+
+    final result = write();
+    late final Future<void> tail;
+    tail = result.then((_) {
+      if (identical(_kvTail, tail)) _kvTail = null;
+    });
+    _kvTail = tail;
+    return result;
   }
 
   Future<void> clearMiniAppKv(String appId) async {
@@ -764,6 +811,8 @@ class GrassBagStorage {
     _resetEpoch++;
     _contextsTail = null;
     _rejectedContexts = null;
+    _kvTail = null;
+    _rejectedKv = null;
     _outboxTail = null;
     _cachedPrefs = null;
     _webSecretLock = Future<void>.value();

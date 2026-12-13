@@ -18,6 +18,7 @@ import 'support/editor_runner.dart';
 class _Sink extends GrassBagController {
   final sent = <(String, String, int)>[];
   int stops = 0;
+  List<Map<String, dynamic>> lastReferences = const [];
   Completer<bool>? reply;
 
   @override
@@ -35,6 +36,7 @@ class _Sink extends GrassBagController {
     bool allowEphemeralRecovery = true,
     String? recoveredBubbleKey,
   }) async {
+    lastReferences = references ?? const [];
     sent.add((text, mode, state.pendingAttachments.length));
     state = state.copyWith(pendingAttachments: const [], isStreaming: true);
     return reply == null || await reply!.future;
@@ -617,4 +619,56 @@ void main() {
       await end(t);
     }, variant: TargetPlatformVariant.only(os));
   }
+
+  testWidgets(
+      'queue recall keeps formatted code and merges the scoped live references once',
+      (t) async {
+    final ctrl = await start(t, width: 412);
+    const original = '  if (ready) {\n    log();\n  }\n';
+    const queued = '  return 2;\n';
+    await t.enterText(field, original);
+    await frame(t);
+    ctrl.insertComposerReference('test.dart',
+        label: '示例文件', insertIntoText: false, showFeedbackToast: false);
+    await frame(t);
+    ctrl.state = ctrl.state.copyWith(queuedMessages: const [
+      QueuedMessageItem(
+          id: 'q-one',
+          mode: 'queue',
+          text: 'return 2;',
+          rawSerializedText: queued,
+          references: [
+            {'kind': 'file', 'path': 'second.dart', 'label': '第二份文件'},
+          ]),
+    ]);
+    await frame(t);
+    final recall = find.byKey(const ValueKey('queue-recall-next'));
+    await t.tap(recall);
+    await frame(t);
+    expect(ctrl.state.queuedMessages, isEmpty);
+    expect(ctrl.sent, isEmpty);
+    expect(ctrl.stops, 0);
+    expect(t.widget<EditableText>(field).controller.text, original + queued);
+    expect(ctrl.getComposerDraftForActiveHost(), original + queued);
+    expect(find.textContaining('示例文件', findRichText: true), findsOneWidget);
+    expect(find.textContaining('第二份文件', findRichText: true), findsOneWidget);
+
+    // Repeating a reference must not duplicate it in the later manual send.
+    ctrl.state = ctrl.state.copyWith(queuedMessages: const [
+      QueuedMessageItem(id: 'q-two', mode: 'queue', text: 'tail', references: [
+        {'kind': 'file', 'path': 'test.dart', 'label': '同一文件'},
+      ]),
+    ]);
+    await frame(t);
+    await t.tap(recall);
+    await frame(t);
+    expect(t.widget<EditableText>(field).controller.text, '$original${queued}tail');
+    expect(ctrl.sent, isEmpty);
+    await t.tap(action);
+    await frame(t);
+    expect(ctrl.sent, hasLength(1));
+    expect(ctrl.lastReferences.map((r) => r['path']), ['test.dart', 'second.dart']);
+    expect(t.takeException(), isNull);
+    await end(t);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 }

@@ -1096,6 +1096,7 @@ class ComposerExternalInsert {
     this.quoteSourceLabel,
     this.quoteTurnId,
     this.hydrateDraftText,
+    this.queueRecall,
     this.hydrateReferences = const [],
     this.clearQuote = false,
     this.exitEditMode = false,
@@ -1111,6 +1112,10 @@ class ComposerExternalInsert {
   final String? quoteSourceLabel;
   final String? quoteTurnId;
   final String? hydrateDraftText;
+
+  /// Preserve the complete controller fallback, but let a mounted editor merge
+  /// just this addition if the user typed while the host confirmed removal.
+  final ({ChatQueueScope scope, String addition})? queueRecall;
   final List<Map<String, dynamic>> hydrateReferences;
   final bool clearQuote;
   final bool exitEditMode;
@@ -1128,6 +1133,16 @@ bool get defaultEnterToSendForPlatform =>
     defaultTargetPlatform == TargetPlatform.linux;
 
 typedef ChatQueueScope = ({String host, String? session, bool temporary, int generation});
+typedef _QueuedEnvelopeKey = ({String host, String session, bool temporary, String id});
+
+/// Keep indentation, blank lines and tokens intact. Supply a separator only
+/// when neither side already has one; never trim the user's existing draft.
+String appendQueueDraftText(String before, String addition) {
+  if (before.isEmpty || addition.isEmpty || before.endsWith('\n') || addition.startsWith('\n')) {
+    return before + addition;
+  }
+  return '$before\n$addition';
+}
 
 @immutable
 class GrassBagAppState {
@@ -2378,6 +2393,12 @@ class GrassBagAppState {
     String? temporaryChatCwd,
     bool clearTemporaryChatCwd = false,
   }) {
+    final queueScopeChanged = clearActiveSession ||
+        (activeHostId != null && activeHostId != this.activeHostId) ||
+        (activeSessionId != null && activeSessionId != this.activeSessionId) ||
+        (isTemporaryChat != null && isTemporaryChat != this.isTemporaryChat) ||
+        (sessionRenderGen != null && sessionRenderGen != this.sessionRenderGen);
+    final insert = pendingComposerInsert ?? this.pendingComposerInsert;
     return GrassBagAppState(
       isDark: isDark ?? this.isDark,
       accent: accent ?? this.accent,
@@ -2517,11 +2538,7 @@ class GrassBagAppState {
       mcpServers: mcpServers ?? this.mcpServers,
       containerToolkits: containerToolkits ?? this.containerToolkits,
       queuedMessages: queuedMessages ?? this.queuedMessages,
-      lastRemovedQueuedMessage: clearLastRemovedQueuedMessage || clearActiveSession ||
-          (activeHostId != null && activeHostId != this.activeHostId) ||
-          (activeSessionId != null && activeSessionId != this.activeSessionId) ||
-          (isTemporaryChat != null && isTemporaryChat != this.isTemporaryChat) ||
-          (sessionRenderGen != null && sessionRenderGen != this.sessionRenderGen)
+      lastRemovedQueuedMessage: clearLastRemovedQueuedMessage || queueScopeChanged
           ? null
           : (lastRemovedQueuedMessage ?? this.lastRemovedQueuedMessage),
       engineLogs: engineLogs ?? this.engineLogs,
@@ -2639,9 +2656,9 @@ class GrassBagAppState {
       pendingLaunchMiniAppOpenIde: clearPendingLaunchMiniApp
           ? false
           : (pendingLaunchMiniAppOpenIde ?? this.pendingLaunchMiniAppOpenIde),
-      pendingComposerInsert: clearPendingComposerInsert
+      pendingComposerInsert: clearPendingComposerInsert || (queueScopeChanged && insert?.queueRecall != null)
           ? null
-          : (pendingComposerInsert ?? this.pendingComposerInsert),
+          : insert,
       isDragOverActive: isDragOverActive ?? this.isDragOverActive,
       pendingBranchAnchorTurnIndex: clearPendingBranchAnchorTurnIndex
           ? null
@@ -2840,7 +2857,6 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   final _outbox = ChatOutbox();
   int _outboxSaveEpoch = 0;
   final Set<String> _ephemeralSessionIds = <String>{};
-  final Set<String> _ephemeralQueuedEnvelopeIds = <String>{};
   final Map<String, GbridgeClient> _ephemeralClientBySessionId = <String, GbridgeClient>{};
   final Map<String, GbridgeClient> _ephemeralBootstrapBySessionId = <String, GbridgeClient>{};
   final Map<String, String> _ephemeralDraftByHost = <String, String>{};
@@ -3103,10 +3119,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _removedQueuedUndoTimer?.cancel();
     _removedQueuedUndoTimer = null;
     _bootDeferredSends.removeWhere((item) => item.isTemporaryChat);
-    for (final qid in _ephemeralQueuedEnvelopeIds) {
-      _queuedEnvelopeCache.remove(qid);
-    }
-    _ephemeralQueuedEnvelopeIds.clear();
+    _queuedEnvelopeCache.removeWhere((key, _) => key.temporary);
     final targets = <String>{
       if (sessionId != null && sessionId.isNotEmpty) sessionId,
     };
@@ -3164,10 +3177,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     };
     _ephemeralDraftByHost.clear();
     _bootDeferredSends.removeWhere((item) => item.isTemporaryChat);
-    for (final qid in _ephemeralQueuedEnvelopeIds) {
-      _queuedEnvelopeCache.remove(qid);
-    }
-    _ephemeralQueuedEnvelopeIds.clear();
+    _queuedEnvelopeCache.removeWhere((key, _) => key.temporary);
     if (allSids.isEmpty && !state.isTemporaryChat) return;
     if (allSids.isEmpty) {
       _attachmentDownloadCache.clear();
@@ -3389,6 +3399,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final cur = state.pendingComposerInsert;
     if (cur == null) return null;
     state = state.copyWith(clearPendingComposerInsert: true);
+    if (cur.queueRecall != null && cur.queueRecall!.scope != state.queueScope) return null;
     return cur;
   }
 
@@ -17534,28 +17545,67 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       <String, Completer<String?>>{};
   final Set<String> _authoritativeQueueSessions = <String>{};
   final Set<String> _inFlightEnqueueIds = <String>{};
-  final Map<String, QueuedMessageItem> _queuedEnvelopeCache = <String, QueuedMessageItem>{};
+  // Server item IDs are local to a conversation, and can be recycled. Keep
+  // attachments, raw drafts and reference labels tied to their original scope.
+  final _queuedEnvelopeCache = <_QueuedEnvelopeKey, QueuedMessageItem>{};
   final Map<String, ({String action, String? text})> _deferredInFlightQueueOps =
       <String, ({String action, String? text})>{};
   Timer? _removedQueuedUndoTimer;
 
+  _QueuedEnvelopeKey _queueEnvelopeKey(String sid, String id) => (
+    host: state.activeHostId,
+    session: sid,
+    temporary: isEphemeralSessionId(sid),
+    id: id,
+  );
+
+  void _rememberQueueEnvelope(String sid, QueuedMessageItem item) {
+    final rpc = item.rpcId;
+    if (rpc != null && rpc != item.id && item.serverAcked) {
+      final original = _queueEnvelopeKey(sid, rpc);
+      final pending = _queuedEnvelopeCache[original];
+      if (pending != null && !pending.serverAcked && pending.rpcId == rpc) {
+        _queuedEnvelopeCache.remove(original);
+      }
+    }
+    final key = _queueEnvelopeKey(sid, item.id);
+    _queuedEnvelopeCache.remove(key);
+    _queuedEnvelopeCache[key] = item;
+    if (_queuedEnvelopeCache.length > 96) {
+      _queuedEnvelopeCache.remove(_queuedEnvelopeCache.keys.first);
+    }
+  }
+
   QueuedMessageItem _enrichServerQueuedItem(
+    String sid,
     QueuedMessageItem serverItem,
     List<QueuedMessageItem> current,
+    String? completedTempId,
   ) {
-    final cached = _queuedEnvelopeCache[serverItem.id] ??
-        ((serverItem.rpcId != null && serverItem.rpcId!.isNotEmpty)
-            ? _queuedEnvelopeCache[serverItem.rpcId!]
-            : null) ??
-        current
-            .where(
-              (c) =>
-                  c.id == serverItem.id ||
-                  (serverItem.rpcId != null &&
-                      serverItem.rpcId!.isNotEmpty &&
-                      (c.id == serverItem.rpcId || c.rpcId == serverItem.rpcId)),
-            )
-            .firstOrNull;
+    final rpc = serverItem.rpcId;
+    final remembered = _queuedEnvelopeCache[_queueEnvelopeKey(sid, serverItem.id)];
+    // Never fall back to a recycled server ID if a different RPC is reported.
+    // Without an RPC, use only a continuous live row or a direct acknowledgement
+    // mapping our own in-flight request to this exact item, not a stale cache hit.
+    bool matches(QueuedMessageItem candidate) {
+      if (rpc == null) {
+        return candidate.id == serverItem.id && candidate.serverAcked && candidate.text == serverItem.text;
+      }
+      return candidate.rpcId == rpc && (candidate.id == serverItem.id || candidate.id == rpc);
+    }
+    QueuedMessageItem? cached;
+    if (rpc != null) {
+      if (remembered != null && matches(remembered)) {
+        cached = remembered;
+      } else {
+        final pending = _queuedEnvelopeCache[_queueEnvelopeKey(sid, rpc)];
+        if (pending != null && matches(pending)) cached = pending;
+      }
+    } else if (completedTempId != null &&
+        remembered != null && remembered.rpcId == completedTempId && matches(remembered)) {
+      cached = remembered;
+    }
+    cached ??= current.where(matches).firstOrNull;
     if (cached == null) return serverItem;
     final enriched = serverItem.copyWith(
       rawSerializedText: cached.rawSerializedText,
@@ -17565,10 +17615,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       quoteSourceLabel: cached.quoteSourceLabel,
       quoteTurnId: cached.quoteTurnId,
     );
-    _queuedEnvelopeCache[enriched.id] = enriched;
-    if (_queuedEnvelopeCache.length > 96) {
-      _queuedEnvelopeCache.remove(_queuedEnvelopeCache.keys.first);
-    }
+    _rememberQueueEnvelope(sid, enriched);
     return enriched;
   }
 
@@ -17620,7 +17667,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (_deferredInFlightQueueOps[item.rpcId]?.action != 'remove' &&
             (sessionId != state.activeSessionId ||
                 !_turnReducer.observePromptInboxItem(messageId: item.id, requestId: item.rpcId)))
-          _enrichServerQueuedItem(item, current),
+          _enrichServerQueuedItem(sessionId, item, current, completedTempId),
     ];
     final serverRpcIds = <String>{
       for (final item in serverQueue)
@@ -17855,15 +17902,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       quoteTurnId: quoteTurnId,
     );
     final isEphemeralQueue = state.isTemporaryChat || isEphemeralSessionId(sid);
-    _queuedEnvelopeCache[tempId] = item;
-    if (isEphemeralQueue) {
-      _ephemeralQueuedEnvelopeIds.add(tempId);
-    }
-    if (_queuedEnvelopeCache.length > 96) {
-      final oldestKey = _queuedEnvelopeCache.keys.first;
-      _queuedEnvelopeCache.remove(oldestKey);
-      _ephemeralQueuedEnvelopeIds.remove(oldestKey);
-    }
+    _rememberQueueEnvelope(sid, item);
     _inFlightEnqueueIds.add(tempId);
     final sentIds = attached.map((a) => a.id).toSet();
     final optimisticList = mode == 'steer'
@@ -17923,10 +17962,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final hasRealServerId =
           rawServerId != null && rawServerId.isNotEmpty && rawServerId != tempId;
       if (hasRealServerId) {
-        _queuedEnvelopeCache[rawServerId] = item.copyWith(id: rawServerId, serverAcked: true);
-        if (isEphemeralQueue) {
-          _ephemeralQueuedEnvelopeIds.add(rawServerId);
-        }
+        _rememberQueueEnvelope(sid, item.copyWith(id: rawServerId, serverAcked: true));
       }
 
       // Replay any user mutation (`remove`, `edit`, `promote`) tapped while `sendMessage` was in flight!
@@ -18061,7 +18097,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   void _restoreQueuedItemsIntoComposer(List<QueuedMessageItem> items) {
     if (items.isEmpty) return;
     final sid = state.activeSessionId;
-    final existingDraft = getComposerDraftForScope(state.activeHostId, sid).trim();
+    final existingDraft = getComposerDraftForScope(state.activeHostId, sid);
     final recalledTexts = <String>[];
     final mergedRefs = <Map<String, dynamic>>[];
     final seenRefKeys = <String>{};
@@ -18071,7 +18107,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     String? quoteTurnId;
 
     for (final item in items) {
-      var body = item.recallDraftText.trim();
+      var body = item.recallDraftText;
       for (final r in item.references) {
         final kind = (r['kind'] ?? r['type'] ?? 'file').toString();
         final path = (r['path'] ?? r['value'] ?? r['id'] ?? '').toString().trim();
@@ -18100,10 +18136,8 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
 
-    final combinedNew = recalledTexts.join('\n');
-    final mergedDraft = existingDraft.isEmpty
-        ? combinedNew
-        : (combinedNew.isEmpty ? existingDraft : '$existingDraft\n$combinedNew');
+    final combinedNew = recalledTexts.fold('', appendQueueDraftText);
+    final mergedDraft = appendQueueDraftText(existingDraft, combinedNew);
 
     final mergedAtts = <ComposerAttachment>[];
     final seenAttIds = <String>{};
@@ -18120,6 +18154,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       pendingComposerInsert: ComposerExternalInsert(
         seq: ++_composerInsertSeq,
         hydrateDraftText: mergedDraft,
+        queueRecall: (scope: state.queueScope, addition: combinedNew),
         hydrateReferences: List<Map<String, dynamic>>.unmodifiable(mergedRefs),
         quoteText: quoteText,
         quoteSourceLabel: quoteSource,
@@ -18235,8 +18270,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final client = _liveClient;
     final sid = scope.session;
     final generation = _hostConnectGen;
-    bool current() => mounted && state.queueScope == scope &&
-        generation == _hostConnectGen && identical(_liveClient, client);
+    bool current() {
+      if (!mounted || state.queueScope != scope ||
+          generation != _hostConnectGen || !identical(_liveClient, client)) {
+        return false;
+      }
+      // A later WS update may have assigned the ID to a new occurrence.
+      bool replaced(QueuedMessageItem q) => q.id == id && q.rpcId != null && q.rpcId != target.rpcId;
+      return !state.queuedMessages.any(replaced) && !(_pendingStreamQueue?.any(replaced) ?? false);
+    }
     // A WS event can precede the response. Only apply this item's mutation,
     // never resurrect a consumed item or overwrite newer arrivals with a
     // snapshot taken during the RPC.
@@ -18259,14 +18301,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     void commit(QueuedMessageItem? next) {
       final buffered = _pendingStreamQueue;
       if (buffered != null) _pendingStreamQueue = apply(buffered, next);
-      if (next != null) {
-        _queuedEnvelopeCache[id] = next;
-        if (_queuedEnvelopeCache.length > 96) {
-          final oldest = _queuedEnvelopeCache.keys.first;
-          _queuedEnvelopeCache.remove(oldest);
-          _ephemeralQueuedEnvelopeIds.remove(oldest);
+      if (sid != null) {
+        if (next != null) {
+          _rememberQueueEnvelope(sid, next);
+        } else {
+          _queuedEnvelopeCache.remove(_queueEnvelopeKey(sid, id));
         }
-        if (isEphemeralSessionId(sid)) _ephemeralQueuedEnvelopeIds.add(id);
       }
       state = state.copyWith(queuedMessages: apply(state.queuedMessages, next));
     }
@@ -18366,7 +18406,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final removed = <QueuedMessageItem>[];
     for (final q in snapshot) {
       final live = state.queuedMessages.where((row) => row.id == q.id).firstOrNull;
-      if (live == null || live.text != q.text || live.mode != q.mode) break;
+      if (live == null || live.rpcId != q.rpcId || live.text != q.text || live.mode != q.mode) break;
       final ok = await removeQueuedMessage(q.id, silent: true, allowUndo: false);
       if (!mounted || state.queueScope != scope) return false;
       if (!ok) break;

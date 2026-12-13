@@ -4685,6 +4685,31 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   }
 
   void _applyExternalComposerInsert(ComposerExternalInsert cmd) {
+    final recall = cmd.queueRecall;
+    var draft = cmd.hydrateDraftText;
+    var references = cmd.hydrateReferences;
+    if (recall != null) {
+      final scope = recall.scope;
+      if (ref.read(appProvider).queueScope != scope) return;
+      final edit = widget.editingContextNotifier?.value;
+      final live = _serializedDraftText();
+      // The debounced controller draft can be older than the editor, including
+      // when the user just deleted all text. Never merge a different scope or
+      // the text of a previous turn currently being edited.
+      final unsynced = _hasUnsyncedDraftEdit &&
+          _draftScopeHostId == scope.host &&
+          _draftScopeSessionId == scope.session &&
+          _draftScopeWasTemporary == scope.temporary;
+      if (edit != null || unsynced) {
+        draft = appendQueueDraftText(edit?.stashedDraft ?? live, recall.addition);
+        ref.read(appProvider.notifier).setComposerDraftForScope(scope.host, scope.session, draft);
+      }
+      references = [
+        if (edit == null) ..._collectActiveReferencesForSend(live) else ..._stashedPickedReferences,
+        ...cmd.hydrateReferences,
+      ];
+      if (edit != null) _activeQuote = _stashedQuote;
+    }
     if (_plusOpen) _setPlusOpen(false);
     if (cmd.exitEditMode && widget.editingContextNotifier?.value != null) {
       _hadEditingContext = false;
@@ -4692,22 +4717,20 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       _stashedQuote = null;
       widget.editingContextNotifier!.value = null;
     }
-    if (cmd.hydrateDraftText != null) {
+    if (draft != null) {
       _draftSyncTimer?.cancel();
       _draftSyncTimer = null;
       _hasUnsyncedDraftEdit = false;
       _suppressDraftSync = true;
       try {
-        _setControllerTextHydrated(
-          cmd.hydrateDraftText!,
-          knownReferences: cmd.hydrateReferences,
-        );
+        _setControllerTextHydrated(draft, knownReferences: references);
       } finally {
         _suppressDraftSync = false;
       }
       final tc = _tokenController;
       final nextPicked = <Map<String, dynamic>>[];
-      for (final r in cmd.hydrateReferences) {
+      final seen = <(String, String)>{};
+      for (final r in references) {
         final path = (r['path'] ?? r['value'] ?? r['id'] ?? '').toString().trim();
         if (path.isEmpty) continue;
         final kind = (r['kind'] ?? r['type'] ?? 'file').toString();
@@ -4715,7 +4738,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             (kind == 'session' && !path.startsWith('session:')) ? 'session:$path' : path;
         final alreadyInline = tc != null &&
             (tc.containsReferencePath(path) || tc.containsReferencePath(normSessionPath));
-        if (alreadyInline) continue;
+        if (alreadyInline || !seen.add((kind, normSessionPath))) continue;
         nextPicked.add({
           'kind': kind,
           'path': path,
@@ -4812,7 +4835,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     }
     if (cmd.requestFocus) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) widget.focusNode.requestFocus();
+        if (mounted && (recall == null || ref.read(appProvider).queueScope == recall.scope)) {
+          widget.focusNode.requestFocus();
+        }
       });
     }
   }
@@ -5390,6 +5415,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     });
     ref.listen<int>(appProvider.select((s) => s.draftHydratedSignal), (prev, next) {
       if (prev != null && prev != next) {
+        // The scoped command below owns this update, including live reference
+        // chips. Hydrating the text by itself first would erase those chips.
+        if (ref.read(appProvider).pendingComposerInsert?.queueRecall != null) return;
         final draft = ref.read(appProvider.notifier).getComposerDraftForActiveHost();
         final activeEdit = widget.editingContextNotifier?.value;
         if (activeEdit != null) {

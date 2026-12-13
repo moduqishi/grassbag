@@ -1193,6 +1193,261 @@ void main() {
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
 
+
+  for (final temporary in [false, true]) {
+    testWidgets('queue recall includes typing between remove and confirmation (temporary: $temporary)',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 915);
+      addTearDown(tester.view.reset);
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '原对话'
+        ..returnQueue = true
+        ..retainOnReload = true
+        ..holdQueue = Completer<void>();
+      final container = ProviderContainer();
+      final ctrl = (await tester.runAsync(() async {
+        final c = temporary
+            ? await connectTemporary(host, provided: container)
+            : await connectOrdinary(host, provided: container);
+        if (temporary) expect(await c.sendPrompt('开始测试'), isTrue);
+        return c;
+      }))!;
+      final baseline = host.attemptIds.length;
+      ctrl.state = ctrl.state.copyWith(isStreaming: true, enterToSendOverride: true);
+      await tester.pumpWidget(UncontrolledProviderScope(
+          container: container, child: const GrassBagApp(skipLaunchGate: true)));
+      Future<void> settle() async {
+        for (var i = 0; i < 5; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+          await tester.pump(const Duration(milliseconds: 120));
+        }
+      }
+      await settle();
+      Future<void> pumpUntil(bool Function() done) async {
+        for (var i = 0; i < 150 && !done(); i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await tester.pump(const Duration(milliseconds: 1));
+        }
+        expect(done(), isTrue);
+      }
+      final editor = find.byType(EditableText).first;
+      String draft() => tester.widget<EditableText>(editor).controller.text;
+      const queued = '  queuedLine();\n\n';
+      await tester.enterText(editor, queued);
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
+      await settle();
+      expect(ctrl.state.queuedMessages.single.id, 'item-1');
+      expect(ctrl.state.queuedMessages.single.rawSerializedText, queued);
+      expect(host.modes.skip(baseline), ['queue']);
+
+      const before = '上一个编辑版本';
+      await tester.enterText(editor, before);
+      await tester.pump();
+      final recall = find.byKey(const ValueKey('queue-recall-next'));
+      await tester.tap(recall);
+      await tester.tap(recall);
+      await pumpUntil(() => host.queueChanges.isNotEmpty);
+      expect(draft(), before);
+      expect(ctrl.state.queuedMessages, hasLength(1));
+      // Keep the 400 ms draft debounce pending through the real HTTP acknowledgement.
+      final latest = temporary ? '  privateLine();\n' : '';
+      await tester.enterText(editor, latest);
+      await tester.pump(const Duration(milliseconds: 10));
+      host.holdQueue!.complete();
+      await pumpUntil(() => ctrl.state.queuedMessages.isEmpty);
+      await tester.pump(const Duration(milliseconds: 20));
+      final quickDraft = draft();
+      await settle();
+      expect(host.queueChanges, [('remove', 'item-1', temporary)]);
+      expect(host.attemptIds, hasLength(baseline + 1));
+      expect(ctrl.state.pendingOutbox, isEmpty);
+      expect(quickDraft, latest + queued);
+      expect(draft(), latest + queued);
+      expect(ctrl.getComposerDraftForActiveHost(), latest + queued);
+      expect(tester.widget<EditableText>(editor).focusNode.hasFocus, isTrue);
+      if (temporary) {
+        ctrl.exitTemporaryChat(silent: true);
+        await settle();
+        expect(draft(), isNot(contains('privateLine')));
+        final prefs = await SharedPreferences.getInstance();
+        for (final sample in ['queuedLine', 'privateLine', before]) {
+          expect(prefs.getKeys().map(prefs.get).join(), isNot(contains(sample)));
+        }
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 15));
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
+
+  test('queue recall ignores a replacement RPC while the original removal is in flight', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '原对话'
+      ..returnQueue = true
+      ..holdQueue = Completer<void>();
+    final ctrl = await connectOrdinary(host);
+    ctrl.state = ctrl.state.copyWith(isStreaming: true);
+    expect(await ctrl.sendPrompt('相同内容', mode: 'queue', rawSerializedText: '  相同内容\n'), isTrue);
+    final original = ctrl.state.queuedMessages.single;
+    ctrl.setComposerDraftForActiveHost('另一份草稿');
+    final pending = ctrl.recallQueuedMessage(original.id);
+    await waitUntil(() => host.queueChanges.isNotEmpty);
+    final sid = ctrl.state.activeSessionId!;
+    host.activeWs!.add(jsonEncode({
+      'op': 'event', 'seq': 41, 'channel': 'session:$sid', 'type': 'queue.updated',
+      'data': {
+        'sessionId': sid,
+        'queue': [{'id': original.id, 'rpcId': 'replaced', 'mode': 'queue', 'text': original.text}],
+      },
+    }));
+    await waitUntil(() => ctrl.state.queuedMessages.single.rpcId == 'replaced');
+    host.holdQueue!.complete();
+    expect(await pending, isFalse);
+    expect(ctrl.getComposerDraftForActiveHost(), '另一份草稿');
+    expect(ctrl.state.queuedMessages.single.rpcId, 'replaced');
+    expect(ctrl.state.queuedMessages.single.rawSerializedText, isNull);
+    expect(ctrl.state.pendingComposerInsert, isNull);
+    expect(host.queueChanges, [('remove', original.id, false)]);
+    expect(host.attemptIds, hasLength(1));
+  });
+
+  test('queue recall scopes local reference envelopes even when two hosts repeat every ID', () async {
+    final first = _MockEphemeralHost()
+      ..ordinaryHistory = '原对话'
+      ..returnQueue = true;
+    final ctrl = await connectOrdinary(first);
+    ctrl.state = ctrl.state.copyWith(isStreaming: true);
+    expect(await ctrl.sendPrompt('shared', mode: 'queue', rawSerializedText: '  shared\n',
+        references: const [{'kind': 'file', 'path': 'local.md'}]), isTrue);
+    final original = ctrl.state.queuedMessages.single;
+    expect(original.references, hasLength(1));
+    final sid = ctrl.state.activeSessionId!;
+    final second = _MockEphemeralHost()..ordinaryHistory = '同 ID 的另一台主机';
+    await second.start();
+    addTearDown(second.stop);
+    final target = ctrl.addRemoteHost('http://127.0.0.1:${second.port}/?token=test-tok',
+        name: 'OtherHost', autoProbe: false, silent: true)!;
+    await ctrl.switchHost(target.id, awaitConnect: true);
+    await waitUntil(() => ctrl.state.sessions.any((s) => s.id == sid));
+    ctrl.selectSession(sid);
+    await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
+    expect(ctrl.state.activeHostId, target.id);
+    expect(ctrl.state.turns.single.userMessage?.text, second.ordinaryHistory);
+    second.activeWs!.add(jsonEncode({
+      'op': 'event', 'seq': 42, 'channel': 'session:$sid', 'type': 'queue.updated',
+      'data': {
+        'sessionId': sid,
+        'queue': [{'id': original.id, 'rpcId': original.rpcId, 'mode': 'queue', 'text': original.text}],
+      },
+    }));
+    await waitUntil(() => ctrl.state.queuedMessages.isNotEmpty);
+    final current = ctrl.state.queuedMessages.single;
+    expect(current.rawSerializedText, isNull);
+    expect(current.references, isEmpty);
+    expect(await ctrl.recallQueuedMessage(current.id), isTrue);
+    expect(ctrl.getComposerDraftForActiveHost(), 'shared');
+    expect(ctrl.consumePendingComposerInsert()!.hydrateReferences, isEmpty);
+    expect(first.queueChanges, isEmpty);
+    expect(second.queueChanges, [('remove', original.id, false)]);
+    expect(first.attemptIds, hasLength(1));
+    expect(second.attemptIds, isEmpty);
+  });
+
+  test('queue recall preserves a continuous legacy row, not a recycled ID after removal', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '原对话'
+      ..returnQueue = true;
+    final ctrl = await connectOrdinary(host);
+    ctrl.state = ctrl.state.copyWith(isStreaming: true);
+    expect(await ctrl.sendPrompt('shared', mode: 'queue', rawSerializedText: '  shared\n'), isTrue);
+    final original = ctrl.state.queuedMessages.single;
+    final sid = ctrl.state.activeSessionId!;
+    void legacyFrame(int seq) {
+      host.activeWs!.add(jsonEncode({
+        'op': 'event', 'seq': seq, 'channel': 'session:$sid', 'type': 'queue.updated',
+        'data': {
+          'sessionId': sid,
+          'queue': [{'id': original.id, 'mode': 'queue', 'text': original.text}],
+        },
+      }));
+    }
+    legacyFrame(43);
+    await waitUntil(() => ctrl.state.queuedMessages.single.rpcId == null);
+    expect(ctrl.state.queuedMessages.single.rpcId, isNull);
+    expect(ctrl.state.queuedMessages.single.rawSerializedText, '  shared\n');
+    expect(await ctrl.removeQueuedMessage(original.id, allowUndo: false), isTrue);
+    legacyFrame(44);
+    await waitUntil(() => ctrl.state.queuedMessages.isNotEmpty);
+    expect(ctrl.state.queuedMessages.single.rawSerializedText, isNull);
+    expect(ctrl.getComposerDraftForActiveHost(), isEmpty);
+    expect(host.attemptIds, hasLength(1));
+  });
+
+  test('queue recall leaves remote attachments in place; restore local captures without a second post', () async {
+    final host = _MockEphemeralHost()..ordinaryHistory = '原对话';
+    final ctrl = await connectOrdinary(host);
+    const attachment = ComposerAttachment(
+        id: 'one', name: 'test.md', mimeType: 'text/plain', sizeBytes: 11, uploadedId: 'r1');
+    final remote = firstQueued.copyWith(hasAttachments: true, attachmentCount: 1);
+    final local = secondQueued.copyWith(
+        rawSerializedText: '  pending();\n', attachments: [attachment],
+        hasAttachments: true, attachmentCount: 1);
+    ctrl.state = ctrl.state.copyWith(queuedMessages: [remote, local], pendingAttachments: [attachment]);
+    expect(await ctrl.recallQueuedMessage(remote.id), isFalse);
+    expect(host.queueChanges, isEmpty);
+    expect(await ctrl.removeQueuedMessage(local.id), isTrue);
+    ctrl.setComposerDraftForActiveHost('  active  ');
+    ctrl.restoreRemovedQueueDraft(local.id);
+    ctrl.restoreRemovedQueueDraft(local.id);
+    expect(ctrl.state.pendingAttachments, [attachment]);
+    expect(ctrl.getComposerDraftForActiveHost(), '  active  \n  pending();\n');
+    expect(ctrl.state.queuedMessages, [remote]);
+    expect(host.queueChanges, [('remove', local.id, false)]);
+    expect(host.attemptIds, isEmpty);
+  });
+
+  test('queue recall does not enrich another session or reused item ID with a private envelope', () async {
+    final host = _MockEphemeralHost()..returnQueue = true;
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.sendPrompt('开始'), isTrue);
+    ctrl.state = ctrl.state.copyWith(isStreaming: true);
+    expect(await ctrl.sendPrompt('localMarker', mode: 'queue',
+        rawSerializedText: '  localMarker\n'), isTrue);
+    final sid = ctrl.state.activeSessionId!;
+    final original = ctrl.state.queuedMessages.single;
+    expect(original.rawSerializedText, '  localMarker\n');
+    var seq = 40;
+    void queueEvent(String session, String rpc) {
+      host.activeWs!.add(jsonEncode({
+        'op': 'event',
+        'seq': ++seq,
+        'channel': 'session:$session',
+        'type': 'queue.updated',
+        'data': {
+          'sessionId': session,
+          'queue': [{'id': original.id, 'rpcId': rpc, 'mode': 'queue', 'text': 'other'}],
+        },
+      }));
+    }
+    queueEvent('sess-saved-1', original.rpcId!);
+    await waitUntil(() => ctrl.queuedSessionsForActiveHost().any((s) => !s.isActive));
+    final other = ctrl.queuedSessionsForActiveHost().singleWhere((s) => !s.isActive).items.single;
+    queueEvent(sid, 'replacement');
+    await waitUntil(() => ctrl.state.queuedMessages.single.rpcId == 'replacement');
+    final replacement = ctrl.state.queuedMessages.single;
+    expect(await ctrl.recallQueuedMessage(replacement.id), isTrue);
+    final recalled = ctrl.getComposerDraftForActiveHost();
+    ctrl.exitTemporaryChat(silent: true);
+    expect(other.rawSerializedText, isNull);
+    expect(other.recallDraftText, 'other');
+    expect(replacement.rawSerializedText, isNull);
+    expect(recalled, 'other');
+    expect(ctrl.state.pendingComposerInsert, isNull);
+    expect(host.attemptIds, hasLength(2));
+    expect(host.queueChanges, [('remove', 'item-1', true)]);
+  });
+
   for (final temporary in [false,true]) {
     testWidgets('queue flow: distinct identical messages, priority, edit, steer and recall (temporary: $temporary)', (tester) async {
       tester.view.devicePixelRatio = 1;

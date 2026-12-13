@@ -373,237 +373,338 @@ void main() {
           ? 'Set GRASSBAG_DSH_TEST_ROOT for the real DSH pipeline'
           : false);
 
-  testWidgets(
-    'GrassBagApp: normal composer → pinned DSH actions → full-screen trial → same-chat edit',
-    (tester) async {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = const Size(390, 844);
-      tester.view.viewPadding = const FakeViewPadding(top: 48, bottom: 24);
-      tester.view.padding = const FakeViewPadding(top: 48, bottom: 24);
-      addTearDown(tester.view.reset);
-      final f = (await tester.runAsync(start))!;
-      final ctrl = f.ctrl;
-      ctrl.startNewChat();
-      await tester.pumpWidget(UncontrolledProviderScope(
-          container: f.container,
-          child: const GrassBagApp(skipLaunchGate: true)));
-      Future<void> tick([int count = 4]) async {
-        for (int i = 0; i < count; i++) {
-          await tester.runAsync(
-              () => Future<void>.delayed(const Duration(milliseconds: 14)));
-          await tester.pump(const Duration(milliseconds: 90));
-        }
-      }
-
-      Future<void> waitFor(bool Function() ready) async {
-        for (var i = 0; i < 60 && !ready(); i++) {
-          await tick(1);
-        }
-        expect(ready(), isTrue);
-        await tick();
-      }
-
-      Future<void> tap(String label) async {
-        final text = find.text(label).first;
-        await tester.ensureVisible(text);
-        await tester.pump();
-        await tester.tap(text);
-        await tick(6);
-      }
-
-      const sid = 'studio-chat';
-      final field = find.byType(EditableText).first;
-      var seq = 1;
-      void frame(String type, Map<String, dynamic> data) {
-        f.ws.add(jsonEncode({
-          'op': type == 'turn.delta' ? 'delta' : 'event',
-          'seq': ++seq,
-          'channel': 'session:$sid',
-          'type': type,
-          'data': {'sessionId': sid, ...data},
-        }));
-      }
-
-      Future<void> ask(String text) async {
-        final next = f.prompts.length + 1;
-        await tester.enterText(field, text);
-        await tester.pump(const Duration(milliseconds: 280));
-        await tester.tap(find.byKey(const ValueKey('composer-action-btn')));
-        await waitFor(() => f.prompts.length == next);
-        expect(f.prompts.last, text);
-        expect(ctrl.state.activeSessionId, sid);
-        expect(ctrl.state.isTemporaryChat, false);
-        frame('turn.start', {'turnId': 't-$next', 'eventSeq': seq + 1});
-        frame('session.event', {
-          'raw': {'type': 'user/message', 'seq': seq + 1},
-          'eventSeq': seq + 1,
-          'normalizedTurn': {
-            'turnId': 't-$next',
-            'status': 'streaming',
-            'userMessage': {'id': 'u-$next', 'text': text},
+  for (final full in [false, true]) {
+    testWidgets(
+      'GrassBagApp: real full-screen installed project → persistent edit (full=$full)',
+      (tester) async {
+        tester.binding
+            .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.viewPadding = const FakeViewPadding(top: 48, bottom: 24);
+        tester.view.padding = const FakeViewPadding(top: 48, bottom: 24);
+        addTearDown(tester.view.reset);
+        final f = (await tester.runAsync(start))!;
+        final ctrl = f.ctrl;
+        ctrl.startNewChat();
+        await tester.pumpWidget(UncontrolledProviderScope(
+            container: f.container,
+            child: const GrassBagApp(skipLaunchGate: true)));
+        Future<void> tick([int count = 4]) async {
+          for (int i = 0; i < count; i++) {
+            await tester.runAsync(
+                () => Future<void>.delayed(const Duration(milliseconds: 14)));
+            await tester.pump(const Duration(milliseconds: 90));
           }
-        });
-        await tick();
-      }
+        }
 
-      Future<void> answer(String text) async {
-        f.replies.add(text);
-        final turn = 't-${f.prompts.length}';
-        frame('turn.delta', {
-          'turnId': turn,
-          'chunk': {'type': 'text', 'delta': text}
-        });
-        await tick(5);
-        frame('turn.completed', {'turnId': turn});
-        await waitFor(() => !ctrl.state.isStreaming);
-      }
+        Future<void> waitFor(bool Function() ready) async {
+          for (var i = 0; i < 60 && !ready(); i++) {
+            await tick(1);
+          }
+          expect(ready(), isTrue);
+          await tick();
+        }
 
-      Future<Map<String, dynamic>> tool(String name, Map<String, dynamic> args,
-              {String? session = sid}) =>
-          f.request({
-            'name': 'miniapp_$name',
-            'args': args,
-            if (session != null) 'sessionId': session
+        Future<void> tap(String label) async {
+          final text = find.text(label).first;
+          await tester.ensureVisible(text);
+          await tester.pump();
+          await tester.tap(text);
+          await tick(6);
+        }
+
+        const sid = 'studio-chat';
+        final field = find.byType(EditableText).first;
+        var seq = 1;
+        void frame(String type, Map<String, dynamic> data) {
+          f.ws.add(jsonEncode({
+            'op': type == 'turn.delta' ? 'delta' : 'event',
+            'seq': ++seq,
+            'channel': 'session:$sid',
+            'type': type,
+            'data': {'sessionId': sid, ...data},
+          }));
+        }
+
+        Future<void> ask(String text) async {
+          final next = f.prompts.length + 1;
+          await tester.enterText(field, text);
+          // Let the multi-line Studio request settle back to one line before
+          // tapping its actual, moving on-screen hit target.
+          await tick(5);
+          final send = find.byKey(const ValueKey('composer-action-btn'));
+          expect(send.hitTestable(), findsOneWidget);
+          expect(tester.widget<EditableText>(field).controller.text, text);
+          await tester.tap(send);
+          await waitFor(() => f.prompts.length == next);
+          expect(f.prompts.last, text);
+          expect(ctrl.state.activeSessionId, sid);
+          expect(ctrl.state.isTemporaryChat, false);
+          frame('turn.start', {'turnId': 't-$next', 'eventSeq': seq + 1});
+          frame('session.event', {
+            'raw': {'type': 'user/message', 'seq': seq + 1},
+            'eventSeq': seq + 1,
+            'normalizedTurn': {
+              'turnId': 't-$next',
+              'status': 'streaming',
+              'userMessage': {'id': 'u-$next', 'text': text},
+            }
           });
-      Future<Map<String, dynamic>> invoke(
-          String name, Map<String, dynamic> args,
-          {String? session = sid}) async {
-        final call = tool(name, args, session: session);
-        Map<String, dynamic>? result;
-        call.then((res) => result = res);
-        await waitFor(() => result != null);
-        return result!;
-      }
+          await tick();
+        }
 
-      await waitFor(
-          () => ctrl.state.isDshConnected && ctrl.state.hasAvailableModels);
-      const prompt = '帮我做个专注记录小程序，每天四轮，点一下记录一轮。';
-      await ask(prompt);
-      final catalog = await invoke('list', {});
-      expect(catalog['capabilities']['ready'], true,
-          reason: catalog.toString());
-      expect(catalog['activeProject'], isNull);
-      // Force the meaningful edit below the former 4096-character cutoff.
-      final code = ('// 本地专注记录 · 保留当前会话的每日练习，完成一轮后更新计数。\n' * 178) + r'''
-import { VStack, Text, Button, useState, Section } from "scripting"
+        Future<void> answer(String text) async {
+          f.replies.add(text);
+          final turn = 't-${f.prompts.length}';
+          frame('turn.delta', {
+            'turnId': turn,
+            'chunk': {'type': 'text', 'delta': text}
+          });
+          await tick(5);
+          frame('turn.completed', {'turnId': turn});
+          await waitFor(() => !ctrl.state.isStreaming);
+          // Composer uses the wall clock for its 320 ms accidental
+          // Stop → Send guard; advancing fake widget time is insufficient.
+          await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 360)));
+        }
+
+        Future<Map<String, dynamic>> tool(
+                String name, Map<String, dynamic> args,
+                {String? session = sid}) =>
+            f.request({
+              'name': 'miniapp_$name',
+              'args': args,
+              if (full) 'fixturePreset': 'danger-full-access',
+              if (session != null) 'sessionId': session
+            });
+        Future<Map<String, dynamic>> invoke(
+            String name, Map<String, dynamic> args,
+            {String? session = sid}) async {
+          final call = tool(name, args, session: session);
+          Map<String, dynamic>? result;
+          call.then((res) => result = res);
+          await waitFor(() => result != null);
+          return result!;
+        }
+
+        await waitFor(
+            () => ctrl.state.isDshConnected && ctrl.state.hasAvailableModels);
+        if (full) {
+          ctrl.state =
+              ctrl.state.copyWith(activePermissionId: 'danger-full-access');
+          await tick();
+        }
+        const prompt = '帮我做个专注记录小程序，每天四轮，点一下记录一轮。';
+        await ask(prompt);
+        final catalog = await invoke('list', {});
+        expect(catalog['capabilities']['ready'], true,
+            reason: catalog.toString());
+        expect(catalog['activeProject'], isNull);
+        final invalid = await invoke('build', {
+          'previewOnly': true,
+          'files': {'index.tsx': 'export default function Broken( {'},
+        });
+        expect(invalid['retryable'], true);
+        expect(f.lastProjection(), contains('index.tsx'));
+        expect(invalid['proposalId'], isNull);
+        expect(ctrl.chatProject, isNull);
+        expect(find.text('审阅更改'), findsNothing);
+        // Force the meaningful edit below the former 4096-character cutoff.
+        final code = ('// 本地专注记录 · 保留当前会话的每日练习，完成一轮后更新计数。\n' * 178) +
+            r'''
+import { VStack, Text, Button, useState, Section, Storage } from "scripting"
 function add(n: number) { return n + 1 }
 export default function App() {
-  const [n, setN] = useState(0)
+  const [n, setN] = useState(Storage.get('count') || 0)
   return <VStack spacing={18}>
     <Section header="今日目标">
       <Text font="headline">今天的专注记录</Text>
       <Text font="largeTitle">{String(n) + " / 4 轮"}</Text>
-      <Button title="完成一轮" action={() => setN(add(n))} />
+      <Button title="完成一轮" action={() => { const next = add(n); Storage.set('count', next); setN(next) }} />
     </Section>
     <Section header="下一轮"><Text>整理本周笔记</Text><Text>专注 25 分钟，休息 5 分钟。</Text></Section>
   </VStack>
 }
 export function runTests() { return add(0) === 1 && add(3) === 4 }
 ''';
-      final draft = await invoke('build', {
-        'previewOnly': true,
-        'name': '专注小记',
-        'files': {'index.tsx': code}
-      });
-      expect(draft['preview'], true, reason: draft.toString());
-      expect(ctrl.chatProject, isNull);
-      final approval = tool('build', {'proposalId': draft['proposalId']});
-      await waitFor(() => find.text('试用草稿').evaluate().isNotEmpty);
-      await tap('试用草稿');
-      expect(
-          find.byKey(const ValueKey('chat-miniapp-preview')), findsOneWidget);
-      expect(tester.getTopLeft(find.text('结束试用')).dy, greaterThanOrEqualTo(48));
-      await tap('完成一轮');
-      await tap('完成一轮');
-      expect(find.text('2 / 4 轮'), findsOneWidget);
-      expect(f.apps.customApps, isEmpty);
-      await tester.binding.handlePopRoute();
-      await tick(6);
-      expect(ctrl.state.activeSessionId, sid);
-      await tap('确认保存');
-      await waitFor(() => ctrl.chatProject != null);
-      final saved = await approval;
-      expect(saved['saved'], true);
-      await answer('已保存「专注小记」。点上方的全屏预览就能试用，想调整什么，直接在这里告诉我。');
-      const next = '改成每天六轮，其他地方不动。';
-      await tester.enterText(field, next);
-      await tick();
-      final card = find.byKey(const ValueKey('chat-project-preview'));
-      expect(card, findsOneWidget);
-      expect(ctrl.state.turns.last.assistantText, contains("已保存"));
-      final conversation =
-          tester.element(find.byKey(const ValueKey('active-chat-stage')));
-      await tester.tap(card);
-      await tick(7);
-      expect(find.text('0 / 4 轮'), findsOneWidget);
-      await tap('结束试用');
-      expect(tester.widget<EditableText>(field).controller.text, next);
-      expect(tester.element(find.byKey(const ValueKey('active-chat-stage'))),
-          same(conversation));
-      await ask(next);
-      expect(
-          (await invoke('list', {}, session: null))
-              .containsKey('activeProject'),
-          false);
-      expect((await invoke('list', {}, session: 'other-chat'))['ok'], false);
-      final link = (await invoke('list', {}))['activeProject'];
-      expect(link['appId'], saved['appId']);
-      expect(link['revision'], saved['revision']);
-      final current = await invoke('inspect', {'appId': link['appId']});
-      expect(current['app']['revision'], link['revision']);
-      final edit = await invoke('build', {
-        'appId': link['appId'],
-        'baseRevision': current['app']['revision'],
-        'previewOnly': true,
-        'files': {'index.tsx': code.replaceAll(' / 4 轮', ' / 6 轮')},
-      });
-      final saving = tool('build', {'proposalId': edit['proposalId']});
-      await waitFor(() => find.text('应用 AI 修改？').evaluate().isNotEmpty);
-      expect(f.apps.customApps.single.files['index.tsx'], code);
-      expect(code.indexOf(' / 4 轮'), greaterThan(4096));
-      await tap('修改：index.tsx');
-      // The sheet can remain onstage while the new route is animating.
-      await waitFor(() => find.text('确认保存').evaluate().isEmpty);
-      expect(find.text('逐行对比'), findsOneWidget);
-      for (final target in [' / 4 轮', ' / 6 轮']) {
-        expect(find.textContaining(target, findRichText: true), findsWidgets);
-      }
-      expect(find.text('确认保存'), findsNothing);
-      expect(f.apps.customApps.single.files['index.tsx'], code);
-      await tester.pageBack();
-      await tick(6);
-      expect(f.apps.customApps.single.updatedAtMs, saved['revision']);
-      expect(ctrl.state.activeSessionId, sid);
-      await tap('试用草稿');
-      expect(find.text('0 / 6 轮'), findsOneWidget);
-      await tap('结束试用');
-      await tap('确认保存');
-      await waitFor(() =>
-          ctrl.chatProject != null &&
-          ctrl.chatProject?.updatedAtMs != saved['revision']);
-      final edited = await saving;
-      expect(edited['saved'], true);
-      expect(edited['appId'], saved['appId']);
-      expect(edited['revision'], greaterThan(saved['revision'] as int));
-      expect(f.apps.customApps, hasLength(1));
-      await answer('已改为每天六轮。其他功能保持不变。');
-      expect(f.prompts, [prompt, next]);
-      final contexts = await GrassBagStorage.instance.loadHostContexts();
-      final hostId = ctrl.state.activeHostId;
-      expect(contexts[hostId]!['miniAppProjects'][sid], {
-        'id': edited['appId'],
-        'revision': edited['revision'],
-      });
-      ctrl.startTemporaryChat(announce: false);
-      await tick(5);
-      expect(ctrl.chatProject, isNull);
-      expect(card, findsNothing);
-      expect((await invoke('list', {}))['ok'], false);
-      ctrl.exitTemporaryChat(silent: true);
-      await tick(5);
-      await tester.pumpWidget(const SizedBox.shrink());
-      await tester.pump(const Duration(seconds: 12));
-    },
-    skip: dsh == null,
-  );
+        final draft = await invoke('build', {
+          'previewOnly': true,
+          'name': '专注小记',
+          'files': {'index.tsx': code}
+        });
+        expect(draft['preview'], true, reason: draft.toString());
+        expect(ctrl.chatProject, isNull);
+        final approval = tool('build', {'proposalId': draft['proposalId']});
+        expect(draft['savePolicy'], full ? 'direct' : 'review');
+        if (!full) {
+          await waitFor(() => find.text('审阅更改').evaluate().isNotEmpty);
+          expect(find.text('确认保存'), findsNothing);
+          expect(find.byType(GbMiniAppHostRunner), findsNothing);
+          expect(f.apps.customApps, isEmpty);
+          await tap('审阅更改');
+          expect(find.text('试用草稿'), findsNothing);
+          await tap('确认保存');
+        }
+        await waitFor(() => ctrl.chatProject != null);
+        final saved = await approval;
+        expect(saved['saved'], true);
+        await answer('已保存「专注小记」。点「打开小程序」即可使用，想调整什么，直接在这里告诉我。');
+        const next = '改成每天六轮，其他地方不动。';
+        await tester.enterText(field, next);
+        await tick();
+        final card = find.byKey(const ValueKey('chat-project-open'));
+        expect(card, findsOneWidget);
+        expect(ctrl.state.turns.last.assistantText, contains("已保存"));
+        final conversation =
+            tester.element(find.byKey(const ValueKey('active-chat-stage')));
+        await tester.tap(card);
+        await tick(7);
+        expect(find.text('0 / 4 轮'), findsOneWidget);
+        expect(find.byType(GbMiniAppHostRunner), findsOneWidget);
+        expect(
+            find.byKey(const ValueKey('chat-miniapp-preview')), findsNothing);
+        expect(tester.getSize(find.byType(GbMiniAppHostRunner)),
+            const Size(390, 844));
+        await tap('完成一轮');
+        await tap('完成一轮');
+        expect(find.text('2 / 4 轮'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tick(7);
+        expect(tester.widget<EditableText>(field).controller.text, next);
+        expect(tester.element(find.byKey(const ValueKey('active-chat-stage'))),
+            same(conversation));
+        await ask(next);
+        expect(
+            (await invoke('list', {}, session: null))
+                .containsKey('activeProject'),
+            false);
+        expect((await invoke('list', {}, session: 'other-chat'))['ok'], false);
+        final link = (await invoke('list', {}))['activeProject'];
+        expect(link['appId'], saved['appId']);
+        expect(link['revision'], saved['revision']);
+        final current = await invoke('inspect', {'appId': link['appId']});
+        expect(current['app']['revision'], link['revision']);
+        final edit = await invoke('build', {
+          'appId': link['appId'],
+          'baseRevision': current['app']['revision'],
+          'previewOnly': true,
+          'files': {'index.tsx': code.replaceAll(' / 4 轮', ' / 6 轮')},
+        });
+        final saving = tool('build', {'proposalId': edit['proposalId']});
+        expect(edit['savePolicy'], full ? 'direct' : 'review');
+        if (!full) {
+          await waitFor(() => find.text('审阅更改').evaluate().isNotEmpty);
+          await tap('审阅更改');
+          await waitFor(() => find.text('应用 AI 修改？').evaluate().isNotEmpty);
+          expect(f.apps.customApps.single.files['index.tsx'], code);
+          expect(code.indexOf(' / 4 轮'), greaterThan(4096));
+          await tap('修改：index.tsx');
+          // The sheet can remain onstage while the new route is animating.
+          await waitFor(() => find.text('确认保存').evaluate().isEmpty);
+          expect(find.text('逐行对比'), findsOneWidget);
+          for (final target in [' / 4 轮', ' / 6 轮']) {
+            expect(
+                find.textContaining(target, findRichText: true), findsWidgets);
+          }
+          expect(find.text('确认保存'), findsNothing);
+          expect(f.apps.customApps.single.files['index.tsx'], code);
+          await tester.pageBack();
+          await tick(6);
+          expect(f.apps.customApps.single.updatedAtMs, saved['revision']);
+          expect(ctrl.state.activeSessionId, sid);
+          expect(find.text('试用草稿'), findsNothing);
+          await tap('确认保存');
+        }
+        await waitFor(() =>
+            ctrl.chatProject != null &&
+            ctrl.chatProject?.updatedAtMs != saved['revision']);
+        final edited = await saving;
+        expect(edited['saved'], true);
+        expect(edited['appId'], saved['appId']);
+        expect(edited['revision'], greaterThan(saved['revision'] as int));
+        expect(f.apps.customApps, hasLength(1));
+        expect(find.text('确认保存'), findsNothing);
+        final opened =
+            await invoke('open', {'appId': edited['appId'], 'mode': 'run'});
+        expect(opened['requested'] == true, full, reason: opened.toString());
+        if (!full) {
+          expect(find.byType(GbMiniAppHostRunner), findsNothing);
+          await tester.tap(card);
+        }
+        await tick(9);
+        expect(find.byType(GbMiniAppHostRunner), findsOneWidget);
+        expect(find.text('2 / 6 轮'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tick(7);
+        await answer('已改为每天六轮。其他功能保持不变。');
+        expect(f.prompts, [prompt, next]);
+        final contexts = await GrassBagStorage.instance.loadHostContexts();
+        final hostId = ctrl.state.activeHostId;
+        expect(contexts[hostId]!['miniAppProjects'][sid], {
+          'id': edited['appId'],
+          'revision': edited['revision'],
+        });
+        // The Workshop uses the same bridge. An explicit Studio selection
+        // may resolve an unlinked project, never a different chat's project.
+        final package = ctrl.chatProject!;
+        ctrl.unlinkChatProject();
+        await tick(4);
+        final studio = GbMiniAppAiSkill.buildMainChatPrompt(
+          userInstruction: '改为八轮，保留记录。',
+          package: package,
+        );
+        bool? handed;
+        ctrl
+            .handOffMiniAppToMainChat(
+              prompt: studio,
+              package: package,
+              autoSend: false,
+            )
+            .then((value) => handed = value);
+        await waitFor(() => handed != null);
+        expect(handed, true);
+        await ask(studio);
+        final selected = (await invoke('list', {}))['activeProject'];
+        expect(selected['appId'], package.id);
+        final update = await invoke('build', {
+          'appId': package.id,
+          'baseRevision': package.updatedAtMs,
+          'files': {'index.tsx': code.replaceFirst(' / 4 轮', ' / 8 轮')},
+          'previewOnly': true,
+        });
+        expect(update['savePolicy'], full ? 'direct' : 'review');
+        final oldId = update['proposalId'];
+        if (!full) {
+          final request = tool('build', {'proposalId': oldId});
+          await waitFor(() => find.text('审阅更改').evaluate().isNotEmpty);
+          await tester.tap(find.byTooltip('拒绝此次更改'));
+          await waitFor(f.finished);
+          expect((await request)['saved'], false);
+        }
+        await answer('本轮没有写入。');
+        await ask('修改一下这个小程序，但只给方案，不要保存。');
+        final check = await invoke('build', {
+          'files': {'index.tsx': code}
+        });
+        expect(check['savePolicy'], 'check_only');
+        expect(check['proposalId'], isNull);
+        expect((await invoke('build', {'proposalId': oldId}))['saved'], false);
+        expect(f.apps.customApps.single.updatedAtMs, package.updatedAtMs);
+        expect(find.text('审阅更改'), findsNothing);
+        await answer('已检查，未保存。');
+        ctrl.startTemporaryChat(announce: false);
+        await tick(5);
+        expect(ctrl.chatProject, isNull);
+        expect(card, findsNothing);
+        expect((await invoke('list', {}))['ok'], false);
+        ctrl.exitTemporaryChat(silent: true);
+        await tick(5);
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 12));
+      },
+      skip: dsh == null,
+    );
+  }
 }

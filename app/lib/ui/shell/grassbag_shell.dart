@@ -138,6 +138,56 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   }
 
   late final GrassBagController _reviewController;
+  bool _canEditChatProject() => mounted && !widget.isSplashCovered && !_reviewingMiniApp &&
+      _drawerCtrl.value <= 0.05 && ModalRoute.of(context)?.isCurrent == true &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  bool _openChatProject(GbMiniAppPackage package) {
+    if (!_canEditChatProject() || !identical(_reviewController.chatProject, package)) return false;
+    _openImportedMiniApp(package, fromChat: true);
+    return true;
+  }
+
+  // Use the same project row for restricted builds, never a surprise route
+  // while the answer is streaming. A tap opens the existing source review.
+  final _chatReview = ValueNotifier<_PendingProjectReview?>(null);
+
+  Future<bool> _reviewChatChange(MiniAppBuildReview proposal) async {
+    if (!_canEditChatProject()) return false;
+    return _reviewDeviceAction(() async {
+      final ticket = Completer<bool>();
+      void finish(bool result) {
+        if (!ticket.isCompleted) ticket.complete(result);
+      }
+      final sub = ref.listenManual(appProvider.select((s) => (
+        s.activeHostId, s.activeSessionId, s.isTemporaryChat, s.connectionPhase,
+        s.activePermissionId, s.isStreaming, s.turns.lastOrNull?.turnId,
+      )), (_, next) => finish(false));
+      final timeout = Timer(const Duration(seconds: 116), () => finish(false));
+      var inspecting = false;
+      try {
+        _chatReview.value = (
+          package: proposal.candidate,
+          decline: () => finish(false),
+          inspect: () async {
+            if (!mounted || inspecting || ticket.isCompleted || ModalRoute.of(context)?.isCurrent != true) return;
+            inspecting = true;
+            try {
+              finish(await reviewMiniAppBuild(context, ref, proposal, chatDeadline: ticket.future));
+            } finally {
+              finish(false);
+            }
+          },
+        );
+        return await ticket.future;
+      } finally {
+        timeout.cancel();
+        sub.close();
+        if (mounted) _chatReview.value = null;
+      }
+    });
+  }
+
   Future<bool> _confirmProject(MiniAppBuildReview proposal) =>
       _reviewDeviceAction(() => reviewMiniAppBuild(context, ref, proposal));
 
@@ -160,6 +210,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     super.initState();
     _reviewController = ref.read(appProvider.notifier);
     _reviewController.onMiniAppHomeWake = _onHomeWake;
+    _reviewController.canEditChatProject = _canEditChatProject;
+    _reviewController.openChatProject = _openChatProject;
+    _reviewController.reviewChatMiniAppBuild = _reviewChatChange;
     _reviewController.reviewMiniAppBuild = _confirmProject;
     _reviewController.reviewMiniAppSkill = _confirmSkill;
     WidgetsBinding.instance.addObserver(this);
@@ -242,7 +295,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
     }
   }
 
-  void _openImportedMiniApp(GbMiniAppPackage pkg, {bool openInStudioIde = false}) {
+  void _openImportedMiniApp(GbMiniAppPackage pkg, {bool openInStudioIde = false, bool fromChat = false}) {
     if (!mounted) return;
     _dismissKeyboardAndPopovers();
     if (openInStudioIde) {
@@ -260,6 +313,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       GrassBagPageRoute<void>(
         builder: (_) => GbMiniAppHostRunner(
           package: pkg,
+          fromChat: fromChat,
           onOpenHostSettings: () => _openSettings(initialSection: SettingsSection.hosts),
           onEditSchema: () => _openImportedMiniApp(pkg, openInStudioIde: true),
           onAiTune: (ctxPrompt) async {
@@ -335,6 +389,17 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   void dispose() {
     if (_reviewController.onMiniAppHomeWake == _onHomeWake) {
       _reviewController.onMiniAppHomeWake = null;
+    }
+    if (_reviewController.canEditChatProject == _canEditChatProject) {
+      _reviewController.canEditChatProject = null;
+    }
+    if (_reviewController.openChatProject == _openChatProject) {
+      _reviewController.openChatProject = null;
+    }
+    _chatReview.value?.decline();
+    _chatReview.dispose();
+    if (_reviewController.reviewChatMiniAppBuild == _reviewChatChange) {
+      _reviewController.reviewChatMiniAppBuild = null;
     }
     if (_reviewController.reviewMiniAppBuild == _confirmProject) {
       _reviewController.reviewMiniAppBuild = null;
@@ -4426,7 +4491,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                   ),
                 ),
 
-                _ChatMiniAppProject(tier: shellSlice.glassTier),
+                _ChatMiniAppProject(tier: shellSlice.glassTier, review: _chatReview),
 
                 // In-App Live Phone-Control Floating Pill stacked cleanly inside the same
                 // measured Column so it NEVER overlaps another top status banner at any font scale!
@@ -9157,10 +9222,13 @@ class _SplitScreenDragDropOverlay extends ConsumerWidget {
   }
 }
 
-/// Only the current ordinary conversation's last accepted revision is visible.
+typedef _PendingProjectReview = ({GbMiniAppPackage package, VoidCallback inspect, VoidCallback decline});
+
+/// Only the current ordinary conversation's proposal or installed revision is visible.
 /// This lives inside the measured status stack, outside the IME animation path.
 class _ChatMiniAppProject extends ConsumerWidget {
-  const _ChatMiniAppProject({required this.tier});
+  const _ChatMiniAppProject({required this.tier, required this.review});
+  final ValueNotifier<_PendingProjectReview?> review;
   final GrassBagGlassTier tier;
 
   @override
@@ -9168,10 +9236,11 @@ class _ChatMiniAppProject extends ConsumerWidget {
     final controller = ref.read(appProvider.notifier);
     ref.watch(appProvider.select((s) => (s.activeHostId, s.activeSessionId, s.isTemporaryChat)));
     return ListenableBuilder(
-      listenable: Listenable.merge([controller.chatProjectChanges, GbMiniAppRegistry.instance]),
+      listenable: Listenable.merge([review, controller.chatProjectChanges, GbMiniAppRegistry.instance]),
       builder: (context, _) {
-        final project = controller.chatProject;
-        if (project == null) return const SizedBox.shrink();
+        final request = review.value;
+        final project = request?.package ?? controller.chatProject;
+        if (project == null || ref.read(appProvider).isTemporaryChat) return const SizedBox.shrink();
         final t = GrassBagTokens.of(context);
         return Align(
           alignment: Alignment.topCenter,
@@ -9185,10 +9254,10 @@ class _ChatMiniAppProject extends ConsumerWidget {
                 child: Row(children: [
                   Expanded(
                     child: TextButton(
-                      key: const ValueKey('chat-project-preview'),
-                      onPressed: () {
+                      key: ValueKey(request == null ? 'chat-project-open' : 'chat-project-review'),
+                      onPressed: request?.inspect ?? () {
                         if (controller.chatProject != project) return;
-                        unawaited(previewChatMiniApp(context, project, tier: tier));
+                        controller.openChatProject?.call(project);
                       },
                       style: TextButton.styleFrom(
                         minimumSize: const Size(0, 48),
@@ -9204,14 +9273,14 @@ class _ChatMiniAppProject extends ConsumerWidget {
                               style: TextStyle(color: t.text, fontWeight: FontWeight.w600)),
                         ),
                         const SizedBox(width: 6),
-                        const Text('全屏预览', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        Flexible(child: Text(request == null ? '打开小程序' : '审阅更改', maxLines: 1, overflow: TextOverflow.ellipsis)),
                       ]),
                     ),
                   ),
                   IconButton(
-                    tooltip: '解除小程序关联',
+                    tooltip: request == null ? '解除小程序关联' : '拒绝此次更改',
                     icon: Icon(CupertinoIcons.xmark, size: 14, color: t.text2),
-                    onPressed: () => controller.unlinkChatProject(),
+                    onPressed: request?.decline ?? controller.unlinkChatProject,
                   ),
                 ]),
               ),

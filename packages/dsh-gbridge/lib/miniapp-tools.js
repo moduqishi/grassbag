@@ -46,7 +46,7 @@ const MINIAPP_TOOL_DEFS = [
   {
     name: 'miniapp_build',
     description:
-      'Check a proposal with previewOnly=true (no save or approval). To ask for interactive device review, call again with ONLY the returned proposalId. Create a new GrassBag Scripting TSX Mini-App or update an existing one directly on the user\'s connected device, automatically run the 3-stage syntax + headless runtime + Skill verification test suite, and return the full test report. A successful device review is required before saving. Read testReport. Retry only repairable errors (retryable=true), at most twice; stop on cancellation, conflict or timeout. Only saved=true is a successful write.',
+      'Check a proposal with previewOnly=true (no save or approval). For requested changes only, submit ONLY the returned proposalId once unless savePolicy is check_only. Create a new GrassBag Scripting TSX Mini-App or update an existing one directly on the user\'s connected device, automatically run the 3-stage syntax + headless runtime + Skill verification test suite, and return the full test report. The device chooses direct save for an eligible local project in a verified full-access turn, or asks for review. No tool argument grants access. Read testReport. Retry only repairable errors (retryable=true), at most twice; stop on cancellation, conflict or timeout. Only saved=true is a successful write.',
     properties: {
       appId: {
         type: 'string',
@@ -94,7 +94,7 @@ const MINIAPP_TOOL_DEFS = [
       },
       proposalId: {
         type: 'string',
-        description: 'Single-use device draft returned by preflight. Send only this field to request review and confirmation; do not resend files.',
+        description: 'Single-use device draft returned by preflight. Submit this field alone for the device to apply its save policy; do not resend files.',
       },
       previewOnly: {
         type: 'boolean',
@@ -153,7 +153,7 @@ const MINIAPP_TOOL_DEFS = [
       mode: {
         type: 'string',
         enum: ['run', 'ide'],
-        description: '"run" (default) launches the Mini-App directly; "ide" opens it in GrassBag Studio IDE.',
+        description: '"run" (default) requests the installed project in the real App runner; eligibility is checked on-device. "ide" opens Studio only.',
       },
     },
     required: ['appId'],
@@ -189,13 +189,33 @@ function formatMiniAppToolOutput(toolName, value) {
   return block(text.slice(0, end) + '\n[Truncated preview; do not overwrite a file from incomplete source.]');
 }
 
+// Derive device policy solely from the live, owning DSH Session. A version,
+// default, model argument, or 'never' by itself is not evidence of Full Access.
+// Missing or changed host services keep legacy, user-reviewed behavior.
+export function miniAppSessionPolicy(ctx, session) {
+  if (!session?.id && !session?.header?.id) return undefined;
+  try {
+    const presets = ctx?.get?.('permissionPresets');
+    const current = presets?.current?.(session);
+    if (current === 'read-only') return 'read-only';
+    if (current !== 'danger-full-access') return undefined;
+    const effective = presets.resolve?.(current);
+    if (effective?.sandbox === 'danger-full-access' && effective?.approval === 'never') {
+      return 'full';
+    }
+  } catch { /* compatibility: review, never elevate */ }
+  return undefined;
+}
+
 const workflowGuide = [
-  '用户直接在普通主对话里制作或修改小程序。工具就绪时直接执行预检并送审，无需前往工坊、粘贴代码或先手动安装技能。',
+  '用户直接在普通主对话里制作或修改小程序。工具就绪时先执行离线预检，按设备返回的 savePolicy 提交，无需前往工坊、粘贴代码或先手动安装技能。',
   '“继续改刚才的”优先核对本次 miniapp_list 的 activeProject.appId。没有关联或目标矛盾时向用户确认，不推断最近更新的项目，不擅自新建。',
   '先用 miniapp_list 检查 capabilities.ready 和 tools；未就绪、缓存或缺少所需工具时说明原因，只提供可复制的草案，不假装已经操作设备。',
   '先用一句话确认目标、交互与验收条件。创建使用 Scripting TSX；修改前用 miniapp_inspect 读取项目和 app.revision，长文件按 file/offset/revision 续读。不可覆盖未知或截断内容。',
   'miniapp_build 先传 previewOnly:true、files 和可执行的 runTests()；修改还需 baseRevision。按 testMarkdown 修复，仅当 retryable=true 才可修复，最多两轮。不要删除测试或扩大权限。',
-  '预检成功仅表示可送审。概述文件差异、权限和测试后，仅传返回的 proposalId 再次调用 miniapp_build，供用户在设备试用和确认；仅 saved=true 才表示写入。不自动运行或启用技能。',
+  '用户不要保存或 savePolicy=check_only 时停止。direct 可直接保存，review 由用户审阅，均仅传 proposalId 调用 miniapp_build 一次。只有 saved=true 才是已保存；不自动授权、启用技能或发布。',
+  '用 import { VStack, Text, TextField, Button, Storage, useState } from "scripting"，默认导出 App；Button 用 title/action，TextField 用 value/onChanged，事件先计算新值再写 Storage 并刷新状态。不用 DOM 或 npm。',
+  '需要实际运行已保存项目时用 miniapp_open({appId,mode:"run"})。设备不允许自动运行时引导点「打开小程序」。requested 不等于业务成功或真机验证。',
   '只在用户明确请求时用 miniapp_call_skill，按 miniapp_list 中已启用技能的 parameters 传 JSON 对象。返回已请求打开不代表业务执行成功。拒绝、冲突、取消、超时或结果不明时停止，切勿自动重发。',
 ];
 
@@ -323,7 +343,7 @@ export function mountMiniAppTools(ctx, { hub, logger = null, dshHome = null } = 
     };
   }
 
-  function dispatchRpc(op, payload, { signal = null, timeoutMs = 45_000, sessionId = '' } = {}) {
+  function dispatchRpc(op, payload, { signal = null, timeoutMs = 45_000, sessionId = '', sessionPolicy } = {}) {
     const fail = (code, error) => Promise.resolve({ ok: false, code, retryable: false, error });
     if (disposed) return fail('disposed', '小程序插件已卸载');
     if (signal?.aborted) return fail('cancelled', '调用已取消，没有向设备发送。');
@@ -377,6 +397,7 @@ export function mountMiniAppTools(ctx, { hub, logger = null, dshHome = null } = 
           op,
           protocol: 2,
           ...(sessionId ? { sessionId } : {}),
+          ...(sessionId && sessionPolicy ? { sessionPolicy } : {}),
           payload,
           createdAtMs: Date.now(),
         });
@@ -451,6 +472,7 @@ export function mountMiniAppTools(ctx, { hub, logger = null, dshHome = null } = 
             }
             return dispatchRpc(opName, args ?? {}, {
               sessionId,
+              sessionPolicy: miniAppSessionPolicy(ctx, execCtx?.agent?.session),
               signal: execCtx?.signal ?? null,
               timeoutMs: opName === 'build' && args?.proposalId ? 135_000 : 65_000,
             });

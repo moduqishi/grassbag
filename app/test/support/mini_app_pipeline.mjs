@@ -18,6 +18,13 @@ await ctx.plugin(SystemPrompt);
 await ctx.plugin(ToolsService);
 await ctx.plugin(spill, { maxInlineTokens: 16_384 });
 
+// Only the host session service can attest an effective preset. This
+// synthetic projection is separate from the tool's model-controlled args.
+ctx.provide('permissionPresets', {
+  current: session => session.fixturePreset,
+  resolve: preset => ({ sandbox: preset, approval: preset === 'danger-full-access' ? 'never' : 'ask' }),
+});
+
 const line = obj => process.stdout.write(JSON.stringify(obj) + '\n');
 const hub = new StreamHub({ bootId: 'studio' });
 const socket = new EventEmitter();
@@ -29,7 +36,7 @@ const bridge = mountMiniAppTools(ctx, { hub });
 const pipeline = new ToolExecutionPipeline(ctx);
 async function invoke(msg) {
   const { exec, kind } = await pipeline.prepare({
-    ...(msg.sessionId ? { agent: { session: { id: msg.sessionId } } } : {}),
+    ...(msg.sessionId ? { agent: { session: { id: msg.sessionId, fixturePreset: msg.fixturePreset } } } : {}),
     name: msg.name, callId: 'call-' + msg.id, arguments: msg.args, signal: new AbortController().signal,
   });
   assert.equal(kind, 'dispatch');

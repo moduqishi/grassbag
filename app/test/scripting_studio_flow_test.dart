@@ -813,6 +813,58 @@ export default function Demo() {
     await teardown(tester);
   });
 
+  testWidgets('every shipped Skill TSX block works in the installed Android runner, including re-open',
+      (tester) async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final examples = RegExp(r'(~~~|```)tsx\n([\s\S]*?)\n\1').allMatches(GbMiniAppAiSkill.skillMarkdown);
+    expect(examples.length, 2, reason: 'Each new example needs a real interaction below.');
+    var i = 0;
+    for (final example in examples) {
+      final counter = i++ == 0;
+      final request = _build(example.group(2)!, approve: _yes,
+          extra: {'appId': 'skill_example_$i', 'name': '示例$i', 'runTests': true});
+      await settle(tester);
+      final result = await request;
+      expect(result['saved'], true, reason: result['testMarkdown'] ?? result.toString());
+      expect((result['testReport']['checks'] as List).any(
+          (check) => check['stage'] == 'custom_test' && check['status'] == 'pass'), true);
+      final pkg = registry.findById(result['appId'])!;
+      Future<void> openInstalled() async {
+        await mount(tester, c, GbMiniAppHostRunner(package: pkg));
+        await settle(tester);
+      }
+      await openInstalled();
+      if (counter) {
+        expect(find.text('0'), findsOneWidget);
+        await tap(tester, '记一次');
+        await tap(tester, '记一次');
+      } else {
+        expect(find.text('还没有待办'), findsOneWidget);
+        final field = find.byType(EditableText);
+        expect(field, findsOneWidget);
+        await tester.enterText(field, ' 读书 ');
+        await settle(tester);
+        await tap(tester, '添加');
+        expect(tester.widget<EditableText>(field).controller.text, isEmpty);
+        expect(find.text('还没有待办'), findsNothing);
+        await tester.enterText(field, '散步');
+        await settle(tester);
+        await tap(tester, '添加');
+        await tap(tester, '添加');
+      }
+      void expectValue() {
+        expect(find.text(counter ? '2' : '读书'), findsOneWidget);
+        if (!counter) expect(find.text('散步'), findsOneWidget);
+      }
+      expectValue();
+      await teardown(tester);
+      await openInstalled();
+      expectValue();
+      await teardown(tester);
+    }
+  });
+
   testWidgets('review trial uses the actual TSX renderer without installing code or leaving trial state',
       (tester) async {
     final c = ProviderContainer();
@@ -1000,11 +1052,11 @@ export default function Demo() {
     restored.state = restored.state.copyWith(activeSessionId: sid);
     await settle(tester);
     expect(restored.chatProject?.updatedAtMs, revision);
-    expect(find.text('全屏预览'), findsOneWidget);
+    expect(find.text('打开小程序'), findsOneWidget);
     restored.state = restored.state.copyWith(activeSessionId: 'not-linked');
     await settle(tester);
     expect(restored.chatProject, isNull);
-    expect(find.text('全屏预览'), findsNothing);
+    expect(find.text('打开小程序'), findsNothing);
     restored.state = restored.state.copyWith(activeSessionId: sid);
     await settle(tester);
     await tester.tap(find.byTooltip('解除小程序关联'));

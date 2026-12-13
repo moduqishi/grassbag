@@ -3,7 +3,24 @@ import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { StreamHub } from '../lib/stream-hub.js';
-import { mountMiniAppTools } from '../lib/miniapp-tools.js';
+import { miniAppSessionPolicy, mountMiniAppTools } from '../lib/miniapp-tools.js';
+
+test('only the effective session preset can attest full access, never tool data or defaults', () => {
+  const session = { id: 'ordinary', permissionPreset: 'danger-full-access', policy: 'never' };
+  const context = (current, resolve = () => ({})) => ({ get: key => key === 'permissionPresets'
+    ? { current, resolve, defaultPreset: 'danger-full-access' } : null });
+  const full = () => 'danger-full-access';
+  const effective = () => ({ sandbox: full(), approval: 'never' });
+  for (const ctx of [null, {}, context(() => { throw Error('not ready'); }), context(full),
+    context(full, () => ({ sandbox: full(), approval: 'ask' })),
+    context(full, () => ({ sandbox: 'workspace-write', approval: 'never' })),
+    context(() => 'auto', effective), context(() => 'future', effective)]) {
+    assert.equal(miniAppSessionPolicy(ctx, session), undefined);
+  }
+  assert.equal(miniAppSessionPolicy(context(() => 'read-only'), session), 'read-only');
+  assert.equal(miniAppSessionPolicy(context(full, effective), {}), undefined);
+  assert.equal(miniAppSessionPolicy(context(s => s === session ? full() : 'unknown', effective), session), 'full');
+});
 
 function attach(hub, { id = 'grassbag-flutter', channels = ['host', 'miniapp:v2'], resume = false, hello = true } = {}) {
   const ws = new EventEmitter();

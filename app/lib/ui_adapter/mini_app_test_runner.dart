@@ -8,6 +8,7 @@ import '../state/app_state.dart';
 import 'mini_app_capabilities.dart';
 import 'mini_app_permissions.dart';
 import 'mini_app_registry.dart';
+import 'mini_app_edit_scope.dart';
 import 'mini_app_skill_registry.dart';
 import 'scripting_package_importer.dart';
 import 'scripting_modules.dart';
@@ -177,23 +178,23 @@ class MiniAppReviewQueue {
   MiniAppReviewQueue({this.ttl = const Duration(minutes: 3)});
 
   final Duration ttl;
-  final _pending = <String, ({MiniAppBuildReview review, bool Function()? current, Timer expiry})>{};
+  final _pending = <String, ({MiniAppBuildReview review, bool Function()? current, Timer expiry, bool direct})>{};
 
-  String remember(MiniAppBuildReview review, bool Function()? current) {
+  String remember(MiniAppBuildReview review, bool Function()? current, {bool direct = false}) {
     while (_pending.length >= 3) {
       _pending.remove(_pending.keys.first)?.expiry.cancel();
     }
     final rng = math.Random.secure();
     final id = base64UrlEncode(List<int>.generate(18, (_) => rng.nextInt(256)));
     final expiry = Timer(ttl, () => _pending.remove(id));
-    _pending[id] = (review: review, current: current, expiry: expiry);
+    _pending[id] = (review: review, current: current, expiry: expiry, direct: direct);
     return id;
   }
 
-  MiniAppBuildReview? take(String id) {
+  ({MiniAppBuildReview review, bool direct})? take(String id) {
     final entry = _pending.remove(id);
     entry?.expiry.cancel();
-    return entry == null || entry.current?.call() == false ? null : entry.review;
+    return entry == null || entry.current?.call() == false ? null : (review: entry.review, direct: entry.direct);
   }
 
   void clear() {
@@ -901,6 +902,7 @@ class GbMiniAppTestRunner {
     MiniAppBuildApproval? approveBuild,
     MiniAppReviewQueue? reviews,
     MiniAppSkillApproval? approveSkill,
+    MiniAppEditScope? editScope,
     bool Function()? stillCurrent,
   }) async {
     if (appState?.isTemporaryChat == true) {
@@ -1034,13 +1036,16 @@ class GbMiniAppTestRunner {
         if (pkg == null) {
           return <String, dynamic>{'ok': false, 'error': '未找到小程序 "$appId"'};
         }
-        if (pkg.requiresSkillConsent && mode != 'ide' && mode != 'studio' && mode != 'edit') {
-          return {'ok': false, 'retryable': false, 'error': '请在工坊点预览，不会由 AI 自动运行新代码'};
-        }
         if (appController == null || !const {'run', 'ide', 'studio', 'edit'}.contains(mode)) {
           return {'ok': false, 'retryable': false, 'error': '请在前台使用 run 或 ide 模式打开项目'};
         }
-        appController.requestLaunchMiniApp(pkg, openInStudioIde: mode != 'run');
+        if (mode == 'run' && pkg.requiresSkillConsent) {
+          if (editScope?.canRun(pkg) != true || appController.openChatProject?.call(pkg) != true) {
+            return {'ok': false, 'retryable': false, 'error': '请点对话中的「打开小程序」或从工坊打开；未自动启动。'};
+          }
+        } else {
+          appController.requestLaunchMiniApp(pkg, openInStudioIde: mode != 'run');
+        }
         return {
           'ok': true,
           'appId': pkg.id,
@@ -1056,6 +1061,7 @@ class GbMiniAppTestRunner {
           appController: appController,
           approveBuild: approveBuild,
           reviews: reviews,
+          editScope: editScope,
           stillCurrent: stillCurrent,
         );
 
@@ -1072,6 +1078,7 @@ class GbMiniAppTestRunner {
     GrassBagController? appController,
     MiniAppBuildApproval? approveBuild,
     MiniAppReviewQueue? reviews,
+    MiniAppEditScope? editScope,
     bool Function()? stillCurrent,
   }) async {
     Map<String, dynamic> reject(String message, {bool retryable = false}) =>
@@ -1083,7 +1090,13 @@ class GbMiniAppTestRunner {
       }
       final proposal = reviews?.take(proposalId);
       if (proposal == null) return reject('草稿已过期、已使用或对话已变化，未保存。请确认后重新预检。');
-      return _applyReview(proposal, approveBuild, stillCurrent, appController, payload['openAfter'] == true);
+      if (editScope?.checkOnly == true) return reject('本轮只检查，不保存。');
+      final original = proposal.review.previous;
+      bool directAllowed() => editScope?.accepts(
+          proposal.review.candidate, original: original, newId: original == null) == true;
+      if (proposal.direct && !directAllowed()) return reject('对话、项目或权限已变化，未保存。');
+      return _applyReview(proposal.review, approveBuild, stillCurrent, appController,
+          payload['openAfter'] == true, direct: proposal.direct ? directAllowed : null);
     }
     final rawId = (payload['appId'] ?? payload['id'] ?? '').toString().trim();
     final name = (payload['name'] ?? '').toString().trim();
@@ -1256,16 +1269,25 @@ class GbMiniAppTestRunner {
     final proposal = (previous: existing, candidate: pkg, report: report, changed: changed, deleted: deleted);
     if (stillCurrent?.call() == false) return reject('对话已变化，未保存。');
     if (reviews != null || payload['previewOnly'] == true) {
+      final checkOnly = editScope?.checkOnly == true;
+      final direct = !checkOnly && reviews != null && editScope?.accepts(
+          pkg, original: existing, newId: rawId.isEmpty) == true;
+      // No caller-controlled flag bypasses preflight. Even a full-access
+      // request has to submit the exact, single-use ticket from this turn.
+      bool valid() => stillCurrent?.call() != false && (!direct || editScope!.current());
       return {
         'ok': true,
         'saved': false,
         'preview': true,
-        if (reviews != null) 'proposalId': reviews.remember(proposal, stillCurrent),
+        'savePolicy': checkOnly || reviews == null ? 'check_only' : direct ? 'direct' : 'review',
+        if (reviews != null && !checkOnly) 'proposalId': reviews.remember(proposal, valid, direct: direct),
         'changedFiles': changed,
         'deletedFiles': deleted,
         'permissions': pkg.permissions,
         if (existing != null) 'baseRevision': existing.updatedAtMs,
-        'next': reviews == null ? '只读预检，未保存。' : '说明变化后仅传 proposalId 调用 miniapp_build，在设备试用和确认。',
+        'next': reviews == null || checkOnly ? '本轮只检查，未保存，请勿提交。'
+            : direct ? '仅传 proposalId 调用 miniapp_build 应用到当前项目，不再弹窗。'
+            : '仅传 proposalId 调用 miniapp_build 请求用户审阅。',
         ...summary,
       };
     }
@@ -1277,8 +1299,9 @@ class GbMiniAppTestRunner {
     MiniAppBuildApproval? approveBuild,
     bool Function()? stillCurrent,
     GrassBagController? appController,
-    bool openAfter,
-  ) async {
+    bool openAfter, {
+    bool Function()? direct,
+  }) async {
     final registry = GbMiniAppRegistry.instance;
     final (:previous, :candidate, :report, :changed, :deleted) = proposal;
     final pkg = candidate;
@@ -1298,21 +1321,22 @@ class GbMiniAppTestRunner {
     if (approveBuild == null || stillCurrent?.call() == false) {
       return {...summary, ...reject('没有可接受变更的前台页面，未保存')};
     }
-    final approved =
+    final approved = direct != null ? direct() :
         await approveBuild(proposal).timeout(const Duration(seconds: 120), onTimeout: () => false);
     if (!approved || stillCurrent?.call() == false) {
       return {...summary, ...reject('未获确认或对话已变化，未保存。请勿自动重试。')};
     }
     try {
       final saved =
-          await registry.saveIfCurrent(pkg, revision: existing?.updatedAtMs, stillCurrent: stillCurrent);
+          await registry.saveIfCurrent(pkg, revision: existing?.updatedAtMs,
+              stillCurrent: () => stillCurrent?.call() != false && direct?.call() != false);
       if (!saved) return {...summary, ...reject('审批期间项目已被修改，保留最新版本，请重新读取。')};
     } catch (_) {
       return {...summary, ...reject('无法保存到设备，原项目已保留。请检查存储空间。')};
     }
     await GbMiniAppSkillRegistry.instance.ensureLoaded();
     final installed = registry.findById(pkg.id)!;
-    final opened = openAfter && appController != null && stillCurrent?.call() != false;
+    final opened = direct == null && openAfter && appController != null && stillCurrent?.call() != false;
     if (opened) appController.requestLaunchMiniApp(installed, openInStudioIde: true);
     final skills = GbMiniAppSkillRegistry.instance.skillsForApp(pkg.id);
     return <String, dynamic>{

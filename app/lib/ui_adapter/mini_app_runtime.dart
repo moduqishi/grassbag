@@ -466,6 +466,7 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
     this.controller,
     this.embedded = false,
     this.homeShortcut = false,
+    this.fromChat = false,
     this.onEditSchema,
     this.onAiTune,
     this.onSendPrompt,
@@ -477,6 +478,7 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
   final GbMiniAppController? controller;
   final bool embedded;
   final bool homeShortcut;
+  final bool fromChat;
   final VoidCallback? onEditSchema;
   final ValueChanged<String>? onAiTune;
   final FutureOr<void> Function(String prompt)? onSendPrompt;
@@ -565,7 +567,22 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   void _bootScriptingEngine(GbMiniAppPackage pkg) {
     _disposeScripting();
     _lastScriptingSignature = _scriptingSignatureFor(pkg);
-    bool current() => identical(GbMiniAppRegistry.instance.findById(pkg.id), pkg);
+    // Capture only the ordinary owner, not the conversation or its contents.
+    // A quick Back may still flush Storage; a host or privacy switch cannot.
+    final chatOwner = widget.fromChat ? ProviderScope.containerOf(context, listen: false) : null;
+    final chatHost = chatOwner?.read(appProvider).activeHostId;
+    final chatSession = chatOwner?.read(appProvider).activeSessionId;
+    bool current() {
+      if (!identical(GbMiniAppRegistry.instance.findById(pkg.id), pkg)) return false;
+      if (chatOwner == null) return true;
+      try {
+        final state = chatOwner.read(appProvider);
+        return !state.isTemporaryChat && state.activeHostId == chatHost && chatSession != null &&
+            state.activeSessionId == chatSession;
+      } catch (_) {
+        return false;
+      }
+    }
     MiniAppProgressPublisher? publisher;
     if (!widget.embedded && GrassBagNativeBridge.instance.isAndroidNative &&
         current() && MiniAppProgressCard.supports(pkg)) {
@@ -590,7 +607,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
         : MiniAppHostBridge(
       package: pkg,
       progressPublisher: publisher,
-      stillInstalled: !widget.embedded && current() ? current : null,
+      stillInstalled: widget.fromChat || (!widget.embedded && current()) ? current : null,
       contextGetter: () => mounted ? context : null,
       readAppState: () => mounted ? ref.read(appProvider) : null,
       readAppController: () => mounted ? ref.read(appProvider.notifier) : null,
@@ -647,7 +664,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
     unawaited(() async {
       await bridge.hydrate();
       if (_scriptingEngine == engine && !engine.disposed &&
-          (!widget.homeShortcut || current())) {
+          (!(widget.homeShortcut || widget.fromChat) || current())) {
         await engine.start();
       }
     }());
@@ -1477,6 +1494,12 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   @override
   Widget build(BuildContext context) {
     final appState = ref.watch(appProvider);
+    if (widget.fromChat) {
+      ref.listen(appProvider.select((s) => (s.activeHostId, s.activeSessionId, s.isTemporaryChat)), (_, next) {
+        final route = ModalRoute.of(context);
+        if (route != null && route.isActive) route.navigator?.removeRoute(route);
+      });
+    }
     if (widget.package.isScripting) {
       return _buildScriptingRunner(context, appState);
     }

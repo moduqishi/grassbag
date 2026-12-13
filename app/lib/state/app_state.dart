@@ -22,6 +22,7 @@ import '../ui/chat/turn_process_widget.dart' show clearTurnProcessCaches;
 import '../ui/web/web_embed.dart';
 import '../ui_adapter/mini_app_capabilities.dart' show MiniAppCrypto;
 import '../ui_adapter/mini_app_registry.dart';
+import '../ui_adapter/mini_app_edit_scope.dart';
 import '../ui_adapter/mini_app_skill_registry.dart';
 import '../ui_adapter/mini_app_test_runner.dart';
 import '../ui_adapter/ui_protocol.dart';
@@ -8377,7 +8378,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
 
     if (!stillHere()) return false;
+    void markStudioTarget() {
+      _studioTarget = MiniAppStudioTarget(host: host, session: session, lifetime: lifetime,
+          prompt: trimmed, package: package);
+    }
     if (autoSend && connected && state.connectionPhase == ConnectionPhase.connected) {
+      markStudioTarget();
       final ok = await sendPrompt(trimmed);
       if (ok) {
         showToast(toastMessage ?? '已在主对话中发起小程序 AI 协作', tone: ToastTone.ok);
@@ -8389,6 +8395,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       showToast('主对话有未发送草稿，未覆盖原内容', tone: ToastTone.warn);
       return false;
     }
+    markStudioTarget();
     prefillComposerPrompt(trimmed, focus: true);
     showToast(
       toastMessage ??
@@ -8458,8 +8465,12 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   void Function()? onMiniAppHomeWake;
+  bool Function()? canEditChatProject;
+  bool Function(GbMiniAppPackage project)? openChatProject;
   MiniAppBuildApproval? reviewMiniAppBuild;
+  MiniAppBuildApproval? reviewChatMiniAppBuild;
   MiniAppSkillApproval? reviewMiniAppSkill;
+  MiniAppStudioTarget? _studioTarget;
   final _miniAppReviews = MiniAppReviewQueue();
   final _recentMiniAppCalls = <String>{};
 
@@ -8469,6 +8480,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     required String op,
     required bool compatible,
     required String originSession,
+    required String? sessionPolicy,
     required Map<String, dynamic> payload,
   }) async {
     try {
@@ -8492,12 +8504,39 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         );
         return;
       }
+      final turn = state.turns.lastOrNull;
+      final request = turn?.userMessage?.text.trim() ?? '';
+      final active = state.activePermissionId;
+      final permissionGen = _permissionSelectionGen;
+      final studio = _studioTarget;
+      final handoff = studio != null && originSession.isNotEmpty &&
+          studio.matches(hostId, originSession, lifetime, request) ? studio : null;
+      GbMiniAppPackage? target() => handoff == null ? chatProject
+          : handoff.id == null ? null : handoff.resolve(GbMiniAppRegistry.instance.findById(handoff.id!));
+      final original = target();
+      final editScope = MiniAppEditScope(
+        project: original,
+        editOnly: handoff?.id != null,
+        newOnly: handoff != null && handoff.id == null,
+        request: request,
+        full: sessionPolicy == 'full' && active == 'danger-full-access',
+        readOnly: sessionPolicy == 'read-only' || active == 'read-only',
+        current: () =>
+            current() && originSession.isNotEmpty && _projectSession == originSession &&
+            active == state.activePermissionId && permissionGen == _permissionSelectionGen &&
+            (handoff == null || identical(_studioTarget, handoff)) && identical(original, target()) &&
+            _lastBackgroundedAt == null && canEditChatProject?.call() == true &&
+            state.isStreaming && request.isNotEmpty && turn != null && turn.turnId.isNotEmpty &&
+            state.turns.lastOrNull?.turnId == turn.turnId &&
+            state.turns.lastOrNull?.userMessage?.text.trim() == request,
+      );
       final result = await GbMiniAppTestRunner.handleDshMiniAppRpc(
+        editScope: editScope,
         op: op,
         payload: payload,
         appState: state,
         appController: this,
-        approveBuild: reviewMiniAppBuild,
+        approveBuild: reviewChatMiniAppBuild ?? reviewMiniAppBuild,
         approveSkill: reviewMiniAppSkill,
         reviews: _miniAppReviews,
         stillCurrent: current,
@@ -8508,9 +8547,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (current() && originSession.isNotEmpty && originSession == _projectSession) {
         if (op == 'build' && result['saved'] == true &&
             result['appId'] is String && result['revision'] is int) {
+          if (identical(_studioTarget, handoff)) _studioTarget = null;
           _linkReviewedChatProject(result['appId'] as String, result['revision'] as int);
         }
-        final project = chatProject;
+        final project = target();
         if (op == 'list' && result['ok'] == true && project != null) {
           result['activeProject'] = {
             'appId': project.id, 'name': project.name, 'revision': project.updatedAtMs,
@@ -19358,6 +19398,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             final stillOnTemp = state.activeSessionId == prevTempId;
             if (created.id.isNotEmpty) {
               sessionId = created.id;
+              final studio = _studioTarget;
+              if (!isEphemeralSend && stillOnTemp && studio != null &&
+                  studio.matches(state.activeHostId, null, _temporaryLifetime, trimmed)) {
+                studio.session = sessionId;
+              }
               if (isLocalHostSend &&
                   !isEphemeralSend &&
                   GrassBagNativeBridge.instance.isAndroidNative) {
@@ -26458,6 +26503,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
               op: op,
               compatible: data['protocol'] == 2 && rawPayload is Map,
               originSession: data['sessionId']?.toString() ?? '',
+              sessionPolicy: data['sessionPolicy'] is String ? data['sessionPolicy'] as String : null,
               payload: payload,
             ),
           );

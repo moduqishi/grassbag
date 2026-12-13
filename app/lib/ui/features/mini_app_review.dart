@@ -380,7 +380,7 @@ class _PackageReview extends StatelessWidget {
 
 /// The bridge waits up to 135 s; the reviewer expires before that deadline. Removing
 /// this exact route on timeout must never pop another dialog above it.
-Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuildReview proposal) async {
+Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuildReview proposal, {Future<bool>? chatDeadline}) async {
   final tier = ref.read(appProvider).glassTier;
   final pkg = proposal.candidate;
   final oldPermissions = proposal.previous == null
@@ -406,6 +406,7 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
     (_, next) => expire(),
   );
   final timeout = Timer(const Duration(seconds: 116), expire);
+  chatDeadline?.then((_) => expire());
   try {
     return await showGrassBagSheet<bool>(context,
             title: proposal.previous == null ? '保存 AI 新项目？' : '应用 AI 修改？',
@@ -425,24 +426,26 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
           return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _PackageReview(pkg: pkg),
             const SizedBox(height: 12),
-            GrassBagSecondaryGlassButton(
-              label: '试用草稿',
-              icon: CupertinoIcons.arrow_up_left_arrow_down_right,
-              tier: tier,
-              height: 46,
-              onTap: () async {
-                if (expired || detail != null || route?.isCurrent != true) return;
-                try {
-                  await previewChatMiniApp(ctx, pkg, tier: tier, draft: true, onRoute: (page) => detail = page);
-                } finally {
-                  detail = null;
-                }
-              },
-            ),
-            const SizedBox(height: 8),
-            Text('全屏预览不会联网或使用已有数据，部分组件受限。关闭后试用数据会清空。',
-              style: TextStyle(color: t.text2, height: 1.4, fontSize: 12)),
-            const SizedBox(height: 12),
+            if (chatDeadline == null) ...[
+              GrassBagSecondaryGlassButton(
+                label: '试用草稿',
+                icon: CupertinoIcons.arrow_up_left_arrow_down_right,
+                tier: tier,
+                height: 46,
+                onTap: () async {
+                  if (expired || detail != null || route?.isCurrent != true) return;
+                  try {
+                    await previewChatMiniApp(ctx, pkg, tier: tier, draft: true, onRoute: (page) => detail = page);
+                  } finally {
+                    detail = null;
+                  }
+                },
+              ),
+              const SizedBox(height: 8),
+              Text('全屏预览不会联网或使用已有数据，部分组件受限。关闭后试用数据会清空。',
+                style: TextStyle(color: t.text2, height: 1.4, fontSize: 12)),
+              const SizedBox(height: 12),
+            ],
             Text('文件改动 · ${proposal.changed.length + proposal.deleted.length} 个',
                 style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: t.text)),
             if (added.isNotEmpty)

@@ -141,6 +141,7 @@ for (const mode of ['slim', 'full', 'desktop']) {
     }
     const trace = () => existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
     const routes = [];
+    const policies = [];
     let failure, welcome;
     ws = new WebSocket((uds ? 'ws+unix://' + sock + ':' : 'ws://127.0.0.1:' + port) + '/gbridge/v1/stream', { headers });
     ws.on('error', e => { failure = e; });
@@ -153,6 +154,7 @@ for (const mode of ['slim', 'full', 'desktop']) {
         const { callId, op, sessionId } = frame.data;
         assert.equal(op, 'list');
         routes.push(sessionId);
+        policies.push(frame.data.sessionPolicy);
         const reply = await call('miniapps/rpc-result', { callId, result: { ok: true, apps: [{ name: 'fixture-result' }], skills: [] } });
         assert.equal(reply.resolved, true);
       } catch (e) { failure = e; }
@@ -166,7 +168,10 @@ for (const mode of ['slim', 'full', 'desktop']) {
     let sid;
     for (const [index, text] of ['给我做个小程序', '继续修改', '给我做个小程序'].entries()) {
       if (index !== 1) {
-        const session = await call('sessions', { permission: 'default', presetId: 'standard', provider: 'offline-only', model: 'synthetic' });
+        // Isolated offline model can only request list. Exercise both
+        // policies in this throwaway DSH home, never a user profile.
+        const session = await call('sessions', { permission: index === 2 ? 'danger-full-access' : 'workspace-write',
+          presetId: 'standard', provider: 'offline-only', model: 'synthetic' });
         sid = session.sessionId ?? session.session?.sessionId ?? session.session?.id ?? session.id;
         assert.ok(sid);
       }
@@ -179,6 +184,7 @@ for (const mode of ['slim', 'full', 'desktop']) {
       assert.equal(ws.readyState, WebSocket.OPEN);
     }
     assert.equal(routes.length, 3);
+    assert.deepEqual(policies, [undefined, undefined, 'full']);
     assert.notEqual(routes[0], routes[2]);
   });
 }

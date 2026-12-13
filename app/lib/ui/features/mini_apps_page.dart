@@ -375,7 +375,7 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     await showGrassBagSheet<void>(
       context,
       title: '用 AI 构建小程序',
-      subtitle: '写下想法，或选个例子。先试用，满意再保存。',
+      subtitle: '写下需求，回到对话制作。保存后可直接打开。',
       icon: CupertinoIcons.sparkles,
       bodyBuilder: (sheetCtx) {
         final t = GrassBagTokens.of(sheetCtx);

@@ -275,6 +275,7 @@ class _QueueSheet extends ConsumerStatefulWidget {
 
 class _QueueSheetState extends ConsumerState<_QueueSheet> {
   String? _expanded;
+  String? _unconfirmed;
   bool _busy = false;
   GrassBagController get _ctrl => ref.read(appProvider.notifier);
   bool get _current => mounted && ref.read(appProvider).queueScope == widget.scope;
@@ -330,6 +331,18 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
     if (_current && mounted) setState(() => _expanded = null);
   }
 
+  Future<void> _advance(QueuedMessageItem q, {List<String>? expected}) async {
+    if (!_same(q)) return;
+    final accepted = expected == null
+        ? await _ctrl.promoteQueuedMessage(q.id)
+        : await _ctrl.moveQueuedTurnFirst(q.id, expected: expected);
+    if (!mounted || !_current) return;
+    setState(() {
+      _expanded = null;
+      _unconfirmed = accepted ? null : q.id;
+    });
+  }
+
   Future<void> _interrupt(QueuedMessageItem q) async {
     final confirm = await showGrassBagConfirmDialog(context,
         title: '打断当前回复？', message: '停止这轮回复，立即发送这条排队消息。', confirmLabel: '打断并发送', isDestructive: true);
@@ -365,8 +378,15 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
   @override
   Widget build(BuildContext context) {
     final onTop = ModalRoute.isCurrentOf(context) == true;
-    final (scope, items, running, online, removed) = ref.watch(appProvider.select(
-      (s) => (s.queueScope, s.queuedMessages, s.isStreaming, s.isDshConnected, s.lastRemovedQueuedMessage),
+    final (scope, items, running, online, removed, hasNext) = ref.watch(appProvider.select(
+      (s) => (
+        s.queueScope,
+        s.queuedMessages,
+        s.isStreaming && !s.isStopping,
+        s.isDshConnected,
+        s.lastRemovedQueuedMessage,
+        s.liveCapabilities?.hasFeature('chat', 'queue-next-v1') == true,
+      ),
     ));
     if (scope != widget.scope || (items.isEmpty && removed == null && !_busy)) {
       if (onTop) WidgetsBinding.instance.addPostFrameCallback((_) => _close());
@@ -377,6 +397,10 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
     final queue = items.where((q) => q.mode != 'steer').toList(growable: false);
     final all = [...steers, ...queue];
     final hasRemote = all.any((q) => q.hasRemoteOnlyAttachments);
+    final canMove = _ctrl.canMoveQueuedTurn;
+    final order = queue.map((q) => q.id).toList(growable: false);
+    final stacked = MediaQuery.sizeOf(context).width < 360 ||
+        MediaQuery.textScalerOf(context).scale(15) > 18;
     final groups = <Object>[
       if (!online) '连接恢复后可管理队列',
       if (steers.isNotEmpty) ...[
@@ -465,6 +489,29 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
             ];
             final canEdit = enabled && q.canEditInPlace;
             final canRecall = enabled && !q.hasRemoteOnlyAttachments;
+            final canSteer = enabled && running && q.mode == 'queue';
+            final canPrioritize = canSteer && canMove && order.first != q.id;
+            final recall = _QueueButton(
+                key: ValueKey('queue-recall-${q.id}'),
+                label: '撤回第 $n 条到输入框',
+                onTap: () => _act(() => _recall(q)),
+                child: const Text('撤回'));
+            final actions = [
+              if (canPrioritize)
+                _QueueButton(
+                    key: ValueKey('queue-next-${q.id}'),
+                    label: '第 $n 条下轮优先，不打断当前回复',
+                    onTap: () => _act(() => _advance(q, expected: order)),
+                    child: Text(stacked ? '下轮优先' : '优先')),
+              if (canSteer)
+                _QueueButton(
+                    key: ValueKey('queue-promote-${q.id}'),
+                    label: '将第 $n 条改为插话，当前步骤后加入本轮',
+                    onTap: () => _act(() => _advance(q)),
+                    child: const Text('插话'))
+              else if (canRecall)
+                recall,
+            ];
             return Column(
               key: ValueKey('queue-tile-${q.id}'),
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -509,12 +556,7 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                       ]),
                     ),
                   )),
-                  if (canRecall)
-                    _QueueButton(
-                        key: ValueKey('queue-recall-${q.id}'),
-                        label: '撤回第 $n 条到输入框',
-                        onTap: () => _act(() => _recall(q)),
-                        child: const Text('撤回')),
+                  if (!stacked) ...actions,
                   _QueueButton(
                       key: ValueKey('queue-more-${q.id}'),
                       label: expanded ? '收起第 $n 条操作' : '第 $n 条更多操作',
@@ -522,6 +564,12 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                       child: Icon(expanded ? CupertinoIcons.chevron_up : CupertinoIcons.ellipsis,
                           size: 20, color: t.text2)),
                 ]),
+                if (stacked) Wrap(alignment: WrapAlignment.start, spacing: 12, children: actions),
+                if (_unconfirmed == q.id)
+                  Semantics(
+                    liveRegion: true,
+                    child: Text('未确认更改，请核对最新顺序。', style: TextStyle(color: t.warn, fontSize: 13)),
+                  ),
                 if (expanded) ...[
                   if (q.hasRemoteOnlyAttachments)
                     Text('附件只在主机上，不能撤回到输入框。', style: TextStyle(color: t.text2, fontSize: 13)),
@@ -533,15 +581,7 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                             label: '编辑第 $n 条文字',
                             onTap: () => _edit(q),
                             child: const Text('编辑文字')),
-                      if (running && q.mode != 'steer')
-                        _QueueButton(
-                            key: ValueKey('queue-promote-${q.id}'),
-                            label: '将第 $n 条改为插话',
-                            onTap: () => _act(() async {
-                                  if (_same(q)) await _ctrl.promoteQueuedMessage(q.id);
-                                  if (mounted) setState(() => _expanded = null);
-                                }),
-                            child: const Text('改为插话')),
+                      if (canSteer && canRecall) recall,
                       if (running && items.length == 1 && canRecall)
                         _QueueButton(
                             key: ValueKey('queue-interrupt-${q.id}'),
@@ -554,11 +594,14 @@ class _QueueSheetState extends ConsumerState<_QueueSheet> {
                           onTap: () => _act(() => _remove(q)),
                           child: Text('移除', style: TextStyle(color: t.err))),
                     ]),
-                  if (canRecall && (all.length > 1 || !canEdit || q.mode == 'steer'))
+                  if (canSteer && queue.length > 1 && !canMove)
                     Padding(
-                        padding: const EdgeInsets.only(bottom: 10),
-                        child: Text('要调整顺序或修改附件，请先撤回到输入框，再手动发送。',
-                            style: TextStyle(color: t.text2, fontSize: 12.5))),
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        hasNext ? '此队列暂不能调整顺序，插话会加入本轮。' : '当前连接不支持优先。请更新并连接 GrassBag 桥接插件。',
+                        style: TextStyle(color: t.text2, fontSize: 13),
+                      ),
+                    ),
                 ],
                 if (index + 1 < groups.length && groups[index + 1] is QueuedMessageItem)
                   Divider(height: 1, indent: 24, color: t.sep),

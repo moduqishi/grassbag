@@ -33,6 +33,8 @@ import {
   InboxSpliceTracker,
   extractQueueFromInboxProjection,
   readLiveSessionQueue,
+  movePendingTurnFirst,
+  supportsQueueNext,
 } from '../inbox-queue.js';
 import { isEphemeralScratchPath } from '../ephemeral-sessions.js';
 import { logSuppressed } from '../diagnostics.js';
@@ -530,6 +532,7 @@ export function registerChatAndInteractionsDomain(router, {
   gateway,
   hub,
   normalizer,
+  bootId,
   ephemeralSessions = null,
   phoneState = null,
   waitForLegacyImageRepair,
@@ -1288,6 +1291,44 @@ export function registerChatAndInteractionsDomain(router, {
       ...(matchedItem ? { itemId: matchedItem.id, placement: matchedItem.mode } : {}),
       ...(queue !== null ? { queue } : {}),
     });
+  }, { domain: 'chat' });
+
+  // Dedicated route so an older plugin cannot interpret an unknown mutation as removal.
+  router.patch('/sessions/:id/queue/next', async (req, res, { params, searchParams, peer, mode }) => {
+    const sid = params.id;
+    const isolated = searchParams.get('ephemeral') === 'true';
+    const body = await readJsonBody(req);
+    if (!bootId || !body || body.bootId !== bootId || !supportsQueueNext(ctx, gateway)) {
+      throw new GbridgeError(409, 'gbridge/queue_changed', '主机能力或连接已变化，请刷新后核对');
+    }
+    // Never upgrade a guest or disconnected request to an owner.
+    const operator = peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer() : null);
+    const assertAccess = () => {
+      if (operator?.principal?.kind !== 'owner' || operator.signal?.aborted) {
+        throw new GbridgeError(403, 'gbridge/owner_required', '仅主机所有者可调整排队顺序');
+      }
+      const active = ephemeralSessions?.records?.get(sid);
+      if (isolated !== Boolean(active) || (isolated && (!active?.lease ||
+          active.lease !== body.ephemeralLease || ephemeralSessions.inFlightPurges.has(sid)))) {
+        throw new GbridgeError(410, 'gbridge/ephemeral_expired', '临时会话已变更，未调整队列');
+      }
+      assertActiveEphemeralWorkDir(sid, isolated);
+    };
+    assertAccess();
+    const agent = ctx.get('agents').get(sid);
+    if (!agent || agent.session?.id !== sid || agent.status !== 'running') {
+      throw new GbridgeError(409, 'gbridge/queue_changed', '本轮已变化，请核对队列');
+    }
+    const projection = await gateway.call('session/projections', { sessionId: sid }, { peer: operator });
+    assertAccess();
+    const turns = projection?.values?.inbox?.['next-turn'];
+    if (ctx.get('agents').get(sid) !== agent || !Array.isArray(turns) ||
+        !Array.isArray(body.expected) || turns.length !== body.expected.length ||
+        turns.some((m, i) => m?.id !== body.expected[i])) {
+      throw new GbridgeError(409, 'gbridge/queue_changed', '队列已变化，请核对最新顺序');
+    }
+    const order = movePendingTurnFirst(agent, sid, body.itemId, body.expected);
+    sendJson(res, 200, { v: 1, result: { accepted: true, order } });
   }, { domain: 'chat' });
 
   router.patch('/sessions/:id/queue', async (req, res, { params, searchParams, peer }) => {

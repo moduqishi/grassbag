@@ -52,6 +52,10 @@ class _MockEphemeralHost {
   int temporaryPageRequests = 0;
   final modes=<String>[];
   bool returnQueue=false;
+  bool advertiseNext = false;
+  bool wrongOrder = false;
+  final nextChanges = <Map<String, dynamic>>[];
+  final temporaryNext = <bool>[];
   final queue=<Map<String,dynamic>>[];
   final queueChanges = <(String,String,bool)>[];
   Completer<void>? holdQueue;
@@ -117,7 +121,7 @@ class _MockEphemeralHost {
           'domains': {
             'chat': {
               'ok': true,
-              'features': ['steer', 'queue', 'fork', 'export', if (advertiseEphemeral) 'ephemeral'],
+              'features': ['steer', 'queue', 'fork', 'export', if (advertiseEphemeral) 'ephemeral', if (advertiseNext) 'queue-next-v1'],
             },
             'files': {
               'ok': true,
@@ -160,7 +164,7 @@ class _MockEphemeralHost {
               'replayCapacity': 200,
             },
             'domains': {
-              'chat': {'ok': true, 'features': [if (advertiseEphemeral) 'ephemeral']},
+              'chat': {'ok': true, 'features': [if (advertiseEphemeral) 'ephemeral', if (advertiseNext) 'queue-next-v1']},
               'files': {'ok': true, 'features': ['workspaces', 'upload']},
             },
             'endpointsCount': 42,
@@ -332,6 +336,23 @@ class _MockEphemeralHost {
         await resJson({
           'v': 1,
           'result': {'accepted': acceptMessage},
+        });
+        return;
+      }
+
+      if (req.method == 'PATCH' && path.endsWith('/queue/next')) {
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String, dynamic>;
+        final expected = body['expected'] as List;
+        final id = body['itemId'];
+        nextChanges.add(body);
+        temporaryNext.add(req.uri.queryParameters['ephemeral'] == 'true');
+        await holdQueue?.future;
+        await resJson({
+          'v': 1,
+          'result': {
+            'accepted': !refuseAck,
+            'order': wrongOrder ? expected : [id, ...expected.where((item) => item != id)],
+          },
         });
         return;
       }
@@ -513,6 +534,91 @@ void main() {
   const firstQueued = QueuedMessageItem(id:'first',text:'只保留在原来的输入框',mode:'queue',serverAcked:true);
   const secondQueued = QueuedMessageItem(id:'second',text:'后续事项',mode:'queue',serverAcked:true);
 
+  const turns = [
+    QueuedMessageItem(id: 'a', rpcId: 'ra', text: 'A', mode: 'queue', serverAcked: true),
+    QueuedMessageItem(id: 'b', rpcId: 'rb', text: 'B', mode: 'queue', serverAcked: true),
+  ];
+  const order = ['a', 'b'];
+  test('queue next: legacy connections do not simulate ordering', () async {
+    final host = _MockEphemeralHost()..ordinaryHistory = '旧对话';
+    final ctrl = await connectOrdinary(host);
+    ctrl.state = ctrl.state.copyWith(isStreaming: true, queuedMessages: turns);
+    expect(ctrl.canMoveQueuedTurn, isFalse);
+    expect(await ctrl.moveQueuedTurnFirst('b', expected: order), isFalse);
+    expect(host.nextChanges, isEmpty);
+    expect(host.queueChanges, isEmpty);
+    expect(host.attemptIds, isEmpty);
+  });
+
+  test('queue next: legacy temporary session without a lease cannot mutate order', () async {
+    final host = _MockEphemeralHost()..advertiseNext = true;
+    final ctrl = await connectTemporary(host);
+    expect(await ctrl.sendPrompt('临时对话'), isTrue);
+    ctrl.state = ctrl.state.copyWith(isStreaming: true, queuedMessages: turns);
+    expect(ctrl.canMoveQueuedTurn, isFalse);
+    expect(await ctrl.moveQueuedTurnFirst('b', expected: order), isFalse);
+    expect(host.nextChanges, isEmpty);
+    expect(host.queueChanges, isEmpty);
+    expect(host.attemptIds, hasLength(1));
+  });
+
+  test('queue next: only exact verified order can move, streaming, draft and other items survive', () async {
+    final host = _MockEphemeralHost()..ordinaryHistory = '旧对话'..advertiseNext = true;
+    final ctrl = await connectOrdinary(host);
+    ctrl.state = ctrl.state.copyWith(isStreaming: true, queuedMessages: turns);
+    ctrl.setComposerDraftForActiveHost('草稿');
+    expect(ctrl.canMoveQueuedTurn, isTrue);
+    expect(await ctrl.moveQueuedTurnFirst('b', expected: const ['wrong', 'b']), isFalse);
+    expect(await ctrl.moveQueuedTurnFirst('a', expected: order), isFalse);
+    ctrl.state = ctrl.state.copyWith(isStopping: true);
+    expect(await ctrl.moveQueuedTurnFirst('b', expected: order), isFalse);
+    ctrl.state = ctrl.state.copyWith(isStopping: false, queuedMessages: [turns.first, secondQueued]);
+    expect(ctrl.canMoveQueuedTurn, isFalse);
+    expect(host.nextChanges, isEmpty);
+    ctrl.state = ctrl.state.copyWith(queuedMessages: turns);
+    host.refuseAck = true;
+    expect(await ctrl.moveQueuedTurnFirst('b', expected: order), isFalse);
+    host.refuseAck = false;
+    host.wrongOrder = true;
+    expect(await ctrl.moveQueuedTurnFirst('b', expected: order), isFalse);
+    expect(ctrl.state.queuedMessages, turns);
+    host.wrongOrder = false;
+    host.holdQueue = Completer<void>();
+    final pending = ctrl.moveQueuedTurnFirst('b', expected: order);
+    await waitUntil(() => host.nextChanges.length == 3);
+    expect(await ctrl.moveQueuedTurnFirst('b', expected: order), isFalse);
+    expect(await ctrl.promoteQueuedMessage('a'), isFalse);
+    expect(ctrl.state.queuedMessages, turns);
+    ctrl.state = ctrl.state.copyWith(queuedMessages: [turns.first, secondQueued]);
+    host.holdQueue!.complete();
+    expect(await pending, isFalse);
+    expect(ctrl.state.queuedMessages, [turns.first, secondQueued]);
+    expect(ctrl.getComposerDraftForActiveHost(), '草稿');
+    expect(ctrl.state.isStreaming, isTrue);
+    expect(host.nextChanges, hasLength(3));
+    expect(host.attemptIds, isEmpty);
+    expect(host.queueChanges, isEmpty);
+  });
+
+  test('queue next: no late change after switching conversation', () async {
+    final host = _MockEphemeralHost()
+      ..ordinaryHistory = '旧对话'
+      ..advertiseNext = true
+      ..holdQueue = Completer<void>();
+    final ctrl = await connectOrdinary(host);
+    ctrl.state = ctrl.state.copyWith(isStreaming: true, queuedMessages: turns);
+    final pending = ctrl.moveQueuedTurnFirst('b', expected: order);
+    await waitUntil(() => host.nextChanges.isNotEmpty);
+    ctrl.startNewChat();
+    ctrl.setComposerDraftForActiveHost('新聊天');
+    host.holdQueue!.complete();
+    expect(await pending, isFalse);
+    expect(ctrl.getComposerDraftForActiveHost(), '新聊天');
+    expect(ctrl.state.queuedMessages, isEmpty);
+    expect(host.queueChanges, isEmpty);
+    expect(host.attemptIds, isEmpty);
+  });
+
   test('queue scope: temporary promote/remove use the ephemeral route only',()async{
     final host=_MockEphemeralHost();
     final ctrl = await connectTemporary(host);
@@ -582,11 +688,15 @@ void main() {
   });
 
   for (final temporary in [false,true]) {
-    testWidgets('queue flow: send twice deliberately, inspect, edit, promote and recall (temporary: $temporary)', (tester) async {
+    testWidgets('queue flow: distinct identical messages, priority, edit, steer and recall (temporary: $temporary)', (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(390,844);
       addTearDown(tester.view.reset);
-      final host = _MockEphemeralHost()..ordinaryHistory='原对话'..returnQueue=true;
+      final host = _MockEphemeralHost()
+        ..ordinaryHistory = '原对话'
+        ..returnQueue = true
+        ..advertiseNext = true
+        ..retainOnReload = true;
       final container = ProviderContainer();
       final ctrl = (await tester.runAsync(() async {
         final c = temporary ? await connectTemporary(host,provided:container)
@@ -632,13 +742,43 @@ void main() {
       await tick(1);
       await tap('queue-collapse-toggle');
       expect(host.queueChanges,isEmpty);
+      expect(find.text('插话'), findsNWidgets(2));
+      expect(key('queue-next-item-1'), findsNothing);
+      final priority = key('queue-next-item-2');
+      expect(tester.getSize(priority).shortestSide, greaterThanOrEqualTo(48));
+      expect(find.bySemanticsLabel('第 2 条下轮优先，不打断当前回复'), findsOneWidget);
+      expect(ctrl.canMoveQueuedTurn, isTrue);
+      host.wrongOrder = true;
+      await tap('queue-next-item-2');
+      expect(find.text('未确认更改，请核对最新顺序。'), findsOneWidget);
+      expect(ctrl.state.queuedMessages.map((q) => q.id), ['item-1', 'item-2']);
+      host.wrongOrder = false;
+      await tester.ensureVisible(priority);
+      await tester.tap(priority);
+      await tester.tap(priority);
+      await tick();
+      expect(find.text('未确认更改，请核对最新顺序。'), findsNothing);
+      expect(ctrl.state.queuedMessages.map((q) => q.id), ['item-2', 'item-1']);
+      expect(ctrl.state.queuedMessages.every((q) => q.mode == 'queue'), isTrue);
+      expect(ctrl.state.isStreaming, isTrue);
+      expect(key('queue-next-item-1'), findsOneWidget);
+      expect(key('queue-next-item-2'), findsNothing);
+      expect(host.nextChanges, hasLength(2));
+      expect(host.temporaryNext, [temporary, temporary]);
+      expect(host.nextChanges.last, {
+        'bootId': 'boot-ephem-test', 'itemId': 'item-2', 'expected': ['item-1','item-2'],
+        if (temporary) 'ephemeralLease': 'test-grant-on-reload',
+      });
+      expect(host.queueChanges, isEmpty);
+      expect(host.attemptIds, hasLength(baseline+2));
+      expect(tester.widget<EditableText>(editor).controller.text, '正在编辑');
       await tap('queue-text-item-1');
       expect(find.text('编辑排队消息'),findsOneWidget);
       await tester.enterText(find.byType(EditableText).last,'只改第一条');
       await tester.pump();
       await tester.tap(find.text('保存修改')); await tick(6);
-      expect(ctrl.state.queuedMessages.map((q)=>q.cleanDisplayText),['只改第一条',original]);
-      await tap('queue-more-item-2');
+      expect(ctrl.state.queuedMessages.map((q)=>q.cleanDisplayText),[original, '只改第一条']);
+      expect(tester.getSize(key('queue-promote-item-2')).shortestSide, greaterThanOrEqualTo(48));
       await tap('queue-promote-item-2');
       expect(ctrl.state.queuedMessages.map((q)=>q.id),['item-2','item-1']);
       expect(ctrl.state.queuedMessages.first.mode,'steer');

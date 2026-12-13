@@ -482,7 +482,7 @@ void main() {
       expect(
           t.getTopLeft(recall).dy,
           lessThan(t
-              .getTopLeft(find.byKey(const ValueKey('queue-recall-q-one')))
+              .getTopLeft(find.byKey(const ValueKey('queue-promote-q-one')))
               .dy));
       await t.binding.handlePopRoute();
       await frame(t);
@@ -544,7 +544,7 @@ void main() {
     await frame(t);
     await t.tap(find.byKey(const ValueKey('queue-more-q-one')));
     await frame(t);
-    for (final action in ['recall', 'remove', 'promote', 'edit', 'interrupt']) {
+    for (final action in ['recall', 'remove', 'next', 'promote', 'edit', 'interrupt']) {
       expect(find.byKey(ValueKey('queue-$action-q-one')), findsNothing);
     }
     ctrl.state = ctrl.state.copyWith(

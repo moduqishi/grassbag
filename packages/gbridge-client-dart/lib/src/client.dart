@@ -488,6 +488,44 @@ class GbridgeClient {
     );
   }
 
+  /// Enhanced plugin only. Never pass an unknown mutation to a legacy host
+  /// and never emulate ordering by cancelling or posting a prompt.
+  Future<bool> moveQueuedTurnFirst(
+    String sessionId, {
+    required String id,
+    required List<String> expected,
+    required String bootId,
+    required bool ephemeral,
+    String? ephemeralLease,
+  }) async {
+    if (_vanilla != null ||
+        bootId.isEmpty ||
+        expected.indexOf(id) < 1 ||
+        (ephemeral && (ephemeralLease == null || ephemeralLease.isEmpty))) {
+      return false;
+    }
+    final reply = await _transport.requestJson(
+      'PATCH',
+      '$prefix/sessions/${Uri.encodeComponent(sessionId)}/queue/next',
+      query: ephemeral ? const {'ephemeral': 'true'} : null,
+      body: {
+        'itemId': id,
+        'bootId': bootId,
+        'expected': expected,
+        if (ephemeral) 'ephemeralLease': ephemeralLease,
+      },
+    );
+    final result = reply['result'];
+    if (result is! Map || result['accepted'] != true) return false;
+    final order = result['order'];
+    final intended = [id, ...expected.where((item) => item != id)];
+    if (order is! List || order.length != intended.length) return false;
+    for (var i = 0; i < intended.length; i++) {
+      if (order[i] != intended[i]) return false;
+    }
+    return true;
+  }
+
   Future<Map<String, dynamic>> updateQueue(
     String sessionId,
     Map<String, dynamic> body, {

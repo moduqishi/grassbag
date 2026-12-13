@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { GbridgeError, readJsonBody, sendJson } from '../http-util.js';
 import { logSuppressed } from '../diagnostics.js';
 import { buildSessionsListData } from './chat.js';
+import { supportsQueueNext } from '../inbox-queue.js';
 import { buildWorkspacesListData, readWorkspaceRegistrySnapshot } from './workspace.js';
 import { fetchAccountPayload, fetchModelsPayload, readCachedModelsPayload } from './system.js';
 
@@ -162,13 +163,15 @@ function detectHostTimeZone() {
   }
 }
 
-export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode } = {}) {
+export function buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode, peer } = {}) {
   const has = (ep) => gateway.has(ep);
   const featuresOf = (pairs) => pairs.filter(([, ok]) => ok).map(([name]) => name);
 
   const chatFeatures = featuresOf([
     ['steer', has('session/prompt')],
     ['queue', has('session/updateQueue')],
+    ['queue-next-v1', Boolean(bootId) && supportsQueueNext(ctx, gateway) &&
+      (peer ?? (mode === 'uds' || mode === 'lan' ? gateway.resolvePeer?.() : null))?.principal?.kind === 'owner'],
     ['fork', has('session/fork')],
     ['export', has('session.export')],
     ['search', has('session/search')],
@@ -353,8 +356,8 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
     });
   });
 
-  router.get('/capabilities', async (_req, res, { mode } = {}) => {
-    sendJson(res, 200, buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode }));
+  router.get('/capabilities', async (_req, res, { mode, peer } = {}) => {
+    sendJson(res, 200, buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode, peer }));
   });
 
   // Single-round-trip cold-start bootstrap: delivers capabilities, sessions, workspaces,
@@ -362,7 +365,7 @@ export function registerMetaDomain(router, { ctx, gateway, hub, ephemeralSession
   // `session/list` + `workspaceRegistry` read and ZERO public-internet HTTPS stalls!).
   router.get('/bootstrap', async (_req, res, { searchParams, peer, mode } = {}) => {
     const includeArchived = searchParams?.get('includeArchived') !== 'false';
-    const capabilities = buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode });
+    const capabilities = buildCapabilities({ ctx, gateway, ephemeralSessions, bridgeVersion, bootId, phoneState, isLocalAndroid, mode, peer });
 
     // `session/modelCatalog` on cold boot may trigger an outbound public-internet HTTPS `GET /models`
     // (up to 5,000ms timeout in `dsh-llm-deepseek`).

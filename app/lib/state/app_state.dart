@@ -17992,6 +17992,90 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   // acknowledgement before changing a row or copying its content to a draft.
   // Never delete + replay a queue to simulate editing or sorting.
   final Set<(ChatQueueScope, String)> _queueMutations = {};
+  final Set<ChatQueueScope> _movingQueues = {};
+
+  bool get canMoveQueuedTurn {
+    final sid = state.activeSessionId;
+    final caps = state.liveCapabilities;
+    if (sid == null ||
+        !state.isDshConnected ||
+        !state.isStreaming ||
+        state.isStopping ||
+        _liveClient?.isVanillaDirect != false ||
+        caps == null ||
+        caps.bootId.isEmpty ||
+        !caps.hasFeature('chat', 'queue-next-v1') ||
+        (isEphemeralSessionId(sid) && (_ephemeralLeases[sid]?.isNotEmpty != true))) {
+      return false;
+    }
+    final waiting = state.queuedMessages.where((q) => q.mode == 'queue');
+    return waiting.length >= 2 &&
+        waiting.length <= 96 &&
+        waiting.every((q) => q.serverAcked && q.rpcId?.isNotEmpty == true);
+  }
+
+  /// Change the next *turn*, never the active response or its step-level steering.
+  /// A stale view, a competing mutation or a lost reply cannot trigger a resend.
+  Future<bool> moveQueuedTurnFirst(String id, {required List<String> expected}) async {
+    final scope = state.queueScope;
+    final client = _liveClient;
+    final sid = scope.session;
+    final connection = _hostConnectGen;
+    final caps = state.liveCapabilities;
+    Iterable<QueuedMessageItem> waiting(List<QueuedMessageItem> items) =>
+        items.where((q) => q.mode == 'queue');
+    List<String> order(List<QueuedMessageItem> items) => waiting(items).map((q) => q.id).toList();
+    final original = List<String>.unmodifiable(expected);
+    if (!canMoveQueuedTurn ||
+        sid == null ||
+        client == null ||
+        caps == null ||
+        original.indexOf(id) < 1 ||
+        !listEquals(original, order(state.queuedMessages)) ||
+        _queueMutations.any((entry) => entry.$1 == scope) ||
+        !_movingQueues.add(scope)) {
+      return false;
+    }
+    final ephemeral = isEphemeralSessionId(sid);
+    bool current() =>
+        mounted &&
+        state.queueScope == scope &&
+        identical(_liveClient, client) &&
+        _hostConnectGen == connection &&
+        state.liveCapabilities?.bootId == caps.bootId;
+    List<QueuedMessageItem> apply(List<QueuedMessageItem> items) {
+      // A concurrent WS update may have consumed an item or arrived before
+      // the PATCH reply. Never replace it with a stale full queue snapshot.
+      if (!listEquals(original, order(items))) return items;
+      final currentItems = List<QueuedMessageItem>.of(items);
+      final first = currentItems.indexWhere((q) => q.mode == 'queue');
+      final chosen = currentItems.removeAt(currentItems.indexWhere((q) => q.id == id && q.mode == 'queue'));
+      currentItems.insert(first, chosen);
+      return List<QueuedMessageItem>.unmodifiable(currentItems);
+    }
+
+    try {
+      final accepted = await client.moveQueuedTurnFirst(
+        sid,
+        id: id,
+        expected: original,
+        bootId: caps.bootId,
+        ephemeral: ephemeral,
+        ephemeralLease: ephemeral ? _ephemeralLeases[sid] : null,
+      );
+      if (!current() || !accepted || !state.isDshConnected || !state.isStreaming || state.isStopping) {
+        return false;
+      }
+      final buffered = _pendingStreamQueue;
+      if (buffered != null) _pendingStreamQueue = apply(buffered);
+      state = state.copyWith(queuedMessages: apply(state.queuedMessages));
+      return waiting(_pendingStreamQueue ?? state.queuedMessages).firstOrNull?.id == id;
+    } catch (_) {
+      return false;
+    } finally {
+      _movingQueues.remove(scope);
+    }
+  }
 
   Future<bool> _changeQueueItem(
     QueuedMessageItem target, {
@@ -18003,7 +18087,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     final scope = state.queueScope;
     final id = target.id;
     final key = (scope, id);
-    if (!_queueMutations.add(key)) return false;
+    if (_movingQueues.contains(scope) || !_queueMutations.add(key)) return false;
     final client = _liveClient;
     final sid = scope.session;
     final generation = _hostConnectGen;
@@ -18191,17 +18275,17 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return accepted;
   }
 
-  Future<void> promoteQueuedMessage(String id) async {
+  Future<bool> promoteQueuedMessage(String id) async {
     final target = state.queuedMessages.where((q) => q.id == id).firstOrNull;
-    if (target == null || target.mode == 'steer' || !state.isStreaming) return;
+    if (target == null || target.mode == 'steer' || !state.isStreaming || state.isStopping) return false;
     final accepted = await _changeQueueItem(
       target, action: 'promote', replacement: target.copyWith(mode: 'steer'),
     );
     if (mounted && accepted) showToast('已改为插话', tone: ToastTone.info);
+    return accepted;
   }
 
-  /// DSH supports remove/edit/steer, not an atomic move. Never erase and
-  /// replay a tail of prompts to simulate sorting, demotion or interruption.
+  /// Interruption is separate from reordering. Never erase and replay a tail of prompts.
   Future<bool> sendQueuedMessageNow(String id) async {
     final scope = state.queueScope;
     final target = state.queuedMessages.where((q) => q.id == id).firstOrNull;

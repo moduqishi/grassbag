@@ -152,6 +152,10 @@ void main() {
         expect(find.textContaining('[引用会话:'), findsNothing);
         expect(find.text('bug_screen.png'), findsOneWidget);
         expect(find.text('AI 回复'), findsOneWidget);
+        expect(find.byKey(const ValueKey('queue-next-q-item-1')), findsNothing);
+        expect(find.byKey(const ValueKey('queue-promote-q-item-1')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('queue-more-q-item-1')));
+        await tester.pumpAndSettle();
         for (final id in ['q-item-1', 'q-item-2']) {
           final recall = find.byKey(ValueKey('queue-recall-$id'));
           expect(tester.getSize(recall).shortestSide, greaterThanOrEqualTo(48));
@@ -163,8 +167,10 @@ void main() {
         expect(container.read(appProvider).queuedMessages.map((q) => q.id), ['q-item-1']);
         expect(find.byKey(const ValueKey('queue-restore-removed')), findsOneWidget);
 
-        // 6. Tapping 1-tap `撤回` on `q-item-1` losslessly restores text, atomic `@` tokens,
+        // 6. Tapping `撤回` on `q-item-1` losslessly restores text, atomic `@` tokens,
         //    quote reply card (`composer-quote-card`), AND binary image attachment!
+        await tester.tap(find.byKey(const ValueKey('queue-more-q-item-1')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('queue-recall-q-item-1')));
         await tester.pumpAndSettle();
 

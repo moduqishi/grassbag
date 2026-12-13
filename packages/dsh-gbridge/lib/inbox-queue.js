@@ -1,3 +1,5 @@
+import { GbridgeError } from './http-util.js';
+
 /**
  * Canonical DSH 0.2.x Inbox / Queue extraction and durable `agent/inbox/spliced` reducer.
  *
@@ -128,6 +130,56 @@ export function extractQueueFromInboxProjection(rawInbox) {
   collect(rawSteer, 'steer');
   collect(rawQueue, 'queue');
   return out;
+}
+
+// This is a plugin capability, NOT a stock session/updateQueue action.
+// Do not offer it on direct web, or if a live in-process registry isn't mounted.
+export function supportsQueueNext(ctx, gateway) {
+  try {
+    return Boolean(gateway.has('session/updateQueue') && gateway.has('session/projections') &&
+      typeof ctx?.get?.('agents')?.get === 'function');
+  } catch {
+    return false;
+  }
+}
+
+function rejectMove() {
+  throw new GbridgeError(409, 'gbridge/queue_changed', '队列已变化或当前主机不支持调整，请核对最新顺序');
+}
+
+// Only the expected prefix changes; no user content, attachments or source
+// identities come from HTTP. DSH splice is ONE durable projection update.
+// DSH fires lifecycle callbacks for the replacement, so never span non-user
+// entries (questions, jobs, goals, retries, system/context or subagents).
+export function movePendingTurnFirst(agent, sessionId, itemId, expected) {
+  if (agent?.session?.id !== sessionId || agent.session.header?.version !== 4 ||
+      agent.session.header.origin === 'subagent' || agent.status !== 'running' ||
+      typeof agent.inbox?.splice !== 'function') rejectMove();
+  const inbox = agent.inbox;
+  const pending = inbox.nextTurn;
+  if (!Array.isArray(pending) || !Array.isArray(expected) ||
+      expected.length < 2 || expected.length > 96 || pending.length !== expected.length ||
+      expected.some((id, i) => typeof id !== 'string' || !id || id !== pending[i]?.id) ||
+      new Set(expected).size !== expected.length) rejectMove();
+  const i = expected.indexOf(itemId);
+  if (i < 1) rejectMove();
+  const before = pending.slice(0, i + 1);
+  if (before.some(m => m.role !== 'user' || m.source?.kind !== 'user' ||
+    (m.source.principal != null && m.source.principal.kind !== 'owner') ||
+    typeof m.source.rpcId !== 'string' || !m.source.rpcId ||
+    !Array.isArray(m.content) || m.content.some(c => !['text', 'image', 'file'].includes(c?.type)))) {
+    rejectMove();
+  }
+  // Refuse unexpectedly large events. Never detach or copy an attachment payload.
+  if (Buffer.byteLength(JSON.stringify(before)) > 256 * 1024) rejectMove();
+  const ordered = [before[i], ...before.slice(0, i)];
+  const ids = [...ordered.map(m => m.id), ...expected.slice(i + 1)];
+  // Keep compare + mutation synchronous. Never send remove, cancel, prompt,
+  // re-upload attachments or attempt a second write on an ambiguous result.
+  inbox.splice('next-turn', 0, before.length, ordered);
+  const current = inbox.nextTurn;
+  if (current.length !== ids.length || ids.some((id, index) => id !== current[index]?.id)) rejectMove();
+  return ids;
 }
 
 /**

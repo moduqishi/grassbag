@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gbridge_client/gbridge_client.dart';
@@ -29,6 +30,97 @@ class _HistoryController extends GrassBagController {
 }
 
 void main() {
+  for (final empty in [false, true]) {
+    testWidgets('Reading window protects the ${empty ? 'temporary start' : 'reconnecting turn'}',
+        (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 695);
+      tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 26);
+      tester.view.padding = const FakeViewPadding(top: 44, bottom: 26);
+      addTearDown(tester.view.reset);
+      GrassBagController.disableAutoAppUpdateCheck = true;
+      SharedPreferences.setMockInitialValues({});
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final ctrl = container.read(appProvider.notifier);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container,
+        child: const GrassBagApp(skipLaunchGate: true),
+      ));
+      await tester.pump(const Duration(seconds: 1));
+      if (empty) {
+        ctrl.startTemporaryChat(announce: false);
+      } else {
+        ctrl.state = ctrl.state.copyWith(
+          activeSessionId: 'example',
+          sessionJumpSignal: ctrl.state.sessionJumpSignal + 1,
+          connectionPhase: ConnectionPhase.reconnecting,
+          turns: [
+            for (var i = 0; i < 9; i++)
+              NormalizedTurn(
+                turnId: 't$i',
+                status: 'completed',
+                userMessage: NormalizedUserMessage(id: 'u$i', text: '输入 $i'),
+                assistantText: '第 $i 条输出，一段很长的说明。\n' * 30,
+              ),
+          ],
+        );
+      }
+      Future<void> settle() async {
+        for (int i = 0; i < 26; i++) {
+          await tester.pump(const Duration(milliseconds: 24));
+        }
+      }
+
+      await settle();
+      final window = find.byKey(const ValueKey('chat-reading-window'));
+      final pill = find.byKey(const ValueKey('composer-pill'));
+      final reconnect = find.byKey(const ValueKey('top-reconnecting-recovery-pill'));
+      final action = find.byKey(const ValueKey('top-reconnecting-now-btn'));
+      expect(window, findsOneWidget);
+      expect(
+        find.descendant(of: window, matching: find.byKey(
+          ValueKey(empty ? 'empty-chat-stage' : 'active-chat-stage'),
+        )),
+        findsOneWidget,
+      );
+      if (!empty) {
+        expect(reconnect, findsOneWidget);
+        expect(find.textContaining('连接中断 ·'), findsOneWidget);
+        expect(tester.getSize(action).height, greaterThanOrEqualTo(48));
+      }
+      final render = tester.renderObject<RenderClipRect>(window);
+      final fullViewport = render.size;
+      for (final kb in [0.0, 110.0, 264.0, 0.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: kb);
+        tester.view.padding = FakeViewPadding(top: 44, bottom: kb == 0 ? 26 : 0);
+        await settle();
+        expect(tester.renderObject(window), same(render));
+        expect(render.size, fullViewport);
+        expect(render.clipBehavior, Clip.hardEdge);
+        final visible = render.clipper!.getClip(render.size).shift(render.localToGlobal(Offset.zero));
+        expect(visible.height, greaterThan(0));
+        expect(visible.top, greaterThanOrEqualTo(empty ? 100 : tester.getRect(reconnect).bottom));
+        expect(visible.bottom, lessThanOrEqualTo(tester.getRect(pill).top + 1));
+        expect(render.clipper!.getApproximateClipRect(render.size),
+            render.clipper!.getClip(render.size));
+      }
+      if (!empty) {
+        final jump = find.byKey(const ValueKey('reply-scroll-turn-top-t8'));
+        final more = find.byTooltip('更多操作').last;
+        expect(jump, findsOneWidget);
+        expect(tester.getCenter(jump).dy, closeTo(tester.getCenter(more).dy, 1));
+        await tester.tap(more);
+        await settle();
+        expect(find.text('分叉对话'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await settle();
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 10));
+    });
+  }
+
   // MaterialApp(home: GrassBagShell()) omits the application's actual
   // ScrollBehavior. It used to pass while installed clients lost their anchor.
   for (final scenario in [

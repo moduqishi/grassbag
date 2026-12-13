@@ -1622,7 +1622,10 @@ class TurnView extends ConsumerWidget {
             onDismiss: effectiveDismissLocal,
           ),
         ],
-        SizedBox(height: isCompactW ? 26 : 30),
+        // The scroll tail already reserves a gap above the input. On small
+        // phones reserve inter-turn spacing only between different turns.
+        if (!isLastTurn || MediaQuery.sizeOf(context).width >= 360)
+          SizedBox(height: isCompactW ? 26 : 30),
       ],
     );
 
@@ -11976,6 +11979,19 @@ class _AssistantBodyState extends State<_AssistantBody>
     final isTyping = widget.isStreaming || _revealedLen < widget.text.length;
     final visibleLen = _revealedLen.clamp(0, widget.text.length);
 
+    // Keep the last lines of a long answer in the reading window. When space
+    // is tight the existing More menu hosts Fork instead of wrapping the
+    // jump-to-start action onto an extra row above the keyboard.
+    final showJump = widget.showFooter &&
+        !isTyping &&
+        widget.onScrollToTurnTop != null &&
+        (widget.text.length >= 360 ||
+            '\n'.allMatches(widget.text).length >= 10 ||
+            widget.completedToolCount >= 3 ||
+            widget.deliverables.length >= 2);
+    final footerWidth = showJump ? MediaQuery.sizeOf(context).width : 0.0;
+    final groupFork = showJump && footerWidth < 430;
+
     final glassTier = resolveAmbientGlassTier(context);
     final searchScope = GrassBagChatSearchScope.maybeOf(context);
     _activeSearchQuery = searchScope?.query.trim() ?? '';
@@ -12384,7 +12400,7 @@ class _AssistantBodyState extends State<_AssistantBody>
                                 ),
                                 const SizedBox(width: 6),
                               ],
-                              if (widget.onFork != null)
+                              if (widget.onFork != null && !groupFork)
                                 _QuietReplyAction(
                                   icon: CupertinoIcons.arrow_branch,
                                   label: '分叉对话',
@@ -12392,7 +12408,7 @@ class _AssistantBodyState extends State<_AssistantBody>
                                   onTap: widget.onFork!,
                                 ),
                               if (widget.onRegenerate != null) ...[
-                                if (widget.onFork != null) const SizedBox(width: 6),
+                                if (widget.onFork != null && !groupFork) const SizedBox(width: 6),
                                 Builder(
                                   builder: (regenCtx) => _QuietReplyAction(
                                     icon: CupertinoIcons.arrow_clockwise,
@@ -12513,6 +12529,13 @@ class _AssistantBodyState extends State<_AssistantBody>
                                                 ]
                                               : const [],
                                           items: [
+                                            if (groupFork && widget.onFork != null)
+                                              GrassBagContextMenuItem(
+                                                label: '分叉对话',
+                                                icon: CupertinoIcons.arrow_branch,
+                                                enabled: !streaming,
+                                                onTap: widget.onFork!,
+                                              ),
                                             if (widget.onCopyPlainText != null)
                                               GrassBagContextMenuItem(
                                                 label: '复制纯文本',
@@ -12561,16 +12584,12 @@ class _AssistantBodyState extends State<_AssistantBody>
                           );
                         },
                       ),
-                      if (widget.onScrollToTurnTop != null &&
-                          (widget.text.length >= 360 ||
-                              '\n'.allMatches(widget.text).length >= 10 ||
-                              widget.completedToolCount >= 3 ||
-                              widget.deliverables.length >= 2))
+                      if (showJump)
                         _QuietReplyAction(
                           key: ValueKey('reply-scroll-turn-top-${widget.rawTurnId}'),
                           icon: CupertinoIcons.arrow_up_to_line,
                           label: '回到开头',
-                          showLabel: true,
+                          showLabel: footerWidth >= 360,
                           onTap: widget.onScrollToTurnTop!,
                         ),
                       if (MediaQuery.sizeOf(context).width >= 430 || widget.feedback == 'up')

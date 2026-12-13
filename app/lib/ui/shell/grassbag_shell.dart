@@ -3174,8 +3174,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 ? (showPhoneWorkbenchBtn ? 104.0 : 52.0)
                                 : 0.0;
                             final sideClearance = math.max(leftChromeW, rightChromeW);
+                            // Do not squeeze a title, live status and disclosure
+                            // onto the same line between the symmetric controls.
                             final showStackedHeader = !shellSlice.isEmptyChat &&
-                                (shellSlice.activeWorkspaceName.isNotEmpty ||
+                                (barBox.maxWidth - 2 * sideClearance < 150 ||
+                                    shellSlice.activeWorkspaceName.isNotEmpty ||
                                     !shellSlice.hostIsLocal ||
                                     shellSlice.hostsCount > 1);
                             final showHostInSub =
@@ -4203,7 +4206,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                         elevated: true,
                         interactiveGlow: false,
                         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                        child: () {
+                        child: LayoutBuilder(builder: (ctx, box) {
                             final errCode = shellSlice.hostLastErrorCode ?? '';
                             final isHtmlProxy = errCode == 'html_proxy';
                             final isAuth = errCode == 'needs_auth' ||
@@ -4214,23 +4217,26 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 (defaultTargetPlatform == TargetPlatform.android ||
                                     defaultTargetPlatform == TargetPlatform.iOS ||
                                     defaultTargetPlatform == TargetPlatform.macOS);
+                            final compact = box.maxWidth < 470 || MediaQuery.textScalerOf(ctx).scale(13) > 16;
                             final title = isAuth
                                 ? '${shellSlice.hostName} · 请完成一次授权'
                                 : (isTls
                                     ? '${shellSlice.hostName} · 证书未受信任'
                                     : '${shellSlice.hostName} · 连接未就绪');
                             final subtitle = isHtmlProxy
-                                ? '点击通过网页登录网关认证，之后 30 天自动免密'
+                                ? '通过网页登录完成网关认证'
                                 : (isAuth
-                                    ? '已连通远程主机，粘贴一次启动链接或 Token 后 30 天免填'
+                                    ? '使用启动链接或令牌完成授权'
                                     : (isTls
-                                        ? '检测到自签名 HTTPS 证书，信任后立即连接'
+                                        ? '请核对远程主机与证书后再决定是否信任'
                                         : '查看连通性诊断、桌面端免命令引导与启动命令'));
                             final btnLabel = isHtmlProxy && canWebLogin
                                 ? '网页登录'
                                 : (isAuth ? '去授权' : (isTls ? '信任证书' : '去修复'));
+                            final status = isAuth ? '需要授权' : (isTls ? '证书未受信任' : '连接未就绪');
                             return Row(
                               children: [
+                                if (!compact) ...[
                                 GestureDetector(
                                   onTap: () => isAuth
                                       ? showRemoteHostAuthSheet(
@@ -4252,6 +4258,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                   ),
                                 ),
                                 const SizedBox(width: 10),
+                                ],
                                 Expanded(
                                   child: GestureDetector(
                                     onTap: () => isAuth
@@ -4269,8 +4276,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Text(
-                                          title,
-                                          maxLines: 1,
+                                          compact ? status : title,
+                                          maxLines: compact ? 2 : 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
                                             fontSize: 13,
@@ -4280,7 +4287,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                           ),
                                         ),
                                         Text(
-                                          subtitle,
+                                          compact ? shellSlice.hostName : subtitle,
+                                          semanticsLabel: compact ? '${shellSlice.hostName}。$subtitle' : null,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(fontSize: 11.5, color: t.text2),
@@ -4293,7 +4301,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 if (!isAuth && !isTls) ...[
                                   GrassBagSecondaryGlassButton(
                                     label: '重试',
-                                    height: 34,
+                                    height: 44,
                                     padding: const EdgeInsets.symmetric(horizontal: 11),
                                     tier: shellSlice.glassTier,
                                     insideGlass: true,
@@ -4303,7 +4311,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 ],
                                 GrassBagPrimaryGlassButton(
                                   label: btnLabel,
-                                  height: 34,
+                                  height: 44,
                                   padding: const EdgeInsets.symmetric(horizontal: 13),
                                   tier: shellSlice.glassTier,
                                   insideGlass: true,
@@ -4343,7 +4351,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 ),
                               ],
                             );
-                          }(),
+                          }),
                         ),
                       ),
                     ),
@@ -6318,7 +6326,21 @@ class _ChatCanvasArea extends ConsumerWidget {
       builder: (context, bannerH, _) {
         final listTopPad = baseListTopPad + (bannerH > 0.5 ? bannerH + 12.0 : 0.0);
         onEffectiveTopPadChanged(listTopPad);
-        return Stack(
+        final ime = _ImeMotionScope.of(context);
+        // Keep the full-size sliver viewport and its anchored scroll position.
+        // The scrim is decorative: it cannot prevent double text or hidden taps.
+        return ClipRect(
+          key: const ValueKey('chat-reading-window'),
+          clipper: _ChatReadingWindow(
+            // Header starts 72 px above baseListTopPad and the banner stack
+            // begins 52 px after it. Retain breathing space for the pill.
+            top: baseListTopPad - 20.0 + math.max(0.0, bannerH - 4.0),
+            baseBottom: baseComposerBottom,
+            dock: composerHeightNotifier,
+            ime: ime?.insetNotifier,
+            fallbackInset: ime == null ? MediaQuery.viewInsetsOf(context).bottom : 0,
+          ),
+          child: Stack(
       fit: StackFit.expand,
       children: [
         if (showActiveList)
@@ -6746,10 +6768,49 @@ class _ChatCanvasArea extends ConsumerWidget {
                           : const SizedBox.shrink(key: ValueKey('stage-overlay-none')),
         ),
       ],
-    );
+          ),
+        );
       },
     );
   }
+}
+
+/// A hard-edge rectangular clip has no saveLayer, texture read or second blur.
+/// Reclip at paint time on exactly the same signals as the dock and scroll tail,
+/// without rebuilding chat turns, measuring the viewport or moving the reader.
+class _ChatReadingWindow extends CustomClipper<Rect> {
+  _ChatReadingWindow({
+    required this.top,
+    required this.baseBottom,
+    required this.dock,
+    required this.ime,
+    required this.fallbackInset,
+  }) : super(reclip: Listenable.merge([dock, ime]));
+
+  final double top;
+  final double baseBottom;
+  final ValueListenable<double> dock;
+  final ValueListenable<double>? ime;
+  final double fallbackInset;
+
+  @override
+  Rect getClip(Size size) {
+    final y = top.clamp(0.0, size.height);
+    final bottom = math.max(baseBottom, (ime?.value ?? fallbackInset) + 8.0);
+    final maxY = (size.height - bottom - dock.value).clamp(y, size.height);
+    return Rect.fromLTRB(0, y, size.width, maxY);
+  }
+
+  @override
+  Rect getApproximateClipRect(Size size) => getClip(size);
+
+  @override
+  bool shouldReclip(_ChatReadingWindow oldClipper) =>
+      oldClipper.top != top ||
+      oldClipper.baseBottom != baseBottom ||
+      oldClipper.dock != dock ||
+      oldClipper.ime != ime ||
+      oldClipper.fallbackInset != fallbackInset;
 }
 
 /// Per-index turn slot selecting ONLY `s.turns[index]`:
@@ -8039,10 +8100,10 @@ class _ReconnectingRecoveryBannerPill extends ConsumerWidget {
           child: GrassBagGlass(
             key: const ValueKey('top-reconnecting-recovery-pill'),
             tier: tier,
-            borderRadius: 999,
+            borderRadius: 24,
             elevated: true,
             interactiveGlow: false,
-            padding: const EdgeInsets.fromLTRB(12, 5, 6, 5),
+            padding: const EdgeInsets.fromLTRB(14, 0, 4, 0),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -8050,8 +8111,9 @@ class _ReconnectingRecoveryBannerPill extends ConsumerWidget {
                 const SizedBox(width: 7),
                 Flexible(
                   child: Text(
-                    '与「${slice.hostName}」连接中断，正在重连…',
-                    maxLines: 1,
+                    '连接中断 · ${slice.hostName}',
+                    semanticsLabel: '与${slice.hostName}的连接中断，正在重连',
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 12,
@@ -8063,6 +8125,8 @@ class _ReconnectingRecoveryBannerPill extends ConsumerWidget {
                 const SizedBox(width: 8),
                 GrassBagSpringTap(
                   key: const ValueKey('top-reconnecting-now-btn'),
+                  minHitHeight: 48,
+                  minHitWidth: 48,
                   pressedScale: 0.94,
                   enablePointerGlow: false,
                   haptic: true,

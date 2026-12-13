@@ -522,6 +522,34 @@ class ManagedHost {
       !isLocal && !online && (lastErrorCode == 'needs_auth' || lastErrorCode == 'html_proxy');
   bool get isHtmlProxyAuth => !isLocal && !online && lastErrorCode == 'html_proxy';
 
+  // Legacy hosts may only have display text. Keep this strictly for presentation;
+  // live pairing and credential handling must use structured protocol state.
+  static final _legacyHttpStatus = RegExp(
+    r'(?:^|\bhttp\s+|\b(?:http\s+)?status(?:\s*code)?\s*[:=]?\s*|\bgbridgeexception\()([1-5]\d\d)\b',
+    caseSensitive: false,
+  );
+
+  String? get displayErrorCode {
+    final code = lastErrorCode?.trim();
+    if (code != null && code.isNotEmpty) return code;
+    final text = (lastError ?? '').trim().toLowerCase();
+    if (text.isEmpty) return null;
+    final status = _legacyHttpStatus.firstMatch(text)?.group(1);
+    if (status == '403' &&
+        (text.contains('trusted') || text.contains('白名单') || text.contains('主机名'))) {
+      return 'untrusted_host';
+    }
+    if (status == '401' || status == '403') return 'needs_auth';
+    if (status != null) return null;
+    if (text.startsWith('unauthorized') || text.startsWith('authentication required')) {
+      return 'needs_auth';
+    }
+    if (text.contains('handshakeexception') || text.contains('tls handshake')) {
+      return 'tls_cert';
+    }
+    return null;
+  }
+
   /// True when targeting the Desktop GUI's built-in `:3081` LAN bridge.
   bool get isDesktopLanBridge {
     if (isLocal) return false;
@@ -2049,15 +2077,10 @@ class GrassBagAppState {
             connectionPhase == ConnectionPhase.bootstrapping)) {
       return '连接中';
     }
-    if (host.lastErrorCode == 'untrusted_host') return 'Host 受限';
-    if (host.lastErrorCode == 'tls_cert') return '证书异常';
-    if (host.lastErrorCode == 'needs_auth' || host.lastErrorCode == 'html_proxy') {
-      return '待鉴权';
-    }
-    final err = (host.lastError ?? '').toLowerCase();
-    if (err.contains('401') || err.contains('403') || err.contains('unauthorized')) {
-      return '待鉴权';
-    }
+    final code = host.displayErrorCode;
+    if (code == 'untrusted_host') return 'Host 受限';
+    if (code == 'tls_cert') return '证书异常';
+    if (code == 'needs_auth' || code == 'html_proxy') return '待鉴权';
     return host.online ? '原生直连' : '离线';
   }
 
@@ -22868,10 +22891,11 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
       final RemoteHostDiagnosis failDiag;
       if (passedPreflight) {
-        final lower = e.toString().toLowerCase();
-        final isAuthErr = (e is GbridgeException && (e.status == 401 || e.status == 403)) ||
-            lower.contains('401') ||
-            lower.contains('unauthorized');
+        // A failed upgrade includes the entire endpoint in its exception.
+        // A port like :40127 or an upstream request number is not a 401.
+        final isAuthErr = e is GbridgeException && e.status != 0
+            ? e.isAuthError
+            : stagingClient?.stream.phase == ConnectionPhase.needsAuth;
         if (isAuthErr) {
           failDiag = RemoteHostDiagnosis(
             kind: effectivePairCode != null && effectivePairCode.isNotEmpty

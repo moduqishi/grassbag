@@ -4647,20 +4647,10 @@ class _HostDetailSectionState extends ConsumerState<_HostDetailSection> {
     }
 
     // Remote Host Detail: Zero-Plugin Direct Mode + In-App WebView Login + 30-Day Cookie + Optional Helper!
-    final errCode = host.lastErrorCode ?? '';
-    final errLower = (host.lastError ?? '').toLowerCase();
-    final isAuthError = errCode == 'needs_auth' ||
-        errCode == 'html_proxy' ||
-        errLower.contains('401') ||
-        errLower.contains('unauthorized') ||
-        errLower.contains('authentication');
-    final isUntrustedHost = errCode == 'untrusted_host' ||
-        (errLower.contains('403') &&
-            (errLower.contains('trusted') ||
-                errLower.contains('untrusted') ||
-                errLower.contains('白名单') ||
-                errLower.contains('主机名')));
-    final isTlsError = errCode == 'tls_cert' || errLower.contains('handshake');
+    final errCode = host.displayErrorCode;
+    final isAuthError = errCode == 'needs_auth' || errCode == 'html_proxy';
+    final isUntrustedHost = errCode == 'untrusted_host';
+    final isTlsError = errCode == 'tls_cert';
     final isBridgedReady = host.bridged && host.online;
     final isDirectReady = host.directMode && host.online;
     final canWebViewLogin = !kIsWeb &&

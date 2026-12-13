@@ -150,6 +150,67 @@ void main() {
       expect(ctrl.getComposerDraftForScope('local', 'orig-sess-1'), '尚未发出的重要草稿');
     });
 
+    for (final status in [401, 403]) {
+      test('realtime HTTP $status after preflight still requests authorization', () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        GrassBagController.allowLoopbackRemoteForTest = true;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        var upgrades = 0;
+        server.listen((req) async {
+          if (req.uri.path == '/gbridge/v1/capabilities') {
+            req.response
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode(_mockCapabilitiesJson(hostName: 'Synthetic')));
+          } else if (req.uri.path == '/gbridge/v1/stream') {
+            upgrades++;
+            req.response.statusCode = status;
+          } else {
+            req.response.statusCode = 404;
+          }
+          await req.response.close();
+        });
+
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final ctrl = container.read(appProvider.notifier);
+        final outcome = await ctrl.connectRemoteInput(
+          'http://127.0.0.1:${server.port}/?token=synthetic',
+        );
+        expect(upgrades, 1);
+        expect(outcome.connected, isFalse);
+        expect(outcome.diagnosis.kind, RemoteDiagnosisKind.needsAuth);
+        expect(container.read(appProvider).activeHostId, 'local');
+      });
+    }
+
+    test('host badges do not treat ports or request numbers as HTTP responses', () {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final state = container.read(appProvider);
+      const host = ManagedHost(
+        id: 'paired',
+        name: 'Synthetic',
+        isLocal: false,
+        address: 'http://127.0.0.1:40127',
+        latency: '',
+        online: false,
+        bridged: false,
+      );
+      String badge(String message, {String? code}) => state.hostStatusBadge(
+            host.copyWith(lastError: message, lastErrorCode: code),
+          );
+      expect(badge('http://127.0.0.1:40127/ HTTP status code: 502'), '离线');
+      expect(badge('HTTP 500 request #40301'), '离线');
+      expect(badge('WebSocket handshake interrupted'), '离线');
+      expect(badge('HandshakeException: failed'), '证书异常');
+      expect(badge('HTTP 502 unauthorized upstream', code: 'unreachable'), '离线');
+      expect(badge('HTTP 403 trusted host rejected'), 'Host 受限');
+      expect(badge('HTTP status code: 401'), '待鉴权');
+      expect(badge('GbridgeException(401 gbridge/unauthorized: rejected)'), '待鉴权');
+      expect(badge('http://127.0.0.1:40127/', code: 'needs_auth'), '待鉴权');
+    });
+
     test('preflight + WS OK but sessions API FAIL keeps original session intact and reports realtimeFailed', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       GrassBagController.allowLoopbackRemoteForTest = true;
@@ -189,7 +250,13 @@ void main() {
           req.response
             ..statusCode = 500
             ..headers.contentType = ContentType.json
-            ..write(jsonEncode({'error': {'code': 'gbridge/upstream_error', 'message': 'sessions store locked'}}));
+            // An unrelated request ID containing 401 cannot override the HTTP 500.
+            ..write(jsonEncode({
+              'error': {
+                'code': 'gbridge/upstream_error',
+                'message': 'request 40127: sessions store locked',
+              },
+            }));
           await req.response.close();
           return;
         }

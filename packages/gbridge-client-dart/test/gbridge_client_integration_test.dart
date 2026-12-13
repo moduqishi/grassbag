@@ -61,16 +61,22 @@ const fakeGateway = {
   openRemoteEvents: () => null,
 };
 
+// DSH 0.2's authenticated browser peer is shared across HTTP and WebSocket
+// admissions. A role string alone is not an admitted PeerScope.
+const owner = { id: 'browser-owner', principal: { kind: 'owner' }, signal: new AbortController().signal };
 const fakeCtx = {
   get: (key) => {
     if (key === 'connection') {
       return {
         admit: (req) => {
           const cookie = String(req.headers?.cookie || '');
-          if (!cookie.includes('dsh_session=valid-cookie')) {
-            return { rejection: 401 };
+          switch (cookie) {
+            case 'dsh_session=valid-cookie': return { peer: owner };
+            case 'dsh_session=role-only': return { peer: { role: 'operator' } };
+            case 'dsh_session=guest': return { peer: { ...owner, principal: { kind: 'guest' } } };
+            case 'dsh_session=expired': return { peer: { ...owner, signal: AbortSignal.abort() } };
+            default: return { rejection: 401 };
           }
-          return { peer: { role: 'operator' } };
         },
         authenticatedUrl: (u) => u + '/?token=web-tk',
       };
@@ -188,6 +194,19 @@ process.on('SIGTERM', () => {
     nodeProc.kill(ProcessSignal.sigterm);
     await nodeProc.exitCode.timeout(const Duration(seconds: 3), onTimeout: () => 0);
     await tempDir.delete(recursive: true);
+  });
+
+  test('web capabilities reject missing, incomplete, guest and revoked host admissions', () async {
+    final http = HttpClient();
+    addTearDown(() => http.close(force: true));
+    final uri = Uri.parse('http://127.0.0.1:$tcpPort${GbridgeClient.prefix}/capabilities');
+    for (final entry in {'': 401, 'role-only': 403, 'guest': 403, 'expired': 403}.entries) {
+      final req = await http.getUrl(uri);
+      if (entry.key.isNotEmpty) req.cookies.add(Cookie('dsh_session', entry.key));
+      final response = await req.close();
+      await response.drain<void>();
+      expect(response.statusCode, entry.value, reason: entry.key);
+    }
   });
 
   test('TCP HTTP cookie exchange + capabilities + normalized turns + SDUI + WS resumeFromSeq', () async {

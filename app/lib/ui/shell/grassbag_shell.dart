@@ -4465,6 +4465,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                     showPendingInboxSheet(
                       context,
                       ref,
+                      backgroundOnly: true,
                       onOpenJobs: () => Navigator.of(context).push(
                         GrassBagPageRoute<void>(builder: (_) => const JobsPage()),
                       ),
@@ -7574,6 +7575,7 @@ class _HeaderLiveSubtitle extends ConsumerWidget {
           hasTakeover: s.pendingApprovalInteractionId != null ||
               s.activeQuestion != null ||
               s.activeCordisRequest != null,
+          hasQuestion: s.activeQuestion != null,
           phase: s.connectionPhase,
         ),
       ),
@@ -7590,7 +7592,7 @@ class _HeaderLiveSubtitle extends ConsumerWidget {
       statusSuffix = '重连中…';
       color = t.warn;
     } else if (slice.hasTakeover) {
-      statusSuffix = '等待确认';
+      statusSuffix = slice.hasQuestion ? '等待回答' : '等待确认';
       color = t.warn;
     } else if (slice.isStopping) {
       statusSuffix = '停止中…';
@@ -7679,6 +7681,7 @@ class _HeaderLiveStatusChip extends ConsumerWidget {
           hasTakeover: s.pendingApprovalInteractionId != null ||
               s.activeQuestion != null ||
               s.activeCordisRequest != null,
+          hasQuestion: s.activeQuestion != null,
           phase: s.connectionPhase,
         ),
       ),
@@ -7690,7 +7693,7 @@ class _HeaderLiveStatusChip extends ConsumerWidget {
       label = '重连中';
       color = t.warn;
     } else if (slice.hasTakeover) {
-      label = '待确认';
+      label = slice.hasQuestion ? '待回答' : '待确认';
       color = t.warn;
     } else if (slice.isStopping) {
       label = '停止中';
@@ -8194,12 +8197,12 @@ class _BackgroundApprovalBannerPillState
 
   @override
   Widget build(BuildContext context) {
+    final ctrl = ref.read(appProvider.notifier);
     final bgSig = ref.watch(
       appProvider.select((s) {
-        final curId = s.activeSessionId;
         StringBuffer? buf;
         for (final sess in s.sessions) {
-          if (!sess.archived && sess.pendingApproval && sess.id != curId) {
+          if (!sess.archived && sess.pendingApproval && !ctrl.sessionInCurrentChat(sess.id)) {
             (buf ??= StringBuffer())
               ..write(sess.id)
               ..write('\u001F')
@@ -8214,10 +8217,9 @@ class _BackgroundApprovalBannerPillState
         ? const <({String id, String title})>[]
         : () {
             final s = ref.read(appProvider);
-            final curId = s.activeSessionId;
             return [
               for (final sess in s.sessions)
-                if (!sess.archived && sess.pendingApproval && sess.id != curId)
+                if (!sess.archived && sess.pendingApproval && !ctrl.sessionInCurrentChat(sess.id))
                   (id: sess.id, title: sess.title),
             ];
           }();
@@ -8253,7 +8255,7 @@ class _BackgroundApprovalBannerPillState
                               child: ConstrainedBox(
                                 constraints: const BoxConstraints(maxWidth: 210),
                                 child: Text(
-                                  '「${bgPending.title}」待确认 · 前往处理',
+                                  '「${bgPending.title}」有新请求 · 前往处理',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
@@ -8635,6 +8637,7 @@ class _PendingInboxBannerPill extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final ctrl = ref.read(appProvider.notifier);
     final slice = ref.watch(
       appProvider.select(
         (s) => (
@@ -8647,7 +8650,7 @@ class _PendingInboxBannerPill extends ConsumerWidget {
               s.activeCordisRequest != null,
           activePendingCount: s.activePendingInteractionCount,
           bgApprovalBannerCount: s.sessions
-              .where((sess) => !sess.archived && sess.pendingApproval && sess.id != s.activeSessionId)
+              .where((sess) => !sess.archived && sess.pendingApproval && !ctrl.sessionInCurrentChat(sess.id))
               .length,
         ),
       ),
@@ -8665,7 +8668,7 @@ class _PendingInboxBannerPill extends ConsumerWidget {
     final showInboxPill = actionableOutsideComposer > 0;
     final t = GrassBagTokens.of(context);
     final parts = <String>[
-      if (backgroundInteractions > 0) '$backgroundInteractions 待确认',
+      if (uncoveredBackgroundInteractions > 0) '其他对话 · $uncoveredBackgroundInteractions 项待处理',
       if (slice.failedJobs > 0) '${slice.failedJobs} 任务失败',
       if (!slice.hasInlineUnsentStrip && slice.unsentCount > 0) '${slice.unsentCount} 未发送',
     ];
@@ -8700,7 +8703,7 @@ class _PendingInboxBannerPill extends ConsumerWidget {
                   const SizedBox(width: 7),
                   Flexible(
                     child: Text(
-                      '待处理收件箱 · ${parts.join(' / ')}',
+                      parts.join(' / '),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(

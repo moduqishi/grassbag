@@ -20,6 +20,7 @@ import '../theme/grassbag_glass.dart' show GrassBagGlassConfig, GrassBagHaptics;
 import '../theme/grassbag_theme.dart';
 import '../ui/chat/turn_process_widget.dart' show clearTurnProcessCaches;
 import '../ui/web/web_embed.dart';
+import '../ui_adapter/mini_app_capabilities.dart' show MiniAppCrypto;
 import '../ui_adapter/mini_app_registry.dart';
 import '../ui_adapter/mini_app_skill_registry.dart';
 import '../ui_adapter/mini_app_test_runner.dart';
@@ -2424,10 +2425,10 @@ class GrassBagAppState {
           : (pendingApprovalInteractionId ?? this.pendingApprovalInteractionId),
       pendingApprovalToolName: clearPendingApproval
           ? null
-          : (pendingApprovalToolName ?? this.pendingApprovalToolName),
+          : (pendingInteractions == null ? pendingApprovalToolName ?? this.pendingApprovalToolName : pendingApprovalToolName),
       pendingApprovalSubagentLabel: clearPendingApproval
           ? null
-          : (pendingApprovalSubagentLabel ?? this.pendingApprovalSubagentLabel),
+          : (pendingInteractions == null ? pendingApprovalSubagentLabel ?? this.pendingApprovalSubagentLabel : pendingApprovalSubagentLabel),
       sessionAllowedCommandPrefixes:
           sessionAllowedCommandPrefixes ?? this.sessionAllowedCommandPrefixes,
       activePendingInteractionCount:
@@ -3072,6 +3073,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (sessionId != null && sessionId.isNotEmpty) sessionId,
     };
     for (final sid in targets) {
+      _retireTemporaryInteractions(effHostId, sid);
       final activeRunId = _activeSendRunIdBySession.remove(sid);
       if (activeRunId != null) {
         _cancelledSendRunIds.add(activeRunId);
@@ -20429,82 +20431,183 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     return resolveInteractionById(interactionId, action, requireReceipt: true);
   }
 
-  Future<bool> skipUserQuestion() async {
-    final q = state.activeQuestion;
-    if (q == null) return false;
-    final client = _liveClient;
-    final backup = _pendingInteractionsById[q.interactionId];
-    final mutSeq = ++_interactionMutationSeq;
-    _pendingInteractionsById.remove(q.interactionId);
-    _recomputeVisibleInteractions();
-    if (client != null) {
-      try {
-        await client.respondInteraction(q.interactionId, decision: 'skip');
-        if (!_isStillLive(client)) return false;
-      } catch (e) {
-        if (!_isStillLive(client)) return false;
-        if (_isInteractionAlreadySettledError(e)) {
-          unawaited(
-            GrassBagNativeBridge.instance.cancelAlertNotification('interaction:${q.interactionId}'),
-          );
-          showToast('该提问已在其他端处理或已关闭', tone: ToastTone.info);
-          return true;
-        }
-        if (backup != null &&
-            _interactionMutationSeq == mutSeq &&
-            !_pendingInteractionsById.containsKey(q.interactionId)) {
-          _interactionMutationSeq++;
-          _pendingInteractionsById[q.interactionId] = backup;
-          _recomputeVisibleInteractions();
-        }
-        showError('跳过提问失败', error: e);
-        return false;
-      }
-    }
-    unawaited(
-      GrassBagNativeBridge.instance.cancelAlertNotification('interaction:${q.interactionId}'),
-    );
-    if (!mounted) return true;
-    showToast('已跳过当前提问', tone: ToastTone.info);
-    return true;
+  // A response belongs to the immutable request the user saw, not whichever
+  // card happens to own the composer after a slide, refresh, or host switch.
+  final _responsesInFlight = <(GbridgeClient, String), String>{};
+  final _interactionReceipts = <String, ({String? scope, int at})>{};
+  final _retiredInteractionScopes = <String>{};
+
+  String? _interactionScope(String hostId, String? sid) {
+    if (sid == null || sid.isEmpty) return null;
+    return base64Url.encode(MiniAppCrypto.sha256(utf8.encode(jsonEncode([hostId, sid]))));
   }
 
-  Future<bool> resolveUserQuestion(Object answers) async {
-    final q = state.activeQuestion;
-    if (q == null) return false;
-    final client = _liveClient;
-    if (client != null) {
-      try {
-        await client.respondInteraction(
-          q.interactionId,
-          answers: answers,
-          sessionId: q.sessionId ?? state.activeSessionId,
-        );
-        if (!_isStillLive(client)) return false;
-      } catch (e) {
-        if (!_isStillLive(client)) return false;
-        if (_isInteractionAlreadySettledError(e)) {
-          _interactionMutationSeq++;
-          _pendingInteractionsById.remove(q.interactionId);
-          _recomputeVisibleInteractions();
-          unawaited(
-            GrassBagNativeBridge.instance.cancelAlertNotification('interaction:${q.interactionId}'),
-          );
-          showToast('该提问已在其他端处理或已关闭', tone: ToastTone.info);
-          return true;
+  String? _interactionSid(PendingInteraction item) =>
+      item.sessionId ?? item.payload['sessionId']?.toString();
+
+  // A delayed host event/snapshot after exit must not resurrect private
+  // content in a different chat or its inbox. Keep only bounded opaque
+  // scope markers in memory, never a request, answer, prompt or raw ID.
+  void _retireTemporaryInteractions(String hostId, String sid) {
+    final scopes = <String>{_interactionScope(hostId, sid)!};
+    if (hostId == state.activeHostId) {
+      _pendingInteractionsById.removeWhere((id, item) {
+        final source = _interactionSid(item);
+        if (source != sid &&
+            !(state.activeSessionId == sid && _isChildSubagentOfActive(source))) {
+          return false;
         }
-        showError('提交回答失败', error: e);
-        return false;
+        if (source != null) scopes.add(_interactionScope(hostId, source)!);
+        if (_preferredInteractionId == id) _preferredInteractionId = null;
+        _deferredNotificationDecisions.remove(id);
+        unawaited(GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$id'));
+        return true;
+      });
+      _interactionMutationSeq++;
+    }
+    _interactionReceipts.removeWhere((_, receipt) => scopes.contains(receipt.scope));
+    _retiredInteractionScopes.addAll(scopes);
+    while (_retiredInteractionScopes.length > 128) {
+      _retiredInteractionScopes.remove(_retiredInteractionScopes.first);
+    }
+  }
+
+  String _interactionDigest(PendingInteraction item) {
+    final data = jsonEncode([
+      state.activeHostId, _lastKnownBootId, item.sessionId, item.id,
+      item.kind, item.event, item.createdAt, item.payload,
+    ]);
+    return base64Url.encode(MiniAppCrypto.sha256(utf8.encode(data)));
+  }
+
+  // Short-lived, memory-only receipts. No question text or answer is saved.
+  void _rememberResolved(PendingInteraction item) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _interactionReceipts[_interactionDigest(item)] = (
+      scope: _interactionScope(state.activeHostId, _interactionSid(item)),
+      at: now,
+    );
+    if (_interactionReceipts.length > 128) _interactionReceipts.remove(_interactionReceipts.keys.first);
+  }
+
+  bool _settledReplay(PendingInteraction item) {
+    if (_retiredInteractionScopes.isNotEmpty) {
+      final sid = _interactionSid(item);
+      if (!isEphemeralSessionId(sid) &&
+          _retiredInteractionScopes.contains(_interactionScope(state.activeHostId, sid))) {
+        return true;
       }
     }
+    if (_interactionReceipts.isEmpty) return false;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _interactionReceipts.removeWhere((_, receipt) => now - receipt.at > 600000);
+    return _interactionReceipts.containsKey(_interactionDigest(item));
+  }
+
+  Future<bool> skipUserQuestion({PendingInteraction? expected}) =>
+      _sendQuestion(expected: expected, skip: true);
+
+  Future<bool> resolveUserQuestion(Object answers, {PendingInteraction? expected}) =>
+      _sendQuestion(expected: expected, answers: answers);
+
+  Future<bool> _sendQuestion({
+    PendingInteraction? expected,
+    Object? answers,
+    bool skip = false,
+  }) async {
+    final q = state.activeQuestion;
+    if (q == null) return false;
+    final id = q.interactionId;
+    final item = _pendingInteractionsById[id];
+    if (item == null || item.kind != 'user_questions' ||
+        (expected != null && !identical(expected, item)) ||
+        !interactionInCurrentChat(item)) {
+      return false;
+    }
+    return _respondPending(item, action: skip ? 'skip' : null, answers: answers);
+  }
+
+  // Both paths (in-chat and global) share the same receipt, duplicate-tap and
+  // reconnect guards. Never clear a card optimistically or resubmit on failure.
+  Future<bool> _respondPending(
+    PendingInteraction item, {
+    String? action,
+    Object? answers,
+    bool requireReceipt = false,
+  }) async {
+    final client = _liveClient;
+    final question = item.kind == 'user_questions';
+    final id = item.id;
+    if (client == null || !state.isDshConnected) {
+      showToast(
+        question ? '连接中断，已保留回答。请在重连后确认并提交。' : '当前未连接主机，请等待重连后再处理审批',
+        tone: ToastTone.warn,
+      );
+      return false;
+    }
+    final key = (client, id);
+    if (_responsesInFlight.containsKey(key)) return false;
+    _responsesInFlight[key] = _interactionDigest(item);
+    final gen = _hostConnectGen;
+    final boot = _lastKnownBootId;
+    bool sameHost() => _isStillLive(client, gen: gen) && boot == _lastKnownBootId;
+    bool sameRequest() => identical(_pendingInteractionsById[id], item);
+    var expired = false;
+    try {
+      final wait = item.payload['wait'];
+      final callId = (wait is Map ? wait['callId'] : null) ?? item.payload['callId'];
+      final response = await client.respondInteraction(
+        id,
+        decision: action,
+        answers: answers,
+        sessionId: question
+            ? item.sessionId ?? item.payload['sessionId']?.toString() ?? state.activeSessionId
+            : null,
+        callId: question ? callId?.toString() : null,
+      );
+      if (!sameHost()) return false;
+      // The bridge emits settled:true, direct DSH emits ok:true. A different
+      // receipt or a generic HTTP 200 is not proof of the user's decision.
+      if ((response['id'] != null && response['id'] != id) ||
+          (response['ok'] != true && response['settled'] != true) ||
+          response['ok'] == false || response['settled'] == false) {
+        if (sameRequest()) showToast('主机尚未确认，请先核对状态。', tone: ToastTone.warn);
+        return false;
+      }
+    } catch (e) {
+      if (!sameHost() || !sameRequest()) return false;
+      // A 409 may mean the event stream is still connecting. Never mistake
+      // that (or an arbitrary proxy 404) for a successful answer.
+      if (e is! GbridgeException || e.code != 'interactions/not_found') {
+        showError(question ? '提交失败，已保留回答' : '提交审批决定失败', error: e);
+        return false;
+      }
+      expired = true;
+    } finally {
+      _responsesInFlight.remove(key);
+    }
+    if (!sameRequest()) {
+      // The WS completion commonly beats the HTTP response. Never clear a
+      // newer item that happens to reuse this ID, or revive a closed chat.
+      return !expired && _pendingInteractionsById[id] == null && _settledReplay(item);
+    }
+    _rememberResolved(item);
     _interactionMutationSeq++;
-    _pendingInteractionsById.remove(q.interactionId);
+    _pendingInteractionsById.remove(id);
     _recomputeVisibleInteractions();
-    unawaited(
-      GrassBagNativeBridge.instance.cancelAlertNotification('interaction:${q.interactionId}'),
-    );
-    if (!mounted) return true;
-    showToast('已提交你的选择');
+    unawaited(GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$id'));
+    if (expired) {
+      showToast(question ? '该提问已在其他端处理或已关闭' : '该审批请求已在其他端处理或已过期', tone: ToastTone.info);
+      return !requireReceipt;
+    }
+    if (!question) {
+      showToast(
+        action == 'deny' ? '已拒绝该操作' : (action == 'always' ? '已提交本会话授权' : '已提交本次授权'),
+        tone: action == 'deny' ? ToastTone.warn : ToastTone.ok,
+      );
+    } else if (action == 'skip') {
+      showToast('已跳过当前提问', tone: ToastTone.info);
+    }
     return true;
   }
 
@@ -20761,36 +20864,26 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
 
   bool _isChildSubagentOfActive(String? itemSid) => _subagentLabelForSession(itemSid) != null;
 
-  /// Switch the focused takeover card when multiple pending approvals/questions exist on this session
-  /// (including penetrated approvals/questions from active child subagents!).
+  /// One partition for the composer, its switcher and the background inbox.
+  bool sessionInCurrentChat(String sid) =>
+      sid == state.activeSessionId || _isChildSubagentOfActive(sid);
+
+  bool interactionInCurrentChat(PendingInteraction item) {
+    final sid = _interactionSid(item);
+    return sid != null && sid.isNotEmpty
+        ? sessionInCurrentChat(sid)
+        : item.kind == 'cordis_run' || state.activeSessionId == null;
+  }
+
   void cyclePendingInteraction(int delta) {
-    final activeSid = state.activeSessionId;
-    final activeItems = <PendingInteraction>[];
-    for (final item in _pendingInteractionsById.values) {
-      final itemSid = item.sessionId ?? item.payload['sessionId']?.toString();
-      final isHostGlobal = item.kind == 'cordis_run';
-      final matchesActive = (itemSid != null && itemSid.isNotEmpty)
-          ? (itemSid == activeSid || _isChildSubagentOfActive(itemSid))
-          : (isHostGlobal || activeSid == null);
-      if (matchesActive) activeItems.add(item);
-    }
-    if (activeItems.length <= 1) return;
-    var curIdx = activeItems.indexWhere((i) => i.id == _preferredInteractionId);
-    if (curIdx < 0) {
-      final currentShownId = state.activeCordisRequest?.interactionId ??
-          state.activeQuestion?.interactionId ??
-          state.pendingApprovalInteractionId;
-      curIdx = activeItems.indexWhere((i) => i.id == currentShownId);
-      if (curIdx < 0) curIdx = 0;
-    }
-    final nextIdx = (curIdx + delta) % activeItems.length;
-    final normalizedIdx = nextIdx < 0 ? nextIdx + activeItems.length : nextIdx;
-    _preferredInteractionId = activeItems[normalizedIdx].id;
+    final items = _pendingInteractionsById.values.where(interactionInCurrentChat).toList();
+    if (items.length <= 1) return;
+    final current = items.indexWhere((i) => i.id == _preferredInteractionId);
+    _preferredInteractionId = items[((current < 0 ? 0 : current) + delta) % items.length].id;
     _recomputeVisibleInteractions();
   }
 
   void _recomputeVisibleInteractions() {
-    final activeSid = state.activeSessionId;
     String? approvalId;
     String? approvalCmd;
     String? approvalToolName;
@@ -20805,12 +20898,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (itemSid != null && itemSid.isNotEmpty) {
         pendingSessionIds.add(itemSid);
       }
-      final isHostGlobal = item.kind == 'cordis_run';
-      final matchesActive = (itemSid != null && itemSid.isNotEmpty)
-          ? (itemSid == activeSid || _isChildSubagentOfActive(itemSid))
-          : (isHostGlobal || activeSid == null);
-      if (!matchesActive) continue;
-      activeItems.add(item);
+      if (interactionInCurrentChat(item)) activeItems.add(item);
     }
 
     final activePendingCount = activeItems.length;
@@ -20821,70 +20909,35 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       final prefIdx = _preferredInteractionId != null
           ? activeItems.indexWhere((i) => i.id == _preferredInteractionId)
           : -1;
-      if (prefIdx >= 0) {
-        activePendingIdx = prefIdx;
-        final focused = activeItems[prefIdx];
-        final itemSid = focused.sessionId ?? focused.payload['sessionId']?.toString();
-        final subLabel = _subagentLabelForSession(itemSid);
-        if (focused.kind == 'user_questions') {
-          final parsedQ = _parseUserQuestionInteraction(focused);
-          question = subLabel != null ? parsedQ.copyWith(subagentLabel: subLabel) : parsedQ;
-        } else if (focused.kind == 'cordis_run') {
-          cordisReq = ActiveCordisRunRequest(
-            interactionId: focused.id,
-            pluginName:
-                (focused.payload['pluginName'] ?? focused.payload['name'] ?? 'dynamic-plugin')
-                    .toString(),
-            summary: (focused.payload['summary'] ?? focused.payload['reason'] ?? '请求加载动态 Cordis 模块')
-                .toString(),
-            codePreview: (focused.payload['code'] ?? focused.payload['source'] ?? '').toString(),
-            sessionId: itemSid,
-            subagentLabel: subLabel,
-          );
-        } else {
-          approvalId = focused.id;
-          approvalCmd = _formatApprovalPrompt(focused.payload);
-          final rawTool =
-              focused.payload['tool'] ?? focused.payload['toolName'] ?? focused.payload['name'];
-          approvalToolName = rawTool?.toString().trim();
-          approvalSubagentLabel = subLabel;
-        }
-      } else {
-        _preferredInteractionId = null;
-        for (final item in activeItems) {
-          final itemSid = item.sessionId ?? item.payload['sessionId']?.toString();
-          final subLabel = _subagentLabelForSession(itemSid);
-          if (item.kind == 'user_questions') {
-            if (question == null) {
-              final parsedQ = _parseUserQuestionInteraction(item);
-              question = subLabel != null ? parsedQ.copyWith(subagentLabel: subLabel) : parsedQ;
-            }
-          } else if (item.kind == 'cordis_run') {
-            cordisReq ??= ActiveCordisRunRequest(
-              interactionId: item.id,
-              pluginName:
-                  (item.payload['pluginName'] ?? item.payload['name'] ?? 'dynamic-plugin')
-                      .toString(),
-              summary: (item.payload['summary'] ?? item.payload['reason'] ?? '请求加载动态 Cordis 模块')
+      // Keep one focused record. Picking the first item of each kind made the
+      // index describe a question while the composer actually showed approval.
+      activePendingIdx = prefIdx >= 0 ? prefIdx : 0;
+      final focused = activeItems[activePendingIdx];
+      _preferredInteractionId = focused.id;
+      final itemSid = focused.sessionId ?? focused.payload['sessionId']?.toString();
+      final subLabel = _subagentLabelForSession(itemSid);
+      if (focused.kind == 'user_questions') {
+        final parsedQ = _parseUserQuestionInteraction(focused);
+        question = subLabel != null ? parsedQ.copyWith(subagentLabel: subLabel) : parsedQ;
+      } else if (focused.kind == 'cordis_run') {
+        cordisReq = ActiveCordisRunRequest(
+          interactionId: focused.id,
+          pluginName:
+              (focused.payload['pluginName'] ?? focused.payload['name'] ?? 'dynamic-plugin')
                   .toString(),
-              codePreview: (item.payload['code'] ?? item.payload['source'] ?? '').toString(),
-              sessionId: itemSid,
-              subagentLabel: subLabel,
-            );
-          } else {
-            if (approvalId == null) {
-              approvalId = item.id;
-              approvalCmd = _formatApprovalPrompt(item.payload);
-              final rawTool =
-                  item.payload['tool'] ?? item.payload['toolName'] ?? item.payload['name'];
-              approvalToolName = rawTool?.toString().trim();
-              approvalSubagentLabel = subLabel;
-            }
-          }
-        }
-        final topId = cordisReq?.interactionId ?? question?.interactionId ?? approvalId;
-        final topIdx = activeItems.indexWhere((i) => i.id == topId);
-        activePendingIdx = topIdx >= 0 ? topIdx : 0;
+          summary: (focused.payload['summary'] ?? focused.payload['reason'] ?? '请求加载动态 Cordis 模块')
+              .toString(),
+          codePreview: (focused.payload['code'] ?? focused.payload['source'] ?? '').toString(),
+          sessionId: itemSid,
+          subagentLabel: subLabel,
+        );
+      } else {
+        approvalId = focused.id;
+        approvalCmd = _formatApprovalPrompt(focused.payload);
+        final rawTool =
+            focused.payload['tool'] ?? focused.payload['toolName'] ?? focused.payload['name'];
+        approvalToolName = rawTool?.toString().trim();
+        approvalSubagentLabel = subLabel;
       }
     }
 
@@ -20942,90 +20995,21 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// Resolves a specific pending approval interaction directly (e.g. from the Pending Inbox sheet).
   Future<bool> resolveInteractionById(String interactionId, String action, {bool requireReceipt = false}) async {
     final backup = _pendingInteractionsById[interactionId];
-    if (backup == null) return false;
+    if (backup == null ||
+        backup.kind == 'user_questions' ||
+        !const {'allow', 'deny', 'always'}.contains(action)) {
+      return false;
+    }
     if (action == 'always' && (state.isTemporaryChat || sessionApprovalTool(backup) == null)) {
       return false;
     }
-    final client = _liveClient;
-    if (client == null || !state.isDshConnected) {
-      showToast('当前未连接主机，请等待重连后再处理审批', tone: ToastTone.warn);
-      return false;
-    }
-    final mutSeq = ++_interactionMutationSeq;
-    _pendingInteractionsById.remove(interactionId);
-    _recomputeVisibleInteractions();
-    try {
-      await client.respondInteraction(interactionId, decision: action);
-      if (!_isStillLive(client)) return false;
-    } catch (e) {
-      if (!_isStillLive(client)) return false;
-      if (_isInteractionAlreadySettledError(e)) {
-        unawaited(
-          GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$interactionId'),
-        );
-        showToast('该审批请求已在其他端处理或已过期', tone: ToastTone.info);
-        return !requireReceipt;
-      }
-      if (_interactionMutationSeq == mutSeq &&
-          !_pendingInteractionsById.containsKey(interactionId)) {
-        _interactionMutationSeq++;
-        _pendingInteractionsById[interactionId] = backup;
-        _recomputeVisibleInteractions();
-      }
-      showError('提交审批决定失败', error: e);
-      return false;
-    }
-    unawaited(
-      GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$interactionId'),
-    );
-    if (!mounted) return true;
-    showToast(
-      action == 'deny' ? '已拒绝该操作' : (action == 'always' ? '已提交本会话授权' : '已提交本次授权'),
-      tone: action == 'deny' ? ToastTone.warn : ToastTone.ok,
-    );
-    return true;
-  }
-
-  /// Resolves a specific pending user question directly by ID (e.g. 1-tap quick answer from PendingInboxSheet).
-  Future<bool> resolveUserQuestionById(String interactionId, Object answers) async {
-    final backup = _pendingInteractionsById[interactionId];
-    if (backup == null) return false;
-    final client = _liveClient;
-    if (client == null) {
-      showToast('当前未连接主机，请等待重连后再提交回答', tone: ToastTone.warn);
-      return false;
-    }
-    try {
-      await client.respondInteraction(interactionId, answers: answers);
-      if (!_isStillLive(client)) return false;
-    } catch (e) {
-      if (!_isStillLive(client)) return false;
-      if (_isInteractionAlreadySettledError(e)) {
-        _interactionMutationSeq++;
-        _pendingInteractionsById.remove(interactionId);
-        _recomputeVisibleInteractions();
-        unawaited(
-          GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$interactionId'),
-        );
-        showToast('该提问已在其他端处理或已关闭', tone: ToastTone.info);
-        return true;
-      }
-      showError('提交回答失败', error: e);
-      return false;
-    }
-    _interactionMutationSeq++;
-    _pendingInteractionsById.remove(interactionId);
-    _recomputeVisibleInteractions();
-    unawaited(
-      GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$interactionId'),
-    );
-    if (mounted) showToast('已提交你的选择');
-    return true;
+    return _respondPending(backup, action: action, requireReceipt: requireReceipt);
   }
 
   /// Jumps directly from the Pending Inbox to the session hosting [item] (preserving the
   /// subagent return stack if [item] belongs to a child subagent of the active session!).
   void openInboxInteraction(PendingInteraction item) {
+    if (!identical(_pendingInteractionsById[item.id], item)) return;
     _preferredInteractionId = item.id;
     final sid = item.sessionId ?? item.payload['sessionId']?.toString();
     if (sid != null && sid.isNotEmpty && sid != state.activeSessionId) {
@@ -21690,6 +21674,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _jobOutputClient = null;
     _activeSignInAttemptId = null;
     _hadInitialWelcome = false;
+    _interactionReceipts.clear();
     _lastKnownBootId = null;
     _inFlightSendKeys.clear();
     if (_activeSendRunIdBySession.isNotEmpty) {
@@ -23529,9 +23514,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
             : null;
     if (syncedWelcome != null) {
       _interactionMutationSeq++;
-      _pendingInteractionsById
-        ..clear()
-        ..addEntries(syncedWelcome.pendingInteractions.map((item) => MapEntry(item.id, item)));
+      _replaceInteractionSnapshot(syncedWelcome.pendingInteractions);
       _recomputeVisibleInteractions();
     }
     final safeCapsDshVer = ManagedHost.sanitizeDshVersion(caps.dshVersion);
@@ -23756,9 +23739,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         if (!_isStillLive(client) || _lastKnownBootId != nextBootId) return;
       }
       _interactionMutationSeq++;
-      _pendingInteractionsById
-        ..clear()
-        ..addEntries(welcome.pendingInteractions.map((item) => MapEntry(item.id, item)));
+      _replaceInteractionSnapshot(welcome.pendingInteractions, newBoot: bootChanged);
       _recomputeVisibleInteractions();
       if (!welcome.resumed && isReconnect) {
         final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -25152,16 +25133,15 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         // mutation happened while Stage 2 was in flight — otherwise the stale HTTP snapshot
         // would resurrect an approval/question the user already resolved!
         if (_interactionMutationSeq == stage2InteractionSeq) {
-          _pendingInteractionsById.clear();
-          for (final item in pending) {
-            _pendingInteractionsById[item.id] = item;
-          }
+          _replaceInteractionSnapshot(pending);
           _recomputeVisibleInteractions();
         }
       } else if (isDirectClient && pending.isNotEmpty) {
         if (_interactionMutationSeq == stage2InteractionSeq) {
           for (final item in pending) {
-            _pendingInteractionsById.putIfAbsent(item.id, () => item);
+            if (item.id.isNotEmpty && !_settledReplay(item)) {
+              _pendingInteractionsById.putIfAbsent(item.id, () => item);
+            }
           }
           _recomputeVisibleInteractions();
         }
@@ -26351,25 +26331,24 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
         // Only fire a system alert notification when backgrounded OR the prompt belongs to
         // another (non-active, non-penetrated-subagent) session — never spam notification shade in foreground!
         final isBackgrounded = _lastBackgroundedAt != null;
-        final isOtherSession = parsed.sessionId != null &&
-            parsed.sessionId!.isNotEmpty &&
-            parsed.sessionId != state.activeSessionId &&
-            !_isChildSubagentOfActive(parsed.sessionId);
-        if (isBackgrounded || isOtherSession) {
+        final current = interactionInCurrentChat(parsed);
+        final privateRequest = isEphemeralSessionId(_interactionSid(parsed)) ||
+            (state.isTemporaryChat && current);
+        if (!privateRequest && (isBackgrounded || !current)) {
           final payloadCmd = (data['payload'] is Map
                   ? (data['payload'] as Map)['command'] ?? (data['payload'] as Map)['title']
                   : null) ??
               data['command'];
           unawaited(
             GrassBagNativeBridge.instance.postAlertNotification(
-              'GrassBag 等待你的确认',
+              parsed.kind == 'user_questions' ? 'GrassBag 等待你的回答' : 'GrassBag 等待你的确认',
               payloadCmd?.toString().trim().isNotEmpty == true
                   ? payloadCmd.toString().trim()
                   : _formatApprovalPrompt(parsed.payload),
               tag: 'interaction:${parsed.id}',
               kind: parsed.kind == 'user_questions' ? 'question' : 'approval',
               hostId: state.activeHostId,
-              sessionId: parsed.sessionId ?? state.activeSessionId,
+              sessionId: _interactionSid(parsed) ?? state.activeSessionId,
               interactionId: parsed.id,
             ),
           );
@@ -26385,6 +26364,18 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           unawaited(GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$key'));
         }
       } else {
+        final item = _pendingInteractionsById[id];
+        if (item == null) return;
+        final sid = data['sessionId']?.toString();
+        final turn = data['turnId']?.toString();
+        if ((sid != null && sid != (item.sessionId ?? item.payload['sessionId'])) ||
+            (turn != null && turn != item.payload['turnId']?.toString()) ||
+            (data['kind'] != null && data['kind'] != item.kind)) {
+          return;
+        }
+        final responding = _responsesInFlight[(client, id)];
+        if (responding != null && responding != _interactionDigest(item)) return;
+        if (data['reason'] != 'host_disconnected') _rememberResolved(item);
         _pendingInteractionsById.remove(id);
         unawaited(GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$id'));
       }
@@ -26616,9 +26607,32 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     }
   }
 
-  /// Applies a newly received [PendingInteraction]. Returns `true` if automatically approved
-  /// by the session's safe command-prefix allowlist.
+  bool _sameInteraction(PendingInteraction? current, PendingInteraction next) =>
+      current != null && current.id == next.id && current.kind == next.kind &&
+      current.sessionId == next.sessionId && current.event == next.event &&
+      current.createdAt == next.createdAt && _deepEquals(current.payload, next.payload);
+
+  // Replayed snapshots must preserve the original request instance (and draft).
+  // A different payload or boot must instead invalidate all old callbacks.
+  void _replaceInteractionSnapshot(Iterable<PendingInteraction> items, {bool newBoot = false}) {
+    final next = <String, PendingInteraction>{};
+    for (final item in items) {
+      if (item.id.isEmpty || _settledReplay(item)) continue;
+      final live = _pendingInteractionsById[item.id];
+      next[item.id] = !newBoot && _sameInteraction(live, item) ? live! : item;
+    }
+    _pendingInteractionsById
+      ..clear()
+      ..addAll(next);
+  }
+
+  /// True means the request was already handled or is an identical replay.
   bool _applyPendingInteraction(PendingInteraction item) {
+    if (item.id.isEmpty || _settledReplay(item)) return true;
+    if (_sameInteraction(_pendingInteractionsById[item.id], item)) {
+      _interactionMutationSeq++;
+      return true;
+    }
     if (item.kind != 'user_questions' && item.kind != 'cordis_run') {
       final itemSid = item.sessionId ?? item.payload['sessionId']?.toString();
       if (itemSid != null && itemSid.isNotEmpty && _liveClient != null) {
@@ -26664,6 +26678,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       if (item.hostId.isNotEmpty && item.hostId != state.activeHostId) continue;
       final id = entry.key;
       try {
+        if (_pendingInteractionsById[id]?.kind == 'user_questions') {
+          _deferredNotificationDecisions.remove(id);
+          continue;
+        }
         if (_pendingInteractionsById.containsKey(id)) {
           final ok = await resolveInteractionById(id, item.decision);
           if (ok) {
@@ -26747,6 +26765,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       return;
     }
     if (!mounted) return;
+    if (_pendingInteractionsById[interactionId]?.kind == 'user_questions') {
+      _deferredNotificationDecisions.remove(interactionId);
+      return;
+    }
     if (_pendingInteractionsById.containsKey(interactionId) && _liveClient != null) {
       final ok = await resolveInteractionById(interactionId, decision);
       if (ok) {

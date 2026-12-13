@@ -366,7 +366,7 @@ void main() {
       expect(textCtrl.text, '待编辑内容');
       expect(find.byKey(const ValueKey('composer-quote-card')), findsOneWidget);
 
-      // 4. Single-select Question Card displays honest exclusive placeholder ('替换上方选项')!
+      // Only warn about replacing a choice once a choice actually exists.
       ctrl.state = container.read(appProvider).copyWith(
             activeQuestion: const ActiveUserQuestion(
               interactionId: 'q-int-1',
@@ -378,7 +378,11 @@ void main() {
             ),
           );
       await tester.pumpAndSettle();
-      expect(find.text('或输入自定义回答（替换上方选项）…'), findsOneWidget);
+      expect(find.text('或输入其他回答…'), findsOneWidget);
+      await tester.tap(find.text('灰度发布'));
+      await tester.pumpAndSettle();
+      expect(find.text('输入会替换已选答案…'), findsOneWidget);
+      expect(find.text('提交选择'), findsOneWidget);
 
       await tester.pump(const Duration(seconds: 3));
       await tester.pumpWidget(const SizedBox.shrink());

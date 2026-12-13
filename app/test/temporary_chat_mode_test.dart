@@ -34,6 +34,10 @@ class _MockEphemeralHost {
   final List<String> sentMessageSessionIds = [];
   final List<String> attemptIds = [];
   final decisions = <(String,String)>[];
+  final answers = <Map<String, dynamic>>[];
+  Completer<void>? holdAnswer;
+  bool eventsNotReady = false;
+  bool mismatchedReceipt = false;
   final Set<String> expiredSessionIds = {};
   bool acknowledgeIsolation = true;
   bool advertiseEphemeral = true;
@@ -137,6 +141,16 @@ class _MockEphemeralHost {
 
       if (path.startsWith('/gbridge/v1/interactions/') && path.endsWith('/respond') && req.method == 'POST') {
         final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String,dynamic>;
+        if (body.containsKey('answers') || body['decision'] == 'skip') {
+          answers.add({'id': req.uri.pathSegments[3], ...body});
+          await holdAnswer?.future;
+          if (eventsNotReady) {
+            await resJson({'error': {'code': 'dsh/events_not_ready', 'message': 'connecting'}}, status: 409);
+          } else {
+            await resJson({'v': 1, 'settled': true, 'id': mismatchedReceipt ? 'wrong' : req.uri.pathSegments[3]});
+          }
+          return;
+        }
         decisions.add((req.uri.pathSegments[3], body['decision'] as String));
         await resJson({'v': 1, 'ok': true});
         return;
@@ -541,6 +555,193 @@ void main() {
   }
 
   for (final temporary in [false, true]) {
+    testWidgets('inline response: one visible request, explicit submission and replay safety (temporary: $temporary)', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 915);
+      tester.view.padding = const FakeViewPadding(top: 44, bottom: 26);
+      tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 26);
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final host = _MockEphemeralHost()..ordinaryHistory = '检查专注计时器的布局';
+      final container = ProviderContainer();
+      final ctrl = (await tester.runAsync(() async {
+        final c = temporary ? await connectTemporary(host, provided: container)
+            : await connectOrdinary(host, provided: container);
+        if (temporary) expect(await c.sendPrompt('检查布局'), isTrue);
+        return c;
+      }))!;
+      final baseline = host.attemptIds.length;
+      final sid = ctrl.state.activeSessionId!;
+      ctrl.state = ctrl.state.copyWith(isStreaming: true);
+      ctrl.setDark(true);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container, child: const GrassBagApp(skipLaunchGate: true)));
+      Future<void> tick([int count=6]) async {
+        for (var i = 0; i < count; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await tester.pump(const Duration(milliseconds: 360));
+        expect(tester.takeException(), isNull);
+      }
+      await tick();
+      final phase = ctrl.state.connectionPhase;
+      var seq = 20;
+      Future<void> emit(String id, String kind, Map<String, dynamic> payload, {String? to}) async {
+        host.activeWs!.add(jsonEncode({
+          'op': 'event', 'seq': ++seq, 'channel': 'host', 'type': 'interaction.requested',
+          'data': {'sessionId': to ?? sid, 'id': id, 'kind': kind, 'payload': payload},
+        }));
+        await tick();
+      }
+      Future<void> question([String prompt = '趋势图默认显示几天？']) => emit('period', 'user_questions', {
+        'turnId': 'turn-1', 'wait': {'callId': 'period-call'},
+        'questions': [{'id': 'span', 'question': prompt, 'options': ['一周', '两周']}],
+      });
+      Future<void> tap(Finder finder) async {
+        await tester.ensureVisible(finder);
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.tap(finder);
+        await tick();
+      }
+      final inbox = find.byKey(const ValueKey('top-pending-inbox-pill'));
+      await emit('action', 'approval', {'tool': 'write_file', 'file_path': 'src/focus/timer.ts'});
+      await question();
+      expect(ctrl.state.activePendingInteractionCount, 2);
+      expect(ctrl.state.activePendingInteractionIndex, 0);
+      expect(ctrl.state.activeQuestion, isNull);
+      expect(find.text('仅本次允许'), findsOneWidget);
+      expect(inbox, findsNothing);
+      await tap(find.bySemanticsLabel('下一项').last);
+      expect(find.text('趋势图默认显示几天？'), findsOneWidget);
+      expect(ctrl.state.activePendingInteractionIndex, 1);
+      expect(ctrl.state.pendingApprovalInteractionId, isNull);
+      expect(host.decisions, isEmpty);
+      await tap(find.text('两周'));
+      expect(host.answers, isEmpty);
+      final original = ctrl.state.pendingInteractions.last;
+      await question();
+      expect(ctrl.state.pendingInteractions.last, same(original));
+      await tap(find.bySemanticsLabel('上一项').last);
+      await tap(find.bySemanticsLabel('下一项').last);
+      expect(find.text('提交选择'), findsOneWidget);
+      expect(await ctrl.resolveInteractionById('period', 'allow'), isFalse);
+      ctrl.state = ctrl.state.copyWith(connectionPhase: ConnectionPhase.reconnecting);
+      await tick();
+      expect(await ctrl.skipUserQuestion(), isFalse);
+      await tap(find.text('提交选择'));
+      expect(host.answers, isEmpty);
+      expect(find.text('两周'), findsOneWidget);
+      ctrl.state = ctrl.state.copyWith(connectionPhase: phase);
+      await tick();
+      if (!temporary) {
+        host.eventsNotReady = true;
+        await tap(find.text('提交选择'));
+        expect(host.answers, hasLength(1));
+        expect(find.text('提交选择'), findsOneWidget);
+        host.eventsNotReady = false;
+        host.mismatchedReceipt = true;
+        await tap(find.text('提交选择'));
+        expect(host.answers, hasLength(2));
+        expect(find.text('提交选择'), findsOneWidget);
+        host.mismatchedReceipt = false;
+      }
+      final before = host.answers.length;
+      host.holdAnswer = Completer<void>();
+      await tap(find.text('提交选择'));
+      expect(host.answers, hasLength(before + 1));
+      expect(host.answers.last, {
+        'id': 'period', 'sessionId': sid, 'callId': 'period-call',
+        'answers': {'answers': [{'id': 'span', 'selected': ['两周']}]},
+      });
+      expect(await ctrl.resolveUserQuestion({}, expected: original), isFalse);
+      expect(await ctrl.skipUserQuestion(), isFalse);
+      expect(host.answers, hasLength(before + 1));
+      if (temporary) {
+        host.activeWs!.add(jsonEncode({
+          'op': 'event', 'seq': ++seq, 'channel': 'host', 'type': 'interaction.resolved',
+          'data': {'id': 'period', 'sessionId': sid, 'turnId': 'turn-1', 'kind': 'user_questions'},
+        }));
+        await tick();
+        expect(ctrl.state.activeQuestion, isNull);
+      }
+      host.holdAnswer!.complete();
+      await tick();
+      await question();
+      expect(ctrl.state.activePendingInteractionCount, 1);
+      expect(ctrl.state.pendingApprovalInteractionId, 'action');
+      expect(find.text('趋势图默认显示几天？'), findsNothing);
+      await emit('other', 'user_questions', {'questions': [
+        {'question': '其他对话中的问题', 'options': ['不能一键回答']},
+      ]}, to: 'background');
+      await tap(inbox);
+      expect(find.text('其他对话中的问题'), findsOneWidget);
+      expect(find.text('不能一键回答'), findsNothing);
+      expect(find.text('待审批操作'), findsNothing);
+      await tester.binding.handlePopRoute();
+      await tick();
+      expect(host.answers, hasLength(before + 1));
+
+      // A new request with a reused ID must not inherit an earlier answer.
+      await question('第二个问题');
+      await tap(find.bySemanticsLabel('下一项').last);
+      expect(find.text('第二个问题'), findsOneWidget);
+      expect(find.text('提交选择'), findsNothing);
+      expect(await ctrl.resolveUserQuestion({}, expected: original), isFalse);
+      await tap(find.text('两周'));
+      final last = ctrl.state.pendingInteractions.last;
+      host.holdAnswer = Completer<void>();
+      await tap(find.text('提交选择'));
+      await question('新的问题');
+      host.activeWs!.add(jsonEncode({
+        'op': 'event', 'seq': ++seq, 'channel': 'host', 'type': 'interaction.resolved',
+        'data': {'id': 'period', 'settledBy': 'gbridge'},
+      }));
+      await tick();
+      expect(ctrl.state.activeQuestion?.prompt, '新的问题');
+      host.holdAnswer!.complete();
+      await tick();
+      expect(ctrl.state.activeQuestion?.prompt, '新的问题');
+      expect(find.text('提交选择'), findsNothing);
+      expect(await ctrl.skipUserQuestion(expected: last), isFalse);
+      tester.view.physicalSize = const Size(320, 695);
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      tester.view.viewInsets = const FakeViewPadding(bottom: 305);
+      await tick();
+      final field = find.byType(EditableText).last;
+      await tester.ensureVisible(field);
+      await tester.enterText(field, '只在此处回答');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tick();
+      expect(host.answers, hasLength(before + 2));
+      expect(find.text('新的问题'), findsOneWidget);
+      await tap(find.text('提交回答').last);
+      expect(host.answers, hasLength(before + 3));
+      expect(host.answers.last['answers'], {
+        'answers': [{'id': 'span', 'selected': [], 'custom': '只在此处回答'}],
+      });
+      expect(host.decisions, isEmpty);
+      expect(host.attemptIds, hasLength(baseline));
+      tester.view.resetViewInsets();
+      tester.platformDispatcher.clearTextScaleFactorTestValue();
+      if (temporary) {
+        ctrl.exitTemporaryChat(silent: true);
+        await tick();
+        expect(ctrl.state.pendingInteractions.where((i) => i.sessionId == sid), isEmpty);
+        await question('已关闭对话不得重现');
+        expect(ctrl.state.pendingInteractions.where((i) => i.sessionId == sid), isEmpty);
+        expect(ctrl.state.pendingInteractions.single.id, 'other');
+        final prefs = await SharedPreferences.getInstance();
+        final stored = prefs.getKeys().map(prefs.get).join();
+        expect(stored, isNot(contains('只在此处回答')));
+        expect(stored, isNot(contains('趋势图默认显示几天？')));
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 15));
+    });
+  }
+
+  for (final temporary in [false, true]) {
     testWidgets('approval scope: real composer and inbox bind decisions to the original request (temporary: $temporary)', (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(320, 695);
@@ -624,6 +825,15 @@ void main() {
       }
       await tap(find.text('仅本次允许').last);
       expect(host.decisions, [('first','allow')]);
+      host.activeWs!.add(jsonEncode({
+        'op': 'event', 'seq': ++seq, 'channel': 'host', 'type': 'interaction.requested',
+        'data': {'sessionId':sid, 'id':'first', 'kind':'approval', 'payload':{
+          'tool':'write_file', 'file_path':'src/focus/timer.ts', 'reason':'将每次计时调整到 25 分钟',
+        }},
+      }));
+      await tick();
+      expect(ctrl.state.pendingApprovalInteractionId, isNull);
+      expect(host.decisions, hasLength(1));
       await request('second');
       // A pending question from another session supplies a real inbox entry.
       host.activeWs!.add(jsonEncode({
@@ -633,6 +843,15 @@ void main() {
       }));
       await tick();
       await tap(find.byKey(const ValueKey('top-pending-inbox-pill')));
+      expect(find.text('待回答提问'), findsOneWidget);
+      expect(find.text('待审批操作'), findsNothing);
+      expect(find.text('前往回答'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tick();
+      // The complete, deliberately opened global inbox still handles approvals.
+      final shell = tester.element(find.byType(GrassBagShell));
+      unawaited(showPendingInboxSheet(shell, shell as WidgetRef));
+      await tick();
       expect(find.text('待审批操作'), findsOneWidget);
       full('仅本次允许');
       full('拒绝');

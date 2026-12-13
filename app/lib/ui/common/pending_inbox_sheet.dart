@@ -20,6 +20,7 @@ import 'grassbag_sheets.dart';
 Future<void> showPendingInboxSheet(
   BuildContext context,
   WidgetRef ref, {
+  bool backgroundOnly = false,
   VoidCallback? onOpenJobs,
   VoidCallback? onOpenHosts,
   VoidCallback? onNavigateToChat,
@@ -27,10 +28,13 @@ Future<void> showPendingInboxSheet(
   return showGrassBagSheet<void>(
     context,
     title: '待处理收件箱',
-    subtitle: '集中处理当前主机的待审批、待回答、失败任务与未发送消息',
+    subtitle: backgroundOnly
+        ? '其他对话的请求、失败任务与未发送消息'
+        : '集中处理当前主机的待审批、待回答、失败任务与未发送消息',
     icon: CupertinoIcons.tray_fill,
     expandable: true,
     bodyBuilder: (_) => _PendingInboxSheetBody(
+      backgroundOnly: backgroundOnly,
       onOpenJobs: onOpenJobs,
       onOpenHosts: onOpenHosts,
       onNavigateToChat: onNavigateToChat,
@@ -40,11 +44,13 @@ Future<void> showPendingInboxSheet(
 
 class _PendingInboxSheetBody extends ConsumerStatefulWidget {
   const _PendingInboxSheetBody({
+    required this.backgroundOnly,
     this.onOpenJobs,
     this.onOpenHosts,
     this.onNavigateToChat,
   });
 
+  final bool backgroundOnly;
   final VoidCallback? onOpenJobs;
   final VoidCallback? onOpenHosts;
   final VoidCallback? onNavigateToChat;
@@ -122,69 +128,6 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
     }
   }
 
-  ({
-    List<({String questionId, String label, String desc})> options,
-    int hiddenCount,
-  }) _extractSingleSelectQuickOptions(PendingInteraction item) {
-    final qs = item.payload['questions'];
-    if (qs is! List || qs.length != 1 || qs.first is! Map) {
-      return (options: const [], hiddenCount: 0);
-    }
-    final qMap = qs.first as Map;
-    final multi = qMap['multiSelect'] == true ||
-        qMap['is_multi_select'] == true ||
-        qMap['multiple'] == true;
-    if (multi) return (options: const [], hiddenCount: 0);
-    final qId = (qMap['id'] ?? qMap['questionId'] ?? 'q-0').toString();
-    final rawOpts = qMap['options'] ?? qMap['choices'];
-    if (rawOpts is! List || rawOpts.isEmpty) {
-      return (options: const [], hiddenCount: 0);
-    }
-    final all = <({String questionId, String label, String desc})>[];
-    for (final opt in rawOpts) {
-      final label = opt is Map
-          ? (opt['label'] ?? opt['title'] ?? opt['value'] ?? '').toString().trim()
-          : opt.toString().trim();
-      final desc = opt is Map
-          ? (opt['description'] ?? opt['subtitle'] ?? '').toString().trim()
-          : '';
-      if (label.isNotEmpty) {
-        all.add((questionId: qId, label: label, desc: desc));
-      }
-    }
-    final shown = all.take(4).toList(growable: false);
-    return (
-      options: shown,
-      hiddenCount: all.length > shown.length ? all.length - shown.length : 0,
-    );
-  }
-
-  Future<void> _resolveQuickQuestionOption(
-    String interactionId,
-    String questionId,
-    String optionLabel,
-  ) async {
-    if (_busyInteractionIds.contains(interactionId)) return;
-    setState(() => _busyInteractionIds.add(interactionId));
-    try {
-      await ref.read(appProvider.notifier).resolveUserQuestionById(
-        interactionId,
-        {
-          'answers': [
-            {
-              'id': questionId,
-              'selected': [optionLabel],
-            },
-          ],
-        },
-      );
-    } finally {
-      if (mounted) {
-        setState(() => _busyInteractionIds.remove(interactionId));
-      }
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final slice = ref.watch(
@@ -193,6 +136,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
           glassTier: s.glassTier,
           isDshConnected: s.isDshConnected,
           pendingInteractions: s.pendingInteractions,
+          currentChat: s.activeSessionId,
           failedJobsCount: s.failedJobs.length,
           // The item count alone cannot detect a changed host, a replaced
           // conversation list of the same length, or a stale pending row.
@@ -214,10 +158,15 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
     final tier = slice.glassTier;
     final connected = slice.isDshConnected;
 
-    final approvals = fullState.pendingInteractions
+    // The banner inside a chat links to work *outside* the composer. The
+    // global inbox remains a complete list. Answers always stay in context.
+    final pending = fullState.pendingInteractions.where(
+      (item) => !widget.backgroundOnly || !ctrl.interactionInCurrentChat(item),
+    );
+    final approvals = pending
         .where((i) => i.kind != 'user_questions')
         .toList(growable: false);
-    final questions = fullState.pendingInteractions
+    final questions = pending
         .where((i) => i.kind == 'user_questions')
         .toList(growable: false);
     final failedJobs = fullState.failedJobs;
@@ -256,7 +205,9 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
       );
     }
 
-    final queuedSessions = ctrl.queuedSessionsForActiveHost();
+    final queuedSessions = ctrl.queuedSessionsForActiveHost()
+        .where((entry) => !widget.backgroundOnly || !entry.isActive)
+        .toList(growable: false);
     final queuedCount = queuedSessions.fold<int>(0, (sum, entry) => sum + entry.items.length);
     final total =
         approvals.length + questions.length + failedJobs.length + unsentItems.length + queuedCount;
@@ -514,95 +465,6 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 12.5, height: 1.4, color: t.text),
                     ),
-                      () {
-                      final extracted = _extractSingleSelectQuickOptions(item);
-                      final quickOpts = extracted.options;
-                      final hiddenCount = extracted.hiddenCount;
-                      final qBusy = _busyInteractionIds.contains(item.id);
-                      if (quickOpts.isEmpty) return const SizedBox.shrink();
-                      return Padding(
-                        padding: const EdgeInsets.only(top: 8),
-                        child: Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            for (final opt in quickOpts)
-                              GrassBagSpringTap(
-                                haptic: true,
-                                enabled: connected && !qBusy,
-                                onTap: () async {
-                                  if (!connected || qBusy) return;
-                                  if (opt.label.length > 18 || opt.desc.isNotEmpty) {
-                                    final detail = opt.desc.isNotEmpty
-                                        ? '${opt.label}\n\n${opt.desc}'
-                                        : opt.label;
-                                    final ok = await showGrassBagConfirmDialog(
-                                      context,
-                                      title: '确认提交此回答？',
-                                      message: detail,
-                                      confirmLabel: '确认提交',
-                                    );
-                                    if (!ok || !mounted) return;
-                                  }
-                                  unawaited(
-                                    _resolveQuickQuestionOption(
-                                      item.id,
-                                      opt.questionId,
-                                      opt.label,
-                                    ),
-                                  );
-                                },
-                                child: GrassBagFresnelGlassSurface(
-                                  isPill: true,
-                                  innerWell: true,
-                                  interactive: true,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 5,
-                                  ),
-                                  child: Text(
-                                    opt.label,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: connected ? t.primary : t.text3,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            if (hiddenCount > 0)
-                              GrassBagSpringTap(
-                                haptic: true,
-                                onTap: () {
-                                  Navigator.of(context).pop();
-                                  ctrl.openInboxInteraction(item);
-                                  widget.onNavigateToChat?.call();
-                                },
-                                child: GrassBagFresnelGlassSurface(
-                                  isPill: true,
-                                  innerWell: true,
-                                  interactive: true,
-                                  tintColor: t.fill1,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                    vertical: 5,
-                                  ),
-                                  child: Text(
-                                    '+$hiddenCount 更多选项…',
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: t.text2,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      );
-                    }(),
                     const SizedBox(height: 9),
                     GrassBagPrimaryGlassButton(
                       label: '前往回答',

@@ -1582,7 +1582,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   bool _plusOpen = false;
   bool _takeoverCollapsed = false;
   int _pendingSlideDir = 0;
-  String? _lastTakeoverKey;
+  Object? _lastTakeoverKey;
   bool _hasText = false;
   bool _compactNudgeDismissed = false;
   bool _wasImeComposing = false;
@@ -1625,8 +1625,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
   bool _forkingForEditSend = false;
   int _lastSeenRenderGen = -1;
   bool _needsRefFetchAfterComposing = false;
-  final Map<String, ({Map<String, Set<String>> selected, Map<String, String> custom})>
-      _questionDraftsByInteractionId = {};
+  final Map<Object, ({Map<String, Set<String>> selected, Map<String, String> custom})>
+      _questionDrafts = {};
+  Object? _questionScope;
   bool _keyboardNavigatingSuggestions = false;
   List<SlashCommandItem> _latestCommands = const [];
   List<Map<String, String>> _latestRefs = const [];
@@ -5444,6 +5445,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             activePendingInteractionCount: s.activePendingInteractionCount,
             activePendingInteractionIndex: s.activePendingInteractionIndex,
             activeQuestion: s.activeQuestion,
+            questionRequest: s.activeQuestion == null
+                ? null
+                : s.pendingInteractions.where((i) => i.id == s.activeQuestion!.interactionId).firstOrNull,
+            pendingRequests: s.pendingInteractions,
             activeCordisRequest: s.activeCordisRequest,
             contextPctHigh: s.contextPct >= 80 ? s.contextPct : 0,
             pendingAttachments: s.pendingAttachments,
@@ -5511,17 +5516,29 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
     final showQuestion = !showApproval && state.activeQuestion != null;
     final showCordis = !showApproval && !showQuestion && state.activeCordisRequest != null;
     final hasTakeover = showApproval || showQuestion || showCordis;
+    final questionKey = state.questionRequest ?? state.activeQuestion?.interactionId;
     final activeTakeoverKey = showApproval
         ? 'a:${state.pendingApprovalInteractionId ?? state.pendingApprovalCommand.hashCode}'
         : (showQuestion
-            ? 'q:${state.activeQuestion!.interactionId}'
+            ? (state.editorScope, questionKey)
             : (showCordis ? 'c:${state.activeCordisRequest!.interactionId}' : null));
     if (activeTakeoverKey != _lastTakeoverKey) {
       _lastTakeoverKey = activeTakeoverKey;
       _takeoverCollapsed = false;
     }
-    if (state.activePendingInteractionCount == 0 && _questionDraftsByInteractionId.isNotEmpty) {
-      _questionDraftsByInteractionId.clear();
+    if (_questionScope != state.editorScope || state.activePendingInteractionCount == 0) {
+      _questionScope = state.editorScope;
+      _questionDrafts.clear();
+    } else if (_questionDrafts.isNotEmpty) {
+      _questionDrafts.removeWhere((key, _) =>
+          key is PendingInteraction && !state.pendingRequests.contains(key));
+    }
+    bool currentQuestion() {
+      if (!mounted || state.activeQuestion == null) return false;
+      final live = ref.read(appProvider);
+      return state.editorScope == _editorScope(live) &&
+          live.activeQuestion?.interactionId == state.activeQuestion!.interactionId &&
+          (state.questionRequest == null || live.pendingInteractions.contains(state.questionRequest));
     }
     final showExpandedTakeover = hasTakeover && !_takeoverCollapsed;
     final streamOrStopNow = state.isStreaming || state.isStopping;
@@ -5617,7 +5634,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
       final size = inlineWithPills ? 36.0 : 42.0;
       final showActivityPill = state.isStreaming || hasNewBelow;
       final pillLabel = hasTakeover
-          ? '等待确认'
+          ? (showQuestion ? '等待回答' : '等待确认')
           : (state.isStreaming ? '正在回复' : '有新回复');
       final morphDur = GrassBagMotion.duration(context, const Duration(milliseconds: 220));
       final dropletButton = GrassBagGlassPillButton(
@@ -5828,7 +5845,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                             : (state.pendingAttachments.isNotEmpty
                                 ? '添加说明，或直接发送附件…'
                                 : ((hasTakeover && _takeoverCollapsed)
-                                    ? '当前有待确认操作，点击上方横条展开处理'
+                                    ? (showQuestion ? '展开上方问题即可回答' : '当前有待确认操作，点击上方横条展开处理')
                                     : (state.isStreaming
                                         ? '继续输入补充内容…'
                                         : (state.planMode
@@ -7118,6 +7135,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                     child: GlassBackdropGroup(
                       enabled: false,
                       child: AnimatedSwitcher(
+                      // An outgoing wide toolbar cannot safely lay out under a
+                      // newly visible IME or an accessibility scale change.
+                      key: ValueKey((compactActions, compactTakeover)),
                       duration: GrassBagMotion.duration(context, const Duration(milliseconds: 190)),
                       reverseDuration:
                           GrassBagMotion.duration(context, const Duration(milliseconds: 140)),
@@ -7735,7 +7755,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                     )
                   : (showQuestion && !_takeoverCollapsed)
                       ? _UserQuestionTakeoverCard(
-                          key: ValueKey('question-${state.activeQuestion!.interactionId}'),
+                          key: ValueKey((state.editorScope, questionKey)),
                           question: state.activeQuestion!,
                           pendingCount: state.activePendingInteractionCount,
                           pendingIndex: state.activePendingInteractionIndex,
@@ -7751,24 +7771,22 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                     _takeoverCollapsed = true;
                                   })
                               : null,
-                          initialDraft:
-                              _questionDraftsByInteractionId[state.activeQuestion!.interactionId],
+                          initialDraft: _questionDrafts[questionKey],
                           onDraftChanged: (draft) {
-                            _questionDraftsByInteractionId[state.activeQuestion!.interactionId] =
-                                draft;
+                            if (currentQuestion()) _questionDrafts[questionKey!] = draft;
                           },
                           maxHeight: takeoverMaxH,
                           tier: state.glassTier,
                           onSubmit: (payload) async {
-                            final qId = state.activeQuestion!.interactionId;
-                            final ok = await ctrl.resolveUserQuestion(payload);
-                            if (ok) _questionDraftsByInteractionId.remove(qId);
+                            if (!currentQuestion()) return false;
+                            final ok = await ctrl.resolveUserQuestion(payload, expected: state.questionRequest);
+                            if (ok) _questionDrafts.remove(questionKey);
                             return ok;
                           },
                           onCancel: () async {
-                            final qId = state.activeQuestion!.interactionId;
-                            final ok = await ctrl.skipUserQuestion();
-                            if (ok) _questionDraftsByInteractionId.remove(qId);
+                            if (!currentQuestion()) return false;
+                            final ok = await ctrl.skipUserQuestion(expected: state.questionRequest);
+                            if (ok) _questionDrafts.remove(questionKey);
                             return ok;
                           },
                         )
@@ -10346,12 +10364,12 @@ class _TakeoverPendingSwitcher extends StatelessWidget {
               pressedScale: 0.85,
               enablePointerGlow: false,
               haptic: true,
-              minHitWidth: 34,
-              minHitHeight: 32,
+              minHitWidth: 44,
+              minHitHeight: 44,
               onTap: () => onCycle!(-1),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                child: Icon(CupertinoIcons.chevron_left, size: 12, color: color),
+                child: Icon(CupertinoIcons.chevron_left, semanticLabel: '上一项', size: 14, color: color),
               ),
             ),
           Padding(
@@ -10377,12 +10395,12 @@ class _TakeoverPendingSwitcher extends StatelessWidget {
               pressedScale: 0.85,
               enablePointerGlow: false,
               haptic: true,
-              minHitWidth: 34,
-              minHitHeight: 32,
+              minHitWidth: 44,
+              minHitHeight: 44,
               onTap: () => onCycle!(1),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                child: Icon(CupertinoIcons.chevron_right, size: 12, color: color),
+                child: Icon(CupertinoIcons.chevron_right, semanticLabel: '下一项', size: 14, color: color),
               ),
             ),
         ],
@@ -10626,6 +10644,21 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
     final maxCardH = widget.maxHeight;
     final compactCard = maxCardH < 280.0;
 
+    final largeText = MediaQuery.textScalerOf(context).scale(14) > 18;
+    final scrollCard = compactCard || largeText || widget.pendingCount > 1;
+    Widget layout({required List<Widget> children}) {
+      final content = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: children,
+      );
+      // Switching from an edited answer can bring up approval while the
+      // keyboard is still on screen. Never compress the scope or decisions.
+      return scrollCard ? SingleChildScrollView(child: content) : content;
+    }
+
+    Widget preview({required Widget child}) => scrollCard ? child : Flexible(child: child);
+
     final wellBg = t.isDark
         ? t.codeBg.withValues(alpha: 0.94)
         : Colors.white.withValues(alpha: 0.88);
@@ -10648,9 +10681,7 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
           useSheetSettings: true,
           // Concentric geometry: 30pt outer − 14px horizontal padding = 16pt inner command well!
           padding: EdgeInsets.fromLTRB(14, compactCard ? 12 : 16, 14, compactCard ? 12 : 16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
+          child: layout(
             children: [
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
@@ -10728,7 +10759,6 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
                             if (rawTool.isNotEmpty) ...[
                               const SizedBox(width: 7),
                               Flexible(
-                                flex: 0,
                                 child: ConstrainedBox(
                                   constraints: const BoxConstraints(maxWidth: 150),
                                   child: GrassBagFresnelGlassSurface(
@@ -10759,52 +10789,36 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
                       ],
                     ),
                   ),
-                  if (widget.pendingCount > 1) ...[
-                    const SizedBox(width: 8),
-                    _TakeoverPendingSwitcher(
-                      index: widget.pendingIndex,
-                      count: widget.pendingCount,
-                      color: badgeColor,
-                      tintColor: badgeColor.withValues(alpha: t.isDark ? 0.20 : 0.12),
-                      onCycle: widget.onCyclePending,
-                    ),
-                  ],
-                  if (widget.onCollapse != null) ...[
-                    const SizedBox(width: 6),
-                    Tooltip(
-                      message: '收起查看对话',
-                      child: GrassBagSpringTap(
-                        onTap: widget.onCollapse!,
-                        pressedScale: 0.90,
-                        child: GrassBagFresnelGlassSurface(
-                          isPill: true,
-                          innerWell: true,
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(CupertinoIcons.chevron_down, size: 11.5, color: t.text2),
-                              const SizedBox(width: 3),
-                              Text(
-                                '收起',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: t.text2,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
                 ],
               ),
+              if (widget.pendingCount > 1 || widget.onCollapse != null)
+                Row(
+                  children: [
+                    if (widget.pendingCount > 1)
+                      _TakeoverPendingSwitcher(
+                        index: widget.pendingIndex,
+                        count: widget.pendingCount,
+                        color: badgeColor,
+                        tintColor: badgeColor.withValues(alpha: t.isDark ? 0.20 : 0.12),
+                        onCycle: widget.onCyclePending,
+                      ),
+                    const Spacer(),
+                    if (widget.onCollapse != null)
+                      Tooltip(
+                        message: '收起查看对话',
+                        child: GrassBagSpringTap(
+                          minHitWidth: 44,
+                          minHitHeight: 44,
+                          onTap: widget.onCollapse!,
+                          child: Icon(CupertinoIcons.chevron_down, size: 17, color: t.text2),
+                        ),
+                      ),
+                  ],
+                ),
               const SizedBox(height: 14),
               // Adaptive high-contrast command/action preview well (single crisp hairline border, zero double-rim!)
               if (!(_showDenyFeedback && compactCard))
-                Flexible(
+                preview(
                   child: Container(
                     constraints: BoxConstraints(
                       maxHeight: math.max(112.0, math.min(260.0, widget.maxHeight * 0.48)),
@@ -10988,12 +11002,14 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
                                 Icon(CupertinoIcons.checkmark_seal_fill,
                                     size: 12.5, color: t.primary),
                                 const SizedBox(width: 5),
-                                Text(
-                                  '本会话放行「${widget.approvablePrefix}」前缀',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: t.primary,
+                                Flexible(
+                                  child: Text(
+                                    '本会话放行「${widget.approvablePrefix}」前缀',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: t.primary,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -11025,12 +11041,14 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
                                   color: _showDenyFeedback ? t.err : t.text2,
                                 ),
                                 const SizedBox(width: 5),
-                                Text(
-                                  _showDenyFeedback ? '收起指导说明' : '拒绝并指导替代方案…',
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: _showDenyFeedback ? t.err : t.text2,
+                                Flexible(
+                                  child: Text(
+                                    _showDenyFeedback ? '收起指导说明' : '拒绝并指导替代方案…',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: _showDenyFeedback ? t.err : t.text2,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -11288,93 +11306,34 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                children: [
-                  GrassBagSquircleIcon(
-                    icon: CupertinoIcons.question_circle_fill,
-                    color: t.primary,
-                    size: compactCard ? 32 : 38,
-                    iconSize: compactCard ? 15.5 : 18,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          multiQ
-                              ? '${widget.question.title}（共 ${items.length} 题）'
-                              : widget.question.title,
-                          maxLines: compactCard ? 1 : 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: compactCard ? 14.5 : 15.5,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: -0.2,
-                            color: t.text,
-                          ),
-                        ),
-                        if (widget.question.subagentLabel != null &&
-                            widget.question.subagentLabel!.trim().isNotEmpty) ...[
-                          const SizedBox(height: 3),
-                          Text(
-                            '来自子代理「${widget.question.subagentLabel!.trim()}」',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: t.dusk,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  if (widget.pendingCount > 1) ...[
-                    const SizedBox(width: 8),
-                    _TakeoverPendingSwitcher(
-                      index: widget.pendingIndex,
-                      count: widget.pendingCount,
-                      color: t.primary,
-                      tintColor: t.primarySoft,
-                      onCycle: widget.onCyclePending,
-                    ),
-                  ],
-                  if (widget.onCollapse != null) ...[
-                    const SizedBox(width: 6),
-                    Tooltip(
-                      message: '收起查看对话',
-                      child: GrassBagSpringTap(
-                        onTap: widget.onCollapse!,
-                        pressedScale: 0.90,
-                        child: GrassBagFresnelGlassSurface(
-                          isPill: true,
-                          innerWell: true,
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(CupertinoIcons.chevron_down, size: 11.5, color: t.text2),
-                              const SizedBox(width: 3),
-                              Text(
-                                '收起',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: t.text2,
-                                ),
-                              ),
-                            ],
-                          ),
+              if (widget.pendingCount > 1 || widget.onCollapse != null) ...[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    if (widget.pendingCount <= 1) const Spacer(),
+                    if (widget.pendingCount > 1) ...[
+                      _TakeoverPendingSwitcher(
+                        index: widget.pendingIndex,
+                        count: widget.pendingCount,
+                        color: t.primary,
+                        tintColor: t.primarySoft,
+                        onCycle: widget.onCyclePending,
+                      ),
+                    ],
+                    if (widget.onCollapse != null)
+                      Tooltip(
+                        message: '收起查看对话',
+                        child: GrassBagSpringTap(
+                          minHitWidth: 44,
+                          minHitHeight: 44,
+                          onTap: widget.onCollapse!,
+                          child: Icon(CupertinoIcons.chevron_down, size: 17, color: t.text2),
                         ),
                       ),
-                    ),
                   ],
-                ],
-              ),
-              SizedBox(height: compactCard ? 7 : 11),
+                ),
+                const SizedBox(height: 6),
+              ],
               Flexible(
                 child: RepaintBoundary(
                   child: SingleChildScrollView(
@@ -11384,12 +11343,10 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (!multiQ && (widget.question.prompt.isNotEmpty || (items.isNotEmpty && items.first.multiSelect))) ...[
-                    Text(
-                      '${widget.question.prompt}${items.isNotEmpty && items.first.multiSelect ? (widget.question.prompt.isNotEmpty ? '（可多选）' : '可多选') : ''}',
-                      style: TextStyle(fontSize: 13, height: 1.48, color: t.text2),
-                    ),
-                    const SizedBox(height: 10),
+                  if (widget.question.subagentLabel?.trim().isNotEmpty == true) ...[
+                    Text('来自子代理「${widget.question.subagentLabel}」',
+                        style: TextStyle(fontSize: 12.5, color: t.text2)),
+                    const SizedBox(height: 5),
                   ],
                   for (var qi = 0; qi < items.length; qi++) ...[
                     if (qi > 0)
@@ -11406,17 +11363,24 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          if (multiQ) ...[
-                            Text(
-                              '${qi + 1}. ${q.prompt.isNotEmpty ? q.prompt : q.title}${q.multiSelect ? '（可多选）' : ''}',
+                          if (q.title.trim().isNotEmpty && q.title != '需要你的确认' &&
+                              q.prompt.isNotEmpty && q.title != q.prompt) ...[
+                            Text(q.title, style: TextStyle(fontSize: 13, color: t.text2)),
+                            const SizedBox(height: 4),
+                          ],
+                          Semantics(
+                            header: true,
+                            child: Text(
+                              '${multiQ ? '${qi + 1}. ' : ''}${q.prompt.isNotEmpty ? q.prompt : q.title}${q.multiSelect ? '（可多选）' : ''}',
                               style: TextStyle(
-                                fontSize: 13,
+                                fontSize: compactCard ? 15 : 16,
+                                height: 1.4,
                                 fontWeight: FontWeight.w600,
                                 color: t.text,
                               ),
                             ),
-                            const SizedBox(height: 8),
-                          ],
+                          ),
+                          const SizedBox(height: 10),
                           if (q.options.isNotEmpty)
                             Wrap(
                               spacing: 8,
@@ -11522,7 +11486,9 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                               focusNode: _focusFor(q.id),
                               placeholder: q.options.isEmpty
                                   ? '请输入你的回答…'
-                                  : (q.multiSelect ? '或输入其他补充说明…' : '或输入自定义回答（替换上方选项）…'),
+                                  : (q.multiSelect
+                                      ? '或输入其他补充说明…'
+                                      : (pickedSet.isEmpty ? '或输入其他回答…' : '输入会替换已选答案…')),
                               fontSize: 13,
                               minLines: 1,
                               maxLines: 3,
@@ -11544,8 +11510,9 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                                   if (nextQ.allowFreeText || nextQ.options.isEmpty) {
                                     _focusFor(nextQ.id).requestFocus();
                                   }
-                                } else if (_canSubmit) {
-                                  _confirm();
+                                } else {
+                                  // Finishing IME input is not consent to send.
+                                  _focusFor(q.id).unfocus();
                                 }
                               },
                             ),
@@ -11579,8 +11546,8 @@ class _UserQuestionTakeoverCardState extends State<_UserQuestionTakeoverCard> {
                     label: _submitting
                         ? '正在提交…'
                         : (_canSubmit
-                            ? '提交选择'
-                            : (multiQ ? '还有 $_unansweredCount 题未完成（点击定位）' : '请先完成以上选择或输入')),
+                            ? (_customCtrls.values.any((c) => c.text.trim().isNotEmpty) ? '提交回答' : '提交选择')
+                            : (multiQ ? '还有 $_unansweredCount 题未回答' : '提交回答')),
                     height: compactCard ? 38 : 44,
                     tier: widget.tier,
                     insideGlass: true,

@@ -10,6 +10,7 @@ import 'package:grassbag/services/native_bridge.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/theme/grassbag_glass.dart';
 import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/drawer/sessions_drawer.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
@@ -56,7 +57,7 @@ class _Local {
       calls.add(call.method);
       return engine.future;
     }
-    if (call.method == 'runtime.cancelBootstrap') {
+    if (call.method == 'runtime.cancelBootstrap' || call.method == 'runtime.ensureHealthy') {
       calls.add(call.method);
       return {'ok': true};
     }
@@ -124,6 +125,14 @@ Future<void> _close(WidgetTester tester) async {
 
 Finder _primary(String label) =>
     find.ancestor(of: find.text(label), matching: find.byType(GrassBagPrimaryGlassButton));
+
+Finder _side(Finder child) => find.descendant(of: find.byType(SessionsSidebar), matching: child);
+Finder _caption(String label) => _side(find.text(label));
+Future<void> _openDrawer(WidgetTester t) async {
+  await _pump(t);
+  await t.tap(find.byTooltip('打开侧边栏'));
+  await _pump(t);
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -363,6 +372,304 @@ void main() {
     expect(find.text('正在部署本机运行环境'), findsOneWidget);
     expect(local.calls, isEmpty);
     await _close(tester);
+  });
+  testWidgets('Local drawer: one setup action, explicit consent and a single cancellable download',
+      (t) async {
+    final c = await _app(t, local);
+    await _openDrawer(t);
+    expect(_side(find.textContaining('局域网')), findsNothing);
+    expect(_caption('主机设置'), findsNothing);
+    expect(_caption('重新连接'), findsNothing);
+    expect(_caption('尚未部署本机环境'), findsOneWidget);
+    // The adjacent chat stays mounted behind the drawer, but is excluded
+    // from both hit testing and the actual accessibility tree.
+    expect(find.semantics.byLabel(_download), findsOne);
+    expect(_primary(_download).hitTestable(), findsOneWidget);
+    final action = _side(_primary(_download));
+    expect(action.hitTestable(), findsOneWidget);
+    expect(t.getSize(action).height, greaterThanOrEqualTo(48));
+    expect(local.calls, isEmpty);
+    await t.tap(action);
+    await _pump(t);
+    expect(find.text('正在使用移动数据网络'), findsOneWidget);
+    expect(local.calls, isEmpty);
+    await t.tap(find.text('暂不下载'));
+    await _pump(t);
+    expect(local.calls, isEmpty);
+    await t.tap(action);
+    await _pump(t);
+    await t.tap(find.text('下载并部署'));
+    await _pump(t);
+    expect(local.calls, ['runtime.bootstrap']);
+    expect(_caption(_download), findsNothing);
+    await t.tap(_caption('暂停'));
+    await _pump(t);
+    expect(local.calls, ['runtime.bootstrap', 'runtime.cancelBootstrap']);
+    local.status = {..._status, 'hasPartialDownload': true};
+    local.bootstrap.complete({'cancelled': true});
+    await _pump(t);
+    expect(_caption('继续下载').hitTestable(), findsOneWidget);
+    expect(c.state.activeHost.isLocal, isTrue);
+    await _close(t);
+  });
+
+  testWidgets('Local drawer: checking, deployment and start precede stale session sync/errors',
+      (t) async {
+    final c = await _app(t, local);
+    await _openDrawer(t);
+    c.state = c.state.copyWith(nativeStatusHydrated: false);
+    await _pump(t);
+    expect(_caption('等待本机环境信息'), findsOneWidget);
+    await t.pumpAndSettle(const Duration(milliseconds: 100), EnginePhase.sendSemanticsUpdate,
+        const Duration(seconds: 3));
+    expect(_side(find.textContaining('未下载环境')), findsNothing);
+    expect(_caption(_download), findsNothing);
+    c.state = c.state.copyWith(
+        nativeStatusHydrated: true,
+        loadingSessions: true,
+        nativeRuntimeStatus: const NativeRuntimeStatus(bootstrapActive: true, engineState: 'error'),
+        connectionPhase: ConnectionPhase.error);
+    await _pump(t);
+    expect(_caption('正在部署本机环境…'), findsOneWidget);
+    expect(_side(find.textContaining('未下载环境')), findsNothing);
+    expect(_caption(_download), findsNothing);
+    c.state = c.state.copyWith(
+        nativeRuntimeStatus: const NativeRuntimeStatus(initialized: true, engineState: 'starting'),
+        connectionPhase: ConnectionPhase.connecting);
+    await _pump(t);
+    expect(_caption('正在启动本机引擎…'), findsOneWidget);
+    expect(_side(find.textContaining('正在同步')), findsNothing);
+    expect(_caption('重试启动'), findsNothing);
+    c.state = c.state.copyWith(
+        loadingSessions: false,
+        nativeRuntimeStatus: const NativeRuntimeStatus(initialized: true),
+        connectionPhase: ConnectionPhase.disconnected);
+    await _pump(t);
+    expect(_caption('启动').hitTestable(), findsOneWidget);
+    expect(_caption('重新连接'), findsNothing);
+    c.state = c.state
+        .copyWith(nativeRuntimeStatus: const NativeRuntimeStatus(hasBundledRuntimePayloads: true));
+    await _pump(t);
+    expect(_caption('一键部署').hitTestable(), findsOneWidget);
+    expect(_caption(_download), findsNothing);
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
+  testWidgets('Local drawer: restart failed engine, reconnect only a running one; never deploy',
+      (t) async {
+    final c = await _app(t, local);
+    final phone = c.state.localHost.copyWith(lastError: 'internal-test-marker');
+    local.status = {
+      'initialized': true,
+      'engineState': 'error',
+      'engineError': 'internal-test-marker'
+    };
+    c.state = c.state.copyWith(
+        hosts: [phone],
+        nativeRuntimeStatus: NativeRuntimeStatus.fromMap(local.status),
+        connectionPhase: ConnectionPhase.error);
+    await _openDrawer(t);
+    expect(_side(find.textContaining('internal-test-marker')), findsNothing);
+    expect(c.state.nativeRuntimeStatus.engineError, 'internal-test-marker');
+    expect(_caption('本机引擎启动失败'), findsOneWidget);
+    expect(_caption(_download), findsNothing);
+    await t.tap(_caption('重试启动'));
+    await _pump(t);
+    expect(local.calls, ['runtime.restartEngine']);
+    expect(_caption('重试启动'), findsNothing);
+    expect(_caption('正在启动本机引擎…'), findsOneWidget);
+    local.engine.complete({'ok': false, 'error': '启动超时'});
+    await _pump(t);
+    expect(_caption('重试启动'), findsOneWidget);
+    local.status = {'initialized': true, 'engineState': 'running', 'engineRunning': true};
+    c.state = c.state.copyWith(
+        nativeRuntimeStatus: NativeRuntimeStatus.fromMap(local.status),
+        connectionPhase: ConnectionPhase.error);
+    await _pump(t);
+    expect(_caption('重试启动'), findsNothing);
+    expect(_caption('本机引擎连接中断'), findsOneWidget);
+    await t.tap(_caption('重试连接'));
+    await _pump(t);
+    expect(local.calls, ['runtime.restartEngine', 'runtime.ensureHealthy']);
+    await _close(t);
+  });
+
+  testWidgets('Local drawer: cached conversations stay available, no remote probe on setup',
+      (t) async {
+    final c = await _app(t, local);
+    c.state = c.state
+        .copyWith(sessions: [const ChatSessionItem(id: 'draft', title: '本周回顾', group: '本机')]);
+    await _openDrawer(t);
+    expect(_caption('本周回顾'), findsOneWidget);
+    expect(_side(find.textContaining('缓存')), findsOneWidget);
+    expect(_side(find.textContaining('重试连接')), findsNothing);
+    final action = _side(_primary(_download));
+    expect(action.hitTestable(), findsOneWidget);
+    await t.tap(action);
+    await _pump(t);
+    c.startTemporaryChat(announce: false);
+    await _pump(t);
+    await t.tap(find.text('下载并部署'));
+    await _pump(t);
+    expect(local.calls, isEmpty);
+    expect(c.activeDraftScope, isNull);
+    c.exitTemporaryChat(silent: true);
+    await _close(t);
+  });
+
+  testWidgets('Drawer: remote settings, auth and online sessions never inherit local setup',
+      (t) async {
+    final c = await _app(t, local);
+    _pair(c);
+    await _openDrawer(t);
+    expect(_caption('还没有历史对话'), findsOneWidget);
+    expect(_caption(_download), findsNothing);
+    final other = c.state.activeHost.copyWith(online: false, bridged: false);
+    c.state =
+        c.state.copyWith(hosts: [c.state.localHost, other], connectionPhase: ConnectionPhase.error);
+    await _pump(t);
+    expect(_caption('无法连接到「桌面」'), findsOneWidget);
+    expect(_caption('重新连接').hitTestable(), findsOneWidget);
+    expect(_caption('主机设置').hitTestable(), findsOneWidget);
+    expect(_caption(_download), findsNothing);
+    c.state = c.state.copyWith(connectionPhase: ConnectionPhase.needsAuth);
+    await _pump(t);
+    expect(_caption('立即授权').hitTestable(), findsOneWidget);
+    expect(_caption('重新连接'), findsNothing);
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
+  testWidgets('Local drawer: ignore delayed repeated setup after host changes', (t) async {
+    final c = await _app(t, local);
+    await _openDrawer(t);
+    final gate = local.slowStatus = Completer<Object?>();
+    final before = local.checks;
+    final button = _caption(_download);
+    await t.tap(button);
+    await t.pump();
+    await t.tap(button);
+    await t.pump();
+    _pair(c);
+    await _pump(t);
+    local.slowStatus = null;
+    gate.complete({..._status, 'isMeteredNetwork': false});
+    await _pump(t);
+    expect(local.checks - before, 1);
+    expect(local.calls, isEmpty);
+    expect(_caption(_download), findsNothing);
+    await _close(t);
+  });
+
+  testWidgets('Local drawer: search and large text remain reachable as status changes', (t) async {
+    final c = await _app(t, local, size: const Size(320, 695), scale: 2, dark: true);
+    await _openDrawer(t);
+    final setup = _side(_primary(_download));
+    expect(setup.hitTestable(at: const Alignment(0, 0.85)), findsOneWidget);
+    final search = _side(find.byType(EditableText));
+    await t.enterText(search, '周末');
+    t.view.padding = const FakeViewPadding(top: 44);
+    t.view.viewInsets = const FakeViewPadding(bottom: 305);
+    await _pump(t);
+    c.state = c.state.copyWith(
+        nativeRuntimeStatus: const NativeRuntimeStatus(initialized: true, engineState: 'error'),
+        connectionPhase: ConnectionPhase.error);
+    await _pump(t);
+    expect(t.widget<EditableText>(search).controller.text, '周末');
+    expect(t.widget<EditableText>(search).focusNode.hasFocus, isTrue);
+    final button = _side(_primary('重试启动'));
+    expect(button, findsOneWidget);
+    await t.ensureVisible(button);
+    await _pump(t);
+    expect(button.hitTestable(), findsOneWidget);
+    expect(t.getRect(button).bottom, lessThanOrEqualTo(695 - 305));
+    expect(t.widget<EditableText>(search).focusNode.hasFocus, isTrue);
+    expect(t.getSize(button).height, greaterThanOrEqualTo(48));
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+  testWidgets('Local drawer: closed drawer discards a slow unmetered approval check', (t) async {
+    await _app(t, local);
+    await _openDrawer(t);
+    final gate = local.slowStatus = Completer<Object?>();
+    await t.tap(_caption(_download));
+    await t.pump();
+    await t.tapAt(const Offset(400, 435));
+    await _pump(t);
+    expect(_caption(_download), findsNothing);
+    local.slowStatus = null;
+    gate.complete({..._status, 'isMeteredNetwork': false});
+    await _pump(t);
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
+  testWidgets('Local drawer: a stale bundled action never starts a network download', (t) async {
+    local.status = {'hasBundledRuntimePayloads': true};
+    await _app(t, local);
+    await _openDrawer(t);
+    local.status = {..._status, 'isMeteredNetwork': false};
+    await t.tap(_caption('一键部署'));
+    await _pump(t);
+    expect(local.calls, isEmpty);
+    expect(_caption(_download), findsOneWidget);
+    await _close(t);
+  });
+
+  testWidgets('Local drawer: docked tablet offers only one installation command', (t) async {
+    final c = await _app(t, local, size: const Size(1152, 855));
+    c.setTabletSidebarOpen(true);
+    await _pump(t);
+    expect(_caption('尚未部署本机环境'), findsOneWidget);
+    expect(_caption(_download), findsNothing);
+    expect(_primary(_download).hitTestable(), findsOneWidget);
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
+  testWidgets('Phone drawer owns the visible action but leaves chat geometry intact', (t) async {
+    await _app(t, local);
+    final banner = find.byKey(const ValueKey('chat-local-runtime-setup'));
+    final size = t.getSize(banner);
+    expect(Visibility.of(t.element(banner)), isTrue);
+    await _openDrawer(t);
+    expect(Visibility.of(t.element(banner)), isFalse);
+    expect(t.getSize(banner), size);
+    expect(_caption(_download).hitTestable(), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await _pump(t);
+    expect(Visibility.of(t.element(banner)), isTrue);
+    expect(t.getSize(banner), size);
+    expect(_primary(_download).hitTestable(), findsOneWidget);
+    expect(local.calls, isEmpty);
+    await _close(t);
+  });
+
+  testWidgets('Cached chat and dock share recovery precedence even with a stale socket error',
+      (t) async {
+    final c = await _app(t, local, size: const Size(1152, 855));
+    c.setTabletSidebarOpen(true);
+    c.state = c.state.copyWith(
+      sessions: [const ChatSessionItem(id: 'saved', title: '周末安排', group: '常用')],
+      activeSessionId: 'saved',
+      connectionPhase: ConnectionPhase.error,
+    );
+    await _pump(t);
+    expect(_primary(_download).hitTestable(), findsOneWidget);
+    expect(find.text('本机 DSH 引擎启动异常'), findsNothing);
+    expect(find.text('本机运行环境尚未下载'), findsOneWidget);
+    c.state = c.state.copyWith(
+      nativeRuntimeStatus:
+          const NativeRuntimeStatus(initialized: true, engineRunning: true, engineState: 'running'),
+      connectionPhase: ConnectionPhase.disconnected,
+    );
+    await _pump(t);
+    expect(_primary('重试连接').hitTestable(), findsOneWidget);
+    expect(_caption('重试连接'), findsNothing);
+    expect(_primary(_download), findsNothing);
+    expect(local.calls, isEmpty);
+    await _close(t);
   });
 }
 

@@ -7139,8 +7139,10 @@ class GrassBagStatusDot extends StatefulWidget {
   State<GrassBagStatusDot> createState() => _GrassBagStatusDotState();
 }
 
+// Idle and thermal suspension dispose the controller. A subsequent connection
+// can create a new one in the same State, even though only one runs at a time.
 class _GrassBagStatusDotState extends State<GrassBagStatusDot>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   AnimationController? _ctrl;
   bool _routeCurrent = true;
   bool _animationsEnabled = true;

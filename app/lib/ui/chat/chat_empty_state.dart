@@ -10,6 +10,7 @@ import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_mascot.dart';
 import '../../theme/grassbag_theme.dart';
+import '../common/android_runtime_action.dart';
 import '../common/grassbag_sheets.dart';
 import '../web/deepseek_signin_page.dart';
 
@@ -91,10 +92,9 @@ class ChatEmptyState extends ConsumerWidget {
           isActiveHostDesktop: s.isActiveHostDesktop,
           tipIndex: s.tipIndex,
           nativeRuntimeStatus: s.nativeRuntimeStatus,
-          nativeStatusHydrated: s.nativeStatusHydrated,
+          localStep: AndroidRuntimeStep.read(s),
           runtimeProgressPct: s.runtimeProgressPct,
           runtimeProgressMsg: s.runtimeProgressMsg,
-          runtimeProgressCanCancel: s.runtimeProgressCanCancel,
           isTemporaryChat: s.isTemporaryChat,
         ),
       ),
@@ -108,21 +108,11 @@ class ChatEmptyState extends ConsumerWidget {
     final isHostTransientConnecting = state.connectionPhase == ConnectionPhase.connecting ||
         state.connectionPhase == ConnectionPhase.reconnecting ||
         state.connectionPhase == ConnectionPhase.bootstrapping;
-    // When an initialized Android local container is simply waking up / connecting in the
-    // background (no error, no active bundle extraction), keep the 4 starter cards steady in
-    // their final layout instead of popping a large runtime banner in and out right after launch!
-    final isLocalTransientBooting = rt.initialized &&
-        rt.engineState != 'error' &&
-        state.connectionPhase != ConnectionPhase.error &&
-        !(state.runtimeProgressPct > 0 && state.runtimeProgressPct < 100) &&
-        (rt.engineState == 'starting' || isHostTransientConnecting);
-    final showLocalContainerBanner = isAndroidNative &&
-        state.hostIsLocal &&
-        state.nativeStatusHydrated &&
-        !isLocalTransientBooting &&
-        (!rt.engineRunning ||
-            (state.runtimeProgressPct > 0 && state.runtimeProgressPct < 100) ||
-            state.connectionPhase == ConnectionPhase.error);
+    // Keep starter cards steady while the phone is simply waking up.
+    final step = state.localStep;
+    final isLocalTransientBooting = step == AndroidRuntimeStep.starting ||
+        step == AndroidRuntimeStep.connecting;
+    final showLocalContainerBanner = step != null && !step.transient;
     final showRemoteStatusBanner = !state.hostIsLocal &&
         !state.isDshConnected &&
         !isHostTransientConnecting;
@@ -564,16 +554,16 @@ class ChatEmptyState extends ConsumerWidget {
                   // Keep the one actionable local status ahead of decoration in
                   // both layouts: never move a button under the user's finger.
                   if (showLocalContainerBanner) ...[
-                    _LocalRuntimeBanner(
-                      rt: rt,
-                      progressPct: state.runtimeProgressPct,
-                      progressMsg: state.runtimeProgressMsg,
-                      canCancel: state.runtimeProgressCanCancel,
-                      isConnecting: isHostTransientConnecting,
-                      hasConnectionError: state.connectionPhase == ConnectionPhase.error,
-                      fallbackError: state.hostLastError,
-                      tier: state.glassTier,
-                      onOpenDiagnostics: onOpenDiagnostics,
+                    AndroidRuntimeDrawerScope.backdrop(
+                      child: _LocalRuntimeBanner(
+                        rt: rt,
+                        progressPct: state.runtimeProgressPct,
+                        progressMsg: state.runtimeProgressMsg,
+                        step: step,
+                        fallbackError: state.hostLastError,
+                        tier: state.glassTier,
+                        onOpenDiagnostics: onOpenDiagnostics,
+                      ),
                     ),
                     const SizedBox(height: 20),
                   ],
@@ -1299,14 +1289,12 @@ class _RemoteEmptyStatusBanner extends StatelessWidget {
   }
 }
 
-class _LocalRuntimeBanner extends ConsumerStatefulWidget {
+class _LocalRuntimeBanner extends StatelessWidget {
   const _LocalRuntimeBanner({
     required this.rt,
     required this.progressPct,
     required this.progressMsg,
-    this.canCancel = false,
-    this.isConnecting = false,
-    this.hasConnectionError = false,
+    required this.step,
     this.fallbackError,
     required this.tier,
     this.onOpenDiagnostics,
@@ -1315,154 +1303,48 @@ class _LocalRuntimeBanner extends ConsumerStatefulWidget {
   final NativeRuntimeStatus rt;
   final int progressPct;
   final String progressMsg;
-  final bool canCancel;
-  final bool isConnecting;
-  final bool hasConnectionError;
+  final AndroidRuntimeStep step;
   final String? fallbackError;
   final GrassBagGlassTier tier;
   final VoidCallback? onOpenDiagnostics;
 
   @override
-  ConsumerState<_LocalRuntimeBanner> createState() => _LocalRuntimeBannerState();
-}
-
-class _LocalRuntimeBannerState extends ConsumerState<_LocalRuntimeBanner> {
-  bool _checking = false;
-
-  Future<void> _requestSetup() async {
-    if (_checking || !mounted) return;
-    // Retain only identity, never a chat snapshot, across the consent dialog.
-    (String, String?, int, bool) origin() {
-      final s = ref.read(appProvider);
-      return (s.activeHostId, s.activeSessionId, s.sessionRenderGen, s.isTemporaryChat);
-    }
-
-    final initial = origin();
-    var refreshNeeded = false;
-    bool stillCurrent(NativeRuntimeStatus fresh) {
-      if (!mounted || origin() != initial) return false;
-      final s = ref.read(appProvider);
-      if (!s.activeHost.isLocal ||
-          !s.nativeStatusHydrated ||
-          s.nativeRuntimeStatus.initialized ||
-          s.nativeRuntimeStatus.bootstrapActive ||
-          (s.runtimeProgressPct > 0 && s.runtimeProgressPct < 100)) {
-        return false;
-      }
-      refreshNeeded = fresh.initialized || fresh.bootstrapActive;
-      return !refreshNeeded;
-    }
-
-    if (!stillCurrent(widget.rt)) return;
-    _checking = true;
-    try {
-      await triggerLocalRuntimeBootstrapWithGuard(context, ref, stillApplicable: stillCurrent);
-      // Another entry point already installed or started setup. Reconcile the
-      // stale card without starting another download or requesting a connection.
-      if (refreshNeeded && mounted && origin() == initial) {
-        await ref
-            .read(appProvider.notifier)
-            .refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
-      }
-    } finally {
-      _checking = false;
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final ctrl = ref.read(appProvider.notifier);
-    final rt = widget.rt;
-    final tier = widget.tier;
-    final onOpenDiagnostics = widget.onOpenDiagnostics;
-    final progressPct = widget.progressPct;
     final hasProgress = progressPct > 0 && progressPct < 100;
-    final deploying = hasProgress || rt.bootstrapActive;
-    final starting =
-        !deploying &&
-        (rt.engineState == 'starting' ||
-            (rt.initialized &&
-                !rt.engineRunning &&
-                widget.isConnecting &&
-                rt.engineState != 'error'));
-    final hasErr =
-        !deploying && !starting && (rt.engineState == 'error' || widget.hasConnectionError);
+    final deploying = step.deployingNow;
+    final hasErr = step.failure || (!deploying && rt.engineState == 'error');
     final onlineSetup = !rt.hasBundledRuntimePayloads;
-    final pause = deploying && widget.canCancel;
-    final progressTitle = pause ? '正在下载' : '正在部署';
+    final progressTitle = step == AndroidRuntimeStep.pausable ? '正在下载' : '正在部署';
     final progressLabel = hasProgress ? ' ($progressPct%)' : '';
 
     final String title;
     final String subtitle;
-    ({String label, VoidCallback run})? command;
     if (deploying) {
       title = '$progressTitle本机运行环境$progressLabel';
-      subtitle = widget.progressMsg.isNotEmpty ? widget.progressMsg : '正在准备本机运行环境…';
-      if (pause) command = (label: '暂停', run: ctrl.cancelLocalRuntimeBootstrap);
-    } else if (starting) {
-      title = '正在启动本机引擎…';
-      subtitle = '启动完成后会自动连接';
+      subtitle = progressMsg.isNotEmpty ? progressMsg : '正在准备本机运行环境…';
     } else if (!rt.initialized) {
       if (onlineSetup) {
         final size = '${rt.hasPartialDownload ? "还需约" : "约"} ${rt.formattedDownloadSize}';
         title = '按需下载本机 Ubuntu + DSH 环境';
         subtitle = '$size · ${rt.isMeteredNetwork ? "移动数据网络" : "支持断点续传"}\nUbuntu 24.04 · Node 24';
-        command = (label: rt.hasPartialDownload ? '继续下载' : '下载部署', run: _requestSetup);
       } else {
         title = '本机 Linux + DSH 容器尚未部署';
         subtitle = '已内置 Ubuntu 24.04、Node 24 和 DSH，无需下载';
-        command = (label: '一键部署', run: _requestSetup);
       }
     } else if (hasErr) {
       final error = rt.engineError?.trim().isNotEmpty == true
           ? rt.engineError!.trim()
-          : widget.fallbackError?.trim();
+          : fallbackError?.trim();
       title = rt.engineRunning ? '本机引擎已启动，连接中断' : '本机 DSH 引擎启动异常';
       subtitle = error?.isNotEmpty == true ? error! : '请重试或查看引擎日志';
-      command = rt.engineRunning
-          ? (
-              label: '重试连接',
-              run: () {
-                ctrl.probeAndRefreshHost('local');
-              },
-            )
-          : (label: '重试启动', run: ctrl.restartLocalEngine);
     } else {
       title = '本机容器已就绪，引擎未启动';
       subtitle = '启动后即可使用本机工作区';
-      command = (label: '启动', run: ctrl.restartLocalEngine);
     }
     final scaler = MediaQuery.textScalerOf(context);
-    final targetHeight = (scaler.scale(13.5) * 1.5 + 8).clamp(48.0, double.infinity).toDouble();
-    // The stock glass button and its label each contribute semantics. Expose
-    // one spoken action with the same callback and an actual 48dp target.
-    final action = command == null
-        ? GrassBagActivityIndicator(radius: 9, color: t.primary)
-        : Semantics(
-            button: true,
-            enabled: true,
-            label: command.label,
-            onTap: command.run,
-            excludeSemantics: true,
-            child: pause
-                ? GrassBagSecondaryGlassButton(
-                    label: command.label,
-                    height: targetHeight,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    tier: tier,
-                    insideGlass: true,
-                    onTap: command.run,
-                  )
-                : GrassBagPrimaryGlassButton(
-                    label: command.label,
-                    height: targetHeight,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    tier: tier,
-                    insideGlass: true,
-                    onTap: command.run,
-                  ),
-          );
+    final targetHeight = AndroidRuntimeAction.height(context);
+    final action = AndroidRuntimeAction(step: step, tier: tier);
     final heading = TextStyle(
       fontSize: 13.5,
       height: 1.3,

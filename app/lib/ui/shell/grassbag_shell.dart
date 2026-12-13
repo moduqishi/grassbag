@@ -28,6 +28,7 @@ import '../chat/chat_empty_state.dart';
 import '../chat/composer_bar.dart';
 import '../chat/turn_process_widget.dart';
 import '../chat/turn_outline_surface.dart';
+import '../common/android_runtime_action.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 import '../detail/session_detail_page.dart';
@@ -2803,10 +2804,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
             nativeDownloadSize: s.nativeRuntimeStatus.formattedDownloadSize,
             nativeStatusHydrated: s.nativeStatusHydrated,
             nativeEngineState: s.nativeRuntimeStatus.engineState,
-            nativeEngineError: s.nativeRuntimeStatus.engineError,
+            localStep: AndroidRuntimeStep.read(s),
             runtimeProgressPct: s.runtimeProgressPct,
             runtimeProgressMsg: s.runtimeProgressMsg,
-            runtimeProgressCanCancel: s.runtimeProgressCanCancel,
             showAppUpdateBanner: !GrassBagAppleNativeUi.isIosOrIpad && s.showAppUpdateBanner,
             appUpdateVersionName: s.appUpdateInfo?.versionName ?? '',
             phoneLiveActive: s.activeHost.isLocal && s.phoneLiveActive,
@@ -2873,16 +2873,11 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         shellSlice.hostIsLocal &&
         shellSlice.connectionPhase == ConnectionPhase.error;
     // Empty chat already renders `_LocalRuntimeBanner` inside `ChatEmptyState` — avoid duplicate banners!
+    final localStep = shellSlice.localStep;
     final showLocalAndroidBanner = !shellSlice.isEmptyChat &&
-        GrassBagNativeBridge.instance.isAndroidNative &&
-        shellSlice.hostIsLocal &&
-        shellSlice.nativeStatusHydrated &&
-        (!shellSlice.nativeInitialized ||
-            shellSlice.nativeEngineState == 'starting' ||
-            shellSlice.nativeEngineState == 'stopped' ||
-            shellSlice.nativeEngineState == 'error' ||
-            shellSlice.connectionPhase == ConnectionPhase.error ||
-            (shellSlice.runtimeProgressPct > 0 && shellSlice.runtimeProgressPct < 100));
+        localStep != null &&
+        localStep != AndroidRuntimeStep.checking &&
+        localStep != AndroidRuntimeStep.connecting;
     final hostHealthy = shellSlice.hostIsLocal
         ? (GrassBagNativeBridge.instance.isAndroidNative
             ? (shellSlice.nativeEngineState == 'running' &&
@@ -3959,7 +3954,8 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
                         // Android Local Container & DSH Boot Banner (physical-phone first-run & error recovery!)
                         if (showLocalAndroidBanner)
-                          Padding(
+                          AndroidRuntimeDrawerScope.backdrop(
+                            child: Padding(
                             padding: const EdgeInsets.only(bottom: 8),
                             child: Center(
                             child: ConstrainedBox(
@@ -3971,32 +3967,22 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 interactiveGlow: false,
                                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                                 child: () {
-                            final isBooting = shellSlice.nativeEngineState == 'starting' ||
-                                (shellSlice.nativeInitialized &&
-                                    shellSlice.nativeEngineState != 'running' &&
-                                    isHostTransientConnecting);
-                            final isExtracting = shellSlice.runtimeProgressPct > 0 &&
-                                shellSlice.runtimeProgressPct < 100;
+                            final isBooting = localStep == AndroidRuntimeStep.starting;
+                            final isExtracting = localStep.deployingNow;
                             final isRemoteThin = !shellSlice.nativeHasBundledPayloads;
-                            final isErr = !isBooting &&
-                                (shellSlice.nativeEngineState == 'error' ||
-                                    shellSlice.connectionPhase == ConnectionPhase.error);
-                            final isStopped = shellSlice.nativeInitialized &&
-                                shellSlice.nativeEngineState == 'stopped' &&
-                                !isErr;
-                            final title = isExtracting
-                                ? (shellSlice.runtimeProgressCanCancel
-                                    ? '正在下载本机环境 (${shellSlice.runtimeProgressPct}%)'
-                                    : '正在部署本机容器 (${shellSlice.runtimeProgressPct}%)')
-                                : isBooting
-                                    ? '正在启动本机 DSH 核心…'
-                                    : isErr
-                                        ? '本机 DSH 引擎启动异常'
-                                        : isStopped
-                                            ? '本机 DSH 引擎已停止'
-                                            : (isRemoteThin
-                                                ? '本机运行环境尚未下载'
-                                                : '本机 Linux 容器尚未初始化');
+                            final isErr = localStep.failure;
+                            final isStopped = localStep == AndroidRuntimeStep.start;
+                            final pct = shellSlice.runtimeProgressPct;
+                            final progress = pct > 0 && pct < 100 ? ' ($pct%)' : '';
+                            final title = switch (localStep) {
+                              AndroidRuntimeStep.pausable => '正在下载本机环境$progress',
+                              AndroidRuntimeStep.deploying => '正在部署本机容器$progress',
+                              AndroidRuntimeStep.starting => '正在启动本机 DSH 核心…',
+                              AndroidRuntimeStep.reconnect => '本机引擎已启动，连接中断',
+                              AndroidRuntimeStep.retry => '本机 DSH 引擎启动异常',
+                              AndroidRuntimeStep.start => '本机 DSH 引擎已停止',
+                              _ => isRemoteThin ? '本机运行环境尚未下载' : '本机 Linux 容器尚未初始化',
+                            };
                             final sub = isExtracting
                                 ? (shellSlice.runtimeProgressMsg.isNotEmpty
                                     ? shellSlice.runtimeProgressMsg
@@ -4006,11 +3992,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                 : isBooting
                                     ? '高速模式加速冷启，通常仅需数秒'
                                     : isErr
-                                        ? ((shellSlice.nativeEngineError?.isNotEmpty == true)
-                                            ? shellSlice.nativeEngineError!
-                                            : ((shellSlice.hostLastError?.isNotEmpty == true)
-                                                ? shellSlice.hostLastError!
-                                                : '请重试连接或查看容器运行诊断日志'))
+                                        ? '请重试或查看本机运行诊断日志'
                                         : isStopped
                                             ? '点击启动引擎即可继续在本机容器内对话'
                                             : (isRemoteThin
@@ -4095,46 +4077,13 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                                   ),
                                 ),
                                 const SizedBox(width: 8),
-                                if (isExtracting && shellSlice.runtimeProgressCanCancel)
-                                  GrassBagSecondaryGlassButton(
-                                    label: '暂停',
-                                    height: 32,
-                                    padding: const EdgeInsets.symmetric(horizontal: 11),
-                                    tier: shellSlice.glassTier,
-                                    insideGlass: true,
-                                    onTap: () => ctrl.cancelLocalRuntimeBootstrap(),
-                                  )
-                                else if (isExtracting || isBooting)
-                                  Padding(
-                                    padding: const EdgeInsets.symmetric(horizontal: 6),
-                                    child: GrassBagActivityIndicator(radius: 9, color: t.primary),
-                                  )
-                                else
-                                  GrassBagPrimaryGlassButton(
-                                    label: !shellSlice.nativeInitialized
-                                        ? (isRemoteThin
-                                            ? (shellSlice.nativeHasPartialDownload ? '继续下载' : '下载部署')
-                                            : '一键部署')
-                                        : (isErr
-                                            ? (shellSlice.nativeEngineState == 'running'
-                                                ? '重试连接'
-                                                : '重试启动')
-                                            : '启动引擎'),
-                                    height: 34,
-                                    padding: const EdgeInsets.symmetric(horizontal: 13),
-                                    tier: shellSlice.glassTier,
-                                    insideGlass: true,
-                                    onTap: () => !shellSlice.nativeInitialized
-                                        ? triggerLocalRuntimeBootstrapWithGuard(context, ref)
-                                        : ((isErr && shellSlice.nativeEngineState == 'running')
-                                            ? ctrl.probeAndRefreshHost('local')
-                                            : ctrl.restartLocalEngine()),
-                                  ),
+                                AndroidRuntimeAction(step: localStep, tier: shellSlice.glassTier),
                               ],
                             );
                           }(),
                         ),
                       ),
+                    ),
                     ),
                     ),
 
@@ -4720,7 +4669,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
                             canRequestFocus: v <= 0.06,
                             child: IgnorePointer(
                               ignoring: v > 0.06,
-                              child: stageChild,
+                              child: AndroidRuntimeDrawerScope(open: v > 0.06, child: stageChild!),
                             ),
                           ),
                         ),

@@ -13,6 +13,7 @@ import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_mascot.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
+import '../common/android_runtime_action.dart';
 import '../common/grassbag_sheets.dart';
 import '../common/pending_inbox_sheet.dart';
 
@@ -773,6 +774,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
           localHost: s.localHost,
           hasUnignoredAppUpdate: s.hasUnignoredAppUpdate,
           isActiveHostDesktop: s.isActiveHostDesktop,
+          localStep: AndroidRuntimeStep.read(s),
           hostStatusLabel: s.hostStatusLabel(s.activeHost),
           hostIsHealthy: s.hostIsHealthy(s.activeHost),
           hostIsConnecting: s.hostIsConnecting(s.activeHost),
@@ -841,6 +843,8 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
     }
 
     final host = state.activeHost;
+    final localStep = state.localStep;
+    final dockHasAction = widget.isTabletDocked;
     final wsFilterTrim = state.sidebarWorkspaceFilter?.trim() ?? '';
     final normWsFilterChip = wsFilterTrim.isNotEmpty ? _normalizeDirPath(wsFilterTrim) : '';
     WorkspaceItem? chipWsItem;
@@ -1727,7 +1731,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
 
         // Compact offline / auth banner when cached sessions are still displayed
         GrassBagSmoothDisclosure(
-          expanded: flatItems.isNotEmpty &&
+          expanded: localStep == null && flatItems.isNotEmpty &&
               (state.connectionPhase == ConnectionPhase.needsAuth ||
                   host.needsAuth ||
                   state.connectionPhase == ConnectionPhase.error ||
@@ -1815,6 +1819,15 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
               CupertinoSliverRefreshControl(
                 onRefresh: () => ctrl.refreshSessionsList(silent: true),
               ),
+              if (flatItems.isNotEmpty && localStep != null)
+                SliverToBoxAdapter(
+                  child: _LocalDrawerStatus(
+                    step: localStep,
+                    tier: state.glassTier,
+                    docked: dockHasAction,
+                    cached: true,
+                  ),
+                ),
               if (flatItems.isEmpty)
                 SliverFillRemaining(
                   hasScrollBody: false,
@@ -1851,6 +1864,13 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                             padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
                             child: Builder(
                               builder: (_) {
+                                if (localStep != null && state.sessions.isEmpty) {
+                                  return _LocalDrawerStatus(
+                                    step: localStep,
+                                    tier: state.glassTier,
+                                    docked: dockHasAction,
+                                  );
+                                }
                                 Widget buildEmptyPill({
                                   required String label,
                                   required VoidCallback onTap,
@@ -2310,9 +2330,23 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
               final showMode =
                   !host.isLocal && state.hostIsHealthy && !state.hostIsConnecting && !host.needsAuth;
               final latency = host.latency.trim();
+              final connecting = localStep == null
+                  ? state.hostIsConnecting
+                  : (localStep.transient && localStep != AndroidRuntimeStep.checking) ||
+                      localStep.deployingNow;
+              final failed = localStep?.failure ?? state.hostHasError;
               final detail = showMode
                   ? [host.bridged ? '增强模式' : '原生直连', if (latency.isNotEmpty) latency].join(' · ')
-                  : state.hostStatusLabel;
+                  : switch (localStep) {
+                      AndroidRuntimeStep.checking => '状态待确认',
+                      AndroidRuntimeStep.deploying => '部署中',
+                      AndroidRuntimeStep.pausable => '下载中',
+                      AndroidRuntimeStep.starting => '启动中',
+                      AndroidRuntimeStep.connecting => '连接中',
+                      AndroidRuntimeStep.reconnect => '连接中断',
+                      AndroidRuntimeStep.retry => '启动失败',
+                      _ => state.hostStatusLabel,
+                    };
               final hostButton = Semantics(
                 button: true,
                 hint: '切换或管理主机',
@@ -2357,12 +2391,12 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                               bottom: 0,
                               child: GrassBagStatusDot(
                                 size: 10,
-                                pulsing: state.hostIsConnecting,
-                                color: state.hostIsHealthy
+                                pulsing: connecting,
+                                color: state.hostIsHealthy && localStep == null
                                     ? t.ok
-                                    : (host.needsAuth || state.hostIsConnecting
+                                    : ((localStep == null && host.needsAuth) || connecting
                                         ? t.primary
-                                        : (state.hostHasError ? t.err : t.text3)),
+                                        : (failed ? t.err : t.text3)),
                                 border: Border.all(
                                   color: widget.isTabletDocked
                                       ? t.sidebarDocked
@@ -2396,7 +2430,7 @@ class _SessionsSidebarState extends ConsumerState<SessionsSidebar> {
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontSize: 12,
-                                  color: state.hostHasError ? t.err : t.text2,
+                                  color: failed ? t.err : t.text2,
                                 ),
                               ),
                             ],
@@ -3661,6 +3695,98 @@ class _FocusedSearchInsetPadding extends StatelessWidget {
     return Padding(
       padding: EdgeInsets.only(bottom: kb > 0 ? kb : 0),
       child: child,
+    );
+  }
+}
+
+/// Drawer copy deliberately omits raw runtime and host errors. Keep those in
+/// diagnostics; a phone without the runtime is not a failed LAN connection.
+class _LocalDrawerStatus extends ConsumerWidget {
+  const _LocalDrawerStatus({
+    required this.step,
+    required this.tier,
+    required this.docked,
+    this.cached = false,
+  });
+
+  final AndroidRuntimeStep step;
+  final GrassBagGlassTier tier;
+  final bool docked;
+  final bool cached;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final t = GrassBagTokens.of(context);
+    final (size, pct) = ref.watch(
+      appProvider.select(
+        (s) =>
+            (s.nativeRuntimeStatus.formattedDownloadSize, s.runtimeProgressPct),
+      ),
+    );
+    final progress = pct > 0 && pct < 100 ? ' $pct%' : '…';
+    final (title, detail) = switch (step) {
+      AndroidRuntimeStep.checking => ('等待本机环境信息', ''),
+      AndroidRuntimeStep.pausable => ('正在下载本机环境$progress', '暂停后可以继续下载'),
+      AndroidRuntimeStep.deploying => ('正在部署本机环境$progress', ''),
+      AndroidRuntimeStep.download => ('尚未部署本机环境', '下载约 $size 后，即可在手机上运行 DSH'),
+      AndroidRuntimeStep.resume => ('本机环境下载已暂停', '还需约 $size，已下载的部分会保留'),
+      AndroidRuntimeStep.unpack => ('尚未部署本机环境', '安装包已内置运行环境，无需下载'),
+      AndroidRuntimeStep.starting => ('正在启动本机引擎…', '启动后会自动同步对话'),
+      AndroidRuntimeStep.start => ('本机引擎未启动', '本机环境已就绪，无需下载'),
+      AndroidRuntimeStep.retry => ('本机引擎启动失败', '重试不会重新下载运行环境'),
+      AndroidRuntimeStep.connecting => ('正在连接本机引擎…', ''),
+      AndroidRuntimeStep.reconnect => ('本机引擎连接中断', '引擎仍在运行，重新连接即可同步对话'),
+    };
+    final busy = step.action == null;
+    // The adjacent chat already offers setup/restart on a docked tablet.
+    final showAction = !busy && !docked;
+    final compact = MediaQuery.textScalerOf(context).scale(15) > 19 ||
+        MediaQuery.sizeOf(context).height < 545;
+    final action = AndroidRuntimeAction(step: step, tier: tier);
+    final hint = TextStyle(fontSize: 12, height: 1.45, color: t.text2);
+    if (cached) {
+      final message = Text('$title\n显示缓存对话', style: hint);
+      return TextFieldTapRegion(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 2, 18, 10),
+          child: compact
+              ? Wrap(runSpacing: 4, children: [message, if (showAction) action])
+              : Row(children: [
+                  Expanded(child: message),
+                  if (showAction) ...[const SizedBox(width: 10), action],
+                ]),
+        ),
+      );
+    }
+    return TextFieldTapRegion(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!compact || busy) ...[
+            // Before the first native status there's no confirmed operation
+            // to animate. Do not keep a ticker alive on an idle tablet.
+            if (busy && step != AndroidRuntimeStep.checking)
+              GrassBagActivityIndicator(radius: 10, color: t.primary)
+            else
+              Icon(CupertinoIcons.cube_box, size: 27, color: t.text2),
+            const SizedBox(height: 12),
+          ],
+          Text(
+            title,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              color: t.text,
+            ),
+          ),
+          if (detail.isNotEmpty && !compact) ...[
+            const SizedBox(height: 5),
+            Text(detail, textAlign: TextAlign.center, style: hint),
+          ],
+          if (showAction) ...[const SizedBox(height: 16), action],
+        ],
+      ),
     );
   }
 }

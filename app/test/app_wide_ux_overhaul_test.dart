@@ -248,7 +248,7 @@ void main() {
       expect(hostCtx.mounted, isTrue);
       expect(find.text('当前主机尚未连接'), findsOneWidget);
       expect(find.textContaining('app/lib/main.dart'), findsOneWidget);
-      expect(find.text('本对话始终允许'), findsOneWidget);
+      expect(find.text('本会话允许'), findsOneWidget);
 
       // Tapping '移除' on unsent draft opens confirmation dialog instead of instant deletion.
       final removeBtn = find.text('移除');

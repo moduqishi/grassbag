@@ -24,6 +24,7 @@ import '../ui_adapter/mini_app_registry.dart';
 import '../ui_adapter/mini_app_skill_registry.dart';
 import '../ui_adapter/mini_app_test_runner.dart';
 import '../ui_adapter/ui_protocol.dart';
+import 'approval_policy.dart';
 import 'chat_outbox.dart';
 import 'default_fixtures.dart';
 import 'domain_models.dart';
@@ -20413,44 +20414,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   Future<bool> resolveApproval(String action) async {
     final interactionId = state.pendingApprovalInteractionId;
     if (interactionId == null) return false;
-    final client = _liveClient;
-    final backup = _pendingInteractionsById[interactionId];
-    final mutSeq = ++_interactionMutationSeq;
-    _pendingInteractionsById.remove(interactionId);
-    _recomputeVisibleInteractions();
-    if (client != null) {
-      try {
-        await client.respondInteraction(interactionId, decision: action);
-        if (!_isStillLive(client)) return false;
-      } catch (e) {
-        if (!_isStillLive(client)) return false;
-        if (_isInteractionAlreadySettledError(e)) {
-          unawaited(
-            GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$interactionId'),
-          );
-          showToast('该审批请求已在其他端处理或已过期', tone: ToastTone.info);
-          return true;
-        }
-        if (backup != null &&
-            _interactionMutationSeq == mutSeq &&
-            !_pendingInteractionsById.containsKey(interactionId)) {
-          _interactionMutationSeq++;
-          _pendingInteractionsById[interactionId] = backup;
-          _recomputeVisibleInteractions();
-        }
-        showError('提交审批决定失败', error: e);
-        return false;
-      }
-    }
-    unawaited(
-      GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$interactionId'),
-    );
-    if (!mounted) return true;
-    showToast(
-      action == 'deny' ? '已拒绝该操作' : (action == 'always' ? '本对话已自动允许同类操作' : '已允许并执行该操作'),
-      tone: action == 'deny' ? ToastTone.warn : ToastTone.ok,
-    );
-    return true;
+    return resolveInteractionById(interactionId, action, requireReceipt: true);
   }
 
   Future<bool> skipUserQuestion() async {
@@ -20668,22 +20632,30 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     if (cleanPrefix.isEmpty) return resolveApproval('allow');
     final interactionId = state.pendingApprovalInteractionId;
     final item = interactionId != null ? _pendingInteractionsById[interactionId] : null;
-    final targetSid = item?.sessionId ?? item?.payload['sessionId']?.toString() ?? state.activeSessionId;
-    if (targetSid != null && targetSid.isNotEmpty) {
-      final scopeKey = '${state.activeHostId}::$targetSid';
-      final set = _allowedCommandPrefixesByScope.putIfAbsent(scopeKey, () => <String>{});
-      set.add(cleanPrefix);
-      if (targetSid == state.activeSessionId) {
-        state = state.copyWith(
-          sessionAllowedCommandPrefixes: Set<String>.unmodifiable(set),
-        );
-      }
+    if (item == null || sessionApprovalTool(item) == null || state.isTemporaryChat ||
+        extractApprovableCommandPrefix(state.pendingApprovalCommand,
+                state.pendingApprovalToolName) != cleanPrefix) {
+      return false;
     }
+    final targetSid = item.sessionId!;
+    final original = state;
+    final client = _liveClient;
+    // Never remember a prefix on rejection, timeout, or an already-settled request.
     final ok = await resolveApproval('allow');
-    if (ok && mounted) {
-      showToast('已允许并在本会话自动放行「$cleanPrefix」前缀命令', tone: ToastTone.ok);
+    if (!ok || !mounted || _liveClient != client || !state.isDshConnected ||
+        original.sessionRenderGen != state.sessionRenderGen || state.isTemporaryChat ||
+        original.activeHostId != state.activeHostId ||
+        original.activeSessionId != state.activeSessionId) {
+      return ok;
     }
-    return ok;
+    final scopeKey = '${state.activeHostId}::$targetSid';
+    final set = _allowedCommandPrefixesByScope.putIfAbsent(scopeKey, () => <String>{});
+    set.add(cleanPrefix);
+    if (targetSid == state.activeSessionId) {
+      state = state.copyWith(sessionAllowedCommandPrefixes: Set<String>.unmodifiable(set));
+    }
+    showToast('已允许并在本会话自动放行「$cleanPrefix」前缀命令', tone: ToastTone.ok);
+    return true;
   }
 
   /// Revokes a previously allowed session command prefix (`[prefix]`) so future matching commands require approval again.
@@ -20912,9 +20884,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
       }
     }
     final allPendingList = List<PendingInteraction>.unmodifiable(_pendingInteractionsById.values);
-    final pendingListChanged = allPendingList.length != state.pendingInteractions.length ||
-        [for (final i in allPendingList) i.id].join(',') !=
-            [for (final i in state.pendingInteractions) i.id].join(',');
+    // Do not keep a stale request when a host replaces the payload under the
+    // same ID. UI confirmations are bound to the original immutable instance.
+    final pendingListChanged = !listEquals(allPendingList, state.pendingInteractions);
 
     if (!sessionsPendingChanged &&
         !pendingListChanged &&
@@ -20956,11 +20928,14 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   }
 
   /// Resolves a specific pending approval interaction directly (e.g. from the Pending Inbox sheet).
-  Future<bool> resolveInteractionById(String interactionId, String action) async {
+  Future<bool> resolveInteractionById(String interactionId, String action, {bool requireReceipt = false}) async {
     final backup = _pendingInteractionsById[interactionId];
     if (backup == null) return false;
+    if (action == 'always' && (state.isTemporaryChat || sessionApprovalTool(backup) == null)) {
+      return false;
+    }
     final client = _liveClient;
-    if (client == null) {
+    if (client == null || !state.isDshConnected) {
       showToast('当前未连接主机，请等待重连后再处理审批', tone: ToastTone.warn);
       return false;
     }
@@ -20977,7 +20952,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
           GrassBagNativeBridge.instance.cancelAlertNotification('interaction:$interactionId'),
         );
         showToast('该审批请求已在其他端处理或已过期', tone: ToastTone.info);
-        return true;
+        return !requireReceipt;
       }
       if (_interactionMutationSeq == mutSeq &&
           !_pendingInteractionsById.containsKey(interactionId)) {
@@ -20993,7 +20968,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     );
     if (!mounted) return true;
     showToast(
-      action == 'deny' ? '已拒绝该操作' : (action == 'always' ? '本对话已自动允许同类操作' : '已允许并执行该操作'),
+      action == 'deny' ? '已拒绝该操作' : (action == 'always' ? '已提交本会话授权' : '已提交本次授权'),
       tone: action == 'deny' ? ToastTone.warn : ToastTone.ok,
     );
     return true;

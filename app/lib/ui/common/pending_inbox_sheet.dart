@@ -8,6 +8,8 @@ import 'package:gbridge_client/gbridge_client.dart';
 import '../../state/app_state.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
+import '../../state/approval_policy.dart';
+import 'approval_actions.dart';
 import 'grassbag_sheets.dart';
 
 /// Opens the consolidated Pending Inbox modal sheet gathering all actionable items:
@@ -190,8 +192,7 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
         (s) => (
           glassTier: s.glassTier,
           isDshConnected: s.isDshConnected,
-          pendingInteractionsCount: s.pendingInteractions.length,
-          firstInteractionId: s.pendingInteractions.isEmpty ? '' : s.pendingInteractions.first.id,
+          pendingInteractions: s.pendingInteractions,
           failedJobsCount: s.failedJobs.length,
           // The item count alone cannot detect a changed host, a replaced
           // conversation list of the same length, or a stale pending row.
@@ -357,7 +358,6 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                 final busy = _busyInteractionIds.contains(item.id);
                 final expanded = _expandedInteractionIds.contains(item.id);
                 final summary = _interactionSummary(item);
-                final canAlwaysAllow = item.kind != 'cordis_run';
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 8),
                   child: GrassBagFresnelGlassSurface(
@@ -452,72 +452,20 @@ class _PendingInboxSheetBodyState extends ConsumerState<_PendingInboxSheetBody> 
                           ),
                         ),
                         const SizedBox(height: 10),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: GrassBagPrimaryGlassButton(
-                                label: busy ? '提交中…' : '允许',
-                                icon: CupertinoIcons.checkmark_alt,
-                                height: 38,
-                                tier: tier,
-                                insideGlass: true,
-                                enabled: connected && !busy,
-                                onTap: (!connected || busy)
-                                    ? null
-                                    : () => unawaited(_resolveApproval(item.id, 'allow')),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: GrassBagSecondaryGlassButton(
-                                label: '拒绝',
-                                icon: CupertinoIcons.xmark,
-                                height: 38,
-                                tier: tier,
-                                insideGlass: true,
-                                destructive: true,
-                                enabled: connected && !busy,
-                                onTap: (!connected || busy)
-                                    ? null
-                                    : () => unawaited(_resolveApproval(item.id, 'deny')),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 7),
-                        Row(
-                          children: [
-                            if (canAlwaysAllow) ...[
-                              Expanded(
-                                child: GrassBagSecondaryGlassButton(
-                                  label: '本对话始终允许',
-                                  icon: CupertinoIcons.checkmark_shield,
-                                  height: 34,
-                                  tier: tier,
-                                  insideGlass: true,
-                                  accentForeground: true,
-                                  enabled: connected && !busy,
-                                  onTap: (!connected || busy)
-                                      ? null
-                                      : () => unawaited(_resolveApproval(item.id, 'always')),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                            Expanded(
-                              child: GrassBagSecondaryGlassButton(
-                                label: '前往对话查看',
-                                height: 34,
-                                tier: tier,
-                                insideGlass: true,
-                                onTap: () {
-                                  Navigator.of(context).pop();
-                                  ctrl.openInboxInteraction(item);
-                                  widget.onNavigateToChat?.call();
-                                },
-                              ),
-                            ),
-                          ],
+                        ApprovalActions(
+                          key: ObjectKey(item),
+                          request: item,
+                          target: summary,
+                          tier: tier,
+                          busy: busy,
+                          highRisk: approvalRequiresOneOff(summary),
+                          onDecision: (decision) => _resolveApproval(item.id, decision),
+                          onViewChat: () {
+                            if (!ref.read(appProvider).pendingInteractions.contains(item)) return;
+                            Navigator.of(context).pop();
+                            ctrl.openInboxInteraction(item);
+                            widget.onNavigateToChat?.call();
+                          },
                         ),
                       ],
                     ),

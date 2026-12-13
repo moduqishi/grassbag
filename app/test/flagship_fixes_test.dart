@@ -3102,6 +3102,10 @@ void main() {
           autoFoldSteps: true,
           expandedStepIds: const {'r-v58-keep'},
           pendingApprovalInteractionId: 'appr-v58',
+          pendingInteractions: const [
+            PendingInteraction(id: 'appr-v58', kind: 'approval', sessionId: 's-v58',
+                payload: {'tool': 'bash', 'command': 'git status'}),
+          ],
           pendingApprovalCommand: 'git status',
           pendingApprovalToolName: 'bash',
           activePendingInteractionCount: 2,

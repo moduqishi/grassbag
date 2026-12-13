@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/material.dart';
 import 'package:grassbag/ui_adapter/ui_adapter.dart';
 import 'package:grassbag/main.dart' show GrassBagApp;
@@ -32,6 +33,7 @@ class _MockEphemeralHost {
   final List<Map<String, dynamic>> settingsWrites = [];
   final List<String> sentMessageSessionIds = [];
   final List<String> attemptIds = [];
+  final decisions = <(String,String)>[];
   final Set<String> expiredSessionIds = {};
   bool acknowledgeIsolation = true;
   bool advertiseEphemeral = true;
@@ -130,6 +132,13 @@ class _MockEphemeralHost {
           },
           'endpointsCount': 42,
         });
+        return;
+      }
+
+      if (path.startsWith('/gbridge/v1/interactions/') && path.endsWith('/respond') && req.method == 'POST') {
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Map<String,dynamic>;
+        decisions.add((req.uri.pathSegments[3], body['decision'] as String));
+        await resJson({'v': 1, 'ok': true});
         return;
       }
 
@@ -529,6 +538,154 @@ void main() {
     await waitUntil(() => !ctrl.state.loadingSession && ctrl.state.turns.isNotEmpty);
     expect(ctrl.state.turns.single.userMessage?.text, host.ordinaryHistory);
     return ctrl;
+  }
+
+  for (final temporary in [false, true]) {
+    testWidgets('approval scope: real composer and inbox bind decisions to the original request (temporary: $temporary)', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 695);
+      tester.view.padding = const FakeViewPadding(top: 44, bottom: 26);
+      tester.view.viewPadding = const FakeViewPadding(top: 44, bottom: 26);
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final host = _MockEphemeralHost()..ordinaryHistory = '检查专注计时器的布局';
+      final container = ProviderContainer();
+      final ctrl = (await tester.runAsync(() async {
+        final c = temporary ? await connectTemporary(host, provided: container)
+            : await connectOrdinary(host, provided: container);
+        if (temporary) expect(await c.sendPrompt('检查布局'), isTrue);
+        return c;
+      }))!;
+      final baseline = host.attemptIds.length;
+      final sid = ctrl.state.activeSessionId!;
+      ctrl.state = ctrl.state.copyWith(isStreaming: true);
+      ctrl.setDark(true);
+      await tester.pumpWidget(UncontrolledProviderScope(
+        container: container, child: const GrassBagApp(skipLaunchGate: true)));
+      Future<void> tick([int count=6]) async {
+        for (var i = 0; i < count; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 12)));
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        await tester.pump(const Duration(milliseconds: 360));
+        expect(tester.takeException(), isNull);
+      }
+      await tick();
+      var seq = 10;
+      Future<void> request(String id, {String tool='write_file', String path='src/focus/timer.ts'}) async {
+        host.activeWs!.add(jsonEncode({
+          'op': 'event', 'seq': ++seq, 'channel': 'host', 'type': 'interaction.requested',
+          'data': {'sessionId':sid, 'id':id, 'kind':'approval', 'payload':{
+            'tool':tool, 'file_path':path, 'reason':'将每次计时调整到 25 分钟',
+          }},
+        }));
+        await tick();
+        expect(ctrl.state.pendingApprovalInteractionId, id);
+        // Allow the takeover's wall-clock anti-mistap guard to expire.
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 280)));
+      }
+      Future<void> tap(Finder f) async {
+        await tester.ensureVisible(f);
+        await tester.pump(const Duration(milliseconds: 260));
+        await tester.tap(f);
+        await tick();
+      }
+      void full(String label) {
+        final f = find.text(label).last;
+        expect(f, findsOneWidget);
+        final paragraph = tester.renderObject<RenderParagraph>(f);
+        expect(paragraph.didExceedMaxLines, isFalse, reason: label);
+      }
+      await request('first');
+      expect(find.bySemanticsLabel('仅本次允许'), findsOneWidget);
+      if (!temporary) {
+        expect(find.bySemanticsLabel('本会话允许，查看范围并确认'), findsOneWidget);
+      }
+      tester.view.viewInsets = const FakeViewPadding(bottom: 305);
+      await tick();
+      full('仅本次允许');
+      if (!temporary) full('本会话允许');
+      tester.view.resetViewInsets();
+      await tick();
+      full('仅本次允许');
+      full('拒绝');
+      if (temporary) {
+        expect(find.text('本会话允许'), findsNothing);
+        expect(await ctrl.resolveApproval('always'), isFalse);
+        expect(host.decisions, isEmpty);
+      } else {
+        full('本会话允许');
+        await tap(find.text('本会话允许').last);
+        expect(host.decisions, isEmpty);
+        expect(find.textContaining('MacStudio', findRichText: true), findsWidgets);
+        expect(find.textContaining('工具「write_file」'), findsOneWidget);
+        await tap(find.text('取消').last);
+        expect(host.decisions, isEmpty);
+      }
+      await tap(find.text('仅本次允许').last);
+      expect(host.decisions, [('first','allow')]);
+      await request('second');
+      // A pending question from another session supplies a real inbox entry.
+      host.activeWs!.add(jsonEncode({
+        'op': 'event', 'seq': ++seq, 'channel': 'host', 'type': 'interaction.requested',
+        'data': {'sessionId': 'other-session', 'id': 'question', 'kind': 'user_questions',
+          'payload': {'questions': [{'question': '趋势图显示几天？'}]}},
+      }));
+      await tick();
+      await tap(find.byKey(const ValueKey('top-pending-inbox-pill')));
+      expect(find.text('待审批操作'), findsOneWidget);
+      full('仅本次允许');
+      full('拒绝');
+      if (temporary) {
+        expect(find.text('本会话允许'), findsNothing);
+      } else {
+        full('本会话允许');
+        await tap(find.text('本会话允许').last);
+        expect(host.decisions, hasLength(1));
+        // Same ID, different request. The previous dialog is not a grant.
+        await request('second',path:'src/focus/other.ts');
+        await tap(find.text('本会话允许').last);
+        expect(host.decisions, hasLength(1));
+        expect(find.textContaining('src/focus/other.ts'), findsWidgets);
+        tester.platformDispatcher.textScaleFactorTestValue = 2;
+        await tick();
+        full('本会话允许');
+        full('仅本次允许');
+        full('拒绝');
+        await tap(find.text('本会话允许').last);
+        full('本会话允许');
+        await tap(find.text('取消').last);
+        expect(host.decisions, hasLength(1));
+        tester.platformDispatcher.clearTextScaleFactorTestValue();
+        await tick();
+      }
+      await tap(find.text('拒绝').last);
+      expect(host.decisions, [('first','allow'), ('second','deny')]);
+      await tester.binding.handlePopRoute();
+      await tick();
+      if (!temporary) {
+        await request('third');
+        await tap(find.text('本会话允许').last);
+        expect(host.decisions, hasLength(2));
+        await tap(find.text('本会话允许').last);
+        expect(host.decisions, [('first','allow'),('second','deny'),('third','always')]);
+        await request('fourth',tool:'phone_example');
+        expect(find.text('本会话允许'), findsNothing);
+        expect(await ctrl.resolveApproval('always'), isFalse);
+        ctrl.state = ctrl.state.copyWith(connectionPhase: ConnectionPhase.reconnecting);
+        expect(await ctrl.resolveApproval('allow'), isFalse);
+        expect(ctrl.state.pendingApprovalInteractionId, 'fourth');
+        expect(host.decisions, hasLength(3));
+      } else {
+        ctrl.exitTemporaryChat(silent:true);
+        await tick();
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getKeys().map(prefs.get).join(), isNot(contains('src/focus/timer.ts')));
+      }
+      expect(host.attemptIds, hasLength(baseline));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 15));
+    });
   }
 
   const firstQueued = QueuedMessageItem(id:'first',text:'只保留在原来的输入框',mode:'queue',serverAcked:true);

@@ -12,6 +12,8 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/native_bridge.dart';
 import '../../state/app_state.dart';
+import '../../state/approval_policy.dart';
+import '../common/approval_actions.dart';
 import '../../theme/grassbag_glass.dart';
 import '../../theme/grassbag_theme.dart';
 import '../../ui_adapter/ui_adapter.dart';
@@ -5434,6 +5436,9 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             speechConfigured: s.speechConfigured,
             pendingApprovalCommand: s.pendingApprovalCommand,
             pendingApprovalInteractionId: s.pendingApprovalInteractionId,
+            approval: s.pendingApprovalInteractionId == null
+                ? null
+                : s.pendingInteractions.where((i) => i.id == s.pendingApprovalInteractionId).firstOrNull,
             pendingApprovalToolName: s.pendingApprovalToolName,
             pendingApprovalSubagentLabel: s.pendingApprovalSubagentLabel,
             activePendingInteractionCount: s.activePendingInteractionCount,
@@ -5489,7 +5494,6 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             isDshConnected: s.isDshConnected,
             hydratingDomains: s.hydratingDomains,
             hostIsLocal: host.isLocal,
-            hostDirectMode: host.directMode,
             hostNeedsAuth: host.needsAuth,
             routableProvidersCount: s.routableProviders.length,
             offlineUnsentNotice: s.offlineUnsentNotice,
@@ -5849,7 +5853,10 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
             // On compact phones with IME open (< 300dp dock height), fold "收起查看对话" inside
             // the takeover header so the card gains +44dp for options & input instead of crushing!
             final compactTakeover = showExpandedTakeover && maxDockH < 300.0;
-            final collapseBarH = (showExpandedTakeover && !compactTakeover) ? 44.0 : 0.0;
+            final compactActions = MediaQuery.textScalerOf(context).scale(12) * 12 + 162 >
+                MediaQuery.sizeOf(context).width;
+            final collapseBarH = !showExpandedTakeover || compactTakeover
+                ? 0.0 : (compactActions ? 56.0 : 44.0);
             final takeoverMaxH = math.min(
               560.0,
               math.max(140.0, maxDockH - (hasStatusPills ? 48.0 : 0.0) - collapseBarH),
@@ -7134,7 +7141,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   GrassBagGlassPillButton(
                                     key: const ValueKey('takeover-stop-recall-btn'),
                                     tier: state.glassTier,
-                                    height: 34,
+                                    height: compactActions ? 48 : 34,
                                     padding: const EdgeInsets.symmetric(horizontal: 11),
                                     onTap: () {
                                       _flushDraftSync();
@@ -7149,7 +7156,12 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                         ctrl.cancelStreaming();
                                       }
                                     },
-                                    child: Row(
+                                    child: compactActions
+                                        ? Tooltip(
+                                            message: '撤回本轮',
+                                            child: Icon(CupertinoIcons.arrow_uturn_left, color: t.primary, size: 22),
+                                          )
+                                        : Row(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Icon(
@@ -7173,13 +7185,18 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   GrassBagGlassPillButton(
                                     key: const ValueKey('takeover-stop-btn'),
                                     tier: state.glassTier,
-                                    height: 34,
+                                    height: compactActions ? 48 : 34,
                                     padding: const EdgeInsets.symmetric(horizontal: 11),
                                     onTap: () {
                                       _flushDraftSync();
                                       ctrl.cancelStreaming();
                                     },
-                                    child: Row(
+                                    child: compactActions
+                                        ? Tooltip(
+                                            message: '停止',
+                                            child: Icon(CupertinoIcons.stop_fill, color: t.err, size: 22),
+                                          )
+                                        : Row(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Icon(CupertinoIcons.stop_fill, size: 11, color: t.err),
@@ -7198,13 +7215,18 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                   const SizedBox(width: 8),
                                   GrassBagGlassPillButton(
                                     tier: state.glassTier,
-                                    height: 34,
+                                    height: compactActions ? 48 : 34,
                                     padding: const EdgeInsets.symmetric(horizontal: 12),
                                     onTap: () => setState(() {
                                       _pendingSlideDir = 0;
                                       _takeoverCollapsed = true;
                                     }),
-                                    child: Row(
+                                    child: compactActions
+                                        ? Tooltip(
+                                            message: '收起查看对话',
+                                            child: Icon(CupertinoIcons.chevron_down, color: t.text2, size: 22),
+                                          )
+                                        : Row(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Icon(CupertinoIcons.chevron_down, size: 12.5, color: t.text2),
@@ -7243,7 +7265,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                                           GrassBagStatusDot(color: t.warn, pulsing: true, size: 7.5),
                                           const SizedBox(width: 7),
                                           Text(
-                                            showApproval
+                                            compactActions ? '展开待办' : showApproval
                                                 ? '待确认执行 · 点击展开处理'
                                                 : (showQuestion
                                                     ? '助手在等待你回答 · 点击展开'
@@ -7663,7 +7685,7 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                         state.pendingApprovalToolName,
                       ),
                       workspaceName: state.isTemporaryChat ? '无痕临时沙箱' : state.activeWorkspace,
-                      isDirectMode: state.hostDirectMode,
+                      request: state.approval,
                       pendingCount: state.activePendingInteractionCount,
                       pendingIndex: state.activePendingInteractionIndex,
                       onCyclePending: state.activePendingInteractionCount > 1
@@ -7680,9 +7702,36 @@ class _ChatComposerDockState extends ConsumerState<ChatComposerDock>
                           : null,
                       maxHeight: takeoverMaxH,
                       tier: state.glassTier,
-                      onDecision: ctrl.resolveApproval,
-                      onApprovePrefix: ctrl.approveWithCommandPrefix,
-                      onDenyWithFeedback: ctrl.denyApprovalWithFeedback,
+                      onDecision: (decision) {
+                        final live = ref.read(appProvider);
+                        if (live.pendingApprovalInteractionId != state.pendingApprovalInteractionId ||
+                            !live.pendingInteractions.contains(state.approval)) {
+                          return Future.value(false);
+                        }
+                        return ctrl.resolveApproval(decision);
+                      },
+                      onApprovePrefix: !state.isDshConnected || state.isTemporaryChat ||
+                              sessionApprovalTool(state.approval) == null
+                          ? null
+                          : (prefix) async {
+                              final request = state.approval!;
+                              if (!await confirmSessionApproval(context, request,
+                                  target: state.pendingApprovalCommand!, inChat: true, prefix: prefix)) {
+                                return false;
+                              }
+                              if (!mounted || !ref.read(appProvider).pendingInteractions.contains(request)) {
+                                return false;
+                              }
+                              return ctrl.approveWithCommandPrefix(prefix);
+                            },
+                      onDenyWithFeedback: !state.isDshConnected ? null : (feedback) {
+                        final live = ref.read(appProvider);
+                        if (live.pendingApprovalInteractionId != state.pendingApprovalInteractionId ||
+                            !live.pendingInteractions.contains(state.approval)) {
+                          return Future.value(false);
+                        }
+                        return ctrl.denyApprovalWithFeedback(feedback);
+                      },
                     )
                   : (showQuestion && !_takeoverCollapsed)
                       ? _UserQuestionTakeoverCard(
@@ -10354,7 +10403,7 @@ class _ApprovalTakeoverCard extends StatefulWidget {
     this.subagentLabel,
     this.approvablePrefix,
     required this.workspaceName,
-    required this.isDirectMode,
+    required this.request,
     this.pendingCount = 1,
     this.pendingIndex = 0,
     this.onCyclePending,
@@ -10371,7 +10420,7 @@ class _ApprovalTakeoverCard extends StatefulWidget {
   final String? subagentLabel;
   final String? approvablePrefix;
   final String workspaceName;
-  final bool isDirectMode;
+  final PendingInteraction? request;
   final int pendingCount;
   final int pendingIndex;
   final void Function(int delta)? onCyclePending;
@@ -10395,10 +10444,6 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
   final TextEditingController _feedbackCtrl = TextEditingController();
   Timer? _copiedResetTimer;
 
-  static final RegExp _dangerCmdPattern = RegExp(
-    r'(^|\s)(rm\s+-[a-zA-Z]*[rf]|sudo\s|mkfs|dd\s+if=|shutdown|reboot|chmod\s+777|drop\s+table|truncate\s+table|git\s+reset\s+--hard|git\s+push\s+.*(?:-f|--force)\b)|(?:curl|wget)\s+[^|\n]*\|\s*(?:ba)?sh\b',
-    caseSensitive: false,
-  );
 
   @override
   void initState() {
@@ -10548,7 +10593,7 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
         lowerTool.contains('cmd') ||
         lowerTool.contains('exec') ||
         lowerTool.contains('terminal');
-    final isDangerCmd = !isPhoneTool && _dangerCmdPattern.hasMatch(widget.command);
+    final isDangerCmd = !isPhoneTool && approvalRequiresOneOff(widget.command);
 
     final headerTitle = isDangerCmd
         ? '高风险操作授权'
@@ -11039,129 +11084,15 @@ class _ApprovalTakeoverCardState extends State<_ApprovalTakeoverCard> {
                     ),
                   ],
                 ),
-              ] else if (showAllowSession && compactCard)
-                Row(
-                  children: [
-                    Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '拒绝',
-                        height: 40,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        tier: widget.tier,
-                        insideGlass: true,
-                        destructive: true,
-                        enabled: !_decided,
-                        onTap: () => unawaited(_handleTap('deny')),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '本会话',
-                        height: 40,
-                        padding: const EdgeInsets.symmetric(horizontal: 8),
-                        tier: widget.tier,
-                        insideGlass: true,
-                        accentForeground: true,
-                        enabled: !_decided,
-                        onTap: () => unawaited(_handleTap('always')),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: GrassBagPrimaryGlassButton(
-                        label: _decided ? '处理中…' : '允许',
-                        height: 40,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        tier: widget.tier,
-                        insideGlass: true,
-                        enabled: !_decided,
-                        onTap: () => unawaited(_handleTap('allow')),
-                      ),
-                    ),
-                  ],
-                )
-              else if (showAllowSession) ...[
-                // Tier 1: Unmistakable Full-Width Hero Primary Pill (danger tint on high-risk cmds)
-                GrassBagPrimaryGlassButton(
-                  label: _decided ? '处理中…' : (isDangerCmd ? '确认执行高风险操作' : '允许本次'),
-                  icon: _decided
-                      ? null
-                      : (isDangerCmd
-                          ? CupertinoIcons.exclamationmark_shield_fill
-                          : CupertinoIcons.checkmark_shield_fill),
-                  color: isDangerCmd ? t.err : null,
-                  foregroundColor: isDangerCmd ? Colors.white : null,
-                  height: 46,
-                  tier: widget.tier,
-                  insideGlass: true,
-                  enabled: !_decided,
-                  onTap: () => unawaited(_handleTap('allow')),
-                ),
-                const SizedBox(height: 9),
-                // Tier 2: Balanced Frosted Secondary Pills (Zero cramped 3-in-a-row!)
-                Row(
-                  children: [
-                    Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '本会话允许',
-                        height: 42,
-                        tier: widget.tier,
-                        insideGlass: true,
-                        accentForeground: true,
-                        enabled: !_decided,
-                        onTap: () => unawaited(_handleTap('always')),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: GrassBagSecondaryGlassButton(
-                        label: '拒绝',
-                        height: 42,
-                        tier: widget.tier,
-                        insideGlass: true,
-                        destructive: true,
-                        enabled: !_decided,
-                        onTap: () => unawaited(_handleTap('deny')),
-                      ),
-                    ),
-                  ],
-                ),
               ] else
-                Row(
-                  children: [
-                    Expanded(
-                      flex: isDangerCmd ? 3 : 2,
-                      child: GrassBagSecondaryGlassButton(
-                        label: isDangerCmd ? '取消 / 拒绝' : '拒绝',
-                        height: 46,
-                        tier: widget.tier,
-                        insideGlass: true,
-                        destructive: !isDangerCmd,
-                        enabled: !_decided,
-                        onTap: () => unawaited(_handleTap('deny')),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      flex: isDangerCmd ? 2 : 3,
-                      child: GrassBagPrimaryGlassButton(
-                        label: _decided ? '处理中…' : (isDangerCmd ? '确认执行' : '允许本次'),
-                        icon: _decided
-                            ? null
-                            : (isDangerCmd
-                                ? CupertinoIcons.exclamationmark_shield_fill
-                                : CupertinoIcons.checkmark_shield_fill),
-                        color: isDangerCmd ? t.err : null,
-                        foregroundColor: isDangerCmd ? Colors.white : null,
-                        height: 46,
-                        tier: widget.tier,
-                        insideGlass: true,
-                        enabled: !_decided,
-                        onTap: () => unawaited(_handleTap('allow')),
-                      ),
-                    ),
-                  ],
+                ApprovalActions(
+                  key: ObjectKey(widget.request),
+                  request: widget.request,
+                  target: widget.command,
+                  tier: widget.tier,
+                  highRisk: isDangerCmd,
+                  busy: _decided,
+                  onDecision: _handleTap,
                 ),
             ],
           ),

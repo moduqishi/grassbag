@@ -14,6 +14,21 @@ import 'package:grassbag/services/sha256_util.dart';
 import 'package:grassbag/state/app_state.dart';
 import 'package:grassbag/ui/onboarding/launch_splash_overlay.dart';
 
+// These state-transition tests intentionally have no reachable DSH instance.
+// autoProbe:false does not stop switchHost() from starting a real connection.
+Future<String> _offlineHost() async {
+  final previous = GrassBagController.allowLoopbackRemoteForTest;
+  GrassBagController.allowLoopbackRemoteForTest = true;
+  addTearDown(() => GrassBagController.allowLoopbackRemoteForTest = previous);
+  final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  addTearDown(() => server.close(force: true));
+  server.listen((request) async {
+    request.response.statusCode = HttpStatus.serviceUnavailable;
+    await request.response.close();
+  });
+  return 'http://127.0.0.1:${server.port}';
+}
+
 void main() {
   group('P1.1: Emergency stop targets only phone-control local sessions', () {
     test('emergency stop on remote host or unrelated local session does not cancel active UI stream', () async {
@@ -23,7 +38,7 @@ void main() {
 
       // 1) Active on a remote host while streaming -> triggering phone emergency stop MUST NOT cancel remote stream!
       final remote = ctrl.addRemoteHost(
-        'http://192.168.50.88:3080',
+        await _offlineHost(),
         name: 'Remote Mac',
         token: 'tok-rem',
         autoProbe: false,
@@ -106,7 +121,7 @@ void main() {
       final ctrl = container.read(appProvider.notifier);
 
       final host = ctrl.addRemoteHost(
-        'http://192.168.50.10:3080',
+        await _offlineHost(),
         name: 'Lab Host',
         token: 'tok-v1',
         autoProbe: false,
@@ -132,7 +147,7 @@ void main() {
       expect(container.read(appProvider).pendingAttachments.first.id, 'att-1');
 
       // 2) Changing the same host entry's URL to a DIFFERENT address MUST NOT carry over old attachments
-      await ctrl.updateHostDetails(host.id, address: 'http://192.168.50.99:3080');
+      await ctrl.updateHostDetails(host.id, address: await _offlineHost());
       expect(container.read(appProvider).pendingAttachments, isEmpty);
 
       // 3) Switching hosts clears subagent parentSessionId so Back never queries old parent on new host
@@ -421,7 +436,7 @@ void main() {
       final ctrl = container.read(appProvider.notifier);
 
       final remote = ctrl.addRemoteHost(
-        'http://192.168.50.42:3080',
+        await _offlineHost(),
         name: 'Build Box',
         token: 'tok-build',
         autoProbe: false,

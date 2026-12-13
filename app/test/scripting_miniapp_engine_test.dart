@@ -1018,7 +1018,16 @@ export default function Calc() { return <Text>CalcReady</Text>; }
       final bridge = MiniAppHostBridge(package: pkg, persistKv: false);
       await bridge.hydrate();
 
-      const script = '''
+      // Closing immediately still starts the handshake. Keep it on loopback
+      // so this type check never depends on DNS or contacts an external site.
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        final socket = await WebSocketTransformer.upgrade(request);
+        await socket.close();
+      });
+
+      final script = '''
 import {
   FileManager,
   Path,
@@ -1061,7 +1070,7 @@ obs.subscribe((v) => { obsNotified = v; });
 obs.setValue(42);
 const obsOk = obs instanceof Observable && obs.value === 42 && obsNotified === 42;
 
-const ws = new WebSocket("wss://echo.example.com");
+const ws = new WebSocket("ws://127.0.0.1:${server.port}");
 ws.close(1000, "done");
 const wsOk = ws instanceof WebSocket && ws.readyState === 3;
 
@@ -1122,7 +1131,7 @@ export default function App() {
 ''';
 
       final engine = ScriptingEngine(
-        files: const {'index.tsx': script},
+        files: {'index.tsx': script},
         entryFile: 'index.tsx',
         hostBindingsBuilder: bridge.buildBindings,
       );

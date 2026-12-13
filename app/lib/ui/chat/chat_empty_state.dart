@@ -560,25 +560,25 @@ class ChatEmptyState extends ConsumerWidget {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
+                  // The IME can leave less than one hero-height above the dock.
+                  // Keep the one actionable local status ahead of decoration in
+                  // both layouts: never move a button under the user's finger.
+                  if (showLocalContainerBanner) ...[
+                    _LocalRuntimeBanner(
+                      rt: rt,
+                      progressPct: state.runtimeProgressPct,
+                      progressMsg: state.runtimeProgressMsg,
+                      canCancel: state.runtimeProgressCanCancel,
+                      isConnecting: isHostTransientConnecting,
+                      hasConnectionError: state.connectionPhase == ConnectionPhase.error,
+                      fallbackError: state.hostLastError,
+                      tier: state.glassTier,
+                      onOpenDiagnostics: onOpenDiagnostics,
+                    ),
+                    const SizedBox(height: 20),
+                  ],
                   heroControls,
-            if (showLocalContainerBanner) ...[
-              const SizedBox(height: 14),
-              _LocalRuntimeBanner(
-                rt: rt,
-                progressPct: state.runtimeProgressPct,
-                progressMsg: state.runtimeProgressMsg,
-                canCancel: state.runtimeProgressCanCancel,
-                isConnecting: isHostTransientConnecting,
-                hasConnectionError: state.connectionPhase == ConnectionPhase.error,
-                fallbackError: state.hostLastError,
-                tier: state.glassTier,
-                onBootstrap: () => triggerLocalRuntimeBootstrapWithGuard(context, ref),
-                onCancelBootstrap: () => ctrl.cancelLocalRuntimeBootstrap(),
-                onStartEngine: () => ctrl.restartLocalEngine(),
-                onReconnect: () => ctrl.probeAndRefreshHost('local'),
-                onOpenDiagnostics: onOpenDiagnostics,
-              ),
-            ] else if (showRemoteStatusBanner) ...[
+            if (showRemoteStatusBanner) ...[
               const SizedBox(height: 14),
               _RemoteEmptyStatusBanner(
                 hostName: state.hostName,
@@ -1299,7 +1299,7 @@ class _RemoteEmptyStatusBanner extends StatelessWidget {
   }
 }
 
-class _LocalRuntimeBanner extends StatelessWidget {
+class _LocalRuntimeBanner extends ConsumerStatefulWidget {
   const _LocalRuntimeBanner({
     required this.rt,
     required this.progressPct,
@@ -1309,10 +1309,6 @@ class _LocalRuntimeBanner extends StatelessWidget {
     this.hasConnectionError = false,
     this.fallbackError,
     required this.tier,
-    required this.onBootstrap,
-    this.onCancelBootstrap,
-    required this.onStartEngine,
-    this.onReconnect,
     this.onOpenDiagnostics,
   });
 
@@ -1324,158 +1320,263 @@ class _LocalRuntimeBanner extends StatelessWidget {
   final bool hasConnectionError;
   final String? fallbackError;
   final GrassBagGlassTier tier;
-  final VoidCallback onBootstrap;
-  final VoidCallback? onCancelBootstrap;
-  final VoidCallback onStartEngine;
-  final VoidCallback? onReconnect;
   final VoidCallback? onOpenDiagnostics;
+
+  @override
+  ConsumerState<_LocalRuntimeBanner> createState() => _LocalRuntimeBannerState();
+}
+
+class _LocalRuntimeBannerState extends ConsumerState<_LocalRuntimeBanner> {
+  bool _checking = false;
+
+  Future<void> _requestSetup() async {
+    if (_checking || !mounted) return;
+    // Retain only identity, never a chat snapshot, across the consent dialog.
+    (String, String?, int, bool) origin() {
+      final s = ref.read(appProvider);
+      return (s.activeHostId, s.activeSessionId, s.sessionRenderGen, s.isTemporaryChat);
+    }
+
+    final initial = origin();
+    var refreshNeeded = false;
+    bool stillCurrent(NativeRuntimeStatus fresh) {
+      if (!mounted || origin() != initial) return false;
+      final s = ref.read(appProvider);
+      if (!s.activeHost.isLocal ||
+          !s.nativeStatusHydrated ||
+          s.nativeRuntimeStatus.initialized ||
+          s.nativeRuntimeStatus.bootstrapActive ||
+          (s.runtimeProgressPct > 0 && s.runtimeProgressPct < 100)) {
+        return false;
+      }
+      refreshNeeded = fresh.initialized || fresh.bootstrapActive;
+      return !refreshNeeded;
+    }
+
+    if (!stillCurrent(widget.rt)) return;
+    _checking = true;
+    try {
+      await triggerLocalRuntimeBootstrapWithGuard(context, ref, stillApplicable: stillCurrent);
+      // Another entry point already installed or started setup. Reconcile the
+      // stale card without starting another download or requesting a connection.
+      if (refreshNeeded && mounted && origin() == initial) {
+        await ref
+            .read(appProvider.notifier)
+            .refreshNativeStatus(skipAutoConnect: true, forceFresh: true);
+      }
+    } finally {
+      _checking = false;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final t = GrassBagTokens.of(context);
-    final deploying = progressPct > 0 && progressPct < 100;
+    final ctrl = ref.read(appProvider.notifier);
+    final rt = widget.rt;
+    final tier = widget.tier;
+    final onOpenDiagnostics = widget.onOpenDiagnostics;
+    final progressPct = widget.progressPct;
+    final hasProgress = progressPct > 0 && progressPct < 100;
+    final deploying = hasProgress || rt.bootstrapActive;
     final starting =
-        rt.engineState == 'starting' || (rt.initialized && !rt.engineRunning && isConnecting);
-    final hasErr = !starting && (rt.engineState == 'error' || hasConnectionError);
-    final isRemoteThin = !rt.hasBundledRuntimePayloads;
-    final sizeLabel = rt.formattedDownloadSize;
+        !deploying &&
+        (rt.engineState == 'starting' ||
+            (rt.initialized &&
+                !rt.engineRunning &&
+                widget.isConnecting &&
+                rt.engineState != 'error'));
+    final hasErr =
+        !deploying && !starting && (rt.engineState == 'error' || widget.hasConnectionError);
+    final onlineSetup = !rt.hasBundledRuntimePayloads;
+    final pause = deploying && widget.canCancel;
+    final progressTitle = pause ? '正在下载' : '正在部署';
+    final progressLabel = hasProgress ? ' ($progressPct%)' : '';
 
-    final title = deploying
-        ? (canCancel
-            ? '正在下载本机运行环境 ($progressPct%)'
-            : '正在部署本机 Ubuntu + DSH 容器 ($progressPct%)')
-        : (!rt.initialized
-            ? (isRemoteThin ? '按需下载本机 Ubuntu + DSH 环境' : '本机 Linux + DSH 容器尚未部署')
-            : (starting
-                ? '正在启动本机 Ubuntu + DSH 引擎…'
-                : (hasErr ? '本机 DSH 引擎启动异常' : '本机容器已就绪，引擎未启动')));
-
-    final subtitle = deploying
-        ? (progressMsg.isNotEmpty
-            ? progressMsg
-            : (isRemoteThin ? '正在拉取运行环境组件并校验完整性…' : '正在解压内置运行时与桥接组件…'))
-        : (!rt.initialized
-            ? (isRemoteThin
-                ? (rt.hasPartialDownload
-                    ? '已保留上次下载断点（剩余约 $sizeLabel），点击可断点续传并自动部署'
-                    : '首次使用需按需下载 Ubuntu 24.04 + Node 24 + DSH（约 $sizeLabel），支持镜像加速与断点续传')
-                : '内置 Ubuntu 24.04 + Node 24 + DSH，一键解压后即可离线对话与运行命令')
-            : (starting
-                ? '首次启动约需数秒，完成后将自动接入本机工作区'
-                : (hasErr
-                    ? ((rt.engineError?.isNotEmpty == true)
-                        ? rt.engineError!
-                        : ((fallbackError?.isNotEmpty == true)
-                            ? fallbackError!
-                            : '请点击重试或在设置中查看引擎日志'))
-                    : '点击右侧按钮即可启动本机 DSH 引擎')));
-
-    return GrassBagCard(
-      borderRadius: 22,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
-            children: [
-              GrassBagSquircleIcon(
-                icon: hasErr
-                    ? CupertinoIcons.exclamationmark_triangle_fill
-                    : (isRemoteThin && !rt.initialized
-                        ? CupertinoIcons.cloud_download_fill
-                        : CupertinoIcons.cube_box_fill),
-                color: hasErr ? t.err : t.primary,
-                size: 34,
-                iconSize: 16,
+    final String title;
+    final String subtitle;
+    ({String label, VoidCallback run})? command;
+    if (deploying) {
+      title = '$progressTitle本机运行环境$progressLabel';
+      subtitle = widget.progressMsg.isNotEmpty ? widget.progressMsg : '正在准备本机运行环境…';
+      if (pause) command = (label: '暂停', run: ctrl.cancelLocalRuntimeBootstrap);
+    } else if (starting) {
+      title = '正在启动本机引擎…';
+      subtitle = '启动完成后会自动连接';
+    } else if (!rt.initialized) {
+      if (onlineSetup) {
+        final size = '${rt.hasPartialDownload ? "还需约" : "约"} ${rt.formattedDownloadSize}';
+        title = '按需下载本机 Ubuntu + DSH 环境';
+        subtitle = '$size · ${rt.isMeteredNetwork ? "移动数据网络" : "支持断点续传"}\nUbuntu 24.04 · Node 24';
+        command = (label: rt.hasPartialDownload ? '继续下载' : '下载部署', run: _requestSetup);
+      } else {
+        title = '本机 Linux + DSH 容器尚未部署';
+        subtitle = '已内置 Ubuntu 24.04、Node 24 和 DSH，无需下载';
+        command = (label: '一键部署', run: _requestSetup);
+      }
+    } else if (hasErr) {
+      final error = rt.engineError?.trim().isNotEmpty == true
+          ? rt.engineError!.trim()
+          : widget.fallbackError?.trim();
+      title = rt.engineRunning ? '本机引擎已启动，连接中断' : '本机 DSH 引擎启动异常';
+      subtitle = error?.isNotEmpty == true ? error! : '请重试或查看引擎日志';
+      command = rt.engineRunning
+          ? (
+              label: '重试连接',
+              run: () {
+                ctrl.probeAndRefreshHost('local');
+              },
+            )
+          : (label: '重试启动', run: ctrl.restartLocalEngine);
+    } else {
+      title = '本机容器已就绪，引擎未启动';
+      subtitle = '启动后即可使用本机工作区';
+      command = (label: '启动', run: ctrl.restartLocalEngine);
+    }
+    final scaler = MediaQuery.textScalerOf(context);
+    final targetHeight = (scaler.scale(13.5) * 1.5 + 8).clamp(48.0, double.infinity).toDouble();
+    // The stock glass button and its label each contribute semantics. Expose
+    // one spoken action with the same callback and an actual 48dp target.
+    final action = command == null
+        ? GrassBagActivityIndicator(radius: 9, color: t.primary)
+        : Semantics(
+            button: true,
+            enabled: true,
+            label: command.label,
+            onTap: command.run,
+            excludeSemantics: true,
+            child: pause
+                ? GrassBagSecondaryGlassButton(
+                    label: command.label,
+                    height: targetHeight,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    tier: tier,
+                    insideGlass: true,
+                    onTap: command.run,
+                  )
+                : GrassBagPrimaryGlassButton(
+                    label: command.label,
+                    height: targetHeight,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    tier: tier,
+                    insideGlass: true,
+                    onTap: command.run,
+                  ),
+          );
+    final heading = TextStyle(
+      fontSize: 13.5,
+      height: 1.3,
+      fontWeight: FontWeight.w600,
+      color: hasErr ? t.err : t.text,
+    );
+    final detail = Text(
+      subtitle,
+      maxLines: hasErr || deploying ? 3 : null,
+      overflow: hasErr || deploying ? TextOverflow.ellipsis : null,
+      style: TextStyle(fontSize: 12, height: 1.37, color: t.text2),
+    );
+    final diagnostics = hasErr && onOpenDiagnostics != null;
+    Widget info(Widget child) => diagnostics
+        ? Semantics(
+            button: true,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onOpenDiagnostics,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    child,
+                    const SizedBox(height: 4),
+                    Text(
+                      '查看日志',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: t.primary),
+                    ),
+                  ],
+                ),
               ),
-              const SizedBox(width: 11),
-              Expanded(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: hasErr ? onOpenDiagnostics : null,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                          color: hasErr ? t.err : t.text,
-                        ),
+            ),
+          )
+        : child;
+    return TextFieldTapRegion(
+      child: GrassBagCard(
+        key: const ValueKey('chat-local-runtime-setup'),
+        borderRadius: 22,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        child: LayoutBuilder(
+          builder: (context, bounds) {
+            final compact = bounds.maxWidth < 310 || scaler.scale(13.5) > 16;
+            final summary = deploying ? '$progressTitle$progressLabel' : '本机 DSH';
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  crossAxisAlignment: compact
+                      ? CrossAxisAlignment.start
+                      : CrossAxisAlignment.center,
+                  children: [
+                    if (!compact) ...[
+                      GrassBagSquircleIcon(
+                        icon: hasErr
+                            ? CupertinoIcons.exclamationmark_triangle_fill
+                            : onlineSetup && !rt.initialized
+                            ? CupertinoIcons.cloud_download_fill
+                            : CupertinoIcons.cube_box_fill,
+                        color: hasErr ? t.err : t.primary,
+                        size: 34,
+                        iconSize: 16,
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        subtitle,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 11.5, height: 1.35, color: t.text3),
-                      ),
-                      if (hasErr && onOpenDiagnostics != null) ...[
-                        const SizedBox(height: 4),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              '查看日志',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w600,
-                                color: t.primary,
+                      const SizedBox(width: 11),
+                    ],
+                    Expanded(
+                      child: compact
+                          ? ConstrainedBox(
+                              constraints: BoxConstraints(minHeight: targetHeight),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(summary, style: heading),
+                              ),
+                            )
+                          : info(
+                              Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(title, style: heading),
+                                  const SizedBox(height: 3),
+                                  detail,
+                                ],
                               ),
                             ),
-                            const SizedBox(width: 2),
-                            Icon(
-                              CupertinoIcons.chevron_right,
-                              size: 11,
-                              color: t.primary,
-                            ),
-                          ],
-                        ),
+                    ),
+                    const SizedBox(width: 8),
+                    action,
+                  ],
+                ),
+                if (compact) ...[
+                  const SizedBox(height: 6),
+                  info(
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (rt.initialized && !deploying) Text(title, style: heading),
+                        detail,
                       ],
-                    ],
+                    ),
                   ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              if (deploying && canCancel && onCancelBootstrap != null)
-                GrassBagSecondaryGlassButton(
-                  label: '暂停',
-                  height: 30,
-                  padding: const EdgeInsets.symmetric(horizontal: 11),
-                  tier: tier,
-                  insideGlass: true,
-                  onTap: onCancelBootstrap,
-                )
-              else if (starting || deploying)
-                GrassBagActivityIndicator(radius: 9, color: t.primary)
-              else
-                GrassBagPrimaryGlassButton(
-                  label: !rt.initialized
-                      ? (isRemoteThin ? (rt.hasPartialDownload ? '继续下载' : '下载部署') : '一键部署')
-                      : (hasErr ? (rt.engineRunning ? '重试连接' : '重试启动') : '启动'),
-                  height: 32,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  tier: tier,
-                  insideGlass: true,
-                  onTap: !rt.initialized
-                      ? onBootstrap
-                      : ((hasErr && rt.engineRunning && onReconnect != null)
-                          ? onReconnect!
-                          : onStartEngine),
-                ),
-            ],
-          ),
-          if (deploying) ...[
-            const SizedBox(height: 10),
-            GrassBagProgressBar(
-              value: (progressPct / 100.0).clamp(0.0, 1.0),
-              height: 5,
-            ),
-          ],
-        ],
+                ],
+                if (hasProgress) ...[
+                  const SizedBox(height: 10),
+                  GrassBagProgressBar(value: (progressPct / 100.0).clamp(0.0, 1.0), height: 5),
+                ],
+              ],
+            );
+          },
+        ),
       ),
     );
   }

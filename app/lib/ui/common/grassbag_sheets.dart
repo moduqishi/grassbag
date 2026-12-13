@@ -9985,6 +9985,9 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
   WidgetRef ref, {
   bool requireConfirmForRemote = false,
   String? implicitContextHint,
+  // Chat can be replaced while reading native status or awaiting consent.
+  // Other entry points (e.g. Settings) intentionally don't require a chat.
+  bool Function(NativeRuntimeStatus)? stillApplicable,
 }) async {
   final native = GrassBagNativeBridge.instance;
   final ctrl = ref.read(appProvider.notifier);
@@ -9992,6 +9995,7 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
   if (native.isAndroidNative) {
     final fresh = await native.getRuntimeStatus();
     final rt = fresh ?? fallbackRt;
+    if (stillApplicable?.call(rt) == false) return;
     final needsRemote = !rt.hasBundledRuntimePayloads && rt.runtimeDownloadBytes > 0;
     if (needsRemote && (rt.isMeteredNetwork || requireConfirmForRemote)) {
       if (!context.mounted) return;
@@ -10012,7 +10016,7 @@ Future<void> triggerLocalRuntimeBootstrapWithGuard(
         cancelLabel: '暂不下载',
         confirmLabel: rt.hasPartialDownload ? '继续下载' : '下载并部署',
       );
-      if (!ok) return;
+      if (!ok || stillApplicable?.call(rt) == false) return;
     }
   }
   await ctrl.bootstrapLocalRuntime();

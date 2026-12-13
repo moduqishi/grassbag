@@ -1131,9 +1131,9 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
       if (showToastOnDone) {
         ref.read(appProvider.notifier).showToast(
               report.passed
-                  ? '离线自测通过 · 设备能力和系统扩展还需手动验证'
+                  ? '离线${report.statusLabel} · 设备能力和系统扩展还需手动验证'
                   : '自测发现 ${report.failCount} 项错误，可交给主对话 AI 一键修复',
-              tone: report.passed ? ToastTone.ok : ToastTone.warn,
+              tone: report.cleanPass ? ToastTone.ok : ToastTone.warn,
             );
       }
     } finally {
@@ -3283,9 +3283,11 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
       padding: const EdgeInsets.all(10),
       children: [
         GrassBagStatusBanner(
-          tone: report.passed ? GrassBagBannerTone.ok : GrassBagBannerTone.error,
+          tone: !report.passed
+              ? GrassBagBannerTone.error
+              : report.cleanPass ? GrassBagBannerTone.ok : GrassBagBannerTone.warn,
           title: report.passed
-              ? '全部测试通过 · ${report.score}/100 分'
+              ? '${report.cleanPass ? "全部测试通过" : report.statusLabel} · ${report.score}/100 分'
               : '发现 ${report.failCount} 项错误 · ${report.score}/100 分',
           message:
               '${report.renderedNodeCount} 组件 · ${report.interactiveCount} 交互控件 · ${report.discoveredSkills.length} 项技能 · ${report.elapsedMs}ms',
@@ -3299,7 +3301,7 @@ class _MiniAppStudioIdePageState extends ConsumerState<MiniAppStudioIdePage> {
               onTap: c.file == null
                   ? () {}
                   : () {
-                      _jumpToLocation(c.file!, math.max(1, c.line ?? 1));
+                      _jumpToLocation(c.file!, math.max(1, c.line ?? 1), math.max(1, c.column ?? 1));
                       setState(() => _mobileTab = 1);
                     },
               child: GrassBagCard(

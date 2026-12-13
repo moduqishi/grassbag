@@ -365,6 +365,20 @@ void main() {
     });
     expect(conflict['retryable'], false);
     expect(reviews, 1);
+    // An older installation may already contain a broken smoke test.
+    // miniapp_test must re-run that test, not trust the original score.
+    final installed = apps.findById(appId)!;
+    await apps.upsertCustomApp(installed.copyWith(files: {
+      ...installed.files,
+      'tests/smoke.test.ts':
+          '// runTests example only\nexport function runTests() { return "false" }',
+    }));
+    final retest = await tool('test', {'appId': appId});
+    expect(retest['ok'], false);
+    expect(retest['report']['passed'], false);
+    expect(f.lastProjection(), contains('tests/smoke.test.ts:2:1'));
+    expect(f.lastProjection(), contains('TEST_RESULT_FORMAT'));
+    expect(reviews, 1);
     ctrl.startTemporaryChat(announce: false);
     expect((await ctrl.checkMiniAppTools()).canBuild, false);
     expect((await tool('call_skill', action))['ok'], false);
@@ -590,6 +604,28 @@ export function runTests() { return add(0) === 1 && add(3) === 4 }
         expect(link['revision'], saved['revision']);
         final current = await invoke('inspect', {'appId': link['appId']});
         expect(current['app']['revision'], link['revision']);
+        // A valid UI and a truthy string are not proof of a passing test.
+        // Neither permission level may receive an approval handle for it.
+        final broken = await invoke('build', {
+          'appId': link['appId'],
+          'baseRevision': current['app']['revision'],
+          'previewOnly': true,
+          'files': {
+            'index.tsx': code.replaceFirst(
+                'return add(0) === 1 && add(3) === 4',
+                'return {ok: "false", error: "wrong total"}')
+          },
+        });
+        expect(broken['ok'], false);
+        expect(broken['saved'], false);
+        expect(broken['retryable'], true);
+        expect(broken['proposalId'], isNull);
+        expect(broken['testReport']['passed'], false);
+        expect(f.lastProjection(), contains('TEST_RESULT_FORMAT'));
+        expect(f.lastProjection(), contains('index.tsx:'));
+        expect(find.text('审阅更改'), findsNothing);
+        expect(f.apps.customApps.single.updatedAtMs, saved['revision']);
+        expect(f.apps.customApps.single.files['index.tsx'], code);
         final edit = await invoke('build', {
           'appId': link['appId'],
           'baseRevision': current['app']['revision'],

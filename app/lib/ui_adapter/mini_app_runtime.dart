@@ -1085,9 +1085,9 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                     if (!mounted) return;
                     appCtrl.showToast(
                       report.passed
-                          ? '「${pkg.name}」自测通过 · ${report.score}/100 分（${report.renderedNodeCount} 组件）'
+                          ? '「${pkg.name}」${report.statusLabel} · ${report.score}/100 分（${report.renderedNodeCount} 组件）'
                           : '「${pkg.name}」发现 ${report.failCount} 项问题，可点「AI 修报错」自动修复',
-                      tone: report.passed ? ToastTone.ok : ToastTone.warn,
+                      tone: report.cleanPass ? ToastTone.ok : ToastTone.warn,
                     );
                   },
                 ),

@@ -410,7 +410,7 @@ Future<bool> reviewMiniAppBuild(BuildContext context, WidgetRef ref, MiniAppBuil
   try {
     return await showGrassBagSheet<bool>(context,
             title: proposal.previous == null ? '保存 AI 新项目？' : '应用 AI 修改？',
-            subtitle: '离线自测通过，不代表真机功能已验证。未确认将保留原样。',
+            subtitle: '离线${proposal.report.statusLabel}，不代表真机功能已验证。未确认将保留原样。',
             icon: CupertinoIcons.sparkles,
             expandable: true, bodyBuilder: (ctx) {
           route = ModalRoute.of(ctx);

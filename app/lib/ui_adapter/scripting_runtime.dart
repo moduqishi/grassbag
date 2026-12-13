@@ -479,7 +479,13 @@ class ScriptingEngine extends ChangeNotifier {
   bool get activeIsSheet =>
       _presentedStack.isNotEmpty ? _presentedStack.last.asSheet : false;
 
+  // Validation must see failed assertions even when a test clears the UI
+  // console or its bounded buffer rolls over. Never retain extra log text.
+  int _consoleErrorCount = 0;
+  int get consoleErrorCount => _consoleErrorCount;
+
   void logConsole(String level, List<Object?> args) {
+    if (level == 'error') _consoleErrorCount++;
     final msg = args.map(_formatJsValue).join(' ');
     _console.add(
       ScriptingConsoleEntry(

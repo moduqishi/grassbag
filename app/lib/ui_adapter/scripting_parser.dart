@@ -1644,7 +1644,7 @@ class ScriptingParser {
     }
     final inner = _parseStmt();
     if (inner is ScEmptyStmt) return const ScEmptyStmt();
-    return ScExportNamedDecl(declaration: inner);
+    return ScExportNamedDecl(declaration: inner, offset: offset);
   }
 
   void _skipDeclareStmt() {

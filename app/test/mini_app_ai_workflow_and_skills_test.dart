@@ -96,6 +96,75 @@ Navigation.present(<VStack><Text>Hello</Text><Button title="Go" action={() => {}
       expect(report2.runtimeErrors.join('\n'), contains('assertion failed'));
     });
 
+    Future<GbMiniAppTestReport> checkSmoke(String suite) {
+      final app = GbMiniAppPackage(
+        id: 'smoke-contract',
+        name: 'Smoke contract',
+        runtimeKind: GbMiniAppRuntimeKind.scripting,
+        initialPage: 'home',
+        pages: const {},
+        entryFile: 'index.tsx',
+        files: {
+          'index.tsx': 'import { Text } from "scripting"; export default function App() { return <Text>OK</Text> }',
+          'tests/math.test.ts': '// export function runTests() is just a comment\n\n  $suite',
+        },
+      );
+      return GbMiniAppTestRunner.runFullSuite(app);
+    }
+
+    test('explicit self-test results must reflect a boolean, not JS truthiness or error objects', () async {
+      for (final value in [
+        '"false"', '"true"', '0', '{ok: "false", error: "incorrect"}', '{error: "incorrect"}',
+        '{ok: true, error: "incorrect"}', '{ok: null}', '[]'
+      ]) {
+        final r = await checkSmoke('export async function runTests() { return $value }');
+        expect(r.passed, false, reason: value);
+        final check = r.checks.singleWhere((c) => c.stage == 'custom_test');
+        expect(check.isFail, true);
+        expect(check.line, 3);
+        expect(r.toAiFeedbackMarkdown(), contains('tests/math.test.ts:3:3'));
+        expect(check.detail, contains('TEST_RESULT_FORMAT'));
+        expect(check.detail, contains('true'));
+        expect(check.detail, contains('false'));
+      }
+    });
+
+    test('assertions, async rejection and thrown errors fail; void assertion suites remain compatible', () async {
+      for (final body in [
+        'return false;',
+        'return Promise.resolve(false);',
+        'return {ok: false, error:"wrong result"};',
+        'throw new Error("wrong result");',
+        'console.assert(false, "private log");',
+        'console.error("private log"); console.clear(); return true;',
+      ]) {
+        final r = await checkSmoke('export async function __test__() { $body }');
+        expect(r.passed, false, reason: body);
+        final check = r.checks.singleWhere((c) => c.stage == 'custom_test');
+        expect(check.isFail, true);
+        expect(check.line, 3);
+        if (body.contains('console.')) {
+          expect(check.detail, contains('TEST_CONSOLE_ERROR'));
+          expect(r.toAiFeedbackMarkdown(), isNot(contains('private log')));
+        }
+      }
+      final legacy = await checkSmoke('export function runTests() { console.assert(1 + 1 === 2); }');
+      expect(legacy.passed, true);
+      expect(legacy.checks.singleWhere((c) => c.stage == 'custom_test').isWarn, true);
+      expect(legacy.toAiFeedbackMarkdown(), contains('未返回'));
+      for (final suite in [
+        'export const runTests = () => true;',
+        'export async function runTests() { return {ok:true, summary:"2/2"} }',
+        'function verify(){ return true; } export {verify as __test__};',
+      ]) {
+        final r = await checkSmoke(suite);
+        expect(r.passed, true, reason: r.toAiFeedbackMarkdown());
+        final check = r.checks.singleWhere((c) => c.stage == 'custom_test');
+        expect(check.isPass, true);
+        expect(check.line, 3);
+      }
+    });
+
     test('executes passing custom runTests() suite cleanly', () async {
       final good = GbMiniAppPackage(
         id: 'custom-test-pass',
@@ -416,7 +485,7 @@ Navigation.present(
   });
 
   group('Mobile Studio IDE & MiniApps Center Unified DSH AI Workflow UI', () {
-    testWidgets('Mobile Studio IDE (390x844) renders unified Liquid Glass Preview, Auto-Test dashboard, and Skill manager with zero separate AI chat', (tester) async {
+    Future<void> openStudio(WidgetTester tester, GbMiniAppPackage pkg) async {
       tester.view.devicePixelRatio = 1.0;
       tester.view.physicalSize = const Size(390, 844);
       addTearDown(() {
@@ -424,7 +493,6 @@ Navigation.present(
         tester.view.resetDevicePixelRatio();
       });
 
-      final pkg = createBlankScriptingTemplate();
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
@@ -447,6 +515,36 @@ Navigation.present(
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 250));
       expect(tester.takeException(), isNull);
+    }
+
+    for (final failure in [false, true]) {
+      testWidgets('Studio surfaces a smoke test ${failure ? "failure" : "warning"} and opens its real export', (tester) async {
+        final base = createBlankScriptingTemplate();
+        final source = '// runTests: example\n\n  export function runTests() { ${failure ? 'return "false";' : ''} }';
+        await openStudio(tester, base.copyWith(files: {...base.files, 'tests/status.test.ts': source}));
+        await tester.tap(find.text('自测').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.tap(find.text('立即运行全套自测'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(find.textContaining('全部测试通过'), findsNothing);
+        expect(find.textContaining(failure ? '发现 1 项错误' : '自测有 1 项警告'), findsWidgets);
+        final detail = find.textContaining(failure ? 'TEST_RESULT_FORMAT' : '未返回结果').first;
+        await tester.ensureVisible(detail);
+        await tester.pumpAndSettle(const Duration(milliseconds: 120));
+        await tester.tap(detail);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        final editor = tester.widgetList<EditableText>(find.byType(EditableText))
+            .singleWhere((field) => field.controller.text == source);
+        expect(editor.controller.selection.baseOffset, source.indexOf('export'));
+        expect(tester.takeException(), isNull);
+      });
+    }
+
+    testWidgets('Mobile Studio IDE (390x844) renders unified Liquid Glass Preview, Auto-Test dashboard, and Skill manager with zero separate AI chat', (tester) async {
+      await openStudio(tester, createBlankScriptingTemplate());
 
       // Uses GrassBagSegmentedControl with 4 crisp tabs (no separate AI chat tab!)
       expect(find.byType(GrassBagSegmentedControl), findsOneWidget);

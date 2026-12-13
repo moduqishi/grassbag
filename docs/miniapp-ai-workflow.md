@@ -22,7 +22,7 @@
 
 ## 连接和版本
 
-本流程使用 **dsh-gbridge 0.2.9、协议 2、内置 Builder Skill 4.2.0**，以连接时实际注册的工具为准，而不是看版本字符串或 HTTP 成功。工坊中的说明和插件的 [SKILL.md](../packages/dsh-gbridge/skills/grassbag-miniapp-builder/SKILL.md) 通过契约测试对齐。
+本流程使用 **dsh-gbridge 0.2.9、协议 2、内置 Builder Skill 4.2.1**，以连接时实际注册的工具为准，而不是看版本字符串或 HTTP 成功。工坊中的说明和插件的 [SKILL.md](../packages/dsh-gbridge/skills/grassbag-miniapp-builder/SKILL.md) 通过契约测试对齐。
 
 | 场景 | 行为 |
 | --- | --- |
@@ -46,6 +46,14 @@
 工坊中明确标出的隔离试用与自动化自测使用受限的进程内 Scripting 环境，不接入真实项目存储、联网、外部服务或其他技能，部分控件仅显示占位。它不是操作系统级隔离，也不是完整的 iOS Scripting、浏览器或 npm 运行时。声明式 JSON 继续走原有协议；没有直接创作工具时可以按 Skill 的 `gb-miniapp-patch` 约定提供可复制草案，不能假称已安装。
 
 这些工具不等于 AI 可随意操作整个 App。会话、工作区和文件、模型与预设、定时任务、插件、终端等仍走各自 DSH 接口。脚本内的 AI、工作区、主机、定时、手机、UI 与权限能力由[宿主能力表](../app/lib/ui_adapter/mini_app_capabilities.dart)和现有权限系统约束。本机手机工具与电脑端能力不互通；本次未增设通用设备控制或授权捷径。
+
+## 自测结果如何判读
+
+工坊、普通聊天的 `miniapp_build` 和已安装项目的 `miniapp_test` 使用同一判定。可在入口或 `*.test.ts`、`*.test.tsx`、`*.spec.ts` 导出同步或异步 `runTests()`（也识别旧名 `__test__`）。
+
+- 返回布尔值或带布尔 `ok` 的对象。例如 `{ok: true, summary: "计数正确"}` 或 `{ok: false, error: "计数没有保存"}`。
+- `"false"`、`{ok: "false"}`、只有错误信息的对象都不是成功结果。出现 `TEST_RESULT_FORMAT` 时先修复返回格式；`TEST_CONSOLE_ERROR` 表示测试期间发生了失败的 `console.assert` 或调用了 `console.error`。诊断位置指向测试导出声明，不是失败断言的调用栈。
+- 失败、抛错或格式错误不会拿到保存凭据。已有项目保留原版。兼容仅失败时抛错的旧函数：没有返回值且没有错误时标为警告，不阻止保存，不算显式断言通过。自测是可选的，不能凭离线通过推断某项实际业务一定正常。
 
 ## 回归和真机验收
 

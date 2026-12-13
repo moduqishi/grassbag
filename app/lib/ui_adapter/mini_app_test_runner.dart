@@ -27,6 +27,7 @@ class GbMiniAppTestCheck {
     required this.detail,
     this.file,
     this.line,
+    this.column,
   });
 
   final String id;
@@ -40,6 +41,7 @@ class GbMiniAppTestCheck {
   final String detail;
   final String? file;
   final int? line;
+  final int? column;
 
   bool get isFail => status == 'fail';
   bool get isWarn => status == 'warn';
@@ -53,6 +55,7 @@ class GbMiniAppTestCheck {
         'detail': detail,
         if (file != null) 'file': file,
         if (line != null) 'line': line,
+        if (column != null) 'column': column,
       };
 }
 
@@ -96,6 +99,8 @@ class GbMiniAppTestReport {
 
   int get failCount => checks.where((c) => c.isFail).length;
   int get warnCount => checks.where((c) => c.isWarn).length;
+  bool get cleanPass => passed && warnCount == 0;
+  String get statusLabel => !passed ? '自测未通过' : cleanPass ? '自测通过' : '自测有 $warnCount 项警告';
   int get passCount => checks.where((c) => c.isPass).length;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -122,7 +127,7 @@ class GbMiniAppTestReport {
   String toAiFeedbackMarkdown() {
     final sb = StringBuffer();
     sb.writeln(
-      '### 自动化测试报告：${passed ? "通过" : "未通过"}（评分 $score/100 · 通过 $passCount / 警告 $warnCount / 失败 $failCount · 耗时 ${elapsedMs}ms）',
+      '### 自动化测试报告：${passed && !cleanPass ? '有警告' : passed ? '通过' : '未通过'}（评分 $score/100 · 通过 $passCount / 警告 $warnCount / 失败 $failCount · 耗时 ${elapsedMs}ms）',
     );
     if (syntaxErrors.isNotEmpty) {
       sb.writeln('\n#### 静态语法与模块错误');
@@ -146,7 +151,8 @@ class GbMiniAppTestReport {
     if (failedChecks.isNotEmpty) {
       sb.writeln('\n#### 待修复/待优化检查项');
       for (final c in failedChecks.take(12)) {
-        final loc = c.file != null ? ' (${c.file}${c.line != null ? ":${c.line}" : ""})' : '';
+        final path = [c.file, c.line, c.column].whereType<Object>().join(':');
+        final loc = c.file != null ? ' ($path)' : '';
         sb.writeln('- [${c.isFail ? "FAIL" : "WARN"}] ${c.title}$loc：${c.detail}');
       }
     }
@@ -287,6 +293,7 @@ class GbMiniAppTestRunner {
     final syntaxErrors = <String>[];
     final runtimeErrors = <String>[];
     final consoleErrors = <String>[];
+    final testExports = <(String, String), int>{};
     var renderedNodeCount = 0;
     var interactiveCount = 0;
     var uiOutline = '';
@@ -393,6 +400,9 @@ class GbMiniAppTestRunner {
         parsedCodeFiles++;
         try {
           final program = ScriptingParser.parse(src);
+          if (src.contains('runTests') || src.contains('__test__')) {
+            _recordTestExports(program, path, testExports);
+          }
           for (final issue in scriptingDependencyIssues(program, path, files)) {
             final msg = '$path:${issue.line}:${issue.column} ${issue.message}';
             if (issue.missing) syntaxErrors.add(msg);
@@ -404,6 +414,7 @@ class GbMiniAppTestRunner {
               detail: msg,
               file: path,
               line: issue.line,
+              column: issue.column,
             ));
           }
         } catch (e) {
@@ -561,7 +572,7 @@ class GbMiniAppTestRunner {
         }
 
         // Run optional custom `runTests()` / `__test__()` exported by entry or `tests/smoke.test.ts`
-        await _runCustomSelfTests(engine, files, effectivePkg.entryFile, checks, runtimeErrors);
+        await _runCustomSelfTests(engine, files, effectivePkg.entryFile, testExports, checks, runtimeErrors);
 
         // Stage 3: Verify declared + runtime-registered Skills
         await _verifyScriptingSkills(
@@ -614,67 +625,112 @@ class GbMiniAppTestRunner {
     );
   }
 
+  // Retain only the relevant statement offsets from the existing syntax pass.
+  // A comment or a string mentioning runTests must not move a diagnostic.
+  static void _recordTestExports(
+    ScProgram program,
+    String path,
+    Map<(String, String), int> offsets,
+  ) {
+    for (final statement in program.body.whereType<ScExportNamedDecl>()) {
+      void record(String name) {
+        if (name == 'runTests' || name == '__test__') offsets[(path, name)] = statement.offset;
+      }
+
+      final declaration = statement.declaration;
+      if (declaration is ScFuncDecl) record(declaration.name);
+      if (declaration is ScVarDecl) {
+        for (final variable in declaration.declarations) {
+          final pattern = variable.pattern;
+          if (pattern is ScIdentPattern) record(pattern.name);
+        }
+      }
+      for (final specifier in statement.specifiers) {
+        record(specifier.local);
+      }
+    }
+  }
+
+  static ({String status, String detail}) _selfTestResult(String name, Object? result) {
+    // Assertions that only throw on failure predate the explicit result shape.
+    // Null/void remain non-blocking, but are not proof of a boolean result.
+    if (result == null) {
+      return (status: 'warn', detail: '$name() 未返回结果，未捕获异常。建议返回 true / false 或 {ok: 布尔值}。');
+    }
+    final verdict = result is Map ? result['ok'] : result;
+    final error = result is Map ? result['error'] : null;
+    final reportsError = error != null && error != false && (error is! String || error.trim().isNotEmpty);
+    if (verdict is! bool || (verdict && reportsError)) {
+      return (
+        status: 'fail',
+        detail: '[TEST_RESULT_FORMAT] $name() 必须返回布尔值 true / false，或 {ok: true, summary: "..."} / '
+            '{ok: false, error: "..."}。不要给布尔值加引号，也不要在成功结果里报告错误。',
+      );
+    }
+    if (!verdict) {
+      final reason = result is Map ? error ?? result['message'] : null;
+      return (status: 'fail', detail: reason is String && reason.trim().isNotEmpty ? reason : '$name() 返回 false');
+    }
+    final summary = result is Map ? result['summary'] : null;
+    return (status: 'pass', detail: summary is String && summary.isNotEmpty ? summary : '自定义测试函数执行通过');
+  }
+
   static Future<void> _runCustomSelfTests(
     ScriptingEngine engine,
     Map<String, String> files,
     String entryFile,
+    Map<(String, String), int> offsets,
     List<GbMiniAppTestCheck> checks,
     List<String> runtimeErrors,
   ) async {
-    final testCandidates = <String>[
+    final testCandidates = <String>{
       for (final p in files.keys)
         if (p.toLowerCase().endsWith('.test.ts') ||
             p.toLowerCase().endsWith('.test.tsx') ||
             p.toLowerCase().endsWith('.spec.ts'))
           p,
       entryFile,
-    ];
+    };
     for (final mod in testCandidates) {
-      if (!files.containsKey(mod)) continue;
-      final src = files[mod]!;
-      if (!src.contains('runTests') && !src.contains('__test__')) continue;
+      final src = files[mod];
+      if (src == null || (!src.contains('runTests') && !src.contains('__test__'))) continue;
+      final before = engine.consoleErrorCount;
+      var name = 'runTests';
+      ({String status, String detail}) verdict;
       try {
         final exports = await engine.loadModuleExports(mod);
-        final fn = exports['runTests'] ?? exports['__test__'];
+        if (exports['runTests'] == null) name = '__test__';
+        final fn = exports[name];
         if (fn is! ScriptingCallable) continue;
         final res = await fn.callAsync(const []).timeout(const Duration(seconds: 4));
         final resolved = res is ScriptingPromise ? await res.future.timeout(const Duration(seconds: 4)) : res;
-        if (resolved == false || (resolved is Map && resolved['ok'] == false)) {
-          final reason = resolved is Map
-              ? (resolved['error'] ?? resolved['message'] ?? '自定义测试返回失败').toString()
-              : 'runTests() 返回 false';
-          runtimeErrors.add('$mod: $reason');
-          checks.add(GbMiniAppTestCheck(
-            id: 'custom_test_$mod',
-            stage: 'custom_test',
-            title: '自定义测试套件 ($mod)',
-            status: 'fail',
-            detail: reason,
-            file: mod,
-          ));
-        } else {
-          final summary =
-              resolved is Map && resolved['summary'] != null ? resolved['summary'].toString() : '自定义测试函数执行通过';
-          checks.add(GbMiniAppTestCheck(
-            id: 'custom_test_$mod',
-            stage: 'custom_test',
-            title: '自定义测试套件 ($mod)',
-            status: 'pass',
-            detail: summary,
-            file: mod,
-          ));
+        verdict = _selfTestResult(name, resolved);
+        // console.assert(false) logs an error rather than throwing. Don't send
+        // arbitrary console output back to a model or reread the UI log buffer.
+        if (engine.consoleErrorCount > before && verdict.status != 'fail') {
+          verdict = (status: 'fail', detail: '[TEST_CONSOLE_ERROR] $name() 执行期间出现 console.error 或断言失败，请修复后重试。');
         }
       } catch (e) {
-        runtimeErrors.add('$mod runTests 异常: $e');
-        checks.add(GbMiniAppTestCheck(
-          id: 'custom_test_$mod',
-          stage: 'custom_test',
-          title: '自定义测试套件 ($mod)',
-          status: 'fail',
-          detail: e.toString(),
-          file: mod,
-        ));
+        verdict = (status: 'fail', detail: '$name() 异常: $e');
       }
+
+      final offset = offsets[(mod, name)];
+      final line = offset == null ? null : '\n'.allMatches(src.substring(0, offset)).length + 1;
+      final column = offset == null ? null : offset - src.lastIndexOf('\n', offset);
+      if (verdict.status == 'fail') {
+        final loc = offset == null ? mod : '$mod:$line:$column';
+        runtimeErrors.add('$loc ${verdict.detail}');
+      }
+      checks.add(GbMiniAppTestCheck(
+        id: 'custom_test_$mod',
+        stage: 'custom_test',
+        title: '自定义测试套件 ($mod)',
+        status: verdict.status,
+        detail: verdict.detail,
+        file: mod,
+        line: line,
+        column: column,
+      ));
     }
   }
 

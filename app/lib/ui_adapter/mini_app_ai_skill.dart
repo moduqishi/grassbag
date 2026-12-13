@@ -504,7 +504,7 @@ class GbMiniAppAiSkill {
 
   static const String skillName = 'grassbag-miniapp-builder';
   static const String skillTitle = 'GrassBag 小程序架构师 Skill';
-  static const String skillVersion = '4.2.0';
+  static const String skillVersion = '4.2.1';
 
   /// Curated quick recipes shown inside the Studio IDE AI Copilot panel.
   static const List<GbMiniAppAiRecipe> recipes = <GbMiniAppAiRecipe>[
@@ -614,7 +614,7 @@ metadata:
   platform: cross-platform
   runtime: grassbag-scripting
   protocol: 2
-  version: 4.2.0
+  version: 4.2.1
 ---
 
 # 从一句需求到真正在设备运行
@@ -636,7 +636,9 @@ metadata:
 - miniapp_test 复查已安装项目。需要实际运行时，用 miniapp_open({appId,mode:"run"}) 请求打开已保存项目，mode:"ide" 只开编辑器。设备不允许自动运行时，引导点当前对话的「打开小程序」。requested=true 不代表已验证界面、交互或数据，不编造结果。不要擅自打开其他项目。
 
 ## 可执行的最小例子
-只用当前 GrassBag 的 Scripting TSX 子集。组件、useState 与 Storage 必须从 "scripting" 命名导入。Button 用 title 与 action，TextField 用 value 与 onChanged；事件里先算新值再写 Storage、更新状态。不要写 HTML、onClick、DOM event.target.value 或 React Hooks 导入。runTests 返回明确布尔值，不访问用户数据。
+只用当前 GrassBag 的 Scripting TSX 子集。组件、useState 与 Storage 必须从 "scripting" 命名导入。Button 用 title 与 action，TextField 用 value 与 onChanged；事件里先算新值再写 Storage、更新状态。不要写 HTML、onClick、DOM event.target.value 或 React Hooks 导入。自测不访问用户数据。
+
+在入口或 tests/smoke.test.ts 导出 runTests()，验证实际行为，返回 true / false，也可以返回 {ok: true, summary: "..."} 或 {ok: false, error: "..."}。不要把布尔值写成字符串。遇到 TEST_RESULT_FORMAT 时修正返回结构；TEST_CONSOLE_ERROR 表示出现断言失败或 console.error。按导出位置定位并修复原因，不得把失败改写成恒真、删除断言或清日志来绕过。
 不假设完整 iOS、浏览器、React DOM、npm 或 Node 环境。入口 index.tsx，使用相对路径引用 .ts/.tsx。界面以明确的主操作、可读字号、短文案和窄屏自适应为先；优先使用 VStack、HStack、Text、Button 和基础修饰属性，勿照搬 Swift .modifiers() 链式语法。不要依赖外部图标或图片。
 
 ~~~tsx
@@ -695,7 +697,7 @@ Storage.get / Storage.set 使用同一项目和键名；编辑时保留键、默
 ''';
 
   static const String compactSkillDirectives = r'''
-[Built-in Skill: grassbag-miniapp-builder v4.2.0]
+[Built-in Skill: grassbag-miniapp-builder v4.2.1]
 此处为离线 IDE 草案模式，不直接操作设备。输出一个 gb-miniapp-patch JSON 代码块，包含 summary、entryFile、files 和可选 deleteFiles。修改文件必须写完整。使用 GrassBag 的 Scripting TSX 子集；以 index.tsx 为入口，保留已有能力与测试。先给出可验证的交互和离线 runTests()，不要假装已经安装或通过真机测试。
 ''';
 

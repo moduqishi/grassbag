@@ -182,6 +182,18 @@ class GbMiniAppRegistry extends ChangeNotifier {
   static ScriptingImportResult _parseBytes((Uint8List, String?) input) =>
       ScriptingPackageImporter.importFromArchiveBytes(input.$1, fileName: input.$2);
 
+  // New copies must not inherit a deleted project's storage or grants.
+  // Keep imported copies in their restricted namespace, including copies
+  // of copies. Names and source ids are not an identity or trust boundary.
+  static String _freshId(Set<String> ids, Random random, String prefix) {
+    String id;
+    do {
+      id = prefix +
+          List.generate(16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+    } while (!ids.add(id));
+    return id;
+  }
+
   /// Installs only vetted copies, never updates a project by an untrusted id.
   /// Fresh opaque ids isolate storage, permission overrides and enabled skills
   /// even after an old project has been removed.
@@ -193,12 +205,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
         final ids = allApps.map((a) => a.id).toSet();
         final installed = <GbMiniAppPackage>[];
         for (final pkg in packages) {
-          String id;
-          do {
-            id = importPrefix +
-                List.generate(16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'))
-                    .join();
-          } while (!ids.add(id));
+          final id = _freshId(ids, random, importPrefix);
           installed.add(pkg.copyWith(
               id: id, builtIn: false, updatedAtMs: DateTime.now().millisecondsSinceEpoch));
         }
@@ -207,25 +214,32 @@ class GbMiniAppRegistry extends ChangeNotifier {
         return installed;
       });
 
-  Future<GbMiniAppPackage> duplicateApp(GbMiniAppPackage source) async {
-    await ensureLoaded();
-    final existingIds = {for (final a in allApps) a.id};
-    var idx = 1;
-    var candidateId = '${source.id}-custom';
-    while (existingIds.contains(candidateId)) {
-      idx++;
-      candidateId = '${source.id}-custom-$idx';
-    }
-    final copy = source.copyWith(
-      id: candidateId,
-      name: '${source.name}（副本）',
-      author: '我',
-      builtIn: false,
-      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
-    );
-    await upsertCustomApp(copy);
-    return copy;
-  }
+  /// Allocate and insert inside the same transaction as edits and imports.
+  /// Never call upsertCustomApp from within the queue; that would deadlock.
+  Future<GbMiniAppPackage> duplicateApp(GbMiniAppPackage source) => _write(() async {
+        final installed = allApps;
+        final id = _freshId(
+          {for (final app in installed) app.id},
+          Random.secure(),
+          source.importedCopy ? importPrefix : 'gb-copy-',
+        );
+        final names = {for (final app in installed) app.name};
+        var name = '${source.name}（副本）';
+        for (var index = 2; names.contains(name); index++) {
+          name = '${source.name}（副本 $index）';
+        }
+        final copy = source.copyWith(
+          id: id,
+          name: name,
+          author: '我',
+          builtIn: false,
+          files: Map<String, String>.of(source.files),
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+        );
+        await _persist([copy, ..._customApps]);
+        notifyListeners();
+        return copy;
+      });
 
   /// Resets in-memory cache for unit/widget tests.
   void resetForTest() {

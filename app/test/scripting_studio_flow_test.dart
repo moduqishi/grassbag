@@ -386,6 +386,69 @@ export default function App(){return <Text background={color}>{flag}</Text>}''',
     expect(report.checks.map((item) => item.id), contains('source_only'));
     expect(report.renderedNodeCount, 0);
   });
+  test('parallel copies hold distinct snapshots across catalog reloads', () async {
+    final saved = await _build(_demo, approve: _yes);
+    expect(saved['saved'], isTrue);
+    final original = registry.customApps.single;
+    final versions = [original, original.copyWith(files: {'index.tsx': _v2})];
+    final copies = await Future.wait(versions.map(registry.duplicateApp));
+    expect(copies.map((p) => p.id).toSet(), hasLength(2));
+    expect(copies.map((p) => p.name).toSet(), hasLength(2));
+    expect(registry.customApps, hasLength(3));
+    await registry.ensureLoaded(force: true);
+    expect(registry.customApps, hasLength(3));
+    expect(registry.findById(original.id)!.files['index.tsx'], _demo);
+    for (var i = 0; i < copies.length; i++) {
+      final loaded = registry.findById(copies[i].id)!;
+      expect(loaded.files['index.tsx'], versions[i].files['index.tsx']);
+      expect(loaded.updatedAtMs, copies[i].updatedAtMs);
+      expect(loaded.requiresSkillConsent, isTrue);
+      expect(registry.previousVersion(loaded.id), isNull);
+    }
+  });
+
+  test('copy identity fits the AI contract and cannot be reused after deletion', () async {
+    await _build(_demo, approve: _yes);
+    final original = registry.customApps.single.copyWith(id: 'a' * 128);
+    final copy = await registry.duplicateApp(original);
+    expect(copy.id, matches(RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$')));
+    await registry.deleteCustomApp(copy.id);
+    final again = await registry.duplicateApp(original);
+    expect(again.id, isNot(copy.id));
+    expect(again.requiresSkillConsent, isTrue);
+    final imported = (await registry.installReviewed([original])).single;
+    final externalCopy = await registry.duplicateApp(imported);
+    expect(externalCopy.importedCopy, isTrue);
+    expect(externalCopy.id, isNot(imported.id));
+    expect(externalCopy.requiresSkillConsent, isTrue);
+  });
+
+  testWidgets('project menu creates a copy without launching the original or granting actions',
+      (tester) async {
+    final saved = await tester.runAsync(() => _build(_demo, approve: _yes));
+    expect(saved?['saved'], isTrue);
+    final source = registry.customApps.single;
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    await mount(tester, c, const MiniAppsCenterPage());
+    final menu = find.byTooltip('每日记录的更多操作');
+    await Scrollable.ensureVisible(tester.element(menu), alignment: .5);
+    await settle(tester);
+    expect(tester.getSize(menu).shortestSide, greaterThanOrEqualTo(44));
+    await tester.tap(menu);
+    await settle(tester);
+    await tap(tester, '创建副本并定制');
+    expect(registry.customApps, hasLength(2));
+    final copy = registry.customApps.firstWhere((app) => app.id != source.id);
+    expect(copy.name, '每日记录（副本）');
+    expect(copy.files, source.files);
+    expect(copy.requiresSkillConsent, isTrue);
+    expect(find.byType(MiniAppsCenterPage), findsOneWidget);
+    expect(find.byType(GbMiniAppHostRunner), findsNothing);
+    expect(c.read(appProvider).pendingLaunchMiniApp, isNull);
+    await teardown(tester);
+  });
+
   testWidgets('real hub: clipboard import is inert until confirmed and never launches itself',
       (tester) async {
     final c = ProviderContainer();

@@ -1062,10 +1062,13 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
               ),
               title: const Text('创建副本并定制'),
               onTap: () async {
+                if (ModalRoute.of(sheetCtx)?.isCurrent != true) return;
                 Navigator.of(sheetCtx).pop();
-                final copy = await _registry.duplicateApp(pkg);
-                if (mounted) {
-                  appCtrl.showToast('已创建副本「${copy.name}」', tone: ToastTone.ok);
+                try {
+                  final copy = await _registry.duplicateApp(pkg);
+                  if (mounted) appCtrl.showToast('已创建副本「${copy.name}」', tone: ToastTone.ok);
+                } catch (_) {
+                  if (mounted) appCtrl.showToast('副本未保存，请检查本机存储后重试', tone: ToastTone.error);
                 }
               },
             ),
@@ -1420,65 +1423,67 @@ class _MiniAppCard extends StatelessWidget {
                   iconSize: 18,
                   filled: true,
                 ),
-                const Spacer(),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                  decoration: ShapeDecoration(
-                    color: package.isScripting
-                        ? t.dusk.withValues(alpha: 0.14)
-                        : (package.builtIn ? t.fill2 : t.primarySoft),
-                    shape: const StadiumBorder(),
-                  ),
-                  child: Text(
-                    package.isScripting
-                        ? 'TSX'
-                        : (package.builtIn ? '官方示例' : '自定义'),
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w700,
-                      color: package.isScripting
-                          ? t.dusk
-                          : (package.builtIn ? t.text3 : t.primary),
-                    ),
-                  ),
-                ),
-                if (permCount > 0) ...[
-                  const SizedBox(width: 4),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                    decoration: ShapeDecoration(
-                      color: t.fill2,
-                      shape: const StadiumBorder(),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(CupertinoIcons.lock_shield, size: 10, color: t.text3),
-                        const SizedBox(width: 2),
-                        Text(
-                          '$permCount',
+                const SizedBox(width: 4),
+                Expanded(
+                  child: Wrap(
+                    alignment: WrapAlignment.end,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 4,
+                    runSpacing: 4,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                        decoration: ShapeDecoration(
+                          color: package.isScripting
+                              ? t.dusk.withValues(alpha: 0.14)
+                              : (package.builtIn ? t.fill2 : t.primarySoft),
+                          shape: const StadiumBorder(),
+                        ),
+                        child: Text(
+                          package.isScripting
+                              ? 'TSX'
+                              : (package.builtIn ? '官方示例' : '自定义'),
                           style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w600,
-                            color: t.text3,
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: package.isScripting
+                                ? t.dusk
+                                : (package.builtIn ? t.text3 : t.primary),
                           ),
                         ),
-                      ],
-                    ),
+                      ),
+                      if (permCount > 0)
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                          decoration: ShapeDecoration(
+                            color: t.fill2,
+                            shape: const StadiumBorder(),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(CupertinoIcons.lock_shield, size: 10, color: t.text3),
+                              const SizedBox(width: 2),
+                              Text(
+                                '$permCount',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w600,
+                                  color: t.text3,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
                   ),
-                ],
-                const SizedBox(width: 4),
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: onMore,
-                  child: Padding(
-                    padding: const EdgeInsets.all(4),
-                    child: Icon(
-                      CupertinoIcons.ellipsis_circle,
-                      size: 18,
-                      color: t.text3,
-                    ),
-                  ),
+                ),
+                IconButton(
+                  tooltip: '${package.name}的更多操作',
+                  onPressed: onMore,
+                  constraints: const BoxConstraints.tightFor(width: 48, height: 48),
+                  padding: EdgeInsets.zero,
+                  icon: Icon(CupertinoIcons.ellipsis_circle, size: 18, color: t.text3),
                 ),
               ],
             ),

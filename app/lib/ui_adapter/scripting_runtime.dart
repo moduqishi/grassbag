@@ -418,6 +418,7 @@ class ScriptingEngine extends ChangeNotifier {
     this.colorSchemeProvider,
     this.onExitRequested,
     this.restrictedPreview = false,
+    this.isolationLabel = '试用中已隔离',
   }) : _hostBindingsBuilder = hostBindingsBuilder;
 
   final Map<String, String> files;
@@ -426,7 +427,9 @@ class ScriptingEngine extends ChangeNotifier {
   final String Function()? colorSchemeProvider;
   final VoidCallback? onExitRequested;
 
-  /// In a pre-install trial, the renderer must not open URLs, load remote
+  final String isolationLabel;
+
+  /// In a trial or offline shortcut, do not open URLs or load remote
   /// images or access platform UI, even when script bindings are isolated.
   final bool restrictedPreview;
 

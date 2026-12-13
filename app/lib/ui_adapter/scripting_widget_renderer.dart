@@ -388,7 +388,7 @@ class _ScNodeWidget extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (engine.restrictedPreview && !node.previewSafe) {
-      return Text('试用中已隔离：${node.tag}', style: TextStyle(color: GrassBagTokens.of(context).text3));
+      return Text('${engine.isolationLabel}：${node.tag}', style: TextStyle(color: GrassBagTokens.of(context).text3));
     }
     if (_asBool(props['hidden'])) return const SizedBox.shrink();
 

@@ -189,6 +189,7 @@ class GrassBagApp extends ConsumerStatefulWidget {
 class _GrassBagAppState extends ConsumerState<GrassBagApp>
     with WidgetsBindingObserver {
   bool? _lastOverlayDark;
+  final _miniAppWindow = MiniAppHomeObserver();
 
   @override
   void initState() {
@@ -281,6 +282,7 @@ class _GrassBagAppState extends ConsumerState<GrassBagApp>
             value: overlayStyle,
             child: MaterialApp(
               navigatorKey: grassBagNavigatorKey,
+              navigatorObservers: [_miniAppWindow],
               title: 'GrassBag',
               debugShowCheckedModeBanner: false,
               scrollBehavior: const GrassBagScrollBehavior(),

@@ -34,6 +34,7 @@ import '../detail/session_detail_page.dart';
 import '../drawer/sessions_drawer.dart';
 import '../features/all_features_page.dart';
 import '../features/jobs_page.dart';
+import '../features/mini_app_home_entry.dart';
 import '../features/mini_app_review.dart';
 import '../features/mini_app_studio_ide.dart';
 import '../features/plugins_center_page.dart';
@@ -157,6 +158,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   void initState() {
     super.initState();
     _reviewController = ref.read(appProvider.notifier);
+    _reviewController.onMiniAppHomeWake = _onHomeWake;
     _reviewController.reviewMiniAppBuild = _confirmProject;
     _reviewController.reviewMiniAppSkill = _confirmSkill;
     WidgetsBinding.instance.addObserver(this);
@@ -203,6 +205,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         );
       }
       unawaited(_reviewPendingMiniApps());
+      _onHomeWake();
       final pendingApp = ref.read(appProvider.notifier).consumePendingLaunchMiniAppWithMode();
       if (pendingApp != null) {
         _openImportedMiniApp(
@@ -211,6 +214,16 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
         );
       }
     });
+  }
+
+  late final _homeEntry = MiniAppHomeEntry(
+    splashCovered: () => widget.isSplashCovered,
+    reviewing: () => _reviewingMiniApp,
+    beforeOpen: _dismissKeyboardAndPopovers,
+  );
+
+  void _onHomeWake() {
+    if (mounted) unawaited(_homeEntry.consume(context, ref));
   }
 
   bool _reviewingMiniApp = false;
@@ -284,7 +297,10 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
   void didUpdateWidget(covariant GrassBagShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isSplashCovered && !widget.isSplashCovered) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_reviewPendingMiniApps()));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(_reviewPendingMiniApps());
+        _onHomeWake();
+      });
       _schedulePhoneDrawerPrewarm();
     }
   }
@@ -308,6 +324,7 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
       }
     } else if (state == AppLifecycleState.resumed) {
       ref.read(appProvider.notifier).handleAppResumed();
+      _onHomeWake();
     } else if (state == AppLifecycleState.detached) {
       ref.read(appProvider.notifier).handleAppDetached();
     }
@@ -315,6 +332,9 @@ class _GrassBagShellState extends ConsumerState<GrassBagShell>
 
   @override
   void dispose() {
+    if (_reviewController.onMiniAppHomeWake == _onHomeWake) {
+      _reviewController.onMiniAppHomeWake = null;
+    }
     if (_reviewController.reviewMiniAppBuild == _confirmProject) {
       _reviewController.reviewMiniAppBuild = null;
     }

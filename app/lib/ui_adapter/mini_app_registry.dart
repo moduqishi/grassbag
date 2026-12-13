@@ -5,6 +5,8 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import '../data/grassbag_storage.dart';
+import '../services/native_bridge.dart';
+import 'mini_app_home.dart';
 import 'mini_app_permissions.dart';
 import 'scripting_package_importer.dart';
 import 'ui_protocol.dart';
@@ -122,6 +124,9 @@ class GbMiniAppRegistry extends ChangeNotifier {
       for (final a in _customApps)
         if (a.id != stamped.id) a
     ]);
+    if (old != null && old.isScripting && !old.builtIn && !old.importedCopy) {
+      unawaited(GrassBagNativeBridge.instance.retireMiniAppHome(MiniAppHome.prefix(old.id)));
+    }
     if (old != null &&
         (!mapEquals(old.files, stamped.files) ||
             old.name != stamped.name ||
@@ -160,6 +165,7 @@ class GbMiniAppRegistry extends ChangeNotifier {
         if (next.length == _customApps.length) return;
         await _persist(next);
         _previous.remove(id);
+        await GrassBagNativeBridge.instance.retireMiniAppHome(MiniAppHome.prefix(id));
         await GrassBagStorage.instance.clearMiniAppState(id);
         await GrassBagStorage.instance.clearMiniAppKv(id);
         await GbMiniAppPermissionManager.instance.revokeAll(id);

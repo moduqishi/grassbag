@@ -896,6 +896,46 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
     );
   }
 
+  bool _pinning = false;
+
+  Future<void> _pinHome(GbMiniAppPackage pkg) async {
+    if (_pinning || !mounted) return;
+    final ctrl = ref.read(appProvider.notifier);
+    final original = ref.read(appProvider);
+    bool current() => mounted &&
+        !ref.read(appProvider).isTemporaryChat &&
+        ref.read(appProvider).activeHostId == original.activeHostId &&
+        identical(_registry.findById(pkg.id), pkg);
+
+    if (original.isTemporaryChat || !current() || !MiniAppHome.eligible(pkg)) return;
+    _pinning = true;
+    try {
+      final agreed = await showGrassBagConfirmDialog(context,
+        title: '添加「${pkg.name}」到桌面？',
+        message: '桌面会显示名称和图标。点开后直接运行当前版本，使用工坊中这份小程序的本机数据，不连接对话或主机。修改项目后需重新添加。',
+        confirmLabel: '继续添加',
+        cancelLabel: '取消');
+      if (!agreed || !mounted) return;
+      final ticket = await MiniAppHome.ticket(pkg);
+      if (!current()) {
+        if (mounted) ctrl.showToast('项目或会话已变化，请重新核对', tone: ToastTone.warn);
+        return;
+      }
+      final response = await GrassBagNativeBridge.instance.pinMiniAppHome(ticket, pkg.name);
+      if (!current()) return;
+      final message = switch (response) {
+        'requested' => '已请求添加，请在系统桌面确认',
+        'pinned' => '当前版本已有桌面快捷方式',
+        'unsupported' => '当前桌面不支持添加快捷方式，可在工坊打开',
+        _ => '暂时无法添加，请解锁设备后重试',
+      };
+      ctrl.showToast(message, tone: response == 'requested' || response == 'pinned'
+          ? ToastTone.info : ToastTone.warn);
+    } finally {
+      _pinning = false;
+    }
+  }
+
   Future<void> _showAppMenu(GbMiniAppPackage pkg) async {
     final appCtrl = ref.read(appProvider.notifier);
     final tier = ref.read(appProvider).glassTier;
@@ -926,6 +966,22 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                 _launchApp(pkg);
               },
             ),
+            if (GrassBagNativeBridge.instance.isAndroidNative &&
+                !ref.read(appProvider).isTemporaryChat && MiniAppHome.eligible(pkg))
+              GrassBagListTile(
+                key: const ValueKey('miniapp-pin-home'),
+                leading: GrassBagSquircleIcon(
+                  icon: CupertinoIcons.plus_app,
+                  color: t.primary,
+                  size: 32, iconSize: 15,
+                ),
+                title: const Text('添加到桌面'),
+                subtitle: const Text('直接打开本机版，保留这份小程序的数据'),
+                onTap: () {
+                  Navigator.of(sheetCtx).pop();
+                  unawaited(_pinHome(pkg));
+                },
+              ),
             if (!pkg.builtIn && ScriptingRunLink.canPreview(pkg) && !ref.read(appProvider).isTemporaryChat)
               GrassBagListTile(
                 leading: GrassBagSquircleIcon(

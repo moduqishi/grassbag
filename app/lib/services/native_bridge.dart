@@ -2087,6 +2087,23 @@ class GrassBagNativeBridge {
     return null;
   }
 
+  /// These are application-owned launcher IPCs. Do not route URL/file imports
+  /// or user-controlled event payloads through the private shortcut slot.
+  Future<String> pinMiniAppHome(String key, String label) async {
+    if (!isAndroidNative) return 'unsupported';
+    return await _safeInvoke<String>('miniapp.pinHome',
+        {'key': key, 'label': label}) ?? 'unavailable';
+  }
+
+  Future<String?> takeMiniAppHome() async =>
+      isAndroidNative ? await _safeInvoke<String>('miniapp.takeHome') : null;
+
+  Future<void> retireMiniAppHome(String prefix) async {
+    if (isAndroidNative) {
+      await _safeInvoke<void>('miniapp.retireHome', {'prefix': prefix});
+    }
+  }
+
   Future<List<IncomingScriptingPayload>> takePendingScriptingImports() async {
     final out = <IncomingScriptingPayload>[];
     if (kIsWeb) {

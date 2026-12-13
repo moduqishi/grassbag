@@ -6076,7 +6076,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     try {
       _nativeSub = native.events.listen((evt) {
         if (!mounted) return;
-        if (evt.type == 'runtime_progress') {
+        if (evt.type == 'miniapp.home') {
+          // Never accept identity or launch parameters from the notification.
+          onMiniAppHomeWake?.call();
+        } else if (evt.type == 'runtime_progress') {
           final nextPct = (evt.data['percent'] as num?)?.toInt() ?? 0;
           final nextMsg = evt.data['message']?.toString() ?? '';
           final nextStage = evt.data['stage']?.toString() ?? '';
@@ -8393,6 +8396,7 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _chatProjectChanges.value++;
   }
 
+  void Function()? onMiniAppHomeWake;
   MiniAppBuildApproval? reviewMiniAppBuild;
   MiniAppSkillApproval? reviewMiniAppSkill;
   final _miniAppReviews = MiniAppReviewQueue();

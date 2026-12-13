@@ -38,6 +38,8 @@ class MiniAppHostBridge {
     this.aiResponder,
     this.persistKv = true,
     this.validationOnly = false,
+    this.homeShortcut = false,
+    this.stillInstalled,
     this.trialParameters = const {},
   }) : sandbox = MiniAppFileSandbox(package.id);
 
@@ -70,6 +72,11 @@ class MiniAppHostBridge {
   })? aiResponder;
   final bool persistKv;
   final bool validationOnly;
+  /// Offline, installed-app entry. This deliberately differs from both the
+  /// empty trial Storage and the fully connected foreground Studio host.
+  final bool homeShortcut;
+  final bool Function()? stillInstalled;
+
   /// Preview only. A launch URL cannot impersonate another script or turn
   /// the isolated bridge into the installed app's persistent host.
   final Map<String, String> trialParameters;
@@ -80,7 +87,7 @@ class MiniAppHostBridge {
   static final Map<String, dynamic> _sharedKv = <String, dynamic>{};
   final _privateSharedKv = <String, dynamic>{};
   Map<String, dynamic> get _sharedKvCache =>
-      validationOnly || package.requiresSkillConsent ? _privateSharedKv : _sharedKv;
+      validationOnly || homeShortcut || package.requiresSkillConsent ? _privateSharedKv : _sharedKv;
   static final Map<String, ScriptingCallable> _scriptSessionServices =
       <String, ScriptingCallable>{};
   final Map<String, Map<String, Object?>> _liveActivities = <String, Map<String, Object?>>{};
@@ -103,6 +110,13 @@ class MiniAppHostBridge {
     if (_kvHydrated || validationOnly) return;
     _kvHydrated = true;
     await GbMiniAppPermissionManager.instance.ensureLoaded();
+    if (homeShortcut) {
+      if (persistKv && !_disposed && _isSyncPermitted(GbMiniAppPermission.storage)) {
+        final loaded = await GrassBagStorage.instance.loadMiniAppKv(package.id);
+        if (!_disposed && stillInstalled?.call() != false) _kvCache.addAll(loaded);
+      }
+      return;
+    }
     // Always sync bundled package sources & binary assets into `Script.directory`
     // so real exported `.scripting` packages accessing `Path.join(Script.directory, ...)` work immediately.
     if (package.files.isNotEmpty) {
@@ -145,7 +159,7 @@ class MiniAppHostBridge {
     if (!persistKv || validationOnly || _disposed) return;
     _kvSaveTimer?.cancel();
     _kvSaveTimer = Timer(const Duration(milliseconds: 120), () {
-      if (_disposed) return;
+      if (_disposed || stillInstalled?.call() == false) return;
       unawaited(
         GrassBagStorage.instance.saveMiniAppKv(
           package.id,
@@ -167,7 +181,7 @@ class MiniAppHostBridge {
   Future<void> flushStorageNow() async {
     _kvSaveTimer?.cancel();
     _kvSaveTimer = null;
-    if (!persistKv || validationOnly || _disposed) return;
+    if (!persistKv || validationOnly || _disposed || stillInstalled?.call() == false) return;
     await GrassBagStorage.instance.saveMiniAppKv(
       package.id,
       Map<String, dynamic>.from(_kvCache),
@@ -175,6 +189,11 @@ class MiniAppHostBridge {
   }
 
   void dispose() {
+    // A fast Back must not cancel the last edit in an installed app. Never
+    // write a stale runner's pending snapshot after deletion/replacement.
+    if (stillInstalled != null && _kvSaveTimer?.isActive == true) {
+      unawaited(flushStorageNow());
+    }
     _disposed = true;
     _kvSaveTimer?.cancel();
     for (final ws in List<MiniAppWebSocketHandle>.of(_openWebSockets)) {
@@ -206,6 +225,10 @@ class MiniAppHostBridge {
   }
 
   bool _isSyncPermitted(GbMiniAppPermission perm) {
+    if (homeShortcut && (_disposed || perm != GbMiniAppPermission.storage ||
+        stillInstalled?.call() == false)) {
+      return false;
+    }
     final mgr = GbMiniAppPermissionManager.instance;
     if (mgr.isEffectiveGranted(package.id, perm)) return true;
     if (perm.autoGrantByDefault &&
@@ -249,6 +272,31 @@ class MiniAppHostBridge {
 
   /// Builds the full global + `"scripting"` / `"grassbag"` module host bindings dictionary.
   Map<String, Object?> buildBindings(ScriptingEngine engine) {
+    if (homeShortcut) {
+      // An allow-list, not a clone of the connected environment with some
+      // methods deleted. A shortcut carries no runtime grants or parameters.
+      final storage = _buildStorageApi();
+      return <String, Object?>{
+        'Navigation': _buildNavigationApi(engine),
+        'Storage': storage,
+        'localStorage': storage,
+        'Script': <String, Object?>{
+          'name': package.name,
+          'id': package.id,
+          'env': 'index',
+          'queryParameters': const <String, Object?>{},
+          'invocation': Map<String, Object?>.unmodifiable({
+            'id': MiniAppCrypto.randomUuidV4(),
+            'source': 'other',
+            'caller': null,
+          }),
+          'exit': ScriptingHostFunction.sync((args) {
+            engine.requestExit(args.firstOrNull);
+            return null;
+          }),
+        },
+      };
+    }
     if (validationOnly) {
       // Explicit allow-list. No shared Storage, keychain, disk hydration, HTTP,
       // real host or phone, live skill registration, OS prompts or UI callbacks.
@@ -472,7 +520,7 @@ class MiniAppHostBridge {
     void persistDomain(bool shared) {
       if (!shared) {
         _scheduleKvPersist();
-      } else if (persistKv && !_disposed && !validationOnly && !package.requiresSkillConsent) {
+      } else if (persistKv && !_disposed && !validationOnly && !homeShortcut && !package.requiresSkillConsent) {
         unawaited(
           GrassBagStorage.instance.saveMiniAppKv(
             '__gb_shared__',
@@ -495,6 +543,7 @@ class MiniAppHostBridge {
       final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
       if (key.isEmpty) return false;
       final shared = args.length > 2 && isSharedOpt(args[2]);
+      if (homeShortcut && shared) return false;
       final val = args.length > 1 ? _cloneJsonSafe(args[1]) : null;
       final store = storeFor(shared);
       if (val == null) {
@@ -511,6 +560,7 @@ class MiniAppHostBridge {
       final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
       if (key.isEmpty) return false;
       final shared = args.length > 2 && isSharedOpt(args[2]);
+      if (homeShortcut && shared) return false;
       final bytes = _coerceBytes(args.length > 1 ? args[1] : null);
       storeFor(shared)[key] = <String, Object?>{
         '__gb_stored_data_b64__': base64Encode(bytes),
@@ -542,6 +592,7 @@ class MiniAppHostBridge {
       if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
       final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
       final shared = args.length > 1 && isSharedOpt(args[1]);
+      if (homeShortcut && shared) return false;
       final removed = storeFor(shared).remove(key) != null;
       persistDomain(shared);
       return removed;
@@ -550,6 +601,7 @@ class MiniAppHostBridge {
     Object? clearFn(List<Object?> args) {
       if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
       final shared = args.isNotEmpty && isSharedOpt(args[0]);
+      if (homeShortcut && shared) return false;
       storeFor(shared).clear();
       persistDomain(shared);
       return true;
@@ -567,10 +619,12 @@ class MiniAppHostBridge {
       'contains': ScriptingHostFunction.sync((args) {
         final key = args.isNotEmpty ? args[0]?.toString() ?? '' : '';
         final shared = args.length > 1 && isSharedOpt(args[1]);
+        if (!_isSyncPermitted(GbMiniAppPermission.storage)) return false;
         return storeFor(shared).containsKey(key);
       }),
       'keys': ScriptingHostFunction.sync((args) {
         final shared = args.isNotEmpty && isSharedOpt(args[0]);
+        if (!_isSyncPermitted(GbMiniAppPermission.storage)) return const <String>[];
         return storeFor(shared).keys.toList();
       }),
       'clear': ScriptingHostFunction.sync(clearFn),

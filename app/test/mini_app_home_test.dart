@@ -1,0 +1,484 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:grassbag/data/grassbag_storage.dart';
+import 'package:grassbag/main.dart' show GrassBagApp;
+import 'package:grassbag/state/app_state.dart';
+import 'package:grassbag/theme/grassbag_theme.dart';
+import 'package:grassbag/ui/features/mini_apps_page.dart';
+import 'package:grassbag/ui/shell/grassbag_shell.dart';
+import 'package:grassbag/ui_adapter/ui_adapter.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+const _source = '''
+import { Storage, Text, Button, VStack, useState } from "scripting"
+export default function Daily() {
+  const [n, setN] = useState(Storage.get("count") ?? 0)
+  function inc() {
+    Storage.set("count", n+1)
+    setN(n+1)
+  }
+  return <VStack>
+    <Text>{"轮次" + n}</Text>
+    <Button title="记一轮" action={inc} />
+  </VStack>
+}''';
+
+GbMiniAppPackage _daily({String id = 'daily'}) =>
+    createBlankScriptingTemplate().copyWith(
+        id: id,
+        name: '每日记录',
+        permissions: const ['storage'],
+        files: const {'index.tsx': _source});
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final registry = GbMiniAppRegistry.instance;
+  final store = GrassBagStorage.instance;
+  final permissions = GbMiniAppPermissionManager.instance;
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  const channel = MethodChannel('dev.grassbag/native');
+  final calls = <MethodCall>[];
+  String? pending;
+  String pinResult = 'requested';
+  Completer<String?>? delay;
+  setUp(() {
+    GrassBagController.disableAutoAppUpdateCheck = true;
+    SharedPreferences.setMockInitialValues({});
+    store.resetCacheForTest();
+    registry.resetForTest();
+    GbMiniAppSkillRegistry.instance.resetForTest();
+    permissions.resetForTest();
+    calls.clear();
+    pending = null;
+    delay = null;
+    pinResult = 'requested';
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method.startsWith('miniapp.')) calls.add(call);
+      if (call.method == 'miniapp.pinHome') return pinResult;
+      if (call.method == 'miniapp.takeHome') {
+        if (delay != null) return delay!.future;
+        final ticket = pending;
+        pending = null;
+        return ticket;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  });
+
+  Future<GbMiniAppPackage> install([String id = 'daily']) async {
+    await registry.upsertCustomApp(_daily(id: id));
+    return registry.findById(id)!;
+  }
+
+  Future<void> frames(WidgetTester t) async {
+    await t.pump();
+    for (int i = 0; i < 5; i++) {
+      await t.pump(const Duration(milliseconds: 110));
+    }
+    expect(t.takeException(), isNull);
+  }
+
+  Future<GrassBagController> app(WidgetTester t,
+      {bool temporary = false, bool fullGate = false}) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(412, 915);
+    addTearDown(t.view.reset);
+    final ctrl = GrassBagController();
+    final c =
+        ProviderContainer(overrides: [appProvider.overrideWith((_) => ctrl)]);
+    addTearDown(c.dispose);
+    ctrl.setGlassTier(GrassBagGlassTier.solid);
+    ctrl.state = ctrl.state
+        .copyWith(isTemporaryChat: temporary, onboardingCompleted: true);
+    await t.pumpWidget(UncontrolledProviderScope(
+        container: c, child: GrassBagApp(skipLaunchGate: !fullGate)));
+    await frames(t);
+    return ctrl;
+  }
+
+  Future<void> end(WidgetTester t) async {
+    await t.pumpWidget(const SizedBox.shrink());
+    await t.pump(const Duration(seconds: 16));
+  }
+
+  Future<void> wake(
+      WidgetTester t, GrassBagController ctrl, String? key) async {
+    pending = key;
+    ctrl.onMiniAppHomeWake!();
+    await frames(t);
+  }
+
+  Future<void> back(WidgetTester t) async {
+    await t.binding.handlePopRoute();
+    await frames(t);
+  }
+
+  final runner = find.byKey(const ValueKey('miniapp-home-runner'));
+  final pin = find.byKey(const ValueKey('miniapp-pin-home'));
+  Iterable<MethodCall> pins() =>
+      calls.where((c) => c.method == 'miniapp.pinHome');
+
+  test(
+      'only a unique installed, offline-capable revision can resolve a launcher ticket',
+      () async {
+    final app = await install();
+    final key = await MiniAppHome.ticket(app);
+    expect(key, matches(RegExp(r'^gbm-[a-f0-9]{32}-[a-f0-9]{32}$')));
+    expect(await MiniAppHome.resolve([app], key), same(app));
+    expect(await MiniAppHome.resolve([app, app], key), isNull);
+    for (final bad in [
+      '',
+      app.name,
+      app.id,
+      'scripting://run/每日记录',
+      '$key?x=1',
+      _source
+    ]) {
+      expect(await MiniAppHome.resolve([app], bad), isNull);
+    }
+    for (final bad in [
+      app.copyWith(id: 'daily2'),
+      app.copyWith(name: '改名'),
+      app.copyWith(updatedAtMs: app.updatedAtMs + 1),
+      app.copyWith(files: const {
+        'index.tsx': _source,
+        'extra.ts': 'export const value = 7;'
+      }),
+    ]) {
+      expect(await MiniAppHome.resolve([bad], key), isNull);
+    }
+    for (final blocked in [
+      app.copyWith(builtIn: true),
+      app.copyWith(id: 'gb-import-review'),
+      app.copyWith(id: '__gb_shared__'),
+      app.copyWith(updatedAtMs: 0),
+      app.copyWith(
+          entryFile: 'widget.tsx',
+          widgetFile: 'widget.tsx',
+          files: const {'widget.tsx': _source}),
+      app.copyWith(permissions: const ['unknown']),
+      app.copyWith(permissions: const ['storage', 'network']),
+      app.copyWith(files: const {'index.tsx': 'GrassBag.ai.complete("noop")'}),
+    ]) {
+      expect(MiniAppHome.eligible(blocked), isFalse);
+    }
+    registry.resetForTest();
+    await registry.ensureLoaded();
+    expect((await MiniAppHome.resolve(registry.customApps, key))?.id, app.id);
+  });
+
+  test(
+      'offline installed bindings cannot reach a host, global Storage or revoked data',
+      () async {
+    final pkg = await install();
+    final bridge = MiniAppHostBridge(
+        package: pkg,
+        homeShortcut: true,
+        stillInstalled: () => identical(registry.findById(pkg.id), pkg));
+    final engine = ScriptingEngine(
+        files: pkg.files,
+        entryFile: pkg.entryFile,
+        hostBindingsBuilder: bridge.buildBindings,
+        restrictedPreview: true);
+    addTearDown(engine.dispose);
+    addTearDown(bridge.dispose);
+    await store.saveMiniAppKv('__gb_shared__', {'visible': 9});
+    await store.saveMiniAppKv(pkg.id, {'count': 2});
+    await bridge.hydrate();
+    final bindings = bridge.buildBindings(engine);
+    expect(bindings.keys,
+        unorderedEquals(['Storage', 'localStorage', 'Script', 'Navigation']));
+    final storage = bindings['Storage'] as Map;
+    Object? call(String fn, List<Object?> args) =>
+        (storage[fn] as ScriptingCallable).callSync(args);
+    expect(call('get', ['count']), 2);
+    expect(
+        call('get', [
+          'visible',
+          {'shared': true}
+        ]),
+        isNull);
+    expect(
+        call('set', [
+          'visible',
+          5,
+          {'shared': true}
+        ]),
+        false);
+    expect(await store.loadMiniAppKv('__gb_shared__'), {'visible': 9});
+    await permissions.setGrant(
+        pkg.id, GbMiniAppPermission.storage, GbPermissionGrant.denied);
+    expect(call('get', ['count']), isNull);
+    expect(call('set', ['count', 9]), false);
+    expect(call('contains', ['count']), false);
+    expect(call('keys', []), isEmpty);
+    expect(await store.loadMiniAppKv(pkg.id), {'count': 2});
+  });
+
+  test(
+      'fast close persists last edit, retirement never resurrects a removed namespace',
+      () async {
+    final pkg = await install();
+    Future<MiniAppHostBridge> edit(int count) async {
+      final bridge = MiniAppHostBridge(
+          package: pkg,
+          homeShortcut: true,
+          stillInstalled: () => identical(registry.findById(pkg.id), pkg));
+      final engine = ScriptingEngine(
+          files: pkg.files,
+          entryFile: pkg.entryFile,
+          hostBindingsBuilder: bridge.buildBindings,
+          restrictedPreview: true);
+      addTearDown(engine.dispose);
+      await bridge.hydrate();
+      final storage = bridge.buildBindings(engine)['Storage'] as Map;
+      (storage['set'] as ScriptingCallable).callSync(['count', count]);
+      return bridge;
+    }
+
+    (await edit(5)).dispose();
+    await Future<void>.delayed(Duration.zero);
+    expect(await store.loadMiniAppKv(pkg.id), {'count': 5});
+    final stale = await edit(6);
+    await registry.deleteCustomApp(pkg.id);
+    stale.dispose();
+    await Future<void>.delayed(Duration.zero);
+    expect(await store.loadMiniAppKv(pkg.id), isEmpty);
+  });
+
+  testWidgets(
+      'real Studio menu: Cancel never calls launcher, continue requests pin, never claims acceptance',
+      (t) async {
+    final result =
+        (await t.runAsync(() => GbMiniAppTestRunner.handleDshMiniAppRpc(
+            op: 'build',
+            payload: {
+              'appId': 'daily',
+              'name': '每日记录',
+              'files': {'index.tsx': _source}
+            },
+            approveBuild: (_) async => true)))!;
+    expect(result['saved'], true);
+    final pkg = registry.findById('daily')!;
+    expect(pkg.requiresSkillConsent, isTrue);
+    await app(t);
+    final nav = Navigator.of(t.element(find.byType(GrassBagShell)));
+    unawaited(nav.push(
+        MaterialPageRoute<void>(builder: (_) => const MiniAppsCenterPage())));
+    await frames(t);
+    Future<void> ask() async {
+      final menu = find.byTooltip('每日记录的更多操作');
+      await Scrollable.ensureVisible(t.element(menu), alignment: .5);
+      await frames(t);
+      await t.tap(menu);
+      await frames(t);
+      await t.ensureVisible(pin);
+      await t.tap(pin);
+      await frames(t);
+    }
+
+    await ask();
+    expect(pins(), isEmpty);
+    await t.tap(find.text('取消').last);
+    await frames(t);
+    expect(pins(), isEmpty);
+    await ask();
+    await t.tap(find.text('继续添加').last);
+    await frames(t);
+    expect(pins().single.arguments,
+        {'key': await MiniAppHome.ticket(pkg), 'label': pkg.name});
+    expect(runner, findsNothing);
+    expect(find.text('已请求添加，请在系统桌面确认'), findsOneWidget);
+    pinResult = 'unsupported';
+    await ask();
+    await t.tap(find.text('继续添加').last);
+    await frames(t);
+    expect(pins(), hasLength(2));
+    expect(find.text('当前桌面不支持添加快捷方式，可在工坊打开'), findsOneWidget);
+    await end(t);
+  });
+
+  testWidgets(
+      'Studio and shortcut use the same saved namespace without overlapping fullscreen runners',
+      (t) async {
+    final pkg = await install('gb-home-fixture-roundtrip');
+    final key = await MiniAppHome.ticket(pkg);
+    final ctrl = await app(t);
+    final nav = Navigator.of(t.element(find.byType(GrassBagShell)));
+    unawaited(nav.push(
+        MaterialPageRoute<void>(builder: (_) => const MiniAppsCenterPage())));
+    await frames(t);
+    Future<void> ordinary() async {
+      final menu = find.byTooltip('每日记录的更多操作');
+      await Scrollable.ensureVisible(t.element(menu), alignment: .5);
+      await frames(t);
+      await t.tap(menu);
+      await frames(t);
+      await t.tap(find.text('立即运行').last);
+      await frames(t);
+      expect(
+          t
+              .widget<GbMiniAppHostRunner>(find.byType(GbMiniAppHostRunner))
+              .homeShortcut,
+          isFalse);
+    }
+
+    await ordinary();
+    expect(find.text('轮次0'), findsOneWidget);
+    await t.tap(find.text('记一轮'));
+    await frames(t);
+    await wake(t, ctrl, key);
+    expect(
+        find.byType(GbMiniAppHostRunner, skipOffstage: false), findsOneWidget);
+    expect(runner, findsNothing);
+    await back(t);
+    await wake(t, ctrl, null);
+    expect(runner, findsNothing);
+    await wake(t, ctrl, key);
+    expect(runner, findsOneWidget);
+    expect(find.text('轮次1'), findsOneWidget);
+    await t.tap(find.text('记一轮'));
+    await frames(t);
+    await back(t);
+    await ordinary();
+    expect(find.text('轮次2'), findsOneWidget);
+    await end(t);
+  });
+
+  testWidgets(
+      'cold and warm real app share installed data, do not duplicate or cross project, Back restores shell',
+      (t) async {
+    final pkg = await install();
+    final other = await install('other');
+    await store.saveMiniAppKv(pkg.id, {'count': 7});
+    await store.saveMiniAppKv(other.id, {'count': 20});
+    final key = await MiniAppHome.ticket(pkg);
+    final second = await MiniAppHome.ticket(other);
+    pending = key;
+    registry.resetForTest();
+    final ctrl = await app(t);
+    expect(runner, findsOneWidget);
+    expect(t.widget<GbMiniAppHostRunner>(runner).homeShortcut, isTrue);
+    expect(find.text('轮次7'), findsOneWidget);
+    expect(find.byType(MiniAppsCenterPage), findsNothing);
+    expect(find.byType(GrassBagShell), findsNothing);
+    await t.tap(find.text('记一轮'));
+    await frames(t);
+    expect(find.text('轮次8'), findsOneWidget);
+    await wake(t, ctrl, key);
+    await wake(t, ctrl, second);
+    expect(
+        find.byType(GbMiniAppHostRunner, skipOffstage: false), findsOneWidget);
+    expect(find.text('轮次8'), findsOneWidget);
+    await back(t);
+    expect(find.byType(GrassBagShell), findsOneWidget);
+    expect(runner, findsNothing);
+    expect(await store.loadMiniAppKv(pkg.id), {'count': 8});
+    expect(await store.loadMiniAppKv(other.id), {'count': 20});
+    pending = key;
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await frames(t);
+    expect(find.text('轮次8'), findsOneWidget);
+    await back(t);
+    await wake(t, ctrl, second);
+    expect(find.text('轮次20'), findsOneWidget);
+    await end(t);
+  });
+
+  testWidgets(
+      'returning Android cold boot opens behind the real gate, revoked storage cannot give a false empty state',
+      (t) async {
+    final pkg = await install();
+    final ticket = await MiniAppHome.ticket(pkg);
+    pending = ticket;
+    final ctrl = await app(t, fullGate: true);
+    for (int i = 0; i < 10 && runner.evaluate().isEmpty; i++) {
+      await frames(t);
+    }
+    await frames(t);
+    expect(runner, findsOneWidget);
+    expect(find.text('轮次0'), findsOneWidget);
+    await back(t);
+    await t.pump(const Duration(seconds: 10));
+    await frames(t);
+    await permissions.setGrant(
+        pkg.id, GbMiniAppPermission.storage, GbPermissionGrant.denied);
+    await wake(t, ctrl, ticket);
+    expect(runner, findsNothing);
+    expect(pending, isNull);
+    await end(t);
+  });
+
+  testWidgets(
+      'modified, deleted and replacement IDs cannot reuse stale tickets or replay pending',
+      (t) async {
+    final first = await install();
+    final stale = await MiniAppHome.ticket(first);
+    final ctrl = await app(t);
+    await wake(t, ctrl, stale);
+    expect(runner, findsOneWidget);
+    final edited = await install();
+    await frames(t);
+    expect(runner, findsNothing);
+    await wake(t, ctrl, stale);
+    expect(runner, findsNothing);
+    final current = await MiniAppHome.ticket(edited);
+    await registry.deleteCustomApp(first.id);
+    await wake(t, ctrl, current);
+    expect(runner, findsNothing);
+    await install();
+    await wake(t, ctrl, current);
+    expect(runner, findsNothing);
+    final retired = calls.where((c) => c.method == 'miniapp.retireHome');
+    expect(retired, hasLength(2));
+    expect(retired.first.arguments, {'prefix': MiniAppHome.prefix(first.id)});
+    await end(t);
+  });
+
+  testWidgets(
+      'temporary, modal, payload and host change block shortcut without deferred replay',
+      (t) async {
+    final key = await MiniAppHome.ticket(await install());
+    final ctrl = await app(t, temporary: true);
+    await wake(t, ctrl, key);
+    expect(runner, findsNothing);
+    ctrl.state = ctrl.state.copyWith(isTemporaryChat: false);
+    await wake(t, ctrl, null);
+    expect(runner, findsNothing);
+    await wake(t, ctrl, 'scripting://run/每日记录');
+    expect(runner, findsNothing);
+    final context = t.element(find.byType(GrassBagShell));
+    unawaited(showDialog<void>(
+        context: context,
+        builder: (_) => const AlertDialog(title: Text('保持弹窗'))));
+    await frames(t);
+    await wake(t, ctrl, key);
+    expect(find.text('保持弹窗'), findsOneWidget);
+    expect(runner, findsNothing);
+    await back(t);
+    await wake(t, ctrl, null);
+    expect(runner, findsNothing);
+    final delayed = Completer<String?>();
+    delay = delayed;
+    ctrl.onMiniAppHomeWake!();
+    await t.pump();
+    ctrl.state = ctrl.state.copyWith(activeHostId: 'changed');
+    delay = null;
+    delayed.complete(key);
+    await frames(t);
+    expect(runner, findsNothing);
+    await wake(t, ctrl, key);
+    expect(runner, findsOneWidget);
+    ctrl.state = ctrl.state.copyWith(isTemporaryChat: true);
+    await frames(t);
+    expect(runner, findsNothing);
+    await end(t);
+  });
+}

@@ -18,6 +18,8 @@ import 'declarative_surface.dart';
 import 'flutter_impeller_backend.dart';
 import 'mini_app_capabilities.dart';
 import 'mini_app_floating_capsule.dart';
+import 'mini_app_home.dart';
+import 'mini_app_registry.dart';
 import 'mini_app_permissions.dart';
 import 'mini_app_skill_registry.dart';
 import 'mini_app_test_runner.dart';
@@ -462,6 +464,7 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
     required this.package,
     this.controller,
     this.embedded = false,
+    this.homeShortcut = false,
     this.onEditSchema,
     this.onAiTune,
     this.onSendPrompt,
@@ -472,6 +475,7 @@ class GbMiniAppHostRunner extends ConsumerStatefulWidget {
   final GbMiniAppPackage package;
   final GbMiniAppController? controller;
   final bool embedded;
+  final bool homeShortcut;
   final VoidCallback? onEditSchema;
   final ValueChanged<String>? onAiTune;
   final FutureOr<void> Function(String prompt)? onSendPrompt;
@@ -491,6 +495,20 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   String _lastScriptingSignature = '';
   bool _previewWidgetEntry = false;
   int _layoutSignal = 0;
+  MiniAppHomeObserver? _homeWindow;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!widget.embedded) {
+      final next = MiniAppHomeObserver.forWindow(Navigator.of(context));
+      if (_homeWindow != next) {
+        _homeWindow?.leave(this);
+        _homeWindow = next;
+        next?.enter(this);
+      }
+    }
+  }
 
   GbMiniAppController get _ctrl => widget.controller ?? _ownedController!;
 
@@ -546,8 +564,12 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
   void _bootScriptingEngine(GbMiniAppPackage pkg) {
     _disposeScripting();
     _lastScriptingSignature = _scriptingSignatureFor(pkg);
-    final bridge = MiniAppHostBridge(
+    bool current() => identical(GbMiniAppRegistry.instance.findById(pkg.id), pkg);
+    final bridge = widget.homeShortcut
+        ? MiniAppHostBridge(package: pkg, homeShortcut: true, stillInstalled: current)
+        : MiniAppHostBridge(
       package: pkg,
+      stillInstalled: !widget.embedded && current() ? current : null,
       contextGetter: () => mounted ? context : null,
       readAppState: () => mounted ? ref.read(appProvider) : null,
       readAppController: () => mounted ? ref.read(appProvider.notifier) : null,
@@ -583,13 +605,16 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
           ? pkg.files
           : <String, String>{activeEntry: ''},
       entryFile: activeEntry,
+      restrictedPreview: widget.homeShortcut,
+      isolationLabel: '桌面模式不支持，请在工坊中打开',
       hostBindingsBuilder: bridge.buildBindings,
       colorSchemeProvider: () {
         if (!mounted) return 'dark';
         return Theme.of(context).brightness == Brightness.dark ? 'dark' : 'light';
       },
       onExitRequested: () {
-        if (!widget.embedded && mounted) {
+        if (!widget.embedded && mounted &&
+            (!widget.homeShortcut || ModalRoute.isCurrentOf(context) == true)) {
           Navigator.of(context).maybePop();
         }
       },
@@ -600,7 +625,8 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
 
     unawaited(() async {
       await bridge.hydrate();
-      if (_scriptingEngine == engine && !engine.disposed) {
+      if (_scriptingEngine == engine && !engine.disposed &&
+          (!widget.homeShortcut || current())) {
         await engine.start();
       }
     }());
@@ -646,6 +672,7 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
 
   @override
   void dispose() {
+    _homeWindow?.leave(this);
     _disposeScripting();
     _ownedController?.dispose();
     super.dispose();
@@ -1087,11 +1114,13 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: GrassBagSecondaryGlassButton(
-                        label: '查看控制台',
-                        icon: CupertinoIcons.chevron_left_slash_chevron_right,
+                        label: widget.homeShortcut ? '关闭' : '查看控制台',
+                        icon: widget.homeShortcut ? CupertinoIcons.xmark : CupertinoIcons.chevron_left_slash_chevron_right,
                         height: 38,
                         tier: appState.glassTier,
-                        onTap: () => unawaited(_showScriptingConsoleSheet(appState.glassTier)),
+                        onTap: widget.homeShortcut
+                            ? () => Navigator.of(c).maybePop()
+                            : () => unawaited(_showScriptingConsoleSheet(appState.glassTier)),
                       ),
                     ),
                   ],
@@ -1102,11 +1131,13 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
         Widget buildEmptyBootView(BuildContext c) => GrassBagUiAdapter.of(c).buildEmptyState(
               c,
               icon: CupertinoIcons.sparkles,
-              title: engine.exited ? '脚本已执行完成' : '正在启动 Scripting 引擎…',
+              title: engine.exited ? '脚本已执行完成'
+                  : widget.homeShortcut ? widget.package.name : '正在启动 Scripting 引擎…',
               subtitle: engine.exited
                   ? (engine.consoleEntries.isNotEmpty
                       ? engine.consoleEntries.last.message
                       : '可点击浮窗菜单查看控制台输出或重新运行')
+                  : widget.homeShortcut ? '正在打开本机小程序…'
                   : '支持 TSX / React Hooks / SwiftUI 视图与 GrassBag 全部原生能力',
               actionLabel: engine.exited ? '重新运行' : null,
               onAction: engine.exited ? () => unawaited(engine.start()) : null,
@@ -1360,7 +1391,15 @@ class _GbMiniAppHostRunnerState extends ConsumerState<GbMiniAppHostRunner> {
                 hasError: hasErrLog,
                 layoutSignal: _layoutSignal,
                 tier: appState.glassTier,
-                onOpenMenu: () => unawaited(
+                onOpenMenu: widget.homeShortcut
+                    ? () => unawaited(showGrassBagSheet<void>(
+                        stageCtx,
+                        title: widget.package.name,
+                        bodyBuilder: (_) => const Text(
+                          '桌面模式仅使用此小程序的本机数据，不连接主机。编辑小程序请前往工坊。',
+                        ),
+                      ))
+                    : () => unawaited(
                   _showMiniAppQuickMenuSheet(
                     hostContext: stageCtx,
                     tier: appState.glassTier,

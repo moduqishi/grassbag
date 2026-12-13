@@ -471,6 +471,11 @@ class GrassBagBridgePlugin(private val activity: Activity) :
     fun handleNotificationIntent(intent: Intent?) {
         if (intent == null) return
         val act = intent.action ?: ""
+        if (act == MiniAppHome.WAKE) {
+            // An exported intent is only a wake signal. Never read its extras.
+            sendEvent("miniapp.home", emptyMap())
+            return
+        }
         if (act == Intent.ACTION_SEND ||
             act == Intent.ACTION_SEND_MULTIPLE ||
             act == Intent.ACTION_PROCESS_TEXT
@@ -574,6 +579,16 @@ class GrassBagBridgePlugin(private val activity: Activity) :
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "miniapp.pinHome" -> {
+                result.success(MiniAppHome.pin(activity,
+                    call.argument<String>("key").orEmpty(),
+                    call.argument<String>("label").orEmpty()))
+            }
+            "miniapp.takeHome" -> result.success(MiniAppHome.inbox.take())
+            "miniapp.retireHome" -> {
+                MiniAppHome.retire(activity, call.argument<String>("prefix").orEmpty())
+                result.success(null)
+            }
             "runtime.status" -> withRuntime(result) { rt ->
                 val res = rt.getStatus()
                 replySafe(result) { it.success(res) }

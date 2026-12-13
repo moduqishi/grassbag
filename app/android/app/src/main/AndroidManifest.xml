@@ -41,6 +41,16 @@
         android:requestLegacyExternalStorage="true"
         android:usesCleartextTraffic="true">
 
+        <!-- ShortcutManager dispatches as the publisher. Intentionally no
+             external intent filter, URL handler, or export on this target. -->
+        <activity
+            android:name=".MiniAppHomeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

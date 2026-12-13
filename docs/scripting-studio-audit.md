@@ -1,5 +1,7 @@
 # 小程序工坊：兼容性、AI 协作和全应用边界走查
 
+后续复测与 Android 入口：[Scripting 兼容矩阵和试用链接](android-miniapp-compatibility.md)。
+
 首次走查基线：`1f8b077`。工坊逻辑不依赖 Apple 原生渲染。验证使用模拟数据，没有操作真实账号或将外部脚本交给 AI。
 
 ## 先明确三个不同结果

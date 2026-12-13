@@ -12,6 +12,7 @@ export 'mini_app_test_runner.dart';
 export 'scripting_package_importer.dart';
 export 'scripting_parser.dart';
 export 'scripting_runtime.dart';
+export 'scripting_run_link.dart';
 export 'scripting_surface.dart';
 export 'surface_host.dart';
 export 'composer_editor.dart';

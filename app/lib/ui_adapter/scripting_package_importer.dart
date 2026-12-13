@@ -709,6 +709,12 @@ abstract final class ScriptingPackageImporter {
     final uri = Uri.tryParse(trimmed);
     if (uri == null) return const [];
 
+    // A run link can legitimately contain arguments named url or script.
+    // Never treat a launch, editor or unknown action as a remote import.
+    if (uri.scheme == 'scripting' &&
+        !const {'import_scripts', 'import'}.contains(uri.authority.toLowerCase())) {
+      return const [];
+    }
     if (uri.scheme == 'scripting' ||
         (const {'scripting.fun', 'www.scripting.fun'}.contains(uri.host.toLowerCase()) &&
             (uri.path.contains('import_scripts') || uri.path.contains('import')))) {

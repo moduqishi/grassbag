@@ -28,6 +28,14 @@ Future<void> reviewIncomingMiniApp(
   final ScriptingImportResult result;
   if (isLink) {
     final url = incoming?.uri ?? text;
+    if (ScriptingRunLink.recognizes(url)) {
+      await _reviewRunLink(context, ref, url);
+      return;
+    }
+    if (url.toLowerCase().startsWith('scripting://run_single/')) {
+      ctrl.showToast('暂不支持复用同一脚本实例，请在工坊打开项目', tone: ToastTone.warn);
+      return;
+    }
     final sources = ScriptingPackageImporter.extractDownloadUrlsFromScriptingLink(url);
     if (sources.isEmpty ||
         sources.length > 8 ||
@@ -52,6 +60,78 @@ Future<void> reviewIncomingMiniApp(
   }
   if (!context.mounted) return;
   await showMiniAppReview(context, ref, result);
+}
+
+/// An external app (or a pasted URL) may only request a user-reviewed,
+/// disposable preview of one exact locally installed project. No background
+/// starts, installs, caller privileges, AI handoff or persisted URL metadata.
+Future<void> _reviewRunLink(BuildContext context, WidgetRef ref, String url) async {
+  final ctrl = ref.read(appProvider.notifier);
+  final state = ref.read(appProvider);
+  if (state.isTemporaryChat) {
+    ctrl.showToast('临时对话不处理小程序试用链接', tone: ToastTone.info);
+    return;
+  }
+  final link = ScriptingRunLink.parse(url);
+  if (link == null) {
+    ctrl.showToast('试用链接无效，请核对项目名称和参数格式', tone: ToastTone.warn);
+    return;
+  }
+  final registry = GbMiniAppRegistry.instance;
+  bool sameScope() {
+    if (!context.mounted) return false;
+    final now = ref.read(appProvider);
+    return !now.isTemporaryChat && now.activeHostId == state.activeHostId &&
+        now.activeSessionId == state.activeSessionId && now.sessionRenderGen == state.sessionRenderGen;
+  }
+
+  try {
+    await registry.ensureLoaded();
+  } catch (_) {
+    if (context.mounted) ctrl.showToast('无法读取本机小程序，请先到工坊检查', tone: ToastTone.error);
+    return;
+  }
+  if (!context.mounted || !sameScope()) return;
+  List<GbMiniAppPackage> matches() =>
+      registry.allApps.where((pkg) => pkg.name == link.name).toList(growable: false);
+  final found = matches();
+  if (found.length != 1) {
+    ctrl.showToast(found.isEmpty ? '本机未安装同名小程序，请先在工坊导入'
+        : '有多个同名小程序，请在工坊改名后再试', tone: ToastTone.warn);
+    return;
+  }
+  final project = found.single;
+  if (!ScriptingRunLink.canPreview(project)) {
+    ctrl.showToast('试用链接只支持带应用入口的 Scripting 项目', tone: ToastTone.warn);
+    return;
+  }
+  final details = [
+    '${project.name} · ${project.importedCopy ? "导入副本" : "本机项目"}',
+    if (link.parameters.isNotEmpty) ...[
+      '',
+      '链接传入的文本参数',
+      for (final entry in link.parameters.entries)
+        '${jsonEncode(entry.key)}: ${jsonEncode(entry.value)}',
+    ],
+    '',
+    '链接来源未经验证。仅在受限环境中运行本机代码，不读取已有数据，不保存本次操作。',
+  ].join('\n');
+  final accepted = await showGrassBagConfirmDialog(
+    context, title: '试用已安装的小程序？', message: details, confirmLabel: '隔离试用',
+    icon: CupertinoIcons.play_circle,
+  );
+  if (!accepted || !context.mounted) return;
+  bool current() {
+    final result = matches();
+    return sameScope() && result.length == 1 && identical(result.single, project);
+  }
+
+  if (!current()) {
+    ctrl.showToast('项目或会话已变化，请重新核对试用链接', tone: ToastTone.warn);
+    return;
+  }
+  await previewChatMiniApp(context, project, tier: state.glassTier,
+      link: link, stillCurrent: current);
 }
 
 String _description(GbMiniAppPackage pkg) {
@@ -328,18 +408,24 @@ Future<void> previewChatMiniApp(
   GbMiniAppPackage package, {
   required GrassBagGlassTier tier,
   bool draft = false,
+  ScriptingRunLink? link,
+  bool Function()? stillCurrent,
   ValueChanged<ModalRoute<void>>? onRoute,
 }) {
   final route = MaterialPageRoute<void>(
     settings: const RouteSettings(name: '/chat/mini-app-preview'),
-    builder: (_) => _ChatMiniAppTrial(package: package, tier: tier, draft: draft),
+    builder: (_) => _ChatMiniAppTrial(
+        package: package, tier: tier, draft: draft, link: link, stillCurrent: stillCurrent),
   );
   onRoute?.call(route);
   return Navigator.of(context, rootNavigator: true).push(route);
 }
 
 class _ChatMiniAppTrial extends ConsumerStatefulWidget {
-  const _ChatMiniAppTrial({required this.package, required this.tier, required this.draft});
+  const _ChatMiniAppTrial({required this.package, required this.tier, required this.draft,
+      this.link, this.stillCurrent});
+  final ScriptingRunLink? link;
+  final bool Function()? stillCurrent;
   final GbMiniAppPackage package;
   final GrassBagGlassTier tier;
   final bool draft;
@@ -350,6 +436,7 @@ class _ChatMiniAppTrial extends ConsumerStatefulWidget {
 
 class _ChatMiniAppTrialState extends ConsumerState<_ChatMiniAppTrial> {
   late final MiniAppHostBridge _bridge;
+  bool _started = false;
   late final ScriptingEngine _engine;
   bool _ready = false;
   bool _failed = false;
@@ -358,7 +445,15 @@ class _ChatMiniAppTrialState extends ConsumerState<_ChatMiniAppTrial> {
   void initState() {
     super.initState();
     final pkg = widget.package;
-    _bridge = MiniAppHostBridge(package: pkg, validationOnly: true, persistKv: false);
+    if (widget.stillCurrent?.call() == false) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) Navigator.of(context).removeRoute(ModalRoute.of(context)!);
+      });
+      return;
+    }
+    _started = true;
+    _bridge = MiniAppHostBridge(package: pkg, validationOnly: true, persistKv: false,
+        trialParameters: widget.link?.parameters ?? const {});
     _engine = ScriptingEngine(
       files: pkg.files,
       entryFile: pkg.entryFile,
@@ -379,17 +474,23 @@ class _ChatMiniAppTrialState extends ConsumerState<_ChatMiniAppTrial> {
 
   @override
   void dispose() {
-    _engine.dispose();
-    _bridge.dispose();
+    if (_started) {
+      _engine.dispose();
+      _bridge.dispose();
+    }
     super.dispose();
   }
 
   Widget _canvas(BuildContext context, Widget? _) {
-    if (_failed) return const Center(child: Text('试用失败，返回对话让 AI 调整。'));
+    if (_failed) {
+      return Center(child: Text(widget.link != null
+          ? '试用失败，请在工坊检查项目入口与依赖。' : '试用失败，返回对话让 AI 调整。'));
+    }
     if (!_ready) return const Center(child: CupertinoActivityIndicator());
     final tree = _engine.renderResolvedTree();
     if (tree == null || _engine.lastError != null) {
-      return const Center(child: Text('暂时无法显示这个页面，请让 AI 检查。'));
+      return Center(child: Text(widget.link != null
+          ? '未得到可显示的界面，请在工坊运行自测。' : '暂时无法显示这个页面，请让 AI 检查。'));
     }
     final surface = ScriptingSurface.compile(tree, _engine);
     const padding = EdgeInsets.fromLTRB(16, 12, 16, 24);
@@ -413,6 +514,7 @@ class _ChatMiniAppTrialState extends ConsumerState<_ChatMiniAppTrial> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_started) return const SizedBox.shrink();
     final t = GrassBagTokens.of(context);
     ref.listen(appProvider.select((s) => (s.activeHostId, s.activeSessionId, s.isTemporaryChat)), (_, next) {
       final route = ModalRoute.of(context);
@@ -430,7 +532,8 @@ class _ChatMiniAppTrialState extends ConsumerState<_ChatMiniAppTrial> {
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Text(widget.package.name, style: TextStyle(color: t.text, fontSize: 17, fontWeight: FontWeight.w700),
                     maxLines: 1, overflow: TextOverflow.ellipsis),
-                  Text(widget.draft ? '草稿预览 · 未保存' : '项目预览 · 试用数据不会保留',
+                  Text(widget.link != null ? '链接试用 · 不保存数据' :
+                      widget.draft ? '草稿预览 · 未保存' : '项目预览 · 试用数据不会保留',
                     maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: t.text2)),
                 ]),
               ),

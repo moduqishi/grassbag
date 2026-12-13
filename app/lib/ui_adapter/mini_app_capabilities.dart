@@ -38,6 +38,7 @@ class MiniAppHostBridge {
     this.aiResponder,
     this.persistKv = true,
     this.validationOnly = false,
+    this.trialParameters = const {},
   }) : sandbox = MiniAppFileSandbox(package.id);
 
   /// Optional global hooks wired by `GbMiniAppSkillRegistry` (avoids circular imports).
@@ -69,6 +70,9 @@ class MiniAppHostBridge {
   })? aiResponder;
   final bool persistKv;
   final bool validationOnly;
+  /// Preview only. A launch URL cannot impersonate another script or turn
+  /// the isolated bridge into the installed app's persistent host.
+  final Map<String, String> trialParameters;
   final MiniAppFileSandbox sandbox;
 
   final Map<String, dynamic> _kvCache = <String, dynamic>{};
@@ -230,6 +234,19 @@ class MiniAppHostBridge {
     readAppController?.call()?.showToast(msg, tone: tone);
   }
 
+  // Pure formatting, shared with the restricted preview. Encoding the name
+  // as one segment avoids treating a literal '%' as an escape sequence.
+  String _runUrl(List<Object?> args, {bool single = false}) {
+    final name = args.isNotEmpty ? args[0]?.toString() ?? package.name : package.name;
+    final params = args.length > 1 && args[1] is Map ? args[1] as Map : null;
+    final query = <String,String>{
+      if (params != null)
+        for (final e in params.entries) e.key.toString(): e.value?.toString() ?? '',
+    };
+    return Uri(scheme:'scripting',host:single ? 'run_single' : 'run',
+        pathSegments:[name],queryParameters:query.isEmpty ? null : query).toString();
+  }
+
   /// Builds the full global + `"scripting"` / `"grassbag"` module host bindings dictionary.
   Map<String, Object?> buildBindings(ScriptingEngine engine) {
     if (validationOnly) {
@@ -252,6 +269,14 @@ class MiniAppHostBridge {
         'Script': <String, Object?>{
           'name': package.name,
           'id': package.id,
+          'env': engine.isWidgetMode ? 'widget' : 'index',
+          'queryParameters': Map<String,Object?>.of(trialParameters),
+          'createRunURLScheme': ScriptingHostFunction.sync(_runUrl),
+          'invocation': Map<String,Object?>.unmodifiable({
+            'id': MiniAppCrypto.randomUuidV4(),
+            'source': 'other',
+            'caller': null,
+          }),
           'exit': ScriptingHostFunction.sync((_) => null)
         },
         'Device': <String, Object?>{
@@ -2109,24 +2134,8 @@ class MiniAppHostBridge {
         }
         return null;
       }),
-      'createRunURLScheme': ScriptingHostFunction.sync((args) {
-        final name = args.isNotEmpty ? args[0]?.toString() ?? package.name : package.name;
-        final params = args.length > 1 && args[1] is Map ? args[1] as Map : null;
-        final q = <String, String>{
-          if (params != null)
-            for (final e in params.entries) e.key.toString(): e.value?.toString() ?? '',
-        };
-        return Uri(scheme: 'scripting', host: 'run', path: '/$name', queryParameters: q.isEmpty ? null : q).toString();
-      }),
-      'createRunSingleURLScheme': ScriptingHostFunction.sync((args) {
-        final name = args.isNotEmpty ? args[0]?.toString() ?? package.name : package.name;
-        final params = args.length > 1 && args[1] is Map ? args[1] as Map : null;
-        final q = <String, String>{
-          if (params != null)
-            for (final e in params.entries) e.key.toString(): e.value?.toString() ?? '',
-        };
-        return Uri(scheme: 'scripting', host: 'run_single', path: '/$name', queryParameters: q.isEmpty ? null : q).toString();
-      }),
+      'createRunURLScheme': ScriptingHostFunction.sync(_runUrl),
+      'createRunSingleURLScheme': ScriptingHostFunction.sync((args) => _runUrl(args,single:true)),
       'createOpenURLScheme': ScriptingHostFunction.sync((args) {
         final name = args.isNotEmpty ? args[0]?.toString() ?? package.name : package.name;
         return Uri(scheme: 'scripting', host: 'open', path: '/$name').toString();

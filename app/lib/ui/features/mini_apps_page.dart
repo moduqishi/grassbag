@@ -926,6 +926,32 @@ class _MiniAppsCenterPageState extends ConsumerState<MiniAppsCenterPage> {
                 _launchApp(pkg);
               },
             ),
+            if (!pkg.builtIn && ScriptingRunLink.canPreview(pkg) && !ref.read(appProvider).isTemporaryChat)
+              GrassBagListTile(
+                leading: GrassBagSquircleIcon(
+                  icon: CupertinoIcons.link,
+                  color: t.primary,
+                  size: 32,
+                  iconSize: 15,
+                ),
+                title: const Text('复制试用链接'),
+                subtitle: const Text('只含项目名称，对方需先安装同名小程序'),
+                onTap: () async {
+                  if (ref.read(appProvider).isTemporaryChat) return;
+                  if (_registry.allApps.where((p) => p.name == pkg.name).length != 1 ||
+                      !identical(_registry.findById(pkg.id), pkg)) {
+                    appCtrl.showToast('项目已更改或有重名，请先在工坊核对名称', tone: ToastTone.warn);
+                    return;
+                  }
+                  Navigator.of(sheetCtx).pop();
+                  try {
+                    await Clipboard.setData(ClipboardData(text: ScriptingRunLink.forName(pkg.name)));
+                    if (mounted) appCtrl.showToast('已复制试用链接，不含源码或数据', tone: ToastTone.ok);
+                  } catch (_) {
+                    if (mounted) appCtrl.showToast('无法访问剪贴板，请稍后重试', tone: ToastTone.error);
+                  }
+                },
+              ),
             GrassBagListTile(
               leading: GrassBagSquircleIcon(
                 icon: CupertinoIcons.lock_shield_fill,

@@ -511,6 +511,151 @@ export default function App(){return <Text background={color}>{flag}</Text>}''',
     expect(c.read(appProvider).pendingLaunchMiniApp, isNull);
     await teardown(tester);
   });
+  test('a run link with a URL argument is not a script download', () {
+    const run = 'scripting://run/Focus?url=https%3A%2F%2Fexample.invalid%2Fdemo.scripting';
+    expect(ScriptingPackageImporter.extractDownloadUrlsFromScriptingLink(run), isEmpty);
+    expect(ScriptingPackageImporter.extractDownloadUrlsFromScriptingLink(
+        'scripting://import_scripts?url=https%3A%2F%2Fexample.invalid%2Fdemo.scripting'),
+        ['https://example.invalid/demo.scripting']);
+  });
+
+  testWidgets('real shell: Android run links review exact arguments before a disposable trial',
+      (tester) async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final ctrl = c.read(appProvider.notifier);
+    tester.view.devicePixelRatio = 1;
+    const script = '''
+import { Script, Text, Button, VStack, useState } from "scripting"
+export default function Demo() {
+  const [n, setN] = useState(0)
+  const q = Script.queryParameters
+  return <VStack>
+    <Text>{Script.createRunURLScheme("check", { days: q.days })}</Text>
+    <Text>{q.label + "/" + typeof q.days + ":" + q.days}</Text>
+    <Text>{Script.invocation.source + ":" + (Script.invocation.caller == null ? "none" : "unknown")}</Text>
+    <Text>{"轮次" + n}</Text>
+    <Button title="记一轮" action={() => setN(n + 1)} />
+  </VStack>
+}''';
+    final pkg = createBlankScriptingTemplate().copyWith(id:'focus',name:'专注计时器',
+        files: const {'index.tsx': script});
+    await registry.upsertCustomApp(pkg);
+    final installed = registry.customApps.single;
+    await mount(tester, c, const GrassBagShell());
+    tester.view.physicalSize = const Size(320, 695);
+    await settle(tester);
+    Future<void> incoming() async {
+      final item = await GrassBagNativeBridge.instance.decodeIncomingScriptingPayload({
+        'kind': 'url',
+        'uri': 'scripting://run/专注计时器?label=本周%20记录&days=07&caller=external'
+      });
+      expect(ScriptingRunLink.parse(item!.uri)?.parameters['label'],'本周 记录');
+      expect(ScriptingRunLink.canPreview(installed),true);
+      await ctrl.handleIncomingScriptingImport(item);
+      await settle(tester);
+      await settle(tester);
+    }
+    await incoming();
+    expect(find.text('试用已安装的小程序？'), findsOneWidget);
+    expect(find.textContaining('本周 记录'), findsWidgets);
+    expect(find.text('记一轮'), findsNothing);
+    expect(find.byType(GbMiniAppHostRunner), findsNothing);
+    await tap(tester,'取消');
+    expect(find.byKey(const ValueKey('chat-miniapp-preview')), findsNothing);
+    await incoming();
+    await tap(tester,'隔离试用');
+    expect(find.byKey(const ValueKey('chat-miniapp-preview')), findsOneWidget);
+    expect(find.text('本周 记录/string:07'), findsOneWidget);
+    expect(find.text('other:none'), findsOneWidget);
+    expect(find.text('scripting://run/check?days=07'), findsOneWidget);
+    await tap(tester,'记一轮');
+    expect(find.text('轮次1'), findsOneWidget);
+    await tap(tester,'结束试用');
+    await incoming();
+    await tap(tester,'隔离试用');
+    expect(find.text('轮次0'), findsOneWidget);
+    expect(find.text('轮次1'), findsNothing);
+    await tap(tester,'结束试用');
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getKeys().map(prefs.get).join(), isNot(contains('本周 记录')));
+    expect(registry.customApps.single, same(installed));
+    expect(ctrl.state.pendingMiniAppImports, isEmpty);
+    await incoming();
+    await registry.upsertCustomApp(pkg.copyWith(name:'已更改'));
+    await tap(tester,'隔离试用');
+    expect(find.byKey(const ValueKey('chat-miniapp-preview')), findsNothing);
+    await registry.upsertCustomApp(pkg);
+    await registry.upsertCustomApp(pkg.copyWith(id:'other'));
+    await incoming();
+    expect(find.text('隔离试用'), findsNothing);
+    expect(find.byKey(const ValueKey('chat-miniapp-preview')), findsNothing);
+    await teardown(tester);
+  });
+
+  test('script link format: exact names, literal strings, no ambiguous arguments or extension entry', () {
+    final encoded = ScriptingRunLink.forName('写作 + 音乐');
+    final link = ScriptingRunLink.parse('$encoded?name=A%2BB+%26+C&flag=false&n=01&empty=');
+    expect(link?.name, '写作 + 音乐');
+    expect(link?.parameters, {'name':'A+B & C','flag':'false','n':'01','empty':''});
+    for (final raw in [
+      'scripting://run_single/Test',
+      'scripting://open/Test',
+      'scripting://run/',
+      'scripting://run/a/b',
+      'scripting://run/a%2Fb',
+      'scripting://run/Test?a=one&%61=two',
+      'scripting://run/Test?x=%00',
+      'scripting://run/Test?x=%FF',
+      'scripting://run/Test?x=%',
+      'scripting://run/Test?x=${'a'*513}',
+      'scripting://run/Test?${List.generate(17,(i)=>"k$i=v").join("&")}',
+    ]) {
+      expect(ScriptingRunLink.parse(raw), isNull);
+      expect(ScriptingPackageImporter.extractDownloadUrlsFromScriptingLink(raw), isEmpty);
+    }
+    expect(ScriptingRunLink.canPreview(_read({'widget.tsx':_widget}).package!),false);
+    expect(ScriptingRunLink.canPreview(_read({'intent.tsx':'export const value=true;'}).package!),false);
+  });
+
+  test('temporary: neither queued nor incoming run links survive a mode switch', () async {
+    final ctrl = GrassBagController();
+    addTearDown(ctrl.dispose);
+    const url = IncomingScriptingPayload(kind:'url',uri:'scripting://run/Focus?minutes=25');
+    await ctrl.handleIncomingScriptingImport(url);
+    expect(ctrl.state.pendingMiniAppImports, hasLength(1));
+    ctrl.startTemporaryChat(announce:false);
+    expect(ctrl.state.pendingMiniAppImports, isEmpty);
+    await ctrl.handleIncomingScriptingImport(url);
+    expect(ctrl.state.pendingMiniAppImports, isEmpty);
+    ctrl.exitTemporaryChat(silent:true);
+    expect(ctrl.takeIncomingMiniApp(), isNull);
+  });
+
+  testWidgets('Android project menu copies a name-only run link without code or data', (tester) async {
+    final c = ProviderContainer();
+    addTearDown(c.dispose);
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final writes = <String>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform,(call)async{
+      if(call.method == 'Clipboard.setData') writes.add((call.arguments as Map)['text'] as String);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(SystemChannels.platform,null));
+    await registry.upsertCustomApp(createBlankScriptingTemplate().copyWith(id:'daily',name:'每日记录'));
+    await mount(tester,c,const MiniAppsCenterPage());
+    final menu = find.byTooltip('每日记录的更多操作');
+    await Scrollable.ensureVisible(tester.element(menu),alignment:.5);
+    await settle(tester);
+    await tester.tap(menu);
+    await settle(tester);
+    expect(writes, isEmpty);
+    await tap(tester,'复制试用链接');
+    expect(writes, ['scripting://run/${Uri.encodeComponent("每日记录")}']);
+    expect(find.byType(GbMiniAppHostRunner), findsNothing);
+    await teardown(tester);
+  });
+
   testWidgets('real shell: external URL prompts before download and AI review precedes a write',
       (tester) async {
     final c = ProviderContainer();

@@ -23,6 +23,7 @@ import '../ui/web/web_embed.dart';
 import '../ui_adapter/mini_app_registry.dart';
 import '../ui_adapter/mini_app_skill_registry.dart';
 import '../ui_adapter/mini_app_test_runner.dart';
+import '../ui_adapter/scripting_run_link.dart';
 import '../ui_adapter/ui_protocol.dart';
 import 'approval_policy.dart';
 import 'chat_outbox.dart';
@@ -8131,6 +8132,10 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
   /// or execution work. Keep only a bounded in-memory queue until shell review.
   Future<void> handleIncomingScriptingImport(IncomingScriptingPayload payload) async {
     if (!mounted || (!payload.isFile && !payload.isUrl)) return;
+    if (state.isTemporaryChat && payload.isUrl && ScriptingRunLink.recognizes(payload.uri)) {
+      showToast('临时对话不处理小程序试用链接', tone: ToastTone.info);
+      return;
+    }
     final pending = state.pendingMiniAppImports;
     final bytes =
         pending.fold<int>(payload.bytes?.length ?? 0, (n, p) => n + (p.bytes?.length ?? 0));
@@ -9096,6 +9101,9 @@ class GrassBagController extends StateNotifier<GrassBagAppState> {
     _userNavigatedSinceHostBind = true;
     state = state.copyWith(
       isTemporaryChat: true,
+      pendingMiniAppImports: state.pendingMiniAppImports
+          .where((item) => !item.isUrl || !ScriptingRunLink.recognizes(item.uri))
+          .toList(growable: false),
       clearTemporaryChatCwd: true,
       clearActiveSession: true,
       clearParentSession: true,
